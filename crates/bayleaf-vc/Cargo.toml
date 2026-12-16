@@ -1,0 +1,18 @@
+[package]
+name = "bayleaf-vc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Boogie 3.5.5 VCGen, DSA, uses-pruning, VCExpr polymorphic erasure, and SMT-LIB2 emission."
+
+[dependencies]
+bayleaf-boogie.workspace = true
+bayleaf-core.workspace = true
+
+[lints]
+workspace = true

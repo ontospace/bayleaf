@@ -1,0 +1,21 @@
+[package]
+name = "bayleaf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "CLI entrypoint for bayleaf (with drop-in dafny argv[0] dispatch)."
+
+[[bin]]
+name = "bayleaf"
+path = "src/main.rs"
+
+[dependencies]
+bayleaf-driver.workspace = true
+
+[lints]
+workspace = true
