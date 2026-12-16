@@ -1,0 +1,830 @@
+use bayleaf_core::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    pub is_at_attr: bool,
+    pub args: Vec<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Include {
+    pub path: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub includes: Vec<Include>,
+    pub decls: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopDecl {
+    Module(ModuleDecl),
+    Import(ImportDecl),
+    Export(ExportDecl),
+    Datatype(DatatypeDecl),
+    Class(ClassDecl),
+    Trait(TraitDecl),
+    TypeDecl(TypeDecl),
+    Newtype(NewtypeDecl),
+    Const(ConstDecl),
+    Field(FieldDecl),
+    Function(FunctionDecl),
+    Method(MethodDecl),
+    Iterator(IteratorDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_abstract: bool,
+    pub name: Vec<Ident>,
+    pub refines: Option<Vec<Ident>>,
+    pub decls: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub attrs: Vec<Attribute>,
+    pub opened: bool,
+    pub local_name: Option<Ident>,
+    pub target: Vec<Ident>,
+    pub export_sets: Vec<Ident>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportDecl {
+    pub name: Option<Ident>,
+    pub extends: Vec<Ident>,
+    pub provides: Vec<ExportItem>,
+    pub reveals: Vec<ExportItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportItem {
+    pub path: Vec<Ident>,
+    pub all_members: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeVariance {
+    Invariant,
+    Covariant,
+    Contravariant,
+    Nonvariant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeCharacteristic {
+    Equality,
+    AutoInit,
+    NonEmpty,
+    NoReference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParam {
+    pub variance: TypeVariance,
+    pub name: Ident,
+    pub characteristics: Vec<TypeCharacteristic>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub attrs: Vec<Attribute>,
+    pub is_ghost: bool,
+    pub is_new: bool,
+    pub is_older: bool,
+    pub name: Option<Ident>,
+    pub ty: Option<TypeExpr>,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatatypeCtor {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatatypeDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_codatatype: bool,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub extends: Vec<TypeExpr>,
+    pub ctors: Vec<DatatypeCtor>,
+    pub members: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassDecl {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub extends: Vec<TypeExpr>,
+    pub members: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDecl {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub extends: Vec<TypeExpr>,
+    pub members: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_opaque: bool,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub characteristics: Vec<TypeCharacteristic>,
+    pub rhs: Option<TypeSynonymRhs>,
+    pub members: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeSynonymRhs {
+    Synonym(TypeExpr),
+    Subset {
+        binder: Ident,
+        base: Option<TypeExpr>,
+        constraint: Box<Expr>,
+        witness: Box<Option<Witness>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Witness {
+    Expr { is_ghost: bool, expr: Expr },
+    Star,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewtypeDecl {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub base: Option<TypeExpr>,
+    pub constraint_binder: Option<Ident>,
+    pub constraint: Option<Expr>,
+    pub witness: Option<Witness>,
+    pub members: Vec<TopDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_static: bool,
+    pub is_ghost: bool,
+    pub is_opaque: bool,
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub init: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_ghost: bool,
+    pub names: Vec<(Ident, Option<TypeExpr>)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    Function,
+    FunctionMethod,
+    Predicate,
+    PredicateMethod,
+    LeastPredicate,
+    GreatestPredicate,
+    TwostateFunction,
+    TwostatePredicate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_static: bool,
+    pub is_ghost: bool,
+    pub is_opaque: bool,
+    pub kind: FunctionKind,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub return_name: Option<Ident>,
+    pub return_type: Option<TypeExpr>,
+    pub k_type: Option<TypeExpr>,
+    pub specs: Vec<SpecClause>,
+    pub body: Option<Expr>,
+    pub by_method: Option<BlockStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    Method,
+    Lemma,
+    Constructor,
+    LeastLemma,
+    GreatestLemma,
+    TwostateLemma,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodDecl {
+    pub attrs: Vec<Attribute>,
+    pub is_static: bool,
+    pub is_ghost: bool,
+    pub is_opaque: bool,
+    pub kind: MethodKind,
+    pub name: Option<Ident>,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub returns: Vec<Param>,
+    pub k_type: Option<TypeExpr>,
+    pub specs: Vec<SpecClause>,
+    pub body: Option<BlockStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IteratorDecl {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub yields: Vec<Param>,
+    pub specs: Vec<SpecClause>,
+    pub body: Option<BlockStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeExpr {
+    Primitive(String, Span),
+    Named {
+        path: Vec<Ident>,
+        args: Vec<Self>,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<Self>,
+        span: Span,
+    },
+    Arrow {
+        kind: ArrowKind,
+        params: Vec<Self>,
+        ret: Box<Self>,
+        span: Span,
+    },
+    Infer(Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowKind {
+    Total,   // `~>`
+    Partial, // `-->`
+    Pure,    // `->`
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecClause {
+    Requires {
+        attrs: Vec<Attribute>,
+        is_free: bool,
+        label: Option<Ident>,
+        expr: Expr,
+        span: Span,
+    },
+    Ensures {
+        attrs: Vec<Attribute>,
+        is_free: bool,
+        expr: Expr,
+        span: Span,
+    },
+    Reads {
+        attrs: Vec<Attribute>,
+        frames: Vec<FrameExpr>,
+        span: Span,
+    },
+    Modifies {
+        attrs: Vec<Attribute>,
+        frames: Vec<FrameExpr>,
+        span: Span,
+    },
+    Decreases {
+        attrs: Vec<Attribute>,
+        items: Vec<DecreasesItem>,
+        span: Span,
+    },
+    Invariant {
+        attrs: Vec<Attribute>,
+        expr: Expr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameExpr {
+    Star(Span),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecreasesItem {
+    Star(Span),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockStmt {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stmt {
+    Block(BlockStmt),
+    VarDecl {
+        attrs: Vec<Attribute>,
+        is_ghost: bool,
+        vars: Vec<BoundVar>,
+        init: Option<VarInit>,
+        span: Span,
+    },
+    Assign {
+        lhs: Vec<Expr>,
+        rhs: Vec<AssignRhs>,
+        span: Span,
+    },
+    AssignSuchThat {
+        lhs: Vec<Expr>,
+        attrs: Vec<Attribute>,
+        predicate: Expr,
+        span: Span,
+    },
+    CallOrExpr {
+        expr: Expr,
+        by_block: Option<BlockStmt>,
+        span: Span,
+    },
+    If {
+        is_binding: bool,
+        cond: Option<Expr>,
+        then_branch: BlockStmt,
+        else_branch: Option<Box<Self>>,
+        span: Span,
+    },
+    IfCase {
+        cases: Vec<(Expr, Vec<Self>, Span)>,
+        span: Span,
+    },
+    While {
+        cond: Option<Expr>,
+        specs: Vec<SpecClause>,
+        body: Option<BlockStmt>,
+        span: Span,
+    },
+    For {
+        var: Box<BoundVar>,
+        start: Box<Expr>,
+        dir: ForDir,
+        end: Option<Box<Expr>>,
+        specs: Vec<SpecClause>,
+        body: Option<BlockStmt>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Expr,
+        cases: Vec<MatchCaseStmt>,
+        span: Span,
+    },
+    Assert {
+        attrs: Vec<Attribute>,
+        label: Option<Ident>,
+        expr: Expr,
+        by_block: Option<BlockStmt>,
+        span: Span,
+    },
+    Assume {
+        attrs: Vec<Attribute>,
+        expr: Expr,
+        span: Span,
+    },
+    Expect {
+        attrs: Vec<Attribute>,
+        expr: Expr,
+        msg: Option<Expr>,
+        span: Span,
+    },
+    Reveal {
+        targets: Vec<Expr>,
+        span: Span,
+    },
+    Calc {
+        op: Option<String>,
+        lines: Vec<CalcLine>,
+        span: Span,
+    },
+    Forall {
+        attrs: Vec<Attribute>,
+        binders: Vec<BoundVar>,
+        range: Option<Expr>,
+        ensures: Vec<(Vec<Attribute>, Expr)>,
+        body: Option<BlockStmt>,
+        span: Span,
+    },
+    Return {
+        values: Vec<Expr>,
+        span: Span,
+    },
+    Yield {
+        values: Vec<Expr>,
+        span: Span,
+    },
+    Break {
+        label: Option<Ident>,
+        count: usize,
+        span: Span,
+    },
+    Continue {
+        label: Option<Ident>,
+        span: Span,
+    },
+    Label {
+        label: Ident,
+        stmt: Box<Self>,
+        span: Span,
+    },
+    Modify {
+        attrs: Vec<Attribute>,
+        frames: Vec<FrameExpr>,
+        body: Option<BlockStmt>,
+        span: Span,
+    },
+    Print {
+        args: Vec<Expr>,
+        span: Span,
+    },
+    Opaque {
+        specs: Vec<SpecClause>,
+        body: BlockStmt,
+        span: Span,
+    },
+    New(Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForDir {
+    To,
+    Downto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarInit {
+    Assign(Vec<AssignRhs>),
+    SuchThat { attrs: Vec<Attribute>, pred: Expr },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignRhs {
+    Expr(Expr),
+    Havoc(Span),
+    New {
+        attrs: Vec<Attribute>,
+        ty: Option<TypeExpr>,
+        dims: Vec<Expr>,
+        init: Option<Expr>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchCaseStmt {
+    pub attrs: Vec<Attribute>,
+    pub pattern: Pattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalcLine {
+    pub expr: Expr,
+    pub op: Option<String>,
+    pub hints: Vec<BlockStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundVar {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub domain: Option<Expr>,
+    pub range: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Ident(Ident),
+    Lit(Expr),
+    Ctor {
+        path: Vec<Ident>,
+        args: Vec<Self>,
+        has_parens: bool,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<Self>,
+        span: Span,
+    },
+    Or {
+        left: Box<Self>,
+        right: Box<Self>,
+        span: Span,
+    },
+    Typed {
+        inner: Box<Self>,
+        ty: TypeExpr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Equiv,
+    Implies,
+    Explies,
+    And,
+    Or,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    NotIn,
+    Disjoint,
+    ShiftLeft,
+    ShiftRight,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    DecreasesTo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    Neg,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantKind {
+    Forall,
+    Exists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompKind {
+    Set,
+    Iset,
+    Map,
+    Imap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    BoolLit(bool, Span),
+    IntLit(String, Span),
+    RealLit(String, Span),
+    StringLit(String, Span),
+    CharLit(String, Span),
+    Null(Span),
+    This(Span),
+    Ident(Ident),
+    Wildcard(Span),
+    Tuple(Vec<Self>, Span),
+    Paren(Box<Self>, Span),
+    SeqDisplay(Vec<Self>, Span),
+    SeqComprehension {
+        len: Box<Self>,
+        init: Box<Self>,
+        span: Span,
+    },
+    SetDisplay {
+        is_iset: bool,
+        elems: Vec<Self>,
+        span: Span,
+    },
+    MultisetDisplay {
+        elems: Vec<Self>,
+        span: Span,
+    },
+    MapDisplay {
+        is_imap: bool,
+        entries: Vec<(Self, Self)>,
+        span: Span,
+    },
+    SetComprehension {
+        kind: CompKind,
+        attrs: Vec<Attribute>,
+        binders: Vec<BoundVar>,
+        range: Option<Box<Self>>,
+        term: Option<Box<Self>>,
+        map_val: Option<Box<Self>>,
+        span: Span,
+    },
+    Cardinality(Box<Self>, Span),
+    Unary {
+        op: UnOp,
+        expr: Box<Self>,
+        span: Span,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Self>,
+        right: Box<Self>,
+        span: Span,
+    },
+    ChainedRel {
+        first: Box<Self>,
+        ops: Vec<(BinOp, Self)>,
+        span: Span,
+    },
+    As {
+        expr: Box<Self>,
+        ty: TypeExpr,
+        span: Span,
+    },
+    Is {
+        expr: Box<Self>,
+        ty: TypeExpr,
+        span: Span,
+    },
+    Member {
+        receiver: Box<Self>,
+        member: Ident,
+        type_args: Vec<TypeExpr>,
+        span: Span,
+    },
+    TupleIndex {
+        receiver: Box<Self>,
+        index: String,
+        span: Span,
+    },
+    Call {
+        callee: Box<Self>,
+        type_args: Vec<TypeExpr>,
+        args: Vec<Self>,
+        span: Span,
+    },
+    Apply {
+        callee: Box<Self>,
+        args: Vec<Self>,
+        span: Span,
+    },
+    Index {
+        receiver: Box<Self>,
+        indices: Vec<Self>,
+        span: Span,
+    },
+    IndexUpdate {
+        receiver: Box<Self>,
+        index: Box<Self>,
+        value: Box<Self>,
+        span: Span,
+    },
+    MultiIndexUpdate {
+        receiver: Box<Self>,
+        indices: Vec<Self>,
+        value: Box<Self>,
+        span: Span,
+    },
+    Slice {
+        receiver: Box<Self>,
+        start: Option<Box<Self>>,
+        end: Option<Box<Self>>,
+        span: Span,
+    },
+    SubseqLengths {
+        receiver: Box<Self>,
+        lengths: Vec<Self>,
+        has_tail: bool,
+        span: Span,
+    },
+    DatatypeUpdate {
+        receiver: Box<Self>,
+        updates: Vec<(Ident, Self)>,
+        span: Span,
+    },
+    If {
+        cond: Box<Self>,
+        then_branch: Box<Self>,
+        else_branch: Box<Self>,
+        span: Span,
+    },
+    Let {
+        attrs: Vec<Attribute>,
+        is_ghost: bool,
+        vars: Vec<BoundVar>,
+        is_such_that: bool,
+        rhs: Vec<Self>,
+        body: Box<Self>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Box<Self>,
+        cases: Vec<MatchCaseExpr>,
+        span: Span,
+    },
+    Quantifier {
+        kind: QuantKind,
+        attrs: Vec<Attribute>,
+        binders: Vec<BoundVar>,
+        range: Option<Box<Self>>,
+        body: Box<Self>,
+        span: Span,
+    },
+    Lambda {
+        params: Vec<BoundVar>,
+        specs: Vec<SpecClause>,
+        body: Box<Self>,
+        span: Span,
+    },
+    Old {
+        at_label: Option<Ident>,
+        expr: Box<Self>,
+        span: Span,
+    },
+    Fresh {
+        at_label: Option<Ident>,
+        expr: Box<Self>,
+        span: Span,
+    },
+    Allocated(Box<Self>, Span),
+    Unchanged {
+        at_label: Option<Ident>,
+        frames: Vec<FrameExpr>,
+        span: Span,
+    },
+    StmtExpr {
+        stmt: Box<Stmt>,
+        expr: Box<Self>,
+        span: Span,
+    },
+    NamedArg {
+        name: Ident,
+        value: Box<Self>,
+        span: Span,
+    },
+    TypeAppliedIdent {
+        ident: Ident,
+        type_args: Vec<TypeExpr>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchCaseExpr {
+    pub attrs: Vec<Attribute>,
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}

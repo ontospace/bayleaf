@@ -1,0 +1,260 @@
+use bayleaf_core::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    // Identifiers & literals
+    Ident(String),
+    IntLit(String),
+    RealLit(String),
+    StringLit(String),
+    VerbatimStringLit(String),
+    CharLit(String),
+
+    // Keywords (alphabetical)
+    KwAbstract,
+    KwAllocated,
+    KwAs,
+    KwAssert,
+    KwAssume,
+    KwBool,
+    KwBreak,
+    KwBy,
+    KwCalc,
+    KwCase,
+    KwChar,
+    KwClass,
+    KwCodatatype,
+    KwConst,
+    KwConstructor,
+    KwContinue,
+    KwDatatype,
+    KwDecreases,
+    KwElse,
+    KwEnsures,
+    KwExists,
+    KwExpect,
+    KwExport,
+    KwExtends,
+    KwFalse,
+    KwFor,
+    KwForall,
+    KwFresh,
+    KwFunction,
+    KwGhost,
+    KwGreatest,
+    KwIf,
+    KwImap,
+    KwImport,
+    KwIn,
+    KwInclude,
+    KwInt,
+    KwInvariant,
+    KwIs,
+    KwIset,
+    KwIterator,
+    KwLabel,
+    KwLeast,
+    KwLemma,
+    KwMap,
+    KwMatch,
+    KwMethod,
+    KwModifies,
+    KwModify,
+    KwModule,
+    KwMultiset,
+    KwNat,
+    KwNew,
+    KwNewtype,
+    KwNull,
+    KwObject,
+    KwOld,
+    KwOpaque,
+    KwOpened,
+    KwOrdinal,
+    KwPredicate,
+    KwPrint,
+    KwProvides,
+    KwReads,
+    KwReal,
+    KwRefines,
+    KwRequires,
+    KwReturn,
+    KwReturns,
+    KwReveal,
+    KwReveals,
+    KwSeq,
+    KwSet,
+    KwStatic,
+    KwString,
+    KwThen,
+    KwThis,
+    KwTo,
+    KwTrait,
+    KwTrue,
+    KwTwostate,
+    KwType,
+    KwUnchanged,
+    KwVar,
+    KwWhile,
+    KwWitness,
+    KwYield,
+    KwYields,
+
+    // Punctuation & operators
+    LParen,
+    RParen,
+    LBrace,
+    LBraceColon, // `{:` without intervening whitespace
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    DotDot,
+    ColonEq,      // `:=`
+    ColonBar,     // `:|`
+    ColonMinus,   // `:-`
+    ColonColon,   // `::`
+    Eq,           // `=`
+    EqEq,         // `==`
+    Neq,          // `!=`
+    Lt,           // `<`
+    Le,           // `<=`
+    Gt,           // `>`
+    Ge,           // `>=`
+    Equiv,        // `<==>`
+    Implies,      // `==>`
+    Explies,      // `<==`
+    AndAnd,       // `&&`
+    OrOr,         // `||`
+    Bang,         // `!`
+    BangIn,       // `!in`
+    BangBang,     // `!!`
+    Arrow,        // `->`
+    PartialArrow, // `-->`
+    TotalArrow,   // `~>`
+    FatArrow,     // `=>`
+    Plus,         // `+`
+    Minus,        // `-`
+    Star,         // `*`
+    Slash,        // `/`
+    Percent,      // `%`
+    Amp,          // `&`
+    Pipe,         // `|`
+    Caret,        // `^`
+    ShiftLeft,    // `<<`
+    ShiftRight,   // `>>`
+    Tilde,        // `~`
+    At,           // `@`
+    Hash,         // `#`
+    Turnstile,    // `|-`
+    Ellipsis,     // `...`
+    Backtick,     // `` ` ``
+
+    Eof,
+}
+
+impl TokenKind {
+    #[must_use]
+    pub fn keyword_from_str(s: &str) -> Option<Self> {
+        match s {
+            "abstract" => Some(Self::KwAbstract),
+            "allocated" => Some(Self::KwAllocated),
+            "as" => Some(Self::KwAs),
+            "assert" => Some(Self::KwAssert),
+            "assume" => Some(Self::KwAssume),
+            "bool" => Some(Self::KwBool),
+            "break" => Some(Self::KwBreak),
+            "by" => Some(Self::KwBy),
+            "calc" => Some(Self::KwCalc),
+            "case" => Some(Self::KwCase),
+            "char" => Some(Self::KwChar),
+            "class" => Some(Self::KwClass),
+            "codatatype" => Some(Self::KwCodatatype),
+            "const" => Some(Self::KwConst),
+            "constructor" => Some(Self::KwConstructor),
+            "continue" => Some(Self::KwContinue),
+            "datatype" => Some(Self::KwDatatype),
+            "decreases" => Some(Self::KwDecreases),
+            "else" => Some(Self::KwElse),
+            "ensures" => Some(Self::KwEnsures),
+            "exists" => Some(Self::KwExists),
+            "expect" => Some(Self::KwExpect),
+            "export" => Some(Self::KwExport),
+            "extends" => Some(Self::KwExtends),
+            "false" => Some(Self::KwFalse),
+            "for" => Some(Self::KwFor),
+            "forall" => Some(Self::KwForall),
+            "fresh" => Some(Self::KwFresh),
+            "function" => Some(Self::KwFunction),
+            "ghost" => Some(Self::KwGhost),
+            "greatest" => Some(Self::KwGreatest),
+            "if" => Some(Self::KwIf),
+            "imap" => Some(Self::KwImap),
+            "import" => Some(Self::KwImport),
+            "in" => Some(Self::KwIn),
+            "include" => Some(Self::KwInclude),
+            "int" => Some(Self::KwInt),
+            "invariant" => Some(Self::KwInvariant),
+            "is" => Some(Self::KwIs),
+            "iset" => Some(Self::KwIset),
+            "iterator" => Some(Self::KwIterator),
+            "label" => Some(Self::KwLabel),
+            "least" => Some(Self::KwLeast),
+            "lemma" => Some(Self::KwLemma),
+            "map" => Some(Self::KwMap),
+            "match" => Some(Self::KwMatch),
+            "method" => Some(Self::KwMethod),
+            "modifies" => Some(Self::KwModifies),
+            "modify" => Some(Self::KwModify),
+            "module" => Some(Self::KwModule),
+            "multiset" => Some(Self::KwMultiset),
+            "nat" => Some(Self::KwNat),
+            "new" => Some(Self::KwNew),
+            "newtype" => Some(Self::KwNewtype),
+            "null" => Some(Self::KwNull),
+            "object" => Some(Self::KwObject),
+            "old" => Some(Self::KwOld),
+            "opaque" => Some(Self::KwOpaque),
+            "opened" => Some(Self::KwOpened),
+            "ORDINAL" => Some(Self::KwOrdinal),
+            "predicate" => Some(Self::KwPredicate),
+            "print" => Some(Self::KwPrint),
+            "provides" => Some(Self::KwProvides),
+            "reads" => Some(Self::KwReads),
+            "real" => Some(Self::KwReal),
+            "refines" => Some(Self::KwRefines),
+            "requires" => Some(Self::KwRequires),
+            "return" => Some(Self::KwReturn),
+            "returns" => Some(Self::KwReturns),
+            "reveal" => Some(Self::KwReveal),
+            "reveals" => Some(Self::KwReveals),
+            "seq" => Some(Self::KwSeq),
+            "set" => Some(Self::KwSet),
+            "static" => Some(Self::KwStatic),
+            "string" => Some(Self::KwString),
+            "then" => Some(Self::KwThen),
+            "this" => Some(Self::KwThis),
+            "to" => Some(Self::KwTo),
+            "trait" => Some(Self::KwTrait),
+            "true" => Some(Self::KwTrue),
+            "twostate" => Some(Self::KwTwostate),
+            "type" => Some(Self::KwType),
+            "unchanged" => Some(Self::KwUnchanged),
+            "var" => Some(Self::KwVar),
+            "while" => Some(Self::KwWhile),
+            "witness" => Some(Self::KwWitness),
+            "yield" => Some(Self::KwYield),
+            "yields" => Some(Self::KwYields),
+            _ => None,
+        }
+    }
+}
