@@ -1,0 +1,231 @@
+use bayleaf_core::{FileId, Span};
+
+/// Strongly-sorted Boogie 3.5.5 sorts targeting direct SMT-LIB2 emission without fragile erasure.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BoogieSort {
+    Bool,
+    Int,
+    Char,
+    Real,
+    BitVec(u32),
+    Box,
+    Ty,
+    LayerType,
+    Seq,
+    Set,
+    MultiSet,
+    Map,
+    Datatype,
+    Handle,
+    Ref,
+    Named(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BUnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BBinOp {
+    Equiv,
+    Implies,
+    And,
+    Or,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    RealDiv,
+    Mod,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoogieExpr {
+    BoolLit(bool),
+    IntLit(String),
+    RealLit(String),
+    Var(String),
+    App(String, Vec<Self>),
+    Unary(BUnOp, Box<Self>),
+    Binary(BBinOp, Box<Self>, Box<Self>),
+    Ite(Box<Self>, Box<Self>, Box<Self>),
+    Select(Box<Self>, Box<Self>),
+    Store(Box<Self>, Box<Self>, Box<Self>),
+    ConstArray(BoogieSort, Box<Self>),
+    Let(Vec<(String, Self)>, Box<Self>),
+    Quant {
+        is_forall: bool,
+        vars: Vec<(String, BoogieSort)>,
+        triggers: Vec<Vec<Self>>,
+        weight: Option<i32>,
+        body: Box<Self>,
+    },
+}
+
+impl BoogieExpr {
+    #[must_use]
+    pub fn var(name: impl Into<String>) -> Self {
+        Self::Var(name.into())
+    }
+
+    #[must_use]
+    pub fn int(n: i64) -> Self {
+        if n < 0 {
+            Self::Unary(
+                BUnOp::Neg,
+                Box::new(Self::IntLit(n.unsigned_abs().to_string())),
+            )
+        } else {
+            Self::IntLit(n.to_string())
+        }
+    }
+
+    #[must_use]
+    pub fn app(name: impl Into<String>, args: Vec<Self>) -> Self {
+        Self::App(name.into(), args)
+    }
+
+    #[must_use]
+    pub fn bin(op: BBinOp, left: Self, right: Self) -> Self {
+        Self::Binary(op, Box::new(left), Box::new(right))
+    }
+
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(expr: Self) -> Self {
+        Self::Unary(BUnOp::Not, Box::new(expr))
+    }
+
+    #[must_use]
+    pub fn and(left: Self, right: Self) -> Self {
+        if matches!(left, Self::BoolLit(true)) {
+            return right;
+        }
+        if matches!(right, Self::BoolLit(true)) {
+            return left;
+        }
+        Self::bin(BBinOp::And, left, right)
+    }
+
+    #[must_use]
+    pub fn or(left: Self, right: Self) -> Self {
+        if matches!(left, Self::BoolLit(false)) {
+            return right;
+        }
+        if matches!(right, Self::BoolLit(false)) {
+            return left;
+        }
+        Self::bin(BBinOp::Or, left, right)
+    }
+
+    #[must_use]
+    pub fn implies(left: Self, right: Self) -> Self {
+        if matches!(left, Self::BoolLit(true)) {
+            return right;
+        }
+        Self::bin(BBinOp::Implies, left, right)
+    }
+
+    #[must_use]
+    pub fn eq(left: Self, right: Self) -> Self {
+        Self::bin(BBinOp::Eq, left, right)
+    }
+
+    #[must_use]
+    pub fn forall(
+        vars: Vec<(String, BoogieSort)>,
+        triggers: Vec<Vec<Self>>,
+        weight: Option<i32>,
+        body: Self,
+    ) -> Self {
+        Self::Quant {
+            is_forall: true,
+            vars,
+            triggers,
+            weight,
+            body: Box::new(body),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertMeta {
+    pub id: usize,
+    pub span: Span,
+    pub related: Option<Span>,
+    pub message: String,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoogieCmd {
+    Assert(AssertMeta, BoogieExpr),
+    Assume(BoogieExpr),
+    Assign(Vec<(String, BoogieExpr)>),
+    Havoc(Vec<String>),
+    If {
+        cond: Option<BoogieExpr>,
+        then_cmds: Vec<Self>,
+        else_cmds: Vec<Self>,
+    },
+    Block(Vec<Self>),
+    LoopScope {
+        label: Option<String>,
+        body: Vec<Self>,
+    },
+    Return,
+    Break(Option<String>),
+    Continue(Option<String>),
+    Label(String, Box<Self>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoogieDecl {
+    Sort(String),
+    Const {
+        name: String,
+        sort: BoogieSort,
+        unique: bool,
+        uses: Vec<String>,
+    },
+    Function {
+        name: String,
+        params: Vec<(String, BoogieSort)>,
+        ret: BoogieSort,
+        body: Option<BoogieExpr>,
+        uses: Vec<String>,
+    },
+    Axiom {
+        expr: BoogieExpr,
+        uses: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoogieProc {
+    pub name: String,
+    pub verbose_name: String,
+    pub member_name: String,
+    pub kind: &'static str,
+    pub file_id: FileId,
+    pub is_included: bool,
+    pub span: Span,
+    pub params: Vec<(String, BoogieSort)>,
+    pub locals: Vec<(String, BoogieSort)>,
+    pub body: Vec<BoogieCmd>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct BoogieProgram {
+    pub prelude_text: String,
+    pub decls: Vec<BoogieDecl>,
+    pub procs: Vec<BoogieProc>,
+}

@@ -1,0 +1,442 @@
+use std::env;
+use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
+
+use bayleaf_core::DafnyOptions;
+
+static Z3_VERSION_CACHE: OnceLock<String> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Z3Status {
+    Unsat,
+    Sat,
+    TimedOut,
+    OutOfResource,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct Z3EvalOutput {
+    pub status: Z3Status,
+    pub failing_flags: Vec<usize>,
+    pub resource_count: u64,
+    pub error_detail: Option<String>,
+}
+
+/// Locate the Z3 executable using CLI override, environment variable, PATH, or Homebrew defaults.
+#[must_use]
+pub fn find_z3_binary(opts: &DafnyOptions) -> Option<PathBuf> {
+    if let Some(p) = &opts.solver_path
+        && p.exists()
+    {
+        return Some(p.clone());
+    }
+    if let Some(env_p) = env::var_os("BAYLEAF_Z3_PATH") {
+        let p = PathBuf::from(env_p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for candidate in [
+        "/opt/homebrew/bin/z3",
+        "/usr/local/bin/z3",
+        "/usr/bin/z3",
+        "/opt/homebrew/Cellar/dafny/4.11.0/libexec/z3/bin/z3",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if Command::new("z3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Some(PathBuf::from("z3"));
+    }
+    None
+}
+
+/// Return the Z3 version string cached once per process.
+#[must_use]
+pub fn query_z3_version(path: &Path) -> String {
+    Z3_VERSION_CACHE
+        .get_or_init(|| {
+            Command::new(path)
+                .arg("--version")
+                .output()
+                .ok()
+                .map_or_else(
+                    || "unknown".to_owned(),
+                    |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+                )
+        })
+        .clone()
+}
+
+pub struct Z3Worker {
+    path: PathBuf,
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    strict_fresh: bool,
+}
+
+impl Z3Worker {
+    /// Spawn a persistent Z3 child process speaking SMT-LIB2 over stdin/stdout pipes.
+    ///
+    /// # Errors
+    /// Returns an `std::io::Error` if spawning `z3` fails.
+    pub fn spawn(path: &Path, strict_fresh: bool) -> std::io::Result<Self> {
+        let mut child = Command::new(path)
+            .args(["-smt2", "-in"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin_pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing z3 stdin pipe"))?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing z3 stdout pipe"))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            child,
+            stdin: BufWriter::new(stdin_pipe),
+            stdout: BufReader::new(stdout_pipe),
+            strict_fresh,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn eval_vc(&mut self, smt2: &str, flag_names: &[String]) -> Z3EvalOutput {
+        if let Err(err) = self.write_and_flush(smt2, "\n(echo \"__BAYLEAF_RES__\")\n") {
+            self.respawn();
+            return Z3EvalOutput {
+                status: Z3Status::Unknown,
+                failing_flags: Vec::new(),
+                resource_count: 0,
+                error_detail: Some(format!("z3 write failed: {err}")),
+            };
+        }
+
+        let lines = self.read_until("__BAYLEAF_RES__");
+        let mut status = Z3Status::Unknown;
+        let mut error_detail = None;
+
+        for line in &lines {
+            let trimmed = line.trim();
+            match trimmed {
+                "unsat" => status = Z3Status::Unsat,
+                "sat" => status = Z3Status::Sat,
+                "unknown" => status = Z3Status::Unknown,
+                other if other.starts_with("(error") => {
+                    error_detail = Some(other.to_owned());
+                }
+                _ => {}
+            }
+        }
+
+        if status == Z3Status::Unknown
+            && error_detail.is_none()
+            && self
+                .write_and_flush(
+                    "(get-info :reason-unknown)\n",
+                    "(echo \"__BAYLEAF_REASON__\")\n",
+                )
+                .is_ok()
+        {
+            let rlines = self.read_until("__BAYLEAF_REASON__");
+            let joined = rlines.join(" ");
+            if joined.contains("timeout") {
+                status = Z3Status::TimedOut;
+            } else if joined.contains("rlimit") || joined.contains("resource") {
+                status = Z3Status::OutOfResource;
+            }
+        }
+
+        let mut failing_flags = Vec::new();
+        if status == Z3Status::Sat && !flag_names.is_empty() {
+            let query = format!(
+                "(get-value ({}))\n",
+                flag_names
+                    .iter()
+                    .map(|f| bayleaf_vc::smt2::smt_sym(f))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            if self
+                .write_and_flush(&query, "(echo \"__BAYLEAF_VALS__\")\n")
+                .is_ok()
+            {
+                let val_lines = self.read_until("__BAYLEAF_VALS__");
+                failing_flags = parse_failing_flags(&val_lines.join(" "), flag_names);
+            }
+        } else if matches!(
+            status,
+            Z3Status::Unknown | Z3Status::TimedOut | Z3Status::OutOfResource
+        ) && error_detail.is_none()
+            && flag_names.len() > 1
+            && let Some((base_smt2, _)) = smt2.rsplit_once("\n(assert ")
+        {
+            match self.eval_split_flags(base_smt2, flag_names) {
+                Ok(found) if found.is_empty() => {
+                    status = Z3Status::Unsat;
+                }
+                Ok(found) => {
+                    status = Z3Status::Sat;
+                    failing_flags = found;
+                }
+                Err(sub_status) => {
+                    status = sub_status;
+                }
+            }
+        }
+
+        let resource_count = if self
+            .write_and_flush(
+                "(get-info :all-statistics)\n",
+                "(echo \"__BAYLEAF_STATS__\")\n",
+            )
+            .is_ok()
+        {
+            let stat_lines = self.read_until("__BAYLEAF_STATS__");
+            parse_rlimit_count(&stat_lines.join(" "))
+        } else {
+            0_u64
+        };
+
+        if self.strict_fresh
+            || error_detail.is_some()
+            || self
+                .write_and_flush("(reset)\n", "(echo \"__BAYLEAF_RESET__\")\n")
+                .is_err()
+        {
+            self.respawn();
+        } else {
+            let _ = self.read_until("__BAYLEAF_RESET__");
+        }
+
+        Z3EvalOutput {
+            status,
+            failing_flags,
+            resource_count,
+            error_detail,
+        }
+    }
+
+    fn load_base(&mut self, base_smt2: &str) -> bool {
+        if self
+            .write_and_flush("(reset)\n", "(echo \"__BAYLEAF_RESET__\")\n")
+            .is_err()
+        {
+            self.respawn();
+        } else {
+            let _ = self.read_until("__BAYLEAF_RESET__");
+        }
+        if self
+            .write_and_flush(base_smt2, "\n(echo \"__BAYLEAF_BASE__\")\n")
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.read_until("__BAYLEAF_BASE__");
+        true
+    }
+
+    fn eval_split_flags(
+        &mut self,
+        base_smt2: &str,
+        flag_names: &[String],
+    ) -> Result<Vec<usize>, Z3Status> {
+        let mut base_loaded = self.load_base(base_smt2);
+        if !base_loaded {
+            return Err(Z3Status::Unknown);
+        }
+        let mut failing = Vec::new();
+        let chunk_size = if flag_names.len() > 16 { 8 } else { 4 };
+        let mut start = 0_usize;
+        while start < flag_names.len() {
+            let end = (start + chunk_size).min(flag_names.len());
+            let mut found =
+                self.eval_flag_range(base_smt2, flag_names, start, end, &mut base_loaded)?;
+            failing.append(&mut found);
+            start = end;
+        }
+        Ok(failing)
+    }
+
+    fn eval_flag_range(
+        &mut self,
+        base_smt2: &str,
+        flag_names: &[String],
+        start: usize,
+        end: usize,
+        base_loaded: &mut bool,
+    ) -> Result<Vec<usize>, Z3Status> {
+        if !*base_loaded {
+            *base_loaded = self.load_base(base_smt2);
+            if !*base_loaded {
+                return Err(Z3Status::Unknown);
+            }
+        }
+        let slice = flag_names.get(start..end).unwrap_or(&[]);
+        if slice.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cond = if slice.len() == 1 {
+            bayleaf_vc::smt2::smt_sym(&slice[0])
+        } else {
+            let parts: Vec<String> = slice.iter().map(|f| bayleaf_vc::smt2::smt_sym(f)).collect();
+            format!("(or {})", parts.join(" "))
+        };
+        let timeout_stmt = if slice.len() > 1 {
+            "(set-option :timeout 1000)\n".to_owned()
+        } else {
+            base_smt2
+                .lines()
+                .find(|l| l.starts_with("(set-option :timeout "))
+                .map_or_else(
+                    || "(set-option :timeout 5000)\n".to_owned(),
+                    |l| format!("{l}\n"),
+                )
+        };
+        let query = format!(
+            "{timeout_stmt}(push 1)\n(assert {cond})\n(check-sat)\n(echo \"__BAYLEAF_SUB__\")\n"
+        );
+        if self.write_and_flush(&query, "").is_err() {
+            return Err(Z3Status::Unknown);
+        }
+        let lines = self.read_until("__BAYLEAF_SUB__");
+        let sub_status = parse_check_sat_status(&lines);
+        if self
+            .write_and_flush("(pop 1)\n", "(echo \"__BAYLEAF_POP__\")\n")
+            .is_ok()
+        {
+            let _ = self.read_until("__BAYLEAF_POP__");
+        } else {
+            *base_loaded = false;
+        }
+
+        match sub_status {
+            Z3Status::Unsat => Ok(Vec::new()),
+            Z3Status::Sat if slice.len() == 1 => Ok(vec![start]),
+            _ if slice.len() > 1 => {
+                let mid = start + slice.len() / 2;
+                let mut left =
+                    self.eval_flag_range(base_smt2, flag_names, start, mid, base_loaded)?;
+                let mut right =
+                    self.eval_flag_range(base_smt2, flag_names, mid, end, base_loaded)?;
+                left.append(&mut right);
+                Ok(left)
+            }
+            other => {
+                // Single flag returned unknown/timeout in warmed state: retry once in fresh state.
+                *base_loaded = false;
+                if !self.load_base(base_smt2) {
+                    return Err(other);
+                }
+                let fresh_q =
+                    format!("(assert {cond})\n(check-sat)\n(echo \"__BAYLEAF_FRESH__\")\n");
+                if self.write_and_flush(&fresh_q, "").is_err() {
+                    return Err(Z3Status::Unknown);
+                }
+                let flines = self.read_until("__BAYLEAF_FRESH__");
+                let fresh_status = parse_check_sat_status(&flines);
+                match fresh_status {
+                    Z3Status::Unsat => Ok(Vec::new()),
+                    Z3Status::Sat => Ok(vec![start]),
+                    s => Err(s),
+                }
+            }
+        }
+    }
+
+    fn write_and_flush(&mut self, body: &str, sentinel: &str) -> std::io::Result<()> {
+        self.stdin.write_all(body.as_bytes())?;
+        self.stdin.write_all(sentinel.as_bytes())?;
+        self.stdin.flush()
+    }
+
+    fn read_until(&mut self, marker: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed == marker {
+                        break;
+                    }
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn respawn(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Ok(fresh) = Self::spawn(&self.path, self.strict_fresh) {
+            *self = fresh;
+        }
+    }
+}
+
+impl Drop for Z3Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn parse_check_sat_status(lines: &[String]) -> Z3Status {
+    let mut status = Z3Status::Unknown;
+    for line in lines {
+        match line.trim() {
+            "unsat" => status = Z3Status::Unsat,
+            "sat" => status = Z3Status::Sat,
+            "unknown" => status = Z3Status::Unknown,
+            _ => {}
+        }
+    }
+    status
+}
+
+fn parse_failing_flags(raw: &str, flag_names: &[String]) -> Vec<usize> {
+    let mut failing = Vec::new();
+    for (idx, flag) in flag_names.iter().enumerate() {
+        let sym = bayleaf_vc::smt2::smt_sym(flag);
+        let pat_true = format!("({sym} true)");
+        if raw.contains(&pat_true) {
+            failing.push(idx);
+        }
+    }
+    failing
+}
+
+fn parse_rlimit_count(stats: &str) -> u64 {
+    if let Some(pos) = stats.find(":rlimit-count")
+        && let Some(rest) = stats.get(pos + ":rlimit-count".len()..)
+        && let Some(tok) = rest.split_whitespace().next()
+    {
+        let clean = tok.trim_end_matches(')');
+        if let Ok(v) = clean.parse::<u64>() {
+            return v;
+        }
+    }
+    0
+}

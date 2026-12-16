@@ -7,7 +7,9 @@ name = "bayleaf-boogie"
 version = "0.1.0"
 dependencies = [
  "bayleaf-core",
+ "bayleaf-resolve",
  "bayleaf-rewrite",
+ "bayleaf-syntax",
 ]
 
 [[package]]
@@ -48,6 +50,7 @@ version = "0.1.0"
 dependencies = [
  "bayleaf-core",
  "bayleaf-resolve",
+ "bayleaf-syntax",
 ]
 
 [[package]]

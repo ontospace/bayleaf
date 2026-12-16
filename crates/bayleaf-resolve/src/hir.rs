@@ -1,0 +1,522 @@
+use bayleaf_core::{FileId, Span};
+use bayleaf_syntax::{BinOp, CompKind, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
+
+use crate::types::{DefId, LocalId, Ty};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAttribute {
+    pub name: String,
+    pub args: Vec<TypedExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParamHir {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarDeclHir {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Ty,
+    pub is_ghost: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatatypeFieldHir {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatatypeCtorHir {
+    pub name: String,
+    pub params: Vec<DatatypeFieldHir>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatatypeHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub is_codatatype: bool,
+    pub type_params: Vec<TypeParamHir>,
+    pub ctors: Vec<DatatypeCtorHir>,
+    pub methods: Vec<DefId>,
+    pub functions: Vec<DefId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubsetTypeHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub type_params: Vec<TypeParamHir>,
+    pub binder: VarDeclHir,
+    pub base: Ty,
+    pub constraint: TypedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueTypeHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub type_params: Vec<TypeParamHir>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub ty: Ty,
+    pub is_opaque: bool,
+    pub is_axiom: bool,
+    pub init: Option<TypedExpr>,
+    pub file_id: FileId,
+    pub is_included: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecClauseHir {
+    pub kind: SpecKind,
+    pub is_free: bool,
+    pub label: Option<String>,
+    pub expr: TypedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecKind {
+    Requires,
+    Ensures,
+    Invariant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FunctionHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub full_name: String,
+    pub boogie_name: String,
+    pub enclosing_datatype: Option<DefId>,
+    pub kind: FunctionKind,
+    pub is_opaque: bool,
+    pub is_axiom: bool,
+    pub verify_disabled: bool,
+    pub is_recursive: bool,
+    pub scc_id: Option<usize>,
+    pub fuel: Option<usize>,
+    pub type_params: Vec<TypeParamHir>,
+    pub this_param: Option<VarDeclHir>,
+    pub params: Vec<VarDeclHir>,
+    pub return_var: Option<VarDeclHir>,
+    pub return_ty: Ty,
+    pub requires: Vec<SpecClauseHir>,
+    pub ensures: Vec<SpecClauseHir>,
+    pub decreases: Vec<TypedDecreases>,
+    pub has_explicit_decreases: bool,
+    pub body: Option<TypedExpr>,
+    pub by_method: Option<Vec<TypedStmt>>,
+    pub file_id: FileId,
+    pub is_included: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MethodHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub full_name: String,
+    pub boogie_name: String,
+    pub enclosing_datatype: Option<DefId>,
+    pub kind: MethodKind,
+    pub is_opaque: bool,
+    pub is_axiom: bool,
+    pub verify_disabled: bool,
+    pub is_recursive: bool,
+    pub scc_id: Option<usize>,
+    pub induction_disabled: bool,
+    pub induction_vars: Vec<LocalId>,
+    pub type_params: Vec<TypeParamHir>,
+    pub this_param: Option<VarDeclHir>,
+    pub params: Vec<VarDeclHir>,
+    pub returns: Vec<VarDeclHir>,
+    pub requires: Vec<SpecClauseHir>,
+    pub ensures: Vec<SpecClauseHir>,
+    pub decreases: Vec<TypedDecreases>,
+    pub has_explicit_decreases: bool,
+    pub body: Option<Vec<TypedStmt>>,
+    pub file_id: FileId,
+    pub is_included: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedDecreases {
+    Star(Span),
+    Expr(TypedExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedExpr {
+    pub kind: TypedExprKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedExprKind {
+    BoolLit(bool),
+    IntLit(String),
+    RealLit(String),
+    CharLit(String),
+    StringLit(String),
+    Local(LocalId, String),
+    ConstRef(DefId, String),
+    This,
+    Null,
+    Tuple(Vec<TypedExpr>),
+    TupleIndex {
+        receiver: Box<TypedExpr>,
+        index: usize,
+    },
+    SeqDisplay(Vec<TypedExpr>),
+    SeqComprehension {
+        len: Box<TypedExpr>,
+        init: Box<TypedExpr>,
+    },
+    SetDisplay {
+        is_iset: bool,
+        elems: Vec<TypedExpr>,
+    },
+    MultiSetDisplay(Vec<TypedExpr>),
+    MultiSetFrom(Box<TypedExpr>),
+    MapDisplay {
+        is_imap: bool,
+        entries: Vec<(TypedExpr, TypedExpr)>,
+    },
+    SetComprehension {
+        kind: CompKind,
+        binders: Vec<VarDeclHir>,
+        range: Option<Box<TypedExpr>>,
+        term: Option<Box<TypedExpr>>,
+        map_val: Option<Box<TypedExpr>>,
+        triggers: Vec<Vec<TypedExpr>>,
+    },
+    Cardinality(Box<TypedExpr>),
+    Unary {
+        op: UnOp,
+        expr: Box<TypedExpr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<TypedExpr>,
+        right: Box<TypedExpr>,
+    },
+    ChainedRel {
+        first: Box<TypedExpr>,
+        ops: Vec<(BinOp, TypedExpr)>,
+    },
+    Cast {
+        expr: Box<TypedExpr>,
+        to: Ty,
+    },
+    IsType {
+        expr: Box<TypedExpr>,
+        target: Ty,
+    },
+    DatatypeCtor {
+        datatype: DefId,
+        ctor_idx: usize,
+        type_args: Vec<Ty>,
+        args: Vec<TypedExpr>,
+    },
+    DatatypeDiscriminator {
+        receiver: Box<TypedExpr>,
+        datatype: DefId,
+        ctor_idx: usize,
+    },
+    DatatypeDestructor {
+        receiver: Box<TypedExpr>,
+        datatype: DefId,
+        field_name: String,
+    },
+    DatatypeUpdate {
+        receiver: Box<TypedExpr>,
+        datatype: DefId,
+        updates: Vec<(String, TypedExpr)>,
+    },
+    FunctionCall {
+        func: DefId,
+        type_args: Vec<Ty>,
+        receiver: Option<Box<TypedExpr>>,
+        args: Vec<TypedExpr>,
+    },
+    Apply {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+    },
+    Index {
+        receiver: Box<TypedExpr>,
+        indices: Vec<TypedExpr>,
+    },
+    IndexUpdate {
+        receiver: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    Slice {
+        receiver: Box<TypedExpr>,
+        start: Option<Box<TypedExpr>>,
+        end: Option<Box<TypedExpr>>,
+    },
+    MapMember {
+        receiver: Box<TypedExpr>,
+        member: MapMemberKind,
+    },
+    RealFloor(Box<TypedExpr>),
+    If {
+        cond: Box<TypedExpr>,
+        then_branch: Box<TypedExpr>,
+        else_branch: Box<TypedExpr>,
+    },
+    Let {
+        is_ghost: bool,
+        vars: Vec<VarDeclHir>,
+        is_such_that: bool,
+        rhs: Vec<TypedExpr>,
+        body: Box<TypedExpr>,
+    },
+    Match {
+        scrutinee: Box<TypedExpr>,
+        cases: Vec<TypedMatchCaseExpr>,
+    },
+    Quantifier {
+        kind: QuantKind,
+        binders: Vec<VarDeclHir>,
+        range: Option<Box<TypedExpr>>,
+        body: Box<TypedExpr>,
+        triggers: Vec<Vec<TypedExpr>>,
+    },
+    Lambda {
+        params: Vec<VarDeclHir>,
+        requires: Vec<TypedExpr>,
+        body: Box<TypedExpr>,
+    },
+    Old {
+        at_label: Option<String>,
+        expr: Box<TypedExpr>,
+    },
+    Fresh {
+        at_label: Option<String>,
+        expr: Box<TypedExpr>,
+    },
+    StmtExpr {
+        stmt: Box<TypedStmt>,
+        expr: Box<TypedExpr>,
+    },
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapMemberKind {
+    Keys,
+    Values,
+    Items,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedMatchCaseExpr {
+    pub pattern: TypedPattern,
+    pub body: TypedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedPattern {
+    Wildcard(Ty, Span),
+    Var(VarDeclHir),
+    Lit(TypedExpr),
+    Ctor {
+        datatype: DefId,
+        ctor_idx: usize,
+        type_args: Vec<Ty>,
+        args: Vec<Self>,
+        ty: Ty,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<Self>,
+        ty: Ty,
+        span: Span,
+    },
+    Or {
+        left: Box<Self>,
+        right: Box<Self>,
+        ty: Ty,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedStmt {
+    pub kind: TypedStmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedAssignLhs {
+    Local(LocalId, String, Ty, Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedAssignRhs {
+    Expr(TypedExpr),
+    Havoc(Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedCalcLine {
+    pub expr: TypedExpr,
+    pub op: Option<BinOp>,
+    pub hints: Vec<Vec<TypedStmt>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedStmtKind {
+    Block(Vec<TypedStmt>),
+    VarDecl {
+        vars: Vec<VarDeclHir>,
+        init: Option<TypedVarInit>,
+    },
+    Assign {
+        lhs: Vec<TypedAssignLhs>,
+        rhs: Vec<TypedAssignRhs>,
+    },
+    AssignSuchThat {
+        lhs: Vec<TypedAssignLhs>,
+        predicate: TypedExpr,
+    },
+    MethodCall {
+        method: DefId,
+        type_args: Vec<Ty>,
+        receiver: Option<TypedExpr>,
+        args: Vec<TypedExpr>,
+        outs: Vec<TypedAssignLhs>,
+    },
+    ExprStmt(TypedExpr),
+    If {
+        cond: Option<TypedExpr>,
+        then_branch: Vec<TypedStmt>,
+        else_branch: Option<Box<TypedStmt>>,
+    },
+    IfCase {
+        cases: Vec<(TypedExpr, Vec<TypedStmt>, Span)>,
+    },
+    While {
+        cond: Option<TypedExpr>,
+        invariants: Vec<SpecClauseHir>,
+        decreases: Vec<TypedDecreases>,
+        body: Option<Vec<TypedStmt>>,
+    },
+    For {
+        var: VarDeclHir,
+        start: TypedExpr,
+        dir: ForDir,
+        end: Option<TypedExpr>,
+        invariants: Vec<SpecClauseHir>,
+        decreases: Vec<TypedDecreases>,
+        body: Option<Vec<TypedStmt>>,
+    },
+    Match {
+        scrutinee: TypedExpr,
+        cases: Vec<TypedMatchCaseStmt>,
+    },
+    Assert {
+        label: Option<String>,
+        expr: TypedExpr,
+        by_block: Option<Vec<TypedStmt>>,
+    },
+    Assume {
+        expr: TypedExpr,
+    },
+    Expect {
+        expr: TypedExpr,
+        msg: Option<TypedExpr>,
+    },
+    Reveal {
+        targets: Vec<DefId>,
+    },
+    Calc {
+        default_op: BinOp,
+        lines: Vec<TypedCalcLine>,
+    },
+    Forall {
+        binders: Vec<VarDeclHir>,
+        range: Option<TypedExpr>,
+        ensures: Vec<TypedExpr>,
+        body: Option<Vec<TypedStmt>>,
+    },
+    Return {
+        values: Vec<TypedExpr>,
+    },
+    Break {
+        label: Option<String>,
+        count: usize,
+    },
+    Continue {
+        label: Option<String>,
+    },
+    Label {
+        label: String,
+        stmt: Box<TypedStmt>,
+    },
+    Print,
+    Opaque {
+        ensures: Vec<SpecClauseHir>,
+        body: Vec<TypedStmt>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedVarInit {
+    Assign(Vec<TypedAssignRhs>),
+    SuchThat(TypedExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedMatchCaseStmt {
+    pub pattern: TypedPattern,
+    pub body: Vec<TypedStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ResolvedProgram {
+    pub datatypes: Vec<DatatypeHir>,
+    pub subsets: Vec<SubsetTypeHir>,
+    pub opaques: Vec<OpaqueTypeHir>,
+    pub consts: Vec<ConstHir>,
+    pub functions: Vec<FunctionHir>,
+    pub methods: Vec<MethodHir>,
+    pub warnings: Vec<String>,
+}

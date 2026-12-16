@@ -12,7 +12,9 @@ description = "Boogie 3.5.5 AST, DafnyPrelude.bpl, and Dafny-to-Boogie lowering 
 
 [dependencies]
 bayleaf-core.workspace = true
+bayleaf-resolve.workspace = true
 bayleaf-rewrite.workspace = true
+bayleaf-syntax.workspace = true
 
 [lints]
 workspace = true

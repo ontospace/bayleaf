@@ -1,0 +1,207 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use bayleaf_core::DafnyOptions;
+use bayleaf_vc::VerificationCondition;
+
+use crate::cache::UnsatCache;
+use crate::z3::{Z3Status, Z3Worker, find_z3_binary, query_z3_version};
+use crate::{SolverVerdict, VcSolveResult};
+
+#[derive(Debug, Clone)]
+pub struct SolveReport {
+    pub verdict: SolverVerdict,
+    pub results: Vec<VcSolveResult>,
+}
+
+/// Solve verification conditions in parallel (LPT longest-VC-first) using a warm Z3 worker pool
+/// and sound `unsat`-only disk cache.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) -> SolveReport {
+    if let Some(log_path) = &opts.solver_log {
+        let mut combined = String::new();
+        for vc in vcs {
+            combined.push_str("; --- ");
+            combined.push_str(&vc.name);
+            combined.push_str(" ---\n");
+            combined.push_str(&vc.smt2);
+            combined.push('\n');
+        }
+        let _ = write_solver_log(log_path, &combined);
+    }
+
+    if vcs.is_empty() {
+        return SolveReport {
+            verdict: SolverVerdict::Unsat,
+            results: Vec::new(),
+        };
+    }
+
+    let Some(z3_path) = find_z3_binary(opts) else {
+        let results = vcs
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| VcSolveResult {
+                vc_index: idx,
+                status: Z3Status::Unknown,
+                failing_assertions: Vec::new(),
+                duration_micros: 0,
+                resource_count: 0,
+                error_detail: Some("Z3 executable not found".to_owned()),
+            })
+            .collect();
+        return SolveReport {
+            verdict: SolverVerdict::Unknown,
+            results,
+        };
+    };
+
+    let z3_version = query_z3_version(&z3_path);
+    let cache = UnsatCache::new(&z3_version, opts);
+
+    // LPT order: longest SMT2 first so long tails start immediately.
+    let mut order: Vec<usize> = (0..vcs.len()).collect();
+    order.sort_by(|&a, &b| vcs[b].smt2.len().cmp(&vcs[a].smt2.len()));
+
+    let worker_count = choose_worker_count(opts, vcs.len());
+    let next_pos = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<VcSolveResult>>> =
+        (0..vcs.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut worker: Option<Z3Worker> = None;
+                loop {
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    let Some(&vc_idx) = order.get(pos) else {
+                        break;
+                    };
+                    let vc = &vcs[vc_idx];
+                    let started = Instant::now();
+                    let cache_key = cache.key_for(&vc.smt2);
+                    let res = if let Some(rlimit) = cache.lookup_unsat(&cache_key) {
+                        VcSolveResult {
+                            vc_index: vc_idx,
+                            status: Z3Status::Unsat,
+                            failing_assertions: Vec::new(),
+                            duration_micros: u64::try_from(started.elapsed().as_micros())
+                                .unwrap_or(u64::MAX),
+                            resource_count: rlimit,
+                            error_detail: None,
+                        }
+                    } else {
+                        if worker.is_none() {
+                            match Z3Worker::spawn(&z3_path, opts.strict_fresh_solver) {
+                                Ok(w) => worker = Some(w),
+                                Err(err) => {
+                                    let fail_res = VcSolveResult {
+                                        vc_index: vc_idx,
+                                        status: Z3Status::Unknown,
+                                        failing_assertions: Vec::new(),
+                                        duration_micros: u64::try_from(
+                                            started.elapsed().as_micros(),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                        resource_count: 0,
+                                        error_detail: Some(format!("failed to spawn z3: {err}")),
+                                    };
+                                    if let Ok(mut guard) = slots[vc_idx].lock() {
+                                        *guard = Some(fail_res);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        worker.as_mut().map_or_else(
+                            || VcSolveResult {
+                                vc_index: vc_idx,
+                                status: Z3Status::Unknown,
+                                failing_assertions: Vec::new(),
+                                duration_micros: 0,
+                                resource_count: 0,
+                                error_detail: Some("missing Z3 worker".to_owned()),
+                            },
+                            |w| {
+                                let eval = w.eval_vc(&vc.smt2, &vc.flag_names);
+                                if eval.status == Z3Status::Unsat {
+                                    cache.store_unsat(&cache_key, eval.resource_count);
+                                }
+                                VcSolveResult {
+                                    vc_index: vc_idx,
+                                    status: eval.status,
+                                    failing_assertions: eval.failing_flags,
+                                    duration_micros: u64::try_from(started.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX),
+                                    resource_count: eval.resource_count,
+                                    error_detail: eval.error_detail,
+                                }
+                            },
+                        )
+                    };
+                    if let Ok(mut guard) = slots[vc_idx].lock() {
+                        *guard = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut results = Vec::with_capacity(vcs.len());
+    let mut overall = SolverVerdict::Unsat;
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let item = slot
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| VcSolveResult {
+                vc_index: idx,
+                status: Z3Status::Unknown,
+                failing_assertions: Vec::new(),
+                duration_micros: 0,
+                resource_count: 0,
+                error_detail: Some("missing VC result".to_owned()),
+            });
+        match item.status {
+            Z3Status::Unsat => {}
+            Z3Status::Sat => overall = SolverVerdict::Sat,
+            Z3Status::TimedOut | Z3Status::OutOfResource | Z3Status::Unknown => {
+                if overall == SolverVerdict::Unsat {
+                    overall = SolverVerdict::Unknown;
+                }
+            }
+        }
+        results.push(item);
+    }
+
+    SolveReport {
+        verdict: overall,
+        results,
+    }
+}
+
+fn choose_worker_count(opts: &DafnyOptions, total_vcs: usize) -> usize {
+    let default_cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let requested = opts.cores.as_deref().map_or(default_cpus, |spec| {
+        if let Some(pct_s) = spec.strip_suffix('%')
+            && let Ok(pct) = pct_s.parse::<usize>()
+        {
+            return (default_cpus * pct / 100).max(1);
+        }
+        spec.parse::<usize>().unwrap_or(default_cpus).max(1)
+    });
+    requested.min(total_vcs).max(1)
+}
+
+fn write_solver_log(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)
+}

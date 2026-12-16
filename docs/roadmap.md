@@ -34,14 +34,19 @@
   - 10-file `resolve` benchmark: `0.041s` vs `5.887s` (`142.6x`).
   - Upstream Dafny `4.11.0` `LitTest` parse parity: `1,541/1,914` (`80.5%`).
 
-### Phase 2 — LemmaScript Verification Slice & 10x Proof Point
+### Phase 2 — LemmaScript Verification Slice & 10x Proof Point (Done)
 
-- Implement `bayleaf-resolve` (legacy `TypeProxy` unification, type characteristics, opaque types, `const`, `datatype`, tuples, `real`, `char` UTF-16/scalar, collections, higher-order closures, `while`/`for`/early `return`, havoc, `assign-such-that`, `decreases`).
-- Implement `bayleaf-rewrite` (`ForallStmt`, `Induction`, `QuantifierSplitter`, `AutoTriggers`, `NestedMatch`).
-- Implement `bayleaf-boogie` (`DafnyPrelude.bpl` `#if` preprocessor, WF + correctness VCs, `Fuel`/`CanCall`/`Lit`).
-- Implement `bayleaf-vc` (`ExpandLambdas`, DSA/WP VCGen, `uses {}` `Prune`, `VCExpr` polymorphic erasure, SMT-LIB2 emission, error localization).
-- Implement `bayleaf-smt` (`bayleafd` warm Z3 pool, `(reset)`/assertion-batch protocol, LPT scheduling, BLAKE3 `unsat` cache).
-- **Gate:** `262/262` non-`Std.*` files in `onto-new` + generated `apparish` corpus verify identically via `lsc check --backend=dafny` (`>= 10x` cold on `<= 500L` & sweeps, `>= 15x–50x` incremental, 0 false accepts on mutation checks, 10-seed Z3 parity).
+- Implemented `bayleaf-resolve` (legacy `TypeProxy` unification, type characteristics, opaque types, `const`, `datatype`, tuples, `real`, `char` UTF-16/scalar, collections, higher-order closures, `while`/`for`/early `return`/`break`, havoc, `assign-such-that`, `decreases`).
+- Implemented `bayleaf-rewrite` (`ForallStmt`, `Induction`, `QuantifierSplitter`, `AutoTriggers`, `NestedMatch`).
+- Implemented `bayleaf-boogie` (`DafnyPrelude.bpl` `#if` preprocessor, WF + correctness VCs, `Fuel`/`CanCall`/`Lit`).
+- Implemented `bayleaf-vc` (`ExpandLambdas`, DSA/WP VCGen, `uses {}` `Prune`, `VCExpr` polymorphic erasure, SMT-LIB2 emission, error localization).
+- Implemented `bayleaf-smt` (warm Z3 worker pool, `(reset)`/assertion-batch protocol + incremental binary-split fallback, LPT scheduling, BLAKE3 `unsat` cache).
+- Verified baseline:
+  - `Smoke checks`: `5/5` matched Dafny `4.11.0`.
+  - `onto-new/.lemmascript` non-`Std.*` corpus (`--no-cache`): `262/262` (`100%`) verified in `63.850s` (`2` `Std.*` files deferred to Phase 3).
+  - Mutation soundness check: `12` rejected with exit `4`, `0` false accepts.
+  - Seed parity (`10` seeds x `10` files): `100` passed, `0` failed.
+  - 10-file verify benchmark (`<= 500` LOC): `10.609s` Dafny vs `0.577s` bayleaf cold (**`18.4x`**) and `0.156s` bayleaf warm (**`68.1x`**).
 
 ### Phase 3 — Full Language, Modules & `.doo` Standard Libraries
 

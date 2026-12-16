@@ -1,6 +1,7 @@
 pub mod config;
 pub mod diagnostic;
 pub mod exit;
+pub mod hash;
 pub mod log_format;
 pub mod span;
 
@@ -13,5 +14,8 @@ pub use diagnostic::{
     format_resolve_error_summary, format_resolve_success_summary, format_verify_summary,
 };
 pub use exit::ExitValue;
-pub use log_format::{LogMemberOutcome, LogMemberResult, write_text_log};
+pub use hash::{hash_bytes, hash_hex};
+pub use log_format::{
+    LogMemberOutcome, LogMemberResult, write_csv_log, write_text_log, write_trx_log,
+};
 pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};

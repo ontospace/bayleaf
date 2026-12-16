@@ -1,0 +1,427 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
+use bayleaf_core::DafnyOptions;
+
+use crate::prune::PrunedDecls;
+use crate::wp::VcPlan;
+
+const BASE_Z3_OPTIONS: &str = "\
+(set-option :print-success false)
+(set-info :smt-lib-version 2.6)
+(set-option :produce-models true)
+(set-option :auto_config false)
+(set-option :type_check true)
+(set-option :smt.qi.eager_threshold 44)
+(set-option :smt.delay_units true)
+(set-option :model_evaluator.completion true)
+(set-option :model.completion true)
+(set-option :model.compact false)
+(set-option :smt.case_split 3)
+(set-option :smt.mbqi false)
+(set-option :model.v2 true)
+(set-option :pp.bv_literals false)
+(set-option :smt.arith.solver 2)
+";
+
+const CORE_SORTS: [&str; 10] = [
+    "DafnyBox",
+    "DafnyTy",
+    "DafnyLayer",
+    "DafnyChar",
+    "DafnySeq",
+    "DafnyMap",
+    "DafnyIMap",
+    "DafnyDt",
+    "DafnyHandle",
+    "DafnyRef",
+];
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -> String {
+    let mut out = String::with_capacity(8192);
+    out.push_str(BASE_Z3_OPTIONS);
+
+    if let Some(secs) = opts.verification_time_limit {
+        let ms = secs.saturating_mul(1000);
+        let _ = writeln!(out, "(set-option :timeout {ms})");
+    }
+    if let Some(rlimit) = opts.resource_limit {
+        let _ = writeln!(out, "(set-option :rlimit {rlimit})");
+    }
+    for sopt in &opts.solver_options {
+        if let Some((k, v)) = sopt.split_once('=') {
+            let _ = writeln!(out, "(set-option :{k} {v})");
+        } else {
+            let _ = writeln!(out, "(set-option :{sopt} true)");
+        }
+    }
+    out.push('\n');
+
+    // Emit core sorts + any reachable custom sorts.
+    let mut declared_sorts = HashSet::new();
+    for s in CORE_SORTS {
+        declared_sorts.insert(s.to_owned());
+        let _ = writeln!(out, "(declare-sort {s} 0)");
+    }
+    for decl in &pruned.decls {
+        if let BoogieDecl::Sort(name) = decl
+            && !matches!(
+                name.as_str(),
+                "Box"
+                    | "Ty"
+                    | "LayerType"
+                    | "char"
+                    | "Seq"
+                    | "Map"
+                    | "IMap"
+                    | "DatatypeType"
+                    | "HandleType"
+                    | "ref"
+            )
+            && !declared_sorts.contains(name)
+        {
+            declared_sorts.insert(name.clone());
+            let _ = writeln!(out, "(declare-sort {} 0)", smt_sym(name));
+        }
+    }
+
+    // 1. Declare uninterpreted Consts
+    let mut distinct_consts = Vec::new();
+    for decl in &pruned.decls {
+        if let BoogieDecl::Const {
+            name, sort, unique, ..
+        } = decl
+        {
+            let sym = smt_sym(name);
+            let _ = writeln!(out, "(declare-const {sym} {})", smt_sort(sort));
+            if *unique {
+                distinct_consts.push(sym);
+            }
+        }
+    }
+    if distinct_consts.len() >= 2 {
+        let _ = writeln!(out, "(assert (distinct {}))", distinct_consts.join(" "));
+    }
+
+    // 2. Declare uninterpreted Functions (before defined functions so order never breaks).
+    for decl in &pruned.decls {
+        if let BoogieDecl::Function {
+            name,
+            params,
+            ret,
+            body: None,
+            ..
+        } = decl
+        {
+            if name == "Real#FromInt" {
+                out.push_str("(define-fun |Real#FromInt| ((x Int)) Real (to_real x))\n");
+                continue;
+            }
+            if name == "Real#Floor" {
+                out.push_str("(define-fun |Real#Floor| ((r Real)) Int (to_int r))\n");
+                continue;
+            }
+            let sym = smt_sym(name);
+            let param_s: Vec<String> = params.iter().map(|(_, s)| smt_sort(s)).collect();
+            let _ = writeln!(
+                out,
+                "(declare-fun {sym} ({}) {})",
+                param_s.join(" "),
+                smt_sort(ret)
+            );
+        }
+    }
+
+    // 3. Emit defined Functions (define-fun).
+    for decl in &pruned.decls {
+        if let BoogieDecl::Function {
+            name,
+            params,
+            ret,
+            body: Some(b),
+            ..
+        } = decl
+        {
+            let sym = smt_sym(name);
+            let param_s: Vec<String> = params
+                .iter()
+                .map(|(n, s)| format!("({} {})", smt_sym(n), smt_sort(s)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "(define-fun {sym} ({}) {} {})",
+                param_s.join(" "),
+                smt_sort(ret),
+                smt_expr(b)
+            );
+        }
+    }
+
+    // 4. Emit Axioms.
+    for decl in &pruned.decls {
+        if let BoogieDecl::Axiom { expr, .. } = decl {
+            let _ = writeln!(out, "(assert {})", smt_expr(expr));
+        }
+    }
+
+    // 5. Declare DSA variables & VC reachability booleans.
+    for (vname, vsort) in &plan.dsa_vars {
+        let _ = writeln!(
+            out,
+            "(declare-const {} {})",
+            smt_sym(vname),
+            smt_sort(vsort)
+        );
+    }
+    for (bname, _) in &plan.bool_defs {
+        let _ = writeln!(out, "(declare-const {} Bool)", smt_sym(bname));
+    }
+    for (bname, bdef) in &plan.bool_defs {
+        let _ = writeln!(out, "(assert (= {} {}))", smt_sym(bname), smt_expr(bdef));
+    }
+
+    let _ = writeln!(out, "(assert {})", smt_expr(&plan.goal_formula));
+    out.push_str("(check-sat)\n");
+    out
+}
+
+#[must_use]
+pub fn smt_sym(raw: &str) -> String {
+    let bare_ok = !raw.is_empty()
+        && !raw.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && raw
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+        && !is_smt2_reserved(raw);
+    if bare_ok {
+        raw.to_owned()
+    } else {
+        let clean = raw.replace('|', "_");
+        format!("|{clean}|")
+    }
+}
+
+fn is_smt2_reserved(s: &str) -> bool {
+    matches!(
+        s,
+        "true"
+            | "false"
+            | "not"
+            | "and"
+            | "or"
+            | "xor"
+            | "ite"
+            | "let"
+            | "forall"
+            | "exists"
+            | "as"
+            | "div"
+            | "mod"
+            | "abs"
+            | "distinct"
+            | "Bool"
+            | "Int"
+            | "Real"
+            | "Array"
+            | "to_real"
+            | "to_int"
+            | "is_int"
+            | "select"
+            | "store"
+            | "const"
+            | "assert"
+            | "check-sat"
+            | "declare-fun"
+            | "declare-const"
+            | "declare-sort"
+            | "define-fun"
+            | "set-option"
+            | "set-info"
+    )
+}
+
+fn smt_sort(sort: &BoogieSort) -> String {
+    match sort {
+        BoogieSort::Bool => "Bool".to_owned(),
+        BoogieSort::Int => "Int".to_owned(),
+        BoogieSort::Char => "DafnyChar".to_owned(),
+        BoogieSort::Real => "Real".to_owned(),
+        BoogieSort::BitVec(w) => format!("(_ BitVec {w})"),
+        BoogieSort::Box => "DafnyBox".to_owned(),
+        BoogieSort::Ty => "DafnyTy".to_owned(),
+        BoogieSort::LayerType => "DafnyLayer".to_owned(),
+        BoogieSort::Seq => "DafnySeq".to_owned(),
+        BoogieSort::Set => "(Array DafnyBox Bool)".to_owned(),
+        BoogieSort::MultiSet => "(Array DafnyBox Int)".to_owned(),
+        BoogieSort::Map => "DafnyMap".to_owned(),
+        BoogieSort::Datatype => "DafnyDt".to_owned(),
+        BoogieSort::Handle => "DafnyHandle".to_owned(),
+        BoogieSort::Ref => "DafnyRef".to_owned(),
+        BoogieSort::Named(s) => {
+            if s == "(Array Box Box)" {
+                "(Array DafnyBox DafnyBox)".to_owned()
+            } else if s.starts_with('(') {
+                s.clone()
+            } else {
+                smt_sym(s)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn smt_expr(expr: &BoogieExpr) -> String {
+    match expr {
+        BoogieExpr::BoolLit(b) => b.to_string(),
+        BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => s.clone(),
+        BoogieExpr::Var(name) => smt_sym(name),
+        BoogieExpr::App(name, args) => {
+            if args.is_empty() {
+                smt_sym(name)
+            } else {
+                let rendered: Vec<String> = args.iter().map(smt_expr).collect();
+                format!("({} {})", smt_sym(name), rendered.join(" "))
+            }
+        }
+        BoogieExpr::Unary(op, inner) => match op {
+            BUnOp::Not => format!("(not {})", smt_expr(inner)),
+            BUnOp::Neg => format!("(- {})", smt_expr(inner)),
+        },
+        BoogieExpr::Binary(op, l, r) => {
+            let sym = match op {
+                BBinOp::Equiv | BBinOp::Eq => "=",
+                BBinOp::Implies => "=>",
+                BBinOp::And => "and",
+                BBinOp::Or => "or",
+                BBinOp::Neq => {
+                    return format!("(distinct {} {})", smt_expr(l), smt_expr(r));
+                }
+                BBinOp::Lt => "<",
+                BBinOp::Le => "<=",
+                BBinOp::Gt => ">",
+                BBinOp::Ge => ">=",
+                BBinOp::Add => "+",
+                BBinOp::Sub => "-",
+                BBinOp::Mul => "*",
+                BBinOp::Div => "div",
+                BBinOp::RealDiv => "/",
+                BBinOp::Mod => "mod",
+            };
+            format!("({sym} {} {})", smt_expr(l), smt_expr(r))
+        }
+        BoogieExpr::Ite(c, t, e) => {
+            format!("(ite {} {} {})", smt_expr(c), smt_expr(t), smt_expr(e))
+        }
+        BoogieExpr::Select(arr, idx) => format!("(select {} {})", smt_expr(arr), smt_expr(idx)),
+        BoogieExpr::Store(arr, idx, val) => {
+            format!(
+                "(store {} {} {})",
+                smt_expr(arr),
+                smt_expr(idx),
+                smt_expr(val)
+            )
+        }
+        BoogieExpr::ConstArray(idx_sort, val) => {
+            let val_sort = match val.as_ref() {
+                BoogieExpr::BoolLit(_) => "Bool",
+                BoogieExpr::IntLit(_) => "Int",
+                BoogieExpr::RealLit(_) => "Real",
+                _ => "DafnyBox",
+            };
+            format!(
+                "((as const (Array {} {val_sort})) {})",
+                smt_sort(idx_sort),
+                smt_expr(val)
+            )
+        }
+        BoogieExpr::Let(binds, body) => {
+            let bs: Vec<String> = binds
+                .iter()
+                .map(|(n, v)| format!("({} {})", smt_sym(n), smt_expr(v)))
+                .collect();
+            format!("(let ({}) {})", bs.join(" "), smt_expr(body))
+        }
+        BoogieExpr::Quant {
+            is_forall,
+            vars,
+            triggers,
+            weight,
+            body,
+        } => {
+            let body_s = smt_expr(body);
+            if vars.is_empty() {
+                return body_s;
+            }
+            let q = if *is_forall { "forall" } else { "exists" };
+            let bs: Vec<String> = vars
+                .iter()
+                .map(|(n, s)| format!("({} {})", smt_sym(n), smt_sort(s)))
+                .collect();
+            let valid_triggers: Vec<Vec<String>> = triggers
+                .iter()
+                .filter_map(|tg| {
+                    let terms: Vec<String> = tg
+                        .iter()
+                        .filter(|t| is_valid_smt_pattern(t))
+                        .map(smt_expr)
+                        .collect();
+                    if terms.len() == tg.len() && !terms.is_empty() {
+                        Some(terms)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut inner = body_s;
+            if !valid_triggers.is_empty() || weight.is_some() {
+                let mut ann = format!("(! {inner}");
+                if let Some(w) = weight {
+                    let _ = write!(ann, " :weight {w}");
+                }
+                for tg in valid_triggers {
+                    let _ = write!(ann, " :pattern ({})", tg.join(" "));
+                }
+                ann.push(')');
+                inner = ann;
+            }
+            format!("({q} ({}) {inner})", bs.join(" "))
+        }
+    }
+}
+
+fn is_valid_smt_pattern(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::App(_, args) => {
+            !args.is_empty() && !args.iter().any(has_forbidden_pattern_node)
+        }
+        BoogieExpr::Select(a, i) => {
+            !has_forbidden_pattern_node(a) && !has_forbidden_pattern_node(i)
+        }
+        _ => false,
+    }
+}
+
+fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::Quant { .. } | BoogieExpr::Let(_, _) => true,
+        BoogieExpr::Unary(_, e) => has_forbidden_pattern_node(e),
+        BoogieExpr::Binary(op, l, r) => {
+            matches!(
+                op,
+                BBinOp::And
+                    | BBinOp::Or
+                    | BBinOp::Implies
+                    | BBinOp::Equiv
+                    | BBinOp::Eq
+                    | BBinOp::Neq
+            ) || has_forbidden_pattern_node(l)
+                || has_forbidden_pattern_node(r)
+        }
+        BoogieExpr::App(_, args) => args.iter().any(has_forbidden_pattern_node),
+        BoogieExpr::Select(a, i) => has_forbidden_pattern_node(a) || has_forbidden_pattern_node(i),
+        _ => false,
+    }
+}

@@ -1,18 +1,630 @@
+pub mod decl_resolve;
+pub mod expr_resolve;
+pub mod hir;
+pub mod scope;
+pub mod stmt_resolve;
+pub mod types;
+pub mod unify;
+
+use std::collections::HashSet;
+
 use bayleaf_core::{DafnyOptions, Diagnostic};
 use bayleaf_syntax::LoadedUnit;
 
-#[derive(Debug, Default)]
-pub struct ResolvedProgram {
-    pub units: Vec<LoadedUnit>,
-}
+use crate::decl_resolve::{
+    PendingUnits, compute_recursion_sccs, populate_signatures, register_declarations,
+    resolve_type_synonyms_and_subsets,
+};
+pub use crate::hir::*;
+use crate::scope::ResolverCtx;
+use crate::stmt_resolve::resolve_all_bodies;
+pub use crate::types::{DefId, LocalId, Ty};
 
-/// Resolve parsed Dafny compilation units (stubbed in Phase 1; full resolution lands in Phase 2–3).
+/// Resolve parsed Dafny compilation units into a typed HIR [`ResolvedProgram`].
 ///
 /// # Errors
-/// Returns resolution diagnostics when semantic checking fails.
+/// Returns resolution or type-checking [`Diagnostic`]s when semantic checking fails.
 pub fn resolve_units(
-    units: Vec<LoadedUnit>,
-    _opts: &DafnyOptions,
+    units: &[LoadedUnit],
+    opts: &DafnyOptions,
 ) -> Result<ResolvedProgram, Vec<Diagnostic>> {
-    Ok(ResolvedProgram { units })
+    let mut ctx = ResolverCtx::new();
+    let mut pending = PendingUnits {
+        datatypes: Vec::new(),
+        newtypes: Vec::new(),
+        types: Vec::new(),
+        subsets: Vec::new(),
+        consts: Vec::new(),
+        functions: Vec::new(),
+        methods: Vec::new(),
+    };
+
+    let root_files: HashSet<bayleaf_core::FileId> = opts
+        .inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, _)| units.get(idx).map(|u| u.file_id))
+        .collect();
+
+    for (idx, unit) in units.iter().enumerate() {
+        let is_included = if opts.stdin && idx == 0 {
+            false
+        } else {
+            idx >= opts.inputs.len().max(1) && !root_files.contains(&unit.file_id)
+        };
+        register_declarations(
+            &mut ctx,
+            &unit.program.decls,
+            0,
+            unit.file_id,
+            is_included,
+            &mut pending,
+        );
+    }
+
+    resolve_type_synonyms_and_subsets(&mut ctx, &pending);
+    populate_signatures(&mut ctx, &pending);
+    resolve_all_bodies(&mut ctx, &pending);
+    compute_recursion_sccs(&mut ctx);
+    finalize_program_types(&mut ctx);
+
+    if !ctx.diagnostics.is_empty() {
+        return Err(ctx.diagnostics);
+    }
+
+    Ok(ctx.program)
+}
+
+fn finalize_program_types(ctx: &mut ResolverCtx) {
+    let unifier = &ctx.unifier;
+    for s in &mut ctx.program.subsets {
+        s.base = default_proxy(&unifier.resolve(&s.base));
+        s.binder.ty = default_proxy(&unifier.resolve(&s.binder.ty));
+        finalize_expr_types(unifier, &mut s.constraint);
+    }
+    for c in &mut ctx.program.consts {
+        c.ty = default_proxy(&unifier.resolve(&c.ty));
+        if let Some(init) = &mut c.init {
+            finalize_expr_types(unifier, init);
+        }
+    }
+    for f in &mut ctx.program.functions {
+        for p in &mut f.params {
+            p.ty = default_proxy(&unifier.resolve(&p.ty));
+        }
+        f.return_ty = default_proxy(&unifier.resolve(&f.return_ty));
+        if let Some(rv) = &mut f.return_var {
+            rv.ty = default_proxy(&unifier.resolve(&rv.ty));
+        }
+        if let Some(b) = &mut f.body {
+            finalize_expr_types(unifier, b);
+        }
+        for s in &mut f.requires {
+            finalize_expr_types(unifier, &mut s.expr);
+        }
+        for s in &mut f.ensures {
+            finalize_expr_types(unifier, &mut s.expr);
+        }
+        for d in &mut f.decreases {
+            if let TypedDecreases::Expr(e) = d {
+                finalize_expr_types(unifier, e);
+            }
+        }
+        if let Some(stmts) = &mut f.by_method {
+            for s in stmts {
+                finalize_stmt_types(unifier, s);
+            }
+        }
+    }
+    for m in &mut ctx.program.methods {
+        for p in &mut m.params {
+            p.ty = default_proxy(&unifier.resolve(&p.ty));
+        }
+        for r in &mut m.returns {
+            r.ty = default_proxy(&unifier.resolve(&r.ty));
+        }
+        for s in &mut m.requires {
+            finalize_expr_types(unifier, &mut s.expr);
+        }
+        for s in &mut m.ensures {
+            finalize_expr_types(unifier, &mut s.expr);
+        }
+        for d in &mut m.decreases {
+            if let TypedDecreases::Expr(e) = d {
+                finalize_expr_types(unifier, e);
+            }
+        }
+        if let Some(stmts) = &mut m.body {
+            for s in stmts {
+                finalize_stmt_types(unifier, s);
+            }
+        }
+    }
+}
+
+fn default_proxy(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Proxy(_) => Ty::Int,
+        Ty::Seq(t) => Ty::Seq(Box::new(default_proxy(t))),
+        Ty::Set(t) => Ty::Set(Box::new(default_proxy(t))),
+        Ty::ISet(t) => Ty::ISet(Box::new(default_proxy(t))),
+        Ty::MultiSet(t) => Ty::MultiSet(Box::new(default_proxy(t))),
+        Ty::Map(k, v) => Ty::Map(Box::new(default_proxy(k)), Box::new(default_proxy(v))),
+        Ty::IMap(k, v) => Ty::IMap(Box::new(default_proxy(k)), Box::new(default_proxy(v))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(default_proxy).collect()),
+        Ty::Datatype { id, name, args } => Ty::Datatype {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(default_proxy).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr) {
+    expr.ty = default_proxy(&unifier.resolve(&expr.ty));
+    match &mut expr.kind {
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+            for x in xs {
+                finalize_expr_types(unifier, x);
+            }
+        }
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. } => finalize_expr_types(unifier, e),
+        TypedExprKind::Binary { left, right, .. } => {
+            finalize_expr_types(unifier, left);
+            finalize_expr_types(unifier, right);
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            finalize_expr_types(unifier, first);
+            for (_, r) in ops {
+                finalize_expr_types(unifier, r);
+            }
+        }
+        TypedExprKind::SeqComprehension { len, init } => {
+            finalize_expr_types(unifier, len);
+            finalize_expr_types(unifier, init);
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                finalize_expr_types(unifier, k);
+                finalize_expr_types(unifier, v);
+            }
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            ..
+        } => {
+            for b in binders {
+                b.ty = default_proxy(&unifier.resolve(&b.ty));
+            }
+            if let Some(r) = range {
+                finalize_expr_types(unifier, r);
+            }
+            if let Some(t) = term {
+                finalize_expr_types(unifier, t);
+            }
+            if let Some(v) = map_val {
+                finalize_expr_types(unifier, v);
+            }
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            finalize_expr_types(unifier, receiver);
+            for (_, v) in updates {
+                finalize_expr_types(unifier, v);
+            }
+        }
+        TypedExprKind::FunctionCall {
+            type_args,
+            receiver,
+            args,
+            ..
+        } => {
+            for t in type_args {
+                *t = default_proxy(&unifier.resolve(t));
+            }
+            if let Some(r) = receiver {
+                finalize_expr_types(unifier, r);
+            }
+            for a in args {
+                finalize_expr_types(unifier, a);
+            }
+        }
+        TypedExprKind::Apply { callee, args } => {
+            finalize_expr_types(unifier, callee);
+            for a in args {
+                finalize_expr_types(unifier, a);
+            }
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            finalize_expr_types(unifier, receiver);
+            for i in indices {
+                finalize_expr_types(unifier, i);
+            }
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            finalize_expr_types(unifier, receiver);
+            finalize_expr_types(unifier, index);
+            finalize_expr_types(unifier, value);
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            finalize_expr_types(unifier, receiver);
+            if let Some(s) = start {
+                finalize_expr_types(unifier, s);
+            }
+            if let Some(e) = end {
+                finalize_expr_types(unifier, e);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            finalize_expr_types(unifier, cond);
+            finalize_expr_types(unifier, then_branch);
+            finalize_expr_types(unifier, else_branch);
+        }
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
+            for v in vars {
+                v.ty = default_proxy(&unifier.resolve(&v.ty));
+            }
+            for r in rhs {
+                finalize_expr_types(unifier, r);
+            }
+            finalize_expr_types(unifier, body);
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            finalize_expr_types(unifier, scrutinee);
+            for c in cases {
+                finalize_pattern_types(unifier, &mut c.pattern);
+                finalize_expr_types(unifier, &mut c.body);
+            }
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            triggers,
+            ..
+        } => {
+            for b in binders {
+                b.ty = default_proxy(&unifier.resolve(&b.ty));
+            }
+            if let Some(r) = range {
+                finalize_expr_types(unifier, r);
+            }
+            finalize_expr_types(unifier, body);
+            for tg in triggers {
+                for t in tg {
+                    finalize_expr_types(unifier, t);
+                }
+            }
+        }
+        TypedExprKind::Lambda {
+            params,
+            requires,
+            body,
+        } => {
+            for p in params {
+                p.ty = default_proxy(&unifier.resolve(&p.ty));
+            }
+            for r in requires {
+                finalize_expr_types(unifier, r);
+            }
+            finalize_expr_types(unifier, body);
+        }
+        TypedExprKind::StmtExpr { stmt, expr } => {
+            finalize_stmt_types(unifier, stmt);
+            finalize_expr_types(unifier, expr);
+        }
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(_)
+        | TypedExprKind::StringLit(_)
+        | TypedExprKind::Local(_, _)
+        | TypedExprKind::ConstRef(_, _)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Error => {}
+    }
+}
+
+fn finalize_pattern_types(unifier: &crate::unify::TypeUnifier, pat: &mut TypedPattern) {
+    match pat {
+        TypedPattern::Wildcard(t, _) => *t = default_proxy(&unifier.resolve(t)),
+        TypedPattern::Var(v) => v.ty = default_proxy(&unifier.resolve(&v.ty)),
+        TypedPattern::Lit(e) => finalize_expr_types(unifier, e),
+        TypedPattern::Ctor {
+            type_args,
+            args,
+            ty,
+            ..
+        } => {
+            *ty = default_proxy(&unifier.resolve(ty));
+            for ta in type_args {
+                *ta = default_proxy(&unifier.resolve(ta));
+            }
+            for a in args {
+                finalize_pattern_types(unifier, a);
+            }
+        }
+        TypedPattern::Tuple { elems, ty, .. } => {
+            *ty = default_proxy(&unifier.resolve(ty));
+            for e in elems {
+                finalize_pattern_types(unifier, e);
+            }
+        }
+        TypedPattern::Or {
+            left, right, ty, ..
+        } => {
+            *ty = default_proxy(&unifier.resolve(ty));
+            finalize_pattern_types(unifier, left);
+            finalize_pattern_types(unifier, right);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt) {
+    match &mut stmt.kind {
+        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
+            for s in xs {
+                finalize_stmt_types(unifier, s);
+            }
+        }
+        TypedStmtKind::VarDecl { vars, init } => {
+            for v in vars {
+                v.ty = default_proxy(&unifier.resolve(&v.ty));
+            }
+            if let Some(TypedVarInit::Assign(rs)) = init {
+                for r in rs {
+                    if let TypedAssignRhs::Expr(e) = r {
+                        finalize_expr_types(unifier, e);
+                    }
+                }
+            } else if let Some(TypedVarInit::SuchThat(e)) = init {
+                finalize_expr_types(unifier, e);
+            }
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            for TypedAssignLhs::Local(_, _, t, _) in lhs {
+                *t = default_proxy(&unifier.resolve(t));
+            }
+            for r in rhs {
+                if let TypedAssignRhs::Expr(e) = r {
+                    finalize_expr_types(unifier, e);
+                }
+            }
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            for TypedAssignLhs::Local(_, _, t, _) in lhs {
+                *t = default_proxy(&unifier.resolve(t));
+            }
+            finalize_expr_types(unifier, predicate);
+        }
+        TypedStmtKind::MethodCall {
+            type_args,
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            for t in type_args {
+                *t = default_proxy(&unifier.resolve(t));
+            }
+            if let Some(r) = receiver {
+                finalize_expr_types(unifier, r);
+            }
+            for a in args {
+                finalize_expr_types(unifier, a);
+            }
+            for TypedAssignLhs::Local(_, _, t, _) in outs {
+                *t = default_proxy(&unifier.resolve(t));
+            }
+        }
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+            finalize_expr_types(unifier, e);
+        }
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            if let Some(c) = cond {
+                finalize_expr_types(unifier, c);
+            }
+            for s in then_branch {
+                finalize_stmt_types(unifier, s);
+            }
+            if let Some(el) = else_branch {
+                finalize_stmt_types(unifier, el);
+            }
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (g, b, _) in cases {
+                finalize_expr_types(unifier, g);
+                for s in b {
+                    finalize_stmt_types(unifier, s);
+                }
+            }
+        }
+        TypedStmtKind::While {
+            cond,
+            invariants,
+            body,
+            ..
+        } => {
+            if let Some(c) = cond {
+                finalize_expr_types(unifier, c);
+            }
+            for i in invariants {
+                finalize_expr_types(unifier, &mut i.expr);
+            }
+            if let Some(b) = body {
+                for s in b {
+                    finalize_stmt_types(unifier, s);
+                }
+            }
+        }
+        TypedStmtKind::For {
+            var,
+            start,
+            end,
+            invariants,
+            body,
+            ..
+        } => {
+            var.ty = default_proxy(&unifier.resolve(&var.ty));
+            finalize_expr_types(unifier, start);
+            if let Some(e) = end {
+                finalize_expr_types(unifier, e);
+            }
+            for i in invariants {
+                finalize_expr_types(unifier, &mut i.expr);
+            }
+            if let Some(b) = body {
+                for s in b {
+                    finalize_stmt_types(unifier, s);
+                }
+            }
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            finalize_expr_types(unifier, scrutinee);
+            for c in cases {
+                finalize_pattern_types(unifier, &mut c.pattern);
+                for s in &mut c.body {
+                    finalize_stmt_types(unifier, s);
+                }
+            }
+        }
+        TypedStmtKind::Assert { expr, by_block, .. } => {
+            finalize_expr_types(unifier, expr);
+            if let Some(b) = by_block {
+                for s in b {
+                    finalize_stmt_types(unifier, s);
+                }
+            }
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            finalize_expr_types(unifier, expr);
+            if let Some(m) = msg {
+                finalize_expr_types(unifier, m);
+            }
+        }
+        TypedStmtKind::Calc { lines, .. } => {
+            for l in lines {
+                finalize_expr_types(unifier, &mut l.expr);
+                for h in &mut l.hints {
+                    for s in h {
+                        finalize_stmt_types(unifier, s);
+                    }
+                }
+            }
+        }
+        TypedStmtKind::Forall {
+            binders,
+            range,
+            ensures,
+            body,
+        } => {
+            for b in binders {
+                b.ty = default_proxy(&unifier.resolve(&b.ty));
+            }
+            if let Some(r) = range {
+                finalize_expr_types(unifier, r);
+            }
+            for e in ensures {
+                finalize_expr_types(unifier, e);
+            }
+            if let Some(b) = body {
+                for s in b {
+                    finalize_stmt_types(unifier, s);
+                }
+            }
+        }
+        TypedStmtKind::Return { values } => {
+            for v in values {
+                finalize_expr_types(unifier, v);
+            }
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => finalize_stmt_types(unifier, inner),
+        TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. }
+        | TypedStmtKind::Print => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bayleaf_core::SourceMap;
+    use bayleaf_syntax::load_program_with_includes;
+
+    use super::*;
+
+    #[test]
+    fn resolves_option_match_and_recursive_fn() {
+        let src = r"
+datatype Option<T> = None | Some(value: T)
+function UnwrapOr(x: Option<int>, d: int): int {
+  match x {
+    case None => d
+    case Some(v) => v
+  }
+}
+lemma Test(x: Option<int>)
+  ensures x.Some? ==> UnwrapOr(x, 0) == x.value
+{}
+";
+        let opts = DafnyOptions::default();
+        let mut sm = SourceMap::new();
+        let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+        assert_eq!(loaded.diagnostics, Vec::new());
+        let resolved = resolve_units(&loaded.units, &opts).expect("must resolve");
+        assert_eq!(resolved.datatypes.len(), 1);
+        assert_eq!(resolved.functions.len(), 1);
+        assert_eq!(resolved.methods.len(), 1);
+    }
+
+    #[test]
+    fn reports_unresolved_identifier() {
+        let src = "function Foo(): int { missing_var }";
+        let opts = DafnyOptions::default();
+        let mut sm = SourceMap::new();
+        let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+        let err = resolve_units(&loaded.units, &opts).expect_err("must fail");
+        assert_ne!(err, Vec::new());
+    }
 }

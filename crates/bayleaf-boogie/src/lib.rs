@@ -1,15 +1,52 @@
-use bayleaf_core::DafnyOptions;
-use bayleaf_rewrite::RewrittenProgram;
+pub mod ast;
+pub mod lower;
+pub mod prelude;
+pub mod print;
 
-#[derive(Debug, Default)]
-pub struct BoogieProgram {
-    pub unit_count: usize,
+pub use ast::{
+    AssertMeta, BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram,
+    BoogieSort,
+};
+pub use lower::translate_to_boogie;
+pub use prelude::{build_core_theory, preprocess_prelude};
+pub use print::format_boogie_program;
+
+#[cfg(test)]
+mod tests {
+    use bayleaf_core::{DafnyOptions, SourceMap};
+    use bayleaf_resolve::resolve_units;
+    use bayleaf_rewrite::rewrite_program;
+    use bayleaf_syntax::load_program_with_includes;
+
+    use super::*;
+
+    #[test]
+    fn preprocesses_prelude_in_both_unicode_modes() {
+        let u_true = preprocess_prelude(true, None);
+        let u_false = preprocess_prelude(false, None);
+        assert!(u_true.contains("55296"));
+        assert!(u_false.contains("65536"));
+        assert!(!u_false.contains("55296"));
+    }
+
+    #[test]
+    fn lowers_function_and_lemma_to_boogie() {
+        let src = r"
+function Abs(x: int): nat {
+  if x < 0 then -x else x
 }
-
-/// Lower rewritten Dafny HIR into Boogie 3.5.5 declarations (Phase 2–4).
-#[must_use]
-pub fn translate_to_boogie(program: &RewrittenProgram, _opts: &DafnyOptions) -> BoogieProgram {
-    BoogieProgram {
-        unit_count: program.unit_count,
+lemma AbsNonNeg(x: int)
+  ensures Abs(x) >= 0
+{}
+";
+        let opts = DafnyOptions::default();
+        let mut sm = SourceMap::new();
+        let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+        let resolved = resolve_units(&loaded.units, &opts).expect("resolve");
+        let rewritten = rewrite_program(&resolved, &opts).expect("rewrite");
+        let bpl = translate_to_boogie(&rewritten, &opts);
+        let text = format_boogie_program(&bpl);
+        assert!(text.contains("CheckWellformed$$_module.__default.Abs"));
+        assert!(text.contains("Impl$$_module.__default.AbsNonNeg"));
     }
 }

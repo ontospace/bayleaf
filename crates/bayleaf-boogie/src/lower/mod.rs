@@ -1,0 +1,419 @@
+pub mod decls;
+pub mod expr;
+pub mod stmt;
+
+use std::collections::{HashMap, HashSet};
+
+use bayleaf_core::{DafnyOptions, Span};
+use bayleaf_resolve::{DatatypeHir, DefId, FunctionHir, MethodHir, SubsetTypeHir, Ty};
+use bayleaf_rewrite::RewrittenProgram;
+
+use crate::ast::{
+    AssertMeta, BBinOp, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram, BoogieSort,
+};
+use crate::prelude::{build_core_theory, preprocess_prelude};
+
+pub struct LowerCtx<'a> {
+    pub prog: &'a RewrittenProgram,
+    pub opts: &'a DafnyOptions,
+    pub decls: Vec<BoogieDecl>,
+    pub procs: Vec<BoogieProc>,
+    pub datatypes_by_id: HashMap<DefId, &'a DatatypeHir>,
+    pub subsets_by_id: HashMap<DefId, &'a SubsetTypeHir>,
+    pub functions_by_id: HashMap<DefId, &'a FunctionHir>,
+    pub methods_by_id: HashMap<DefId, &'a MethodHir>,
+    pub tuple_arities: HashSet<usize>,
+    pub def_rec_scc: Option<(Option<usize>, DefId)>,
+    pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
+    next_assert_id: usize,
+    next_tmp_id: usize,
+}
+
+impl<'a> LowerCtx<'a> {
+    #[must_use]
+    pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
+        let datatypes_by_id = prog.program.datatypes.iter().map(|d| (d.id, d)).collect();
+        let subsets_by_id = prog.program.subsets.iter().map(|s| (s.id, s)).collect();
+        let functions_by_id = prog.program.functions.iter().map(|f| (f.id, f)).collect();
+        let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
+
+        Self {
+            prog,
+            opts,
+            decls: build_core_theory(opts.unicode_char),
+            procs: Vec::new(),
+            datatypes_by_id,
+            subsets_by_id,
+            functions_by_id,
+            methods_by_id,
+            tuple_arities: HashSet::new(),
+            def_rec_scc: None,
+            lit_unroll_scc: None,
+            next_assert_id: 0,
+            next_tmp_id: 0,
+        }
+    }
+
+    pub fn alloc_assert(
+        &mut self,
+        span: Span,
+        related: Option<Span>,
+        message: impl Into<String>,
+        kind: &'static str,
+    ) -> AssertMeta {
+        let id = self.next_assert_id;
+        self.next_assert_id += 1;
+        AssertMeta {
+            id,
+            span,
+            related,
+            message: message.into(),
+            kind,
+        }
+    }
+
+    pub fn fresh_var(&mut self, prefix: &str) -> String {
+        let id = self.next_tmp_id;
+        self.next_tmp_id += 1;
+        format!("{prefix}_{id}")
+    }
+
+    #[must_use]
+    #[allow(clippy::self_only_used_in_recursion)]
+    pub fn sort_of_ty(&self, ty: &Ty) -> BoogieSort {
+        match ty.unwrap_subset_base() {
+            Ty::Bool => BoogieSort::Bool,
+            Ty::Int | Ty::Nat | Ty::Ordinal => BoogieSort::Int,
+            Ty::Char => BoogieSort::Char,
+            Ty::Real => BoogieSort::Real,
+            Ty::BitVec(w) => BoogieSort::BitVec(*w),
+            Ty::Seq(_) => BoogieSort::Seq,
+            Ty::Set(_) | Ty::ISet(_) => BoogieSort::Set,
+            Ty::MultiSet(_) => BoogieSort::MultiSet,
+            Ty::Map(_, _) | Ty::IMap(_, _) => BoogieSort::Map,
+            Ty::Datatype { .. } | Ty::Tuple(_) => BoogieSort::Datatype,
+            Ty::Arrow { .. } => BoogieSort::Handle,
+            Ty::Opaque { name, .. } => BoogieSort::Named(format!("Opaque.{name}")),
+            Ty::Newtype { base, .. } => self.sort_of_ty(base),
+            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
+                BoogieSort::Ref
+            }
+            _ => BoogieSort::Box,
+        }
+    }
+
+    #[must_use]
+    pub fn box_expr(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
+        match self.sort_of_ty(ty) {
+            BoogieSort::Bool => BoogieExpr::app("Box_Bool", vec![expr]),
+            BoogieSort::Char => BoogieExpr::app("Box_Char", vec![expr]),
+            BoogieSort::Real => BoogieExpr::app("Box_Real", vec![expr]),
+            BoogieSort::Seq => BoogieExpr::app("Box_Seq", vec![expr]),
+            BoogieSort::Set => BoogieExpr::app("Box_Set", vec![expr]),
+            BoogieSort::MultiSet => BoogieExpr::app("Box_MultiSet", vec![expr]),
+            BoogieSort::Map => BoogieExpr::app("Box_Map", vec![expr]),
+            BoogieSort::Datatype => BoogieExpr::app("Box_Dt", vec![expr]),
+            BoogieSort::Handle => BoogieExpr::app("Box_Handle", vec![expr]),
+            BoogieSort::Box => expr,
+            BoogieSort::Named(n) => BoogieExpr::app(format!("Box_{n}"), vec![expr]),
+            _ => BoogieExpr::app("Box_Int", vec![expr]),
+        }
+    }
+
+    #[must_use]
+    pub fn unbox_expr(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
+        match self.sort_of_ty(ty) {
+            BoogieSort::Bool => BoogieExpr::app("Unbox_Bool", vec![expr]),
+            BoogieSort::Char => BoogieExpr::app("Unbox_Char", vec![expr]),
+            BoogieSort::Real => BoogieExpr::app("Unbox_Real", vec![expr]),
+            BoogieSort::Seq => BoogieExpr::app("Unbox_Seq", vec![expr]),
+            BoogieSort::Set => BoogieExpr::app("Unbox_Set", vec![expr]),
+            BoogieSort::MultiSet => BoogieExpr::app("Unbox_MultiSet", vec![expr]),
+            BoogieSort::Map => BoogieExpr::app("Unbox_Map", vec![expr]),
+            BoogieSort::Datatype => BoogieExpr::app("Unbox_Dt", vec![expr]),
+            BoogieSort::Handle => BoogieExpr::app("Unbox_Handle", vec![expr]),
+            BoogieSort::Box => expr,
+            BoogieSort::Named(n) => BoogieExpr::app(format!("Unbox_{n}"), vec![expr]),
+            _ => BoogieExpr::app("Unbox_Int", vec![expr]),
+        }
+    }
+
+    #[must_use]
+    pub fn lit_wrap(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
+        match self.sort_of_ty(ty) {
+            BoogieSort::Bool => BoogieExpr::app("LitBool", vec![expr]),
+            BoogieSort::Int => BoogieExpr::app("LitInt", vec![expr]),
+            BoogieSort::Char => BoogieExpr::app("LitChar", vec![expr]),
+            BoogieSort::Real => BoogieExpr::app("LitReal", vec![expr]),
+            BoogieSort::Seq => BoogieExpr::app("LitSeq", vec![expr]),
+            BoogieSort::Set => BoogieExpr::app("LitSet", vec![expr]),
+            BoogieSort::MultiSet => BoogieExpr::app("LitMultiSet", vec![expr]),
+            BoogieSort::Map => BoogieExpr::app("LitMap", vec![expr]),
+            BoogieSort::Datatype => BoogieExpr::app("LitDt", vec![expr]),
+            BoogieSort::Box => BoogieExpr::app("LitBox", vec![expr]),
+            _ => expr,
+        }
+    }
+
+    #[must_use]
+    pub fn eq_expr(&self, left: BoogieExpr, right: BoogieExpr, ty: &Ty) -> BoogieExpr {
+        match ty.unwrap_subset_base() {
+            Ty::Seq(_) => BoogieExpr::app("Seq#Equal", vec![left, right]),
+            Ty::Set(_) => BoogieExpr::app("Set#Equal", vec![left, right]),
+            Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Equal", vec![left, right]),
+            Ty::Map(_, _) => BoogieExpr::app("Map#Equal", vec![left, right]),
+            _ => BoogieExpr::eq(left, right),
+        }
+    }
+
+    #[must_use]
+    pub fn coerce_to_expected_sort(
+        &self,
+        expr: BoogieExpr,
+        actual_ty: &Ty,
+        expected_ty: &Ty,
+    ) -> BoogieExpr {
+        let actual_s = self.sort_of_ty(actual_ty);
+        let expected_s = self.sort_of_ty(expected_ty);
+        if actual_s == expected_s {
+            expr
+        } else if expected_s == BoogieSort::Box {
+            self.box_expr(expr, actual_ty)
+        } else if actual_s == BoogieSort::Box {
+            self.unbox_expr(expr, expected_ty)
+        } else {
+            expr
+        }
+    }
+
+    #[must_use]
+    pub fn type_constraint(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        self.type_constraint_at(expr, ty, 0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn type_constraint_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
+        match ty {
+            Ty::Nat => Some(BoogieExpr::bin(
+                BBinOp::Le,
+                BoogieExpr::int(0),
+                expr.clone(),
+            )),
+            Ty::Subset { id, base, .. } => {
+                let mut acc = self.type_constraint_at(expr, base, depth);
+                if let Some(sub) = self.subsets_by_id.get(id) {
+                    let p = BoogieExpr::app(
+                        format!("Subset#{}.pred", sub.boogie_name),
+                        vec![expr.clone()],
+                    );
+                    acc = Some(match acc {
+                        None => p,
+                        Some(prev) => BoogieExpr::and(prev, p),
+                    });
+                }
+                acc
+            }
+            Ty::Seq(inner) => self
+                .type_constraint_at(
+                    &self.unbox_expr(
+                        BoogieExpr::app(
+                            "Seq#Index",
+                            vec![expr.clone(), BoogieExpr::var(format!("$idx_{depth}"))],
+                        ),
+                        inner,
+                    ),
+                    inner,
+                    depth + 1,
+                )
+                .map(|elem_c| {
+                    let idx_name = format!("$idx_{depth}");
+                    let idx_v = BoogieExpr::var(&idx_name);
+                    BoogieExpr::forall(
+                        vec![(idx_name, BoogieSort::Int)],
+                        vec![vec![BoogieExpr::app(
+                            "Seq#Index",
+                            vec![expr.clone(), idx_v.clone()],
+                        )]],
+                        None,
+                        BoogieExpr::implies(
+                            BoogieExpr::and(
+                                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
+                                BoogieExpr::bin(
+                                    BBinOp::Lt,
+                                    idx_v,
+                                    BoogieExpr::app("Seq#Length", vec![expr.clone()]),
+                                ),
+                            ),
+                            elem_c,
+                        ),
+                    )
+                }),
+            Ty::Datatype { id, args, .. } => self.datatypes_by_id.get(id).map(|dt| {
+                let mut acc =
+                    BoogieExpr::app(format!("$Is_{}", dt.boogie_name), vec![expr.clone()]);
+                if depth < 4 && !args.is_empty() && dt.type_params.len() == args.len() {
+                    let mapping: Vec<(u32, Ty)> = dt
+                        .type_params
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(tp, arg)| (tp.id, arg.clone()))
+                        .collect();
+                    for ctor in &dt.ctors {
+                        let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
+                        for field in &ctor.params {
+                            let inst_ty = field.ty.substitute_params(&mapping);
+                            if inst_ty == field.ty || &inst_ty == ty {
+                                continue;
+                            }
+                            if matches!(&inst_ty, Ty::Datatype { id: fid, .. } if fid == id) {
+                                continue;
+                            }
+                            let proj = BoogieExpr::app(
+                                format!("{}.{}", dt.boogie_name, field.name),
+                                vec![expr.clone()],
+                            );
+                            let coerced = self.coerce_to_expected_sort(proj, &field.ty, &inst_ty);
+                            if let Some(fc) = self.type_constraint_at(&coerced, &inst_ty, depth + 1)
+                            {
+                                let guarded = BoogieExpr::implies(
+                                    BoogieExpr::app(&disc, vec![expr.clone()]),
+                                    fc,
+                                );
+                                acc = BoogieExpr::and(acc, guarded);
+                            }
+                        }
+                    }
+                }
+                acc
+            }),
+            Ty::Tuple(elems) if elems.len() >= 2 => {
+                let mut acc =
+                    BoogieExpr::app(format!("$Is_Tuple{}", elems.len()), vec![expr.clone()]);
+                if depth < 4 {
+                    for (i, e_ty) in elems.iter().enumerate() {
+                        let proj = BoogieExpr::app(
+                            format!("_System.Tuple{}._{i}", elems.len()),
+                            vec![expr.clone()],
+                        );
+                        let unboxed = self.unbox_expr(proj, e_ty);
+                        if let Some(ec) = self.type_constraint_at(&unboxed, e_ty, depth + 1) {
+                            acc = BoogieExpr::and(acc, ec);
+                        }
+                    }
+                }
+                Some(acc)
+            }
+            Ty::Set(elem) | Ty::ISet(elem) if depth < 4 => {
+                let bx_name = format!("$bx_{depth}");
+                let bx_v = BoogieExpr::var(&bx_name);
+                self.type_constraint_at(&self.unbox_expr(bx_v.clone(), elem), elem, depth + 1)
+                    .map(|elem_c| {
+                        let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
+                        BoogieExpr::forall(
+                            vec![(bx_name, BoogieSort::Box)],
+                            vec![vec![mem.clone()]],
+                            None,
+                            BoogieExpr::implies(mem, elem_c),
+                        )
+                    })
+            }
+            Ty::MultiSet(elem) if depth < 4 => {
+                let bx_name = format!("$bx_{depth}");
+                let bx_v = BoogieExpr::var(&bx_name);
+                self.type_constraint_at(&self.unbox_expr(bx_v.clone(), elem), elem, depth + 1)
+                    .map(|elem_c| {
+                        let cnt = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
+                        BoogieExpr::forall(
+                            vec![(bx_name, BoogieSort::Box)],
+                            vec![vec![cnt.clone()]],
+                            None,
+                            BoogieExpr::implies(
+                                BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), cnt),
+                                elem_c,
+                            ),
+                        )
+                    })
+            }
+            Ty::Map(k, v) | Ty::IMap(k, v) if depth < 4 => {
+                let bx_name = format!("$bx_{depth}");
+                let bx_v = BoogieExpr::var(&bx_name);
+                let dom_mem = BoogieExpr::Select(
+                    Box::new(BoogieExpr::app("Map#Domain", vec![expr.clone()])),
+                    Box::new(bx_v.clone()),
+                );
+                let val_sel = BoogieExpr::Select(
+                    Box::new(BoogieExpr::app("Map#Elements", vec![expr.clone()])),
+                    Box::new(bx_v.clone()),
+                );
+                let kc = self.type_constraint_at(&self.unbox_expr(bx_v, k), k, depth + 1);
+                let vc =
+                    self.type_constraint_at(&self.unbox_expr(val_sel.clone(), v), v, depth + 1);
+                let conj = match (kc, vc) {
+                    (Some(a), Some(b)) => Some(BoogieExpr::and(a, b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                conj.map(|c| {
+                    BoogieExpr::forall(
+                        vec![(bx_name, BoogieSort::Box)],
+                        vec![vec![val_sel], vec![dom_mem.clone()]],
+                        None,
+                        BoogieExpr::implies(dom_mem, c),
+                    )
+                })
+            }
+            Ty::Arrow { params, ret, .. } if depth < 4 && params.len() <= 6 => {
+                let mut qvars = Vec::with_capacity(params.len());
+                let mut call_args = vec![expr.clone()];
+                let mut param_guards = Vec::new();
+                for (i, p_ty) in params.iter().enumerate() {
+                    let pname = format!("$ap_{depth}_{i}");
+                    let pv = BoogieExpr::var(&pname);
+                    if let Some(pc) =
+                        self.type_constraint_at(&self.unbox_expr(pv.clone(), p_ty), p_ty, depth + 1)
+                    {
+                        param_guards.push(pc);
+                    }
+                    qvars.push((pname, BoogieSort::Box));
+                    call_args.push(pv);
+                }
+                let app = BoogieExpr::app(format!("Apply#{}", params.len()), call_args);
+                let unboxed_ret = self.unbox_expr(app.clone(), ret);
+                self.type_constraint_at(&unboxed_ret, ret, depth + 1)
+                    .map(|rc| {
+                        let body =
+                            if let Some(pg) = param_guards.into_iter().reduce(BoogieExpr::and) {
+                                BoogieExpr::implies(pg, rc)
+                            } else {
+                                rc
+                            };
+                        if qvars.is_empty() {
+                            body
+                        } else {
+                            BoogieExpr::forall(qvars, vec![vec![app]], None, body)
+                        }
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn ensure_tuple_arity(&mut self, arity: usize) {
+        if arity >= 2 {
+            self.tuple_arities.insert(arity);
+        }
+    }
+}
+
+/// Lower a rewritten Dafny HIR program into a Boogie 3.5.5 [`BoogieProgram`].
+#[must_use]
+pub fn translate_to_boogie(program: &RewrittenProgram, opts: &DafnyOptions) -> BoogieProgram {
+    let mut ctx = LowerCtx::new(program, opts);
+    decls::lower_all_declarations(&mut ctx);
+    let prelude_text = preprocess_prelude(opts.unicode_char, opts.prelude.as_deref());
+    BoogieProgram {
+        prelude_text,
+        decls: ctx.decls,
+        procs: ctx.procs,
+    }
+}

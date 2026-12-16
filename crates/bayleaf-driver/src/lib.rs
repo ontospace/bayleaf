@@ -1,13 +1,17 @@
+use std::fs;
 use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
-use bayleaf_boogie::translate_to_boogie;
+use bayleaf_boogie::{format_boogie_program, translate_to_boogie};
 use bayleaf_core::{
-    Command, DafnyOptions, ExitValue, SourceMap, format_parse_error_summary,
-    format_resolve_success_summary, parse_cli_args,
+    Command, DafnyOptions, Diagnostic, ExitValue, LogFormatKind, LogMemberOutcome, LogMemberResult,
+    SourceFile, SourceMap, format_parse_error_summary, format_resolve_error_summary,
+    format_resolve_success_summary, format_verify_summary, parse_cli_args, write_csv_log,
+    write_text_log, write_trx_log,
 };
 use bayleaf_resolve::resolve_units;
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{SolverVerdict, solve_vcs};
+use bayleaf_smt::{SolverVerdict, Z3Status, solve_vcs_detailed};
 use bayleaf_syntax::load_program_with_includes;
 use bayleaf_vc::generate_vcs;
 
@@ -50,6 +54,15 @@ where
         }
     };
 
+    run_with_options(&opts, None, &mut stdout)
+}
+
+/// Run the pipeline using pre-parsed options and optional in-memory stdin buffer (useful for tests).
+pub fn run_with_options(
+    opts: &DafnyOptions,
+    stdin_override: Option<String>,
+    stdout: &mut impl io::Write,
+) -> ExitValue {
     match opts.command {
         Command::Version => {
             let _ = writeln!(stdout, "{DAFNY_COMPAT_VERSION}");
@@ -59,22 +72,28 @@ where
             let _ = stdout.write_all(HELP_TEXT.as_bytes());
             ExitValue::Success
         }
-        Command::Resolve | Command::Verify => run_resolve_or_verify(&opts, &mut stdout),
+        Command::Resolve | Command::Verify => run_resolve_or_verify(opts, stdin_override, stdout),
         other => {
             let _ = writeln!(
                 stdout,
-                "bayleaf: command '{other:?}' is not yet implemented in Phase 1."
+                "bayleaf: command '{other:?}' is not yet implemented in Phase 2."
             );
             ExitValue::DafnyError
         }
     }
 }
 
-fn run_resolve_or_verify(opts: &DafnyOptions, stdout: &mut impl io::Write) -> ExitValue {
-    if opts.command == Command::Verify {
-        for w in &opts.cli_warnings {
-            let _ = writeln!(stdout, "{w}");
-        }
+#[allow(clippy::too_many_lines)]
+fn run_resolve_or_verify(
+    opts: &DafnyOptions,
+    stdin_override: Option<String>,
+    stdout: &mut impl io::Write,
+) -> ExitValue {
+    if opts.command == Command::Verify
+        && let Err(cli_err) = opts.validate()
+    {
+        let _ = stdout.write_all(cli_err.message.as_bytes());
+        return cli_err.exit;
     }
 
     if opts.standard_libraries && !opts.unicode_char {
@@ -85,12 +104,14 @@ fn run_resolve_or_verify(opts: &DafnyOptions, stdout: &mut impl io::Write) -> Ex
         return ExitValue::DafnyError;
     }
 
-    if opts.inputs.is_empty() && !opts.stdin {
+    if opts.inputs.is_empty() && !opts.stdin && stdin_override.is_none() {
         let _ = writeln!(stdout, "CLI: Error: No input files were specified.");
         return ExitValue::PreprocessingError;
     }
 
-    let stdin_text = if opts.stdin {
+    let stdin_text = if let Some(s) = stdin_override {
+        Some(s)
+    } else if opts.stdin {
         let mut buf = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut buf) {
             let _ = writeln!(stdout, "Error reading stdin: {err}");
@@ -103,6 +124,10 @@ fn run_resolve_or_verify(opts: &DafnyOptions, stdout: &mut impl io::Write) -> Ex
 
     let mut sources = SourceMap::new();
     let loaded = load_program_with_includes(&mut sources, &opts.inputs, stdin_text, opts);
+    let primary_basename = sources
+        .files()
+        .first()
+        .map_or_else(|| "<input>".to_owned(), SourceFile::basename);
 
     if !loaded.diagnostics.is_empty() {
         for diag in &loaded.diagnostics {
@@ -110,23 +135,13 @@ fn run_resolve_or_verify(opts: &DafnyOptions, stdout: &mut impl io::Write) -> Ex
                 diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
             let _ = stdout.write_all(rendered.as_bytes());
         }
-        let primary_basename = sources
-            .files()
-            .first()
-            .map_or_else(|| "<input>".to_owned(), bayleaf_core::SourceFile::basename);
         let _ = stdout.write_all(
             format_parse_error_summary(loaded.diagnostics.len(), &primary_basename).as_bytes(),
         );
         return ExitValue::DafnyError;
     }
 
-    if opts.command == Command::Resolve {
-        let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
-        return ExitValue::Success;
-    }
-
-    // Command::Verify: run stubbed downstream pipeline and fail closed until Phase 2 lands.
-    let resolved = match resolve_units(loaded.units, opts) {
+    let resolved = match resolve_units(&loaded.units, opts) {
         Ok(r) => r,
         Err(diags) => {
             for diag in &diags {
@@ -134,9 +149,17 @@ fn run_resolve_or_verify(opts: &DafnyOptions, stdout: &mut impl io::Write) -> Ex
                     diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
                 let _ = stdout.write_all(rendered.as_bytes());
             }
+            let _ = stdout
+                .write_all(format_resolve_error_summary(diags.len(), &primary_basename).as_bytes());
             return ExitValue::DafnyError;
         }
     };
+
+    if opts.command == Command::Resolve {
+        let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
+        return ExitValue::Success;
+    }
+
     let rewritten = match rewrite_program(&resolved, opts) {
         Ok(r) => r,
         Err(diags) => {
@@ -148,14 +171,454 @@ fn run_resolve_or_verify(opts: &DafnyOptions, stdout: &mut impl io::Write) -> Ex
             return ExitValue::DafnyError;
         }
     };
+
     let boogie = translate_to_boogie(&rewritten, opts);
-    let vcs = generate_vcs(&boogie);
-    let verdict = solve_vcs(&vcs, opts);
-    if verdict == SolverVerdict::Unimplemented {
-        let _ = writeln!(
-            stdout,
-            "bayleaf: verification lowering (`verify`) is not yet implemented (Phase 2); `resolve` succeeded."
-        );
+    if let Some(bprint_path) = &opts.bprint {
+        let _ = write_text_file(bprint_path, &format_boogie_program(&boogie));
     }
-    ExitValue::DafnyError
+
+    let vcs = generate_vcs(&boogie, opts, &sources);
+    let report = solve_vcs_detailed(&vcs, opts);
+    let _ = SolverVerdict::Unsat;
+
+    let mut verified_count = 0_usize;
+    let mut error_count = 0_usize;
+    let mut log_members = Vec::with_capacity(vcs.len());
+
+    for (vc, res) in vcs.iter().zip(report.results.iter()) {
+        let assertions_desc: Vec<String> = vc
+            .assertions
+            .iter()
+            .map(|a| {
+                sources.get(a.span.file).map_or_else(
+                    || a.message.clone(),
+                    |f| {
+                        let lc = f.line_col(a.span.start);
+                        format!(
+                            "{}({},{}): {}",
+                            f.basename(),
+                            lc.line,
+                            lc.col_one_based,
+                            a.message
+                        )
+                    },
+                )
+            })
+            .collect();
+
+        let outcome = match res.status {
+            Z3Status::Unsat => {
+                verified_count += 1;
+                LogMemberOutcome::Correct
+            }
+            Z3Status::Sat => {
+                let indices: Vec<usize> = if res.failing_assertions.is_empty() {
+                    (0..vc.assertions.len().min(1)).collect()
+                } else {
+                    res.failing_assertions.clone()
+                };
+                for idx in indices {
+                    if let Some(meta) = vc.assertions.get(idx) {
+                        error_count += 1;
+                        let mut diag = Diagnostic::error(meta.span, meta.message.clone());
+                        if let Some(rel) = meta.related {
+                            diag = diag.with_related(rel, "related location");
+                        }
+                        let rendered = diag.render(
+                            &sources,
+                            opts.use_basename_for_filename,
+                            opts.show_snippets,
+                        );
+                        let _ = stdout.write_all(rendered.as_bytes());
+                    }
+                }
+                if error_count == 0 {
+                    error_count += 1;
+                    let diag = Diagnostic::error(vc.span, "verification failed");
+                    let _ = stdout.write_all(
+                        diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets)
+                            .as_bytes(),
+                    );
+                }
+                LogMemberOutcome::Errors
+            }
+            Z3Status::TimedOut => {
+                error_count += 1;
+                let diag = Diagnostic::error(vc.span, "Verification timed out");
+                let _ = stdout.write_all(
+                    diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets)
+                        .as_bytes(),
+                );
+                LogMemberOutcome::TimedOut
+            }
+            Z3Status::OutOfResource => {
+                error_count += 1;
+                let diag = Diagnostic::error(vc.span, "Verification out of resource");
+                let _ = stdout.write_all(
+                    diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets)
+                        .as_bytes(),
+                );
+                LogMemberOutcome::OutOfResource
+            }
+            Z3Status::Unknown => {
+                error_count += 1;
+                let msg = res
+                    .error_detail
+                    .clone()
+                    .unwrap_or_else(|| "Verification inconclusive".to_owned());
+                let diag = Diagnostic::error(vc.span, msg);
+                let _ = stdout.write_all(
+                    diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets)
+                        .as_bytes(),
+                );
+                LogMemberOutcome::Inconclusive
+            }
+        };
+
+        log_members.push(LogMemberResult {
+            name: vc.member_name.clone(),
+            kind: vc.kind.to_owned(),
+            outcome,
+            duration_micros: res.duration_micros,
+            resource_count: res.resource_count,
+            assertions: assertions_desc,
+        });
+    }
+
+    for spec in &opts.log_format {
+        let default_ext = match spec.kind {
+            LogFormatKind::Text => "txt",
+            LogFormatKind::Csv => "csv",
+            LogFormatKind::Trx => "trx",
+        };
+        let path = spec
+            .log_file_name
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(format!("{primary_basename}.{default_ext}")));
+        let _ = match spec.kind {
+            LogFormatKind::Text => write_text_log(&path, &log_members),
+            LogFormatKind::Csv => write_csv_log(&path, &log_members),
+            LogFormatKind::Trx => write_trx_log(&path, &log_members),
+        };
+    }
+
+    let _ = stdout.write_all(format_verify_summary(verified_count, error_count).as_bytes());
+    if error_count == 0 {
+        ExitValue::Success
+    } else {
+        ExitValue::VerificationError
+    }
+}
+
+fn write_text_file(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
+        let mut args = vec!["verify", "--no-cache", "--stdin"];
+        args.extend_from_slice(extra_flags);
+        let opts = parse_cli_args(args).expect("parse opts");
+        let mut out = Vec::new();
+        let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+        (exit, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[test]
+    fn verifies_valid_and_rejects_invalid_arithmetic() {
+        let valid = r"
+function Abs(x: int): nat {
+  if x < 0 then -x else x
+}
+lemma AbsNonNeg(x: int)
+  ensures Abs(x) >= 0
+{}
+";
+        let (exit, out) = verify_src(valid, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+
+        let invalid = r"
+function BadAbs(x: int): nat {
+  x
+}
+";
+        let (bad_exit, bad_out) = verify_src(invalid, &[]);
+        assert_eq!(bad_exit, ExitValue::VerificationError, "out={bad_out}");
+    }
+
+    #[test]
+    fn verifies_recursive_string_trim_and_nat_to_string() {
+        let src = r#"
+predicate IsJSWhitespace(c: char) {
+  c == ' ' || c == '\t' || c == '\n'
+}
+function StringTrimLeft(s: string): string
+  ensures |StringTrimLeft(s)| <= |s|
+  decreases |s|
+{
+  if |s| == 0 then ""
+  else if IsJSWhitespace(s[0]) then StringTrimLeft(s[1..])
+  else s
+}
+function NatToString(n: nat): string
+  decreases n
+{
+  var digit := ('0' as int + n % 10) as char;
+  if n < 10 then [digit]
+  else NatToString(n / 10) + [digit]
+}
+"#;
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_datatypes_match_loops_calc_and_collections() {
+        let src = r#"
+datatype Option<T> = None | Some(value: T)
+
+function GetOr(o: Option<int>, d: int): int {
+  match o {
+    case None => d
+    case Some(v) => v
+  }
+}
+
+method SumTo(n: nat) returns (s: nat)
+  ensures s >= n
+{
+  s := 0;
+  var i := 0;
+  while i < n
+    invariant 0 <= i <= n
+    invariant s >= i
+    decreases n - i
+  {
+    s := s + 1;
+    i := i + 1;
+  }
+}
+
+lemma CalcAndSets(a: set<int>, b: set<int>, x: int)
+  requires x in a
+  ensures x in (a + b)
+{
+  calc {
+    x in a;
+    ==> x in (a + b);
+  }
+}
+
+method ForAndMap() {
+  var m := map[1 := "a", 2 := "b"];
+  assert 1 in m;
+  assert m[1] == "a";
+  for i := 0 to 5
+    invariant 0 <= i <= 5
+  {}
+}
+"#;
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn detects_broken_loop_invariant_and_oob_seq() {
+        let bad_inv = r"
+method M(n: nat) {
+  var i := 0;
+  while i < n
+    invariant i < n
+    decreases n - i
+  {
+    i := i + 1;
+  }
+}
+";
+        let (exit1, out1) = verify_src(bad_inv, &[]);
+        assert_eq!(exit1, ExitValue::VerificationError, "out1={out1}");
+
+        let bad_seq = r"
+function Head(s: seq<int>): int {
+  s[0]
+}
+";
+        let (exit2, out2) = verify_src(bad_seq, &[]);
+        assert_eq!(exit2, ExitValue::VerificationError, "out2={out2}");
+    }
+
+    #[test]
+    fn distinguishes_utf16_vs_unicode_scalar_strings() {
+        let src = r#"
+lemma EmojiLen()
+  ensures |"😀"| == 2
+{}
+"#;
+        let (utf16_exit, out1) = verify_src(src, &["--unicode-char:false", "--allow-deprecation"]);
+        assert_eq!(utf16_exit, ExitValue::Success, "out1={out1}");
+
+        let (scalar_exit, out2) = verify_src(src, &["--unicode-char:true"]);
+        assert_eq!(scalar_exit, ExitValue::VerificationError, "out2={out2}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn verifies_phase2_literals_lambdas_poly_and_seqs() {
+        let src = r"
+datatype Option<T> = None | Some(value: T)
+datatype Pair = Pair(a: int, b: int)
+
+function {:axiom} OrElse<T>(opt: Option<T>, fallback: T): T
+
+function PickPair(opt: Option<seq<Pair>>): seq<Pair>
+{
+  OrElse(opt, [])
+}
+
+function StringFromCharCode(n: int): string
+  requires 0 <= n < 0xD800
+  ensures |StringFromCharCode(n)| == 1
+  ensures (StringFromCharCode(n)[0] as int) == n
+{
+  [n as char]
+}
+
+lemma ThousandLiteral()
+  ensures 1_000 + 24 == 1024
+{}
+
+function MakePair(xs: seq<int>, k: int, offset: int): Pair
+  requires 0 <= offset < |xs|
+{
+  Pair(xs[offset], k)
+}
+
+method LambdaCaptureSeqAndDt(xs: seq<int>, p: Pair) returns (res: int -> Pair)
+  requires |xs| > 0
+  ensures res(0).a == xs[0]
+{
+  var k := p.b;
+  return (x: int) => MakePair(xs, k + x, 0);
+}
+
+method SeqContainsAppendTakeDrop(xs: seq<int>, v: int)
+  requires |xs| >= 2
+{
+  var a := xs + [v];
+  assert v in a;
+  var head := xs[..1];
+  assert xs[0] in head;
+  var tail := xs[1..];
+  assert xs[1] in tail;
+  assert xs[0..|xs|] == xs;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_phase2_arith_triggers_and_loop_break() {
+        let src = r"
+function JSRem(a: int, b: int): int
+  requires b != 0
+{
+  var r := (if a < 0 then -a else a) % (if b < 0 then -b else b);
+  if a < 0 then -r else r
+}
+
+lemma JSRemArrowUp(count: int)
+  requires count > 0
+  ensures JSRem((count - 1) + count + (-1), count) == (if count > 1 then count - 2 else 0)
+{}
+
+function NatToString(n: nat): string
+  decreases n
+{
+  var digit := ('0' as int + n % 10) as char;
+  if n < 10 then [digit]
+  else NatToString(n / 10) + [digit]
+}
+
+function PadTwo(n: nat): string {
+  var s := NatToString(n);
+  if |s| < 2 then ['0'] + s else s
+}
+
+lemma PadTwoChecks()
+  ensures PadTwo(42) == ['4', '2']
+{}
+
+function IsSpace(c: char): bool { c == ' ' }
+
+function LeadingSpaces(s: string): nat
+  decreases |s|
+{
+  if |s| == 0 || !IsSpace(s[0]) then 0 else 1 + LeadingSpaces(s[1..])
+}
+
+lemma LeadingSpacesEnsures(s: string)
+  ensures 0 <= LeadingSpaces(s) <= |s|
+  ensures forall k: int :: 0 <= k < LeadingSpaces(s) ==> IsSpace(s[k])
+{}
+
+method OffsetSuffixAndBreak(word: string, suffix: string) returns (cut: int)
+  ensures 0 <= cut <= |word|
+{
+  var ok := |suffix| <= |word|;
+  if ok {
+    var start := |word| - |suffix|;
+    var k := 0;
+    while k < |suffix|
+      invariant 0 <= k <= |suffix|
+      invariant forall j: int :: 0 <= j < k ==> word[start + j] == suffix[j]
+    {
+      if word[start + k] != suffix[k] {
+        break;
+      }
+      k := k + 1;
+    }
+    if k == |suffix| {
+      assert forall m: int :: 0 <= m < |suffix| ==> word[(|word| - |suffix|) + m] == suffix[m];
+    }
+  }
+  cut := |word|;
+  var i := 0;
+  while i < |word|
+    invariant 0 <= i <= |word|
+  {
+    if word[i] == ',' {
+      cut := i;
+      break;
+    }
+    i := i + 1;
+  }
+  var slice := word[0..cut];
+  assert |slice| == cut;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn rejects_circular_function_postcondition_self_call() {
+        let bad = r"
+function BadPost(x: int): int
+  ensures BadPost(x) > x
+{
+  x
+}
+";
+        let (exit, out) = verify_src(bad, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
 }

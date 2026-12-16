@@ -94,6 +94,9 @@ pub struct DafnyOptions {
     pub no_cache: bool,
     pub strict_fresh_solver: bool,
     pub fast_smt: bool,
+    pub disable_nonlinear_arithmetic: bool,
+    pub manual_lemma_induction: bool,
+    pub extract_counterexample: bool,
     pub translate_target: Option<String>,
     pub inputs: Vec<PathBuf>,
     pub cli_warnings: Vec<String>,
@@ -135,6 +138,9 @@ impl Default for DafnyOptions {
             no_cache: false,
             strict_fresh_solver: false,
             fast_smt: false,
+            disable_nonlinear_arithmetic: false,
+            manual_lemma_induction: false,
+            extract_counterexample: false,
             translate_target: None,
             inputs: Vec::new(),
             cli_warnings: Vec::new(),
@@ -361,15 +367,20 @@ where
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
                     opts.libraries.push(PathBuf::from(v));
                 }
+                "disable-nonlinear-arithmetic" => {
+                    opts.disable_nonlinear_arithmetic =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "manual-lemma-induction" => {
+                    opts.manual_lemma_induction =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "extract-counterexample" => {
+                    opts.extract_counterexample =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
                 // Recognized informational / compatibility flags accepted without error.
-                "progress"
-                | "log-level"
-                | "log-location"
-                | "boogie-filter"
-                | "extract-counterexample"
-                | "disable-nonlinear-arithmetic"
-                | "manual-lemma-induction"
-                | "target" => {
+                "progress" | "log-level" | "log-location" | "boogie-filter" | "target" => {
                     if inline_val.is_some()
                         || raw.get(idx + 1).is_some_and(|next| !next.starts_with('-'))
                     {
@@ -474,6 +485,9 @@ fn normalize_flag_name(raw: &str) -> String {
         "solverOption" => "solver-option".to_owned(),
         "useBaseNameForFileName" => "use-basename-for-filename".to_owned(),
         "showSnippets" => "show-snippets".to_owned(),
+        "disableNonlinearArithmetic" => "disable-nonlinear-arithmetic".to_owned(),
+        "manualLemmaInduction" => "manual-lemma-induction".to_owned(),
+        "extractCounterexample" => "extract-counterexample".to_owned(),
         other => other.to_owned(),
     }
 }

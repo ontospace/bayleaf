@@ -13,6 +13,7 @@ description = "Post-resolution AST/HIR rewriters (ForallStmt, induction, trigger
 [dependencies]
 bayleaf-core.workspace = true
 bayleaf-resolve.workspace = true
+bayleaf-syntax.workspace = true
 
 [lints]
 workspace = true
