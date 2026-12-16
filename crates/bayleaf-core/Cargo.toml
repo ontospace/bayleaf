@@ -1,0 +1,14 @@
+[package]
+name = "bayleaf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Core spans, diagnostics, exit codes, CLI configuration, and log formatting for bayleaf."
+
+[lints]
+workspace = true

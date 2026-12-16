@@ -1,0 +1,647 @@
+use std::path::PathBuf;
+
+use crate::exit::ExitValue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Version,
+    Help,
+    Resolve,
+    Verify,
+    Build,
+    Run,
+    Translate,
+    Format,
+    Audit,
+    MeasureComplexity,
+    Server,
+    Test,
+    Doc,
+    GenerateTests,
+    FindDeadCode,
+    MergeCoverageReports,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionSyntax {
+    V3,
+    V4,
+    Migration3To4,
+    ExperimentalDefaultGhost,
+    ExperimentalDefaultCompiled,
+    ExperimentalPredicateAlwaysGhost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantifierSyntax {
+    Version3,
+    Version4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralTraits {
+    Legacy,
+    Datatype,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormatKind {
+    Text,
+    Csv,
+    Trx,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFormatSpec {
+    pub kind: LogFormatKind,
+    pub log_file_name: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DafnyOptions {
+    pub command: Command,
+    pub unicode_char: bool,
+    pub unicode_char_explicit_false: bool,
+    pub allow_warnings: bool,
+    pub allow_deprecation: bool,
+    pub standard_libraries: bool,
+    pub function_syntax: FunctionSyntax,
+    pub quantifier_syntax: QuantifierSyntax,
+    pub type_system_refresh: bool,
+    pub general_traits: GeneralTraits,
+    pub general_newtypes: bool,
+    pub verification_time_limit: Option<u64>,
+    pub resource_limit: Option<u64>,
+    pub cores: Option<String>,
+    pub verify_included_files: bool,
+    pub dont_verify_dependencies: bool,
+    pub filter_symbol: Vec<String>,
+    pub filter_position: Vec<String>,
+    pub isolate_assertions: bool,
+    pub log_format: Vec<LogFormatSpec>,
+    pub solver_path: Option<PathBuf>,
+    pub solver_log: Option<PathBuf>,
+    pub solver_options: Vec<String>,
+    pub boogie_options: Vec<String>,
+    pub bprint: Option<PathBuf>,
+    pub prelude: Option<PathBuf>,
+    pub libraries: Vec<PathBuf>,
+    pub use_basename_for_filename: bool,
+    pub show_snippets: bool,
+    pub stdin: bool,
+    pub no_cache: bool,
+    pub strict_fresh_solver: bool,
+    pub fast_smt: bool,
+    pub translate_target: Option<String>,
+    pub inputs: Vec<PathBuf>,
+    pub cli_warnings: Vec<String>,
+}
+
+impl Default for DafnyOptions {
+    fn default() -> Self {
+        Self {
+            command: Command::Verify,
+            unicode_char: true,
+            unicode_char_explicit_false: false,
+            allow_warnings: false,
+            allow_deprecation: false,
+            standard_libraries: false,
+            function_syntax: FunctionSyntax::V4,
+            quantifier_syntax: QuantifierSyntax::Version4,
+            type_system_refresh: false,
+            general_traits: GeneralTraits::Legacy,
+            general_newtypes: false,
+            verification_time_limit: None,
+            resource_limit: None,
+            cores: None,
+            verify_included_files: false,
+            dont_verify_dependencies: false,
+            filter_symbol: Vec::new(),
+            filter_position: Vec::new(),
+            isolate_assertions: false,
+            log_format: Vec::new(),
+            solver_path: None,
+            solver_log: None,
+            solver_options: Vec::new(),
+            boogie_options: Vec::new(),
+            bprint: None,
+            prelude: None,
+            libraries: Vec::new(),
+            use_basename_for_filename: false,
+            show_snippets: true,
+            stdin: false,
+            no_cache: false,
+            strict_fresh_solver: false,
+            fast_smt: false,
+            translate_target: None,
+            inputs: Vec::new(),
+            cli_warnings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError {
+    pub exit: ExitValue,
+    pub message: String,
+}
+
+impl DafnyOptions {
+    /// Validate CLI option combinations and warning-as-error rules, matching Dafny 4.11.0.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] if warning-as-error fails or options are mutually incompatible.
+    pub fn validate(&self) -> Result<(), CliError> {
+        if self.standard_libraries && !self.unicode_char {
+            return Err(CliError {
+                exit: ExitValue::DafnyError,
+                message:
+                    "Error: --standard-libraries is not compatible with --unicode-char:false\n"
+                        .to_owned(),
+            });
+        }
+        if !self.cli_warnings.is_empty() && !self.allow_warnings {
+            let mut msg = String::new();
+            for w in &self.cli_warnings {
+                msg.push_str(w);
+                msg.push('\n');
+            }
+            msg.push_str(
+                "Compilation failed because warnings were found and --allow-warnings is false\n",
+            );
+            return Err(CliError {
+                exit: ExitValue::DafnyError,
+                message: msg,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Parse Dafny 4.11.0 CLI arguments (modern `--flag[:|=]val`, `--flag val`, and legacy `/flag:val`).
+///
+/// # Errors
+/// Returns [`CliError`] on unrecognized flags, missing option values, or invalid enum/integer values.
+#[allow(clippy::too_many_lines)]
+pub fn parse_cli_args<I, S>(args: I) -> Result<DafnyOptions, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let mut opts = DafnyOptions::default();
+    let mut idx = 0_usize;
+    let mut seen_command = false;
+    let mut passthrough = false;
+
+    while let Some(arg) = raw.get(idx) {
+        if passthrough {
+            opts.inputs.push(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            idx += 1;
+            continue;
+        }
+        if !seen_command && !arg.starts_with('-') && !arg.starts_with('/') {
+            if let Some(cmd) = parse_subcommand(arg) {
+                opts.command = cmd;
+                seen_command = true;
+                idx += 1;
+                if cmd == Command::Translate
+                    && let Some(target) = raw.get(idx)
+                    && !target.starts_with('-')
+                {
+                    opts.translate_target = Some(target.clone());
+                    idx += 1;
+                }
+                continue;
+            }
+            // Legacy CLI invocation without subcommand (`dafny file.dfy`) defaults to Verify.
+            seen_command = true;
+        }
+
+        if let Some((name, inline_val)) = split_flag(arg) {
+            match name.as_str() {
+                "version" => {
+                    opts.command = Command::Version;
+                    return Ok(opts);
+                }
+                "h" | "help" | "?" | "help-internal" => {
+                    opts.command = Command::Help;
+                    return Ok(opts);
+                }
+                "unicode-char" => {
+                    let v = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.unicode_char = v;
+                    if !v {
+                        opts.unicode_char_explicit_false = true;
+                    }
+                }
+                "allow-warnings" => {
+                    opts.allow_warnings = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "allow-deprecation" => {
+                    opts.allow_deprecation = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "standard-libraries" => {
+                    opts.standard_libraries = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "type-system-refresh" => {
+                    opts.type_system_refresh =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "general-newtypes" => {
+                    opts.general_newtypes = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "verify-included-files" => {
+                    opts.verify_included_files =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "dont-verify-dependencies" => {
+                    opts.dont_verify_dependencies =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "isolate-assertions" => {
+                    opts.isolate_assertions = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "use-basename-for-filename" => {
+                    opts.use_basename_for_filename =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "show-snippets" => {
+                    opts.show_snippets = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "stdin" => {
+                    opts.stdin = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "no-cache" => {
+                    opts.no_cache = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "strict-fresh-solver" => {
+                    opts.strict_fresh_solver =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "fast-smt" => {
+                    opts.fast_smt = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "function-syntax" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.function_syntax = parse_function_syntax(&v)?;
+                }
+                "quantifier-syntax" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.quantifier_syntax = parse_quantifier_syntax(&v)?;
+                }
+                "general-traits" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.general_traits = parse_general_traits(&v)?;
+                }
+                "verification-time-limit" | "time-limit" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let parsed = v.parse::<u64>().map_err(|_| CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Invalid integer for --{name}: {v}\n"),
+                    })?;
+                    opts.verification_time_limit = Some(parsed);
+                }
+                "resource-limit" | "rlimit" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let parsed = v.parse::<u64>().map_err(|_| CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Invalid integer for --{name}: {v}\n"),
+                    })?;
+                    opts.resource_limit = Some(parsed);
+                }
+                "cores" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.cores = Some(v);
+                }
+                "filter-symbol" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.filter_symbol.push(v);
+                }
+                "filter-position" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.filter_position.push(v);
+                }
+                "log-format" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.log_format.push(parse_log_format(&v)?);
+                }
+                "solver-path" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.solver_path = Some(PathBuf::from(v));
+                }
+                "solver-log" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.solver_log = Some(PathBuf::from(v));
+                }
+                "solver-option" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.solver_options.push(v);
+                }
+                "boogie" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.boogie_options.push(v);
+                }
+                "bprint" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.bprint = Some(PathBuf::from(v));
+                }
+                "prelude" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.prelude = Some(PathBuf::from(v));
+                }
+                "library" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.libraries.push(PathBuf::from(v));
+                }
+                // Recognized informational / compatibility flags accepted without error.
+                "progress"
+                | "log-level"
+                | "log-location"
+                | "boogie-filter"
+                | "extract-counterexample"
+                | "disable-nonlinear-arithmetic"
+                | "manual-lemma-induction"
+                | "target" => {
+                    if inline_val.is_some()
+                        || raw.get(idx + 1).is_some_and(|next| !next.starts_with('-'))
+                    {
+                        let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    }
+                }
+                _ => {
+                    return Err(CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Unrecognized option '{arg}'\n"),
+                    });
+                }
+            }
+        } else {
+            opts.inputs.push(PathBuf::from(arg));
+        }
+        idx += 1;
+    }
+
+    if opts.unicode_char_explicit_false && !opts.allow_deprecation {
+        opts.cli_warnings
+            .push("CLI: Warning: the option unicode-char has been deprecated.".to_owned());
+    }
+
+    Ok(opts)
+}
+
+fn parse_subcommand(arg: &str) -> Option<Command> {
+    match arg {
+        "resolve" => Some(Command::Resolve),
+        "verify" => Some(Command::Verify),
+        "build" => Some(Command::Build),
+        "run" => Some(Command::Run),
+        "translate" => Some(Command::Translate),
+        "format" => Some(Command::Format),
+        "audit" => Some(Command::Audit),
+        "measure-complexity" => Some(Command::MeasureComplexity),
+        "server" => Some(Command::Server),
+        "test" => Some(Command::Test),
+        "doc" => Some(Command::Doc),
+        "generate-tests" => Some(Command::GenerateTests),
+        "find-dead-code" => Some(Command::FindDeadCode),
+        "merge-coverage-reports" => Some(Command::MergeCoverageReports),
+        _ => None,
+    }
+}
+
+fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
+    let stripped = if let Some(rest) = arg.strip_prefix("--") {
+        rest
+    } else if let Some(rest) = arg.strip_prefix('/') {
+        // Distinguish Unix file paths (`/Users/.../foo.dfy`) from legacy Windows/Dafny `/flag:val`.
+        if rest.is_empty()
+            || rest.contains('/')
+            || PathBuf::from(rest).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("dfy")
+                    || ext.eq_ignore_ascii_case("doo")
+                    || ext.eq_ignore_ascii_case("toml")
+            })
+        {
+            return None;
+        }
+        rest
+    } else {
+        let rest = arg.strip_prefix('-')?;
+        if rest.is_empty() {
+            return None;
+        }
+        rest
+    };
+
+    if let Some((key, val)) = stripped.split_once(':') {
+        return Some((normalize_flag_name(key), Some(val.to_owned())));
+    }
+    if let Some((key, val)) = stripped.split_once('=') {
+        return Some((normalize_flag_name(key), Some(val.to_owned())));
+    }
+    Some((normalize_flag_name(stripped), None))
+}
+
+fn normalize_flag_name(raw: &str) -> String {
+    match raw {
+        "unicodeChar" => "unicode-char".to_owned(),
+        "allowWarnings" => "allow-warnings".to_owned(),
+        "allowDeprecation" => "allow-deprecation".to_owned(),
+        "standardLibraries" => "standard-libraries".to_owned(),
+        "functionSyntax" => "function-syntax".to_owned(),
+        "quantifierSyntax" => "quantifier-syntax".to_owned(),
+        "typeSystemRefresh" => "type-system-refresh".to_owned(),
+        "generalTraits" => "general-traits".to_owned(),
+        "generalNewtypes" => "general-newtypes".to_owned(),
+        "verificationTimeLimit" | "timeLimit" => "verification-time-limit".to_owned(),
+        "resourceLimit" => "resource-limit".to_owned(),
+        "verifyIncludedFiles" => "verify-included-files".to_owned(),
+        "dontVerifyDependencies" => "dont-verify-dependencies".to_owned(),
+        "filterSymbol" => "filter-symbol".to_owned(),
+        "filterPosition" => "filter-position".to_owned(),
+        "isolateAssertions" => "isolate-assertions".to_owned(),
+        "logFormat" => "log-format".to_owned(),
+        "solverPath" => "solver-path".to_owned(),
+        "solverLog" => "solver-log".to_owned(),
+        "solverOption" => "solver-option".to_owned(),
+        "useBaseNameForFileName" => "use-basename-for-filename".to_owned(),
+        "showSnippets" => "show-snippets".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn take_value(
+    name: &str,
+    inline_val: Option<String>,
+    raw: &[String],
+    idx: &mut usize,
+) -> Result<String, CliError> {
+    if let Some(v) = inline_val {
+        return Ok(v);
+    }
+    let next_idx = *idx + 1;
+    let Some(next) = raw.get(next_idx) else {
+        return Err(CliError {
+            exit: ExitValue::DafnyError,
+            message: format!("Required argument missing for option: '--{name}'\n"),
+        });
+    };
+    *idx = next_idx;
+    Ok(next.clone())
+}
+
+fn take_bool(
+    name: &str,
+    inline_val: Option<String>,
+    raw: &[String],
+    idx: &mut usize,
+) -> Result<bool, CliError> {
+    let Some(val) = inline_val else {
+        // Check optional explicit `true`/`false` next token; otherwise `--flag` means `true`.
+        if let Some(next) = raw.get(*idx + 1) {
+            if next.eq_ignore_ascii_case("true") {
+                *idx += 1;
+                return Ok(true);
+            }
+            if next.eq_ignore_ascii_case("false") {
+                *idx += 1;
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    };
+    if val.eq_ignore_ascii_case("true") || val == "1" {
+        Ok(true)
+    } else if val.eq_ignore_ascii_case("false") || val == "0" {
+        Ok(false)
+    } else {
+        Err(CliError {
+            exit: ExitValue::DafnyError,
+            message: format!("Invalid boolean value '{val}' for '--{name}'\n"),
+        })
+    }
+}
+
+fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
+    match val {
+        "3" => Ok(FunctionSyntax::V3),
+        "4" => Ok(FunctionSyntax::V4),
+        "migration3to4" => Ok(FunctionSyntax::Migration3To4),
+        "experimentalDefaultGhost" => Ok(FunctionSyntax::ExperimentalDefaultGhost),
+        "experimentalDefaultCompiled" => Ok(FunctionSyntax::ExperimentalDefaultCompiled),
+        "experimentalPredicateAlwaysGhost" => Ok(FunctionSyntax::ExperimentalPredicateAlwaysGhost),
+        _ => Err(CliError {
+            exit: ExitValue::DafnyError,
+            message: format!("Invalid --function-syntax value '{val}'\n"),
+        }),
+    }
+}
+
+fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> {
+    match val {
+        "3" | "Version3" => Ok(QuantifierSyntax::Version3),
+        "4" | "Version4" => Ok(QuantifierSyntax::Version4),
+        _ => Err(CliError {
+            exit: ExitValue::DafnyError,
+            message: format!("Invalid --quantifier-syntax value '{val}'\n"),
+        }),
+    }
+}
+
+fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
+    match val {
+        "legacy" => Ok(GeneralTraits::Legacy),
+        "datatype" => Ok(GeneralTraits::Datatype),
+        "full" => Ok(GeneralTraits::Full),
+        _ => Err(CliError {
+            exit: ExitValue::DafnyError,
+            message: format!("Invalid --general-traits value '{val}'\n"),
+        }),
+    }
+}
+
+fn parse_log_format(val: &str) -> Result<LogFormatSpec, CliError> {
+    let mut parts = val.split(';');
+    let kind_str = parts.next().unwrap_or("");
+    let kind = match kind_str.to_ascii_lowercase().as_str() {
+        "text" => LogFormatKind::Text,
+        "csv" => LogFormatKind::Csv,
+        "trx" => LogFormatKind::Trx,
+        _ => {
+            return Err(CliError {
+                exit: ExitValue::DafnyError,
+                message: format!("Unsupported --log-format '{val}'\n"),
+            });
+        }
+    };
+    let mut log_file_name = None;
+    for param in parts {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.eq_ignore_ascii_case("LogFileName")
+        {
+            log_file_name = Some(PathBuf::from(v.trim()));
+        }
+    }
+    Ok(LogFormatSpec {
+        kind,
+        log_file_name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_char_false_triggers_warning_as_error_by_default() {
+        let opts = parse_cli_args(["verify", "--unicode-char:false", "foo.dfy"])
+            .expect("parse must succeed");
+        let err = opts
+            .validate()
+            .expect_err("must fail without --allow-deprecation");
+        assert_eq!(err.exit, ExitValue::DafnyError);
+        assert!(err.message.contains("unicode-char has been deprecated"));
+        assert!(err.message.contains("--allow-warnings is false"));
+    }
+
+    #[test]
+    fn unicode_char_false_with_allow_deprecation_succeeds() {
+        let opts = parse_cli_args([
+            "verify",
+            "--unicode-char:false",
+            "--allow-deprecation",
+            "foo.dfy",
+        ])
+        .expect("parse must succeed");
+        assert!(opts.validate().is_ok());
+    }
+
+    #[test]
+    fn log_format_parses_vstest_filename() {
+        let opts = parse_cli_args([
+            "verify",
+            "--log-format",
+            "text;LogFileName=/tmp/verify.txt",
+            "foo.dfy",
+        ])
+        .expect("parse must succeed");
+        assert_eq!(opts.log_format.len(), 1);
+        assert_eq!(opts.log_format[0].kind, LogFormatKind::Text);
+        assert_eq!(
+            opts.log_format[0].log_file_name,
+            Some(PathBuf::from("/tmp/verify.txt"))
+        );
+    }
+}

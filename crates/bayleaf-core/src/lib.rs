@@ -1,0 +1,17 @@
+pub mod config;
+pub mod diagnostic;
+pub mod exit;
+pub mod log_format;
+pub mod span;
+
+pub use config::{
+    Command, DafnyOptions, FunctionSyntax, GeneralTraits, LogFormatKind, LogFormatSpec,
+    QuantifierSyntax, parse_cli_args,
+};
+pub use diagnostic::{
+    Diagnostic, RelatedLocation, Severity, format_parse_error_summary,
+    format_resolve_error_summary, format_resolve_success_summary, format_verify_summary,
+};
+pub use exit::ExitValue;
+pub use log_format::{LogMemberOutcome, LogMemberResult, write_text_log};
+pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};
