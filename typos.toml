@@ -1,0 +1,34 @@
+[default]
+extend-ignore-re = [
+  "\\b[0-9a-f]{7,40}\\b",
+]
+
+[default.extend-words]
+dafny = "dafny"
+bprint = "bprint"
+twostate = "twostate"
+codatatype = "codatatype"
+iset = "iset"
+imap = "imap"
+newtype = "newtype"
+skolemid = "skolemid"
+rlimit = "rlimit"
+mbqi = "mbqi"
+boogie = "boogie"
+bv = "bv"
+dfy = "dfy"
+bpl = "bpl"
+smt2 = "smt2"
+doo = "doo"
+dtr = "dtr"
+lemmascript = "lemmascript"
+
+[files]
+extend-exclude = [
+  "Cargo.lock",
+  "*.lock",
+  "target/",
+  "*.jsonl",
+]
+ignore-hidden = false
+ignore-vcs = true

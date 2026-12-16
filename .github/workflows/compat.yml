@@ -1,0 +1,42 @@
+name: Differential Compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    name: Dafny 4.11.0 Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_version="$(awk '/^rust / { print $2 }' .tool-versions)"
+          rustup toolchain install "$rust_version" --profile minimal
+          rustup default "$rust_version"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: 4.11.0
+      - name: Cache upstream Dafny tests
+        uses: actions/cache@v4
+        with:
+          path: .dafny-tests
+          key: dafny-tests-${{ hashFiles('.dafny-version') }}
+      - name: Fetch upstream Dafny LitTest suite
+        run: ./scripts/setup_dafny_tests.sh
+      - name: Run compat smoke checks and upstream Dafny LitTest parse suite
+        run: |
+          cargo build --release --bin bayleaf --bin compat-harness
+          ./target/release/compat-harness --smoke-only
+          ./target/release/compat-harness --upstream-parse

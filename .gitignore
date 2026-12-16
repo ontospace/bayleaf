@@ -1,0 +1,33 @@
+# Rust
+target/
+**/*.rs.bk
+
+# IDE & OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Environment & local caches
+.env
+.env.local
+.bayleaf-cache/
+.dafny-tests/
+.ruff_cache/
+/.codex/
+.claude/worktrees/
+/.claude/settings.local.json
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# LLVM source-coverage & benchmarks
+*.profraw
+*.profdata
+coverage/*.json
+artifacts/
+benchmarks/runs/

@@ -1,0 +1,3 @@
+*.dfy text eol=lf
+*.bpl text eol=lf
+*.smt2 text eol=lf

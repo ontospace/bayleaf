@@ -1,0 +1,72 @@
+[workspace]
+members = [
+  "crates/bayleaf-core",
+  "crates/bayleaf-syntax",
+  "crates/bayleaf-resolve",
+  "crates/bayleaf-rewrite",
+  "crates/bayleaf-boogie",
+  "crates/bayleaf-vc",
+  "crates/bayleaf-smt",
+  "crates/bayleaf-driver",
+  "crates/bayleaf-cli",
+  "tools/compat-harness",
+]
+resolver = "2"
+
+# Keep dev/test builds small across parallel worktrees. Line tables still give file:line backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Rust post-link stripping can misalign Mach-O binaries on macOS.
+strip = "none"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Eric Schoffstall"]
+repository = "https://github.com/yocontra/bayleaf"
+keywords = ["dafny", "verification", "formal-methods", "smt", "compiler"]
+categories = ["compilers", "command-line-utilities", "development-tools"]
+readme = "README.md"
+
+[workspace.dependencies]
+bayleaf-core = { path = "crates/bayleaf-core", version = "0.1.0" }
+bayleaf-syntax = { path = "crates/bayleaf-syntax", version = "0.1.0" }
+bayleaf-resolve = { path = "crates/bayleaf-resolve", version = "0.1.0" }
+bayleaf-rewrite = { path = "crates/bayleaf-rewrite", version = "0.1.0" }
+bayleaf-boogie = { path = "crates/bayleaf-boogie", version = "0.1.0" }
+bayleaf-vc = { path = "crates/bayleaf-vc", version = "0.1.0" }
+bayleaf-smt = { path = "crates/bayleaf-smt", version = "0.1.0" }
+bayleaf-driver = { path = "crates/bayleaf-driver", version = "0.1.0" }
+
+[workspace.lints.rust]
+warnings = { level = "deny", priority = -2 }
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+
+multiple_crate_versions = "allow"
+doc_markdown = "allow"
+missing_const_for_fn = "allow"
+module_name_repetitions = "allow"
+
+dbg_macro = "deny"
+error_impl_error = "deny"
+infinite_loop = "deny"
+lossy_float_literal = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "allow"

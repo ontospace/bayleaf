@@ -1,0 +1,34 @@
+# Contributing to bayleaf
+
+Maintainer architecture and parity rules live in [CLAUDE.md](CLAUDE.md).
+
+## Prerequisites
+
+- Rust toolchain pinned in [`.tool-versions`](.tool-versions)
+- `just`
+- Optional for differential oracle tests: Dafny `4.11.0` and Z3
+
+## Build and test commands
+
+All commands are defined in the [Justfile](Justfile):
+
+| Command | Purpose |
+|---|---|
+| `just fmt` | Format Rust code. |
+| `just fmt-check` | Verify formatting. |
+| `just lint` | Run clippy with workspace-strict lints. |
+| `just check` | Type-check the workspace. |
+| `just test` | Run workspace unit and integration tests. |
+| `just deny` | Check dependency license, bans, and sources. |
+| `just setup-dafny-tests` | Sparse-checkout Dafny 4.11.0's official upstream `LitTest` suite. |
+| `just compat` | Run differential oracle checks against Dafny 4.11.0 and LemmaScript corpus. |
+| `just test-dafny` | Run `compat-harness --upstream-parse` across Dafny 4.11.0's `LitTest` suite. |
+| `just test-all` | Run Rust tests, LemmaScript corpus checks, and upstream Dafny `LitTest` suite. |
+| `just ci` | Run formatting, lints, tests, and deny checks. |
+
+## Code style and safety
+
+- `#![forbid(unsafe_code)]` workspace-wide.
+- Never use `unwrap()` outside tests (`unwrap_used = "deny"`).
+- Never slice strings directly (`string_slice = "deny"`).
+- Keep error spans in UTF-16 code units (0-based in diagnostics, 1-based in logs).
