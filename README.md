@@ -44,7 +44,7 @@ To invoke `bayleaf` as a drop-in `dafny` replacement on `PATH`, symlink `dafny -
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CLAUDE.md](CLAUDE.md) for workspace lints, compatibility tiers, and differential testing:
+See [docs/roadmap.md](docs/roadmap.md) for the full phased plan (including LemmaScript integration and upstream PR), [CONTRIBUTING.md](CONTRIBUTING.md), and [CLAUDE.md](CLAUDE.md) for workspace lints, compatibility tiers, and differential testing:
 
 ```bash
 just setup-dafny-tests   # fetch pinned Dafny 4.11.0 LitTest suite into .dafny-tests/

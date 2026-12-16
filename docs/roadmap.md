@@ -1,0 +1,74 @@
+# bayleaf Roadmap
+
+`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0`, targeting Boogie `3.5.5` semantics and external Z3 execution over pipes.
+
+## Compatibility Baseline and Tiers
+
+- **Golden Oracle:** Dafny `4.11.0` + Boogie `3.5.5` + pinned Z3 (`4.12.1` in CI oracle, `5.5.0` local Homebrew parity).
+- **Primary Test Suites:**
+  1. Official upstream `dafny-lang/dafny@v4.11.0` `LitTest` integration suite (`just setup-dafny-tests`, `just test-dafny`).
+  2. Real-world LemmaScript `.dfy` corpus (`onto-new` and `apparish`, `just compat`).
+  3. `bayleaf`'s own unit, integration, and mutation tests (`just test`).
+- **Tier 1 (Hard Gate — Drop-in Parity):** CLI flags (modern + legacy `/flag:val`), all 6 `ExitValue` codes (`0..5`), `--allow-warnings:false`, UTF-16 `(line,col)` coordinates (`0`-based diagnostics, `1`-based `--log-format`/`--bprint`), summary lines, `--log-format text|csv|trx`, and identical verification verdicts.
+- **Tier 2 (Strict Byte-for-Byte Surface):** Machine-parsed logs, caret snippets, primary parse/resolve/verify diagnostics (excluding cascading post-error recovery noise and Z3 timing/rlimit counts).
+- **Tier 3 (Accelerated Mode):** Warm Z3 worker daemon (`bayleafd`), LPT longest-VC-first scheduling, sound BLAKE3 `unsat`-only VC cache, and opt-in `--fast-smt`.
+
+## Performance SLA
+
+- **Cold small/medium (`<= 500` lines, ~92% of LemmaScript) & multi-file `lsc check` sweeps:** `>= 10x` faster than Dafny `4.11.0`.
+- **Cold large (`> 1,000` lines, strict SMT parity):** `>= 4x–6x` faster and `>= 85%` of raw-Z3 Amdahl ceiling.
+- **Incremental (single-function edit, warm daemon + VC cache):** `>= 15x–50x` faster.
+
+---
+
+## Phased Plan
+
+### Phase 0–1 — Bootstrap, CLI, Diagnostics & Full Dafny 4.11.0 Parser (Done)
+
+- Pure-Rust 10-crate workspace with `pg_accel`-grade lints, `deny.toml`, `prek`, `Justfile`, CI (`ubuntu-latest` + `macos-14`), and `compat-harness`.
+- UTF-16 spans, all 6 `ExitValue` codes (`0..5`), Dafny snippet renderer, CLI option parity, config-aware lexer, and full Dafny `4.11.0` parser.
+- Verified baseline:
+  - `Smoke checks`: `5/5` matched Dafny `4.11.0`.
+  - `onto-new/.lemmascript`: `265/265` (`100%`) parsed in `0.714s`.
+  - `DafnyStandardLibraries.doo` (`18,501` LOC): `PASS` in `23.5ms`.
+  - 10-file `resolve` benchmark: `0.041s` vs `5.887s` (`142.6x`).
+  - Upstream Dafny `4.11.0` `LitTest` parse parity: `1,541/1,914` (`80.5%`).
+
+### Phase 2 — LemmaScript Verification Slice & 10x Proof Point
+
+- Implement `bayleaf-resolve` (legacy `TypeProxy` unification, type characteristics, opaque types, `const`, `datatype`, tuples, `real`, `char` UTF-16/scalar, collections, higher-order closures, `while`/`for`/early `return`, havoc, `assign-such-that`, `decreases`).
+- Implement `bayleaf-rewrite` (`ForallStmt`, `Induction`, `QuantifierSplitter`, `AutoTriggers`, `NestedMatch`).
+- Implement `bayleaf-boogie` (`DafnyPrelude.bpl` `#if` preprocessor, WF + correctness VCs, `Fuel`/`CanCall`/`Lit`).
+- Implement `bayleaf-vc` (`ExpandLambdas`, DSA/WP VCGen, `uses {}` `Prune`, `VCExpr` polymorphic erasure, SMT-LIB2 emission, error localization).
+- Implement `bayleaf-smt` (`bayleafd` warm Z3 pool, `(reset)`/assertion-batch protocol, LPT scheduling, BLAKE3 `unsat` cache).
+- **Gate:** `262/262` non-`Std.*` files in `onto-new` + generated `apparish` corpus verify identically via `lsc check --backend=dafny` (`>= 10x` cold on `<= 500L` & sweeps, `>= 15x–50x` incremental, 0 false accepts on mutation checks, 10-seed Z3 parity).
+
+### Phase 3 — Full Language, Modules & `.doo` Standard Libraries
+
+- Complete module system (`include`, dotted modules, `import opened`, `refines`, abstract modules, `export provides/reveals`), `.doo`/`.dtr` option-compatibility checks, and `DafnyStandardLibraries.doo` resolution (unlocking the final 2 `Std.*` files in `onto-new` for `265/265` verified).
+- Support `class`, `trait`, arrays, dynamic frames (`reads`/`modifies`/`fresh`/`old`/`unchanged`), `twostate`, `newtype`/`subset` witnesses, bitvectors, `ORDINAL`, `codatatype`/`least`/`greatest`, iterators, and opt-in `--type-system-refresh` (`PreTypeResolver`).
+- **Gate:** `>= 99%` `resolve` parity on upstream `dafny-lang/dafny@v4.11.0` `LitTest`; `100%` of `onto-new` verified.
+
+### Phase 4 — Full Boogie 3.5.5 Parity & Upstream Verification Suite
+
+- Complete heap/frame axioms, counterexample model reconstruction (`--extract-counterexample`), `--isolate-assertions`, `{:split_here}`, `{:focus}`, `--filter-symbol`, `--filter-position`, `--log-format csv|trx`, `--bprint`, `--solver-log`, and `--boogie` passthrough.
+- **Gate:** Upstream Dafny `4.11.0` `LitTest` verification suite (`dafny0`–`dafny4`, `git-issues`, `triggers`, `traits`, `datatypes`, `modules`, `hofs`) tracked to `100%` parity in `compat-harness`.
+
+### Phase 5 — Auxiliary CLI, Fuzzing & Release Hardening
+
+- Implement `format`, `audit`, `measure-complexity`, legacy `/flag:val` parity, `cargo-fuzz` 24h zero-panic runs, and a `90%+` `cargo-llvm-cov` coverage gate.
+
+### Phase 6 — Code Generation (`translate`, `build`, `run`, `test`)
+
+- Implement DAST lowering one target at a time (`rs` and `js` first, then `cs`, `go`, `py`, `java`), validated against upstream `LitTest/comp/`.
+
+### Phase 7 — Language Server (`server`) & Experimental Commands
+
+- Implement `bayleaf-lsp` (incremental verification + gutter status) and `doc`, `generate-tests`, `find-dead-code`, and `merge-coverage-reports`.
+
+### Phase 8 — LemmaScript Integration, Fork Validation on `onto-new` & Upstream PR
+
+1. **End-to-end LemmaScript testing:** Validate `bayleaf` behind `lsc check`, `lsc regen`, `run-log.js` (`--log-format "text;LogFileName=..."`), 10-seed Z3 sweeps, and mutation checks across `onto-new`, `apparish`, and LemmaScript's own self-verified tools and examples.
+2. **Maintain LemmaScript fork (`yocontra/LemmaScript`):** Fork `https://github.com/midspiral/LemmaScript` and add first-class support for selecting `bayleaf` as the Dafny verifier backend (for example `--backend=bayleaf` or a configurable verifier binary/backend in `lsc.ts`, `config.ts`, and `dafny-commands.ts`, keeping plain `dafny` as the unchanged default).
+3. **Full `onto-new` gate:** Run the entire `onto-new` LemmaScript suite (`265/265` `.dfy` files, including `Std.*` files, mutation checks, and 10-seed sweeps) on the fork using `bayleaf`, verifying `100%` pass/fail parity and end-to-end speedup against upstream Dafny `4.11.0`.
+4. **Open upstream PR to `midspiral/LemmaScript`:** Once the full `onto-new` suite and LemmaScript's own tests pass cleanly on the fork, submit an upstream PR to `https://github.com/midspiral/LemmaScript` allowing users to choose the `bayleaf` backend instead of .NET `dafny` (with benchmark results, parity evidence, and zero breaking changes to existing `dafny` or `lean` backends).
