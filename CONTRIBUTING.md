@@ -1,6 +1,6 @@
 # Contributing to bayleaf
 
-Maintainer architecture and parity rules live in [CLAUDE.md](CLAUDE.md).
+Maintainer architecture and parity rules live in [AGENTS.md](AGENTS.md).
 
 ## Prerequisites
 
