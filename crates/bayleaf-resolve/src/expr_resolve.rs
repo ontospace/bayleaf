@@ -9,7 +9,7 @@ use crate::hir::{
     TypedPattern, VarDeclHir,
 };
 use crate::scope::{DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
-use crate::types::{DefId, Ty};
+use crate::types::{DefId, LocalId, Ty};
 
 fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     let m = &ctx.modules[mod_idx];
@@ -1656,6 +1656,7 @@ fn resolve_expr_inner(
                     ty,
                     is_ghost: eff_ghost,
                     is_assumption: false,
+                    default: None,
                     span: bv.span,
                 });
             }
@@ -1778,6 +1779,7 @@ fn resolve_expr_inner(
                     ty,
                     is_ghost: false,
                     is_assumption: false,
+                    default: None,
                     span: p.span,
                 });
             }
@@ -2809,7 +2811,28 @@ fn resolve_member_expr(
                     resolved_ta = receiver_ta;
                 }
                 let targs = choose_ctor_type_args(ctx, &dt, &resolved_ta, expected);
-                return instantiate_ctor(ctx, &dt, cidx, &targs, Vec::new(), span);
+                let mapping: Vec<(u32, Ty)> = dt
+                    .type_params
+                    .iter()
+                    .map(|tp| tp.id)
+                    .zip(targs.iter().cloned())
+                    .collect();
+                let params_info: Vec<(LocalId, Option<&TypedExpr>)> = dt.ctors[cidx]
+                    .params
+                    .iter()
+                    .map(|p| (p.id, p.default.as_deref()))
+                    .collect();
+                let mut slots: Vec<Option<TypedExpr>> = vec![None; params_info.len()];
+                fill_default_arg_slots(ctx, None, None, &params_info, &mapping, &mut slots);
+                let mut ctor_args = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    if let Some(arg) = slot {
+                        ctor_args.push(arg);
+                    } else {
+                        break;
+                    }
+                }
+                return instantiate_ctor(ctx, &dt, cidx, &targs, ctor_args, span);
             }
             if let Some(cid) = lookup_const_in_typedef(ctx, &tdef, member_name)
                 && let Some(c) = ctx.const_decl(cid).cloned()
@@ -2993,7 +3016,12 @@ fn resolve_member_expr(
                 ret: Box::new(f.return_ty.substitute_params(&mapping)),
             };
             return TypedExpr {
-                kind: TypedExprKind::Error,
+                kind: TypedExprKind::FunctionCall {
+                    func: fid,
+                    type_args: Vec::new(),
+                    receiver: Some(Box::new(rec)),
+                    args: Vec::new(),
+                },
                 ty: arrow,
                 span,
             };
@@ -4083,7 +4111,15 @@ fn resolve_fn_call_target_in_mod(
     if let Some(exp) = expected {
         let _ = ctx.unifier.unify(&ret_ty, exp);
     }
-    let r_args = resolve_positional_or_named_args(ctx, scope, &subst_params, &mapping, args);
+    let r_args = resolve_positional_or_named_args_in_mod(
+        ctx,
+        scope,
+        target_mod,
+        receiver.as_ref(),
+        &subst_params,
+        &mapping,
+        args,
+    );
     let final_targs: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
     let final_ret = ctx.unifier.resolve(&ret_ty);
     TypedExpr {
@@ -4193,11 +4229,12 @@ fn resolve_call_target(
                 .params
                 .iter()
                 .map(|p| VarDeclHir {
-                    id: ctx.alloc_local(),
+                    id: p.id,
                     name: p.name.clone(),
                     ty: p.ty.clone(),
                     is_ghost: false,
                     is_assumption: false,
+                    default: p.default.clone(),
                     span: p.span,
                 })
                 .collect();
@@ -4290,6 +4327,398 @@ fn resolve_call_target(
     }
 }
 
+struct DefaultInstCtx<'a> {
+    resolver: &'a ResolverCtx,
+    target_mod: Option<usize>,
+    mapping: &'a [(u32, Ty)],
+    param_subst: &'a [(LocalId, TypedExpr)],
+    this_subst: Option<&'a TypedExpr>,
+}
+
+fn rewrite_default_compound(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
+    let rw = |e: &TypedExpr| rewrite_default_expr(inst, e);
+    match kind {
+        TypedExprKind::ChainedRel { first, ops } => {
+            **first = rw(first);
+            for (_, r) in ops {
+                *r = rw(r);
+            }
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::Unchanged { exprs: xs, .. } => {
+            for x in xs {
+                *x = rw(x);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                *k = rw(k);
+                *v = rw(v);
+            }
+        }
+        TypedExprKind::DatatypeCtor {
+            type_args, args, ..
+        } => {
+            for t in type_args {
+                *t = inst
+                    .resolver
+                    .unifier
+                    .resolve(t)
+                    .substitute_params(inst.mapping);
+            }
+            for a in args {
+                *a = rw(a);
+            }
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            **callee = rw(callee);
+            for a in args {
+                *a = rw(a);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            **cond = rw(cond);
+            **then_branch = rw(then_branch);
+            **else_branch = rw(else_branch);
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            for r in rhs {
+                *r = rw(r);
+            }
+            **body = rw(body);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
+    let rw = |e: &TypedExpr| rewrite_default_expr(inst, e);
+    match kind {
+        TypedExprKind::FunctionCall {
+            func,
+            type_args,
+            receiver,
+            args,
+        } => {
+            if let Some(tm) = inst.target_mod
+                && let Some(orig_f) = inst.resolver.function(*func)
+                && let Some(ValueDef::Function(rf)) =
+                    inst.resolver.lookup_value_in_mod(tm, &orig_f.name)
+            {
+                *func = rf;
+            }
+            for t in type_args {
+                *t = inst
+                    .resolver
+                    .unifier
+                    .resolve(t)
+                    .substitute_params(inst.mapping);
+            }
+            if let Some(r) = receiver {
+                **r = rw(r);
+            }
+            for a in args {
+                *a = rw(a);
+            }
+        }
+        TypedExprKind::ConstRef(cid, name) => {
+            if let Some(tm) = inst.target_mod
+                && let Some(ValueDef::Const(rc)) = inst.resolver.lookup_value_in_mod(tm, name)
+            {
+                *cid = rc;
+            }
+        }
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cardinality(inner)
+        | TypedExprKind::TupleIndex {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDiscriminator {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDestructor {
+            receiver: inner, ..
+        }
+        | TypedExprKind::MultiSetFrom(inner)
+        | TypedExprKind::MapMember {
+            receiver: inner, ..
+        }
+        | TypedExprKind::RealFloor(inner)
+        | TypedExprKind::Old { expr: inner, .. }
+        | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::FieldRead {
+            receiver: inner, ..
+        }
+        | TypedExprKind::ArrayLength {
+            receiver: inner, ..
+        } => **inner = rw(inner),
+        TypedExprKind::Cast { expr: inner, to } => {
+            **inner = rw(inner);
+            *to = inst
+                .resolver
+                .unifier
+                .resolve(to)
+                .substitute_params(inst.mapping);
+        }
+        TypedExprKind::IsType {
+            expr: inner,
+            target,
+        } => {
+            **inner = rw(inner);
+            *target = inst
+                .resolver
+                .unifier
+                .resolve(target)
+                .substitute_params(inst.mapping);
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            **left = rw(left);
+            **right = rw(right);
+        }
+        _ => rewrite_default_compound(inst, kind),
+    }
+}
+
+fn rewrite_default_expr(inst: &DefaultInstCtx<'_>, expr: &TypedExpr) -> TypedExpr {
+    match &expr.kind {
+        TypedExprKind::Local(id, _) => {
+            if let Some((_, sub)) = inst.param_subst.iter().find(|(pid, _)| pid == id) {
+                return sub.clone();
+            }
+        }
+        TypedExprKind::This => {
+            if let Some(this_e) = inst.this_subst {
+                return this_e.clone();
+            }
+        }
+        _ => {}
+    }
+    let mut out = expr.clone();
+    out.ty = inst
+        .resolver
+        .unifier
+        .resolve(&out.ty)
+        .substitute_params(inst.mapping);
+    rewrite_default_kind(inst, &mut out.kind);
+    out
+}
+
+pub(crate) fn instantiate_default_expr(
+    ctx: &ResolverCtx,
+    target_mod: Option<usize>,
+    expr: &TypedExpr,
+    mapping: &[(u32, Ty)],
+    param_subst: &[(LocalId, TypedExpr)],
+    this_subst: Option<&TypedExpr>,
+) -> TypedExpr {
+    let inst = DefaultInstCtx {
+        resolver: ctx,
+        target_mod,
+        mapping,
+        param_subst,
+        this_subst,
+    };
+    rewrite_default_expr(&inst, expr)
+}
+
+fn slice_mentions_any_local(xs: &[TypedExpr], ids: &HashSet<LocalId>) -> bool {
+    xs.iter().any(|x| expr_mentions_any_local(x, ids))
+}
+
+fn compound_mentions_any_local(kind: &TypedExprKind, ids: &HashSet<LocalId>) -> bool {
+    match kind {
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_mentions_any_local(k, ids) || expr_mentions_any_local(v, ids)),
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            receiver
+                .as_deref()
+                .is_some_and(|r| expr_mentions_any_local(r, ids))
+                || slice_mentions_any_local(args, ids)
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            expr_mentions_any_local(callee, ids) || slice_mentions_any_local(args, ids)
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mentions_any_local(cond, ids)
+                || expr_mentions_any_local(then_branch, ids)
+                || expr_mentions_any_local(else_branch, ids)
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            slice_mentions_any_local(rhs, ids) || expr_mentions_any_local(body, ids)
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            expr_mentions_any_local(receiver, ids) || slice_mentions_any_local(indices, ids)
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            expr_mentions_any_local(receiver, ids)
+                || expr_mentions_any_local(index, ids)
+                || expr_mentions_any_local(value, ids)
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            expr_mentions_any_local(receiver, ids)
+                || start
+                    .as_deref()
+                    .is_some_and(|s| expr_mentions_any_local(s, ids))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| expr_mentions_any_local(e, ids))
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            expr_mentions_any_local(receiver, ids)
+                || updates.iter().any(|(_, v)| expr_mentions_any_local(v, ids))
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            expr_mentions_any_local(scrutinee, ids)
+                || cases.iter().any(|c| expr_mentions_any_local(&c.body, ids))
+        }
+        TypedExprKind::Quantifier { range, body, .. } => {
+            range
+                .as_deref()
+                .is_some_and(|r| expr_mentions_any_local(r, ids))
+                || expr_mentions_any_local(body, ids)
+        }
+        TypedExprKind::Lambda { requires, body, .. } => {
+            slice_mentions_any_local(requires, ids) || expr_mentions_any_local(body, ids)
+        }
+        _ => false,
+    }
+}
+
+fn expr_mentions_any_local(e: &TypedExpr, ids: &HashSet<LocalId>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    match &e.kind {
+        TypedExprKind::Local(id, _) => ids.contains(id),
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cardinality(inner)
+        | TypedExprKind::TupleIndex {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDiscriminator {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDestructor {
+            receiver: inner, ..
+        }
+        | TypedExprKind::MultiSetFrom(inner)
+        | TypedExprKind::MapMember {
+            receiver: inner, ..
+        }
+        | TypedExprKind::RealFloor(inner)
+        | TypedExprKind::Old { expr: inner, .. }
+        | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::FieldRead {
+            receiver: inner, ..
+        }
+        | TypedExprKind::ArrayLength {
+            receiver: inner, ..
+        }
+        | TypedExprKind::Cast { expr: inner, .. }
+        | TypedExprKind::IsType { expr: inner, .. } => expr_mentions_any_local(inner, ids),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => expr_mentions_any_local(left, ids) || expr_mentions_any_local(right, ids),
+        TypedExprKind::ChainedRel { first, ops } => {
+            expr_mentions_any_local(first, ids)
+                || ops.iter().any(|(_, r)| expr_mentions_any_local(r, ids))
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::Unchanged { exprs: xs, .. }
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => slice_mentions_any_local(xs, ids),
+        other => compound_mentions_any_local(other, ids),
+    }
+}
+
+pub(crate) fn fill_default_arg_slots(
+    ctx: &ResolverCtx,
+    target_mod: Option<usize>,
+    receiver: Option<&TypedExpr>,
+    param_defaults: &[(LocalId, Option<&TypedExpr>)],
+    mapping: &[(u32, Ty)],
+    ordered: &mut [Option<TypedExpr>],
+) {
+    let mut unresolved: HashSet<LocalId> = param_defaults
+        .iter()
+        .zip(ordered.iter())
+        .filter(|(_, opt)| opt.is_none())
+        .map(|((id, _), _)| *id)
+        .collect();
+    if unresolved.is_empty() {
+        return;
+    }
+    loop {
+        let mut progress = false;
+        let subst: Vec<(LocalId, TypedExpr)> = param_defaults
+            .iter()
+            .zip(ordered.iter())
+            .filter_map(|((id, _), opt)| opt.as_ref().map(|e| (*id, e.clone())))
+            .collect();
+        for (i, (pid, def_opt)) in param_defaults.iter().enumerate() {
+            if ordered[i].is_none()
+                && let Some(def) = def_opt
+                && !expr_mentions_any_local(def, &unresolved)
+            {
+                ordered[i] = Some(instantiate_default_expr(
+                    ctx, target_mod, def, mapping, &subst, receiver,
+                ));
+                unresolved.remove(pid);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if ordered.iter().any(Option::is_none) {
+        let subst: Vec<(LocalId, TypedExpr)> = param_defaults
+            .iter()
+            .zip(ordered.iter())
+            .filter_map(|((id, _), opt)| opt.as_ref().map(|e| (*id, e.clone())))
+            .collect();
+        for (i, (_, def_opt)) in param_defaults.iter().enumerate() {
+            if ordered[i].is_none()
+                && let Some(def) = def_opt
+            {
+                ordered[i] = Some(instantiate_default_expr(
+                    ctx, target_mod, def, mapping, &subst, receiver,
+                ));
+            }
+        }
+    }
+}
+
 fn resolve_positional_or_named_args(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4297,53 +4726,20 @@ fn resolve_positional_or_named_args(
     mapping: &[(u32, Ty)],
     args: &[Expr],
 ) -> Vec<TypedExpr> {
-    let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
-        || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
-    let has_named = args.iter().any(|a| matches!(a, Expr::NamedArg { .. }));
-    if !has_named {
-        let mut out = Vec::with_capacity(args.len());
-        for (idx, a) in args.iter().enumerate() {
-            let exp_opt = params.get(idx).map(|p| {
-                let sub = p.ty.substitute_params(mapping);
-                if has_opaque {
-                    apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
-                } else {
-                    sub
-                }
-            });
-            let is_tp_param = params
-                .get(idx)
-                .is_some_and(|p| matches!(p.ty, Ty::TypeParam { .. }));
-            if is_tp_param && !needs_expected_context(a) {
-                let ra = resolve_expr(ctx, scope, a, None);
-                if let Some(ref exp) = exp_opt
-                    && !ctx.unifier.unify(&ra.ty, exp)
-                {
-                    let got = ctx.unifier.resolve(&ra.ty);
-                    let want = ctx.unifier.resolve(exp);
-                    if !matches!(got, Ty::Error | Ty::Proxy(_))
-                        && !matches!(want, Ty::Error | Ty::Proxy(_))
-                        && !is_assignable_subtype_opts(
-                            ctx.type_system_refresh,
-                            &ctx.program,
-                            &got,
-                            &want,
-                        )
-                        && common_supertype(&ctx.program, &got, &want).is_none()
-                    {
-                        ctx.error(
-                            ra.span,
-                            format!("type mismatch: expected '{want}', got '{got}'"),
-                        );
-                    }
-                }
-                out.push(ra);
-            } else {
-                out.push(resolve_expr(ctx, scope, a, exp_opt.as_ref()));
-            }
-        }
-        return out;
-    }
+    resolve_positional_or_named_args_in_mod(ctx, scope, None, None, params, mapping, args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_named_args_in_mod(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    target_mod: Option<usize>,
+    receiver: Option<&TypedExpr>,
+    params: &[VarDeclHir],
+    mapping: &[(u32, Ty)],
+    args: &[Expr],
+    has_opaque: bool,
+) -> Vec<TypedExpr> {
     let mut ordered: Vec<Option<TypedExpr>> = vec![None; params.len()];
     for (pos, arg) in args.iter().enumerate() {
         match arg {
@@ -4352,13 +4748,11 @@ fn resolve_positional_or_named_args(
                     if ordered[pidx].is_some() {
                         ctx.error(*span, format!("duplicate binding named '{}'", name.name));
                     }
-                    let exp = {
-                        let sub = params[pidx].ty.substitute_params(mapping);
-                        if has_opaque {
-                            apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
-                        } else {
-                            sub
-                        }
+                    let sub = params[pidx].ty.substitute_params(mapping);
+                    let exp = if has_opaque {
+                        apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
+                    } else {
+                        sub
                     };
                     ordered[pidx] = Some(resolve_expr(ctx, scope, value, Some(&exp)));
                 } else {
@@ -4374,23 +4768,120 @@ fn resolve_positional_or_named_args(
             }
             other => {
                 if pos < params.len() {
-                    let exp = {
-                        let sub = params[pos].ty.substitute_params(mapping);
-                        if has_opaque {
-                            apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
-                        } else {
-                            sub
-                        }
+                    let sub = params[pos].ty.substitute_params(mapping);
+                    let exp = if has_opaque {
+                        apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
+                    } else {
+                        sub
                     };
                     ordered[pos] = Some(resolve_expr(ctx, scope, other, Some(&exp)));
                 }
             }
         }
     }
+    let param_defaults: Vec<(LocalId, Option<&TypedExpr>)> = params
+        .iter()
+        .map(|p| (p.id, p.default.as_deref()))
+        .collect();
+    fill_default_arg_slots(
+        ctx,
+        target_mod,
+        receiver,
+        &param_defaults,
+        mapping,
+        &mut ordered,
+    );
     ordered
         .into_iter()
         .map(|opt| opt.unwrap_or_else(|| err_expr(Span::dummy())))
         .collect()
+}
+
+fn resolve_positional_or_named_args_in_mod(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    target_mod: Option<usize>,
+    receiver: Option<&TypedExpr>,
+    params: &[VarDeclHir],
+    mapping: &[(u32, Ty)],
+    args: &[Expr],
+) -> Vec<TypedExpr> {
+    let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
+        || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
+    if args.iter().any(|a| matches!(a, Expr::NamedArg { .. })) {
+        return resolve_named_args_in_mod(
+            ctx, scope, target_mod, receiver, params, mapping, args, has_opaque,
+        );
+    }
+    let mut out = Vec::with_capacity(args.len().max(params.len()));
+    for (idx, a) in args.iter().enumerate() {
+        let exp_opt = params.get(idx).map(|p| {
+            let sub = p.ty.substitute_params(mapping);
+            if has_opaque {
+                apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
+            } else {
+                sub
+            }
+        });
+        let is_tp_param = params
+            .get(idx)
+            .is_some_and(|p| matches!(p.ty, Ty::TypeParam { .. }));
+        if is_tp_param && !needs_expected_context(a) {
+            let ra = resolve_expr(ctx, scope, a, None);
+            if let Some(ref exp) = exp_opt
+                && !ctx.unifier.unify(&ra.ty, exp)
+            {
+                let got = ctx.unifier.resolve(&ra.ty);
+                let want = ctx.unifier.resolve(exp);
+                if !matches!(got, Ty::Error | Ty::Proxy(_))
+                    && !matches!(want, Ty::Error | Ty::Proxy(_))
+                    && !is_assignable_subtype_opts(
+                        ctx.type_system_refresh,
+                        &ctx.program,
+                        &got,
+                        &want,
+                    )
+                    && common_supertype(&ctx.program, &got, &want).is_none()
+                {
+                    ctx.error(
+                        ra.span,
+                        format!("type mismatch: expected '{want}', got '{got}'"),
+                    );
+                }
+            }
+            out.push(ra);
+        } else {
+            out.push(resolve_expr(ctx, scope, a, exp_opt.as_ref()));
+        }
+    }
+    if out.len() < params.len() {
+        let mut slots: Vec<Option<TypedExpr>> = vec![None; params.len()];
+        for (i, e) in out.into_iter().enumerate() {
+            slots[i] = Some(e);
+        }
+        let param_defaults: Vec<(LocalId, Option<&TypedExpr>)> = params
+            .iter()
+            .map(|p| (p.id, p.default.as_deref()))
+            .collect();
+        fill_default_arg_slots(
+            ctx,
+            target_mod,
+            receiver,
+            &param_defaults,
+            mapping,
+            &mut slots,
+        );
+        let mut filled = Vec::with_capacity(slots.len());
+        for s in slots {
+            if let Some(e) = s {
+                filled.push(e);
+            } else {
+                break;
+            }
+        }
+        return filled;
+    }
+    out
 }
 
 fn resolve_apply_expr(
@@ -5060,6 +5551,7 @@ pub fn resolve_bound_vars(
             ty,
             is_ghost: true,
             is_assumption: false,
+            default: None,
             span: bv.span,
         });
     }
@@ -5292,6 +5784,7 @@ pub fn resolve_pattern(
                 ty: exp,
                 is_ghost: pat_is_ghost,
                 is_assumption: false,
+                default: None,
                 span: ident.span,
             })
         }

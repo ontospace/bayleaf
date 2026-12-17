@@ -16,7 +16,7 @@ use crate::ast::{
 };
 use crate::prelude::{build_core_theory, preprocess_prelude};
 
-pub type LambdaCaptureKey = (Span, Vec<LocalId>, bool, bool);
+pub type LambdaCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>);
 
 pub struct LowerCtx<'a> {
@@ -50,6 +50,14 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     next_assert_id: usize,
     next_tmp_id: usize,
+}
+
+pub(super) fn const_boogie_name(c: &bayleaf_resolve::hir::ConstHir) -> String {
+    if !c.is_static && c.enclosing_type.is_some() {
+        format!("{}#const", c.boogie_name)
+    } else {
+        c.boogie_name.clone()
+    }
 }
 
 impl<'a> LowerCtx<'a> {
@@ -194,6 +202,36 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
+    pub fn trait_is_ref_trait(&self, id: DefId) -> bool {
+        let mut visited = HashSet::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(tr) = self.traits_by_id.get(&cur) {
+                for ext in &tr.extends {
+                    match ext.unwrap_newtype_and_subset_base() {
+                        Ty::Object { .. } => return true,
+                        Ty::Trait { id: pid, .. } => stack.push(*pid),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn is_ref_ty(&self, ty: &Ty) -> bool {
+        match ty.unwrap_newtype_and_subset_base() {
+            Ty::Class { .. } | Ty::Array { .. } | Ty::Object { .. } => true,
+            Ty::Trait { id, .. } => self.trait_is_ref_trait(*id),
+            _ => false,
+        }
+    }
+
+    #[must_use]
     pub fn sort_of_ty(&self, ty: &Ty) -> BoogieSort {
         if let Ty::Subset { id, base, .. } = ty {
             return self
@@ -226,8 +264,13 @@ impl<'a> LowerCtx<'a> {
                 .get(id)
                 .map_or_else(|| self.sort_of_ty(base), |nt| self.sort_of_ty(&nt.base)),
             Ty::Ghost(base) => self.sort_of_ty(base),
-            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
-                BoogieSort::Ref
+            Ty::Class { .. } | Ty::Array { .. } | Ty::Object { .. } => BoogieSort::Ref,
+            Ty::Trait { id, .. } => {
+                if self.trait_is_ref_trait(*id) {
+                    BoogieSort::Ref
+                } else {
+                    BoogieSort::Box
+                }
             }
             _ => BoogieSort::Box,
         }
@@ -560,13 +603,19 @@ impl<'a> LowerCtx<'a> {
             Ty::Class {
                 nullable: false, ..
             }
-            | Ty::Trait {
-                nullable: false, ..
-            }
             | Ty::Array {
                 nullable: false, ..
             }
             | Ty::Object { nullable: false } => Some(BoogieExpr::bin(
+                BBinOp::Neq,
+                expr.clone(),
+                BoogieExpr::var("null"),
+            )),
+            Ty::Trait {
+                id,
+                nullable: false,
+                ..
+            } if self.trait_is_ref_trait(*id) => Some(BoogieExpr::bin(
                 BBinOp::Neq,
                 expr.clone(),
                 BoogieExpr::var("null"),

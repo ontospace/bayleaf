@@ -3004,4 +3004,234 @@ method M(d: D) {
             "pattern downcast in legacy resolver",
         );
     }
+
+    fn assert_verify_ok(extra_args: &[&str], src: &str, label: &str) {
+        let mut args = vec!["verify", "--no-cache"];
+        args.extend_from_slice(extra_args);
+        args.push("--stdin");
+        let opts = parse_cli_args(args).expect("parse verify args");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success,
+            "{label}: out={}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn wave1_smt_regressions_calls_and_ordinals() {
+        assert_verify_ok(
+            &[],
+            r"
+class C {
+  static function S(x: int): int requires x >= 0 { x }
+  method M(x: int) returns (y: int) requires x >= 0 ensures y == x { y := S(x); }
+}
+",
+            "static function #canCall",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+method Select<T>(s: seq<T>) returns (r: seq<T>) ensures r == s { r := s; }
+method Test<T>(s1: seq<T>, s2: seq<T>) {
+  var r1, r2: seq<T>;
+  r1 := Select(s1);
+  r2 := Select(s2);
+  assert r1 == s1 && r2 == s2;
+}
+",
+            "multi-var method output inference",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+datatype Opt<T> = None | Some(v: T)
+function Return<T>(x: T): Opt<T> { Some(x) }
+function Apply<A, B>(x: A, f: A -> B): B { f(x) }
+lemma Test(x: int) {
+  assert Apply(x, Return) == Some(x);
+}
+",
+            "first-class function value without 0-arg canCall",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+lemma Test(o: ORDINAL) {
+  if o.IsLimit {
+    assert o.Offset == 0;
+    assert !o.IsNat || o == 0;
+  }
+}
+",
+            "ORDINAL IsLimit IsNat Offset",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+function Sum(n: nat): int {
+  if n == 0 then 0 else ((x: int) => x + Sum(n - 1))(1)
+}
+lemma Test() {
+  assert Sum(2) == 2;
+}
+",
+            "recursive function with lambda $ly capture",
+        );
+    }
+
+    #[test]
+    fn wave1_smt_regressions_defaults_and_bind() {
+        assert_verify_ok(
+            &[],
+            r"
+datatype Cell = Cell(x: int := 3)
+abstract module A {
+  function Def(): int
+  method Foo(x: int := Def()) returns (r: int) ensures r == x { r := x; }
+}
+module B refines A {
+  function Def(): int { 9 }
+}
+function FnDef(a: int, b: int := a + 1): int { b }
+method Main() {
+  var c := Cell();
+  var r := B.Foo();
+  assert c.x == 3 && r == 9 && FnDef(5) == 6;
+}
+",
+            "default parameters and refined module defaults",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+ghost function F(x: int): int {
+  assert true by {
+    var y: int;
+    if z :| 0 <= z < 2 {
+      assert z >= 0;
+    }
+    if
+    case b: bool :| true =>
+      assert true || b;
+  }
+  x
+}
+lemma G() {
+  if z :| 0 <= z < 2 {
+    assert z < 2;
+  }
+}
+",
+            "StmtExpr uninit var and guard_vars",
+        );
+
+        assert_verify_ok(
+            &[],
+            r#"
+datatype Result<T> = Success(value: T) | Failure(err: string)
+{
+  predicate IsFailure() { Failure? }
+  function PropagateFailure<U>(): Result<U> requires Failure? { Failure(err) }
+  function Extract(): T requires Success? { value }
+}
+class Box<T> {
+  const s: seq<T>
+  constructor(s: seq<T>) { this.s := s; }
+  method Read() returns (r: Result<seq<T>>)
+    ensures r.Success? ==> |r.value| >= 1
+  {
+    if |s| >= 1 { return Success(s); }
+    return Failure("empty");
+  }
+}
+method Use() returns (r: Result<int>) {
+  var b := new Box([10, 20]);
+  var nums: seq<int> :- b.Read();
+  return Success(nums[0]);
+}
+"#,
+            "bind-or-return with class instance const",
+        );
+    }
+
+    #[test]
+    fn wave1_smt_regressions_traits_bv_and_rank() {
+        assert_verify_ok(
+            &[],
+            r"
+datatype Wrap = Wrap(base: int) {
+  function Add(x: int): int { base + x }
+}
+lemma Test(w: Wrap) {
+  var f: int -> int := w.Add;
+  assert f(2) == w.base + 2;
+}
+",
+            "datatype member function value",
+        );
+
+        assert_verify_ok(
+            &["--type-system-refresh:true", "--general-traits=datatype"],
+            r"
+trait Parent {}
+datatype Rec extends Parent = Rec(x: int)
+trait Tr<A> {
+  function Self(): A
+}
+class Impl extends Tr<Impl> {
+  function Self(): Impl { this }
+}
+lemma Test(p: Rec, c: Impl) {
+  var parent: Parent := p;
+  var tr: Tr<Impl> := c;
+  assert parent is Rec && (parent as Rec) == p && c.Self() == c && c == tr;
+}
+",
+            "non-ref trait extended by datatype and trait override boxing",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+newtype B = x: bv8 | !x != 0 witness 0
+lemma Test(a: B) {
+  assert !a != 0;
+}
+",
+            "bitvector complement in newtype constraint",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+lemma Test<T>(xs: List<T>) {
+  assert (Nil < xs) <==> (xs > Nil);
+}
+",
+            "generic datatype rank ordering",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+trait Tr {
+  const w: int := 7
+}
+class C extends Tr {}
+lemma Test(c: C) {
+  assert c.w == 7;
+}
+",
+            "trait non-static const",
+        );
+    }
 }

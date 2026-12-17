@@ -21,6 +21,7 @@ impl DesugarCtx<'_> {
             ty,
             is_ghost: true,
             is_assumption: false,
+            default: None,
             span,
         }
     }

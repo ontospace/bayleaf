@@ -1107,8 +1107,10 @@ fn expr_uses_heap(
     heap_methods: &HashSet<DefId>,
 ) -> bool {
     match &expr.kind {
-        TypedExprKind::FieldRead { .. }
-        | TypedExprKind::NewObject { .. }
+        TypedExprKind::FieldRead { receiver, .. } => {
+            !matches!(receiver.ty.unwrap_newtype_and_subset_base(), Ty::Ordinal)
+        }
+        TypedExprKind::NewObject { .. }
         | TypedExprKind::NewArray { .. }
         | TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
@@ -1580,10 +1582,7 @@ fn emit_field_decls(
         );
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
         let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
-        if matches!(
-            fld.ty.unwrap_newtype_and_subset_base(),
-            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. }
-        ) {
+        if ctx.is_ref_ty(&fld.ty) {
             let o_alloc = BoogieExpr::app(
                 "Unbox_Bool",
                 vec![BoogieExpr::Select(
@@ -2629,8 +2628,15 @@ fn default_witness_expr(ctx: &LowerCtx<'_>, ty: &Ty) -> DefaultWitness {
         Ty::Map(_, _) | Ty::IMap(_, _) => {
             DefaultWitness::SomeExpr(BoogieExpr::app("Map#Empty", Vec::new()))
         }
-        Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
+        Ty::Class { .. } | Ty::Array { .. } | Ty::Object { .. } => {
             DefaultWitness::SomeExpr(BoogieExpr::var("null"))
+        }
+        Ty::Trait { id, .. } => {
+            if ctx.trait_is_ref_trait(*id) {
+                DefaultWitness::SomeExpr(BoogieExpr::var("null"))
+            } else {
+                DefaultWitness::ExistsCheck
+            }
         }
         Ty::Subset { id, base, .. } => {
             let next_ty = ctx
@@ -2848,13 +2854,6 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if !reachable.consts.contains(&c.id) {
             continue;
         }
-        if !c.is_static
-            && c.enclosing_type.is_some_and(|eid| {
-                ctx.classes_by_id.contains_key(&eid) || ctx.traits_by_id.contains_key(&eid)
-            })
-        {
-            continue;
-        }
         let owner_ty = (!c.is_static)
             .then(|| c.enclosing_type.and_then(|eid| const_owner_ty(ctx, eid)))
             .flatten();
@@ -2866,15 +2865,16 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             ctx.cur_this_sort = Some(this_sort);
         }
 
+        let c_name = super::const_boogie_name(&c);
         let sort = ctx.sort_of_ty(&c.ty);
-        let uses = vec![c.boogie_name.clone()];
+        let uses = vec![c_name.clone()];
         ctx.decls.push(BoogieDecl::Const {
-            name: c.boogie_name.clone(),
+            name: c_name.clone(),
             sort,
             unique: false,
             uses: uses.clone(),
         });
-        let c_var = BoogieExpr::var(&c.boogie_name);
+        let c_var = BoogieExpr::var(&c_name);
         if let Some(tc) = ctx.type_constraint(&c_var, &c.ty) {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: tc,
@@ -2954,46 +2954,53 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let Some(tf) = crate::lower::stmt::find_overridden_trait_function(ctx, f) else {
         return;
     };
-    if tf.this_param.is_none()
-        || tf.params.len() != f.params.len()
+    let Some(tf_this) = &tf.this_param else {
+        return;
+    };
+    if tf.params.len() != f.params.len()
         || tf.is_recursive != f.is_recursive
         || ctx.heap_funcs.contains(&tf.id) != ctx.heap_funcs.contains(&f.id)
         || is_twostate_fn(tf) != is_twostate_fn(f)
-        || ctx.sort_of_ty(&tf.return_ty) != ctx.sort_of_ty(&f.return_ty)
-        || tf
-            .params
-            .iter()
-            .zip(f.params.iter())
-            .any(|(tp, fp)| ctx.sort_of_ty(&tp.ty) != ctx.sort_of_ty(&fp.ty))
     {
         return;
     }
 
     let mut qvars = Vec::new();
-    let mut call_args = Vec::new();
+    let mut tf_call_args = Vec::new();
+    let mut f_call_args = Vec::new();
     if f.is_recursive {
         qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
-        call_args.push(BoogieExpr::var("$ly"));
+        tf_call_args.push(BoogieExpr::var("$ly"));
+        f_call_args.push(BoogieExpr::var("$ly"));
     }
     if is_twostate_fn(f) {
         qvars.push(("$Heap_old".to_owned(), BoogieSort::Heap));
-        call_args.push(BoogieExpr::var("$Heap_old"));
+        tf_call_args.push(BoogieExpr::var("$Heap_old"));
+        f_call_args.push(BoogieExpr::var("$Heap_old"));
     }
     if ctx.heap_funcs.contains(&f.id) {
         qvars.push(("$Heap".to_owned(), BoogieSort::Heap));
-        call_args.push(BoogieExpr::var("$Heap"));
+        tf_call_args.push(BoogieExpr::var("$Heap"));
+        f_call_args.push(BoogieExpr::var("$Heap"));
     }
     let this_v = format!("v_{}", this_f.id.0);
     qvars.push((this_v.clone(), ctx.sort_of_ty(&this_f.ty)));
-    call_args.push(BoogieExpr::var(&this_v));
-    for p in &f.params {
-        let pv = format!("v_{}", p.id.0);
-        qvars.push((pv.clone(), ctx.sort_of_ty(&p.ty)));
-        call_args.push(BoogieExpr::var(pv));
+    tf_call_args.push(ctx.coerce_to_expected_sort(
+        BoogieExpr::var(&this_v),
+        &this_f.ty,
+        &tf_this.ty,
+    ));
+    f_call_args.push(BoogieExpr::var(&this_v));
+    for (tp, fp) in tf.params.iter().zip(f.params.iter()) {
+        let pv = format!("v_{}", fp.id.0);
+        qvars.push((pv.clone(), ctx.sort_of_ty(&fp.ty)));
+        tf_call_args.push(ctx.coerce_to_expected_sort(BoogieExpr::var(&pv), &fp.ty, &tp.ty));
+        f_call_args.push(BoogieExpr::var(pv));
     }
 
-    let tf_app = BoogieExpr::app(&tf.boogie_name, call_args.clone());
-    let f_app = BoogieExpr::app(&f.boogie_name, call_args);
+    let tf_app = BoogieExpr::app(&tf.boogie_name, tf_call_args);
+    let f_app = BoogieExpr::app(&f.boogie_name, f_call_args);
+    let f_coerced = ctx.coerce_to_expected_sort(f_app, &f.return_ty, &tf.return_ty);
     let dtype_guard = BoogieExpr::eq(
         BoogieExpr::app("dtype", vec![BoogieExpr::var(this_v)]),
         BoogieExpr::int(i64::from(owner_id.0)),
@@ -3003,7 +3010,7 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             qvars,
             vec![vec![tf_app.clone()]],
             None,
-            BoogieExpr::implies(dtype_guard, BoogieExpr::eq(tf_app, f_app)),
+            BoogieExpr::implies(dtype_guard, BoogieExpr::eq(tf_app, f_coerced)),
         ),
         uses: vec![tf.boogie_name.clone()],
     });
@@ -3271,7 +3278,8 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let body_fuel = f.is_recursive.then(|| ly_var.clone());
             let extra_can_calls =
                 collect_body_can_call_conj(ctx, body, &env, body_fuel.as_ref(), f.id, f.scc_id);
-            let body_expr = lower_expr(ctx, body, &env, body_fuel);
+            let raw_body_expr = lower_expr(ctx, body, &env, body_fuel);
+            let body_expr = ctx.coerce_to_expected_sort(raw_body_expr, &body.ty, &f.return_ty);
             ctx.def_rec_scc = None;
             let eq = BoogieExpr::eq(def_lhs.clone(), body_expr);
             let rhs_conj = if extra_can_calls.is_empty() {
@@ -3335,7 +3343,8 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     .as_ref()
                     .map(|tp| ctx.lit_wrap(BoogieExpr::var(format!("v_{}", tp.id.0)), &tp.ty));
                 ctx.lit_unroll_scc = Some((f.scc_id, f.id));
-                let lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
+                let raw_lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
+                let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
                 ctx.lit_unroll_scc = None;
                 let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
                 let mut qvars = vec![("$ly".to_owned(), BoogieSort::LayerType)];
@@ -3416,6 +3425,14 @@ fn collect_can_calls_walk(
             args,
             ..
         } => {
+            if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+                if let Some(r) = receiver {
+                    collect_can_calls_walk(
+                        ctx, r, env, fuel, self_id, self_scc, bound, guards, out,
+                    );
+                }
+                return;
+            }
             if let Some(r) = receiver {
                 collect_can_calls_walk(ctx, r, env, fuel, self_id, self_scc, bound, guards, out);
             }
@@ -3443,7 +3460,10 @@ fn collect_can_calls_walk(
                 if ctx.heap_funcs.contains(&callee.id) {
                     req_args.push(ctx.cur_heap.clone());
                 }
-                if let Some(r) = receiver {
+                if !callee.is_static
+                    && callee.this_param.is_some()
+                    && let Some(r) = receiver
+                {
                     req_args.push(lower_expr(ctx, r, env, fuel.cloned()));
                 }
                 for a in args {

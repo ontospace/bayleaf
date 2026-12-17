@@ -109,6 +109,8 @@ fn mark_symbol_tags(sym: &str, syms: &mut HashSet<String>, tags: &mut HashSet<St
         tags.insert("Map".to_owned());
     } else if sym.starts_with("char#") {
         tags.insert("char".to_owned());
+    } else if sym.starts_with("ORD#") {
+        tags.insert("ORD".to_owned());
     } else if matches!(
         sym,
         "null"

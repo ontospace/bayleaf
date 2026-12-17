@@ -650,7 +650,9 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                 let t = l.trim();
                 !t.is_empty() && !t.starts_with("//")
             });
-            if expect_text.contains("parse error")
+            let run_analysis = analyze_lit_runs(&text, false);
+            if run_analysis.skip
+                || expect_text.contains("parse error")
                 || expect_text.contains("resolution/type error")
                 || expect_text.contains("Unrecognized option")
                 || expect_text.contains("CLI: Error:")
@@ -756,12 +758,29 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let selected_suites: Vec<&str> = match std::env::var("BAYLEAF_VERIFY_LIT_SUITES") {
+        Ok(val) if !val.trim().is_empty() => {
+            let wanted: Vec<String> = val
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            SUITES
+                .iter()
+                .copied()
+                .filter(|s| wanted.iter().any(|w| w == s))
+                .collect()
+        }
+        _ => SUITES.to_vec(),
+    };
+
     let started = Instant::now();
-    let (items, total_skipped) = collect_lit_verify_items(root, &SUITES);
+    let (items, total_skipped) = collect_lit_verify_items(root, &selected_suites);
     let next_idx = AtomicUsize::new(0);
     let results = Mutex::new((
         BTreeMap::<String, DirStats>::new(),
         BTreeMap::<String, usize>::new(),
+        Vec::<(String, String)>::new(),
     ));
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
 
@@ -770,6 +789,7 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
             scope.spawn(|| {
                 let mut local_dirs: BTreeMap<String, DirStats> = BTreeMap::new();
                 let mut local_buckets: BTreeMap<String, usize> = BTreeMap::new();
+                let mut local_failures: Vec<(String, String)> = Vec::new();
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(i) else {
@@ -781,13 +801,19 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
                         &item.file,
                         Duration::from_secs(45),
                     );
+                    let rel = item
+                        .file
+                        .strip_prefix(root)
+                        .unwrap_or(&item.file)
+                        .display()
+                        .to_string();
                     match res {
                         Err(()) => {
                             let entry = local_dirs.entry(item.suite.to_owned()).or_default();
                             entry.failed += 1;
-                            *local_buckets
-                                .entry("exit -1: file wall-clock timeout (>45s)".to_owned())
-                                .or_insert(0) += 1;
+                            let bucket = "exit -1: file wall-clock timeout (>45s)".to_owned();
+                            *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
+                            local_failures.push((rel, bucket));
                         }
                         Ok(out) => {
                             let code = out.status.code().unwrap_or(-1);
@@ -807,7 +833,8 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
                                     &out.stdout,
                                     &out.stderr,
                                 );
-                                *local_buckets.entry(bucket).or_insert(0) += 1;
+                                *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
+                                local_failures.push((rel, bucket));
                             }
                         }
                     }
@@ -821,11 +848,27 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
                 for (b, c) in local_buckets {
                     *guard.1.entry(b).or_insert(0) += c;
                 }
+                guard.2.extend(local_failures);
             });
         }
     });
 
-    let (by_dir, buckets) = results.into_inner().expect("unwrap results");
+    let (by_dir, buckets, mut failures) = results.into_inner().expect("unwrap results");
+    if let Ok(dump_path) = std::env::var("BAYLEAF_VERIFY_LIT_DUMP")
+        && !dump_path.trim().is_empty()
+    {
+        failures.sort();
+        let mut dump_body = String::new();
+        for (rel, bucket) in &failures {
+            dump_body.push_str(rel);
+            dump_body.push('\t');
+            dump_body.push_str(bucket);
+            dump_body.push('\n');
+        }
+        if let Err(err) = fs::write(&dump_path, dump_body) {
+            eprintln!("Warning: failed writing verify-lit dump to {dump_path}: {err}");
+        }
+    }
     let total_passed: usize = by_dir.values().map(|s| s.passed).sum();
     let total_failed: usize = by_dir.values().map(|s| s.failed).sum();
     let elapsed = started.elapsed();

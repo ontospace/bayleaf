@@ -132,9 +132,22 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
             finalize_expr_types(unifier, init);
         }
     }
+    for d in &mut ctx.program.datatypes {
+        for c in &mut d.ctors {
+            for p in &mut c.params {
+                p.ty = default_proxy(&unifier.resolve(&p.ty));
+                if let Some(def) = &mut p.default {
+                    finalize_expr_types(unifier, def);
+                }
+            }
+        }
+    }
     for f in &mut ctx.program.functions {
         for p in &mut f.params {
             p.ty = default_proxy(&unifier.resolve(&p.ty));
+            if let Some(def) = &mut p.default {
+                finalize_expr_types(unifier, def);
+            }
         }
         f.return_ty = default_proxy(&unifier.resolve(&f.return_ty));
         if let Some(rv) = &mut f.return_var {
@@ -166,6 +179,9 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
     for m in &mut ctx.program.methods {
         for p in &mut m.params {
             p.ty = default_proxy(&unifier.resolve(&p.ty));
+            if let Some(def) = &mut p.default {
+                finalize_expr_types(unifier, def);
+            }
         }
         for r in &mut m.returns {
             r.ty = default_proxy(&unifier.resolve(&r.ty));

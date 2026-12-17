@@ -454,9 +454,11 @@ fn register_datatype(
                 ctx.error(p.span, format!("Duplicate parameter name: {name}"));
             }
             fields.push(DatatypeFieldHir {
+                id: ctx.alloc_local(),
                 name,
                 ty: Ty::Error,
                 is_ghost: c.is_ghost || p.is_ghost,
+                default: None,
                 span: p.span,
             });
         }
@@ -806,6 +808,7 @@ fn register_iterator(
             ty: Ty::Bool,
             is_ghost: false,
             is_assumption: false,
+            default: None,
             span: it.span,
         }],
         requires: Vec::new(),
@@ -927,6 +930,7 @@ fn register_type_decl(
                     ty: binder_ty.clone(),
                     is_ghost: false,
                     is_assumption: false,
+                    default: None,
                     span: binder.span,
                 },
                 base: binder_ty,
@@ -1586,6 +1590,7 @@ fn apply_refinement(
                     ty: child_base,
                     is_ghost: false,
                     is_assumption: false,
+                    default: None,
                     span: b.span,
                 })
             } else {
@@ -3469,9 +3474,11 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                     |id_n| id_n.name.clone(),
                 );
                 fields.push(DatatypeFieldHir {
+                    id: ctx.alloc_local(),
                     name,
                     ty,
                     is_ghost: c.is_ghost || p.is_ghost,
+                    default: None,
                     span: p.span,
                 });
             }
@@ -3522,6 +3529,7 @@ fn register_newtype(
         ty: init_base.clone(),
         is_ghost: false,
         is_assumption: false,
+        default: None,
         span: b.span,
     });
     let (tp_hirs, tp_map) = build_type_params(ctx, &nt.type_params);
@@ -3967,6 +3975,7 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
         ty,
         is_ghost: false,
         is_assumption: false,
+        default: None,
         span,
     })
 }
@@ -4230,6 +4239,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ty,
                 is_ghost: p.is_ghost,
                 is_assumption: false,
+                default: None,
                 span: p.span,
             });
         }
@@ -4255,6 +4265,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             ty: return_ty.clone(),
             is_ghost: false,
             is_assumption: false,
+            default: None,
             span: rn.span,
         });
         let this_param = if pf.decl.is_static {
@@ -4304,6 +4315,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ty,
                 is_ghost: p.is_ghost,
                 is_assumption: false,
+                default: None,
                 span: p.span,
             });
         }
@@ -4330,6 +4342,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ty,
                 is_ghost: r.is_ghost,
                 is_assumption: false,
+                default: None,
                 span: r.span,
             });
         }

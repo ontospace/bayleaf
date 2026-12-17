@@ -180,14 +180,17 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             .cloned()
             .unwrap_or_else(|| BoogieExpr::var(format!("v_{}_{name}", id.0))),
         TypedExprKind::ConstRef(id, name) => {
-            let bname = ctx
+            let (bname, c_ty) = ctx
                 .prog
                 .program
                 .consts
                 .iter()
                 .find(|c| c.id == *id)
-                .map_or_else(|| name.clone(), |c| c.boogie_name.clone());
-            BoogieExpr::var(bname)
+                .map_or_else(
+                    || (name.clone(), expr.ty.clone()),
+                    |c| (super::const_boogie_name(c), c.ty.clone()),
+                );
+            ctx.coerce_to_expected_sort(BoogieExpr::var(bname), &c_ty, &expr.ty)
         }
         TypedExprKind::This => ctx
             .cur_this
@@ -318,7 +321,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             }
             let li = lower_expr(ctx, inner, env, fuel);
             if matches!(inner.ty.unwrap_newtype_and_subset_base(), Ty::BitVec(0))
-                && matches!(op, UnOp::Neg | UnOp::BitNot)
+                && matches!(op, UnOp::Neg | UnOp::BitNot | UnOp::Not)
             {
                 return BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]);
             }
@@ -327,7 +330,13 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 Ty::BitVec(w) if *w > 0
             );
             match op {
-                UnOp::Not => BoogieExpr::not(li),
+                UnOp::Not => {
+                    if is_bv {
+                        BoogieExpr::Unary(BUnOp::BvNot, Box::new(li))
+                    } else {
+                        BoogieExpr::not(li)
+                    }
+                }
                 UnOp::Neg => {
                     BoogieExpr::Unary(if is_bv { BUnOp::BvNeg } else { BUnOp::Neg }, Box::new(li))
                 }
@@ -385,7 +394,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::BitVec(w)) => {
                     coerce_bv_width(li, &inner.ty, *w)
                 }
-                _ => li,
+                _ => ctx.coerce_to_expected_sort(li, &inner.ty, to),
             }
         }
         TypedExprKind::IsType {
@@ -393,7 +402,8 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             target,
         } => {
             let li = lower_expr(ctx, inner, env, fuel);
-            ctx.type_constraint(&li, target)
+            let coerced = ctx.coerce_to_expected_sort(li, &inner.ty, target);
+            ctx.type_constraint(&coerced, target)
                 .unwrap_or(BoogieExpr::BoolLit(true))
         }
         TypedExprKind::DatatypeCtor {
@@ -408,18 +418,27 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             };
             let ctor = &dt.ctors[*ctor_idx];
             let full_name = format!("{}.{}", dt.boogie_name, ctor.name);
-            let term = if args.is_empty() {
+            let term = if ctor.params.is_empty() {
                 BoogieExpr::var(full_name)
             } else {
-                let lowered: Vec<BoogieExpr> = args
+                let lowered: Vec<BoogieExpr> = ctor
+                    .params
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| {
-                        let la = lower_expr(ctx, a, env, fuel.clone());
-                        if let Some(p) = ctor.params.get(i) {
+                    .map(|(i, p)| {
+                        if let Some(a) = args.get(i) {
+                            let la = lower_expr(ctx, a, env, fuel.clone());
                             ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
                         } else {
-                            la
+                            let tmp = ctx.fresh_var("dt_default");
+                            let sort = ctx.sort_of_ty(&p.ty);
+                            ctx.decls.push(BoogieDecl::Const {
+                                name: tmp.clone(),
+                                sort,
+                                unique: false,
+                                uses: vec![tmp.clone()],
+                            });
+                            BoogieExpr::var(tmp)
                         }
                     })
                     .collect();
@@ -475,10 +494,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             let Some(f) = ctx.functions_by_id.get(func).copied() else {
                 return BoogieExpr::int(0);
             };
-            if args.is_empty()
-                && !f.params.is_empty()
-                && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. })
-            {
+            if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
                 let lrec = receiver
                     .as_ref()
                     .map(|rec| lower_expr(ctx, rec, env, fuel.clone()));
@@ -509,6 +525,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 full_args.push(ctx.cur_heap.clone());
             }
             if let Some(rec) = receiver
+                && !f.is_static
                 && f.this_param.is_some()
             {
                 let lrec = lower_expr(ctx, rec, env, fuel.clone());
@@ -692,8 +709,10 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             else_branch,
         } => {
             let lc = lower_expr(ctx, cond, env, fuel.clone());
-            let lt = lower_expr(ctx, then_branch, env, fuel.clone());
-            let le = lower_expr(ctx, else_branch, env, fuel);
+            let then_raw = lower_expr(ctx, then_branch, env, fuel.clone());
+            let lt = ctx.coerce_to_expected_sort(then_raw, &then_branch.ty, &expr.ty);
+            let else_raw = lower_expr(ctx, else_branch, env, fuel);
+            let le = ctx.coerce_to_expected_sort(else_raw, &else_branch.ty, &expr.ty);
             BoogieExpr::Ite(Box::new(lc), Box::new(lt), Box::new(le))
         }
         TypedExprKind::Let {
@@ -817,6 +836,14 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             field,
         } => {
             let lr = lower_expr(ctx, receiver, env, fuel);
+            if matches!(receiver.ty.unwrap_newtype_and_subset_base(), Ty::Ordinal) {
+                return match field.as_str() {
+                    "IsLimit" => BoogieExpr::app("ORD#IsLimit", vec![lr]),
+                    "IsNat" => BoogieExpr::app("ORD#IsNat", vec![lr]),
+                    "Offset" => BoogieExpr::app("ORD#Offset", vec![lr]),
+                    _ => BoogieExpr::int(0),
+                };
+            }
             let fname = ctx.field_boogie_name(*owner, &receiver.ty, field);
             let raw = BoogieExpr::app(
                 "read",
@@ -1037,8 +1064,29 @@ fn lower_binary<S: BuildHasher + Clone>(
         BinOp::Explies => BoogieExpr::implies(lr, ll),
         BinOp::And => BoogieExpr::and(ll, lr),
         BinOp::Or => BoogieExpr::or(ll, lr),
-        BinOp::Eq => ctx.eq_expr(ll, lr, lty),
-        BinOp::Neq => BoogieExpr::not(ctx.eq_expr(ll, lr, lty)),
+        BinOp::Eq | BinOp::Neq => {
+            let lsort = ctx.sort_of_ty(&left.ty);
+            let rsort = ctx.sort_of_ty(&right.ty);
+            let (eq_lhs, eq_rhs, eq_ty) = if lsort == rsort {
+                (ll, lr, lty)
+            } else if rsort == BoogieSort::Box {
+                (ctx.box_expr(ll, &left.ty), lr, rty)
+            } else if lsort == BoogieSort::Box {
+                (ll, ctx.box_expr(lr, &right.ty), lty)
+            } else {
+                (
+                    ll,
+                    ctx.coerce_to_expected_sort(lr, &right.ty, &left.ty),
+                    lty,
+                )
+            };
+            let eq = ctx.eq_expr(eq_lhs, eq_rhs, eq_ty);
+            if op == BinOp::Neq {
+                BoogieExpr::not(eq)
+            } else {
+                eq
+            }
+        }
         BinOp::In | BinOp::NotIn => {
             let mem = match rty {
                 Ty::Seq(_) => BoogieExpr::app("Seq#Contains", vec![lr, ctx.box_expr(ll, lty)]),
@@ -1127,6 +1175,16 @@ fn lower_binary<S: BuildHasher + Clone>(
                 BoogieExpr::app("DtRank", vec![ll]),
                 BoogieExpr::app("DtRank", vec![lr]),
             ),
+            _ if matches!(
+                (ctx.sort_of_ty(&left.ty), ctx.sort_of_ty(&right.ty)),
+                (BoogieSort::Box | BoogieSort::Datatype, _)
+                    | (_, BoogieSort::Box | BoogieSort::Datatype)
+            ) =>
+            {
+                let rank_l = BoogieExpr::app("BoxRank", vec![ctx.box_expr(ll, &left.ty)]);
+                let rank_r = BoogieExpr::app("BoxRank", vec![ctx.box_expr(lr, &right.ty)]);
+                BoogieExpr::bin(BBinOp::Lt, rank_l, rank_r)
+            }
             _ => BoogieExpr::bin(BBinOp::Lt, ll, lr),
         },
         BinOp::Le => match lty {
@@ -1152,6 +1210,16 @@ fn lower_binary<S: BuildHasher + Clone>(
                 BoogieExpr::app("DtRank", vec![ll]),
                 BoogieExpr::app("DtRank", vec![lr]),
             ),
+            _ if matches!(
+                (ctx.sort_of_ty(&left.ty), ctx.sort_of_ty(&right.ty)),
+                (BoogieSort::Box | BoogieSort::Datatype, _)
+                    | (_, BoogieSort::Box | BoogieSort::Datatype)
+            ) =>
+            {
+                let rank_l = BoogieExpr::app("BoxRank", vec![ctx.box_expr(ll, &left.ty)]);
+                let rank_r = BoogieExpr::app("BoxRank", vec![ctx.box_expr(lr, &right.ty)]);
+                BoogieExpr::bin(BBinOp::Le, rank_l, rank_r)
+            }
             _ => BoogieExpr::bin(BBinOp::Le, ll, lr),
         },
         BinOp::Gt => match lty {
@@ -1175,6 +1243,21 @@ fn lower_binary<S: BuildHasher + Clone>(
                 BoogieExpr::app("char#ToInt", vec![ll]),
                 BoogieExpr::app("char#ToInt", vec![lr]),
             ),
+            Ty::Datatype { .. } if matches!(rty, Ty::Datatype { .. }) => BoogieExpr::bin(
+                BBinOp::Lt,
+                BoogieExpr::app("DtRank", vec![lr]),
+                BoogieExpr::app("DtRank", vec![ll]),
+            ),
+            _ if matches!(
+                (ctx.sort_of_ty(&left.ty), ctx.sort_of_ty(&right.ty)),
+                (BoogieSort::Box | BoogieSort::Datatype, _)
+                    | (_, BoogieSort::Box | BoogieSort::Datatype)
+            ) =>
+            {
+                let rank_l = BoogieExpr::app("BoxRank", vec![ctx.box_expr(ll, &left.ty)]);
+                let rank_r = BoogieExpr::app("BoxRank", vec![ctx.box_expr(lr, &right.ty)]);
+                BoogieExpr::bin(BBinOp::Lt, rank_r, rank_l)
+            }
             _ => BoogieExpr::bin(BBinOp::Gt, ll, lr),
         },
         BinOp::Ge => match lty {
@@ -1195,6 +1278,21 @@ fn lower_binary<S: BuildHasher + Clone>(
                 BoogieExpr::app("char#ToInt", vec![ll]),
                 BoogieExpr::app("char#ToInt", vec![lr]),
             ),
+            Ty::Datatype { .. } if matches!(rty, Ty::Datatype { .. }) => BoogieExpr::bin(
+                BBinOp::Le,
+                BoogieExpr::app("DtRank", vec![lr]),
+                BoogieExpr::app("DtRank", vec![ll]),
+            ),
+            _ if matches!(
+                (ctx.sort_of_ty(&left.ty), ctx.sort_of_ty(&right.ty)),
+                (BoogieSort::Box | BoogieSort::Datatype, _)
+                    | (_, BoogieSort::Box | BoogieSort::Datatype)
+            ) =>
+            {
+                let rank_l = BoogieExpr::app("BoxRank", vec![ctx.box_expr(ll, &left.ty)]);
+                let rank_r = BoogieExpr::app("BoxRank", vec![ctx.box_expr(lr, &right.ty)]);
+                BoogieExpr::bin(BBinOp::Le, rank_r, rank_l)
+            }
             _ => BoogieExpr::bin(BBinOp::Ge, ll, lr),
         },
         BinOp::DecreasesTo => lower_decreases_pair(&ll, &lr, lty),
@@ -1804,14 +1902,21 @@ fn lower_lambda_lifted<S: BuildHasher + Clone>(
         .any(|r| expr_mentions_heap(r, &ctx.heap_funcs))
         || expr_mentions_heap(body, &ctx.heap_funcs);
 
+    let cap_ly = fuel
+        .as_ref()
+        .is_some_and(|f| boogie_expr_mentions_var(f, "$ly"));
     let cap_ids: Vec<LocalId> = captured.keys().copied().collect();
-    let canon_fuel = Some(fuel.cloned().unwrap_or_else(|| {
-        BoogieExpr::app(
-            "$LS",
-            vec![BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])],
-        )
-    }));
-    let key = (span, cap_ids, cap_this, uses_heap);
+    let canon_fuel = Some(if cap_ly {
+        BoogieExpr::var("$cap_ly")
+    } else {
+        fuel.cloned().unwrap_or_else(|| {
+            BoogieExpr::app(
+                "$LS",
+                vec![BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])],
+            )
+        })
+    });
+    let key = (span, cap_ids, cap_this, uses_heap, cap_ly);
     if let Some(existing) = ctx.lambda_handles.get(&key).cloned() {
         let mut args: Vec<BoogieExpr> = captured.into_values().map(|(e, _)| e).collect();
         if cap_this && let Some(te) = &ctx.cur_this {
@@ -1819,6 +1924,9 @@ fn lower_lambda_lifted<S: BuildHasher + Clone>(
         }
         if uses_heap {
             args.push(ctx.cur_heap.clone());
+        }
+        if cap_ly && let Some(f) = fuel {
+            args.push(f.clone());
         }
         return if args.is_empty() {
             BoogieExpr::var(existing)
@@ -1857,6 +1965,10 @@ fn lower_lambda_lifted<S: BuildHasher + Clone>(
     } else {
         None
     };
+    if cap_ly && let Some(f) = fuel {
+        cap_params.push(("$cap_ly".to_owned(), BoogieSort::LayerType));
+        cap_args.push(f.clone());
+    }
 
     let mut base_uses = vec![handle_fn.clone()];
     if uses_heap {
@@ -3446,7 +3558,23 @@ fn wf_var_decl_in_expr<S: BuildHasher + Clone>(
             }
             out.push(WfItem::Assume(lower_expr(ctx, pred, env, fuel.cloned())));
         }
-        None => {}
+        None => {
+            for v in vars {
+                let c = ctx.fresh_var("wf_var");
+                let sort = ctx.sort_of_ty(&v.ty);
+                ctx.decls.push(BoogieDecl::Const {
+                    name: c.clone(),
+                    sort,
+                    unique: false,
+                    uses: vec![c.clone()],
+                });
+                let cv = BoogieExpr::var(c);
+                if let Some(tc) = ctx.type_constraint(&cv, &v.ty) {
+                    out.push(WfItem::Assume(tc));
+                }
+                env.insert(v.id, cv);
+            }
+        }
     }
 }
 
@@ -3582,6 +3710,42 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
                 }
                 wf_expr_inner(ctx, &line.expr, env, current_fn, fuel, out);
             }
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (guard, body, _) in cases {
+                wf_expr_inner(ctx, guard, env, current_fn, fuel, out);
+                let g_boogie = lower_expr(ctx, guard, env, fuel.cloned());
+                wf_branch_stmts_in_expr(ctx, body, env, current_fn, fuel, Some(&g_boogie), out);
+            }
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            let lhs_vars: Vec<bayleaf_resolve::hir::VarDeclHir> = lhs
+                .iter()
+                .filter_map(|l| {
+                    if let bayleaf_resolve::hir::TypedAssignLhs::Local(id, name, ty, sp) = l {
+                        Some(bayleaf_resolve::hir::VarDeclHir {
+                            id: *id,
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            is_ghost: true,
+                            is_assumption: false,
+                            default: None,
+                            span: *sp,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let init_st = bayleaf_resolve::hir::TypedVarInit::SuchThat(predicate.clone());
+            wf_var_decl_in_expr(
+                ctx,
+                (stmt.span, &lhs_vars, Some(&init_st)),
+                env,
+                current_fn,
+                fuel,
+                out,
+            );
         }
         _ => {}
     }
@@ -4147,7 +4311,8 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                     }
                 }
                 _ => {
-                    if let Some(tc) = ctx.type_constraint(&li, to)
+                    let coerced = ctx.coerce_to_expected_sort(li, &inner.ty, to);
+                    if let Some(tc) = ctx.type_constraint(&coerced, to)
                         && matches!(to, Ty::Subset { .. } | Ty::Newtype { .. })
                     {
                         out.push(WfItem::Assert(
@@ -4165,6 +4330,12 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
             args,
             ..
         } => {
+            if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+                if let Some(r) = receiver {
+                    wf_expr_inner(ctx, r, env, current_fn, fuel, out);
+                }
+                return;
+            }
             let was_co = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = false;
             if let Some(r) = receiver {
@@ -4183,32 +4354,26 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                     call_args.push(ctx.cur_heap.clone());
                 }
                 if let Some(r) = receiver
+                    && !callee.is_static
                     && callee.this_param.is_some()
                 {
                     let lr = lower_expr(ctx, r, env, None);
-                    if ctx.heap_funcs.contains(func)
-                        && matches!(
-                            r.ty.unwrap_newtype_and_subset_base(),
-                            Ty::Class { .. }
-                                | Ty::Trait { .. }
-                                | Ty::Array { .. }
-                                | Ty::Object { .. }
-                        )
-                    {
+                    if ctx.heap_funcs.contains(func) && ctx.is_ref_ty(&r.ty) {
                         if callee.this_param.as_ref().is_some_and(|tp| {
-                            matches!(
-                                tp.ty.unwrap_newtype_and_subset_base(),
-                                Ty::Class {
-                                    nullable: false,
-                                    ..
-                                } | Ty::Trait {
-                                    nullable: false,
-                                    ..
-                                } | Ty::Array {
-                                    nullable: false,
-                                    ..
-                                } | Ty::Object { nullable: false }
-                            )
+                            ctx.is_ref_ty(&tp.ty)
+                                && matches!(
+                                    tp.ty.unwrap_newtype_and_subset_base(),
+                                    Ty::Class {
+                                        nullable: false,
+                                        ..
+                                    } | Ty::Trait {
+                                        nullable: false,
+                                        ..
+                                    } | Ty::Array {
+                                        nullable: false,
+                                        ..
+                                    } | Ty::Object { nullable: false }
+                                )
                         }) {
                             out.push(WfItem::Assert(
                                 r.span,
@@ -4240,15 +4405,7 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                 }
                 for (i, a) in args.iter().enumerate() {
                     let la = lower_expr(ctx, a, env, None);
-                    if ctx.heap_funcs.contains(func)
-                        && matches!(
-                            a.ty.unwrap_newtype_and_subset_base(),
-                            Ty::Class { .. }
-                                | Ty::Trait { .. }
-                                | Ty::Array { .. }
-                                | Ty::Object { .. }
-                        )
-                    {
+                    if ctx.heap_funcs.contains(func) && ctx.is_ref_ty(&a.ty) {
                         out.push(WfItem::Assert(
                             a.span,
                             "argument could not be proved to be allocated in the state in which the function is invoked".to_owned(),
@@ -4450,6 +4607,9 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
         }
         TypedExprKind::FieldRead { receiver, .. } => {
             wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
+            if matches!(receiver.ty.unwrap_newtype_and_subset_base(), Ty::Ordinal) {
+                return;
+            }
             let lr = lower_expr(ctx, receiver, env, None);
             out.push(WfItem::Assert(
                 receiver.span,

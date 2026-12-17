@@ -396,15 +396,91 @@ fn add_dt_rank_theory(d: &mut Vec<BoogieDecl>) {
         uses: vec!["DtRank".to_owned()],
     });
     let dv = BoogieExpr::var("d");
-    let rank = BoogieExpr::app("DtRank", vec![dv]);
+    let rank = BoogieExpr::app("DtRank", vec![dv.clone()]);
     d.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("d".to_owned(), BoogieSort::Datatype)],
             vec![vec![rank.clone()]],
             None,
-            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), rank),
+            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), rank.clone()),
         ),
         uses: vec!["DtRank".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "BoxRank".to_owned(),
+        params: vec![("b".to_owned(), BoogieSort::Box)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec!["BoxRank".to_owned()],
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("d".to_owned(), BoogieSort::Datatype)],
+            vec![vec![rank.clone()]],
+            None,
+            BoogieExpr::eq(
+                BoogieExpr::app("BoxRank", vec![BoogieExpr::app("Box_Dt", vec![dv])]),
+                rank,
+            ),
+        ),
+        uses: vec!["BoxRank".to_owned(), "DtRank".to_owned()],
+    });
+
+    for (name, params, ret) in [
+        (
+            "ORD#IsLimit",
+            vec![("o".to_owned(), BoogieSort::Int)],
+            BoogieSort::Bool,
+        ),
+        (
+            "ORD#IsNat",
+            vec![("o".to_owned(), BoogieSort::Int)],
+            BoogieSort::Bool,
+        ),
+        (
+            "ORD#Offset",
+            vec![("o".to_owned(), BoogieSort::Int)],
+            BoogieSort::Int,
+        ),
+    ] {
+        d.push(BoogieDecl::Function {
+            name: name.to_owned(),
+            params,
+            ret,
+            body: None,
+            uses: vec!["ORD".to_owned(), name.to_owned()],
+        });
+    }
+    let ov = BoogieExpr::var("o");
+    let ord_off = BoogieExpr::app("ORD#Offset", vec![ov.clone()]);
+    let ord_nat = BoogieExpr::app("ORD#IsNat", vec![ov.clone()]);
+    let ord_lim = BoogieExpr::app("ORD#IsLimit", vec![ov]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("o".to_owned(), BoogieSort::Int)],
+            vec![vec![ord_off.clone()]],
+            None,
+            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), ord_off.clone()),
+        ),
+        uses: vec!["ORD".to_owned()],
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("o".to_owned(), BoogieSort::Int)],
+            vec![vec![ord_nat.clone()]],
+            None,
+            BoogieExpr::bin(BBinOp::Equiv, ord_nat, BoogieExpr::not(ord_lim.clone())),
+        ),
+        uses: vec!["ORD".to_owned()],
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("o".to_owned(), BoogieSort::Int)],
+            vec![vec![ord_lim.clone()]],
+            None,
+            BoogieExpr::implies(ord_lim, BoogieExpr::eq(ord_off, BoogieExpr::int(0))),
+        ),
+        uses: vec!["ORD".to_owned()],
     });
 }
 

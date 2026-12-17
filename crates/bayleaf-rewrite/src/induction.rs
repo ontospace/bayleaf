@@ -324,6 +324,7 @@ fn build_induction_assumption(
         ty: param.ty.clone(),
         is_ghost: true,
         is_assumption: false,
+        default: None,
         span: sp,
     };
     let orig_ref = TypedExpr {

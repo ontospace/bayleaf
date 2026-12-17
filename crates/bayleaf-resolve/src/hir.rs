@@ -23,6 +23,7 @@ pub struct VarDeclHir {
     pub ty: Ty,
     pub is_ghost: bool,
     pub is_assumption: bool,
+    pub default: Option<Box<TypedExpr>>,
     pub span: Span,
 }
 
@@ -94,9 +95,11 @@ pub struct NewtypeHir {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatatypeFieldHir {
+    pub id: LocalId,
     pub name: String,
     pub ty: Ty,
     pub is_ghost: bool,
+    pub default: Option<Box<TypedExpr>>,
     pub span: Span,
 }
 
