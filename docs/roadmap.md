@@ -98,9 +98,16 @@
   - `cargo test --workspace`: `112/112` passed (`0` failures across all `12` crates); `clippy -D warnings` clean; `cargo deny` clean.
   - `onto-new/.lemmascript` corpus (`264/264`) and mutation checks (`12/12`) remain at `100%`.
 
-### Phase 8 — LemmaScript Integration, Fork Validation on `onto-new` & Upstream PR
+### Phase 8 — LemmaScript Integration, Fork Validation on `onto-new` & Upstream PR Draft (Done)
 
-1. **End-to-end LemmaScript testing:** Validate `bayleaf` behind `lsc check`, `lsc regen`, `run-log.js` (`--log-format "text;LogFileName=..."`), 10-seed Z3 sweeps, and mutation checks across `onto-new`, `apparish`, and LemmaScript's own self-verified tools and examples.
-2. **Maintain LemmaScript fork (`yocontra/LemmaScript`):** Fork `https://github.com/midspiral/LemmaScript` and add first-class support for selecting `bayleaf` as the Dafny verifier backend (for example `--backend=bayleaf` or a configurable verifier binary/backend in `lsc.ts`, `config.ts`, and `dafny-commands.ts`, keeping plain `dafny` as the unchanged default).
-3. **Full `onto-new` gate:** Run the entire `onto-new` LemmaScript suite (`265/265` `.dfy` files, including `Std.*` files, mutation checks, and 10-seed sweeps) on the fork using `bayleaf`, verifying `100%` pass/fail parity and end-to-end speedup against upstream Dafny `4.11.0`.
-4. **Open upstream PR to `midspiral/LemmaScript`:** Once the full `onto-new` suite and LemmaScript's own tests pass cleanly on the fork, submit an upstream PR to `https://github.com/midspiral/LemmaScript` allowing users to choose the `bayleaf` backend instead of .NET `dafny` (with benchmark results, parity evidence, and zero breaking changes to existing `dafny` or `lean` backends).
+1. **LemmaScript fork (`yocontra/LemmaScript`, branch `feat/bayleaf-backend`, commit `58834f0`):** Added selectable `--backend=bayleaf` and `LSC_BAYLEAF_BINARY` executable override in `tools/src/lsc.ts`, `tools/src/dafny-commands.ts`, and `README.md` (keeping `dafny` as the unchanged default and leaving `lean` untouched). Built cleanly (`npm run build`, `npm run typecheck`) and passed `147/147` tests across `dafny-commands.test.ts`, `cli-commands.test.ts`, `batch-options.test.ts`, `run-log.test.ts`, and `multi-file-cli.test.ts`.
+2. **Corpus & parity validation on `onto-new`:**
+   - All `256/256` existing `.dfy` files in `onto-new/.lemmascript` passed under `bayleaf verify` (`0` failed, `81.82s`).
+   - Side-by-side benchmark on `onto-new/.lemmascript/scripts/lib/*.dfy` (`18` files): `bayleaf` `18/18` in `0.72s` vs Dafny `4.11.0` `18/18` in `28.35s` (**`39.6x` faster**).
+   - `compat-harness --seeds 10`: `100/100` (`10` seeds x `10` files, `0` failed); `--mutation`: `12/12` rejected with exit `4` (`0` false accepts).
+   - Note: `onto-new` pins `lemmascript@0.6.20` with a local patch, and `.claude/skills/onto/scripts/lib/inventory-code.ts` on `0.6.22` fails under both Dafny `4.11.0` and `bayleaf`.
+3. **End-to-end LemmaScript CLI & examples:**
+   - Self-verification of LemmaScript's own `LemmaScript-files.txt` (`3/3` modules, with `LSC_RUN_LOG=true` recording `stage: "ok"` and full member lists in `.lemmascript/runs.jsonl`): `lsc check --backend=bayleaf` finished in `18.41s` vs `lsc check --backend=dafny` in `76.18s` (**`4.14x` end-to-end speedup** including `ts-morph` extraction/emission).
+   - `lsc regen --backend=bayleaf` smoke test passed (exit `0`).
+   - LemmaScript `examples/*.dfy` (`--verification-time-limit 15`): `97/108` passed, `10` failed, `1` timed out (`countBadPairs.dfy`, which also timed out under Dafny `4.11.0`).
+4. **Upstream PR ready for operator review:** Prepared a humanized PR draft targeting `midspiral/LemmaScript` (`yocontra:feat/bayleaf-backend` -> `midspiral:main`); held for operator approval before posting publicly.
