@@ -12,6 +12,7 @@ description = "Command execution driver orchestrating bayleaf crates."
 
 [dependencies]
 bayleaf-boogie.workspace = true
+bayleaf-codegen.workspace = true
 bayleaf-core.workspace = true
 bayleaf-resolve.workspace = true
 bayleaf-rewrite.workspace = true

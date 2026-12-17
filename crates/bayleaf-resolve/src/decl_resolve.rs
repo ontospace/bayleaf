@@ -753,6 +753,7 @@ fn register_iterator(
         enclosing_datatype: Some(class_id),
         is_static: false,
         kind: FunctionKind::Predicate,
+        is_ghost: true,
         is_opaque: false,
         is_axiom: false,
         verify_disabled: true,
@@ -787,6 +788,8 @@ fn register_iterator(
         enclosing_datatype: Some(class_id),
         is_static: false,
         kind: MethodKind::Method,
+        is_ghost: false,
+        is_test: false,
         is_opaque: false,
         is_axiom: false,
         verify_disabled: true,
@@ -3213,6 +3216,7 @@ fn register_const(
         enclosing_type,
         is_static: c.is_static || enclosing_type.is_none(),
         ty,
+        is_ghost: c.is_ghost,
         is_opaque: c.is_opaque || has_attr(&c.attrs, "opaque"),
         is_axiom: has_attr(&c.attrs, "axiom"),
         init: None,
@@ -3287,7 +3291,7 @@ fn register_function(
     enclosing_datatype: Option<DefId>,
     file_id: FileId,
     is_included: bool,
-    _opts: &DafnyOptions,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
     check_incompatible_attrs(ctx, &f.attrs);
@@ -3336,6 +3340,16 @@ fn register_function(
     }
 
     let fuel = extract_fuel_attr(&f.attrs);
+    let is_ghost = f.is_ghost
+        || matches!(
+            f.kind,
+            FunctionKind::LeastPredicate
+                | FunctionKind::GreatestPredicate
+                | FunctionKind::TwostateFunction
+                | FunctionKind::TwostatePredicate
+        )
+        || (opts.function_syntax == bayleaf_core::FunctionSyntax::V3
+            && matches!(f.kind, FunctionKind::Function | FunctionKind::Predicate));
     let is_opaque = f.is_opaque || has_attr(&f.attrs, "opaque");
     let is_axiom = has_attr(&f.attrs, "axiom");
     let verify_disabled = attr_bool(&f.attrs, "verify") == Some(false);
@@ -3349,6 +3363,7 @@ fn register_function(
         enclosing_datatype,
         is_static: f.is_static || enclosing_datatype.is_none(),
         kind: f.kind,
+        is_ghost,
         is_opaque,
         is_axiom,
         verify_disabled,
@@ -3459,6 +3474,8 @@ fn register_method(
     let is_axiom = has_attr(&m.attrs, "axiom");
     let verify_disabled = attr_bool(&m.attrs, "verify") == Some(false);
     let induction_disabled = attr_bool(&m.attrs, "induction") == Some(false);
+    let is_ghost = is_lemma || m.is_ghost;
+    let is_test = has_attr(&m.attrs, "test");
 
     ctx.program.methods.push(MethodHir {
         id,
@@ -3469,6 +3486,8 @@ fn register_method(
         enclosing_datatype,
         is_static: m.is_static || enclosing_datatype.is_none(),
         kind: m.kind,
+        is_ghost,
+        is_test,
         is_opaque,
         is_axiom,
         verify_disabled,

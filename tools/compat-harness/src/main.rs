@@ -20,6 +20,7 @@ fn main() -> ExitCode {
     let bench = args.iter().any(|a| a == "--bench");
     let upstream_parse = args.iter().any(|a| a == "--upstream-parse");
     let verify_lit = args.iter().any(|a| a == "--verify-lit");
+    let comp_lit = args.iter().any(|a| a == "--comp-lit");
     let verify_mode = args.iter().any(|a| a == "--verify");
     let mutation_mode = args.iter().any(|a| a == "--mutation");
     let bench_verify = args.iter().any(|a| a == "--bench-verify");
@@ -47,6 +48,10 @@ fn main() -> ExitCode {
 
     if verify_lit {
         return run_verify_lit(&bayleaf_bin, &arg_dir_or(&args, default_upstream_dir));
+    }
+
+    if comp_lit {
+        return run_comp_lit(&bayleaf_bin, &arg_dir_or(&args, default_upstream_dir));
     }
 
     let corpus_dir = args
@@ -833,6 +838,108 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
         println!("  {count:>4}  {bucket}");
     }
     ExitCode::SUCCESS
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn run_comp_lit(bayleaf: &Path, root: &Path) -> ExitCode {
+    let comp_dir = root.join("comp");
+    if !comp_dir.exists() {
+        eprintln!(
+            "Upstream Dafny LitTest comp directory not found at {}. Run `just setup-dafny-tests` first.",
+            comp_dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let Ok(rd) = fs::read_dir(&comp_dir) else {
+        eprintln!("Failed reading {}", comp_dir.display());
+        return ExitCode::FAILURE;
+    };
+    let mut dfy_files: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dfy")))
+        .collect();
+    dfy_files.sort();
+
+    let mut cases: Vec<(PathBuf, String, Vec<String>)> = Vec::new();
+    let mut skipped = 0_usize;
+    for path in &dfy_files {
+        let expect_path = PathBuf::from(format!("{}.expect", path.display()));
+        let Ok(src) = fs::read_to_string(path) else {
+            skipped += 1;
+            continue;
+        };
+        let Ok(expect_raw) = fs::read_to_string(&expect_path) else {
+            skipped += 1;
+            continue;
+        };
+        if !src.contains("method Main(")
+            || src.contains("{:extern")
+            || src.contains("%S/")
+            || expect_raw.contains("Error:")
+        {
+            skipped += 1;
+            continue;
+        }
+        let expected_stdout = normalize_comp_expect(&expect_raw);
+        let flags = extract_upstream_flags(path, &src);
+        cases.push((path.clone(), expected_stdout, flags));
+    }
+
+    for target in ["rs", "js"] {
+        let mut passed = 0_usize;
+        let mut failed_names = Vec::new();
+        for (path, expected, flags) in &cases {
+            let mut cmd = Command::new(bayleaf);
+            cmd.arg("run")
+                .arg("--no-verify")
+                .arg("--target")
+                .arg(target);
+            cmd.args(flags);
+            cmd.arg(path);
+            let res = cmd.output();
+            if let Ok(out) = res
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n") == *expected
+            {
+                passed += 1;
+            } else if let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) {
+                failed_names.push(name);
+            }
+        }
+        let total = cases.len();
+        println!(
+            "Upstream Dafny 4.11.0 LitTest comp ({target}) parity: {passed}/{total} passed ({skipped} extern/multi-file/error tests skipped)"
+        );
+        if !failed_names.is_empty() {
+            println!(
+                "  First failures ({target}): {}",
+                failed_names
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn normalize_comp_expect(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normalized.lines().collect();
+    if let Some(first) = lines.first()
+        && first.starts_with("Dafny program verifier ")
+    {
+        lines.remove(0);
+    }
+    let mut out = lines.join("\n");
+    if normalized.ends_with('\n') && (!out.is_empty() || normalized.lines().count() > 1) {
+        out.push('\n');
+    }
+    out
 }
 
 fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {

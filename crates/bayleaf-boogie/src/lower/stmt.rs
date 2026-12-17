@@ -621,6 +621,8 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         enclosing_datatype: f.enclosing_datatype,
         is_static: f.is_static,
         kind: bayleaf_syntax::MethodKind::Method,
+        is_ghost: f.is_ghost,
+        is_test: false,
         is_opaque: f.is_opaque,
         is_axiom: false,
         verify_disabled: f.verify_disabled,

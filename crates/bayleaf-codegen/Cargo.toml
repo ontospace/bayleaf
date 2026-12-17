@@ -1,0 +1,19 @@
+[package]
+name = "bayleaf-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Target-neutral DAST lowering and multi-target code generation (rs, js, py, go, cs, java) for bayleaf."
+
+[dependencies]
+bayleaf-core.workspace = true
+bayleaf-resolve.workspace = true
+bayleaf-syntax.workspace = true
+
+[lints]
+workspace = true

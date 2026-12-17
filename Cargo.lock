@@ -20,6 +20,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bayleaf-codegen"
+version = "0.1.0"
+dependencies = [
+ "bayleaf-core",
+ "bayleaf-resolve",
+ "bayleaf-syntax",
+]
+
+[[package]]
 name = "bayleaf-core"
 version = "0.1.0"
 
@@ -28,6 +37,7 @@ name = "bayleaf-driver"
 version = "0.1.0"
 dependencies = [
  "bayleaf-boogie",
+ "bayleaf-codegen",
  "bayleaf-core",
  "bayleaf-resolve",
  "bayleaf-rewrite",

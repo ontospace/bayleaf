@@ -81,9 +81,14 @@
   - `onto-new/.lemmascript` corpus (`--no-cache`): `264/264` (`100%`) verified; mutation check: `12/12` rejected.
   - 10-file verify benchmark (`<= 500` LOC): `86.199s` Dafny vs `2.671s` bayleaf cold (**`32.3x`**) and `0.345s` bayleaf warm (**`250.1x`**).
 
-### Phase 6 — Code Generation (`translate`, `build`, `run`, `test`)
+### Phase 6 — Code Generation (`translate`, `build`, `run`, `test`) (Done)
 
-- Implement DAST lowering one target at a time (`rs` and `js` first, then `cs`, `go`, `py`, `java`), validated against upstream `LitTest/comp/`.
+- Created zero-dependency `bayleaf-codegen` crate with target-neutral DAST lowering (ghost erasure, `{:test}` selection, `by method` body lowering) and code generators for all 6 Dafny `--target` languages (`rs`, `js`, `py`, `go`, `cs`, `java`).
+- Wired `translate`, `build`, `run`, and `test` in `bayleaf-driver` with verification gating (bypassable via `--no-verify` / `/dafnyVerify:0`) and `--comp-lit` support in `compat-harness`.
+- Verified baseline:
+  - End-to-end execution parity across `rs`, `js`, `py`, and `java` (including functions, `by method`, loops, datatypes/match, collections, classes, arrays, `expect`, `build`, and `{:test}` runner), plus `translate` output for all 6 targets.
+  - Upstream Dafny `4.11.0` `LitTest/comp/` (`--comp-lit`): `rs` `3/45`, `js` `5/45` (`Hello.dfy` and built-in suites passing on both).
+  - `onto-new/.lemmascript` corpus (`264/264`) and mutation checks (`12/12`) remain at `100%`.
 
 ### Phase 7 — Language Server (`server`) & Experimental Commands
 

@@ -1,0 +1,115 @@
+pub mod cs_gen;
+pub mod dast;
+pub mod go_gen;
+pub mod java_gen;
+pub mod js_gen;
+pub mod py_gen;
+pub mod rust_gen;
+
+use std::path::PathBuf;
+
+use bayleaf_resolve::hir::ResolvedProgram;
+
+use dast::{CompiledProgram, sanitize_ident};
+
+/// Supported compilation target languages matching Dafny 4.11.0 `--target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Rs,
+    Js,
+    Py,
+    Go,
+    Cs,
+    Java,
+}
+
+impl Target {
+    /// Parse a target identifier (e.g., `rs`, `rust`, `js`, `py`, `go`, `cs`, `java`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rs" | "rust" => Some(Self::Rs),
+            "js" | "javascript" => Some(Self::Js),
+            "py" | "python" => Some(Self::Py),
+            "go" | "golang" => Some(Self::Go),
+            "cs" | "csharp" | "c#" => Some(Self::Cs),
+            "java" => Some(Self::Java),
+            _ => None,
+        }
+    }
+
+    /// File extension for translated source output.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Rs => "rs",
+            Self::Js => "js",
+            Self::Py => "py",
+            Self::Go => "go",
+            Self::Cs => "cs",
+            Self::Java => "java",
+        }
+    }
+
+    /// Canonical Dafny target flag name.
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
+        self.extension()
+    }
+}
+
+/// Code generation configuration.
+#[derive(Debug, Clone)]
+pub struct CodegenOptions {
+    pub target: Target,
+    pub stem: String,
+    pub test_mode: bool,
+    pub test_filters: Vec<String>,
+}
+
+/// Generated source artifact(s) ready to write to disk.
+#[derive(Debug, Clone)]
+pub struct GeneratedCode {
+    pub entry_file: PathBuf,
+    pub files: Vec<(PathBuf, String)>,
+}
+
+/// Compile a resolved Dafny program to the requested target language.
+///
+/// # Errors
+/// Returns a descriptive error string if code generation cannot produce a valid entry point or
+/// encounters an unsupported construct.
+pub fn compile_program(
+    program: &ResolvedProgram,
+    opts: &CodegenOptions,
+) -> Result<GeneratedCode, String> {
+    let compiled = CompiledProgram::build(program, &opts.test_filters);
+    let safe_stem = sanitize_ident(&opts.stem, &[]);
+    let file_stem = if opts.target == Target::Java {
+        format!(
+            "{}{}",
+            safe_stem
+                .chars()
+                .next()
+                .map_or('D', |c| c.to_ascii_uppercase()),
+            safe_stem.get(1..).unwrap_or("")
+        )
+    } else {
+        opts.stem.clone()
+    };
+
+    let source = match opts.target {
+        Target::Rs => rust_gen::emit_rust(&compiled, opts)?,
+        Target::Js => js_gen::emit_js(&compiled, opts)?,
+        Target::Py => py_gen::emit_python(&compiled, opts)?,
+        Target::Go => go_gen::emit_go(&compiled, opts)?,
+        Target::Cs => cs_gen::emit_cs(&compiled, opts)?,
+        Target::Java => java_gen::emit_java(&compiled, opts, &file_stem)?,
+    };
+
+    let entry_file = PathBuf::from(format!("{file_stem}.{}", opts.target.extension()));
+    Ok(GeneratedCode {
+        entry_file: entry_file.clone(),
+        files: vec![(entry_file, source)],
+    })
+}

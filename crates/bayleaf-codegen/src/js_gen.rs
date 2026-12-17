@@ -1,0 +1,1305 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use bayleaf_resolve::hir::{
+    ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+};
+use bayleaf_resolve::types::{DefId, LocalId, Ty};
+use bayleaf_syntax::{BinOp, CompKind, ForDir, UnOp};
+
+use crate::CodegenOptions;
+use crate::dast::{
+    CompiledProgram, escape_char_lit, escape_string_lit, func_is_compiled, is_ghost_stmt,
+    method_is_compiled, qual_type_name, sanitize_ident,
+};
+
+const JS_RESERVED: &[&str] = &[
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "enum",
+    "await",
+    "implements",
+    "interface",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "static",
+    "_dafny",
+];
+
+struct JsCtx<'a> {
+    cp: &'a CompiledProgram<'a>,
+    type_names: HashMap<DefId, String>,
+    fn_names: HashMap<DefId, String>,
+    method_names: HashMap<DefId, String>,
+    const_names: HashMap<DefId, String>,
+    locals: HashMap<LocalId, String>,
+    tmp_counter: usize,
+    out: String,
+    indent: usize,
+}
+
+impl<'a> JsCtx<'a> {
+    fn new(cp: &'a CompiledProgram<'a>) -> Self {
+        let mut type_names = HashMap::new();
+        for d in &cp.program.datatypes {
+            let full = qual_type_name(&d.module_path, &d.name);
+            type_names.insert(d.id, sanitize_ident(&full, JS_RESERVED));
+        }
+        for c in &cp.program.classes {
+            let full = qual_type_name(&c.module_path, &c.name);
+            type_names.insert(c.id, sanitize_ident(&full, JS_RESERVED));
+        }
+        let mut fn_names = HashMap::new();
+        for f in &cp.program.functions {
+            let base = if f.enclosing_datatype.is_some() {
+                f.name.clone()
+            } else {
+                f.full_name.clone()
+            };
+            fn_names.insert(f.id, sanitize_ident(&base, JS_RESERVED));
+        }
+        let mut method_names = HashMap::new();
+        for m in &cp.program.methods {
+            let base = if m.enclosing_datatype.is_some() {
+                m.name.clone()
+            } else {
+                m.full_name.clone()
+            };
+            let clean = if base == "Main" {
+                "dafny_Main".to_owned()
+            } else {
+                sanitize_ident(&base, JS_RESERVED)
+            };
+            method_names.insert(m.id, clean);
+        }
+        let mut const_names = HashMap::new();
+        for c in &cp.program.consts {
+            const_names.insert(c.id, sanitize_ident(&c.name, JS_RESERVED));
+        }
+        Self {
+            cp,
+            type_names,
+            fn_names,
+            method_names,
+            const_names,
+            locals: HashMap::new(),
+            tmp_counter: 0,
+            out: String::with_capacity(8192),
+            indent: 0,
+        }
+    }
+
+    fn line(&mut self, s: &str) {
+        for _ in 0..self.indent {
+            self.out.push_str("  ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    fn local_name(&mut self, var: &VarDeclHir) -> String {
+        if let Some(existing) = self.locals.get(&var.id) {
+            return existing.clone();
+        }
+        let clean = format!("{}_{}", sanitize_ident(&var.name, JS_RESERVED), var.id.0);
+        self.locals.insert(var.id, clean.clone());
+        clean
+    }
+
+    fn lookup_local(&self, id: LocalId, fallback: &str) -> String {
+        self.locals
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("{}_{}", sanitize_ident(fallback, JS_RESERVED), id.0))
+    }
+
+    fn ty_name(&self, id: DefId) -> String {
+        self.type_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("DafnyType_{}", id.0))
+    }
+
+    fn fn_name(&self, id: DefId) -> String {
+        self.fn_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("dafny_fn_{}", id.0))
+    }
+
+    fn method_name(&self, id: DefId) -> String {
+        self.method_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("dafny_method_{}", id.0))
+    }
+
+    fn const_name(&self, id: DefId) -> String {
+        self.const_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("dafny_const_{}", id.0))
+    }
+}
+
+const JS_PRELUDE: &str = r#""use strict";
+const _dafny = {
+  eq(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    if (a._dafnySet && b._dafnySet) {
+      return a._dafnySet.length === b._dafnySet.length && a._dafnySet.every((x) => _dafny.setHas(b, x));
+    }
+    if (a._dafnyMap && b._dafnyMap) {
+      return a._dafnyMap.length === b._dafnyMap.length && a._dafnyMap.every(([k, v]) => _dafny.mapHas(b, k) && _dafny.eq(_dafny.mapGet(b, k), v));
+    }
+    if (a._dafnyMultiSet && b._dafnyMultiSet) {
+      return a._dafnyMultiSet.length === b._dafnyMultiSet.length && a._dafnyMultiSet.every(([k, c]) => _dafny.msCount(b, k) === c);
+    }
+    if (Array.isArray(a) && Array.isArray(b)) {
+      return a.length === b.length && a.every((v, i) => _dafny.eq(v, b[i]));
+    }
+    if (a._dafnyDt && b._dafnyDt) {
+      if (a._tag !== b._tag || a._fields.length !== b._fields.length) return false;
+      return a._fields.every((k, i) => _dafny.eq(a[k], b[k]));
+    }
+    return false;
+  },
+  toString(v) {
+    if (v === null) return "null";
+    if (typeof v === "boolean") return v ? "true" : "false";
+    if (typeof v === "bigint" || typeof v === "number") return v.toString();
+    if (typeof v === "string") return v;
+    if (v && v._dafnySet) return "{" + v._dafnySet.map(_dafny.toString).join(", ") + "}";
+    if (v && v._dafnyMultiSet) {
+      const items = [];
+      for (const [k, c] of v._dafnyMultiSet) {
+        for (let i = 0n; i < c; i++) items.push(_dafny.toString(k));
+      }
+      return "multiset{" + items.join(", ") + "}";
+    }
+    if (v && v._dafnyMap) return "map[" + v._dafnyMap.map(([k, val]) => _dafny.toString(k) + " := " + _dafny.toString(val)).join(", ") + "]";
+    if (v && v._dafnyDt) {
+      if (v._fields.length === 0) return v._tag;
+      return v._tag + "(" + v._fields.map((k) => _dafny.toString(v[k])).join(", ") + ")";
+    }
+    if (Array.isArray(v)) {
+      if (v._isTuple) return "(" + v.map(_dafny.toString).join(", ") + ")";
+      return "[" + v.map(_dafny.toString).join(", ") + "]";
+    }
+    return String(v);
+  },
+  print(...args) {
+    process.stdout.write(args.map(_dafny.toString).join(""));
+  },
+  div(a, b) {
+    const q = a / b;
+    const r = a % b;
+    return r !== 0n && ((r < 0n) !== (b < 0n)) ? q - 1n : q;
+  },
+  mod(a, b) {
+    const r = a % b;
+    const absB = b < 0n ? -b : b;
+    return r !== 0n && ((r < 0n) !== (b < 0n)) ? r + absB : r;
+  },
+  concat(a, b) {
+    return typeof a === "string" ? a + b : a.concat(b);
+  },
+  len(v) {
+    if (typeof v === "string" || Array.isArray(v)) return BigInt(v.length);
+    if (v && v._dafnySet) return BigInt(v._dafnySet.length);
+    if (v && v._dafnyMap) return BigInt(v._dafnyMap.length);
+    if (v && v._dafnyMultiSet) return v._dafnyMultiSet.reduce((acc, [, c]) => acc + c, 0n);
+    return 0n;
+  },
+  seqUpdate(s, idx, val) {
+    const i = Number(idx);
+    if (typeof s === "string") return s.slice(0, i) + val + s.slice(i + 1);
+    const copy = s.slice();
+    copy[i] = val;
+    return copy;
+  },
+  seqHas(s, x) {
+    return typeof s === "string" ? s.includes(x) : s.some((e) => _dafny.eq(e, x));
+  },
+  set(elems) {
+    const arr = [];
+    for (const e of elems) {
+      if (!arr.some((x) => _dafny.eq(x, e))) arr.push(e);
+    }
+    return { _dafnySet: arr };
+  },
+  setHas(s, x) { return s._dafnySet.some((e) => _dafny.eq(e, x)); },
+  setUnion(a, b) { return _dafny.set(a._dafnySet.concat(b._dafnySet)); },
+  setInter(a, b) { return _dafny.set(a._dafnySet.filter((x) => _dafny.setHas(b, x))); },
+  setDiff(a, b) { return _dafny.set(a._dafnySet.filter((x) => !_dafny.setHas(b, x))); },
+  setSubset(a, b) { return a._dafnySet.every((x) => _dafny.setHas(b, x)); },
+  ms(elems) {
+    const pairs = [];
+    for (const e of elems) {
+      const hit = pairs.find(([k]) => _dafny.eq(k, e));
+      if (hit) hit[1] += 1n;
+      else pairs.push([e, 1n]);
+    }
+    return { _dafnyMultiSet: pairs };
+  },
+  msCount(m, x) {
+    const hit = m._dafnyMultiSet.find(([k]) => _dafny.eq(k, x));
+    return hit ? hit[1] : 0n;
+  },
+  map(entries) {
+    const res = [];
+    for (const [k, v] of entries) {
+      const idx = res.findIndex(([ek]) => _dafny.eq(ek, k));
+      if (idx >= 0) res[idx] = [k, v];
+      else res.push([k, v]);
+    }
+    return { _dafnyMap: res };
+  },
+  mapHas(m, k) { return m._dafnyMap.some(([ek]) => _dafny.eq(ek, k)); },
+  mapGet(m, k) {
+    const hit = m._dafnyMap.find(([ek]) => _dafny.eq(ek, k));
+    if (!hit) throw new Error("map key missing");
+    return hit[1];
+  },
+  mapUpdate(m, k, v) { return _dafny.map(m._dafnyMap.concat([[k, v]])); },
+  expect(cond, msg) {
+    if (!cond) throw new Error(msg === undefined ? "expectation violation" : _dafny.toString(msg));
+  },
+  tuple(...xs) { xs._isTuple = true; return xs; }
+};
+"#;
+
+/// Emit a complete self-contained Node.js file for a resolved Dafny program.
+///
+/// # Errors
+/// Returns an error if an unsupported construct is encountered.
+pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String, String> {
+    let mut ctx = JsCtx::new(cp);
+    ctx.out.push_str(JS_PRELUDE);
+    ctx.out.push('\n');
+
+    for dt in &cp.program.datatypes {
+        if !dt.is_codatatype {
+            emit_datatype(&mut ctx, dt);
+        }
+    }
+    for cls in &cp.program.classes {
+        emit_class(&mut ctx, cls);
+    }
+    for c in &cp.program.consts {
+        if !c.is_ghost && !c.is_included && c.enclosing_type.is_none() {
+            emit_const(&mut ctx, c);
+        }
+    }
+    for f in &cp.program.functions {
+        if f.enclosing_datatype.is_none() && func_is_compiled(f) {
+            emit_function(&mut ctx, f, false);
+        }
+    }
+    for m in &cp.program.methods {
+        if m.enclosing_datatype.is_none() && method_is_compiled(m) {
+            emit_method(&mut ctx, m, false);
+        }
+    }
+
+    if opts.test_mode {
+        ctx.line("(function _runTests() {");
+        ctx.indent += 1;
+        ctx.line("let passed = 0; let failed = 0;");
+        for tm in ctx.cp.test_methods.clone() {
+            let mname = ctx.method_name(tm.id);
+            let label = escape_string_lit(&tm.full_name, false);
+            ctx.line("try {");
+            ctx.indent += 1;
+            ctx.line(&format!("{mname}();"));
+            ctx.line(&format!("console.log(\"PASS {label}\"); passed += 1;"));
+            ctx.indent -= 1;
+            ctx.line("} catch (err) {");
+            ctx.indent += 1;
+            ctx.line(&format!(
+                "console.log(\"FAIL {label}: \" + (err && err.message ? err.message : err)); failed += 1;"
+            ));
+            ctx.indent -= 1;
+            ctx.line("}");
+        }
+        ctx.line("console.log(`Test summary: ${passed} passed, ${failed} failed`);");
+        ctx.line("if (failed > 0) process.exitCode = 1;");
+        ctx.indent -= 1;
+        ctx.line("})();");
+    } else if let Some(main_m) = ctx.cp.main_method {
+        let mname = ctx.method_name(main_m.id);
+        ctx.line(&format!("{mname}();"));
+    }
+
+    Ok(ctx.out)
+}
+
+fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
+    let dt_name = ctx.ty_name(dt.id);
+    ctx.line(&format!("const {dt_name} = {{"));
+    ctx.indent += 1;
+    for ctor in &dt.ctors {
+        let cname = sanitize_ident(&ctor.name, JS_RESERVED);
+        let raw_cname = escape_string_lit(&ctor.name, false);
+        let non_ghost: Vec<String> = ctor
+            .params
+            .iter()
+            .filter(|p| !p.is_ghost)
+            .map(|p| sanitize_ident(&p.name, JS_RESERVED))
+            .collect();
+        let fields_arr: Vec<String> = non_ghost
+            .iter()
+            .map(|f| format!("\"{}\"", escape_string_lit(f, false)))
+            .collect();
+        let props: Vec<String> = non_ghost.iter().map(ToString::to_string).collect();
+        let params_s = non_ghost.join(", ");
+        let body_props = if props.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", props.join(", "))
+        };
+        ctx.line(&format!(
+            "{cname}({params_s}) {{ return Object.freeze({{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _fields: [{}]{body_props} }}); }},",
+            fields_arr.join(", ")
+        ));
+    }
+    ctx.indent -= 1;
+    ctx.line("};");
+}
+
+fn emit_class(ctx: &mut JsCtx<'_>, cls: &ClassHir) {
+    let cname = ctx.ty_name(cls.id);
+    ctx.line(&format!("class {cname} {{"));
+    ctx.indent += 1;
+    ctx.line("constructor() {");
+    ctx.indent += 1;
+    for fld in &cls.fields {
+        if !fld.is_ghost {
+            let fname = sanitize_ident(&fld.name, JS_RESERVED);
+            let fdef = js_default(ctx, &fld.ty);
+            ctx.line(&format!("this.{fname} = {fdef};"));
+        }
+    }
+    ctx.indent -= 1;
+    ctx.line("}");
+    for fid in &cls.functions {
+        if let Some(f) = ctx.cp.functions.get(fid).copied()
+            && func_is_compiled(f)
+        {
+            emit_function(ctx, f, true);
+        }
+    }
+    for mid in &cls.methods {
+        if let Some(m) = ctx.cp.methods.get(mid).copied()
+            && method_is_compiled(m)
+        {
+            emit_method(ctx, m, true);
+        }
+    }
+    ctx.indent -= 1;
+    ctx.line("}");
+}
+
+fn emit_const(ctx: &mut JsCtx<'_>, c: &ConstHir) {
+    let Some(init) = &c.init else {
+        return;
+    };
+    let name = ctx.const_name(c.id);
+    let e = js_expr(ctx, init);
+    ctx.line(&format!("const {name} = {e};"));
+}
+
+fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
+    ctx.locals.clear();
+    let fname = ctx.fn_name(f.id);
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .filter(|p| !p.is_ghost)
+        .map(|p| ctx.local_name(p))
+        .collect();
+    let prefix = if in_class {
+        if f.is_static { "static " } else { "" }
+    } else {
+        "function "
+    };
+    ctx.line(&format!("{prefix}{fname}({}) {{", params.join(", ")));
+    ctx.indent += 1;
+    if let Some(stmts) = &f.by_method {
+        let rets: Vec<&VarDeclHir> = f.return_var.iter().collect();
+        for rv in &rets {
+            let rname = ctx.local_name(rv);
+            let def = js_default(ctx, &rv.ty);
+            ctx.line(&format!("let {rname} = {def};"));
+        }
+        for s in stmts {
+            emit_stmt(ctx, s, &rets);
+        }
+        if let Some(rv) = &f.return_var {
+            let rname = ctx.local_name(rv);
+            ctx.line(&format!("return {rname};"));
+        }
+    } else if let Some(body) = &f.body {
+        let b = js_expr(ctx, body);
+        ctx.line(&format!("return {b};"));
+    } else {
+        ctx.line(&format!("return {};", js_default(ctx, &f.return_ty)));
+    }
+    ctx.indent -= 1;
+    ctx.line("}");
+}
+
+fn emit_method(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool) {
+    ctx.locals.clear();
+    let mname = ctx.method_name(m.id);
+    let params: Vec<String> = m
+        .params
+        .iter()
+        .filter(|p| !p.is_ghost)
+        .map(|p| ctx.local_name(p))
+        .collect();
+    let prefix = if in_class {
+        if m.is_static { "static " } else { "" }
+    } else {
+        "function "
+    };
+    ctx.line(&format!("{prefix}{mname}({}) {{", params.join(", ")));
+    ctx.indent += 1;
+    let non_ghost_rets: Vec<&VarDeclHir> = m.returns.iter().filter(|r| !r.is_ghost).collect();
+    for r in &non_ghost_rets {
+        let rname = ctx.local_name(r);
+        let def = js_default(ctx, &r.ty);
+        ctx.line(&format!("let {rname} = {def};"));
+    }
+    if let Some(body) = &m.body {
+        for s in body {
+            emit_stmt(ctx, s, &non_ghost_rets);
+        }
+    }
+    if non_ghost_rets.len() == 1 {
+        let r = ctx.local_name(non_ghost_rets[0]);
+        ctx.line(&format!("return {r};"));
+    } else if non_ghost_rets.len() > 1 {
+        let rs: Vec<String> = non_ghost_rets.iter().map(|r| ctx.local_name(r)).collect();
+        ctx.line(&format!("return [{}];", rs.join(", ")));
+    }
+    ctx.indent -= 1;
+    ctx.line("}");
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
+    if is_ghost_stmt(stmt) {
+        return;
+    }
+    match &stmt.kind {
+        TypedStmtKind::Block(stmts) => {
+            ctx.line("{");
+            ctx.indent += 1;
+            for s in stmts {
+                emit_stmt(ctx, s, ret_vars);
+            }
+            ctx.indent -= 1;
+            ctx.line("}");
+        }
+        TypedStmtKind::VarDecl { vars, init } => {
+            let exec_vars: Vec<&VarDeclHir> = vars.iter().filter(|v| !v.is_ghost).collect();
+            if exec_vars.is_empty() {
+                return;
+            }
+            if let Some(TypedVarInit::Assign(rhss)) = init
+                && exec_vars.len() == rhss.len()
+            {
+                for (v, r) in exec_vars.iter().zip(rhss.iter()) {
+                    let vn = ctx.local_name(v);
+                    let rs = match r {
+                        TypedAssignRhs::Expr(e) => js_expr(ctx, e),
+                        TypedAssignRhs::Havoc(_) => js_default(ctx, &v.ty),
+                    };
+                    ctx.line(&format!("let {vn} = {rs};"));
+                }
+            } else {
+                for v in exec_vars {
+                    let vn = ctx.local_name(v);
+                    let def = js_default(ctx, &v.ty);
+                    ctx.line(&format!("let {vn} = {def};"));
+                }
+            }
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            let mut tmps = Vec::with_capacity(rhs.len());
+            for r in rhs {
+                let tmp = format!("_rhs_{}", ctx.tmp_counter);
+                ctx.tmp_counter += 1;
+                let rs = match r {
+                    TypedAssignRhs::Expr(e) => js_expr(ctx, e),
+                    TypedAssignRhs::Havoc(_) => "null".to_owned(),
+                };
+                ctx.line(&format!("const {tmp} = {rs};"));
+                tmps.push(tmp);
+            }
+            for (l, t) in lhs.iter().zip(tmps.iter()) {
+                emit_single_lhs_assign(ctx, l, t);
+            }
+        }
+        TypedStmtKind::MethodCall {
+            method,
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            let mname = ctx.method_name(*method);
+            let m_hir = ctx.cp.methods.get(method).copied();
+            let cargs: Vec<String> = args
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| {
+                    m_hir.is_none_or(|m| m.params.get(*idx).is_none_or(|p| !p.is_ghost))
+                })
+                .map(|(_, a)| js_expr(ctx, a))
+                .collect();
+            let call = if let Some(recv) = receiver
+                && m_hir.is_some_and(|m| !m.is_static)
+            {
+                format!("{}.{mname}({})", js_expr(ctx, recv), cargs.join(", "))
+            } else if let Some(oid) = m_hir.and_then(|m| m.enclosing_datatype) {
+                format!("{}.{mname}({})", ctx.ty_name(oid), cargs.join(", "))
+            } else {
+                format!("{mname}({})", cargs.join(", "))
+            };
+            if outs.is_empty() {
+                ctx.line(&format!("{call};"));
+            } else if outs.len() == 1 {
+                let tmp = format!("_call_{}", ctx.tmp_counter);
+                ctx.tmp_counter += 1;
+                ctx.line(&format!("const {tmp} = {call};"));
+                emit_single_lhs_assign(ctx, &outs[0], &tmp);
+            } else {
+                let tmp = format!("_call_{}", ctx.tmp_counter);
+                ctx.tmp_counter += 1;
+                ctx.line(&format!("const {tmp} = {call};"));
+                for (i, l) in outs.iter().enumerate() {
+                    emit_single_lhs_assign(ctx, l, &format!("{tmp}[{i}]"));
+                }
+            }
+        }
+        TypedStmtKind::ExprStmt(e) => {
+            let es = js_expr(ctx, e);
+            ctx.line(&format!("{es};"));
+        }
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let cs = cond
+                .as_ref()
+                .map_or_else(|| "true".to_owned(), |c| js_expr(ctx, c));
+            ctx.line(&format!("if ({cs}) {{"));
+            ctx.indent += 1;
+            for s in then_branch {
+                emit_stmt(ctx, s, ret_vars);
+            }
+            ctx.indent -= 1;
+            if let Some(el) = else_branch {
+                ctx.line("} else {");
+                ctx.indent += 1;
+                emit_stmt(ctx, el, ret_vars);
+                ctx.indent -= 1;
+            }
+            ctx.line("}");
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (idx, (guard, body, _)) in cases.iter().enumerate() {
+                let gs = js_expr(ctx, guard);
+                let kw = if idx == 0 { "if" } else { "} else if" };
+                ctx.line(&format!("{kw} ({gs}) {{"));
+                ctx.indent += 1;
+                for s in body {
+                    emit_stmt(ctx, s, ret_vars);
+                }
+                ctx.indent -= 1;
+            }
+            if !cases.is_empty() {
+                ctx.line("}");
+            }
+        }
+        TypedStmtKind::While { cond, body, .. } => {
+            let cs = cond
+                .as_ref()
+                .map_or_else(|| "true".to_owned(), |c| js_expr(ctx, c));
+            ctx.line(&format!("while ({cs}) {{"));
+            ctx.indent += 1;
+            if let Some(b) = body {
+                for s in b {
+                    emit_stmt(ctx, s, ret_vars);
+                }
+            }
+            ctx.indent -= 1;
+            ctx.line("}");
+        }
+        TypedStmtKind::For {
+            var,
+            start,
+            dir,
+            end,
+            body,
+            ..
+        } => {
+            let vn = ctx.local_name(var);
+            let ss = js_expr(ctx, start);
+            ctx.line(&format!("let {vn} = {ss};"));
+            if let Some(end_e) = end {
+                let es = js_expr(ctx, end_e);
+                let lim = format!("_end_{}", ctx.tmp_counter);
+                ctx.tmp_counter += 1;
+                ctx.line(&format!("const {lim} = {es};"));
+                if *dir == ForDir::To {
+                    ctx.line(&format!("for (; {vn} < {lim}; {vn} += 1n) {{"));
+                } else {
+                    ctx.line(&format!("for (; {vn} > {lim}; ) {{"));
+                    ctx.line(&format!("  {vn} -= 1n;"));
+                }
+                ctx.indent += 1;
+                if let Some(b) = body {
+                    for s in b {
+                        emit_stmt(ctx, s, ret_vars);
+                    }
+                }
+                ctx.indent -= 1;
+                ctx.line("}");
+            }
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            let sc_tmp = format!("_m_{}", ctx.tmp_counter);
+            ctx.tmp_counter += 1;
+            let sc = js_expr(ctx, scrutinee);
+            ctx.line(&format!("const {sc_tmp} = {sc};"));
+            for (idx, c) in cases.iter().enumerate() {
+                let mut bindings = Vec::new();
+                let cond = js_pattern_cond(ctx, &sc_tmp, &c.pattern, &mut bindings);
+                let kw = if idx == 0 { "if" } else { "} else if" };
+                ctx.line(&format!("{kw} ({cond}) {{"));
+                ctx.indent += 1;
+                for (name, val_expr) in bindings {
+                    ctx.line(&format!("let {name} = {val_expr};"));
+                }
+                for s in &c.body {
+                    emit_stmt(ctx, s, ret_vars);
+                }
+                ctx.indent -= 1;
+            }
+            if !cases.is_empty() {
+                ctx.line("}");
+            }
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            let es = js_expr(ctx, expr);
+            match msg {
+                Some(m) => {
+                    let ms = js_expr(ctx, m);
+                    ctx.line(&format!("_dafny.expect({es}, {ms});"));
+                }
+                None => ctx.line(&format!("_dafny.expect({es});")),
+            }
+        }
+        TypedStmtKind::Return { values } => {
+            if values.is_empty() {
+                if ret_vars.is_empty() {
+                    ctx.line("return;");
+                } else if ret_vars.len() == 1 {
+                    let r = ctx.local_name(ret_vars[0]);
+                    ctx.line(&format!("return {r};"));
+                } else {
+                    let rs: Vec<String> = ret_vars.iter().map(|r| ctx.local_name(r)).collect();
+                    ctx.line(&format!("return [{}];", rs.join(", ")));
+                }
+            } else if values.len() == 1 {
+                let v = js_expr(ctx, &values[0]);
+                ctx.line(&format!("return {v};"));
+            } else {
+                let vs: Vec<String> = values.iter().map(|v| js_expr(ctx, v)).collect();
+                ctx.line(&format!("return [{}];", vs.join(", ")));
+            }
+        }
+        TypedStmtKind::Break { .. } => ctx.line("break;"),
+        TypedStmtKind::Continue { .. } => ctx.line("continue;"),
+        TypedStmtKind::Label { stmt, .. } => emit_stmt(ctx, stmt, ret_vars),
+        TypedStmtKind::Print(args) => {
+            let ps: Vec<String> = args.iter().map(|a| js_expr(ctx, a)).collect();
+            ctx.line(&format!("_dafny.print({});", ps.join(", ")));
+        }
+        TypedStmtKind::AssignSuchThat { .. }
+        | TypedStmtKind::Assert { .. }
+        | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Calc { .. }
+        | TypedStmtKind::Forall { .. }
+        | TypedStmtKind::Opaque { .. } => {}
+    }
+}
+
+fn emit_single_lhs_assign(ctx: &mut JsCtx<'_>, lhs: &TypedAssignLhs, val: &str) {
+    match lhs {
+        TypedAssignLhs::Local(id, name, _, _) => {
+            let lname = ctx.lookup_local(*id, name);
+            ctx.line(&format!("{lname} = {val};"));
+        }
+        TypedAssignLhs::Field {
+            receiver, field, ..
+        } => {
+            let rs = js_expr(ctx, receiver);
+            let fn_s = sanitize_ident(field, JS_RESERVED);
+            ctx.line(&format!("{rs}.{fn_s} = {val};"));
+        }
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            let rs = js_expr(ctx, receiver);
+            let i0 = indices.first().map_or_else(
+                || "0".to_owned(),
+                |i| format!("Number({})", js_expr(ctx, i)),
+            );
+            ctx.line(&format!("{rs}[{i0}] = {val};"));
+        }
+    }
+}
+
+fn js_pattern_cond(
+    ctx: &mut JsCtx<'_>,
+    scrut: &str,
+    pat: &TypedPattern,
+    bindings: &mut Vec<(String, String)>,
+) -> String {
+    match pat {
+        TypedPattern::Wildcard(_, _) => "true".to_owned(),
+        TypedPattern::Var(v) => {
+            let vn = ctx.local_name(v);
+            bindings.push((vn, scrut.to_owned()));
+            "true".to_owned()
+        }
+        TypedPattern::Lit(e) => {
+            let ls = js_expr(ctx, e);
+            format!("_dafny.eq({scrut}, {ls})")
+        }
+        TypedPattern::Ctor {
+            datatype,
+            ctor_idx,
+            args,
+            ..
+        } => {
+            let Some(dt) = ctx.cp.datatypes.get(datatype) else {
+                return "false".to_owned();
+            };
+            let Some(ctor) = dt.ctors.get(*ctor_idx) else {
+                return "false".to_owned();
+            };
+            let raw_cname = escape_string_lit(&ctor.name, false);
+            let mut conds = vec![format!("({scrut} && {scrut}._tag === \"{raw_cname}\")")];
+            let non_ghost: Vec<&bayleaf_resolve::hir::DatatypeFieldHir> =
+                ctor.params.iter().filter(|p| !p.is_ghost).collect();
+            for (f, subpat) in non_ghost.iter().zip(args.iter()) {
+                let fname = sanitize_ident(&f.name, JS_RESERVED);
+                let field_access = format!("{scrut}.{fname}");
+                conds.push(js_pattern_cond(ctx, &field_access, subpat, bindings));
+            }
+            conds.join(" && ")
+        }
+        TypedPattern::Tuple { elems, .. } => {
+            let mut conds = vec![format!("Array.isArray({scrut})")];
+            for (idx, subpat) in elems.iter().enumerate() {
+                let elem_access = format!("{scrut}[{idx}]");
+                conds.push(js_pattern_cond(ctx, &elem_access, subpat, bindings));
+            }
+            conds.join(" && ")
+        }
+        TypedPattern::Or { left, right, .. } => {
+            let mut lb = Vec::new();
+            let lc = js_pattern_cond(ctx, scrut, left, &mut lb);
+            let mut rb = Vec::new();
+            let rc = js_pattern_cond(ctx, scrut, right, &mut rb);
+            format!("(({lc}) || ({rc}))")
+        }
+    }
+}
+
+fn js_default(ctx: &JsCtx<'_>, ty: &Ty) -> String {
+    match ctx.cp.unwrap_ty(ty) {
+        Ty::Bool => "false".to_owned(),
+        Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => "0n".to_owned(),
+        Ty::Real => "0.0".to_owned(),
+        Ty::Char => "\"\\u0000\"".to_owned(),
+        Ty::Seq(inner) => {
+            if matches!(inner.as_ref(), Ty::Char) {
+                "\"\"".to_owned()
+            } else {
+                "[]".to_owned()
+            }
+        }
+        Ty::Set(_) | Ty::ISet(_) => "_dafny.set([])".to_owned(),
+        Ty::MultiSet(_) => "_dafny.ms([])".to_owned(),
+        Ty::Map(_, _) | Ty::IMap(_, _) => "_dafny.map([])".to_owned(),
+        _ => "null".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
+    match &expr.kind {
+        TypedExprKind::BoolLit(b) => b.to_string(),
+        TypedExprKind::IntLit(s) => format!("{s}n"),
+        TypedExprKind::RealLit(s) => s.clone(),
+        TypedExprKind::CharLit(s) => format!("'{}'", escape_char_lit(s, false)),
+        TypedExprKind::StringLit(s) => format!("\"{}\"", escape_string_lit(s, false)),
+        TypedExprKind::Local(id, name) => ctx.lookup_local(*id, name),
+        TypedExprKind::ConstRef(id, _) => ctx.const_name(*id),
+        TypedExprKind::This => "this".to_owned(),
+        TypedExprKind::Null => "null".to_owned(),
+        TypedExprKind::Tuple(elems) => {
+            let es: Vec<String> = elems.iter().map(|e| js_expr(ctx, e)).collect();
+            format!("_dafny.tuple({})", es.join(", "))
+        }
+        TypedExprKind::TupleIndex { receiver, index } => {
+            format!("({})[{index}]", js_expr(ctx, receiver))
+        }
+        TypedExprKind::SeqDisplay(elems) => {
+            let es: Vec<String> = elems.iter().map(|e| js_expr(ctx, e)).collect();
+            if expr.ty.is_string() {
+                format!("[{}].join(\"\")", es.join(", "))
+            } else {
+                format!("[{}]", es.join(", "))
+            }
+        }
+        TypedExprKind::SeqComprehension { len, init } => {
+            let ls = js_expr(ctx, len);
+            let is = js_expr(ctx, init);
+            format!("Array.from({{ length: Number({ls}) }}, (_, _i) => ({is})(BigInt(_i)))")
+        }
+        TypedExprKind::SetDisplay { elems, .. } => {
+            let es: Vec<String> = elems.iter().map(|e| js_expr(ctx, e)).collect();
+            format!("_dafny.set([{}])", es.join(", "))
+        }
+        TypedExprKind::MultiSetDisplay(elems) => {
+            let es: Vec<String> = elems.iter().map(|e| js_expr(ctx, e)).collect();
+            format!("_dafny.ms([{}])", es.join(", "))
+        }
+        TypedExprKind::MultiSetFrom(inner) => {
+            let ins = js_expr(ctx, inner);
+            if matches!(ctx.cp.unwrap_ty(&inner.ty), Ty::Seq(_)) {
+                format!("_dafny.ms(typeof ({ins}) === \"string\" ? Array.from({ins}) : {ins})")
+            } else {
+                format!("_dafny.ms(({ins})._dafnySet)")
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            let es: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("[{}, {}]", js_expr(ctx, k), js_expr(ctx, v)))
+                .collect();
+            format!("_dafny.map([{}])", es.join(", "))
+        }
+        TypedExprKind::Cardinality(inner) => format!("_dafny.len({})", js_expr(ctx, inner)),
+        TypedExprKind::Unary { op, expr: inner } => {
+            let ins = js_expr(ctx, inner);
+            match op {
+                UnOp::Not => format!("!({ins})"),
+                UnOp::Neg => format!("-({ins})"),
+                UnOp::BitNot => format!("~({ins})"),
+            }
+        }
+        TypedExprKind::Binary { op, left, right } => js_binary(ctx, *op, left, right),
+        TypedExprKind::ChainedRel { first, ops } => {
+            let mut prev = first.as_ref();
+            let mut parts = Vec::with_capacity(ops.len());
+            for (op, rhs) in ops {
+                parts.push(format!("({})", js_binary(ctx, *op, prev, rhs)));
+                prev = rhs;
+            }
+            parts.join(" && ")
+        }
+        TypedExprKind::Cast { expr: inner, to } => {
+            let ins = js_expr(ctx, inner);
+            match (ctx.cp.unwrap_ty(&inner.ty), ctx.cp.unwrap_ty(to)) {
+                (Ty::Char, Ty::Int | Ty::Nat) => format!("BigInt(({ins}).codePointAt(0) || 0)"),
+                (Ty::Int | Ty::Nat, Ty::Char) => format!("String.fromCodePoint(Number({ins}))"),
+                (_, Ty::Real) => format!("Number({ins})"),
+                (Ty::Real, Ty::Int | Ty::Nat) => format!("BigInt(Math.floor({ins}))"),
+                _ => ins,
+            }
+        }
+        TypedExprKind::DatatypeCtor {
+            datatype,
+            ctor_idx,
+            args,
+            ..
+        } => {
+            let dt_name = ctx.ty_name(*datatype);
+            let Some(dt) = ctx.cp.datatypes.get(datatype) else {
+                return "null".to_owned();
+            };
+            let Some(ctor) = dt.ctors.get(*ctor_idx) else {
+                return "null".to_owned();
+            };
+            let cname = sanitize_ident(&ctor.name, JS_RESERVED);
+            let cargs: Vec<String> = ctor
+                .params
+                .iter()
+                .zip(args.iter())
+                .filter(|(p, _)| !p.is_ghost)
+                .map(|(_, a)| js_expr(ctx, a))
+                .collect();
+            format!("{dt_name}.{cname}({})", cargs.join(", "))
+        }
+        TypedExprKind::DatatypeDiscriminator {
+            receiver,
+            datatype,
+            ctor_idx,
+        } => {
+            let Some(dt) = ctx.cp.datatypes.get(datatype) else {
+                return "false".to_owned();
+            };
+            let Some(ctor) = dt.ctors.get(*ctor_idx) else {
+                return "false".to_owned();
+            };
+            let raw_cname = escape_string_lit(&ctor.name, false);
+            format!("({})._tag === \"{raw_cname}\"", js_expr(ctx, receiver))
+        }
+        TypedExprKind::DatatypeDestructor {
+            receiver,
+            field_name,
+            ..
+        } => {
+            format!(
+                "({}).{}",
+                js_expr(ctx, receiver),
+                sanitize_ident(field_name, JS_RESERVED)
+            )
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver,
+            datatype,
+            updates,
+        } => {
+            let r_s = js_expr(ctx, receiver);
+            let upd_pairs: Vec<String> = updates
+                .iter()
+                .map(|(k, v)| format!("{}: {}", sanitize_ident(k, JS_RESERVED), js_expr(ctx, v)))
+                .collect();
+            let _ = datatype;
+            format!("Object.freeze({{ ...({r_s}), {} }})", upd_pairs.join(", "))
+        }
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } => {
+            let fname = ctx.fn_name(*func);
+            let f_hir = ctx.cp.functions.get(func).copied();
+            let cargs: Vec<String> = args
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| {
+                    f_hir.is_none_or(|f| f.params.get(*idx).is_none_or(|p| !p.is_ghost))
+                })
+                .map(|(_, a)| js_expr(ctx, a))
+                .collect();
+            if let Some(recv) = receiver
+                && f_hir.is_some_and(|f| !f.is_static)
+            {
+                format!("{}.{fname}({})", js_expr(ctx, recv), cargs.join(", "))
+            } else if let Some(oid) = f_hir.and_then(|f| f.enclosing_datatype) {
+                format!("{}.{fname}({})", ctx.ty_name(oid), cargs.join(", "))
+            } else {
+                format!("{fname}({})", cargs.join(", "))
+            }
+        }
+        TypedExprKind::Apply { callee, args } => {
+            let cs = js_expr(ctx, callee);
+            let as_s: Vec<String> = args.iter().map(|a| js_expr(ctx, a)).collect();
+            format!("({cs})({})", as_s.join(", "))
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            let rs = js_expr(ctx, receiver);
+            let i0 = indices
+                .first()
+                .map_or_else(|| "0n".to_owned(), |i| js_expr(ctx, i));
+            match ctx.cp.unwrap_ty(&receiver.ty) {
+                Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapGet({rs}, {i0})"),
+                _ => format!("({rs})[Number({i0})]"),
+            }
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            let rs = js_expr(ctx, receiver);
+            let is = js_expr(ctx, index);
+            let vs = js_expr(ctx, value);
+            match ctx.cp.unwrap_ty(&receiver.ty) {
+                Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapUpdate({rs}, {is}, {vs})"),
+                _ => format!("_dafny.seqUpdate({rs}, {is}, {vs})"),
+            }
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            let rs = js_expr(ctx, receiver);
+            let ss = start.as_ref().map_or_else(
+                || "0".to_owned(),
+                |s| format!("Number({})", js_expr(ctx, s)),
+            );
+            end.as_ref().map_or_else(
+                || format!("({rs}).slice({ss})"),
+                |e| format!("({rs}).slice({ss}, Number({}))", js_expr(ctx, e)),
+            )
+        }
+        TypedExprKind::MapMember { receiver, member } => {
+            let rs = js_expr(ctx, receiver);
+            match member {
+                bayleaf_resolve::hir::MapMemberKind::Keys => {
+                    format!("_dafny.set(({rs})._dafnyMap.map(([k]) => k))")
+                }
+                bayleaf_resolve::hir::MapMemberKind::Values => {
+                    format!("_dafny.set(({rs})._dafnyMap.map(([, v]) => v))")
+                }
+                bayleaf_resolve::hir::MapMemberKind::Items => {
+                    format!("_dafny.set(({rs})._dafnyMap.map(([k, v]) => _dafny.tuple(k, v)))")
+                }
+            }
+        }
+        TypedExprKind::RealFloor(inner) => format!("BigInt(Math.floor({}))", js_expr(ctx, inner)),
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => format!(
+            "(({}) ? ({}) : ({}))",
+            js_expr(ctx, cond),
+            js_expr(ctx, then_branch),
+            js_expr(ctx, else_branch)
+        ),
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
+            let mut bindings = Vec::new();
+            for (v, r) in vars.iter().zip(rhs.iter()) {
+                if !v.is_ghost {
+                    bindings.push(format!(
+                        "const {} = {};",
+                        ctx.local_name(v),
+                        js_expr(ctx, r)
+                    ));
+                }
+            }
+            let bs = js_expr(ctx, body);
+            format!("(() => {{ {} return {bs}; }})()", bindings.join(" "))
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            let sc = js_expr(ctx, scrutinee);
+            let mut out = String::from("((_m) => { ");
+            for (idx, c) in cases.iter().enumerate() {
+                let mut binds = Vec::new();
+                let cond = js_pattern_cond(ctx, "_m", &c.pattern, &mut binds);
+                let kw = if idx == 0 { "if" } else { "else if" };
+                let mut decls_s = String::new();
+                for (n, e) in &binds {
+                    let _ = write!(decls_s, "const {n} = {e}; ");
+                }
+                let body_s = js_expr(ctx, &c.body);
+                let _ = write!(out, "{kw} ({cond}) {{ {decls_s}return {body_s}; }} ");
+            }
+            out.push_str("throw new Error(\"non-exhaustive match\"); })(");
+            out.push_str(&sc);
+            out.push(')');
+            out
+        }
+        TypedExprKind::FieldRead {
+            receiver, field, ..
+        } => format!(
+            "({}).{}",
+            js_expr(ctx, receiver),
+            sanitize_ident(field, JS_RESERVED)
+        ),
+        TypedExprKind::ArrayLength { receiver, .. } => {
+            format!("_dafny.len({})", js_expr(ctx, receiver))
+        }
+        TypedExprKind::NewObject {
+            class_id,
+            ctor_id,
+            args,
+            ..
+        } => {
+            let Some(cid) = class_id else {
+                return "null".to_owned();
+            };
+            let cname = ctx.ty_name(*cid);
+            ctor_id.as_ref().map_or_else(
+                || format!("new {cname}()"),
+                |ctor| {
+                    let mname = ctx.method_name(*ctor);
+                    let cargs: Vec<String> = args.iter().map(|a| js_expr(ctx, a)).collect();
+                    format!(
+                        "(() => {{ const _o = new {cname}(); _o.{mname}({}); return _o; }})()",
+                        cargs.join(", ")
+                    )
+                },
+            )
+        }
+        TypedExprKind::NewArray {
+            elem_ty,
+            dims,
+            init,
+            ..
+        } => {
+            if dims.is_empty() {
+                init.as_ref().map_or_else(
+                    || "[]".to_owned(),
+                    |e| format!("({}).slice()", js_expr(ctx, e)),
+                )
+            } else {
+                let d0 = dims
+                    .first()
+                    .map_or_else(|| "0n".to_owned(), |d| js_expr(ctx, d));
+                if let Some(e) = init {
+                    let f_s = js_expr(ctx, e);
+                    format!(
+                        "Array.from({{ length: Number({d0}) }}, (_, _i) => ({f_s})(BigInt(_i)))"
+                    )
+                } else {
+                    let val = js_default(ctx, elem_ty);
+                    format!("Array.from({{ length: Number({d0}) }}, () => ({val}))")
+                }
+            }
+        }
+        TypedExprKind::Lambda { params, body, .. } => {
+            let ps: Vec<String> = params
+                .iter()
+                .filter(|p| !p.is_ghost)
+                .map(|p| ctx.local_name(p))
+                .collect();
+            format!("(({}) => {})", ps.join(", "), js_expr(ctx, body))
+        }
+        TypedExprKind::SetComprehension { kind, .. } => match kind {
+            CompKind::Set | CompKind::Iset => "_dafny.set([])".to_owned(),
+            CompKind::Map | CompKind::Imap => "_dafny.map([])".to_owned(),
+        },
+        _ => js_default(ctx, &expr.ty),
+    }
+}
+
+fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr) -> String {
+    let ls = js_expr(ctx, left);
+    let rs = js_expr(ctx, right);
+    let lty = ctx.cp.unwrap_ty(&left.ty);
+    match op {
+        BinOp::Equiv | BinOp::Eq => format!("_dafny.eq({ls}, {rs})"),
+        BinOp::Neq => format!("!_dafny.eq({ls}, {rs})"),
+        BinOp::Implies => format!("(!({ls}) || ({rs}))"),
+        BinOp::Explies => format!("(({ls}) || !({rs}))"),
+        BinOp::And => format!("(({ls}) && ({rs}))"),
+        BinOp::Or => format!("(({ls}) || ({rs}))"),
+        BinOp::Lt => match lty {
+            Ty::Set(_) | Ty::ISet(_) => {
+                format!("(_dafny.len({ls}) < _dafny.len({rs}) && _dafny.setSubset({ls}, {rs}))")
+            }
+            _ => format!("(({ls}) < ({rs}))"),
+        },
+        BinOp::Le => match lty {
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({ls}, {rs})"),
+            _ => format!("(({ls}) <= ({rs}))"),
+        },
+        BinOp::Gt => match lty {
+            Ty::Set(_) | Ty::ISet(_) => {
+                format!("(_dafny.len({ls}) > _dafny.len({rs}) && _dafny.setSubset({rs}, {ls}))")
+            }
+            _ => format!("(({ls}) > ({rs}))"),
+        },
+        BinOp::Ge => match lty {
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({rs}, {ls})"),
+            _ => format!("(({ls}) >= ({rs}))"),
+        },
+        BinOp::Disjoint => format!("(_dafny.len(_dafny.setInter({ls}, {rs})) === 0n)"),
+        BinOp::In => match ctx.cp.unwrap_ty(&right.ty) {
+            Ty::Seq(_) => format!("_dafny.seqHas({rs}, {ls})"),
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setHas({rs}, {ls})"),
+            Ty::MultiSet(_) => format!("(_dafny.msCount({rs}, {ls}) > 0n)"),
+            Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapHas({rs}, {ls})"),
+            _ => "false".to_owned(),
+        },
+        BinOp::NotIn => match ctx.cp.unwrap_ty(&right.ty) {
+            Ty::Seq(_) => format!("!_dafny.seqHas({rs}, {ls})"),
+            Ty::Set(_) | Ty::ISet(_) => format!("!_dafny.setHas({rs}, {ls})"),
+            Ty::MultiSet(_) => format!("(_dafny.msCount({rs}, {ls}) === 0n)"),
+            Ty::Map(_, _) | Ty::IMap(_, _) => format!("!_dafny.mapHas({rs}, {ls})"),
+            _ => "true".to_owned(),
+        },
+        BinOp::Add => match lty {
+            Ty::Seq(_) => format!("_dafny.concat({ls}, {rs})"),
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setUnion({ls}, {rs})"),
+            _ => format!("(({ls}) + ({rs}))"),
+        },
+        BinOp::Sub => match lty {
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setDiff({ls}, {rs})"),
+            _ => format!("(({ls}) - ({rs}))"),
+        },
+        BinOp::Mul => match lty {
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setInter({ls}, {rs})"),
+            _ => format!("(({ls}) * ({rs}))"),
+        },
+        BinOp::Div => match lty {
+            Ty::Real => format!("(({ls}) / ({rs}))"),
+            _ => format!("_dafny.div({ls}, {rs})"),
+        },
+        BinOp::Mod => format!("_dafny.mod({ls}, {rs})"),
+        BinOp::ShiftLeft => format!("(({ls}) << ({rs}))"),
+        BinOp::ShiftRight => format!("(({ls}) >> ({rs}))"),
+        BinOp::BitAnd => format!("(({ls}) & ({rs}))"),
+        BinOp::BitOr => format!("(({ls}) | ({rs}))"),
+        BinOp::BitXor => format!("(({ls}) ^ ({rs}))"),
+        BinOp::DecreasesTo | BinOp::NonincreasesTo => "true".to_owned(),
+    }
+}
