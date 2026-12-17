@@ -802,6 +802,7 @@ fn register_iterator(
             name: "more".to_owned(),
             ty: Ty::Bool,
             is_ghost: false,
+            is_assumption: false,
             span: it.span,
         }],
         requires: Vec::new(),
@@ -922,6 +923,7 @@ fn register_type_decl(
                     name: binder.name.clone(),
                     ty: binder_ty.clone(),
                     is_ghost: false,
+                    is_assumption: false,
                     span: binder.span,
                 },
                 base: binder_ty,
@@ -1513,6 +1515,7 @@ fn apply_refinement(
                     name: b.name,
                     ty: child_base,
                     is_ghost: false,
+                    is_assumption: false,
                     span: b.span,
                 })
             } else {
@@ -3140,6 +3143,7 @@ fn register_newtype(
         name: b.name.clone(),
         ty: init_base.clone(),
         is_ghost: false,
+        is_assumption: false,
         span: b.span,
     });
     let (tp_hirs, tp_map) = build_type_params(ctx, &nt.type_params);
@@ -3568,6 +3572,7 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
         name: "this".to_owned(),
         ty,
         is_ghost: false,
+        is_assumption: false,
         span,
     })
 }
@@ -3830,6 +3835,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 name,
                 ty,
                 is_ghost: p.is_ghost,
+                is_assumption: false,
                 span: p.span,
             });
         }
@@ -3854,6 +3860,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             name: rn.name.clone(),
             ty: return_ty.clone(),
             is_ghost: false,
+            is_assumption: false,
             span: rn.span,
         });
         let this_param = if pf.decl.is_static {
@@ -3902,6 +3909,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 name,
                 ty,
                 is_ghost: p.is_ghost,
+                is_assumption: false,
                 span: p.span,
             });
         }
@@ -3927,6 +3935,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 name,
                 ty,
                 is_ghost: r.is_ghost,
+                is_assumption: false,
                 span: r.span,
             });
         }

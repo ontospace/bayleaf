@@ -537,6 +537,53 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    #[must_use]
+    pub fn box_roundtrip_assumption(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        let mut cur = ty;
+        while let Ty::Subset { base, .. } | Ty::Ghost(base) = cur {
+            cur = base.as_ref();
+        }
+        let bx = BoogieExpr::var("$bx");
+        let qv = vec![("$bx".to_owned(), BoogieSort::Box)];
+        match cur {
+            Ty::Set(elem) | Ty::ISet(elem) if self.sort_of_ty(elem) != BoogieSort::Box => {
+                let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx.clone()));
+                let rt = BoogieExpr::eq(self.box_expr(self.unbox_expr(bx.clone(), elem), elem), bx);
+                Some(BoogieExpr::forall(
+                    qv,
+                    vec![vec![mem.clone()]],
+                    None,
+                    BoogieExpr::implies(mem, rt),
+                ))
+            }
+            Ty::MultiSet(elem) if self.sort_of_ty(elem) != BoogieSort::Box => {
+                let cnt = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx.clone()));
+                let pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), cnt.clone());
+                let rt = BoogieExpr::eq(self.box_expr(self.unbox_expr(bx.clone(), elem), elem), bx);
+                Some(BoogieExpr::forall(
+                    qv,
+                    vec![vec![cnt]],
+                    None,
+                    BoogieExpr::implies(pos, rt),
+                ))
+            }
+            Ty::Map(k, _) | Ty::IMap(k, _) if self.sort_of_ty(k) != BoogieSort::Box => {
+                let mem = BoogieExpr::Select(
+                    Box::new(BoogieExpr::app("Map#Domain", vec![expr.clone()])),
+                    Box::new(bx.clone()),
+                );
+                let rt = BoogieExpr::eq(self.box_expr(self.unbox_expr(bx.clone(), k), k), bx);
+                Some(BoogieExpr::forall(
+                    qv,
+                    vec![vec![mem.clone()]],
+                    None,
+                    BoogieExpr::implies(mem, rt),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub fn ensure_tuple_arity(&mut self, arity: usize) {
         if arity >= 2 {
             self.tuple_arities.insert(arity);

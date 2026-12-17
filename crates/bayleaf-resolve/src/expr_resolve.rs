@@ -1594,6 +1594,7 @@ fn resolve_expr_inner(
                     name: bv.name.name.clone(),
                     ty,
                     is_ghost: eff_ghost,
+                    is_assumption: false,
                     span: bv.span,
                 });
             }
@@ -1702,6 +1703,7 @@ fn resolve_expr_inner(
                     name: p.name.name.clone(),
                     ty,
                     is_ghost: false,
+                    is_assumption: false,
                     span: p.span,
                 });
             }
@@ -3666,6 +3668,7 @@ fn resolve_call_target(
                     name: p.name.clone(),
                     ty: p.ty.clone(),
                     is_ghost: false,
+                    is_assumption: false,
                     span: p.span,
                 })
                 .collect();
@@ -4492,6 +4495,7 @@ pub fn resolve_bound_vars(
             name: bv.name.name.clone(),
             ty,
             is_ghost: true,
+            is_assumption: false,
             span: bv.span,
         });
     }
@@ -4688,6 +4692,7 @@ pub fn resolve_pattern(
                 name: ident.name.clone(),
                 ty: exp,
                 is_ghost: pat_is_ghost,
+                is_assumption: false,
                 span: ident.span,
             })
         }

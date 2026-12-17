@@ -22,6 +22,7 @@ pub struct VarDeclHir {
     pub name: String,
     pub ty: Ty,
     pub is_ghost: bool,
+    pub is_assumption: bool,
     pub span: Span,
 }
 

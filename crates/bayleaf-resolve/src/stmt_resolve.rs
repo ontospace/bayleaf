@@ -740,11 +740,11 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             span: blk.span,
         },
         Stmt::VarDecl {
+            attrs,
             is_ghost,
             vars,
             init,
             span,
-            ..
         } => {
             // If init is a call to a method with multiple returns, handle that smoothly.
             if let Some(VarInit::Assign(rhs_list)) = init
@@ -819,6 +819,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         name: bv.name.name.clone(),
                         ty,
                         is_ghost: *is_ghost,
+                        is_assumption: false,
                         span: bv.span,
                     });
                 }
@@ -957,6 +958,8 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     name: bv.name.name.clone(),
                     ty: final_ty,
                     is_ghost: *is_ghost,
+                    is_assumption: (idx == 0 && has_attr(attrs, "assumption"))
+                        || has_attr(&bv.attrs, "assumption"),
                     span: bv.span,
                 });
             }
@@ -1321,6 +1324,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 name: var.name.name.clone(),
                 ty: final_ty,
                 is_ghost: false,
+                is_assumption: false,
                 span: var.span,
             };
             TypedStmt {

@@ -1476,4 +1476,127 @@ class {:autocontracts} Box {
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::Success, "out={out}");
     }
+
+    #[test]
+    fn verifies_set_emptiness_such_that_and_newtype_box_roundtrip() {
+        let src = r"
+newtype T1 = nat
+method PickFromSets(s: set<int>, t: set<T1>)
+  requires s != {} && t != {}
+{
+  var x: int :| x in s;
+  var y: T1 :| y in t;
+  assert x in s && y in t;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_map_identity_update_and_empty_multiset_equality() {
+        let src = r"
+datatype State = State(m: map<int, bool>)
+lemma MapAndMultiset(s: State, a: multiset<int>, b: multiset<int>)
+  requires 42 in s.m
+  requires a == multiset(s.m.Keys) && |b| == 0
+  requires s.m == map[] && |a| == 0
+{
+  var s' := s.(m := s.m[42 := s.m[42]]);
+  assert s' == s;
+  assert a == b;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn verifies_total_arrow_requires_and_fn_handle_trigger() {
+        let src = r"
+lemma {:axiom} ExtLaw(x: int, f: int -> int)
+  requires forall y :: f.requires(y)
+  ensures forall y :: f(y) + x == f(x) + y
+
+ghost function Identity(z: int): int { z }
+
+lemma TestHandle(v: int, w: int)
+{
+  ExtLaw(w, Identity);
+  assert Identity(v) + w == Identity(w) + v;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn initializes_assumption_bool_variables_to_true() {
+        let src = r"
+method AssumptionVars(x: int) {
+  ghost var {:assumption} a0: bool;
+  ghost var {:assumption} a1: bool, a2: bool, {:assumption} a3: bool;
+  assert a0 && a1 && a3;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn rejects_empty_decreases_self_recursion() {
+        let src = r"
+lemma NonTerm(f: int -> int) {
+  NonTerm(f);
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn rejects_trait_override_with_wider_frames() {
+        let mod_src = r"
+trait T {
+  method M()
+}
+class C extends T {
+  method M()
+    modifies this
+}
+";
+        let (exit_m, out_m) = verify_src(mod_src, &[]);
+        assert_eq!(exit_m, ExitValue::VerificationError, "mod out={out_m}");
+
+        let reads_src = r"
+trait T {
+  ghost predicate P()
+}
+class C extends T {
+  ghost predicate P()
+    reads this
+  { true }
+}
+";
+        let (exit_r, out_r) = verify_src(reads_src, &[]);
+        assert_eq!(exit_r, ExitValue::VerificationError, "reads out={out_r}");
+    }
+
+    #[test]
+    fn verifies_mutual_rec_assume_unfolding() {
+        let src = r"
+ghost predicate R1(x: int, y: int) { x > 0 ==> R2(x - 1) }
+ghost predicate R2(x: int) { exists y :: R1(x, y) }
+
+lemma CheckAssumeFuel(x: int)
+{
+  assume R2(x);
+  assert exists y :: R1(x, y);
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
 }

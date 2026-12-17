@@ -522,6 +522,15 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             ctx.unbox_expr(res, &expr.ty)
         }
         TypedExprKind::ArrowRequires { callee, args } => {
+            if matches!(
+                callee.ty.unwrap_subset_base(),
+                Ty::Arrow {
+                    kind: ArrowKind::Pure,
+                    ..
+                }
+            ) {
+                return BoogieExpr::BoolLit(true);
+            }
             let lc = lower_expr(ctx, callee, env, fuel.clone());
             let mut full_args = vec![lc];
             for a in args {
@@ -1423,6 +1432,53 @@ fn ensure_reads_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
     name
 }
 
+fn emit_unboxed_fn_handle_axiom(
+    ctx: &mut LowerCtx<'_>,
+    f: &bayleaf_resolve::FunctionHir,
+    handle_fn: &str,
+    apply_fn: &str,
+    cap_params: &[(String, BoogieSort)],
+) {
+    let mut u_qvars = cap_params.to_vec();
+    let mut u_apply_args = vec![if cap_params.is_empty() {
+        BoogieExpr::var(handle_fn)
+    } else {
+        BoogieExpr::app(
+            handle_fn,
+            cap_params.iter().map(|(n, _)| BoogieExpr::var(n)).collect(),
+        )
+    }];
+    let mut u_fn_args = Vec::new();
+    if f.is_recursive {
+        u_fn_args.push(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
+    }
+    if !cap_params.is_empty() {
+        u_fn_args.push(BoogieExpr::var("self"));
+    }
+    for (idx, p) in f.params.iter().enumerate() {
+        let pname = format!("lu_{idx}");
+        u_qvars.push((pname.clone(), ctx.sort_of_ty(&p.ty)));
+        let pv = BoogieExpr::var(pname);
+        u_apply_args.push(ctx.box_expr(pv.clone(), &p.ty));
+        u_fn_args.push(pv);
+    }
+    let u_apply_call = BoogieExpr::app(apply_fn, u_apply_args);
+    let u_f_call = BoogieExpr::app(&f.boogie_name, u_fn_args);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            u_qvars,
+            vec![vec![u_f_call.clone()]],
+            None,
+            BoogieExpr::eq(u_apply_call, ctx.box_expr(u_f_call, &f.return_ty)),
+        ),
+        uses: vec![
+            handle_fn.to_owned(),
+            apply_fn.to_owned(),
+            f.boogie_name.clone(),
+        ],
+    });
+}
+
 fn lower_function_handle(
     ctx: &mut LowerCtx<'_>,
     f: &bayleaf_resolve::FunctionHir,
@@ -1494,8 +1550,11 @@ fn lower_function_handle(
             None,
             BoogieExpr::eq(apply_call, ctx.box_expr(f_call, &f.return_ty)),
         ),
-        uses: vec![handle_fn.clone(), apply_fn, f.boogie_name.clone()],
+        uses: vec![handle_fn.clone(), apply_fn.clone(), f.boogie_name.clone()],
     });
+    if !f.params.is_empty() && !ctx.heap_funcs.contains(&f.id) {
+        emit_unboxed_fn_handle_axiom(ctx, f, &handle_fn, &apply_fn, &cap_params);
+    }
 
     let req_fn = ensure_requires_decl(ctx, f.params.len());
     let req_call = BoogieExpr::app(&req_fn, apply_args.clone());
@@ -3799,25 +3858,41 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                         bayleaf_syntax::FunctionKind::GreatestPredicate
                             | bayleaf_syntax::FunctionKind::LeastPredicate
                     ) || returns_codatatype(ctx, &callee.return_ty));
+                let caller_star = current_fn.is_some_and(|(cur_id, _, _)| {
+                    ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
+                        f.decreases
+                            .iter()
+                            .any(|d| matches!(d, bayleaf_resolve::TypedDecreases::Star(_)))
+                    })
+                });
                 if let Some((cur_id, old_decs, dec_tys)) = current_fn
                     && !is_co
+                    && !caller_star
                     && (cur_id == *func
                         || (callee.is_recursive
                             && callee.scc_id.is_some()
                             && callee.scc_id
                                 == ctx.functions_by_id.get(&cur_id).and_then(|f| f.scc_id)))
                 {
-                    let (new_decs, new_tys) =
-                        crate::lower::stmt::eval_callee_decreases(ctx, callee, args, env);
-                    if !old_decs.is_empty() && new_decs.len() == old_decs.len() {
-                        let cond = crate::lower::stmt::build_lex_decreases(
-                            ctx, &new_decs, &new_tys, old_decs, dec_tys,
-                        );
+                    if old_decs.is_empty() {
                         out.push(WfItem::Assert(
                             sp,
                             "decreases expression might not decrease".to_owned(),
-                            cond,
+                            BoogieExpr::BoolLit(false),
                         ));
+                    } else {
+                        let (new_decs, new_tys) =
+                            crate::lower::stmt::eval_callee_decreases(ctx, callee, args, env);
+                        if new_decs.len() == old_decs.len() {
+                            let cond = crate::lower::stmt::build_lex_decreases(
+                                ctx, &new_decs, &new_tys, old_decs, dec_tys,
+                            );
+                            out.push(WfItem::Assert(
+                                sp,
+                                "decreases expression might not decrease".to_owned(),
+                                cond,
+                            ));
+                        }
                     }
                 }
                 if !callee.type_params.is_empty() && ty_contains_type_param(&callee.return_ty) {

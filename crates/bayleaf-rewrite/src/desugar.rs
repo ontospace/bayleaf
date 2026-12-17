@@ -20,6 +20,7 @@ impl DesugarCtx<'_> {
             name: format!("{prefix}_{}", id.0),
             ty,
             is_ghost: true,
+            is_assumption: false,
             span,
         }
     }

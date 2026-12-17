@@ -1,17 +1,221 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    FunctionHir, LocalId, MethodHir, Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
-    TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit,
+    DefId, FunctionHir, LocalId, MethodHir, Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases,
+    TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
 use crate::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    emit_wf_cmds, lower_decreases_pair_typed, lower_expr, wf_expr, wf_expr_with_callee_decreases,
+    emit_wf_cmds, lower_decreases_pair_typed, lower_expr, obj_in_lowered_frames, wf_expr,
+    wf_expr_with_callee_decreases,
 };
+
+fn assume_var_constraints(
+    ctx: &LowerCtx<'_>,
+    var_expr: &BoogieExpr,
+    ty: &Ty,
+    cmds: &mut Vec<BoogieCmd>,
+) {
+    if let Some(tc) = ctx.type_constraint(var_expr, ty) {
+        cmds.push(BoogieCmd::Assume(tc));
+    }
+    if let Some(rt) = ctx.box_roundtrip_assumption(var_expr, ty) {
+        cmds.push(BoogieCmd::Assume(rt));
+    }
+}
+
+fn collect_extended_traits(
+    ctx: &LowerCtx<'_>,
+    extends: &[Ty],
+    seen: &mut HashSet<DefId>,
+    out: &mut Vec<DefId>,
+) {
+    for ty in extends {
+        if let Ty::Trait { id, .. } = ty.unwrap_subset_base()
+            && seen.insert(*id)
+        {
+            out.push(*id);
+            if let Some(tr) = ctx.traits_by_id.get(id) {
+                collect_extended_traits(ctx, &tr.extends, seen, out);
+            }
+        }
+    }
+}
+
+fn find_overridden_trait_method<'a>(ctx: &'a LowerCtx<'_>, m: &MethodHir) -> Option<&'a MethodHir> {
+    if m.is_static {
+        return None;
+    }
+    let owner = m.enclosing_datatype?;
+    let cls = ctx.classes_by_id.get(&owner)?;
+    let mut traits = Vec::new();
+    collect_extended_traits(ctx, &cls.extends, &mut HashSet::new(), &mut traits);
+    for tid in traits {
+        if let Some(tr) = ctx.traits_by_id.get(&tid) {
+            for mid in &tr.methods {
+                if let Some(pm) = ctx.methods_by_id.get(mid).copied()
+                    && !pm.is_static
+                    && pm.name == m.name
+                {
+                    return Some(pm);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_overridden_trait_function<'a>(
+    ctx: &'a LowerCtx<'_>,
+    f: &FunctionHir,
+) -> Option<&'a FunctionHir> {
+    if f.is_static {
+        return None;
+    }
+    let owner = f.enclosing_datatype?;
+    let cls = ctx.classes_by_id.get(&owner)?;
+    let mut traits = Vec::new();
+    collect_extended_traits(ctx, &cls.extends, &mut HashSet::new(), &mut traits);
+    for tid in traits {
+        if let Some(tr) = ctx.traits_by_id.get(&tid) {
+            for fid in &tr.functions {
+                if let Some(pf) = ctx.functions_by_id.get(fid).copied()
+                    && !pf.is_static
+                    && pf.name == f.name
+                {
+                    return Some(pf);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn map_override_env<S: BuildHasher>(
+    parent_this: Option<&VarDeclHir>,
+    parent_params: &[VarDeclHir],
+    cur_this: Option<&BoogieExpr>,
+    child_params: &[VarDeclHir],
+    child_env: &HashMap<LocalId, BoogieExpr, S>,
+) -> HashMap<LocalId, BoogieExpr> {
+    let mut p_env = HashMap::new();
+    if let (Some(pt), Some(ct)) = (parent_this, cur_this) {
+        p_env.insert(pt.id, ct.clone());
+    }
+    for (pp, cp) in parent_params.iter().zip(child_params.iter()) {
+        if let Some(ce) = child_env.get(&cp.id) {
+            p_env.insert(pp.id, ce.clone());
+        }
+    }
+    p_env
+}
+
+fn check_trait_override_reads<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    f: &FunctionHir,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    body: &mut Vec<BoogieCmd>,
+) {
+    let Some(parent_f) = find_overridden_trait_function(ctx, f) else {
+        return;
+    };
+    if parent_f.reads_star {
+        return;
+    }
+    if f.reads_star {
+        let meta = ctx.alloc_assert(
+            f.span,
+            None,
+            "function might read an object not in the parent trait context's reads clause",
+            "well-formedness",
+        );
+        body.push(BoogieCmd::Assert(meta, BoogieExpr::BoolLit(false)));
+        return;
+    }
+    if f.reads.is_empty() {
+        return;
+    }
+    let parent_reads = parent_f.reads.clone();
+    let parent_env = map_override_env(
+        parent_f.this_param.as_ref(),
+        &parent_f.params,
+        ctx.cur_this.as_ref(),
+        &f.params,
+        env,
+    );
+    let mut child_frames = Vec::with_capacity(f.reads.len());
+    for r in &f.reads {
+        child_frames.push((lower_expr(ctx, r, env, None), r.ty.clone()));
+    }
+    let mut parent_frames = Vec::with_capacity(parent_reads.len());
+    for r in &parent_reads {
+        parent_frames.push((lower_expr(ctx, r, &parent_env, None), r.ty.clone()));
+    }
+    let o_var = BoogieExpr::var("$o");
+    let lhs = obj_in_lowered_frames(&o_var, &child_frames);
+    let rhs = obj_in_lowered_frames(&o_var, &parent_frames);
+    let meta = ctx.alloc_assert(
+        f.span,
+        None,
+        "function might read an object not in the parent trait context's reads clause",
+        "well-formedness",
+    );
+    body.push(BoogieCmd::Assert(
+        meta,
+        BoogieExpr::forall(
+            vec![("$o".to_owned(), BoogieSort::Ref)],
+            Vec::new(),
+            None,
+            BoogieExpr::implies(lhs, rhs),
+        ),
+    ));
+}
+
+fn check_trait_override_modifies<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    m: &MethodHir,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<&BoogieExpr>,
+    pre_cmds: &mut Vec<BoogieCmd>,
+) {
+    let Some(parent_m) = find_overridden_trait_method(ctx, m) else {
+        return;
+    };
+    if m.modifies.is_empty() {
+        return;
+    }
+    let parent_modifies = parent_m.modifies.clone();
+    let parent_env = map_override_env(
+        parent_m.this_param.as_ref(),
+        &parent_m.params,
+        ctx.cur_this.as_ref(),
+        &m.params,
+        env,
+    );
+    let o_var = BoogieExpr::var("$o");
+    let heap = ctx.cur_heap.clone();
+    let lhs = obj_in_frame_expr(ctx, &o_var, &m.modifies, env, heap.clone(), fuel);
+    let rhs = obj_in_frame_expr(ctx, &o_var, &parent_modifies, &parent_env, heap, fuel);
+    let meta = ctx.alloc_assert(
+        m.span,
+        None,
+        "method might modify an object not in the parent trait context's modifies clause",
+        "well-formedness",
+    );
+    pre_cmds.push(BoogieCmd::Assert(
+        meta,
+        BoogieExpr::forall(
+            vec![("$o".to_owned(), BoogieSort::Ref)],
+            Vec::new(),
+            None,
+            BoogieExpr::implies(lhs, rhs),
+        ),
+    ));
+}
 
 fn default_fuel() -> BoogieExpr {
     BoogieExpr::app(
@@ -136,9 +340,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         env.insert(tp.id, BoogieExpr::var(&v));
         ctx.cur_this = Some(BoogieExpr::var(&v));
         ctx.cur_this_sort = Some(this_sort);
-        if let Some(tc) = ctx.type_constraint(&BoogieExpr::var(&v), &tp.ty) {
-            body.push(BoogieCmd::Assume(tc));
-        }
+        assume_var_constraints(ctx, &BoogieExpr::var(&v), &tp.ty, &mut body);
         if uses_heap && is_ref_ty(&tp.ty) {
             if is_twostate {
                 body.push(BoogieCmd::Assume(alloc_or_null_assumption(
@@ -161,9 +363,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let mut locals = Vec::new();
     for p in &f.params {
         let pvar = BoogieExpr::var(format!("v_{}", p.id.0));
-        if let Some(tc) = ctx.type_constraint(&pvar, &p.ty) {
-            body.push(BoogieCmd::Assume(tc));
-        }
+        assume_var_constraints(ctx, &pvar, &p.ty, &mut body);
         if uses_heap && is_ref_ty(&p.ty) {
             if is_twostate {
                 body.push(BoogieCmd::Assume(alloc_or_null_assumption(
@@ -191,6 +391,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         emit_wf_cmds(ctx, req_obs, &mut body);
         body.push(BoogieCmd::Assume(lower_expr(ctx, &req.expr, &env, None)));
     }
+    check_trait_override_reads(ctx, f, &env, &mut body);
 
     // Determine effective decreases tuple for recursive calls
     let (dec_exprs, dec_tys): (Vec<BoogieExpr>, Vec<Ty>) = if f.decreases.is_empty() {
@@ -568,9 +769,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     }
     if let Some(tp) = &m.this_param {
         let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
-        if let Some(tc) = ctx.type_constraint(&t_var, &tp.ty) {
-            pre_cmds.push(BoogieCmd::Assume(tc));
-        }
+        assume_var_constraints(ctx, &t_var, &tp.ty, &mut pre_cmds);
         if uses_heap && is_ref_ty(&tp.ty) {
             if matches!(m.kind, bayleaf_syntax::MethodKind::Constructor) {
                 pre_cmds.push(BoogieCmd::Assume(BoogieExpr::and(
@@ -593,9 +792,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     }
     for p in &m.params {
         let pvar = BoogieExpr::var(format!("v_{}", p.id.0));
-        if let Some(tc) = ctx.type_constraint(&pvar, &p.ty) {
-            pre_cmds.push(BoogieCmd::Assume(tc));
-        }
+        assume_var_constraints(ctx, &pvar, &p.ty, &mut pre_cmds);
         if uses_heap && is_ref_ty(&p.ty) {
             pre_cmds.push(BoogieCmd::Assume(alloc_or_null_assumption(
                 &ctx.cur_heap,
@@ -621,6 +818,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             fuel.clone(),
         )));
     }
+    check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
 
     let mut ensures_list = Vec::with_capacity(m.ensures.len());
     if !m.ensures.is_empty() {
@@ -1220,11 +1418,12 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                                     }
                                     TypedAssignRhs::Havoc(_) => {
                                         out.push(BoogieCmd::Havoc(vec![vname.clone()]));
-                                        if let Some(tc) =
-                                            pb.ctx.type_constraint(&BoogieExpr::var(vname), vty)
-                                        {
-                                            out.push(BoogieCmd::Assume(tc));
-                                        }
+                                        assume_var_constraints(
+                                            pb.ctx,
+                                            &BoogieExpr::var(vname),
+                                            vty,
+                                            out,
+                                        );
                                     }
                                 }
                             }
@@ -1260,16 +1459,19 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                         lhs_names.iter().map(|(n, _, _)| n.clone()).collect(),
                     ));
                     for (vname, vty, _) in &lhs_names {
-                        if let Some(tc) = pb.ctx.type_constraint(&BoogieExpr::var(vname), vty) {
-                            out.push(BoogieCmd::Assume(tc));
-                        }
+                        assume_var_constraints(pb.ctx, &BoogieExpr::var(vname), vty, out);
                     }
                     out.push(BoogieCmd::Assume(lp));
                 }
                 None => {
-                    for (vname, vty, _) in &lhs_names {
-                        if let Some(tc) = pb.ctx.type_constraint(&BoogieExpr::var(vname), vty) {
-                            out.push(BoogieCmd::Assume(tc));
+                    for ((vname, vty, _), v) in lhs_names.iter().zip(vars.iter()) {
+                        if v.is_assumption && matches!(v.ty.unwrap_subset_base(), Ty::Bool) {
+                            out.push(BoogieCmd::Assign(vec![(
+                                vname.clone(),
+                                BoogieExpr::BoolLit(true),
+                            )]));
+                        } else {
+                            assume_var_constraints(pb.ctx, &BoogieExpr::var(vname), vty, out);
                         }
                     }
                 }
@@ -1625,6 +1827,11 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             }
             // If recursive call to self, check termination!
             if callee.id == pb.method.id
+                && !pb
+                    .method
+                    .decreases
+                    .iter()
+                    .any(|d| matches!(d, TypedDecreases::Star(_)))
                 && !(matches!(
                     callee.kind,
                     bayleaf_syntax::MethodKind::GreatestLemma
@@ -1657,15 +1864,17 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     }
                     (es, ts)
                 };
-                if !old_decs.is_empty() && new_decs.len() == old_decs.len() {
+                let meta = pb.ctx.alloc_assert(
+                    sp,
+                    None,
+                    "cannot prove termination; try supplying a decreases clause",
+                    "termination violation",
+                );
+                if old_decs.is_empty() {
+                    out.push(BoogieCmd::Assert(meta, BoogieExpr::BoolLit(false)));
+                } else if new_decs.len() == old_decs.len() {
                     let term =
                         build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
-                    let meta = pb.ctx.alloc_assert(
-                        sp,
-                        None,
-                        "cannot prove termination; try supplying a decreases clause",
-                        "termination violation",
-                    );
                     out.push(BoogieCmd::Assert(meta, term));
                 }
             }
@@ -2039,7 +2248,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             let eff_fuel = if is_synth_induction {
                 Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
             } else {
-                fuel
+                Some(BoogieExpr::app("$LS", vec![default_fuel()]))
             };
             out.push(BoogieCmd::Assume(lower_expr(
                 pb.ctx, expr, &pb.env, eff_fuel,
