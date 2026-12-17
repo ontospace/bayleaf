@@ -71,6 +71,7 @@ pub enum Ty {
     },
     BitVec(u32),
     Ordinal,
+    Field,
     Object {
         nullable: bool,
     },
@@ -219,6 +220,127 @@ impl Ty {
                 nullable: *nullable,
             },
             other => other.clone(),
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn substitute_param_opaques(&self, mapping: &[(DefId, Vec<u32>, Self)]) -> Self {
+        if mapping.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Opaque { id, args, name } => {
+                if let Some((_, tp_ids, rep)) = mapping.iter().find(|(oid, _, _)| oid == id) {
+                    let tp_map: Vec<(u32, Self)> = tp_ids
+                        .iter()
+                        .copied()
+                        .zip(args.iter().map(|a| a.substitute_param_opaques(mapping)))
+                        .collect();
+                    rep.substitute_params(&tp_map)
+                } else {
+                    Self::Opaque {
+                        id: *id,
+                        name: name.clone(),
+                        args: args
+                            .iter()
+                            .map(|a| a.substitute_param_opaques(mapping))
+                            .collect(),
+                    }
+                }
+            }
+            Self::Seq(t) => Self::Seq(Box::new(t.substitute_param_opaques(mapping))),
+            Self::Set(t) => Self::Set(Box::new(t.substitute_param_opaques(mapping))),
+            Self::ISet(t) => Self::ISet(Box::new(t.substitute_param_opaques(mapping))),
+            Self::MultiSet(t) => Self::MultiSet(Box::new(t.substitute_param_opaques(mapping))),
+            Self::Map(k, v) => Self::Map(
+                Box::new(k.substitute_param_opaques(mapping)),
+                Box::new(v.substitute_param_opaques(mapping)),
+            ),
+            Self::IMap(k, v) => Self::IMap(
+                Box::new(k.substitute_param_opaques(mapping)),
+                Box::new(v.substitute_param_opaques(mapping)),
+            ),
+            Self::Tuple(elems) => Self::Tuple(
+                elems
+                    .iter()
+                    .map(|e| e.substitute_param_opaques(mapping))
+                    .collect(),
+            ),
+            Self::Ghost(t) => Self::Ghost(Box::new(t.substitute_param_opaques(mapping))),
+            Self::Arrow { kind, params, ret } => Self::Arrow {
+                kind: *kind,
+                params: params
+                    .iter()
+                    .map(|p| p.substitute_param_opaques(mapping))
+                    .collect(),
+                ret: Box::new(ret.substitute_param_opaques(mapping)),
+            },
+            Self::Datatype { id, name, args } => Self::Datatype {
+                id: *id,
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| a.substitute_param_opaques(mapping))
+                    .collect(),
+            },
+            Self::Subset {
+                id,
+                name,
+                base,
+                args,
+            } => Self::Subset {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(base.substitute_param_opaques(mapping)),
+                args: args
+                    .iter()
+                    .map(|a| a.substitute_param_opaques(mapping))
+                    .collect(),
+            },
+            Self::Newtype { id, name, base } => Self::Newtype {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(base.substitute_param_opaques(mapping)),
+            },
+            Self::Class {
+                id,
+                name,
+                args,
+                nullable,
+            } => Self::Class {
+                id: *id,
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| a.substitute_param_opaques(mapping))
+                    .collect(),
+                nullable: *nullable,
+            },
+            Self::Trait {
+                id,
+                name,
+                args,
+                nullable,
+            } => Self::Trait {
+                id: *id,
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| a.substitute_param_opaques(mapping))
+                    .collect(),
+                nullable: *nullable,
+            },
+            Self::Array {
+                dims,
+                elem,
+                nullable,
+            } => Self::Array {
+                dims: *dims,
+                elem: Box::new(elem.substitute_param_opaques(mapping)),
+                nullable: *nullable,
+            },
+            _ => self.clone(),
         }
     }
 
@@ -426,6 +548,7 @@ impl fmt::Display for Ty {
             }
             Self::BitVec(w) => write!(f, "bv{w}"),
             Self::Ordinal => f.write_str("ORDINAL"),
+            Self::Field => f.write_str("field"),
             Self::Object { nullable } => {
                 if *nullable {
                     f.write_str("object?")

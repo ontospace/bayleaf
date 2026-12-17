@@ -960,6 +960,16 @@ fn validate_expr(
                 validate_expr(ctx, meta, bctx, e, diags);
             }
         }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                validate_expr(ctx, meta, bctx, r, diags);
+            }
+            for i in indices {
+                validate_expr(ctx, meta, bctx, i, diags);
+            }
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)

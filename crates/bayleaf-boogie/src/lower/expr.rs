@@ -832,6 +832,19 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             };
             BoogieExpr::app(len_name, vec![lr])
         }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            let _ = indices;
+            let _obj = if let Some(r) = receiver {
+                lower_expr(ctx, r, env, fuel)
+            } else {
+                ctx.cur_this
+                    .clone()
+                    .unwrap_or_else(|| BoogieExpr::var("null"))
+            };
+            BoogieExpr::var("null")
+        }
         TypedExprKind::Old {
             at_label,
             expr: inner,

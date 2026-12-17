@@ -2868,4 +2868,140 @@ method SortItems(input: seq<Item>) returns (res: seq<Item>)
             String::from_utf8_lossy(&out)
         );
     }
+
+    #[test]
+    fn track2_export_refinement_and_reads_visibility() {
+        let src_ok = r"
+abstract module A {
+  export Spec provides f, T
+  export Body reveals f, T
+  type T
+  ghost function f(): T
+}
+module A2 refines A {
+  export Spec ... reveals T
+  export Body ... extends Spec
+  type T = int
+  ghost function f(): T { 0 }
+}
+module Client {
+  import X = A2`Spec
+  ghost function Use(): int { X.f() + 1 }
+}
+";
+        let opts = parse_cli_args(["resolve", "--no-cache", "--stdin"]).expect("parse");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src_ok.to_owned()), &mut out),
+            ExitValue::Success,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let src_err = r"
+module FarAway {
+  export provides T reveals U
+  type T(==) = object
+  type U = T
+}
+module Client {
+  import FarAway
+  function F(t: FarAway.U): int
+    reads t
+}
+";
+        let mut out_err = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src_err.to_owned()), &mut out_err),
+            ExitValue::DafnyError,
+            "out={}",
+            String::from_utf8_lossy(&out_err)
+        );
+    }
+
+    #[test]
+    fn track2_refinement_modifications_and_variance_and_overrides() {
+        let opts = parse_cli_args(["resolve", "--no-cache", "--stdin"]).expect("parse");
+        let assert_err = |src: &str, label: &str| {
+            let mut out = Vec::new();
+            assert_eq!(
+                run_with_options(&opts, Some(src.to_owned()), &mut out),
+                ExitValue::DafnyError,
+                "{label}: out={}",
+                String::from_utf8_lossy(&out)
+            );
+        };
+
+        assert_err(
+            r"
+abstract module R1 {
+  class C {
+    var f: int
+    method M(y: int) returns (r: int) modifies this { var t := y; }
+  }
+}
+module R2 refines R1 {
+  class C ... {
+    method M ... { ...; t := 1; r := 2; f := 3; }
+  }
+}
+",
+            "refinement modification check",
+        );
+
+        assert_err(
+            r"
+trait Trait<Y> { }
+datatype Bad<+X> extends Trait<X> = Value
+",
+            "trait variance extends check",
+        );
+
+        assert_err(
+            r"
+class Cell {}
+trait Tr { function F(): Cell }
+class Cl extends Tr { function F(): Cell? { null } }
+",
+            "override return widening",
+        );
+
+        assert_err(
+            r"
+module M { datatype D = D(int) }
+abstract module A { import X: M }
+abstract module B { import X: M }
+abstract module C {
+  import A
+  import B
+  method Test() {
+    var a: A.X.D := A.X.D(0);
+    var b: B.X.D := a;
+  }
+}
+",
+            "isolated abstract imports",
+        );
+
+        assert_err(
+            r"
+method M() {
+  assert [] == [[]];
+}
+",
+            "underspecified empty collection equality",
+        );
+
+        assert_err(
+            r"
+datatype D = D(o: object)
+class C {}
+method M(d: D) {
+  match d
+  case D(c: C) =>
+}
+",
+            "pattern downcast in legacy resolver",
+        );
+    }
 }

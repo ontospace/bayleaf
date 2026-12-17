@@ -8,6 +8,10 @@ use bayleaf_core::{DafnyOptions, FunctionSyntax, QuantifierSyntax};
 /// Embedded Dafny `4.11.0` standard libraries archive (`MIT` license).
 pub const BUNDLED_STDLIB_DOO: &[u8] = include_bytes!("../assets/DafnyStandardLibraries.doo");
 
+/// Embedded Dafny `4.11.0` target-neutral standard libraries archive (`Std.FileIO`, `Std.Concurrent`, `Std.ActionsExterns`).
+pub const BUNDLED_STDLIB_NOTARGET_DOO: &[u8] =
+    include_bytes!("../assets/DafnyStandardLibraries-notarget.doo");
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DooError {
     pub is_io_or_format: bool,

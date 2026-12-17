@@ -6,8 +6,8 @@ use bayleaf_core::{DafnyOptions, Diagnostic, ExitValue, FileId, SourceMap, Span}
 
 use crate::ast::Program;
 use crate::doo::{
-    BUNDLED_STDLIB_DOO, check_doo_compatibility, expand_project_includes, load_doo_bytes,
-    load_doo_path, load_project_config,
+    check_doo_compatibility, expand_project_includes, load_doo_bytes, load_doo_path,
+    load_project_config,
 };
 use crate::lexer::lex;
 use crate::parser::parse;
@@ -224,20 +224,44 @@ fn load_bundled_stdlib(
     units: &mut Vec<LoadedUnit>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    match load_doo_bytes("DafnyStandardLibraries.doo", BUNDLED_STDLIB_DOO) {
+    load_bundled_doo_asset(
+        "DafnyStandardLibraries.doo",
+        crate::doo::BUNDLED_STDLIB_DOO,
+        sources,
+        opts,
+        units,
+        diagnostics,
+    );
+    if !matches!(opts.translate_target.as_deref(), Some("rs" | "cpp" | "dfy")) {
+        load_bundled_doo_asset(
+            "DafnyStandardLibraries-notarget.doo",
+            crate::doo::BUNDLED_STDLIB_NOTARGET_DOO,
+            sources,
+            opts,
+            units,
+            diagnostics,
+        );
+    }
+}
+
+fn load_bundled_doo_asset(
+    name: &str,
+    bytes: &[u8],
+    sources: &mut SourceMap,
+    opts: &DafnyOptions,
+    units: &mut Vec<LoadedUnit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match load_doo_bytes(name, bytes) {
         Ok(doo) => {
-            let id = sources.add_file(
-                "DafnyStandardLibraries.doo",
-                false,
-                doo.program_source.clone(),
-            );
+            let id = sources.add_file(name, false, doo.program_source.clone());
             let (tokens, lex_diags) = lex(id, &doo.program_source, opts.unicode_char);
             diagnostics.extend(lex_diags);
             let (program, parse_diags) = parse(id, &tokens, opts);
             diagnostics.extend(parse_diags);
             units.push(LoadedUnit {
                 file_id: id,
-                path: PathBuf::from("DafnyStandardLibraries.doo"),
+                path: PathBuf::from(name),
                 is_root: false,
                 is_library: true,
                 program,

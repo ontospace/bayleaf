@@ -436,6 +436,11 @@ pub enum TypedExprKind {
         owner: Option<DefId>,
         field: String,
     },
+    MemLoc {
+        receiver: Option<Box<TypedExpr>>,
+        field: Option<String>,
+        indices: Vec<TypedExpr>,
+    },
     ArrayLength {
         receiver: Box<TypedExpr>,
         dim: usize,

@@ -460,7 +460,7 @@ struct DirStats {
     failed: usize,
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
     if !root.exists() {
         eprintln!(
@@ -471,7 +471,7 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
     }
 
     let mut files = Vec::new();
-    collect_dfy_files(root, &mut files);
+    collect_lit_dfy_files(root, &mut files);
     files.sort();
 
     let mut total_passed = 0_usize;
@@ -493,14 +493,23 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
         let expect_path = PathBuf::from(format!("{}.expect", file.display()));
         let expect_text = fs::read_to_string(&expect_path).unwrap_or_default();
 
-        let expects_parse_err = expect_text.contains("parse errors detected")
-            || expect_text.contains("parse error detected");
+        let expects_std_err = expect_text.contains("parse errors detected")
+            || expect_text.contains("parse error detected")
+            || expect_text.contains("resolution/type errors detected")
+            || expect_text.contains("resolution/type error detected");
         if expect_text.contains("Unrecognized option") || expect_text.contains("CLI: Error:") {
             total_skipped += 1;
             continue;
         }
 
-        let extra_flags = extract_upstream_flags(file, &text);
+        let lit_meta = analyze_lit_runs(&text, expects_std_err);
+        if lit_meta.skip {
+            total_skipped += 1;
+            continue;
+        }
+
+        let expects_err = expects_std_err || lit_meta.single_exit2_resolve_run;
+        let extra_flags = extract_upstream_flags_for_lines(file, &lit_meta.flag_lines);
         let out = Command::new(bayleaf)
             .arg("resolve")
             .args(&extra_flags)
@@ -509,7 +518,7 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
             .expect("failed to execute bayleaf");
 
         let entry = by_dir.entry(group).or_default();
-        if expects_parse_err {
+        if expects_err {
             if out.status.code() == Some(2) {
                 entry.passed += 1;
                 total_passed += 1;
@@ -517,9 +526,9 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
             } else {
                 entry.failed += 1;
                 total_failed += 1;
-                if sample_failures.len() < 20 {
+                if sample_failures.len() < 50 {
                     sample_failures.push(format!(
-                        "{} (expected parse error, got exit {:?})",
+                        "{} (expected parse/resolve error, got exit {:?})",
                         rel.display(),
                         out.status.code()
                     ));
@@ -531,10 +540,14 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
         } else {
             entry.failed += 1;
             total_failed += 1;
-            if sample_failures.len() < 20 {
-                let first_line = String::from_utf8_lossy(&out.stdout)
+            if sample_failures.len() < 50 {
+                let out_s = String::from_utf8_lossy(&out.stdout);
+                let err_s = String::from_utf8_lossy(&out.stderr);
+                let first_line = out_s
                     .lines()
                     .next()
+                    .filter(|l| !l.trim().is_empty())
+                    .or_else(|| err_s.lines().next().filter(|l| !l.trim().is_empty()))
                     .unwrap_or("")
                     .to_owned();
                 sample_failures.push(format!("{} -> {first_line}", rel.display()));
@@ -551,7 +564,7 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
     };
 
     println!(
-        "Upstream Dafny 4.11.0 LitTest parse parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_neg_matched} negative parse tests matched, {total_skipped} CLI-error tests skipped) in {:.2}s",
+        "Upstream Dafny 4.11.0 LitTest parse parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_neg_matched} negative parse/resolve tests matched, {total_skipped} non-standalone/CLI tests skipped) in {:.2}s",
         elapsed.as_secs_f64()
     );
     println!("Breakdown by suite directory:");
@@ -942,21 +955,184 @@ fn normalize_comp_expect(raw: &str) -> String {
     out
 }
 
+struct LitRunAnalysis {
+    skip: bool,
+    single_exit2_resolve_run: bool,
+    flag_lines: Vec<String>,
+}
+
+fn is_dafny_run_line(line: &str) -> bool {
+    const TOOLS: [&str; 9] = [
+        "%dafny",
+        "%baredafny",
+        "%resolve",
+        "%verify",
+        "%build",
+        "%run",
+        "%testDafny",
+        "%audit",
+        "%translate",
+    ];
+    TOOLS.iter().any(|t| line.contains(t))
+}
+
+fn is_format_only_line(line: &str) -> bool {
+    line.split_whitespace()
+        .skip_while(|t| *t != "%dafny" && *t != "%baredafny")
+        .nth(1)
+        .is_some_and(|cmd| cmd == "format")
+}
+
+fn is_neg_run_line(line: &str) -> bool {
+    line.contains(": ! ")
+        || line.contains("! %")
+        || line.contains("%exits-with 2")
+        || line.contains("--expect-exit-code=2")
+}
+
+fn requires_external_artifact(line: &str) -> bool {
+    line.contains(".toml")
+        || line.contains(".doo")
+        || line.contains("--library")
+        || line.contains("--input ")
+        || line.contains("--input=")
+        || line.contains("--input-format")
+        || line.split_whitespace().any(|tok| {
+            let t = tok.trim_matches('"');
+            t.contains("%S/")
+                && Path::new(t)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dfy"))
+        })
+}
+
+fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
+    let all_runs: Vec<String> = text
+        .lines()
+        .take(40)
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+        .filter(|l| l.starts_with("// RUN:") || l.starts_with("//RUN:"))
+        .map(str::to_owned)
+        .collect();
+    let dafny_runs: Vec<String> = all_runs
+        .iter()
+        .filter(|l| is_dafny_run_line(l))
+        .cloned()
+        .collect();
+
+    if !all_runs.is_empty() && dafny_runs.is_empty() {
+        return LitRunAnalysis {
+            skip: true,
+            single_exit2_resolve_run: false,
+            flag_lines: Vec::new(),
+        };
+    }
+    if !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l)) {
+        return LitRunAnalysis {
+            skip: true,
+            single_exit2_resolve_run: false,
+            flag_lines: Vec::new(),
+        };
+    }
+    if dafny_runs.iter().any(|l| requires_external_artifact(l)) {
+        return LitRunAnalysis {
+            skip: true,
+            single_exit2_resolve_run: false,
+            flag_lines: Vec::new(),
+        };
+    }
+
+    let neg_runs: Vec<String> = dafny_runs
+        .iter()
+        .filter(|l| is_neg_run_line(l))
+        .cloned()
+        .collect();
+    let pos_runs: Vec<String> = dafny_runs
+        .iter()
+        .filter(|l| !is_neg_run_line(l))
+        .cloned()
+        .collect();
+
+    let single_exit2_resolve_run = !neg_runs.is_empty()
+        && pos_runs.is_empty()
+        && neg_runs.iter().all(|l| l.contains("resolve"));
+
+    let flag_lines = if (expects_std_err || single_exit2_resolve_run) && !neg_runs.is_empty() {
+        neg_runs
+    } else if !pos_runs.is_empty() && !neg_runs.is_empty() {
+        // Mixed positive/negative test (e.g. PrintEffects / StdLibsOffByDefault): follow the
+        // non-negated run when not expecting a parse/resolve error.
+        pos_runs
+    } else {
+        dafny_runs
+    };
+
+    LitRunAnalysis {
+        skip: false,
+        single_exit2_resolve_run,
+        flag_lines,
+    }
+}
+
 fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {
+    let lines: Vec<String> = text
+        .lines()
+        .take(25)
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+        .filter(|l| l.starts_with("// RUN:") || l.starts_with("//RUN:"))
+        .map(str::to_owned)
+        .collect();
+    extract_upstream_flags_for_lines(path, &lines)
+}
+
+fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<String> {
     let mut flags = Vec::new();
     let path_str = path.to_string_lossy();
     let mut unicode_false = path_str.contains("unicodecharsFalse");
 
-    for line in text.lines().take(25) {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("// RUN:") {
-            continue;
+    let mut uses_standard_cli = false;
+    let mut uses_foreach_resolver = false;
+    let mut has_explicit_refresh = false;
+    for trimmed in run_lines {
+        if trimmed.contains("%verify")
+            || trimmed.contains("%run")
+            || trimmed.contains("%build")
+            || trimmed.contains("%testDafnyForEachCompiler")
+            || trimmed.contains("%audit")
+        {
+            uses_standard_cli = true;
+        }
+        if trimmed.contains("%testDafnyForEachResolver") {
+            uses_foreach_resolver = true;
+        }
+        if trimmed.contains("--type-system-refresh") || trimmed.contains("/typeSystemRefresh") {
+            has_explicit_refresh = true;
         }
         if trimmed.contains("--unicode-char:false")
             || trimmed.contains("--unicode-char=false")
+            || trimmed.contains("--unicode-char false")
             || trimmed.contains("/unicodeChar:0")
         {
             unicode_false = true;
+        }
+        if trimmed.contains("/functionSyntax:3") {
+            flags.push("--function-syntax:3".to_owned());
+        }
+        if trimmed.contains("/typeSystemRefresh:1") {
+            flags.push("--type-system-refresh:true".to_owned());
+        } else if trimmed.contains("/typeSystemRefresh:0") {
+            flags.push("--type-system-refresh:false".to_owned());
+        }
+        if trimmed.contains("/generalNewtypes:1") {
+            flags.push("--general-newtypes:true".to_owned());
+        } else if trimmed.contains("/generalNewtypes:0") {
+            flags.push("--general-newtypes:false".to_owned());
+        }
+        if trimmed.contains("/readsClausesOnMethods:1") {
+            flags.push("--reads-clauses-on-methods".to_owned());
+        }
+        if trimmed.contains("/referrers:1") {
+            flags.push("--referrers".to_owned());
         }
         let toks: Vec<&str> = trimmed.split_whitespace().collect();
         let mut idx = 0_usize;
@@ -964,7 +1140,12 @@ fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {
             let tok = toks[idx].trim_matches('"');
             if matches!(
                 tok,
-                "--function-syntax" | "--quantifier-syntax" | "--general-traits"
+                "--function-syntax"
+                    | "--quantifier-syntax"
+                    | "--general-traits"
+                    | "--type-system-refresh"
+                    | "--general-newtypes"
+                    | "--standard-libraries"
             ) {
                 if let Some(next_raw) = toks.get(idx + 1) {
                     let val = next_raw.trim_matches('"');
@@ -974,6 +1155,7 @@ fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {
                         continue;
                     }
                 }
+                flags.push(tok.to_owned());
             } else if tok.starts_with("--function-syntax")
                 || tok.starts_with("--quantifier-syntax")
                 || tok.starts_with("--general-traits")
@@ -983,7 +1165,12 @@ fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {
                 || tok.starts_with("--relax-definite-assignment")
                 || tok.starts_with("--standard-libraries")
                 || tok.starts_with("--allow-warnings")
+                || tok.starts_with("--allow-deprecation")
+                || tok.starts_with("--allow-axioms")
                 || tok.starts_with("--isolate-assertions")
+                || tok.starts_with("--referrers")
+                || tok.starts_with("--enforce-determinism")
+                || tok.starts_with("--track-print-effects")
             {
                 flags.push(tok.to_owned());
             }
@@ -991,6 +1178,9 @@ fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {
         }
     }
 
+    if uses_standard_cli && !uses_foreach_resolver && !has_explicit_refresh {
+        flags.push("--type-system-refresh:true".to_owned());
+    }
     if unicode_false {
         flags.push("--unicode-char:false".to_owned());
         flags.push("--allow-deprecation".to_owned());
@@ -1081,18 +1271,26 @@ fn run_smoke_checks(bayleaf: &Path) -> bool {
 }
 
 fn collect_dfy_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_dfy_files_inner(dir, out, false);
+}
+
+fn collect_lit_dfy_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_dfy_files_inner(dir, out, true);
+}
+
+fn collect_dfy_files_inner(dir: &Path, out: &mut Vec<PathBuf>, lit_excludes: bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            let skip = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| matches!(n, "worktrees" | ".git" | "node_modules" | "target"));
+            let skip = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(n, "worktrees" | ".git" | "node_modules" | "target")
+                    || (lit_excludes && matches!(n, "Inputs" | "sandbox" | "separate-compilation"))
+            });
             if !skip {
-                collect_dfy_files(&p, out);
+                collect_dfy_files_inner(&p, out, lit_excludes);
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("dfy") {
             out.push(p);

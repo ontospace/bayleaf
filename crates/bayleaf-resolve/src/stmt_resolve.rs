@@ -14,9 +14,9 @@ use crate::expr_resolve::{
     try_extract_module_path,
 };
 use crate::hir::{
-    SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
-    TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedStmt, TypedStmtKind,
-    TypedVarInit, VarDeclHir,
+    ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
+    TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedStmt,
+    TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use crate::scope::{DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
 use crate::types::{DefId, Ty};
@@ -204,6 +204,42 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             },
         );
     }
+}
+
+pub(crate) fn owner_self_ty_public(program: &ResolvedProgram, owner: DefId) -> Option<Ty> {
+    if let Some(cl) = program.classes.iter().find(|c| c.id == owner) {
+        let args = cl
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        return Some(Ty::Class {
+            id: cl.id,
+            name: cl.name.clone(),
+            args,
+            nullable: false,
+        });
+    }
+    if let Some(tr) = program.traits.iter().find(|t| t.id == owner) {
+        let args = tr
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        return Some(Ty::Trait {
+            id: tr.id,
+            name: tr.name.clone(),
+            args,
+            nullable: false,
+        });
+    }
+    None
 }
 
 fn owner_type_info(ctx: &ResolverCtx, owner: DefId) -> Option<(Vec<TypeParamHir>, Ty)> {
@@ -519,6 +555,8 @@ fn resolve_method_bodies(
             &m.returns,
             pm.enclosing_datatype,
         );
+        scope.in_method = true;
+        scope.current_method_id = Some(pm.id);
 
         let prev_ghost = scope.in_ghost_or_spec;
         if matches!(
@@ -606,7 +644,10 @@ pub fn resolve_specs(
                 span,
                 ..
             } => {
+                let prev_req = scope.in_requires;
+                scope.in_requires = true;
                 let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
+                scope.in_requires = prev_req;
                 if let Some(l) = label {
                     scope.assert_labels.insert(l.name.clone());
                 }
@@ -677,7 +718,17 @@ pub fn resolve_reads_clauses(
         if let SpecClause::Reads { frames, .. } = sp {
             for fr in frames {
                 match fr {
-                    FrameExpr::Expr(e) => reads.push(resolve_expr(ctx, scope, e, None)),
+                    FrameExpr::Expr(e) => {
+                        let re = resolve_expr(ctx, scope, e, None);
+                        let resolved_ty = ctx.unifier.resolve(&re.ty);
+                        if matches!(
+                            resolved_ty.unwrap_newtype_and_subset_base(),
+                            Ty::Arrow { .. }
+                        ) {
+                            bind_arrow_read_elem_proxies(ctx, &resolved_ty);
+                        }
+                        reads.push(re);
+                    }
                     FrameExpr::Star(_) => reads_star = true,
                     FrameExpr::Backtick(id) => {
                         if let Some((this_ty, _)) = &scope.this_binding {
@@ -694,6 +745,21 @@ pub fn resolve_reads_clauses(
     }
     scope.in_ghost_or_spec = prev_ghost;
     (reads, reads_star)
+}
+
+fn bind_arrow_read_elem_proxies(ctx: &mut ResolverCtx, ty: &Ty) {
+    if let Ty::Arrow { ret, .. } = ty.unwrap_newtype_and_subset_base() {
+        let base = ret.unwrap_newtype_and_subset_base();
+        let elem = match base {
+            Ty::Set(e) | Ty::ISet(e) | Ty::Seq(e) | Ty::MultiSet(e) => Some(e.as_ref()),
+            _ => None,
+        };
+        if let Some(e) = elem
+            && matches!(ctx.unifier.resolve(e), Ty::Proxy(_))
+        {
+            let _ = ctx.unifier.unify(e, &Ty::Object { nullable: true });
+        }
+    }
 }
 
 pub fn resolve_modifies_clauses(
@@ -851,20 +917,27 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             if *is_ghost {
                 scope.in_ghost_or_spec = true;
             }
+            let mut pre_exps: Vec<Option<Ty>> = Vec::with_capacity(vars.len());
+            for bv in vars {
+                let exp = if bv.destruct_path.is_none() {
+                    bv.ty
+                        .as_ref()
+                        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+                } else {
+                    None
+                };
+                pre_exps.push(exp);
+            }
             let mut pre_rhs = Vec::new();
             let mut is_bind_rhs = Vec::new();
             if let Some(VarInit::Assign(rhs_list)) = init {
                 for (idx, r) in rhs_list.iter().enumerate() {
-                    let exp = vars
-                        .get(idx)
-                        .filter(|bv| bv.destruct_path.is_none())
-                        .and_then(|bv| bv.ty.as_ref())
-                        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t));
+                    let exp = pre_exps.get(idx).and_then(|e| e.as_ref());
                     is_bind_rhs.push(matches!(
                         r,
                         AssignRhs::BindOrReturn(_) | AssignRhs::Expect { .. }
                     ));
-                    pre_rhs.push(resolve_assign_rhs(ctx, scope, r, exp.as_ref()));
+                    pre_rhs.push(resolve_assign_rhs(ctx, scope, r, exp));
                 }
                 if let Some(AssignRhs::BindOrReturn(_)) = rhs_list.first()
                     && let Some(TypedAssignRhs::Expr(e0)) = pre_rhs.first()
@@ -885,7 +958,9 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             let mut r_vars = Vec::with_capacity(vars.len());
             for (idx, bv) in vars.iter().enumerate() {
                 let id = ctx.alloc_local();
-                let ty = if let Some(te) = &bv.ty {
+                let ty = if let Some(cached) = pre_exps.get(idx).and_then(|e| e.as_ref()) {
+                    cached.clone()
+                } else if let Some(te) = &bv.ty {
                     resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
                 } else {
                     let rhs_extracted = |ridx: usize| -> Option<Ty> {
@@ -1108,6 +1183,25 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     | TypedAssignLhs::Field { ty, .. }
                     | TypedAssignLhs::Index { ty, .. } => ty,
                 });
+                if !ctx.type_system_refresh
+                    && let AssignRhs::Expr(e @ Expr::Ident(rid)) = r
+                    && let Some(lhs_ty) = exp
+                    && let Ty::Array {
+                        dims: d1, elem: e1, ..
+                    } = ctx.unifier.resolve(lhs_ty)
+                    && let Some(rb) = scope.lookup(&rid.name)
+                    && scope.unannotated_locals.contains(&rb.id)
+                    && let Ty::Array {
+                        dims: d2, elem: e2, ..
+                    } = ctx.unifier.resolve(&rb.ty)
+                    && d1 == d2
+                    && crate::expr_resolve::is_assignable_subtype(&ctx.program, &e2, &e1)
+                    && crate::expr_resolve::is_assignable_subtype(&ctx.program, &e1, &e2)
+                {
+                    let rr = resolve_expr(ctx, scope, e, None);
+                    r_rhs.push(TypedAssignRhs::Expr(rr));
+                    continue;
+                }
                 r_rhs.push(resolve_assign_rhs(ctx, scope, r, exp));
             }
             if let Some(AssignRhs::BindOrReturn(_)) = rhs.first()
@@ -1348,6 +1442,19 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
         } => {
             let r_scrut = resolve_expr(ctx, scope, scrutinee, None);
             let scrut_ty = ctx.unifier.resolve(&r_scrut.ty);
+            if !ctx.type_system_refresh
+                && matches!(scrut_ty, Ty::Proxy(_))
+                && matches!(
+                    r_scrut.kind,
+                    TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
+                )
+                && !ctx.included_files.contains(&span.file)
+            {
+                ctx.error(
+                    r_scrut.span,
+                    "the type of the match statement scrutinee is underspecified",
+                );
+            }
             let mut r_cases = Vec::with_capacity(cases.len());
             for c in cases {
                 scope.push_frame();
@@ -1553,10 +1660,12 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             }
         }
         Stmt::Modify { body, span, .. } => TypedStmt {
-            kind: TypedStmtKind::Block(
-                body.as_ref()
-                    .map_or_else(Vec::new, |b| resolve_block(ctx, scope, b)),
-            ),
+            kind: TypedStmtKind::Block(body.as_ref().map_or_else(Vec::new, |b| {
+                b.stmts
+                    .iter()
+                    .map(|s| resolve_stmt(ctx, scope, s))
+                    .collect()
+            })),
             span: *span,
         },
         Stmt::Yield { values, span } => {
@@ -2124,22 +2233,46 @@ fn try_resolve_method_call(
     if target_mod != Some(scope.mod_idx) {
         osubst.extend(ctx.modules[scope.mod_idx].opaque_subst.iter().cloned());
     }
+    let mut p_osubst: Vec<(DefId, Vec<u32>, Ty)> =
+        target_mod.map_or_else(Vec::new, |tm| ctx.modules[tm].param_opaque_subst.clone());
+    if target_mod != Some(scope.mod_idx) {
+        p_osubst.extend(
+            ctx.modules[scope.mod_idx]
+                .param_opaque_subst
+                .iter()
+                .cloned(),
+        );
+    }
     let export_sig = target_mod.and_then(|tm| ctx.export_method_sigs.get(&(tm, m_id)).cloned());
     let mut r_args = Vec::with_capacity(args.len());
+    let prev_call_args = scope.in_call_args;
+    scope.in_call_args = true;
     for (idx, a) in args.iter().enumerate() {
+        let matched_idx = match a {
+            Expr::NamedArg { name, .. } => m
+                .params
+                .iter()
+                .position(|p| p.name == name.name)
+                .unwrap_or(idx),
+            _ => idx,
+        };
         let exp = export_sig
             .as_ref()
-            .and_then(|(ep, _)| ep.get(idx).cloned())
-            .or_else(|| m.params.get(idx).map(|p| p.ty.clone()))
+            .and_then(|(ep, _)| ep.get(matched_idx).cloned())
+            .or_else(|| m.params.get(matched_idx).map(|p| p.ty.clone()))
             .map(|raw| {
                 let mut ty = ctx.unifier.resolve(&raw).substitute_params(&mapping);
                 if !osubst.is_empty() {
                     ty = ty.substitute_opaques(&osubst);
                 }
+                if !p_osubst.is_empty() {
+                    ty = ty.substitute_param_opaques(&p_osubst);
+                }
                 ty
             });
         r_args.push(resolve_expr(ctx, scope, a, exp.as_ref()));
     }
+    scope.in_call_args = prev_call_args;
     let raw_rets: Vec<Ty> = export_sig.map_or_else(
         || m.returns.iter().map(|r| r.ty.clone()).collect(),
         |(_, er)| er,

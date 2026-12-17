@@ -33,6 +33,7 @@ pub fn resolve_units(
 ) -> Result<ResolvedProgram, Vec<Diagnostic>> {
     let mut ctx = ResolverCtx::new();
     ctx.type_system_refresh = opts.type_system_refresh;
+    ctx.referrers = opts.referrers;
     let mut pending = PendingUnits::new();
 
     for unit in units {
@@ -483,6 +484,16 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         TypedExprKind::Unchanged { exprs, .. } => {
             for e in exprs {
                 finalize_expr_types(unifier, e);
+            }
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                finalize_expr_types(unifier, r);
+            }
+            for i in indices {
+                finalize_expr_types(unifier, i);
             }
         }
         TypedExprKind::BoolLit(_)

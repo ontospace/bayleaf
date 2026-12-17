@@ -882,6 +882,16 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
         | Expr::Wildcard(_)
         | Expr::Unchanged { .. }
         | Expr::TypeAppliedIdent { .. } => {}
+        Expr::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                audit_expr(r, sym, out);
+            }
+            for idx in indices {
+                audit_expr(idx, sym, out);
+            }
+        }
     }
 }
 

@@ -1107,8 +1107,13 @@ fn apply_refinement(
     }
 
     let parent_short = ctx.modules[parent_mod].path.last().cloned();
+    let child_short = ctx.modules[item.mod_idx].path.last().cloned();
     let parent_exports = ctx.modules[parent_mod].exports.clone();
     for mut exp in parent_exports {
+        let parent_is_default = exp
+            .name
+            .as_ref()
+            .is_none_or(|n| Some(&n.name) == parent_short.as_ref());
         if exp.name.is_none()
             && let Some(ref p_name) = parent_short
         {
@@ -1117,11 +1122,21 @@ fn apply_refinement(
                 span: exp.span,
             });
         }
-        let dup = ctx.modules[item.mod_idx]
-            .exports
-            .iter()
-            .any(|e| e.name.as_ref().map(|n| &n.name) == exp.name.as_ref().map(|n| &n.name));
-        if !dup {
+        let exp_name = exp.name.as_ref().map(|n| n.name.as_str());
+        if let Some(existing) = ctx.modules[item.mod_idx].exports.iter_mut().find(|e| {
+            e.name.as_ref().map(|n| n.name.as_str()) == exp_name
+                || (parent_is_default
+                    && e.is_refining
+                    && e.name
+                        .as_ref()
+                        .is_none_or(|n| Some(&n.name) == child_short.as_ref()))
+        }) {
+            if existing.is_refining {
+                existing.extends.extend(exp.extends);
+                existing.provides.extend(exp.provides);
+                existing.reveals.extend(exp.reveals);
+            }
+        } else {
             ctx.modules[item.mod_idx].exports.push(exp);
         }
     }
@@ -1283,6 +1298,49 @@ fn apply_refinement(
                 name.clone(),
             ))
         {
+            if orig.body.is_some()
+                && let Some(child_blk) = &pm.decl.body
+            {
+                let mut inherited_var_names = HashSet::new();
+                if block_has_skeleton(child_blk) {
+                    for r in &orig.returns {
+                        if let Some(rn) = &r.name {
+                            inherited_var_names.insert(rn.name.clone());
+                        }
+                    }
+                    if let Some(orig_blk) = &orig.body {
+                        collect_ast_var_decl_names(&orig_blk.stmts, &mut inherited_var_names);
+                    }
+                }
+                let mut parent_fields = HashSet::new();
+                if let Some(oname) = pm.enclosing_datatype.and_then(|id| owner_names.get(&id)) {
+                    for pc in &pending.classes {
+                        if ancestor_mods.contains(&pc.mod_idx) && pc.decl.name.name == *oname {
+                            for (fld, _, _) in &pc.fields {
+                                for (fname, _) in &fld.names {
+                                    parent_fields.insert(fname.name.clone());
+                                }
+                            }
+                        }
+                    }
+                    for pt in &pending.traits {
+                        if ancestor_mods.contains(&pt.mod_idx) && pt.decl.name.name == *oname {
+                            for (fld, _, _) in &pt.fields {
+                                for (fname, _) in &fld.names {
+                                    parent_fields.insert(fname.name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                ctx.refined_method_info.entry(pm.id).or_insert_with(|| {
+                    crate::scope::RefinedMethodInfo {
+                        child_own_body_span: child_blk.span,
+                        parent_vars: inherited_var_names,
+                        parent_fields,
+                    }
+                });
+            }
             if pm.decl.params.is_empty() {
                 pm.decl.params.clone_from(&orig.params);
             }
@@ -1350,12 +1408,15 @@ fn apply_refinement(
     }
 
     // Merge refining `class C ...`, `datatype D ...`, and `newtype N ...` declarations.
-    let parent_classes: Vec<PendingClass> = pending
-        .classes
-        .iter()
-        .filter(|c| c.mod_idx == parent_mod)
-        .cloned()
-        .collect();
+    let mut parent_classes_map: HashMap<String, PendingClass> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for c in &pending.classes {
+            if c.mod_idx == anc {
+                parent_classes_map.insert(c.decl.name.name.clone(), c.clone());
+            }
+        }
+    }
+    let parent_classes: Vec<PendingClass> = parent_classes_map.into_values().collect();
     for pc in &mut pending.classes {
         if pc.mod_idx == item.mod_idx
             && pc.decl.is_refining
@@ -1418,12 +1479,15 @@ fn apply_refinement(
         }
     }
 
-    let parent_dts: Vec<PendingDatatype> = pending
-        .datatypes
-        .iter()
-        .filter(|d| d.mod_idx == parent_mod)
-        .cloned()
-        .collect();
+    let mut parent_dts_map: HashMap<String, PendingDatatype> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for d in &pending.datatypes {
+            if d.mod_idx == anc {
+                parent_dts_map.insert(d.decl.name.name.clone(), d.clone());
+            }
+        }
+    }
+    let parent_dts: Vec<PendingDatatype> = parent_dts_map.into_values().collect();
     for pd in &mut pending.datatypes {
         if pd.mod_idx == item.mod_idx
             && pd.decl.is_refining
@@ -1480,12 +1544,15 @@ fn apply_refinement(
         }
     }
 
-    let parent_newtypes: Vec<PendingNewtype> = pending
-        .newtypes
-        .iter()
-        .filter(|n| n.mod_idx == parent_mod)
-        .cloned()
-        .collect();
+    let mut parent_newtypes_map: HashMap<String, PendingNewtype> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for n in &pending.newtypes {
+            if n.mod_idx == anc {
+                parent_newtypes_map.insert(n.decl.name.name.clone(), n.clone());
+            }
+        }
+    }
+    let parent_newtypes: Vec<PendingNewtype> = parent_newtypes_map.into_values().collect();
     for pn in &mut pending.newtypes {
         if pn.mod_idx == item.mod_idx
             && pn.decl.is_refining
@@ -1550,12 +1617,15 @@ fn apply_refinement(
         }
     }
 
-    let parent_traits: Vec<PendingTrait> = pending
-        .traits
-        .iter()
-        .filter(|t| t.mod_idx == parent_mod)
-        .cloned()
-        .collect();
+    let mut parent_traits_map: HashMap<String, PendingTrait> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for t in &pending.traits {
+            if t.mod_idx == anc {
+                parent_traits_map.insert(t.decl.name.name.clone(), t.clone());
+            }
+        }
+    }
+    let parent_traits: Vec<PendingTrait> = parent_traits_map.into_values().collect();
     for pt in &mut pending.traits {
         if pt.mod_idx == item.mod_idx
             && pt.decl.is_refining
@@ -1920,6 +1990,49 @@ fn is_control_match(a: &bayleaf_syntax::Stmt, b: &bayleaf_syntax::Stmt) -> bool 
     )
 }
 
+fn collect_ast_var_decl_names(stmts: &[bayleaf_syntax::Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            bayleaf_syntax::Stmt::Block(b)
+            | bayleaf_syntax::Stmt::Opaque { body: b, .. }
+            | bayleaf_syntax::Stmt::While { body: Some(b), .. }
+            | bayleaf_syntax::Stmt::For { body: Some(b), .. }
+            | bayleaf_syntax::Stmt::Modify { body: Some(b), .. } => {
+                collect_ast_var_decl_names(&b.stmts, out);
+            }
+            bayleaf_syntax::Stmt::VarDecl { vars, .. } => {
+                for v in vars {
+                    out.insert(v.name.name.clone());
+                }
+            }
+            bayleaf_syntax::Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_ast_var_decl_names(&then_branch.stmts, out);
+                if let Some(eb) = else_branch {
+                    collect_ast_var_decl_names(std::slice::from_ref(eb.as_ref()), out);
+                }
+            }
+            bayleaf_syntax::Stmt::IfCase { cases, .. } => {
+                for (_, _, b, _) in cases {
+                    collect_ast_var_decl_names(b, out);
+                }
+            }
+            bayleaf_syntax::Stmt::Match { cases, .. } => {
+                for c in cases {
+                    collect_ast_var_decl_names(&c.body, out);
+                }
+            }
+            bayleaf_syntax::Stmt::Label { stmt, .. } => {
+                collect_ast_var_decl_names(std::slice::from_ref(stmt.as_ref()), out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_syntax::BlockStmt) {
     let old = std::mem::take(&mut child.stmts);
     let mut out = Vec::with_capacity(old.len() + parent.stmts.len());
@@ -1960,6 +2073,7 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
     let imports = pending.imports.clone();
     let mut resolved_flags = vec![false; imports.len()];
     let mut resolved_targets: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut pending_abstract_isolations: Vec<(usize, Option<String>, usize, bool)> = Vec::new();
 
     for _round in 0..(imports.len() + pending.exports.len() + 4) {
         let mut progress = false;
@@ -2002,6 +2116,17 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
                 .as_ref()
                 .map(|i| i.name.clone())
                 .or_else(|| target_segs.last().cloned());
+            if imp.is_abstract
+                && !ctx.modules[target_idx].is_abstract
+                && !pending.inherited_imports.contains(&(*dest_mod, imp.span))
+            {
+                pending_abstract_isolations.push((
+                    *dest_mod,
+                    local_name.clone(),
+                    view_idx,
+                    imp.opened,
+                ));
+            }
             if let Some(alias) = local_name {
                 ctx.modules[*dest_mod]
                     .alias_imports
@@ -2050,6 +2175,34 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
                 ),
             );
         }
+    }
+
+    for (dest_mod, alias_opt, old_view, is_opened) in pending_abstract_isolations {
+        let has_dt = ctx.modules[old_view]
+            .types
+            .values()
+            .any(|td| matches!(td, TypeDef::Datatype(_)));
+        if !has_dt {
+            continue;
+        }
+        let isolated = isolate_abstract_import_view(ctx, old_view);
+        if let Some(alias) = alias_opt {
+            ctx.modules[dest_mod]
+                .alias_imports
+                .insert(alias.clone(), isolated);
+            ctx.modules[dest_mod]
+                .values
+                .insert(alias, ValueDef::Module(isolated));
+        }
+        if is_opened {
+            for entry in &mut ctx.modules[dest_mod].opened_imports {
+                if *entry == old_view {
+                    *entry = isolated;
+                }
+            }
+        }
+        let rev_dts = ctx.modules[isolated].revealed_datatypes.clone();
+        ctx.modules[dest_mod].revealed_datatypes.extend(rev_dts);
     }
 
     // Precompute default export views for submodules accessed directly without an explicit import.
@@ -2401,6 +2554,67 @@ fn build_export_view_for_module(
     build_export_view_for_module_opt(ctx, target_mod, requested_sets, Some(imp_span))
 }
 
+fn isolate_abstract_import_view(ctx: &mut ResolverCtx, source_idx: usize) -> usize {
+    let cloned = ctx.modules[source_idx].clone();
+    let new_idx = ctx.modules.len();
+    ctx.modules.push(crate::scope::ModuleScope {
+        is_export_view: true,
+        export_source_mod: cloned.export_source_mod.or(Some(source_idx)),
+        cached_export_views: HashMap::new(),
+        ..cloned
+    });
+    let dt_entries: Vec<(String, DefId)> = ctx.modules[new_idx]
+        .types
+        .iter()
+        .filter_map(|(k, td)| match td {
+            TypeDef::Datatype(did) => Some((k.clone(), *did)),
+            _ => None,
+        })
+        .collect();
+    let mut id_remap: HashMap<DefId, DefId> = HashMap::new();
+    for (k, old_id) in dt_entries {
+        if let Some(orig_dt) = ctx.datatype(old_id).cloned() {
+            let new_id = ctx.alloc_def();
+            id_remap.insert(old_id, new_id);
+            let mut new_dt = orig_dt;
+            new_dt.id = new_id;
+            ctx.program.datatypes.push(new_dt);
+            ctx.modules[new_idx]
+                .types
+                .insert(k, TypeDef::Datatype(new_id));
+            if ctx.modules[new_idx].revealed_datatypes.remove(&old_id) {
+                ctx.modules[new_idx].revealed_datatypes.insert(new_id);
+            }
+            ctx.datatype_owner_mod.insert(new_id, new_idx);
+        }
+    }
+    if !id_remap.is_empty() {
+        let val_keys: Vec<String> = ctx.modules[new_idx].values.keys().cloned().collect();
+        for vk in val_keys {
+            if let Some(vd) = ctx.modules[new_idx].values.get_mut(&vk) {
+                match vd {
+                    ValueDef::DatatypeCtor { datatype, .. } => {
+                        if let Some(&nid) = id_remap.get(datatype) {
+                            *datatype = nid;
+                        }
+                    }
+                    ValueDef::Overloaded(cands) => {
+                        for c in cands {
+                            if let ValueDef::DatatypeCtor { datatype, .. } = c
+                                && let Some(&nid) = id_remap.get(datatype)
+                            {
+                                *datatype = nid;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    new_idx
+}
+
 fn build_export_view_for_module_opt(
     ctx: &mut ResolverCtx,
     target_mod: usize,
@@ -2542,7 +2756,9 @@ fn populate_export_view(
             if let Some(first) = item.path.first().map(|i| &i.name) {
                 if let Some(td) = target_types.get(first) {
                     let hidden = match td {
-                        TypeDef::Synonym { id, .. } | TypeDef::Subset(id) => TypeDef::Opaque(*id),
+                        TypeDef::Synonym { id, .. }
+                        | TypeDef::Subset(id)
+                        | TypeDef::Trait { id, .. } => TypeDef::Opaque(*id),
                         other => other.clone(),
                     };
                     view_types.insert(first.clone(), hidden);
@@ -2597,25 +2813,46 @@ fn populate_export_view(
         }
     }
 
-    let hidden_ids: HashSet<DefId> = view_types
-        .values()
-        .filter_map(|td| match td {
-            TypeDef::Opaque(id) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    let target_opaque_subst: Vec<(DefId, Ty)> = ctx.modules[target_mod]
-        .opaque_subst
-        .iter()
-        .filter(|(oid, _)| !hidden_ids.contains(oid))
-        .cloned()
-        .collect();
     let mut view_aliases = HashMap::new();
     for (k, v) in &view_values {
         if let ValueDef::Module(m_idx) = v {
             view_aliases.insert(k.clone(), *m_idx);
         }
     }
+    let mut hidden_ids: HashSet<DefId> = view_types
+        .values()
+        .filter_map(|td| match td {
+            TypeDef::Opaque(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut alias_stack: Vec<usize> = view_aliases.values().copied().collect();
+    let mut visited_aliases = HashSet::new();
+    while let Some(sub_idx) = alias_stack.pop() {
+        if !visited_aliases.insert(sub_idx) {
+            continue;
+        }
+        if let Some(sm) = ctx.modules.get(sub_idx) {
+            for td in sm.types.values() {
+                if let TypeDef::Opaque(id) = td {
+                    hidden_ids.insert(*id);
+                }
+            }
+            alias_stack.extend(sm.alias_imports.values().copied());
+        }
+    }
+    let target_opaque_subst: Vec<(DefId, Ty)> = ctx.modules[target_mod]
+        .opaque_subst
+        .iter()
+        .filter(|(oid, _)| !hidden_ids.contains(oid))
+        .cloned()
+        .collect();
+    let target_param_opaque_subst: Vec<(DefId, Vec<u32>, Ty)> = ctx.modules[target_mod]
+        .param_opaque_subst
+        .iter()
+        .filter(|(oid, _, _)| !hidden_ids.contains(oid))
+        .cloned()
+        .collect();
     if let Some(view) = ctx.modules.get_mut(view_idx) {
         view.types = view_types;
         view.values = view_values;
@@ -2623,6 +2860,82 @@ fn populate_export_view(
         view.alias_imports = view_aliases;
         view.revealed_datatypes = view_revealed_dts;
         view.opaque_subst = target_opaque_subst;
+        view.param_opaque_subst = target_param_opaque_subst;
+    }
+    if !hidden_ids.is_empty()
+        && let Some(view) = ctx.modules.get(view_idx)
+    {
+        let mut syn_entries: Vec<(String, DefId)> = view
+            .types
+            .iter()
+            .filter_map(|(k, td)| match td {
+                TypeDef::Synonym { id, .. } if ctx.synonym_ast.contains_key(id) => {
+                    Some((k.clone(), *id))
+                }
+                _ => None,
+            })
+            .collect();
+        syn_entries.sort_by_key(|(_, id)| id.0);
+        if !syn_entries.is_empty() {
+            let prev_report = ctx.report_unresolved_types;
+            ctx.report_unresolved_types = false;
+            for _pass in 0..2 {
+                for (name, syn_id) in &syn_entries {
+                    let Some((tp_hirs, tp_map, rhs_te)) = ctx.synonym_ast.get(syn_id).cloned()
+                    else {
+                        continue;
+                    };
+                    let new_rhs = resolve_type_expr(ctx, view_idx, &tp_map, &rhs_te);
+                    if ty_has_error(&new_rhs) {
+                        continue;
+                    }
+                    if let Some(view_mut) = ctx.modules.get_mut(view_idx) {
+                        view_mut.types.insert(
+                            name.clone(),
+                            TypeDef::Synonym {
+                                id: *syn_id,
+                                params: tp_hirs.clone(),
+                                rhs: new_rhs.clone(),
+                            },
+                        );
+                        if tp_hirs.is_empty() {
+                            if let Some(entry) = view_mut
+                                .opaque_subst
+                                .iter_mut()
+                                .find(|(oid, _)| oid == syn_id)
+                            {
+                                entry.1 = new_rhs;
+                            }
+                        } else if let Some(entry) = view_mut
+                            .param_opaque_subst
+                            .iter_mut()
+                            .find(|(oid, _, _)| oid == syn_id)
+                        {
+                            entry.2 = new_rhs;
+                        }
+                    }
+                }
+            }
+            ctx.report_unresolved_types = prev_report;
+        }
+    }
+}
+
+fn ty_has_error(ty: &Ty) -> bool {
+    match ty {
+        Ty::Error => true,
+        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Ghost(t) => ty_has_error(t),
+        Ty::Map(k, v) | Ty::IMap(k, v) => ty_has_error(k) || ty_has_error(v),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_error),
+        Ty::Arrow { params, ret, .. } => params.iter().any(ty_has_error) || ty_has_error(ret),
+        Ty::Datatype { args, .. }
+        | Ty::Class { args, .. }
+        | Ty::Trait { args, .. }
+        | Ty::Opaque { args, .. } => args.iter().any(ty_has_error),
+        Ty::Subset { base, args, .. } => ty_has_error(base) || args.iter().any(ty_has_error),
+        Ty::Newtype { base, .. } => ty_has_error(base),
+        Ty::Array { elem, .. } => ty_has_error(elem),
+        _ => false,
     }
 }
 
@@ -2839,16 +3152,24 @@ fn sync_revealed_synonym_substs(ctx: &mut ResolverCtx) {
         sources.extend(ctx.modules[m].opened_imports.iter().copied());
         sources.extend(ctx.modules[m].alias_imports.values().copied());
         let mut substs = Vec::new();
+        let mut param_substs: Vec<(DefId, Vec<u32>, Ty)> = Vec::new();
         for src in sources {
             let Some(sm) = ctx.modules.get(src) else {
                 continue;
             };
             for td in sm.types.values() {
                 if let TypeDef::Synonym { id, params, rhs } = td
-                    && params.is_empty()
                     && !matches!(rhs, Ty::Error)
                 {
-                    substs.push((*id, rhs.clone()));
+                    if params.is_empty() {
+                        substs.push((*id, rhs.clone()));
+                    } else {
+                        param_substs.push((
+                            *id,
+                            params.iter().map(|tp| tp.id).collect(),
+                            rhs.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -2858,6 +3179,15 @@ fn sync_revealed_synonym_substs(ctx: &mut ResolverCtx) {
                 existing.1 = ty;
             } else {
                 list.push((oid, ty));
+            }
+        }
+        let plist = &mut ctx.modules[m].param_opaque_subst;
+        for (oid, tp_ids, ty) in param_substs {
+            if let Some(existing) = plist.iter_mut().find(|(id, _, _)| *id == oid) {
+                existing.1 = tp_ids;
+                existing.2 = ty;
+            } else {
+                plist.push((oid, tp_ids, ty));
             }
         }
     }
@@ -2873,6 +3203,10 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
         for pt in &pending.types {
             if let Some(TypeSynonymRhs::Synonym(rhs_te)) = &pt.decl.rhs {
                 let (tp_hirs, tp_map) = build_type_params(ctx, &pt.decl.type_params);
+                if pass == 0 {
+                    ctx.synonym_ast
+                        .insert(pt.id, (tp_hirs.clone(), tp_map.clone(), rhs_te.clone()));
+                }
                 let rhs = resolve_type_expr(ctx, pt.mod_idx, &tp_map, rhs_te);
                 ctx.synonym_tps.insert(pt.id, tp_hirs.clone());
                 ctx.modules[pt.mod_idx].types.insert(
@@ -2976,32 +3310,58 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                         .get(&po.decl.name.name)
                         .cloned()
                 {
-                    let concrete_ty = match &concrete_td {
-                        TypeDef::Opaque(oid) if *oid == po.id => None,
-                        TypeDef::Synonym { rhs, .. } => Some(rhs.clone()),
-                        TypeDef::Subset(sid) => ctx.subset(*sid).map(|s| Ty::Subset {
-                            id: s.id,
-                            name: s.name.clone(),
-                            base: Box::new(s.base.clone()),
-                            args: Vec::new(),
-                        }),
-                        TypeDef::Newtype { id, name, base } => Some(Ty::Newtype {
-                            id: *id,
-                            name: name.clone(),
-                            base: Box::new(base.clone()),
-                        }),
-                        TypeDef::Datatype(did) => ctx.datatype(*did).map(|d| Ty::Datatype {
-                            id: d.id,
-                            name: d.name.clone(),
-                            args: Vec::new(),
-                        }),
-                        _ => None,
-                    };
-                    if let Some(ty) = concrete_ty {
-                        let list = &mut ctx.modules[child_mod].opaque_subst;
-                        if !list.iter().any(|(id, _)| *id == po.id) {
-                            list.push((po.id, ty));
+                    match &concrete_td {
+                        TypeDef::Opaque(oid) if *oid == po.id => {}
+                        TypeDef::Synonym { params, rhs, .. } if !params.is_empty() => {
+                            let tp_ids: Vec<u32> = params.iter().map(|tp| tp.id).collect();
+                            let plist = &mut ctx.modules[child_mod].param_opaque_subst;
+                            if !plist.iter().any(|(id, _, _)| *id == po.id) {
+                                plist.push((po.id, tp_ids, rhs.clone()));
+                            }
                         }
+                        TypeDef::Synonym { rhs, .. } => {
+                            let list = &mut ctx.modules[child_mod].opaque_subst;
+                            if !list.iter().any(|(id, _)| *id == po.id) {
+                                list.push((po.id, rhs.clone()));
+                            }
+                        }
+                        TypeDef::Subset(sid) => {
+                            if let Some(ty) = ctx.subset(*sid).map(|s| Ty::Subset {
+                                id: s.id,
+                                name: s.name.clone(),
+                                base: Box::new(s.base.clone()),
+                                args: Vec::new(),
+                            }) {
+                                let list = &mut ctx.modules[child_mod].opaque_subst;
+                                if !list.iter().any(|(id, _)| *id == po.id) {
+                                    list.push((po.id, ty));
+                                }
+                            }
+                        }
+                        TypeDef::Newtype { id, name, base } => {
+                            let ty = Ty::Newtype {
+                                id: *id,
+                                name: name.clone(),
+                                base: Box::new(base.clone()),
+                            };
+                            let list = &mut ctx.modules[child_mod].opaque_subst;
+                            if !list.iter().any(|(id, _)| *id == po.id) {
+                                list.push((po.id, ty));
+                            }
+                        }
+                        TypeDef::Datatype(did) => {
+                            if let Some(ty) = ctx.datatype(*did).map(|d| Ty::Datatype {
+                                id: d.id,
+                                name: d.name.clone(),
+                                args: Vec::new(),
+                            }) {
+                                let list = &mut ctx.modules[child_mod].opaque_subst;
+                                if !list.iter().any(|(id, _)| *id == po.id) {
+                                    list.push((po.id, ty));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3042,9 +3402,17 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                     list.push((oid, ty));
                 }
             }
+            let parent_param_subst = ctx.modules[parent_mod].param_opaque_subst.clone();
+            for (oid, tp_ids, ty) in parent_param_subst {
+                let plist = &mut ctx.modules[child_mod].param_opaque_subst;
+                if !plist.iter().any(|(id, _, _)| *id == oid) {
+                    plist.push((oid, tp_ids, ty));
+                }
+            }
         }
         for &(child_mod, parent_mod) in &pending.resolved_refinements {
             let mut inherited = Vec::new();
+            let mut inherited_param = Vec::new();
             let mut alias_keys: Vec<(&String, &usize)> = ctx.modules[child_mod]
                 .alias_imports
                 .iter()
@@ -3064,12 +3432,19 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
             for src in sources {
                 if let Some(m) = ctx.modules.get(src) {
                     inherited.extend(m.opaque_subst.iter().cloned());
+                    inherited_param.extend(m.param_opaque_subst.iter().cloned());
                 }
             }
             let list = &mut ctx.modules[child_mod].opaque_subst;
             for (oid, ty) in inherited {
                 if !list.iter().any(|(id, _)| *id == oid) {
                     list.push((oid, ty));
+                }
+            }
+            let plist = &mut ctx.modules[child_mod].param_opaque_subst;
+            for (oid, tp_ids, ty) in inherited_param {
+                if !plist.iter().any(|(id, _, _)| *id == oid) {
+                    plist.push((oid, tp_ids, ty));
                 }
             }
         }
@@ -4039,31 +4414,186 @@ pub fn check_extends_and_overrides(
         detect_trait_cycle(ctx, tr.id, tr.span, &trait_map, &mut visiting, &mut visited);
     }
 
-    // 2. Check trait override signatures on classes.
+    // 2. Check trait override signatures on classes & revealed traits in extends.
+    for pt in &pending.traits {
+        if ctx.included_files.contains(&pt.decl.span.file) {
+            continue;
+        }
+        let exts = ctx
+            .trait_decl(pt.id)
+            .map_or_else(Vec::new, |t| t.extends.clone());
+        for ext in exts {
+            if let Ty::Opaque { id: oid, name, .. } = ext {
+                let is_known_trait = |m_idx: usize| {
+                    ctx.modules.get(m_idx).is_some_and(|m| {
+                        m.types
+                            .values()
+                            .any(|td| matches!(td, TypeDef::Trait { id, .. } if *id == oid))
+                    })
+                };
+                let revealed_in_mod = is_known_trait(pt.mod_idx)
+                    || ctx.modules[pt.mod_idx]
+                        .opened_imports
+                        .iter()
+                        .any(|&m| is_known_trait(m))
+                    || ctx.modules[pt.mod_idx]
+                        .alias_imports
+                        .values()
+                        .any(|&m| is_known_trait(m));
+                if !revealed_in_mod {
+                    ctx.error(
+                        pt.decl.span,
+                        format!("parent type '{name}' is not known to be a trait"),
+                    );
+                }
+            }
+        }
+    }
     let classes_snapshot = ctx.program.classes.clone();
     for ch in &classes_snapshot {
+        if ctx.included_files.contains(&ch.span.file) {
+            continue;
+        }
         for ext in &ch.extends {
-            if let Ty::Trait { id: tid, .. } = ext
+            if let Ty::Trait {
+                id: tid,
+                args: ext_args,
+                ..
+            } = ext
                 && let Some(tr) = traits_snapshot.iter().find(|t| t.id == *tid)
             {
+                let ext_map: Vec<(u32, Ty)> = tr
+                    .type_params
+                    .iter()
+                    .map(|tp| tp.id)
+                    .zip(ext_args.iter().cloned())
+                    .collect();
                 for &tfn_id in &tr.functions {
-                    if let Some((tfn_name, tfn_plen)) = ctx
-                        .function(tfn_id)
-                        .map(|f| (f.name.clone(), f.params.len()))
-                    {
-                        for &cfn_id in &ch.functions {
-                            if let Some((cfn_name, cfn_plen, cfn_span)) = ctx
-                                .function(cfn_id)
-                                .map(|f| (f.name.clone(), f.params.len(), f.span))
-                                && cfn_name == tfn_name
-                                && cfn_plen != tfn_plen
-                            {
+                    let Some(tfn) = ctx.function(tfn_id).cloned() else {
+                        continue;
+                    };
+                    for &cfn_id in &ch.functions {
+                        let Some(cfn) = ctx.function(cfn_id).cloned() else {
+                            continue;
+                        };
+                        if cfn.name != tfn.name {
+                            continue;
+                        }
+                        if cfn.params.len() != tfn.params.len() {
+                            ctx.error(
+                                cfn.span,
+                                format!(
+                                    "function '{}' is declared with a different number of parameters ({} instead of {})",
+                                    cfn.name,
+                                    cfn.params.len(),
+                                    tfn.params.len()
+                                ),
+                            );
+                            continue;
+                        }
+                        let mut fn_map = ext_map.clone();
+                        for (ttp, ctp) in tfn.type_params.iter().zip(cfn.type_params.iter()) {
+                            fn_map.push((
+                                ttp.id,
+                                Ty::TypeParam {
+                                    id: ctp.id,
+                                    name: ctp.name.clone(),
+                                },
+                            ));
+                        }
+                        for (idx, (cp, tp)) in cfn.params.iter().zip(tfn.params.iter()).enumerate()
+                        {
+                            let c_ty = ctx.unifier.resolve(&cp.ty);
+                            let t_ty = ctx.unifier.resolve(&tp.ty.substitute_params(&fn_map));
+                            if c_ty != t_ty {
                                 ctx.error(
-                                    cfn_span,
+                                    cp.span,
                                     format!(
-                                        "function '{cfn_name}' is declared with a different number of parameters ({cfn_plen} instead of {tfn_plen})"
+                                        "parameter {idx} of '{}' has type '{c_ty}', which does not match trait type '{t_ty}'",
+                                        cfn.name
                                     ),
                                 );
+                            }
+                        }
+                        let c_ret = ctx.unifier.resolve(&cfn.return_ty);
+                        let t_ret = ctx
+                            .unifier
+                            .resolve(&tfn.return_ty.substitute_params(&fn_map));
+                        if !is_override_return_compat(ctx, &c_ret, &t_ret) {
+                            ctx.error(
+                                cfn.span,
+                                format!(
+                                    "return type of '{}' ({c_ret}) is not assignable to trait return type ({t_ret})",
+                                    cfn.name
+                                ),
+                            );
+                        }
+                    }
+                }
+                for &tm_id in &tr.methods {
+                    let Some(tm) = ctx.method(tm_id).cloned() else {
+                        continue;
+                    };
+                    let Some(tm_name) = (!tm.name.is_empty()).then_some(tm.name.as_str()) else {
+                        continue;
+                    };
+                    for &cm_id in &ch.methods {
+                        let Some(cm) = ctx.method(cm_id).cloned() else {
+                            continue;
+                        };
+                        if cm.name != tm_name {
+                            continue;
+                        }
+                        if cm.params.len() != tm.params.len() {
+                            ctx.error(
+                                cm.span,
+                                format!(
+                                    "method '{}' is declared with a different number of parameters ({} instead of {})",
+                                    cm.name,
+                                    cm.params.len(),
+                                    tm.params.len()
+                                ),
+                            );
+                            continue;
+                        }
+                        let mut m_map = ext_map.clone();
+                        for (ttp, ctp) in tm.type_params.iter().zip(cm.type_params.iter()) {
+                            m_map.push((
+                                ttp.id,
+                                Ty::TypeParam {
+                                    id: ctp.id,
+                                    name: ctp.name.clone(),
+                                },
+                            ));
+                        }
+                        for (idx, (cp, tp)) in cm.params.iter().zip(tm.params.iter()).enumerate() {
+                            let c_ty = ctx.unifier.resolve(&cp.ty);
+                            let t_ty = ctx.unifier.resolve(&tp.ty.substitute_params(&m_map));
+                            if c_ty != t_ty {
+                                ctx.error(
+                                    cp.span,
+                                    format!(
+                                        "in-parameter {idx} of '{}' has type '{c_ty}', which does not match trait type '{t_ty}'",
+                                        cm.name
+                                    ),
+                                );
+                            }
+                        }
+                        if cm.returns.len() == tm.returns.len() {
+                            for (idx, (cr, tr_p)) in
+                                cm.returns.iter().zip(tm.returns.iter()).enumerate()
+                            {
+                                let c_ty = ctx.unifier.resolve(&cr.ty);
+                                let t_ty = ctx.unifier.resolve(&tr_p.ty.substitute_params(&m_map));
+                                if !is_override_return_compat(ctx, &c_ty, &t_ty) {
+                                    ctx.error(
+                                        cr.span,
+                                        format!(
+                                            "out-parameter {idx} of '{}' has type '{c_ty}', which does not match trait type '{t_ty}'",
+                                            cm.name
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -4073,6 +4603,7 @@ pub fn check_extends_and_overrides(
     }
 
     // 3. Variance check on datatype / class / trait / synonym / opaque type parameters.
+    let mut variance_errors: Vec<(Span, String)> = Vec::new();
     for pd in &pending.datatypes {
         for tp in &pd.decl.type_params {
             if matches!(tp.variance, TypeVariance::Covariant) {
@@ -4081,20 +4612,257 @@ pub fn check_extends_and_overrides(
                         if let Some(ty) = &p.ty
                             && type_expr_uses_in_arrow_domain(ty, &tp.name.name)
                         {
-                            ctx.error(
+                            variance_errors.push((
                                 tp.span,
                                 format!(
                                     "formal type parameter '{}' is not used according to its variance specification",
                                     tp.name.name
                                 ),
-                            );
+                            ));
                         }
                     }
                 }
             }
         }
+        if !ctx.included_files.contains(&pd.decl.span.file)
+            && let Some(hir) = ctx.datatype(pd.id)
+        {
+            check_extends_variance(
+                ctx,
+                &pd.decl.type_params,
+                &hir.type_params,
+                &hir.extends,
+                &mut variance_errors,
+            );
+        }
+    }
+    for po in &pending.opaques {
+        if !ctx.included_files.contains(&po.decl.span.file)
+            && let Some(hir) = ctx.program.opaques.iter().find(|o| o.id == po.id)
+        {
+            check_extends_variance(
+                ctx,
+                &po.decl.type_params,
+                &hir.type_params,
+                &hir.extends,
+                &mut variance_errors,
+            );
+        }
+    }
+    for pc in &pending.classes {
+        if !ctx.included_files.contains(&pc.decl.span.file)
+            && let Some(hir) = ctx.class_decl(pc.id)
+        {
+            check_extends_variance(
+                ctx,
+                &pc.decl.type_params,
+                &hir.type_params,
+                &hir.extends,
+                &mut variance_errors,
+            );
+        }
+    }
+    for pt in &pending.traits {
+        if !ctx.included_files.contains(&pt.decl.span.file)
+            && let Some(hir) = ctx.trait_decl(pt.id)
+        {
+            check_extends_variance(
+                ctx,
+                &pt.decl.type_params,
+                &hir.type_params,
+                &hir.extends,
+                &mut variance_errors,
+            );
+        }
+    }
+    for (sp, msg) in variance_errors {
+        ctx.error(sp, msg);
     }
     let _ = TypeCharacteristic::Equality;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarPolarity {
+    Pos,
+    Neg,
+    Strict,
+}
+
+impl VarPolarity {
+    fn flip(self) -> Self {
+        match self {
+            Self::Pos => Self::Neg,
+            Self::Neg => Self::Pos,
+            Self::Strict => Self::Strict,
+        }
+    }
+
+    fn combine(self, inner: TypeVariance) -> Self {
+        match (self, inner) {
+            (Self::Strict, _) | (_, TypeVariance::Invariant | TypeVariance::Nonvariant) => {
+                Self::Strict
+            }
+            (p, TypeVariance::Covariant) => p,
+            (p, TypeVariance::Contravariant) => p.flip(),
+        }
+    }
+}
+
+fn check_extends_variance(
+    ctx: &ResolverCtx,
+    ast_tps: &[bayleaf_syntax::TypeParam],
+    hir_tps: &[TypeParamHir],
+    extends: &[Ty],
+    out: &mut Vec<(Span, String)>,
+) {
+    for (ast_tp, hir_tp) in ast_tps.iter().zip(hir_tps.iter()) {
+        if !matches!(
+            ast_tp.variance,
+            TypeVariance::Covariant | TypeVariance::Contravariant
+        ) {
+            continue;
+        }
+        let violated = extends.iter().any(|ext| {
+            ty_violates_variance(ctx, ext, VarPolarity::Pos, hir_tp.id, ast_tp.variance)
+        });
+        if violated {
+            out.push((
+                ast_tp.span,
+                format!(
+                    "formal type parameter '{}' is not used according to its variance specification",
+                    ast_tp.name.name
+                ),
+            ));
+        }
+    }
+}
+
+fn ty_violates_variance(
+    ctx: &ResolverCtx,
+    ty: &Ty,
+    pol: VarPolarity,
+    tp_id: u32,
+    decl_var: TypeVariance,
+) -> bool {
+    match ty {
+        Ty::TypeParam { id, .. } if *id == tp_id => match decl_var {
+            TypeVariance::Covariant => pol != VarPolarity::Pos,
+            TypeVariance::Contravariant => pol != VarPolarity::Neg,
+            _ => false,
+        },
+        Ty::Seq(a) | Ty::Set(a) | Ty::ISet(a) | Ty::MultiSet(a) => {
+            ty_violates_variance(ctx, a, pol, tp_id, decl_var)
+        }
+        Ty::Array { elem, .. } | Ty::Ghost(elem) => {
+            ty_violates_variance(ctx, elem, VarPolarity::Strict, tp_id, decl_var)
+        }
+        Ty::Tuple(ts) => ts
+            .iter()
+            .any(|t| ty_violates_variance(ctx, t, pol, tp_id, decl_var)),
+        Ty::Arrow { params, ret, .. } => {
+            params
+                .iter()
+                .any(|p| ty_violates_variance(ctx, p, pol.flip(), tp_id, decl_var))
+                || ty_violates_variance(ctx, ret, pol, tp_id, decl_var)
+        }
+        Ty::Trait { id, args, .. } => {
+            let tps = ctx
+                .trait_decl(*id)
+                .map_or(&[][..], |t| t.type_params.as_slice());
+            args.iter().enumerate().any(|(i, a)| {
+                let pv = tps
+                    .get(i)
+                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
+                    .unwrap_or(TypeVariance::Nonvariant);
+                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
+            })
+        }
+        Ty::Datatype { id, args, .. } => {
+            let tps = ctx
+                .datatype(*id)
+                .map_or(&[][..], |d| d.type_params.as_slice());
+            args.iter().enumerate().any(|(i, a)| {
+                let pv = tps
+                    .get(i)
+                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
+                    .unwrap_or(TypeVariance::Nonvariant);
+                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
+            })
+        }
+        Ty::Class { id, args, .. } => {
+            let tps = ctx
+                .class_decl(*id)
+                .map_or(&[][..], |c| c.type_params.as_slice());
+            args.iter().enumerate().any(|(i, a)| {
+                let pv = tps
+                    .get(i)
+                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
+                    .unwrap_or(TypeVariance::Nonvariant);
+                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
+            })
+        }
+        Ty::Opaque { id, args, .. } => {
+            let tps = ctx
+                .program
+                .opaques
+                .iter()
+                .find(|o| o.id == *id)
+                .map_or(&[][..], |o| o.type_params.as_slice());
+            args.iter().enumerate().any(|(i, a)| {
+                let pv = tps
+                    .get(i)
+                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
+                    .unwrap_or(TypeVariance::Nonvariant);
+                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_override_return_compat(ctx: &ResolverCtx, sub: &Ty, sup: &Ty) -> bool {
+    if sub == sup
+        || matches!(sub, Ty::Error | Ty::Proxy(_))
+        || matches!(sup, Ty::Error | Ty::Proxy(_))
+    {
+        return true;
+    }
+    match (sub, sup) {
+        (Ty::Nat, Ty::Int) => true,
+        (Ty::Subset { base, .. }, _) => is_override_return_compat(ctx, base, sup),
+        (
+            Ty::Class {
+                id: i1,
+                args: a1,
+                nullable: n1,
+                ..
+            },
+            Ty::Class {
+                id: i2,
+                args: a2,
+                nullable: n2,
+                ..
+            },
+        ) if i1 == i2 && a1 == a2 => !*n1 || *n2,
+        (
+            Ty::Trait {
+                id: i1,
+                args: a1,
+                nullable: n1,
+                ..
+            },
+            Ty::Trait {
+                id: i2,
+                args: a2,
+                nullable: n2,
+                ..
+            },
+        ) if i1 == i2 && a1 == a2 => !*n1 || *n2,
+        _ => {
+            crate::expr_resolve::is_assignable_subtype(&ctx.program, sub, sup)
+                && !matches!((sub, sup), (Ty::Int, Ty::Nat) | (_, Ty::Subset { .. }))
+        }
+    }
 }
 
 fn detect_trait_cycle(
@@ -4210,6 +4978,7 @@ fn resolve_type_expr_impl(
             "char" => Ty::Char,
             "string" => Ty::string(),
             "ORDINAL" => Ty::Ordinal,
+            "field" if ctx.referrers => Ty::Field,
             "object" => Ty::Object { nullable: false },
             "object?" => Ty::Object { nullable: true },
             other => parse_bv_type(other).unwrap_or_else(|| {
@@ -4297,6 +5066,7 @@ fn resolve_type_expr_impl(
                     "char" => return Ty::Char,
                     "string" => return Ty::string(),
                     "ORDINAL" => return Ty::Ordinal,
+                    "field" if ctx.referrers => return Ty::Field,
                     "object" => return Ty::Object { nullable: false },
                     "object?" => return Ty::Object { nullable: true },
                     "seq" => {
@@ -4448,14 +5218,6 @@ fn resolve_type_expr_impl(
                         type_params,
                         implicit_tps,
                     );
-                    if resolved_args.is_empty()
-                        && let Some((_, concrete)) = ctx
-                            .modules
-                            .get(mod_idx)
-                            .and_then(|m| m.opaque_subst.iter().find(|(oid, _)| *oid == id))
-                    {
-                        return concrete.clone();
-                    }
                     Ty::Opaque {
                         id,
                         name,
@@ -4921,6 +5683,16 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
         }
         TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
             collect_func_calls(receiver, out);
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                collect_func_calls(r, out);
+            }
+            for i in indices {
+                collect_func_calls(i, out);
+            }
         }
         TypedExprKind::NewArray { dims, init, .. } => {
             for d in dims {

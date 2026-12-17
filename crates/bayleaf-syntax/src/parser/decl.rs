@@ -324,7 +324,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let _is_refining = self.eat(&TokenKind::Ellipsis);
+        let is_refining = self.eat(&TokenKind::Ellipsis);
         let mut extends = Vec::new();
         let mut provides = Vec::new();
         let mut reveals = Vec::new();
@@ -346,6 +346,7 @@ impl Parser<'_> {
         let end = self.current().span;
         ExportDecl {
             name,
+            is_refining,
             extends,
             provides,
             reveals,

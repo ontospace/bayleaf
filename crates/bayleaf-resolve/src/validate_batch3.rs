@@ -36,7 +36,9 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
     for s in &ctx.program.subsets {
         if !is_inc(pending, s.span) {
             let base = ctx.unifier.resolve(&s.base);
-            if has_non_numeric_proxy(&ctx.unifier, &base) && !has_error_ty(&base) {
+            if matches!(base, Ty::Proxy(id) if !ctx.unifier.is_numeric_proxy(id))
+                && !has_error_ty(&base)
+            {
                 diags.push((
                     s.span,
                     format!(
@@ -306,20 +308,29 @@ fn pre_finalize_check_stmt(
         TypedStmtKind::Label { stmt: inner, .. } => {
             pre_finalize_check_stmt(unifier, inner, param_proxies, diags);
         }
-        TypedStmtKind::VarDecl {
-            init: Some(init), ..
-        } => match init {
-            TypedVarInit::Assign(rhs) => {
-                for r in rhs {
-                    if let TypedAssignRhs::Expr(e) = r {
-                        pre_finalize_check_expr(unifier, e, param_proxies, diags);
+        TypedStmtKind::VarDecl { vars, init } => {
+            for v in vars {
+                if vars.len() == 1 && v.name == "_" {
+                    check_pre_finalize_ty(unifier, &v.ty, v.span, param_proxies, diags);
+                } else {
+                    check_pre_finalize_subset_args(unifier, &v.ty, v.span, param_proxies, diags);
+                }
+            }
+            if let Some(init) = init {
+                match init {
+                    TypedVarInit::Assign(rhs) => {
+                        for r in rhs {
+                            if let TypedAssignRhs::Expr(e) = r {
+                                pre_finalize_check_expr(unifier, e, param_proxies, diags);
+                            }
+                        }
+                    }
+                    TypedVarInit::SuchThat(pred) => {
+                        pre_finalize_check_expr(unifier, pred, param_proxies, diags);
                     }
                 }
             }
-            TypedVarInit::SuchThat(pred) => {
-                pre_finalize_check_expr(unifier, pred, param_proxies, diags);
-            }
-        },
+        }
         TypedStmtKind::Assign { rhs, .. } => {
             for r in rhs {
                 if let TypedAssignRhs::Expr(e) = r {
@@ -442,6 +453,7 @@ fn pre_finalize_check_stmt(
         TypedStmtKind::Match { scrutinee, cases } => {
             pre_finalize_check_expr(unifier, scrutinee, param_proxies, diags);
             for c in cases {
+                pre_finalize_check_pattern(unifier, &c.pattern, param_proxies, diags);
                 for s in &c.body {
                     pre_finalize_check_stmt(unifier, s, param_proxies, diags);
                 }
@@ -453,6 +465,106 @@ fn pre_finalize_check_stmt(
             }
         }
         _ => {}
+    }
+}
+
+fn is_pure_empty_collection_expr(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::SeqDisplay(es)
+        | TypedExprKind::MultiSetDisplay(es)
+        | TypedExprKind::SetDisplay { elems: es, .. } => {
+            es.iter().all(is_pure_empty_collection_expr)
+        }
+        TypedExprKind::MapDisplay { entries, .. } => entries.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_subset_arg_proxy(
+    unifier: &crate::unify::TypeUnifier,
+    ty: &Ty,
+    param_proxies: &HashSet<u32>,
+) -> bool {
+    match unifier.resolve(ty) {
+        Ty::Subset { base, args, .. } => {
+            args.iter()
+                .any(|a| has_non_numeric_proxy_excluding(unifier, a, param_proxies))
+                || has_subset_arg_proxy(unifier, &base, param_proxies)
+        }
+        Ty::Seq(t)
+        | Ty::Set(t)
+        | Ty::ISet(t)
+        | Ty::MultiSet(t)
+        | Ty::Ghost(t)
+        | Ty::Newtype { base: t, .. }
+        | Ty::Array { elem: t, .. } => has_subset_arg_proxy(unifier, &t, param_proxies),
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            has_subset_arg_proxy(unifier, &k, param_proxies)
+                || has_subset_arg_proxy(unifier, &v, param_proxies)
+        }
+        Ty::Tuple(ts) => ts
+            .iter()
+            .any(|t| has_subset_arg_proxy(unifier, t, param_proxies)),
+        Ty::Datatype { args, .. }
+        | Ty::Class { args, .. }
+        | Ty::Trait { args, .. }
+        | Ty::Opaque { args, .. } => args
+            .iter()
+            .any(|a| has_subset_arg_proxy(unifier, a, param_proxies)),
+        Ty::Arrow { params, ret, .. } => {
+            params
+                .iter()
+                .any(|p| has_subset_arg_proxy(unifier, p, param_proxies))
+                || has_subset_arg_proxy(unifier, &ret, param_proxies)
+        }
+        _ => false,
+    }
+}
+
+fn check_pre_finalize_subset_args(
+    unifier: &crate::unify::TypeUnifier,
+    ty: &Ty,
+    span: Span,
+    param_proxies: &HashSet<u32>,
+    diags: &mut Vec<(Span, String)>,
+) {
+    let resolved = unifier.resolve(ty);
+    if has_subset_arg_proxy(unifier, &resolved, param_proxies) && !has_error_ty(&resolved) {
+        diags.push((
+            span,
+            format!("the type ('{resolved}') of this variable is underspecified"),
+        ));
+    }
+}
+
+fn pre_finalize_check_pattern(
+    unifier: &crate::unify::TypeUnifier,
+    pat: &TypedPattern,
+    param_proxies: &HashSet<u32>,
+    diags: &mut Vec<(Span, String)>,
+) {
+    match pat {
+        TypedPattern::Var(v) => {
+            check_pre_finalize_subset_args(unifier, &v.ty, v.span, param_proxies, diags);
+        }
+        TypedPattern::Wildcard(ty, span) => {
+            check_pre_finalize_subset_args(unifier, ty, *span, param_proxies, diags);
+        }
+        TypedPattern::Ctor { args, .. } => {
+            for a in args {
+                pre_finalize_check_pattern(unifier, a, param_proxies, diags);
+            }
+        }
+        TypedPattern::Tuple { elems, .. } => {
+            for e in elems {
+                pre_finalize_check_pattern(unifier, e, param_proxies, diags);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            pre_finalize_check_pattern(unifier, left, param_proxies, diags);
+            pre_finalize_check_pattern(unifier, right, param_proxies, diags);
+        }
+        TypedPattern::Lit(e) => pre_finalize_check_expr(unifier, e, param_proxies, diags),
     }
 }
 
@@ -572,7 +684,13 @@ fn pre_finalize_check_expr(
                 pre_finalize_check_expr(unifier, a, param_proxies, diags);
             }
         }
-        TypedExprKind::Binary { left, right, .. } => {
+        TypedExprKind::Binary { op, left, right } => {
+            if matches!(op, bayleaf_syntax::BinOp::Eq | bayleaf_syntax::BinOp::Neq)
+                && is_pure_empty_collection_expr(left)
+                && is_pure_empty_collection_expr(right)
+            {
+                check_pre_finalize_ty(unifier, &left.ty, left.span, param_proxies, diags);
+            }
             pre_finalize_check_expr(unifier, left, param_proxies, diags);
             pre_finalize_check_expr(unifier, right, param_proxies, diags);
         }
@@ -652,6 +770,7 @@ fn pre_finalize_check_expr(
         TypedExprKind::Match { scrutinee, cases } => {
             pre_finalize_check_expr(unifier, scrutinee, param_proxies, diags);
             for c in cases {
+                pre_finalize_check_pattern(unifier, &c.pattern, param_proxies, diags);
                 pre_finalize_check_expr(unifier, &c.body, param_proxies, diags);
             }
         }
@@ -1783,7 +1902,7 @@ fn check_recursion_and_coinductive(
     }
 }
 
-fn is_valid_reads_ty(ty: &Ty) -> bool {
+fn is_valid_reads_ty(ty: &Ty, referrers: bool) -> bool {
     match ty.unwrap_newtype_and_subset_base() {
         Ty::Class { .. }
         | Ty::Trait { .. }
@@ -1792,10 +1911,24 @@ fn is_valid_reads_ty(ty: &Ty) -> bool {
         | Ty::TypeParam { .. }
         | Ty::Proxy(_)
         | Ty::Error => true,
-        Ty::Set(elem) | Ty::ISet(elem) | Ty::Seq(elem) | Ty::MultiSet(elem) => {
-            is_valid_reads_ty(elem)
+        Ty::Tuple(elems) if referrers && elems.len() == 2 => {
+            matches!(
+                elems[0].unwrap_newtype_and_subset_base(),
+                Ty::Object { .. }
+                    | Ty::Class { .. }
+                    | Ty::Trait { .. }
+                    | Ty::Array { .. }
+                    | Ty::Proxy(_)
+                    | Ty::Error
+            ) && matches!(
+                elems[1].unwrap_newtype_and_subset_base(),
+                Ty::Field | Ty::Proxy(_) | Ty::Error
+            )
         }
-        Ty::Arrow { ret, .. } => is_valid_reads_ty(ret),
+        Ty::Set(elem) | Ty::ISet(elem) | Ty::Seq(elem) | Ty::MultiSet(elem) => {
+            is_valid_reads_ty(elem, referrers)
+        }
+        Ty::Arrow { ret, .. } => is_valid_reads_ty(ret, referrers),
         _ => false,
     }
 }
@@ -2040,7 +2173,9 @@ fn check_reads_and_tail_recursion(
         }
         for r in &f.reads {
             let mut unwrapped = r;
-            while let TypedExprKind::Lambda { body, .. } = &unwrapped.kind {
+            while let TypedExprKind::Lambda { body, .. }
+            | TypedExprKind::StmtExpr { expr: body, .. } = &unwrapped.kind
+            {
                 unwrapped = body.as_ref();
             }
             let is_empty_display = matches!(
@@ -2050,15 +2185,7 @@ fn check_reads_and_tail_recursion(
                 | TypedExprKind::MultiSetDisplay(elems)
                 if elems.is_empty()
             );
-            let is_field_or_elem_frame = is_empty_display
-                || matches!(
-                    r.kind,
-                    TypedExprKind::DatatypeDestructor { .. }
-                        | TypedExprKind::Index { .. }
-                        | TypedExprKind::TupleIndex { .. }
-                        | TypedExprKind::Slice { .. }
-                );
-            if !is_field_or_elem_frame && !is_valid_reads_ty(&r.ty) {
+            if !is_empty_display && !is_valid_reads_ty(&unwrapped.ty, ctx.referrers) {
                 diags.push((
                     r.span,
                     "a reads-clause expression must denote an object, a single field location, or a collection of such".to_owned(),
@@ -2102,7 +2229,51 @@ fn pattern_binds_vars(pat: &TypedPattern) -> bool {
     }
 }
 
-fn is_cast_or_is_compatible(src: &Ty, dst: &Ty) -> bool {
+fn same_class_type_args_compatible(ctx: &ResolverCtx, a: &Ty, b: &Ty) -> bool {
+    if a == b || matches!(a, Ty::Proxy(_) | Ty::Error) || matches!(b, Ty::Proxy(_) | Ty::Error) {
+        return true;
+    }
+    if matches!(a, Ty::TypeParam { .. }) || matches!(b, Ty::TypeParam { .. }) {
+        return false;
+    }
+    if !ctx.type_system_refresh
+        && let (
+            Ty::Subset {
+                id: s1, args: sa1, ..
+            },
+            Ty::Subset {
+                id: s2, args: sa2, ..
+            },
+        ) = (a, b)
+        && s1 == s2
+    {
+        return sa1.len() == sa2.len()
+            && sa1
+                .iter()
+                .zip(sa2)
+                .all(|(x, y)| same_class_type_args_compatible(ctx, x, y));
+    }
+    is_cast_or_is_compatible(ctx, a, b)
+}
+
+fn is_static_subset_of(got: &Ty, target: &Ty) -> bool {
+    if matches!(got, Ty::Proxy(_) | Ty::Error) {
+        return true;
+    }
+    let mut cur = got;
+    for _ in 0..16 {
+        if cur == target {
+            return true;
+        }
+        match cur {
+            Ty::Subset { base, .. } => cur = base,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_cast_or_is_compatible(ctx: &ResolverCtx, src: &Ty, dst: &Ty) -> bool {
     let s = src.unwrap_newtype_and_subset_base();
     let d = dst.unwrap_newtype_and_subset_base();
     if matches!(s, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. })
@@ -2114,6 +2285,20 @@ fn is_cast_or_is_compatible(src: &Ty, dst: &Ty) -> bool {
         return true;
     }
     match (s, d) {
+        (
+            Ty::Class {
+                id: i1, args: a1, ..
+            },
+            Ty::Class {
+                id: i2, args: a2, ..
+            },
+        ) if i1 == i2 => {
+            a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2)
+                    .all(|(x, y)| same_class_type_args_compatible(ctx, x, y))
+        }
         (
             Ty::Int | Ty::Nat | Ty::Real | Ty::Char | Ty::BitVec(_),
             Ty::Int | Ty::Nat | Ty::Real | Ty::Char | Ty::BitVec(_),
@@ -2136,7 +2321,7 @@ fn is_cast_or_is_compatible(src: &Ty, dst: &Ty) -> bool {
                 && a1
                     .iter()
                     .zip(a2)
-                    .all(|(x, y)| is_cast_or_is_compatible(x, y))
+                    .all(|(x, y)| is_cast_or_is_compatible(ctx, x, y))
         }
         _ => false,
     }
@@ -2149,11 +2334,26 @@ fn check_hir_expr_misc(ctx: &ResolverCtx, expr: &TypedExpr, diags: &mut Vec<(Spa
             expr: inner,
             target,
         } => {
-            if !is_cast_or_is_compatible(&inner.ty, target) {
+            if !is_cast_or_is_compatible(ctx, &inner.ty, target) {
                 diags.push((
                     expr.span,
                     format!(
                         "type test for type '{target}' must be from an expression assignable to it (got '{}')",
+                        inner.ty
+                    ),
+                ));
+            } else if !ctx.type_system_refresh
+                && matches!(target, Ty::Nat | Ty::Subset { .. })
+                && !matches!(
+                    target.unwrap_newtype_and_subset_base(),
+                    Ty::Class { .. } | Ty::Trait { .. } | Ty::Object { .. } | Ty::Array { .. }
+                )
+                && !is_static_subset_of(&inner.ty, target)
+            {
+                diags.push((
+                    expr.span,
+                    format!(
+                        "in the legacy resolver, a type test to '{target}' requires the expression to already be of type '{target}' or a subset of it (got '{}')",
                         inner.ty
                     ),
                 ));
@@ -2209,10 +2409,26 @@ fn check_hir_expr_misc(ctx: &ResolverCtx, expr: &TypedExpr, diags: &mut Vec<(Spa
             check_hir_expr_misc(ctx, left, diags);
             check_hir_expr_misc(ctx, right, diags);
         }
+        TypedExprKind::Cast { expr: inner, to } => {
+            if let (Ty::Class { id: i1, .. }, Ty::Class { id: i2, .. }) = (
+                inner.ty.unwrap_newtype_and_subset_base(),
+                to.unwrap_newtype_and_subset_base(),
+            ) && i1 == i2
+                && !is_cast_or_is_compatible(ctx, &inner.ty, to)
+            {
+                diags.push((
+                    expr.span,
+                    format!(
+                        "a type cast to a reference type ({to}) must be from a compatible type (got {}); this cast could never succeed",
+                        inner.ty
+                    ),
+                ));
+            }
+            check_hir_expr_misc(ctx, inner, diags);
+        }
         TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::Cardinality(inner)
         | TypedExprKind::MultiSetFrom(inner)
         | TypedExprKind::RealFloor(inner)
@@ -3012,6 +3228,809 @@ fn check_patterns_casts_and_stmts(
             && let Some(b) = &m.body
         {
             check_hir_stmts_misc(ctx, b, diags);
+        }
+    }
+
+    validate_at_attributes(pending, diags);
+    validate_newtype_native_types(ctx, pending, diags);
+    validate_print_effects(ctx, pending, opts, diags);
+    validate_skeleton_and_loop_decreases(ctx, pending, diags);
+    validate_refinement_modifications(ctx, diags);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrTarget {
+    Function,
+    Method,
+    TypeDecl,
+    ClassOrTrait,
+    ValueMember,
+}
+
+fn validate_at_attributes(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
+    for pf in &pending.functions {
+        if !is_inc(pending, pf.decl.span) {
+            check_at_attrs_on(&pf.decl.attrs, AttrTarget::Function, diags);
+        }
+    }
+    for pm in &pending.methods {
+        if !is_inc(pending, pm.decl.span) {
+            check_at_attrs_on(&pm.decl.attrs, AttrTarget::Method, diags);
+        }
+    }
+    for pd in &pending.datatypes {
+        if !is_inc(pending, pd.decl.span) {
+            check_at_attrs_on(&pd.decl.attrs, AttrTarget::TypeDecl, diags);
+        }
+    }
+    for pt in &pending.types {
+        if !is_inc(pending, pt.decl.span) {
+            check_at_attrs_on(&pt.decl.attrs, AttrTarget::TypeDecl, diags);
+        }
+    }
+    for ps in &pending.subsets {
+        if !is_inc(pending, ps.decl.span) {
+            check_at_attrs_on(&ps.decl.attrs, AttrTarget::TypeDecl, diags);
+        }
+    }
+    for pn in &pending.newtypes {
+        if !is_inc(pending, pn.decl.span) {
+            check_at_attrs_on(&pn.decl.attrs, AttrTarget::TypeDecl, diags);
+        }
+    }
+    for po in &pending.opaques {
+        if !is_inc(pending, po.decl.span) {
+            check_at_attrs_on(&po.decl.attrs, AttrTarget::TypeDecl, diags);
+        }
+    }
+    for pc in &pending.classes {
+        if !is_inc(pending, pc.decl.span) {
+            check_at_attrs_on(&pc.decl.attrs, AttrTarget::ClassOrTrait, diags);
+        }
+    }
+    for pt in &pending.traits {
+        if !is_inc(pending, pt.decl.span) {
+            check_at_attrs_on(&pt.decl.attrs, AttrTarget::ClassOrTrait, diags);
+        }
+    }
+    for pc in &pending.consts {
+        if !is_inc(pending, pc.decl.span) {
+            check_at_attrs_on(&pc.decl.attrs, AttrTarget::ValueMember, diags);
+        }
+    }
+}
+
+fn check_at_attrs_on(
+    attrs: &[bayleaf_syntax::Attribute],
+    target: AttrTarget,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for attr in attrs {
+        if !attr.is_at_attr {
+            continue;
+        }
+        let name = attr.name.as_str();
+        let valid_for_target = match name {
+            "AutoContracts" | "NativeIntOrReal" | "NativeInt" | "NativeNone" | "NativeUInt8"
+            | "NativeInt8" | "NativeUInt16" | "NativeInt16" | "NativeUInt32" | "NativeInt32"
+            | "NativeInt53" | "NativeUInt64" | "NativeInt64" | "NativeUInt128" | "NativeInt128" => {
+                !matches!(target, AttrTarget::Function)
+            }
+            "DisableNonlinearArithmetic"
+            | "Print"
+            | "Test"
+            | "TestInline"
+            | "TestEntry"
+            | "Synthesize"
+            | "Concurrent" => matches!(target, AttrTarget::Method),
+            "Fuel"
+            | "Transparent"
+            | "Opaque"
+            | "AutoRequires"
+            | "AutoRevealDependenciesAll"
+            | "AutoRevealDependencies" => {
+                matches!(target, AttrTarget::Function)
+            }
+            "VerifyOnly"
+            | "Priority"
+            | "ResourceLimit"
+            | "TimeLimit"
+            | "TimeLimitMultiplier"
+            | "Verify"
+            | "VcsMaxCost"
+            | "VcsMaxKeepGoingSplits"
+            | "VcsMaxSplits"
+            | "IsolateAssertions"
+            | "TailRecursion"
+            | "Axiom" => {
+                matches!(target, AttrTarget::Function | AttrTarget::Method)
+            }
+            "AssumeCrossModuleTermination" => matches!(target, AttrTarget::ClassOrTrait),
+            "Compile" | "Options" | "Extern" => true,
+            other => {
+                diags.push((attr.span, format!("unresolved identifier: {other}")));
+                continue;
+            }
+        };
+        if !valid_for_target {
+            diags.push((
+                attr.span,
+                format!("@{name} attribute cannot be applied to declaration"),
+            ));
+        }
+        if name == "IsolateAssertions" && !attr.args.is_empty() {
+            diags.push((
+                attr.span,
+                format!(
+                    "wrong number of arguments (got {}, but attribute 'IsolateAssertions' expects 0)",
+                    attr.args.len()
+                ),
+            ));
+        }
+        if name == "Compile" {
+            if attr.args.len() > 1 {
+                diags.push((
+                    attr.span,
+                    format!(
+                        "wrong number of arguments (got {}, but attribute 'Compile' expects at most 1)",
+                        attr.args.len()
+                    ),
+                ));
+            }
+            if let Some(a) = attr.args.first()
+                && !matches!(a, Expr::BoolLit(..))
+            {
+                diags.push((
+                    attr.span,
+                    "Argument to attribute Compile must be a literal boolean".to_owned(),
+                ));
+            }
+        }
+        let mut saw_named = false;
+        let mut pos_count = 0_usize;
+        for arg in &attr.args {
+            if let Expr::NamedArg { name: n, .. } = arg {
+                saw_named = true;
+                if name == "Fuel" && n.name == "low" && pos_count >= 1 {
+                    diags.push((
+                        n.span,
+                        "the parameter named 'low' is already given positionally".to_owned(),
+                    ));
+                }
+            } else if !saw_named {
+                pos_count += 1;
+            }
+        }
+    }
+}
+
+fn validate_newtype_native_types(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for pn in &pending.newtypes {
+        if is_inc(pending, pn.decl.span) {
+            continue;
+        }
+        let Some(nh) = ctx.newtype(pn.id) else {
+            continue;
+        };
+        for attr in &pn.decl.attrs {
+            if attr.name != "nativeType" {
+                continue;
+            }
+            if !matches!(
+                nh.base.unwrap_newtype_and_subset_base(),
+                Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Proxy(_) | Ty::Error
+            ) {
+                diags.push((
+                    attr.span,
+                    "Dafny's nativeType attribute only applies to integer-based newtypes"
+                        .to_owned(),
+                ));
+                continue;
+            }
+            if attr.args.len() == 1 && matches!(attr.args.first(), Some(Expr::BoolLit(false, _))) {
+                continue;
+            }
+            let (lo, hi) = newtype_const_bounds(ctx, nh);
+            let fits = |min_b: i128, max_b: i128| -> bool {
+                lo.is_some_and(|l| l >= min_b) && hi.is_some_and(|h| h <= max_b)
+            };
+            if attr.args.is_empty()
+                || (attr.args.len() == 1
+                    && matches!(attr.args.first(), Some(Expr::BoolLit(true, _))))
+            {
+                if !(fits(0, i128::from(u8::MAX))
+                    || fits(i128::from(i8::MIN), i128::from(i8::MAX))
+                    || fits(0, i128::from(u16::MAX))
+                    || fits(i128::from(i16::MIN), i128::from(i16::MAX))
+                    || fits(0, i128::from(u32::MAX))
+                    || fits(i128::from(i32::MIN), i128::from(i32::MAX))
+                    || fits(0, i128::from(u64::MAX))
+                    || fits(i128::from(i64::MIN), i128::from(i64::MAX)))
+                {
+                    diags.push((
+                        attr.span,
+                        "no native type applies, even though one was requested".to_owned(),
+                    ));
+                }
+                continue;
+            }
+            let mut bad = false;
+            for arg in &attr.args {
+                let Expr::StringLit(nt_name, _, _) = arg else {
+                    diags.push((attr.span, "bad nativeType argument".to_owned()));
+                    bad = true;
+                    break;
+                };
+                let ok = match nt_name.as_str() {
+                    "byte" | "uint8" => fits(0, i128::from(u8::MAX)),
+                    "sbyte" | "int8" => fits(i128::from(i8::MIN), i128::from(i8::MAX)),
+                    "ushort" | "uint16" => fits(0, i128::from(u16::MAX)),
+                    "short" | "int16" => fits(i128::from(i16::MIN), i128::from(i16::MAX)),
+                    "uint" | "uint32" => fits(0, i128::from(u32::MAX)),
+                    "int" | "int32" => fits(i128::from(i32::MIN), i128::from(i32::MAX)),
+                    "int53" => fits(-(1_i128 << 53), (1_i128 << 53) - 1),
+                    "ulong" | "uint64" => fits(0, i128::from(u64::MAX)),
+                    "long" | "int64" => fits(i128::from(i64::MIN), i128::from(i64::MAX)),
+                    "uint128" | "int128" => lo.is_some() && hi.is_some(),
+                    "number" => true,
+                    other => {
+                        diags.push((attr.span, format!("unknown nativeType '{other}'")));
+                        bad = true;
+                        break;
+                    }
+                };
+                if !ok {
+                    diags.push((
+                        attr.span,
+                        format!("Dafny's heuristics failed to confirm '{nt_name}' to be a compatible native type"),
+                    ));
+                    bad = true;
+                    break;
+                }
+            }
+            let _ = bad;
+        }
+    }
+}
+
+fn newtype_const_bounds(
+    ctx: &ResolverCtx,
+    nh: &crate::hir::NewtypeHir,
+) -> (Option<i128>, Option<i128>) {
+    let mut lo: Option<i128> = None;
+    let mut hi: Option<i128> = None;
+    if let Ty::Newtype { id: parent_id, .. } = &nh.base
+        && let Some(pnh) = ctx.newtype(*parent_id)
+    {
+        (lo, hi) = newtype_const_bounds(ctx, pnh);
+    } else if matches!(nh.base.unwrap_subset_base(), Ty::Nat) {
+        lo = Some(0);
+    }
+    if let (Some(b), Some(c)) = (&nh.binder, &nh.constraint) {
+        collect_var_bounds(b.id, c, &mut lo, &mut hi);
+    }
+    (lo, hi)
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_var_bounds(
+    vid: crate::LocalId,
+    expr: &TypedExpr,
+    lo: &mut Option<i128>,
+    hi: &mut Option<i128>,
+) {
+    use bayleaf_syntax::BinOp;
+    fn eval_const_i128(e: &TypedExpr) -> Option<i128> {
+        let parse_int_lit = |s: &str| -> Option<i128> {
+            let clean = s.replace('_', "");
+            clean
+                .strip_prefix("0x")
+                .or_else(|| clean.strip_prefix("0X"))
+                .map_or_else(
+                    || clean.parse::<i128>().ok(),
+                    |hex| i128::from_str_radix(hex, 16).ok(),
+                )
+        };
+        match &e.kind {
+            TypedExprKind::IntLit(s) => parse_int_lit(s),
+            TypedExprKind::Unary {
+                op: UnOp::Neg,
+                expr: inner,
+            } => {
+                let v = eval_const_i128(inner)?;
+                if let Ty::BitVec(w) = e.ty.unwrap_newtype_and_subset_base()
+                    && *w > 0
+                    && *w < 128
+                {
+                    let modulus = 1_i128 << *w;
+                    Some((-v).rem_euclid(modulus))
+                } else {
+                    Some(-v)
+                }
+            }
+            TypedExprKind::Cast { expr: inner, to } => {
+                let v = eval_const_i128(inner)?;
+                if let Ty::BitVec(w) = to.unwrap_newtype_and_subset_base()
+                    && *w > 0
+                    && *w < 128
+                {
+                    let modulus = 1_i128 << *w;
+                    Some(v.rem_euclid(modulus))
+                } else {
+                    Some(v)
+                }
+            }
+            _ => None,
+        }
+    }
+    let as_lit = eval_const_i128;
+    let is_var = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == vid);
+    let update_lo = |lo: &mut Option<i128>, v: i128| {
+        *lo = Some(lo.map_or(v, |c| c.max(v)));
+    };
+    let update_hi = |hi: &mut Option<i128>, v: i128| {
+        *hi = Some(hi.map_or(v, |c| c.min(v)));
+    };
+    let apply_rel =
+        |op: BinOp, l: &TypedExpr, r: &TypedExpr, lo: &mut Option<i128>, hi: &mut Option<i128>| {
+            if is_var(l)
+                && let Some(v) = as_lit(r)
+            {
+                match op {
+                    BinOp::Eq => {
+                        update_lo(lo, v);
+                        update_hi(hi, v);
+                    }
+                    BinOp::Ge => update_lo(lo, v),
+                    BinOp::Gt => update_lo(lo, v + 1),
+                    BinOp::Le => update_hi(hi, v),
+                    BinOp::Lt => update_hi(hi, v - 1),
+                    _ => {}
+                }
+            } else if is_var(r)
+                && let Some(v) = as_lit(l)
+            {
+                match op {
+                    BinOp::Eq => {
+                        update_lo(lo, v);
+                        update_hi(hi, v);
+                    }
+                    BinOp::Le => update_lo(lo, v),
+                    BinOp::Lt => update_lo(lo, v + 1),
+                    BinOp::Ge => update_hi(hi, v),
+                    BinOp::Gt => update_hi(hi, v - 1),
+                    _ => {}
+                }
+            }
+        };
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            collect_var_bounds(vid, left, lo, hi);
+            collect_var_bounds(vid, right, lo, hi);
+        }
+        TypedExprKind::Binary { op, left, right } => apply_rel(*op, left, right, lo, hi),
+        TypedExprKind::ChainedRel { first, ops } => {
+            let mut prev = first.as_ref();
+            for (op, rhs) in ops {
+                apply_rel(*op, prev, rhs, lo, hi);
+                prev = rhs;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_print_effects(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    opts: &DafnyOptions,
+    diags: &mut Vec<(Span, String)>,
+) {
+    if !opts.track_print_effects {
+        return;
+    }
+    let print_methods: HashSet<DefId> = pending
+        .methods
+        .iter()
+        .filter(|pm| has_attr(&pm.decl.attrs, "print"))
+        .map(|pm| pm.id)
+        .collect();
+    for f in &ctx.program.functions {
+        if !is_inc(pending, f.span)
+            && let Some(bm) = &f.by_method
+        {
+            check_stmts_print(bm, false, true, &print_methods, diags);
+        }
+    }
+    for m in &ctx.program.methods {
+        if !is_inc(pending, m.span)
+            && let Some(body) = &m.body
+        {
+            let caller_has_print = print_methods.contains(&m.id);
+            check_stmts_print(body, caller_has_print, false, &print_methods, diags);
+        }
+    }
+}
+
+#[allow(clippy::literal_string_with_formatting_args)]
+fn check_stmts_print(
+    stmts: &[TypedStmt],
+    caller_has_print: bool,
+    in_fn_by_method: bool,
+    print_methods: &HashSet<DefId>,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for s in stmts {
+        match &s.kind {
+            TypedStmtKind::Print(_) => {
+                if in_fn_by_method {
+                    diags.push((
+                        s.span,
+                        "a function-by-method is not allowed to use print statements".to_owned(),
+                    ));
+                } else if !caller_has_print {
+                    diags.push((
+                        s.span,
+                        "to use a print statement, the enclosing method must be marked with {:print}".to_owned(),
+                    ));
+                }
+            }
+            TypedStmtKind::MethodCall { method, args, .. } => {
+                if !caller_has_print && print_methods.contains(method) {
+                    diags.push((
+                        s.span,
+                        "to call a method with print effects, the enclosing method must be marked with {:print}".to_owned(),
+                    ));
+                }
+                for a in args {
+                    check_expr_print(a, caller_has_print, print_methods, diags);
+                }
+            }
+            TypedStmtKind::VarDecl {
+                init: Some(crate::hir::TypedVarInit::Assign(rhs)),
+                ..
+            }
+            | TypedStmtKind::Assign { rhs, .. } => {
+                for r in rhs {
+                    check_rhs_print(r, caller_has_print, print_methods, diags);
+                }
+            }
+            TypedStmtKind::Block(b)
+            | TypedStmtKind::Opaque { body: b, .. }
+            | TypedStmtKind::While { body: Some(b), .. }
+            | TypedStmtKind::For { body: Some(b), .. }
+            | TypedStmtKind::Forall { body: Some(b), .. } => {
+                check_stmts_print(b, caller_has_print, in_fn_by_method, print_methods, diags);
+            }
+            TypedStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                check_stmts_print(
+                    then_branch,
+                    caller_has_print,
+                    in_fn_by_method,
+                    print_methods,
+                    diags,
+                );
+                if let Some(eb) = else_branch {
+                    check_stmts_print(
+                        std::slice::from_ref(eb.as_ref()),
+                        caller_has_print,
+                        in_fn_by_method,
+                        print_methods,
+                        diags,
+                    );
+                }
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (_, b, _) in cases {
+                    check_stmts_print(b, caller_has_print, in_fn_by_method, print_methods, diags);
+                }
+            }
+            TypedStmtKind::Match { cases, .. } => {
+                for c in cases {
+                    check_stmts_print(
+                        &c.body,
+                        caller_has_print,
+                        in_fn_by_method,
+                        print_methods,
+                        diags,
+                    );
+                }
+            }
+            TypedStmtKind::Label { stmt, .. } => {
+                check_stmts_print(
+                    std::slice::from_ref(stmt.as_ref()),
+                    caller_has_print,
+                    in_fn_by_method,
+                    print_methods,
+                    diags,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_rhs_print(
+    rhs: &TypedAssignRhs,
+    caller_has_print: bool,
+    print_methods: &HashSet<DefId>,
+    diags: &mut Vec<(Span, String)>,
+) {
+    if let TypedAssignRhs::Expr(e) = rhs {
+        check_expr_print(e, caller_has_print, print_methods, diags);
+    }
+}
+
+#[allow(clippy::literal_string_with_formatting_args)]
+fn check_expr_print(
+    expr: &TypedExpr,
+    caller_has_print: bool,
+    print_methods: &HashSet<DefId>,
+    diags: &mut Vec<(Span, String)>,
+) {
+    if let TypedExprKind::NewObject {
+        ctor_id: Some(cid), ..
+    } = &expr.kind
+        && !caller_has_print
+        && print_methods.contains(cid)
+    {
+        diags.push((
+            expr.span,
+            "to call a method with print effects, the enclosing method must be marked with {:print}".to_owned(),
+        ));
+    }
+}
+
+fn validate_skeleton_and_loop_decreases(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for pm in &pending.methods {
+        if !is_inc(pending, pm.decl.span)
+            && !pm.decl.is_refining
+            && let Some(body) = &pm.decl.body
+        {
+            check_unmerged_skeletons(&body.stmts, diags);
+        }
+    }
+    for m in &ctx.program.methods {
+        if is_inc(pending, m.span) {
+            continue;
+        }
+        let method_has_star = m
+            .decreases
+            .iter()
+            .any(|d| matches!(d, TypedDecreases::Star(_)));
+        if !method_has_star && let Some(body) = &m.body {
+            check_loop_decreases_star(body, diags);
+        }
+    }
+}
+
+fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
+    for s in stmts {
+        match s {
+            Stmt::Skeleton(sp) => {
+                diags.push((
+                    *sp,
+                    "skeleton statements are allowed only in refining methods".to_owned(),
+                ));
+            }
+            Stmt::Block(b)
+            | Stmt::While { body: Some(b), .. }
+            | Stmt::For { body: Some(b), .. } => {
+                check_unmerged_skeletons(&b.stmts, diags);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                check_unmerged_skeletons(&then_branch.stmts, diags);
+                if let Some(eb) = else_branch {
+                    check_unmerged_skeletons(std::slice::from_ref(eb.as_ref()), diags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)>) {
+    for s in stmts {
+        match &s.kind {
+            TypedStmtKind::While {
+                decreases, body, ..
+            }
+            | TypedStmtKind::For {
+                decreases, body, ..
+            } => {
+                for d in decreases {
+                    if let TypedDecreases::Star(sp) = d {
+                        diags.push((
+                            *sp,
+                            "a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating".to_owned(),
+                        ));
+                    }
+                }
+                if let Some(b) = body {
+                    check_loop_decreases_star(b, diags);
+                }
+            }
+            TypedStmtKind::Block(b) | TypedStmtKind::Opaque { body: b, .. } => {
+                check_loop_decreases_star(b, diags);
+            }
+            TypedStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                check_loop_decreases_star(then_branch, diags);
+                if let Some(eb) = else_branch {
+                    check_loop_decreases_star(std::slice::from_ref(eb.as_ref()), diags);
+                }
+            }
+            TypedStmtKind::Label { stmt, .. } => {
+                check_loop_decreases_star(std::slice::from_ref(stmt.as_ref()), diags);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_refinement_modifications(ctx: &ResolverCtx, diags: &mut Vec<(Span, String)>) {
+    if ctx.refined_method_info.is_empty() {
+        return;
+    }
+    for m in &ctx.program.methods {
+        let Some(info) = ctx.refined_method_info.get(&m.id) else {
+            continue;
+        };
+        let Some(body) = &m.body else {
+            continue;
+        };
+        check_refinement_stmts(ctx, info, body, diags);
+    }
+}
+
+fn span_within(inner: Span, outer: Span) -> bool {
+    inner.file == outer.file && inner.start >= outer.start && inner.end <= outer.end
+}
+
+fn check_refinement_lhs(
+    info: &crate::scope::RefinedMethodInfo,
+    lhs: &[TypedAssignLhs],
+    diags: &mut Vec<(Span, String)>,
+) {
+    for l in lhs {
+        match l {
+            TypedAssignLhs::Local(_, name, _, sp) => {
+                if info.parent_vars.contains(name) {
+                    diags.push((
+                        *sp,
+                        format!(
+                            "refinement method cannot assign to variable defined in parent module ('{name}')"
+                        ),
+                    ));
+                }
+            }
+            TypedAssignLhs::Field {
+                receiver,
+                field,
+                span,
+                ..
+            } => {
+                if matches!(receiver.kind, TypedExprKind::This)
+                    && info.parent_fields.contains(field)
+                {
+                    diags.push((
+                        *span,
+                        format!(
+                            "refinement method cannot assign to a field defined in parent module ('{field}')"
+                        ),
+                    ));
+                }
+            }
+            TypedAssignLhs::Index { span, .. } => {
+                diags.push((
+                    *span,
+                    "new assignments in a refinement method can only assign to state that the module defines (which never includes array elements)".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn check_refinement_rhs_side_effects(
+    ctx: &ResolverCtx,
+    rhs: &[TypedAssignRhs],
+    diags: &mut Vec<(Span, String)>,
+) {
+    for r in rhs {
+        if let TypedAssignRhs::Expr(e) = r
+            && let TypedExprKind::NewObject {
+                ctor_id: Some(cid), ..
+            } = &e.kind
+            && let Some(ctor) = ctx.method(*cid)
+            && ctor
+                .modifies
+                .iter()
+                .any(|me| !matches!(me.kind, TypedExprKind::This))
+        {
+            diags.push((
+                e.span,
+                "assignment RHS in refinement method is not allowed to affect previously defined state"
+                    .to_owned(),
+            ));
+        }
+    }
+}
+
+fn check_refinement_stmts(
+    ctx: &ResolverCtx,
+    info: &crate::scope::RefinedMethodInfo,
+    stmts: &[TypedStmt],
+    diags: &mut Vec<(Span, String)>,
+) {
+    for stmt in stmts {
+        let in_child = span_within(stmt.span, info.child_own_body_span);
+        match &stmt.kind {
+            TypedStmtKind::While { body: Some(b), .. }
+            | TypedStmtKind::For { body: Some(b), .. }
+            | TypedStmtKind::Block(b)
+            | TypedStmtKind::Opaque { body: b, .. } => {
+                check_refinement_stmts(ctx, info, b, diags);
+            }
+            TypedStmtKind::Assign { lhs, rhs } if in_child => {
+                check_refinement_lhs(info, lhs, diags);
+                check_refinement_rhs_side_effects(ctx, rhs, diags);
+            }
+            TypedStmtKind::VarDecl {
+                init: Some(TypedVarInit::Assign(rhs)),
+                ..
+            } if in_child => {
+                check_refinement_rhs_side_effects(ctx, rhs, diags);
+            }
+            TypedStmtKind::MethodCall { outs, .. } if in_child => {
+                check_refinement_lhs(info, outs, diags);
+            }
+            TypedStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                check_refinement_stmts(ctx, info, then_branch, diags);
+                if let Some(eb) = else_branch {
+                    check_refinement_stmts(ctx, info, std::slice::from_ref(eb.as_ref()), diags);
+                }
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (_, b, _) in cases {
+                    check_refinement_stmts(ctx, info, b, diags);
+                }
+            }
+            TypedStmtKind::Match { cases, .. } => {
+                for c in cases {
+                    check_refinement_stmts(ctx, info, &c.body, diags);
+                }
+            }
+            TypedStmtKind::Label { stmt: inner, .. } => {
+                check_refinement_stmts(ctx, info, std::slice::from_ref(inner.as_ref()), diags);
+            }
+            _ => {}
         }
     }
 }

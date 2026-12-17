@@ -433,6 +433,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         | TypedExprKind::Local(_, _)
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
+        | TypedExprKind::MemLoc { .. }
         | TypedExprKind::Null
         | TypedExprKind::Error
         | TypedExprKind::Unreachable => {}

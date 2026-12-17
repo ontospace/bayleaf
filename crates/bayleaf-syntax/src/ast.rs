@@ -70,6 +70,7 @@ pub struct ImportDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportDecl {
     pub name: Option<Ident>,
+    pub is_refining: bool,
     pub extends: Vec<Ident>,
     pub provides: Vec<ExportItem>,
     pub reveals: Vec<ExportItem>,
@@ -744,6 +745,12 @@ pub enum Expr {
         receiver: Box<Self>,
         member: Ident,
         type_args: Vec<TypeExpr>,
+        span: Span,
+    },
+    MemLoc {
+        receiver: Option<Box<Self>>,
+        field: Option<Ident>,
+        indices: Vec<Self>,
         span: Span,
     },
     TupleIndex {

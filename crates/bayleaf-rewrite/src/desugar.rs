@@ -364,6 +364,7 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::Local(_, _)
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
+        | TypedExprKind::MemLoc { .. }
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
         | TypedExprKind::Error => {}

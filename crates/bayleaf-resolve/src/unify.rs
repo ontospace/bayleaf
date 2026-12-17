@@ -162,6 +162,7 @@ impl TypeUnifier {
         match (lhs, rhs) {
             (Ty::Proxy(id), other) | (other, Ty::Proxy(id)) => self.bind_proxy(id, &other),
             (Ty::Bool, Ty::Bool)
+            | (Ty::Field, Ty::Field)
             | (Ty::Int | Ty::Nat | Ty::Ordinal, Ty::Int | Ty::Nat | Ty::Ordinal)
             | (Ty::Real, Ty::Real)
             | (Ty::Char, Ty::Char)
@@ -304,7 +305,8 @@ impl TypeUnifier {
             | (Ty::Real, Ty::Real)
             | (Ty::Char, Ty::Char)
             | (Ty::Ordinal, Ty::Ordinal)
-            | (Ty::Object { .. }, Ty::Object { .. }) => true,
+            | (Ty::Object { .. }, Ty::Object { .. })
+            | (Ty::Field, Ty::Field) => true,
             (Ty::BitVec(a), Ty::BitVec(b))
             | (Ty::TypeParam { id: a, .. }, Ty::TypeParam { id: b, .. }) => a == b,
             (Ty::Newtype { id: a, .. }, Ty::Newtype { id: b, .. }) => a == b,

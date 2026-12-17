@@ -566,17 +566,39 @@ impl Parser<'_> {
                             break;
                         }
                     }
-                    self.expect(&TokenKind::RBrace, "'}' expected in frame expression");
+                    let end = self.expect(&TokenKind::RBrace, "'}' expected in frame expression");
+                    let sp = expr_span(&expr).merge(end);
+                    expr = Expr::MemLoc {
+                        receiver: Some(Box::new(expr)),
+                        field: None,
+                        indices: Vec::new(),
+                        span: sp,
+                    };
                 } else if self.eat(&TokenKind::LBracket) {
+                    let mut indices = Vec::new();
                     while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-                        let _ = self.parse_expr();
+                        indices.push(self.parse_expr());
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
                     }
-                    self.expect(&TokenKind::RBracket, "']' expected in frame expression");
+                    let end = self.expect(&TokenKind::RBracket, "']' expected in frame expression");
+                    let sp = expr_span(&expr).merge(end);
+                    expr = Expr::MemLoc {
+                        receiver: Some(Box::new(expr)),
+                        field: None,
+                        indices,
+                        span: sp,
+                    };
                 } else {
-                    let _ = self.parse_ident("field name expected after '`'");
+                    let id = self.parse_ident("field name expected after '`'");
+                    let sp = expr_span(&expr).merge(id.span);
+                    expr = Expr::MemLoc {
+                        receiver: Some(Box::new(expr)),
+                        field: Some(id),
+                        indices: Vec::new(),
+                        span: sp,
+                    };
                 }
             } else if self.eat(&TokenKind::LParen) {
                 let mut args = Vec::new();
@@ -994,6 +1016,17 @@ impl Parser<'_> {
                 self.advance();
                 Expr::Wildcard(start)
             }
+            TokenKind::Backtick => {
+                self.advance();
+                let id = self.parse_ident("field name expected after '`'");
+                let sp = start.merge(id.span);
+                Expr::MemLoc {
+                    receiver: None,
+                    field: Some(id),
+                    indices: Vec::new(),
+                    span: sp,
+                }
+            }
             kind if is_ident_like(&kind) => {
                 if self.allow_unparen_lambda
                     && matches!(
@@ -1315,6 +1348,10 @@ impl Parser<'_> {
     }
 
     fn parse_paren_elem(&mut self) -> (Expr, Option<Span>, Option<Span>) {
+        if self.at(&TokenKind::KwGhost) && matches!(self.peek_kind(1), TokenKind::KwVar) {
+            let gsp = self.advance().span;
+            return (self.parse_let_expr(true, gsp), None, None);
+        }
         let ghost_sp = if self.at(&TokenKind::KwGhost) {
             Some(self.advance().span)
         } else {
@@ -1818,6 +1855,7 @@ pub(crate) fn expr_span(expr: &Expr) -> Span {
         | Expr::As { span: sp, .. }
         | Expr::Is { span: sp, .. }
         | Expr::Member { span: sp, .. }
+        | Expr::MemLoc { span: sp, .. }
         | Expr::TupleIndex { span: sp, .. }
         | Expr::Call { span: sp, .. }
         | Expr::Apply { span: sp, .. }

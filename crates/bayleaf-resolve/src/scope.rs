@@ -93,6 +93,7 @@ pub struct ModuleScope {
     pub exports: Vec<ExportDecl>,
     pub cached_export_views: HashMap<Vec<String>, usize>,
     pub opaque_subst: Vec<(DefId, Ty)>,
+    pub param_opaque_subst: Vec<(DefId, Vec<u32>, Ty)>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +114,19 @@ pub struct DeferredMemberCheck {
     pub span: Span,
 }
 
+#[derive(Debug, Clone)]
+pub struct RefinedMethodInfo {
+    pub child_own_body_span: Span,
+    pub parent_vars: HashSet<String>,
+    pub parent_fields: HashSet<String>,
+}
+
+pub type SynonymAstEntry = (
+    Vec<crate::hir::TypeParamHir>,
+    HashMap<String, u32>,
+    bayleaf_syntax::TypeExpr,
+);
+
 /// Shared resolution state across all compilation units.
 pub struct ResolverCtx {
     pub modules: Vec<ModuleScope>,
@@ -126,12 +140,15 @@ pub struct ResolverCtx {
     pub export_const_tys: HashMap<(usize, DefId), Ty>,
     pub export_ctor_tys: HashMap<(usize, DefId, usize), Vec<Ty>>,
     pub synonym_tps: HashMap<DefId, Vec<crate::hir::TypeParamHir>>,
+    pub synonym_ast: HashMap<DefId, SynonymAstEntry>,
     pub datatype_owner_mod: HashMap<DefId, usize>,
     pub type_system_refresh: bool,
+    pub referrers: bool,
     pub included_files: HashSet<FileId>,
     pub report_unresolved_types: bool,
     pub assume_such_that_spans: HashSet<Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
+    pub refined_method_info: HashMap<DefId, RefinedMethodInfo>,
     next_def_id: u32,
     next_local_id: u32,
     next_type_param_id: u32,
@@ -163,12 +180,15 @@ impl ResolverCtx {
             export_const_tys: HashMap::new(),
             export_ctor_tys: HashMap::new(),
             synonym_tps: HashMap::new(),
+            synonym_ast: HashMap::new(),
             datatype_owner_mod: HashMap::new(),
             type_system_refresh: false,
+            referrers: false,
             included_files: HashSet::new(),
             report_unresolved_types: false,
             assume_such_that_spans: HashSet::new(),
             bind_or_return_info: HashMap::new(),
+            refined_method_info: HashMap::new(),
             next_def_id: 0,
             next_local_id: 0,
             next_type_param_id: 0,
@@ -580,11 +600,16 @@ impl ResolverCtx {
 
 /// Lexical scope stack for expressions, patterns, and statements inside a module.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LocalScope {
     pub mod_idx: usize,
     pub file_id: FileId,
     pub is_included: bool,
     pub in_ghost_or_spec: bool,
+    pub in_method: bool,
+    pub in_requires: bool,
+    pub in_call_args: bool,
+    pub current_method_id: Option<DefId>,
     pub type_params: HashMap<String, u32>,
     pub frames: Vec<HashMap<String, LocalBinding>>,
     pub return_vars: Vec<LocalBinding>,
@@ -602,6 +627,10 @@ impl LocalScope {
             file_id,
             is_included,
             in_ghost_or_spec: false,
+            in_method: false,
+            in_requires: false,
+            in_call_args: false,
+            current_method_id: None,
             type_params: HashMap::new(),
             frames: vec![HashMap::new()],
             return_vars: Vec::new(),

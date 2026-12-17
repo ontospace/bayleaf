@@ -80,6 +80,8 @@ struct Meta2 {
     class_extends: HashMap<DefId, Vec<DefId>>,
     datatype_extends: HashMap<DefId, Vec<DefId>>,
     newtype_extends: HashMap<DefId, Vec<DefId>>,
+    /// Subset and newtype types whose predicate constraint references ghost state.
+    ghost_constraint_types: HashSet<DefId>,
 }
 
 impl Meta2 {
@@ -481,6 +483,20 @@ impl Meta2 {
                 collect_such_that_eq_expr(init, &mut such_that_eq_spans);
             }
         }
+        let mut ghost_constraint_types = HashSet::new();
+        for st in &ctx.program.subsets {
+            if constraint_expr_uses_ghost(&ghost_consts, &fn_is_ghost, &ghost_ctors, &st.constraint)
+            {
+                ghost_constraint_types.insert(st.id);
+            }
+        }
+        for nt in &ctx.program.newtypes {
+            if let Some(c) = &nt.constraint
+                && constraint_expr_uses_ghost(&ghost_consts, &fn_is_ghost, &ghost_ctors, c)
+            {
+                ghost_constraint_types.insert(nt.id);
+            }
+        }
 
         Self {
             ghost_consts,
@@ -507,7 +523,135 @@ impl Meta2 {
             class_extends,
             datatype_extends,
             newtype_extends,
+            ghost_constraint_types,
         }
+    }
+}
+
+fn constraint_expr_uses_ghost(
+    ghost_consts: &HashSet<DefId>,
+    fn_is_ghost: &HashMap<DefId, bool>,
+    ghost_ctors: &HashSet<(DefId, usize)>,
+    expr: &TypedExpr,
+) -> bool {
+    match &expr.kind {
+        TypedExprKind::ConstRef(cid, _) => ghost_consts.contains(cid),
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } => {
+            fn_is_ghost.get(func).copied().unwrap_or(false)
+                || receiver.as_ref().is_some_and(|r| {
+                    constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, r)
+                })
+                || args
+                    .iter()
+                    .any(|a| constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, a))
+        }
+        TypedExprKind::DatatypeCtor {
+            datatype,
+            ctor_idx,
+            args,
+            ..
+        } => {
+            ghost_ctors.contains(&(*datatype, *ctor_idx))
+                || args
+                    .iter()
+                    .any(|a| constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, a))
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, left)
+                || constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, right)
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, first)
+                || ops.iter().any(|(_, r)| {
+                    constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, r)
+                })
+        }
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::Cardinality(e) => {
+            constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, e)
+        }
+        TypedExprKind::Apply { callee, args } => {
+            constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, callee)
+                || args
+                    .iter()
+                    .any(|a| constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, a))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, cond)
+                || constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, then_branch)
+                || constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, else_branch)
+        }
+        _ => false,
+    }
+}
+
+fn binder_has_ghost_subset_test(
+    meta: &Meta2,
+    binder_id: LocalId,
+    binder_ty: &Ty,
+    guard_expr: Option<&TypedExpr>,
+) -> bool {
+    if !ty_uses_ghost_constraint(meta, binder_ty) {
+        return false;
+    }
+    if let Some(g) = guard_expr
+        && binder_drawn_from_exact_type(binder_id, binder_ty, g)
+    {
+        return false;
+    }
+    true
+}
+
+fn ty_uses_ghost_constraint(meta: &Meta2, ty: &Ty) -> bool {
+    match ty {
+        Ty::Subset { id, base, .. } | Ty::Newtype { id, base, .. } => {
+            meta.ghost_constraint_types.contains(id) || ty_uses_ghost_constraint(meta, base)
+        }
+        _ => false,
+    }
+}
+
+fn binder_drawn_from_exact_type(binder_id: LocalId, binder_ty: &Ty, expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::In,
+            left,
+            right,
+        } if is_local(left, binder_id) => {
+            let elem = match right.ty.unwrap_subset_base() {
+                Ty::Set(e) | Ty::Seq(e) | Ty::MultiSet(e) | Ty::Map(e, _) => e.as_ref(),
+                _ => return false,
+            };
+            elem == binder_ty
+        }
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            binder_drawn_from_exact_type(binder_id, binder_ty, left)
+                || binder_drawn_from_exact_type(binder_id, binder_ty, right)
+        }
+        TypedExprKind::Binary {
+            op: BinOp::Implies,
+            left,
+            ..
+        } => binder_drawn_from_exact_type(binder_id, binder_ty, left),
+        _ => false,
     }
 }
 
@@ -1011,6 +1155,7 @@ fn supports_equality_rec(
         | Ty::Char
         | Ty::BitVec(_)
         | Ty::Ordinal
+        | Ty::Field
         | Ty::Class { .. }
         | Ty::Trait { .. }
         | Ty::Array { .. }
@@ -1130,6 +1275,7 @@ fn supports_auto_init_rec(
         | Ty::Char
         | Ty::BitVec(_)
         | Ty::Ordinal
+        | Ty::Field
         | Ty::Seq(_)
         | Ty::Set(_)
         | Ty::ISet(_)
@@ -2082,7 +2228,11 @@ fn check_expr_sem(
                         b.span,
                         range.as_deref(),
                         None,
-                    ) {
+                    ) || range
+                        .as_deref()
+                        .is_some_and(|r| expr_has_uncompilable_type_test_bound(b.id, &b.ty, r))
+                        || binder_has_ghost_subset_test(meta, b.id, &b.ty, range.as_deref())
+                    {
                         let msg = if matches!(kind, CompKind::Iset | CompKind::Imap) {
                             "the result of a set comprehension must be finite in non-ghost contexts"
                         } else {
@@ -2143,6 +2293,17 @@ fn check_expr_sem(
         } => {
             if !sc.in_ghost {
                 for b in binders {
+                    let quant_guard = range.as_deref().or_else(|| match kind {
+                        QuantKind::Forall => match &body.kind {
+                            TypedExprKind::Binary {
+                                op: BinOp::Implies,
+                                left,
+                                ..
+                            } => Some(left.as_ref()),
+                            _ => Some(body.as_ref()),
+                        },
+                        QuantKind::Exists => Some(body.as_ref()),
+                    });
                     if !has_finite_compilable_bound(
                         ctx,
                         meta,
@@ -2151,7 +2312,8 @@ fn check_expr_sem(
                         b.span,
                         range.as_deref(),
                         Some((*kind, body.as_ref())),
-                    ) {
+                    ) || binder_has_ghost_subset_test(meta, b.id, &b.ty, quant_guard)
+                    {
                         diags.push((
                             b.span,
                             "quantifiers in non-ghost contexts must be compilable".to_owned(),
@@ -2366,6 +2528,16 @@ fn check_expr_sem(
         }
         TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
             check_expr_sem(ctx, meta, sc, ghosts, receiver, diags);
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                check_expr_sem(ctx, meta, sc, ghosts, r, diags);
+            }
+            for i in indices {
+                check_expr_sem(ctx, meta, sc, ghosts, i, diags);
+            }
         }
         TypedExprKind::NewObject { ctor_id, args, .. } => {
             let ctor_opt = ctor_id.and_then(|cid| ctx.method(cid));
@@ -3135,7 +3307,9 @@ fn stmt_is_ghost_only_with_locals(
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Calc { .. }
-        | TypedStmtKind::Reveal { .. } => true,
+        | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::While { body: None, .. }
+        | TypedStmtKind::For { body: None, .. } => true,
         TypedStmtKind::Opaque { body, .. } => {
             stmts_are_ghost_only_with_locals(ctx, meta, ghosts, local_vars, body)
         }
@@ -3310,13 +3484,15 @@ fn expr_references_ghost(
             receiver,
             ..
         } => {
+            let fn_params = ctx.function(*func);
             meta.fn_is_ghost.get(func).copied().unwrap_or(false)
                 || receiver
                     .as_ref()
                     .is_some_and(|r| expr_references_ghost(ctx, meta, ghosts, r))
-                || args
-                    .iter()
-                    .any(|a| expr_references_ghost(ctx, meta, ghosts, a))
+                || args.iter().enumerate().any(|(i, a)| {
+                    !fn_params.is_some_and(|f| f.params.get(i).is_some_and(|p| p.is_ghost))
+                        && expr_references_ghost(ctx, meta, ghosts, a)
+                })
         }
         TypedExprKind::DatatypeCtor {
             datatype,
@@ -3324,10 +3500,14 @@ fn expr_references_ghost(
             args,
             ..
         } => {
+            let ctor_params = ctx
+                .datatype(*datatype)
+                .and_then(|dt| dt.ctors.get(*ctor_idx));
             meta.ghost_ctors.contains(&(*datatype, *ctor_idx))
-                || args
-                    .iter()
-                    .any(|a| expr_references_ghost(ctx, meta, ghosts, a))
+                || args.iter().enumerate().any(|(i, a)| {
+                    !ctor_params.is_some_and(|c| c.params.get(i).is_some_and(|p| p.is_ghost))
+                        && expr_references_ghost(ctx, meta, ghosts, a)
+                })
         }
         TypedExprKind::Binary { op, left, right } => {
             matches!(op, BinOp::DecreasesTo | BinOp::NonincreasesTo)
@@ -3502,6 +3682,63 @@ fn has_finite_compilable_bound(
     clauses
         .into_iter()
         .any(|c| expr_bounds_var(meta, binder_id, binder_ty, c))
+}
+
+fn ty_has_erased_subset_constraint(ty: &Ty) -> bool {
+    match ty {
+        Ty::Nat | Ty::Subset { .. } => true,
+        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Ghost(t) => {
+            ty_has_erased_subset_constraint(t)
+        }
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            ty_has_erased_subset_constraint(k) || ty_has_erased_subset_constraint(v)
+        }
+        Ty::Tuple(ts) => ts.iter().any(ty_has_erased_subset_constraint),
+        Ty::Datatype { args, .. }
+        | Ty::Class { args, .. }
+        | Ty::Trait { args, .. }
+        | Ty::Opaque { args, .. } => args.iter().any(ty_has_erased_subset_constraint),
+        Ty::Array { elem, .. } => ty_has_erased_subset_constraint(elem),
+        _ => false,
+    }
+}
+
+fn ty_needs_uncompilable_runtime_type_test(var_ty: &Ty, elem_ty: &Ty) -> bool {
+    if var_ty == elem_ty {
+        return false;
+    }
+    match var_ty.unwrap_subset_base() {
+        Ty::Class { args, .. } | Ty::Trait { args, .. } | Ty::Datatype { args, .. } => {
+            args.iter().any(ty_has_erased_subset_constraint)
+        }
+        Ty::Array { elem, .. } => ty_has_erased_subset_constraint(elem),
+        _ => false,
+    }
+}
+
+fn expr_has_uncompilable_type_test_bound(var_id: LocalId, var_ty: &Ty, expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            expr_has_uncompilable_type_test_bound(var_id, var_ty, left)
+                || expr_has_uncompilable_type_test_bound(var_id, var_ty, right)
+        }
+        TypedExprKind::Binary {
+            op: BinOp::In,
+            left,
+            right,
+        } if is_local(left, var_id) => {
+            let elem = match right.ty.unwrap_subset_base() {
+                Ty::Set(e) | Ty::Seq(e) | Ty::MultiSet(e) | Ty::Map(e, _) => e.as_ref(),
+                _ => return false,
+            };
+            ty_needs_uncompilable_runtime_type_test(var_ty, elem)
+        }
+        _ => false,
+    }
 }
 
 fn expr_bounds_var(meta: &Meta2, var_id: LocalId, var_ty: &Ty, expr: &TypedExpr) -> bool {

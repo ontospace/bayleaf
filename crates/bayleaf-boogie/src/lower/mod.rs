@@ -204,6 +204,7 @@ impl<'a> LowerCtx<'a> {
         match ty.unwrap_subset_base() {
             Ty::Bool => BoogieSort::Bool,
             Ty::Int | Ty::Nat | Ty::Ordinal => BoogieSort::Int,
+            Ty::Field => BoogieSort::Named("Field".to_owned()),
             Ty::Char => BoogieSort::Char,
             Ty::Real => BoogieSort::Real,
             Ty::BitVec(w) => {
@@ -649,6 +650,7 @@ pub(crate) fn canonical_ty_key(ty: &Ty) -> String {
         Ty::Real => "R".to_owned(),
         Ty::Char => "C".to_owned(),
         Ty::Ordinal => "Ord".to_owned(),
+        Ty::Field => "Fld".to_owned(),
         Ty::Error => "Err".to_owned(),
         Ty::BitVec(w) => format!("BV{w}"),
         Ty::Object { nullable } => format!("Obj({nullable})"),
