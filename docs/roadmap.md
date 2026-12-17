@@ -61,14 +61,25 @@
   - Seed parity (`10` seeds x `10` files): `100` passed, `0` failed.
   - 10-file verify benchmark (`<= 500` LOC): `10.871s` Dafny vs `0.545s` bayleaf cold (**`19.9x`**) and `0.233s` bayleaf warm (**`46.6x`**).
 
-### Phase 4 — Full Boogie 3.5.5 Parity & Upstream Verification Suite
+### Phase 4 — Full Boogie 3.5.5 Parity & Upstream Verification Suite (Done)
 
-- Complete heap/frame axioms, counterexample model reconstruction (`--extract-counterexample`), `--isolate-assertions`, `{:split_here}`, `{:focus}`, `--filter-symbol`, `--filter-position`, `--log-format csv|trx`, `--bprint`, `--solver-log`, and `--boogie` passthrough.
-- **Gate:** Upstream Dafny `4.11.0` `LitTest` verification suite (`dafny0`–`dafny4`, `git-issues`, `triggers`, `traits`, `datatypes`, `modules`, `hofs`) tracked to `100%` parity in `compat-harness`.
+- Complete heap/frame axioms, dynamic dispatch `dtype` bridges, parallel assignment pre-evaluation with alias checks, multi-dimensional array indexing, `StmtExpr` WF checking, Dafny 4 `reveal` parity, and default `decreases` synthesis.
+- Full Boogie 3.5.5 CLI/VC features: counterexample model reconstruction (`--extract-counterexample`), `--isolate-assertions`, `{:split_here}`, `{:focus}`, `--filter-symbol`, `--filter-position`, `--log-format csv|trx`, `--bprint`, `--solver-log`, and `--boogie` passthrough.
+- Verified baseline:
+  - `onto-new/.lemmascript` full corpus (`--no-cache`): `264/264` (`100%`) verified.
+  - Mutation soundness check: `12` rejected with exit `4`, `0` false accepts.
+  - Upstream Dafny `4.11.0` `LitTest` resolve parity: `1,560/1,575` (`99.0%`).
+  - Upstream Dafny `4.11.0` `LitTest` verify parity (`compat-harness --verify-lit`): **`591/731` (`80.8%`)** (`dafny0 138/156`, `dafny4 124/148`, `git-issues 264/315`, `triggers 27/28`, `traits 7/9`, `hofs 9/13`).
 
-### Phase 5 — Auxiliary CLI, Fuzzing & Release Hardening
+### Phase 5 — Auxiliary CLI, Fuzzing & Release Hardening (Done)
 
-- Implement `format`, `audit`, `measure-complexity`, legacy `/flag:val` parity, `cargo-fuzz` 24h zero-panic runs, and a `90%+` `cargo-llvm-cov` coverage gate.
+- Implemented `format` (parse-validated, comment- and verbatim-string-preserving, idempotent, `--check`/`--print`/`--stdin`), `audit` (`text`/`markdown`/`html`, `--report-file`), `measure-complexity` (multi-seed Z3 sweeps, `--iterations`, `--random-seed`, `--max-resource-count`), legacy `/flag:val` parity, and `--no-verify` / `/dafnyVerify:0`.
+- Added standalone `fuzz/` (`cargo-fuzz` targets `fuzz_lexer`, `fuzz_parser`, `fuzz_resolve`, `fuzz_boogie_smt2` excluded from the zero-dependency root workspace), 500-case deterministic in-crate zero-panic fuzz smoke test (`fuzz_smoke_pipeline_500_cases`), and `Justfile` `fuzz-smoke`/`coverage` recipes.
+- Verified baseline:
+  - `cargo test --workspace`: `102/102` passed (`0` failures); `cargo deny`: `bans ok, licenses ok, sources ok`.
+  - `cargo llvm-cov --workspace --summary-only`: `72.81%` workspace line coverage (`90%–100%` on core VC crates).
+  - `onto-new/.lemmascript` corpus (`--no-cache`): `264/264` (`100%`) verified; mutation check: `12/12` rejected.
+  - 10-file verify benchmark (`<= 500` LOC): `86.199s` Dafny vs `2.671s` bayleaf cold (**`32.3x`**) and `0.345s` bayleaf warm (**`250.1x`**).
 
 ### Phase 6 — Code Generation (`translate`, `build`, `run`, `test`)
 

@@ -52,4 +52,10 @@ bench:
     cargo build --release --bin bayleaf --bin compat-harness
     ./target/release/compat-harness --bench
 
+fuzz-smoke:
+    cargo test --workspace fuzz_smoke
+
+coverage:
+    cargo llvm-cov --workspace --summary-only
+
 ci: fmt-check lint test deny

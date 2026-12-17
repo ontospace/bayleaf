@@ -30,6 +30,9 @@ impl UnsatCache {
         if let Some(rl) = opts.resource_limit {
             let _ = write!(prefix_key, "rl={rl};");
         }
+        if let Some(seed) = opts.random_seed {
+            let _ = write!(prefix_key, "seed={seed};");
+        }
         if opts.disable_nonlinear_arithmetic {
             prefix_key.push_str("no-nl;");
         }

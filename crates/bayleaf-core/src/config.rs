@@ -110,6 +110,15 @@ pub struct DafnyOptions {
     pub warn_redundant_assumptions: bool,
     pub referrers: bool,
     pub translate_target: Option<String>,
+    pub output_path: Option<PathBuf>,
+    pub no_verify: bool,
+    pub format_check: bool,
+    pub format_print: bool,
+    pub audit_report_format: String,
+    pub audit_report_file: Option<PathBuf>,
+    pub iterations: usize,
+    pub random_seed: Option<u64>,
+    pub max_resource_count: Option<u64>,
     pub inputs: Vec<PathBuf>,
     pub cli_warnings: Vec<String>,
 }
@@ -166,6 +175,15 @@ impl Default for DafnyOptions {
             warn_redundant_assumptions: false,
             referrers: false,
             translate_target: None,
+            output_path: None,
+            no_verify: false,
+            format_check: false,
+            format_print: false,
+            audit_report_format: "text".to_owned(),
+            audit_report_file: None,
+            iterations: 10,
+            random_seed: None,
+            max_resource_count: None,
             inputs: Vec::new(),
             cli_warnings: Vec::new(),
         }
@@ -448,33 +466,130 @@ where
                 "referrers" => {
                     opts.referrers = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
+                "no-verify" | "hidden-no-verify" => {
+                    opts.no_verify = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "dafny-verify" => {
+                    let verify = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.no_verify = !verify;
+                }
+                "target" | "t" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.translate_target = Some(v);
+                }
+                "output" | "o" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.output_path = Some(PathBuf::from(v));
+                }
+                "prover-opt" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let clean = v.strip_prefix("O:").unwrap_or(&v).to_owned();
+                    opts.solver_options.push(clean);
+                }
+                "check" => {
+                    opts.format_check = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "report-format" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let norm = match v.to_ascii_lowercase().as_str() {
+                        "text" => "text",
+                        "markdown" | "md" => "markdown",
+                        "html" => "html",
+                        _ => {
+                            return Err(CliError {
+                                exit: ExitValue::DafnyError,
+                                message: format!("Unsupported --report-format '{v}'\n"),
+                            });
+                        }
+                    };
+                    norm.clone_into(&mut opts.audit_report_format);
+                }
+                "report-file" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.audit_report_file = Some(PathBuf::from(v));
+                }
+                "iterations" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let parsed = v.parse::<usize>().map_err(|_| CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Invalid integer for --{name}: {v}\n"),
+                    })?;
+                    if parsed == 0 {
+                        return Err(CliError {
+                            exit: ExitValue::DafnyError,
+                            message: format!("--{name} must be >= 1\n"),
+                        });
+                    }
+                    opts.iterations = parsed;
+                }
+                "random-seed" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let parsed = v.parse::<u64>().map_err(|_| CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Invalid integer for --{name}: {v}\n"),
+                    })?;
+                    opts.random_seed = Some(parsed);
+                }
+                "max-resource-count" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let parsed = v.parse::<u64>().map_err(|_| CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Invalid integer for --{name}: {v}\n"),
+                    })?;
+                    opts.max_resource_count = Some(parsed);
+                }
                 "show-hints"
                 | "analyze-proofs"
                 | "suggest-proof-refactoring"
                 | "legacy-module-names"
                 | "manual-triggers"
                 | "find-project"
-                | "no-verify"
-                | "hidden-no-verify"
                 | "include-runtime"
-                | "optimize-erasable-datatype-wrapper" => {
+                | "optimize-erasable-datatype-wrapper"
+                | "trace"
+                | "trace-times"
+                | "trace-pos" => {
                     let _ = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "print" => {
+                    if opts.command == Command::Format {
+                        opts.format_print = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    } else if inline_val.is_some()
+                        || raw.get(idx + 1).is_some_and(|next| {
+                            !next.starts_with('-') && split_flag(next).is_none()
+                        })
+                    {
+                        let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    }
                 }
                 // Recognized informational / compatibility flags accepted without error.
                 "progress"
                 | "log-level"
                 | "log-location"
                 | "boogie-filter"
-                | "target"
-                | "t"
-                | "output"
-                | "o"
-                | "print"
                 | "rprint"
                 | "print-mode"
-                | "rewrite-focal-predicates" => {
+                | "rewrite-focal-predicates"
+                | "compile"
+                | "error-limit"
+                | "induction"
+                | "vcs-max-keep-going-splits"
+                | "vcs-max-splits"
+                | "vcs-load"
+                | "arith"
+                | "compile-verbose"
+                | "spill-target-code"
+                | "deprecation"
+                | "dprint" => {
                     if inline_val.is_some()
-                        || raw.get(idx + 1).is_some_and(|next| !next.starts_with('-'))
+                        || raw.get(idx + 1).is_some_and(|next| {
+                            !next.starts_with('-')
+                                && split_flag(next).is_none()
+                                && (name != "compile"
+                                    || !std::path::Path::new(next)
+                                        .extension()
+                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dfy")))
+                        })
                     {
                         let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
                     }
@@ -525,12 +640,14 @@ fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
         rest
     } else if let Some(rest) = arg.strip_prefix('/') {
         // Distinguish Unix file paths (`/Users/.../foo.dfy`) from legacy Windows/Dafny `/flag:val`.
-        if rest.is_empty()
-            || rest.contains('/')
+        let key_part = rest.split([':', '=']).next().unwrap_or(rest);
+        if key_part.is_empty()
+            || key_part.contains('/')
             || PathBuf::from(rest).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("dfy")
-                    || ext.eq_ignore_ascii_case("doo")
-                    || ext.eq_ignore_ascii_case("toml")
+                !rest.contains([':', '='])
+                    && (ext.eq_ignore_ascii_case("dfy")
+                        || ext.eq_ignore_ascii_case("doo")
+                        || ext.eq_ignore_ascii_case("toml"))
             })
         {
             return None;
@@ -566,14 +683,14 @@ fn normalize_flag_name(raw: &str) -> String {
         "generalNewtypes" => "general-newtypes".to_owned(),
         "verificationTimeLimit" | "timeLimit" => "verification-time-limit".to_owned(),
         "resourceLimit" => "resource-limit".to_owned(),
-        "verifyIncludedFiles" => "verify-included-files".to_owned(),
+        "verifyIncludedFiles" | "verifyAllModules" => "verify-included-files".to_owned(),
         "dontVerifyDependencies" => "dont-verify-dependencies".to_owned(),
-        "filterSymbol" => "filter-symbol".to_owned(),
+        "filterSymbol" | "proc" => "filter-symbol".to_owned(),
         "filterPosition" => "filter-position".to_owned(),
-        "isolateAssertions" => "isolate-assertions".to_owned(),
+        "isolateAssertions" | "vcsSplitOnEveryAssert" => "isolate-assertions".to_owned(),
         "logFormat" => "log-format".to_owned(),
         "solverPath" => "solver-path".to_owned(),
-        "solverLog" => "solver-log".to_owned(),
+        "solverLog" | "proverLog" => "solver-log".to_owned(),
         "solverOption" => "solver-option".to_owned(),
         "useBaseNameForFileName" => "use-basename-for-filename".to_owned(),
         "showSnippets" => "show-snippets".to_owned(),
@@ -591,6 +708,25 @@ fn normalize_flag_name(raw: &str) -> String {
         "warnMissingConstructorParentheses" => "warn-missing-constructor-parentheses".to_owned(),
         "warnContradictoryAssumptions" => "warn-contradictory-assumptions".to_owned(),
         "warnRedundantAssumptions" => "warn-redundant-assumptions".to_owned(),
+        "vcsCores" => "cores".to_owned(),
+        "proverOpt" => "prover-opt".to_owned(),
+        "noVerify" => "no-verify".to_owned(),
+        "dafnyVerify" => "dafny-verify".to_owned(),
+        "randomSeed" => "random-seed".to_owned(),
+        "boogieOpt" => "boogie".to_owned(),
+        "out" => "output".to_owned(),
+        "compileTarget" => "target".to_owned(),
+        "reportFormat" => "report-format".to_owned(),
+        "reportFile" => "report-file".to_owned(),
+        "maxResourceCount" => "max-resource-count".to_owned(),
+        "errorLimit" => "error-limit".to_owned(),
+        "vcsMaxKeepGoingSplits" => "vcs-max-keep-going-splits".to_owned(),
+        "vcsMaxSplits" => "vcs-max-splits".to_owned(),
+        "vcsLoad" => "vcs-load".to_owned(),
+        "compileVerbose" => "compile-verbose".to_owned(),
+        "spillTargetCode" => "spill-target-code".to_owned(),
+        "traceTimes" => "trace-times".to_owned(),
+        "tracePOs" => "trace-pos".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -760,5 +896,41 @@ mod tests {
             opts.log_format[0].log_file_name,
             Some(PathBuf::from("/tmp/verify.txt"))
         );
+    }
+
+    #[test]
+    fn parses_legacy_slash_flags_and_auxiliary_options() {
+        let opts = parse_cli_args([
+            "/verifyAllModules:1",
+            "/vcsCores:4",
+            "/proverOpt:O:smt.random_seed=7",
+            "/dafnyVerify:0",
+            "/randomSeed:42",
+            "/out:/tmp/out.rs",
+            "/compile:0",
+            "/proc:*Foo*",
+            "/reportFormat:markdown",
+            "/iterations:5",
+            "/maxResourceCount:100000",
+            "/Users/example/test.dfy",
+        ])
+        .expect("legacy flags must parse");
+        assert!(opts.verify_included_files);
+        assert_eq!(opts.cores.as_deref(), Some("4"));
+        assert_eq!(opts.solver_options, vec!["smt.random_seed=7"]);
+        assert!(opts.no_verify);
+        assert_eq!(opts.random_seed, Some(42));
+        assert_eq!(opts.output_path, Some(PathBuf::from("/tmp/out.rs")));
+        assert_eq!(opts.filter_symbol, vec!["*Foo*"]);
+        assert_eq!(opts.audit_report_format, "markdown");
+        assert_eq!(opts.iterations, 5);
+        assert_eq!(opts.max_resource_count, Some(100_000));
+        assert_eq!(opts.inputs, vec![PathBuf::from("/Users/example/test.dfy")]);
+
+        let fmt_opts = parse_cli_args(["format", "--check", "--print", "a.dfy"])
+            .expect("format flags must parse");
+        assert_eq!(fmt_opts.command, Command::Format);
+        assert!(fmt_opts.format_check);
+        assert!(fmt_opts.format_print);
     }
 }

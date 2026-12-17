@@ -1,3 +1,9 @@
+mod audit;
+mod complexity;
+mod format;
+
+pub use format::format_dafny_source;
+
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -29,14 +35,20 @@ Options:
   -?, -h, --help   Show help and usage information
 
 Commands:
-  resolve <file>   Only check for parse and type resolution errors.
-  verify <file>    Verify the program.
-  build <file>     Produce an executable binary or a library.
-  run <file>       Run the program.
-  translate        Translate Dafny sources to a target language.
-  format <file>    Format the dafny file in-place.
-  audit <file>     Report soundness issues.
-  server           Start the Dafny language server.
+  resolve <file>             Only check for parse and type resolution errors.
+  verify <file>              Verify the program.
+  build <file>               Produce an executable binary or a library.
+  run <file>                 Run the program.
+  translate                  Translate Dafny sources to a target language.
+  format <file>              Format the dafny file in-place.
+  audit <file>               Report soundness issues.
+  measure-complexity <file>  Measure verification proof complexity across seeds.
+  server                     Start the Dafny language server.
+  test <file>                Execute {:test} methods.
+  doc <file>                 Generate documentation.
+  generate-tests <file>      Generate unit tests from counterexamples.
+  find-dead-code <file>      Detect unreachable branches and assertions.
+  merge-coverage-reports     Merge multiple coverage report files.
 ";
 
 /// Run the CLI pipeline with explicit args (excluding argv[0]).
@@ -73,10 +85,15 @@ pub fn run_with_options(
             ExitValue::Success
         }
         Command::Resolve | Command::Verify => run_resolve_or_verify(opts, stdin_override, stdout),
+        Command::Format => format::run_format(opts, stdin_override, stdout),
+        Command::Audit => audit::run_audit(opts, stdin_override, stdout),
+        Command::MeasureComplexity => {
+            complexity::run_measure_complexity(opts, stdin_override, stdout)
+        }
         other => {
             let _ = writeln!(
                 stdout,
-                "bayleaf: command '{other:?}' is not yet implemented in Phase 2."
+                "bayleaf: command '{other:?}' is not yet implemented."
             );
             ExitValue::DafnyError
         }
@@ -160,6 +177,11 @@ fn run_resolve_or_verify(
 
     if opts.command == Command::Resolve {
         let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
+        return ExitValue::Success;
+    }
+
+    if opts.no_verify {
+        let _ = stdout.write_all(format_verify_summary(0, 0).as_bytes());
         return ExitValue::Success;
     }
 
@@ -2009,5 +2031,310 @@ method TestDynamicDispatch() {
 ";
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn format_preserves_comments_verbatim_strings_and_is_idempotent() {
+        let messy = r#"
+method   Test(x: int) returns (y: int)
+requires x > 0
+ensures y >= x
+{
+  /* outer /* nested { } */ comment */
+  var s := @"multi
+  { line }
+    verbatim ""quote""";
+  var c := '{';
+    if x > 1 {
+  y := x + 1; // trailing } comment
+    } else {
+        y := x;
+  }
+}
+"#;
+        let once = format_dafny_source(messy);
+        let twice = format_dafny_source(&once);
+        assert_eq!(once, twice, "formatter must be idempotent:\n{once}");
+        assert!(once.contains("  requires x > 0\n  ensures y >= x\n"));
+        assert!(once.contains("    verbatim \"\"quote\"\"\""));
+        assert!(once.contains("  /* outer /* nested { } */ comment */"));
+        assert!(once.contains("  } else {\n    y := x;\n  }"));
+
+        let dir = std::env::temp_dir().join(format!("bayleaf_fmt_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("sample.dfy");
+        fs::write(&file, messy).expect("write messy");
+        let file_s = file.to_string_lossy().into_owned();
+
+        // --check on unformatted file exits with DafnyError (2).
+        let opts_check_bad =
+            parse_cli_args(["format", "--check", &file_s]).expect("parse format check");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts_check_bad, None, &mut out),
+            ExitValue::DafnyError
+        );
+
+        // --print writes formatted output without modifying disk file.
+        let opts_print = parse_cli_args(["format", "--print", &file_s]).expect("parse print");
+        let mut print_out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts_print, None, &mut print_out),
+            ExitValue::Success
+        );
+        assert_eq!(String::from_utf8_lossy(&print_out), once);
+        assert_eq!(fs::read_to_string(&file).expect("read"), messy);
+
+        // In-place format updates disk file; subsequent --check passes with Success (0).
+        let opts_inplace = parse_cli_args(["format", &file_s]).expect("parse inplace");
+        let mut empty_out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts_inplace, None, &mut empty_out),
+            ExitValue::Success
+        );
+        assert_eq!(fs::read_to_string(&file).expect("read formatted"), once);
+        assert_eq!(
+            run_with_options(&opts_check_bad, None, &mut empty_out),
+            ExitValue::Success
+        );
+
+        // Invalid syntax fails safely without modifying the file.
+        let broken = "method Broken( { {";
+        fs::write(&file, broken).expect("write broken");
+        assert_eq!(
+            run_with_options(&opts_inplace, None, &mut empty_out),
+            ExitValue::DafnyError
+        );
+        assert_eq!(fs::read_to_string(&file).expect("preserved"), broken);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_reports_assumptions_axioms_and_excludes_trait_stubs() {
+        let src = r"
+trait Printable {
+  method Render() returns (s: string)
+    ensures |s| >= 0
+}
+
+method {:axiom} TrustedAxiom(x: int)
+  ensures x == x
+
+method {:extern} ExternalCall(x: int)
+  ensures x > 0
+
+method {:verify false} UncheckedMethod() {
+  assume false;
+}
+
+method DivergingLoop(n: int)
+  decreases *
+{
+  var x: int :| assume x > 0;
+  while true
+    decreases *
+  {
+    break;
+  }
+}
+
+lemma BodylessLemma(x: int)
+  ensures x == x
+
+method FreeEnsure(x: int) returns (y: int)
+  free ensures y == x
+{
+  y := x;
+}
+";
+        let opts = parse_cli_args(["audit", "--stdin"]).expect("parse audit");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success
+        );
+        let txt = String::from_utf8_lossy(&out);
+        assert!(txt.contains("[Axiom] TrustedAxiom"), "txt={txt}");
+        assert!(txt.contains("[Extern] ExternalCall"), "txt={txt}");
+        assert!(txt.contains("[Unverified] UncheckedMethod"), "txt={txt}");
+        assert!(
+            txt.contains("[AssumeStatement] UncheckedMethod"),
+            "txt={txt}"
+        );
+        assert!(txt.contains("[NonTermination] DivergingLoop"), "txt={txt}");
+        assert!(txt.contains("[AssumeStatement] DivergingLoop"), "txt={txt}");
+        assert!(
+            txt.contains("[BodylessWithPostcondition] BodylessLemma"),
+            "txt={txt}"
+        );
+        assert!(txt.contains("[FreeClause] FreeEnsure"), "txt={txt}");
+        assert!(
+            !txt.contains("Printable.Render"),
+            "trait abstract stub must not be flagged: {txt}"
+        );
+
+        let md_opts = parse_cli_args(["audit", "--report-format:markdown", "--stdin"])
+            .expect("parse md audit");
+        let mut md_out = Vec::new();
+        assert_eq!(
+            run_with_options(&md_opts, Some(src.to_owned()), &mut md_out),
+            ExitValue::Success
+        );
+        let md = String::from_utf8_lossy(&md_out);
+        assert!(md.contains("# Dafny Audit Report"));
+        assert!(md.contains("| Location | Symbol | Issue | Description | Mitigation |"));
+
+        let html_file =
+            std::env::temp_dir().join(format!("bayleaf_audit_{}.html", std::process::id()));
+        let html_arg = html_file.to_string_lossy().into_owned();
+        let html_opts = parse_cli_args([
+            "audit",
+            "/reportFormat:html",
+            &format!("/reportFile:{html_arg}"),
+            "--stdin",
+        ])
+        .expect("parse html audit");
+        let mut html_out = Vec::new();
+        assert_eq!(
+            run_with_options(&html_opts, Some(src.to_owned()), &mut html_out),
+            ExitValue::Success
+        );
+        let html = fs::read_to_string(&html_file).expect("read html audit");
+        assert!(html.contains("<table>"));
+        assert!(html.contains("TrustedAxiom"));
+        let _ = fs::remove_file(&html_file);
+    }
+
+    #[test]
+    fn measure_complexity_and_legacy_flags_work_end_to_end() {
+        let valid = r"
+lemma Simple(x: int)
+  ensures x + 1 > x
+{}
+";
+        let opts = parse_cli_args(["measure-complexity", "--iterations:3", "--stdin"])
+            .expect("parse complexity");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(valid.to_owned()), &mut out),
+            ExitValue::Success
+        );
+        let report = String::from_utf8_lossy(&out);
+        assert!(report.contains("Complexity report (3 iterations):"));
+        assert!(report.contains("passed 3/3"));
+
+        let rlimit_opts = parse_cli_args([
+            "measure-complexity",
+            "--iterations:1",
+            "--max-resource-count:1",
+            "--stdin",
+        ])
+        .expect("parse rlimit complexity");
+        let mut rl_out = Vec::new();
+        assert_eq!(
+            run_with_options(&rlimit_opts, Some(valid.to_owned()), &mut rl_out),
+            ExitValue::VerificationError
+        );
+        assert!(
+            String::from_utf8_lossy(&rl_out).contains("exceeded --max-resource-count"),
+            "out={}",
+            String::from_utf8_lossy(&rl_out)
+        );
+
+        let invalid = r"
+lemma Bad(x: int)
+  ensures x > 0
+{}
+";
+        let (no_verify_exit, no_verify_out) =
+            verify_src(invalid, &["/dafnyVerify:0", "/randomSeed:7"]);
+        assert_eq!(no_verify_exit, ExitValue::Success);
+        assert!(no_verify_out.contains("0 verified, 0 errors"));
+    }
+
+    #[test]
+    fn fuzz_smoke_pipeline_500_cases() {
+        const SEEDS: [&str; 6] = [
+            "method M(x: int) returns (y: int) requires x >= 0 ensures y > x { y := x + 1; }",
+            "datatype List<T> = Nil | Cons(head: T, tail: List<T>)",
+            "function F(s: seq<int>): nat decreases |s| { if |s| == 0 then 0 else 1 + F(s[1..]) }",
+            "class Box { var v: int constructor(x: int) { v := x; } }",
+            "lemma L(m: map<int, int>) requires 1 in m ensures m[1] == m[1] {}",
+            "module Mod { export provides A type A = x: int | x >= 0 }",
+        ];
+        const TOKENS: [&str; 12] = [
+            "method ",
+            "lemma ",
+            "requires ",
+            "ensures ",
+            "{ ",
+            "} ",
+            "( ",
+            ") ",
+            "int ",
+            "=> ",
+            "\"str\" ",
+            "/* c */ ",
+        ];
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let opts = DafnyOptions::default();
+
+        for case_idx in 0..500_usize {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let src = if case_idx % 2 == 0 {
+                let mut base = SEEDS[case_idx % SEEDS.len()].as_bytes().to_vec();
+                if !base.is_empty() {
+                    let pos =
+                        usize::try_from(rng % u64::try_from(base.len()).unwrap_or(1)).unwrap_or(0);
+                    let kind = rng % 4;
+                    if kind == 0 {
+                        base.remove(pos);
+                    } else if kind == 1 {
+                        base[pos] = b' ';
+                    } else if kind == 2 && pos < base.len() {
+                        base.insert(pos, b';');
+                    }
+                }
+                String::from_utf8_lossy(&base).into_owned()
+            } else {
+                let mut soup = String::new();
+                let count = usize::try_from((rng >> 8) % 18 + 1).unwrap_or(4);
+                for _ in 0..count {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let tidx =
+                        usize::try_from((rng >> 16) % u64::try_from(TOKENS.len()).unwrap_or(1))
+                            .unwrap_or(0);
+                    soup.push_str(TOKENS[tidx]);
+                }
+                soup
+            };
+
+            let mut sources = SourceMap::new();
+            let file_id = sources.add_file("fuzz_smoke.dfy", true, src.clone());
+            let (tokens, lex_diags) = bayleaf_syntax::lex(file_id, &src, opts.unicode_char);
+            let (program, parse_diags) = bayleaf_syntax::parse(file_id, &tokens, &opts);
+            let once = format_dafny_source(&src);
+            let twice = format_dafny_source(&once);
+            assert_eq!(
+                once, twice,
+                "formatter idempotence failed on case {case_idx}"
+            );
+
+            if lex_diags.is_empty() && parse_diags.is_empty() {
+                let unit = bayleaf_syntax::LoadedUnit {
+                    file_id,
+                    path: PathBuf::from("fuzz_smoke.dfy"),
+                    is_root: true,
+                    is_library: false,
+                    program,
+                };
+                if let Ok(resolved) = resolve_units(&[unit], &opts)
+                    && let Ok(rewritten) = rewrite_program(&resolved, &opts)
+                {
+                    let boogie = translate_to_boogie(&rewritten, &opts);
+                    let _ = generate_vcs(&boogie, &opts, &sources);
+                }
+            }
+        }
     }
 }

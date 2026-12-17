@@ -1,0 +1,38 @@
+[package]
+name = "bayleaf-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bayleaf-boogie = { path = "../crates/bayleaf-boogie" }
+bayleaf-core = { path = "../crates/bayleaf-core" }
+bayleaf-driver = { path = "../crates/bayleaf-driver" }
+bayleaf-resolve = { path = "../crates/bayleaf-resolve" }
+bayleaf-rewrite = { path = "../crates/bayleaf-rewrite" }
+bayleaf-syntax = { path = "../crates/bayleaf-syntax" }
+bayleaf-vc = { path = "../crates/bayleaf-vc" }
+
+[[bin]]
+name = "fuzz_lexer"
+path = "fuzz_targets/fuzz_lexer.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_resolve"
+path = "fuzz_targets/fuzz_resolve.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_boogie_smt2"
+path = "fuzz_targets/fuzz_boogie_smt2.rs"
+doc = false

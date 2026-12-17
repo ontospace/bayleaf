@@ -11,6 +11,7 @@ members = [
   "crates/bayleaf-cli",
   "tools/compat-harness",
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 # Keep dev/test builds small across parallel worktrees. Line tables still give file:line backtraces.

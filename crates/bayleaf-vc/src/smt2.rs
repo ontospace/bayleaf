@@ -52,6 +52,9 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
     if let Some(rlimit) = opts.resource_limit {
         let _ = writeln!(out, "(set-option :rlimit {rlimit})");
     }
+    if let Some(seed) = opts.random_seed {
+        let _ = writeln!(out, "(set-option :smt.random_seed {seed})");
+    }
     for bopt in &opts.boogie_options {
         if let Some(kv) = bopt
             .strip_prefix("/proverOpt:O:")
@@ -74,6 +77,12 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
             && let Ok(rl) = rl_s.parse::<u64>()
         {
             let _ = writeln!(out, "(set-option :rlimit {rl})");
+        } else if let Some(seed_s) = bopt
+            .strip_prefix("/randomSeed:")
+            .or_else(|| bopt.strip_prefix("-randomSeed:"))
+            && let Ok(seed) = seed_s.parse::<u64>()
+        {
+            let _ = writeln!(out, "(set-option :smt.random_seed {seed})");
         }
     }
     for sopt in &opts.solver_options {
