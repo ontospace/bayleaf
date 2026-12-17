@@ -2728,4 +2728,144 @@ method Vacuous(x: int)
         assert!(merged.contains("foo.dfy:30,1"), "merged={merged}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn track1_callable_datatype_field_and_seqgen_dedup() {
+        let src = r"
+type FnAlias<T> = T -> int
+datatype BoxFn<T> = BoxFn(apply: FnAlias<T>) {
+  function Call(x: T): int { apply(x) }
+}
+datatype Opt<T> = None | Some(val: T)
+function FilterSome<T>(xs: seq<Opt<T>>): seq<T> {
+  if |xs| == 0 then [] else (if xs[0].Some? then [xs[0].val] else []) + FilterSome(xs[1..])
+}
+datatype In = In(keep: bool, n: int)
+datatype Out = Out(n: int)
+function Pick(items: seq<In>): seq<Out> {
+  FilterSome(seq(|items|, i requires 0 <= i < |items| => if items[i].keep then Some(Out(items[i].n)) else None))
+}
+";
+        let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn track1_multiset_append_comm_and_monotonic_loop_counter() {
+        let src = r"
+lemma PermConcat(xs: seq<int>, ys: seq<int>)
+  ensures multiset(xs + ys) == multiset(ys + xs)
+{}
+method CountPos(n: nat) returns (res: int)
+  ensures res >= 0
+{
+  var count := 0;
+  var i := 0;
+  while i < n
+    invariant i <= n
+  {
+    if i % 2 == 0 {
+      count := count + 1;
+    }
+    i := i + 1;
+  }
+  return count;
+}
+";
+        let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn track1_ground_cancall_in_let_exists_and_utf16_surrogates() {
+        let src_exists = r"
+function Indices(n: nat): seq<int>
+  ensures |Indices(n)| == n
+  ensures forall k :: 0 <= k < n <==> k in Indices(n)
+{
+  if n == 0 then [] else Indices(n - 1) + [n - 1]
+}
+function HasOne(): bool {
+  var xs := [7, 7];
+  exists k :: k in Indices(|xs|) && k == 1
+}
+lemma CheckHasOne()
+  ensures HasOne()
+{
+  assert 1 in Indices(2);
+}
+";
+        let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src_exists.to_owned()), &mut out),
+            ExitValue::Success,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let src_utf16 = r#"
+lemma EmojiUnits()
+  ensures |"\uD83D\uDE00"| == 2
+  ensures ("\uD83D\uDE00"[0] as int) == 55357
+  ensures ('\uDE00' as int) == 56832
+{}
+"#;
+        let opts_u16 = parse_cli_args([
+            "verify",
+            "--no-cache",
+            "--unicode-char:false",
+            "--allow-deprecation",
+            "--stdin",
+        ])
+        .expect("parse utf16");
+        let mut out_u16 = Vec::new();
+        assert_eq!(
+            run_with_options(&opts_u16, Some(src_utf16.to_owned()), &mut out_u16),
+            ExitValue::Success,
+            "out={}",
+            String::from_utf8_lossy(&out_u16)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn track1_sort_by_multitrigger_over_apply_wrapper() {
+        let src = r"
+function {:axiom} SortBy<T(==,!new)>(s: seq<T>, cmp: (T, T) -> int): seq<T>
+  requires forall a: T, b: T :: cmp(a, b) <= 0 || cmp(b, a) <= 0
+  requires forall a: T, b: T, c: T :: cmp(a, b) <= 0 && cmp(b, c) <= 0 ==> cmp(a, c) <= 0
+  ensures |SortBy(s, cmp)| == |s|
+  ensures forall i: int, j: int :: 0 <= i <= j < |SortBy(s, cmp)| ==> cmp(SortBy(s, cmp)[i], SortBy(s, cmp)[j]) <= 0
+
+datatype Item = Item(k: int)
+
+method SortItems(input: seq<Item>) returns (res: seq<Item>)
+  ensures |res| == |input|
+  ensures forall i: nat :: i + 1 < |res| ==> res[i].k <= res[i + 1].k
+{
+  res := SortBy(input, (a: Item, b: Item) => a.k - b.k);
+}
+";
+        let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
+    }
 }

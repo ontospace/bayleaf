@@ -593,12 +593,12 @@ fn resolve_expr_inner(
             ty: coerce_real_lit_ty(expected, &ctx.unifier),
             span: *sp,
         },
-        Expr::CharLit(s, sp) => TypedExpr {
-            kind: TypedExprKind::CharLit(s.clone()),
+        Expr::CharLit(s, raw_unit, sp) => TypedExpr {
+            kind: TypedExprKind::CharLit(s.clone(), *raw_unit),
             ty: coerce_char_lit_ty(expected, &ctx.unifier),
             span: *sp,
         },
-        Expr::StringLit(s, sp) => {
+        Expr::StringLit(s, raw_units, sp) => {
             let ty = match expected.map(|t| ctx.unifier.resolve(t)) {
                 Some(ref nt @ Ty::Newtype { ref base, .. }) if matches!(base.unwrap_newtype_and_subset_base(), Ty::Seq(inner) if matches!(**inner, Ty::Char)) => {
                     nt.clone()
@@ -606,7 +606,7 @@ fn resolve_expr_inner(
                 _ => Ty::string(),
             };
             TypedExpr {
-                kind: TypedExprKind::StringLit(s.clone()),
+                kind: TypedExprKind::StringLit(s.clone(), raw_units.clone()),
                 ty,
                 span: *sp,
             }
@@ -3122,6 +3122,43 @@ fn resolve_call_expr(
                         expected,
                     );
                 }
+                if let Some(raw_member_ty) =
+                    crate::pretype::lookup_member_type_on_ty(&ctx.program, &this_ty, &id.name)
+                {
+                    let mut member_ty = ctx.unifier.resolve(&raw_member_ty);
+                    let osubst = &ctx.modules[scope.mod_idx].opaque_subst;
+                    if !osubst.is_empty() {
+                        member_ty = member_ty.substitute_opaques(osubst);
+                    }
+                    if let Ty::Arrow { params, ret, .. } = member_ty.unwrap_subset_base().clone() {
+                        let owner = lookup_field_owner_on_ty(ctx, &this_ty, &id.name);
+                        let field_callee = TypedExpr {
+                            kind: TypedExprKind::FieldRead {
+                                receiver: Box::new(TypedExpr {
+                                    kind: TypedExprKind::This,
+                                    ty: this_ty,
+                                    span,
+                                }),
+                                owner,
+                                field: id.name.clone(),
+                            },
+                            ty: member_ty,
+                            span,
+                        };
+                        let mut r_args = Vec::with_capacity(args.len());
+                        for (idx, a) in args.iter().enumerate() {
+                            r_args.push(resolve_expr(ctx, scope, a, params.get(idx)));
+                        }
+                        return TypedExpr {
+                            kind: TypedExprKind::Apply {
+                                callee: Box::new(field_callee),
+                                args: r_args,
+                            },
+                            ty: ctx.unifier.resolve(&ret),
+                            span,
+                        };
+                    }
+                }
             }
             if let Some(owner_id) = scope.enclosing_datatype {
                 if let Some(fid) = lookup_fn_by_owner(ctx, owner_id, &id.name) {
@@ -3331,30 +3368,37 @@ fn resolve_call_expr(
                     expected,
                 );
             }
-            if let Some(Ty::Arrow { params, ret, .. }) =
+            if let Some(raw_member_ty) =
                 crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, &member.name)
             {
-                let member_callee = resolve_member_expr(
-                    ctx,
-                    scope,
-                    receiver,
-                    &member.name,
-                    &[],
-                    *callee_span,
-                    None,
-                );
-                let mut r_args = Vec::with_capacity(args.len());
-                for (idx, a) in args.iter().enumerate() {
-                    r_args.push(resolve_expr(ctx, scope, a, params.get(idx)));
+                let mut member_ty = ctx.unifier.resolve(&raw_member_ty);
+                let osubst = &ctx.modules[scope.mod_idx].opaque_subst;
+                if !osubst.is_empty() {
+                    member_ty = member_ty.substitute_opaques(osubst);
                 }
-                return TypedExpr {
-                    kind: TypedExprKind::Apply {
-                        callee: Box::new(member_callee),
-                        args: r_args,
-                    },
-                    ty: *ret,
-                    span,
-                };
+                if let Ty::Arrow { params, ret, .. } = member_ty.unwrap_subset_base().clone() {
+                    let member_callee = resolve_member_expr(
+                        ctx,
+                        scope,
+                        receiver,
+                        &member.name,
+                        &[],
+                        *callee_span,
+                        None,
+                    );
+                    let mut r_args = Vec::with_capacity(args.len());
+                    for (idx, a) in args.iter().enumerate() {
+                        r_args.push(resolve_expr(ctx, scope, a, params.get(idx)));
+                    }
+                    return TypedExpr {
+                        kind: TypedExprKind::Apply {
+                            callee: Box::new(member_callee),
+                            args: r_args,
+                        },
+                        ty: ctx.unifier.resolve(&ret),
+                        span,
+                    };
+                }
             }
             if matches!(rec_ty, Ty::Proxy(_)) {
                 for a in args {
@@ -3730,13 +3774,18 @@ fn resolve_call_target(
             err_expr(span)
         }
         ValueDef::Field { ty, .. } => {
-            if let Ty::Arrow { params, ret, .. } = ty.clone() {
+            let mut resolved_ty = ctx.unifier.resolve(ty);
+            let osubst = &ctx.modules[scope.mod_idx].opaque_subst;
+            if !osubst.is_empty() {
+                resolved_ty = resolved_ty.substitute_opaques(osubst);
+            }
+            if let Ty::Arrow { params, ret, .. } = resolved_ty.unwrap_subset_base().clone() {
                 for (idx, a) in args.iter().enumerate() {
                     let _ = resolve_expr(ctx, scope, a, params.get(idx));
                 }
                 TypedExpr {
                     kind: TypedExprKind::Error,
-                    ty: *ret,
+                    ty: ctx.unifier.resolve(&ret),
                     span,
                 }
             } else {
@@ -3884,9 +3933,13 @@ fn resolve_apply_expr(
         return resolve_call_expr(ctx, scope, callee, &[], args, span, None);
     }
     let r_callee = resolve_expr(ctx, scope, callee, None);
-    let callee_ty = ctx.unifier.resolve(&r_callee.ty);
+    let mut callee_ty = ctx.unifier.resolve(&r_callee.ty);
+    let osubst = &ctx.modules[scope.mod_idx].opaque_subst;
+    if !osubst.is_empty() {
+        callee_ty = callee_ty.substitute_opaques(osubst);
+    }
     let mut r_args = Vec::with_capacity(args.len());
-    if let Ty::Arrow { params, ret, .. } = callee_ty {
+    if let Ty::Arrow { params, ret, .. } = callee_ty.unwrap_subset_base().clone() {
         for (idx, a) in args.iter().enumerate() {
             r_args.push(resolve_expr(ctx, scope, a, params.get(idx)));
         }
@@ -4542,8 +4595,8 @@ fn is_const_pattern_literal(expr: &TypedExpr) -> bool {
         TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::BoolLit(_)
-        | TypedExprKind::CharLit(_)
-        | TypedExprKind::StringLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
         | TypedExprKind::Null => true,
         TypedExprKind::Unary {
             op: bayleaf_syntax::UnOp::Neg,
@@ -4844,7 +4897,7 @@ fn needs_expected_context(expr: &Expr) -> bool {
         Expr::IntLit(_, _)
         | Expr::RealLit(_, _)
         | Expr::BoolLit(_, _)
-        | Expr::CharLit(_, _)
+        | Expr::CharLit(..)
         | Expr::Null(_)
         | Expr::SeqDisplay(_, _)
         | Expr::SetDisplay { .. }

@@ -889,8 +889,36 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
         TypedExprKind::BoolLit(b) => b.to_string(),
         TypedExprKind::IntLit(s) => format!("{s}n"),
         TypedExprKind::RealLit(s) => s.clone(),
-        TypedExprKind::CharLit(s) => format!("'{}'", escape_char_lit(s, false)),
-        TypedExprKind::StringLit(s) => format!("\"{}\"", escape_string_lit(s, false)),
+        TypedExprKind::CharLit(s, raw_unit) => raw_unit.as_ref().map_or_else(
+            || format!("'{}'", escape_char_lit(s, false)),
+            |u| format!("'\\u{u:04x}'"),
+        ),
+        TypedExprKind::StringLit(s, raw_units) => raw_units.as_ref().map_or_else(
+            || format!("\"{}\"", escape_string_lit(s, false)),
+            |units| {
+                use std::fmt::Write as _;
+                let mut out = String::from("\"");
+                for &u in units {
+                    match u {
+                        0x005C => out.push_str("\\\\"),
+                        0x0022 => out.push_str("\\\""),
+                        0x000A => out.push_str("\\n"),
+                        0x000D => out.push_str("\\r"),
+                        0x0009 => out.push_str("\\t"),
+                        u if u < 0x20 || u == 0x7F || (0xD800..=0xDFFF).contains(&u) => {
+                            let _ = write!(out, "\\u{u:04x}");
+                        }
+                        u => {
+                            if let Some(ch) = char::from_u32(u32::from(u)) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                }
+                out.push('"');
+                out
+            },
+        ),
         TypedExprKind::Local(id, name) => ctx.lookup_local(*id, name),
         TypedExprKind::ConstRef(id, _) => ctx.const_name(*id),
         TypedExprKind::This => "this".to_owned(),

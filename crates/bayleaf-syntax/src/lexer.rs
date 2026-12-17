@@ -384,6 +384,7 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.pos += 1; // "
         let mut out = String::new();
+        let mut utf16_units: Option<Vec<u16>> = None;
         let mut closed = false;
         while self.pos < self.bytes.len() {
             match self.peek(0) {
@@ -394,10 +395,14 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'\n' | b'\r') => break,
                 Some(b'\\') => {
-                    self.lex_escape(&mut out);
+                    self.lex_escape(&mut out, &mut utf16_units);
                 }
                 _ => {
                     if let Some(ch) = self.text.get(self.pos..).and_then(|s| s.chars().next()) {
+                        if let Some(units) = &mut utf16_units {
+                            let mut buf = [0_u16; 2];
+                            units.extend(ch.encode_utf16(&mut buf).iter().copied());
+                        }
                         out.push(ch);
                         self.pos += ch.len_utf8();
                     } else {
@@ -412,7 +417,7 @@ impl<'a> Lexer<'a> {
                 "unterminated string literal",
             ));
         }
-        self.push(TokenKind::StringLit(out), start, self.pos);
+        self.push(TokenKind::StringLit(out, utf16_units), start, self.pos);
     }
 
     fn lex_char(&mut self) {
@@ -436,9 +441,10 @@ impl<'a> Lexer<'a> {
             }
         }
         let mut out = String::new();
+        let mut utf16_units: Option<Vec<u16>> = None;
         let mut closed = false;
         if self.peek(0) == Some(b'\\') {
-            self.lex_escape(&mut out);
+            self.lex_escape(&mut out, &mut utf16_units);
             if self.peek(0) == Some(b'\'') {
                 self.pos += 1;
                 closed = true;
@@ -472,11 +478,12 @@ impl<'a> Lexer<'a> {
                 "malformed character literal",
             ));
         }
-        self.push(TokenKind::CharLit(out), start, self.pos);
+        let raw_unit = utf16_units.and_then(|u| u.first().copied());
+        self.push(TokenKind::CharLit(out, raw_unit), start, self.pos);
     }
 
     #[allow(clippy::too_many_lines)]
-    fn lex_escape(&mut self, out: &mut String) {
+    fn lex_escape(&mut self, out: &mut String, utf16_units: &mut Option<Vec<u16>>) {
         let esc_start = self.pos;
         self.pos += 1; // '\'
         let Some(esc) = self.peek(0) else {
@@ -486,33 +493,40 @@ impl<'a> Lexer<'a> {
             ));
             return;
         };
+        let push_ch = |ch: char, out: &mut String, utf16_units: &mut Option<Vec<u16>>| {
+            if let Some(units) = utf16_units {
+                let mut buf = [0_u16; 2];
+                units.extend(ch.encode_utf16(&mut buf).iter().copied());
+            }
+            out.push(ch);
+        };
         match esc {
             b'n' => {
-                out.push('\n');
+                push_ch('\n', out, utf16_units);
                 self.pos += 1;
             }
             b'r' => {
-                out.push('\r');
+                push_ch('\r', out, utf16_units);
                 self.pos += 1;
             }
             b't' => {
-                out.push('\t');
+                push_ch('\t', out, utf16_units);
                 self.pos += 1;
             }
             b'0' => {
-                out.push('\0');
+                push_ch('\0', out, utf16_units);
                 self.pos += 1;
             }
             b'\\' => {
-                out.push('\\');
+                push_ch('\\', out, utf16_units);
                 self.pos += 1;
             }
             b'\'' => {
-                out.push('\'');
+                push_ch('\'', out, utf16_units);
                 self.pos += 1;
             }
             b'"' => {
-                out.push('"');
+                push_ch('"', out, utf16_units);
                 self.pos += 1;
             }
             b'U' => {
@@ -548,7 +562,7 @@ impl<'a> Lexer<'a> {
                     if let Ok(cp) = u32::from_str_radix(&hex_raw, 16)
                         && let Some(ch) = char::from_u32(cp)
                     {
-                        out.push(ch);
+                        push_ch(ch, out, utf16_units);
                     } else {
                         self.diagnostics.push(Diagnostic::error(
                             self.span(esc_start, self.pos),
@@ -578,11 +592,13 @@ impl<'a> Lexer<'a> {
                 }
                 let hex = self.text.get(hex_start..self.pos).unwrap_or("");
                 if hex.len() == 4 {
-                    if let Ok(code_unit) = u32::from_str_radix(hex, 16) {
-                        if let Some(ch) = char::from_u32(code_unit) {
-                            out.push(ch);
+                    if let Ok(code_unit) = u16::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(u32::from(code_unit)) {
+                            push_ch(ch, out, utf16_units);
                         } else {
-                            // Surrogate code unit allowed in UTF-16 mode; store replacement char in AST string.
+                            let units =
+                                utf16_units.get_or_insert_with(|| out.encode_utf16().collect());
+                            units.push(code_unit);
                             out.push('\u{FFFD}');
                         }
                     }

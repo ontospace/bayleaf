@@ -127,9 +127,11 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             }
         }
         TypedExprKind::RealLit(s) => BoogieExpr::RealLit(normalize_real_lit(s)),
-        TypedExprKind::CharLit(s) => {
+        TypedExprKind::CharLit(s, raw_unit) => {
             let code = if ctx.opts.unicode_char {
                 s.chars().next().map_or(0_u32, u32::from)
+            } else if let Some(u) = raw_unit {
+                u32::from(*u)
             } else {
                 s.encode_utf16().next().map_or(0_u32, u32::from)
             };
@@ -141,11 +143,20 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 )],
             )
         }
-        TypedExprKind::StringLit(s) => {
+        TypedExprKind::StringLit(s, raw_units) => {
             let mut acc = BoogieExpr::app("Seq#Empty", Vec::new());
             if ctx.opts.unicode_char {
                 for ch in s.chars() {
                     let code = BoogieExpr::int(i64::from(u32::from(ch)));
+                    let ch_expr = BoogieExpr::app("char#FromInt", vec![code]);
+                    acc = BoogieExpr::app(
+                        "Seq#Build",
+                        vec![acc, BoogieExpr::app("Box_Char", vec![ch_expr])],
+                    );
+                }
+            } else if let Some(units) = raw_units {
+                for &unit in units {
+                    let code = BoogieExpr::int(i64::from(unit));
                     let ch_expr = BoogieExpr::app("char#FromInt", vec![code]);
                     acc = BoogieExpr::app(
                         "Seq#Build",
@@ -1781,8 +1792,13 @@ fn lower_lambda_lifted<S: BuildHasher + Clone>(
         || expr_mentions_heap(body, &ctx.heap_funcs);
 
     let cap_ids: Vec<LocalId> = captured.keys().copied().collect();
-    let fuel_key = fuel.map(|f| format!("{f:?}"));
-    let key = (span, cap_ids, fuel_key, cap_this, uses_heap);
+    let canon_fuel = Some(fuel.cloned().unwrap_or_else(|| {
+        BoogieExpr::app(
+            "$LS",
+            vec![BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])],
+        )
+    }));
+    let key = (span, cap_ids, cap_this, uses_heap);
     if let Some(existing) = ctx.lambda_handles.get(&key).cloned() {
         let mut args: Vec<BoogieExpr> = captured.into_values().map(|(e, _)| e).collect();
         if cap_this && let Some(te) = &ctx.cur_this {
@@ -1873,7 +1889,7 @@ fn lower_lambda_lifted<S: BuildHasher + Clone>(
 
     let apply_fn = ensure_apply_decl(ctx, params.len());
     let apply_call = BoogieExpr::app(&apply_fn, apply_args.clone());
-    let lbody = lower_expr(ctx, body, &axiom_env, fuel.cloned());
+    let lbody = lower_expr(ctx, body, &axiom_env, canon_fuel.clone());
     let boxed_body = ctx.box_expr(lbody, &body.ty);
     let mut apply_uses = base_uses.clone();
     apply_uses.push(apply_fn);
@@ -1895,7 +1911,7 @@ fn lower_lambda_lifted<S: BuildHasher + Clone>(
     } else {
         requires
             .iter()
-            .map(|r| lower_expr(ctx, r, &axiom_env, fuel.cloned()))
+            .map(|r| lower_expr(ctx, r, &axiom_env, canon_fuel.clone()))
             .reduce(BoogieExpr::and)
             .unwrap_or(BoogieExpr::BoolLit(true))
     };
@@ -1947,10 +1963,20 @@ fn lower_seq_comprehension<S: BuildHasher + Clone>(
         && params.len() == 1
     {
         let p = &params[0];
-        let fn_name = ctx.fresh_var("SeqGen");
         let bound = HashSet::from([p.id]);
         let mut captured = BTreeMap::new();
         collect_free_env_refs(body, &bound, env, &mut captured);
+
+        let cap_ids: Vec<LocalId> = captured.keys().copied().collect();
+        let key = (init.span, cap_ids);
+        if let Some(existing) = ctx.seq_gen_handles.get(&key).cloned() {
+            let mut fargs = vec![l_len];
+            fargs.extend(captured.into_values().map(|(e, _)| e));
+            return BoogieExpr::app(existing, fargs);
+        }
+
+        let fn_name = ctx.fresh_var("SeqGen");
+        ctx.seq_gen_handles.insert(key, fn_name.clone());
 
         let mut fparams = vec![("n_len".to_owned(), BoogieSort::Int)];
         let mut fargs = vec![l_len];
@@ -1996,7 +2022,13 @@ fn lower_seq_comprehension<S: BuildHasher + Clone>(
 
         let iv = BoogieExpr::var("idx_i");
         axiom_env.insert(p.id, iv.clone());
-        let elem_val = lower_expr(ctx, body, &axiom_env, fuel);
+        let canon_fuel = Some(fuel.unwrap_or_else(|| {
+            BoogieExpr::app(
+                "$LS",
+                vec![BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])],
+            )
+        }));
+        let elem_val = lower_expr(ctx, body, &axiom_env, canon_fuel);
         let boxed_val = ctx.box_expr(elem_val, &body.ty);
         let mut iqvars = qvars;
         iqvars.push(("idx_i".to_owned(), BoogieSort::Int));

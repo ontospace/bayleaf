@@ -16,7 +16,8 @@ use crate::ast::{
 };
 use crate::prelude::{build_core_theory, preprocess_prelude};
 
-pub type LambdaCaptureKey = (Span, Vec<LocalId>, Option<String>, bool, bool);
+pub type LambdaCaptureKey = (Span, Vec<LocalId>, bool, bool);
+pub type SeqGenCaptureKey = (Span, Vec<LocalId>);
 
 pub struct LowerCtx<'a> {
     pub prog: &'a RewrittenProgram,
@@ -42,6 +43,7 @@ pub struct LowerCtx<'a> {
     pub bv_widths: HashSet<u32>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
+    pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
@@ -85,6 +87,7 @@ impl<'a> LowerCtx<'a> {
             bv_widths: HashSet::new(),
             cur_reads_frames: None,
             lambda_handles: HashMap::new(),
+            seq_gen_handles: HashMap::new(),
             instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
             lit_unroll_scc: None,

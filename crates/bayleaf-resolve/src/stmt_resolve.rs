@@ -1045,7 +1045,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         Expr::IntLit(_, _)
                             | Expr::RealLit(_, _)
                             | Expr::BoolLit(_, _)
-                            | Expr::CharLit(_, _)
+                            | Expr::CharLit(..)
                             | Expr::Null(_)
                             | Expr::Lambda { .. }
                             | Expr::SeqDisplay(_, _)

@@ -12,9 +12,9 @@ pub enum TokenKind {
     Ident(String),
     IntLit(String),
     RealLit(String),
-    StringLit(String),
+    StringLit(String, Option<Vec<u16>>),
     VerbatimStringLit(String),
-    CharLit(String),
+    CharLit(String, Option<u16>),
 
     // Keywords (alphabetical)
     KwAbstract,

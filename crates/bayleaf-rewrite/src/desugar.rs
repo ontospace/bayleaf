@@ -359,8 +359,8 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(_)
-        | TypedExprKind::StringLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This

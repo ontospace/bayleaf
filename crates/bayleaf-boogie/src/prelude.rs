@@ -692,7 +692,7 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
                         BoogieExpr::eq(idx(upd.clone(), vn.clone()), vv.clone()),
                     ),
                     BoogieExpr::implies(
-                        BoogieExpr::bin(BBinOp::Neq, vi, vn.clone()),
+                        BoogieExpr::bin(BBinOp::Neq, vi.clone(), vn.clone()),
                         BoogieExpr::eq(idx(upd, vn.clone()), idx(vs.clone(), vn.clone())),
                     ),
                 ),
@@ -740,7 +740,7 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
                         BoogieExpr::bin(BBinOp::Lt, vj.clone(), len(vs.clone())),
                     ),
                 ),
-                BoogieExpr::eq(idx(take, vj.clone()), idx(vs.clone(), vj.clone())),
+                BoogieExpr::eq(idx(take.clone(), vj.clone()), idx(vs.clone(), vj.clone())),
             ),
         ),
         uses: seq_use.clone(),
@@ -818,7 +818,10 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
                     ),
                 ),
                 BoogieExpr::eq(
-                    idx(drop_s, BoogieExpr::bin(BBinOp::Sub, vj.clone(), vn.clone())),
+                    idx(
+                        drop_s.clone(),
+                        BoogieExpr::bin(BBinOp::Sub, vj.clone(), vn.clone()),
+                    ),
                     idx(vs.clone(), vj.clone()),
                 ),
             ),
@@ -888,7 +891,7 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
                 BBinOp::Equiv,
                 BoogieExpr::app("Seq#Contains", vec![build, vx.clone()]),
                 BoogieExpr::or(
-                    BoogieExpr::eq(vv, vx.clone()),
+                    BoogieExpr::eq(vv.clone(), vx.clone()),
                     BoogieExpr::app("Seq#Contains", vec![vs.clone(), vx.clone()]),
                 ),
             ),
@@ -1026,13 +1029,205 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: seq_use.clone(),
     });
-    let drop_all = BoogieExpr::app("Seq#Drop", vec![vs.clone(), len(vs)]);
+    let drop_all = BoogieExpr::app("Seq#Drop", vec![vs.clone(), len(vs.clone())]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("s".to_owned(), BoogieSort::Seq)],
             vec![vec![drop_all.clone()]],
             None,
             BoogieExpr::eq(drop_all, BoogieExpr::app("Seq#Empty", Vec::new())),
+        ),
+        uses: seq_use.clone(),
+    });
+    // Seq#Take/Seq#Drop on Seq#Append at length boundary, Seq#Drop on Seq#Build, Seq#Update, and nested Seq#Drop (DafnyPrelude.bpl parity)
+    let app_st = BoogieExpr::app("Seq#Append", vec![s0.clone(), s1.clone()]);
+    let take_app = BoogieExpr::app("Seq#Take", vec![app_st.clone(), vn.clone()]);
+    let drop_app = BoogieExpr::app("Seq#Drop", vec![app_st, vn.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s0".to_owned(), BoogieSort::Seq),
+                ("s1".to_owned(), BoogieSort::Seq),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![take_app.clone()], vec![drop_app.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::eq(vn.clone(), len(s0.clone())),
+                BoogieExpr::and(
+                    BoogieExpr::eq(take_app, s0.clone()),
+                    BoogieExpr::eq(drop_app, s1.clone()),
+                ),
+            ),
+        ),
+        uses: seq_use.clone(),
+    });
+    let build_sv = BoogieExpr::app("Seq#Build", vec![vs.clone(), vv.clone()]);
+    let drop_build = BoogieExpr::app("Seq#Drop", vec![build_sv, vn.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("v".to_owned(), BoogieSort::Box),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![drop_build.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vn.clone()),
+                    BoogieExpr::bin(BBinOp::Le, vn.clone(), len(vs.clone())),
+                ),
+                BoogieExpr::eq(
+                    drop_build,
+                    BoogieExpr::app("Seq#Build", vec![drop_s.clone(), vv.clone()]),
+                ),
+            ),
+        ),
+        uses: seq_use.clone(),
+    });
+    let upd_siv = BoogieExpr::app("Seq#Update", vec![vs.clone(), vi.clone(), vv.clone()]);
+    let take_upd = BoogieExpr::app("Seq#Take", vec![upd_siv.clone(), vn.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("i".to_owned(), BoogieSort::Int),
+                ("v".to_owned(), BoogieSort::Box),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![take_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vi.clone()),
+                    BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Lt, vi.clone(), vn.clone()),
+                        BoogieExpr::bin(BBinOp::Le, vn.clone(), len(vs.clone())),
+                    ),
+                ),
+                BoogieExpr::eq(
+                    take_upd.clone(),
+                    BoogieExpr::app("Seq#Update", vec![take.clone(), vi.clone(), vv.clone()]),
+                ),
+            ),
+        ),
+        uses: seq_use.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("i".to_owned(), BoogieSort::Int),
+                ("v".to_owned(), BoogieSort::Box),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![take_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, vn.clone(), vi.clone()),
+                    BoogieExpr::bin(BBinOp::Lt, vi.clone(), len(vs.clone())),
+                ),
+                BoogieExpr::eq(take_upd, take),
+            ),
+        ),
+        uses: seq_use.clone(),
+    });
+    let drop_upd = BoogieExpr::app("Seq#Drop", vec![upd_siv, vn.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("i".to_owned(), BoogieSort::Int),
+                ("v".to_owned(), BoogieSort::Box),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![drop_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vn.clone()),
+                    BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Le, vn.clone(), vi.clone()),
+                        BoogieExpr::bin(BBinOp::Lt, vi.clone(), len(vs.clone())),
+                    ),
+                ),
+                BoogieExpr::eq(
+                    drop_upd.clone(),
+                    BoogieExpr::app(
+                        "Seq#Update",
+                        vec![
+                            drop_s.clone(),
+                            BoogieExpr::bin(BBinOp::Sub, vi.clone(), vn.clone()),
+                            vv,
+                        ],
+                    ),
+                ),
+            ),
+        ),
+        uses: seq_use.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("i".to_owned(), BoogieSort::Int),
+                ("v".to_owned(), BoogieSort::Box),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![drop_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vi.clone()),
+                    BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Lt, vi, vn.clone()),
+                        BoogieExpr::bin(BBinOp::Le, vn.clone(), len(vs.clone())),
+                    ),
+                ),
+                BoogieExpr::eq(drop_upd, drop_s),
+            ),
+        ),
+        uses: seq_use.clone(),
+    });
+    let vm_drop = BoogieExpr::var("m");
+    let drop_drop = BoogieExpr::app(
+        "Seq#Drop",
+        vec![
+            BoogieExpr::app("Seq#Drop", vec![vs.clone(), vm_drop.clone()]),
+            vn.clone(),
+        ],
+    );
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("m".to_owned(), BoogieSort::Int),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![drop_drop.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vm_drop.clone()),
+                    BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vn.clone()),
+                        BoogieExpr::bin(
+                            BBinOp::Le,
+                            BoogieExpr::bin(BBinOp::Add, vm_drop.clone(), vn.clone()),
+                            len(vs.clone()),
+                        ),
+                    ),
+                ),
+                BoogieExpr::eq(
+                    drop_drop,
+                    BoogieExpr::app(
+                        "Seq#Drop",
+                        vec![vs, BoogieExpr::bin(BBinOp::Add, vm_drop, vn.clone())],
+                    ),
+                ),
+            ),
         ),
         uses: seq_use.clone(),
     });
@@ -1705,6 +1900,81 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         uses: uses.clone(),
     });
     let from_seq = BoogieExpr::app("MultiSet#FromSeq", vec![vs.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::eq(
+            BoogieExpr::app(
+                "MultiSet#FromSeq",
+                vec![BoogieExpr::app("Seq#Empty", Vec::new())],
+            ),
+            BoogieExpr::app("MultiSet#Empty", Vec::new()),
+        ),
+        uses: uses.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("s".to_owned(), BoogieSort::Seq)],
+            vec![vec![BoogieExpr::app(
+                "MultiSet#Card",
+                vec![from_seq.clone()],
+            )]],
+            None,
+            BoogieExpr::eq(
+                BoogieExpr::app("MultiSet#Card", vec![from_seq.clone()]),
+                BoogieExpr::app("Seq#Length", vec![vs.clone()]),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    let vv = BoogieExpr::var("v");
+    let from_seq_build = BoogieExpr::app(
+        "MultiSet#FromSeq",
+        vec![BoogieExpr::app("Seq#Build", vec![vs.clone(), vv.clone()])],
+    );
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("v".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![from_seq_build.clone()]],
+            None,
+            BoogieExpr::eq(
+                from_seq_build,
+                BoogieExpr::app("MultiSet#UnionOne", vec![from_seq.clone(), vv]),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    let vs_a = BoogieExpr::var("sa");
+    let vs_b = BoogieExpr::var("sb");
+    let from_seq_append = BoogieExpr::app(
+        "MultiSet#FromSeq",
+        vec![BoogieExpr::app(
+            "Seq#Append",
+            vec![vs_a.clone(), vs_b.clone()],
+        )],
+    );
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("sa".to_owned(), BoogieSort::Seq),
+                ("sb".to_owned(), BoogieSort::Seq),
+            ],
+            vec![vec![from_seq_append.clone()]],
+            None,
+            BoogieExpr::eq(
+                from_seq_append,
+                BoogieExpr::app(
+                    "MultiSet#Union",
+                    vec![
+                        BoogieExpr::app("MultiSet#FromSeq", vec![vs_a]),
+                        BoogieExpr::app("MultiSet#FromSeq", vec![vs_b]),
+                    ],
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![

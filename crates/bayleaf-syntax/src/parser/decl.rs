@@ -172,7 +172,7 @@ impl Parser<'_> {
                 continue;
             }
             for arg in &attr.args {
-                if let Expr::StringLit(s, _) = arg {
+                if let Expr::StringLit(s, _, _) = arg {
                     for tok in s.split_whitespace() {
                         if let Some((k, v)) = tok.split_once([':', '=']) {
                             match k.trim_start_matches(['-', '/']) {

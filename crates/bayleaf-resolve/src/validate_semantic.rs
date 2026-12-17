@@ -2404,8 +2404,8 @@ fn check_expr_sem(
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(_)
-        | TypedExprKind::StringLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
         | TypedExprKind::Null
         | TypedExprKind::Error
         | TypedExprKind::Unreachable => {}

@@ -1163,8 +1163,8 @@ impl Parser<'_> {
             | TokenKind::KwNull
             | TokenKind::IntLit(_)
             | TokenKind::RealLit(_)
-            | TokenKind::StringLit(_)
-            | TokenKind::CharLit(_)
+            | TokenKind::StringLit(..)
+            | TokenKind::CharLit(..)
             | TokenKind::Minus => {
                 let lit = self.parse_unary_expr();
                 return Pattern::Lit(lit);

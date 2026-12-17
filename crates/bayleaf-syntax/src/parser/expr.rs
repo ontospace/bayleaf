@@ -791,16 +791,20 @@ impl Parser<'_> {
                 self.advance();
                 Expr::RealLit(s, start)
             }
-            TokenKind::StringLit(s) | TokenKind::VerbatimStringLit(s) => {
+            TokenKind::StringLit(s, units) => {
                 self.advance();
-                Expr::StringLit(s, start)
+                Expr::StringLit(s, units, start)
             }
-            TokenKind::CharLit(s) => {
+            TokenKind::VerbatimStringLit(s) => {
+                self.advance();
+                Expr::StringLit(s, None, start)
+            }
+            TokenKind::CharLit(s, unit) => {
                 self.advance();
                 if !self.opts.unicode_char && s.chars().any(|c| (c as u32) > 0xFFFF) {
                     self.error(start, "too many characters in character literal");
                 }
-                Expr::CharLit(s, start)
+                Expr::CharLit(s, unit, start)
             }
             TokenKind::Pipe => {
                 self.advance();
@@ -1793,8 +1797,8 @@ pub(crate) fn expr_span(expr: &Expr) -> Span {
         Expr::BoolLit(_, sp)
         | Expr::IntLit(_, sp)
         | Expr::RealLit(_, sp)
-        | Expr::StringLit(_, sp)
-        | Expr::CharLit(_, sp)
+        | Expr::StringLit(_, _, sp)
+        | Expr::CharLit(_, _, sp)
         | Expr::Null(sp)
         | Expr::This(sp)
         | Expr::Wildcard(sp)

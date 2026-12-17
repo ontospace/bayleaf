@@ -383,7 +383,7 @@ fn register_module(
 fn extract_extern_name(attrs: &[Attribute]) -> Option<String> {
     let attr = attrs.iter().find(|a| a.name == "extern")?;
     match attr.args.first() {
-        Some(Expr::StringLit(s, _)) => Some(s.clone()),
+        Some(Expr::StringLit(s, _, _)) => Some(s.clone()),
         _ => None,
     }
 }
@@ -4933,8 +4933,8 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(_)
-        | TypedExprKind::StringLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This

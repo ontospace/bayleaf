@@ -344,7 +344,7 @@ impl<'a> Parser<'a> {
         while self.at(&TokenKind::KwInclude) {
             let inc_start = self.advance().span;
             match &self.current().kind {
-                TokenKind::StringLit(s) | TokenKind::VerbatimStringLit(s) => {
+                TokenKind::StringLit(s, _) | TokenKind::VerbatimStringLit(s) => {
                     let p = s.clone();
                     let end = self.advance().span;
                     includes.push(Include {

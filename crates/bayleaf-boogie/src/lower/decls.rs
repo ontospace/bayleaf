@@ -1285,8 +1285,8 @@ fn expr_uses_heap(
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(_)
-        | TypedExprKind::StringLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
@@ -3267,11 +3267,26 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             };
             let def_lhs = f_call_with_ly(f.is_recursive.then(|| ls_ly.clone()), val_args);
             ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
-            let body_expr = lower_expr(ctx, body, &env, f.is_recursive.then(|| ly_var.clone()));
+            let body_fuel = f.is_recursive.then(|| ly_var.clone());
+            let extra_can_calls =
+                collect_body_can_call_conj(ctx, body, &env, body_fuel.as_ref(), f.id, f.scc_id);
+            let body_expr = lower_expr(ctx, body, &env, body_fuel);
             ctx.def_rec_scc = None;
             let eq = BoogieExpr::eq(def_lhs.clone(), body_expr);
-            let def_body =
-                BoogieExpr::implies(BoogieExpr::and(reveal_guard.clone(), can_call_app), eq);
+            let rhs_conj = if extra_can_calls.is_empty() {
+                eq
+            } else {
+                let mut parts = extra_can_calls;
+                parts.push(eq);
+                parts
+                    .into_iter()
+                    .reduce(BoogieExpr::and)
+                    .unwrap_or(BoogieExpr::BoolLit(true))
+            };
+            let def_body = BoogieExpr::implies(
+                BoogieExpr::and(reveal_guard.clone(), can_call_app),
+                rhs_conj,
+            );
 
             let qvars = if f.is_recursive {
                 let mut vs = vec![("$ly".to_owned(), BoogieSort::LayerType)];
@@ -3352,6 +3367,331 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         {
             crate::lower::stmt::lower_function_by_method(ctx, &f);
         }
+    }
+}
+
+fn collect_body_can_call_conj(
+    ctx: &mut LowerCtx<'_>,
+    expr: &bayleaf_resolve::TypedExpr,
+    env: &HashMap<bayleaf_resolve::LocalId, BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
+    self_id: DefId,
+    self_scc: Option<usize>,
+) -> Vec<BoogieExpr> {
+    let mut out = Vec::new();
+    let mut guards = Vec::new();
+    let bound = HashSet::new();
+    collect_can_calls_walk(
+        ctx,
+        expr,
+        env,
+        fuel,
+        self_id,
+        self_scc,
+        &bound,
+        &mut guards,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn collect_can_calls_walk(
+    ctx: &mut LowerCtx<'_>,
+    expr: &bayleaf_resolve::TypedExpr,
+    env: &HashMap<bayleaf_resolve::LocalId, BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
+    self_id: DefId,
+    self_scc: Option<usize>,
+    bound: &HashSet<bayleaf_resolve::LocalId>,
+    guards: &mut Vec<BoogieExpr>,
+    out: &mut Vec<BoogieExpr>,
+) {
+    use bayleaf_resolve::TypedExprKind;
+    match &expr.kind {
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } => {
+            if let Some(r) = receiver {
+                collect_can_calls_walk(ctx, r, env, fuel, self_id, self_scc, bound, guards, out);
+            }
+            for a in args {
+                collect_can_calls_walk(ctx, a, env, fuel, self_id, self_scc, bound, guards, out);
+            }
+            let same_scc = *func == self_id
+                || self_scc.is_some_and(|s| {
+                    ctx.functions_by_id
+                        .get(func)
+                        .is_some_and(|f| f.scc_id == Some(s))
+                });
+            if !same_scc
+                && !expr_uses_any_local(expr, bound)
+                && let Some(callee) = ctx.functions_by_id.get(func).copied()
+            {
+                let mut req_args = Vec::new();
+                if matches!(
+                    callee.kind,
+                    bayleaf_syntax::FunctionKind::TwostatePredicate
+                        | bayleaf_syntax::FunctionKind::TwostateFunction
+                ) {
+                    req_args.push(ctx.old_heap.clone());
+                }
+                if ctx.heap_funcs.contains(&callee.id) {
+                    req_args.push(ctx.cur_heap.clone());
+                }
+                if let Some(r) = receiver {
+                    req_args.push(lower_expr(ctx, r, env, fuel.cloned()));
+                }
+                for a in args {
+                    req_args.push(lower_expr(ctx, a, env, fuel.cloned()));
+                }
+                let can_call_expr =
+                    BoogieExpr::app(format!("{}#canCall", callee.boogie_name), req_args);
+                let guarded = if guards.is_empty() {
+                    can_call_expr
+                } else {
+                    let cond = guards
+                        .iter()
+                        .cloned()
+                        .reduce(BoogieExpr::and)
+                        .unwrap_or(BoogieExpr::BoolLit(true));
+                    BoogieExpr::implies(cond, can_call_expr)
+                };
+                out.push(guarded);
+            }
+        }
+        TypedExprKind::Let {
+            is_such_that: false,
+            vars,
+            rhs,
+            body,
+            ..
+        } => {
+            if vars.len() == rhs.len() {
+                let mut inner_env = env.clone();
+                let mut inner_bound = bound.clone();
+                let mut binds = Vec::new();
+                for (v, r) in vars.iter().zip(rhs.iter()) {
+                    collect_can_calls_walk(
+                        ctx, r, env, fuel, self_id, self_scc, bound, guards, out,
+                    );
+                    if expr_uses_any_local(r, bound) {
+                        inner_bound.insert(v.id);
+                    } else {
+                        let lname = format!("let_{}", v.id.0);
+                        let lr = lower_expr(ctx, r, env, fuel.cloned());
+                        let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &v.ty);
+                        inner_env.insert(v.id, BoogieExpr::var(&lname));
+                        binds.push((lname, coerced));
+                    }
+                }
+                let mut inner_out = Vec::new();
+                collect_can_calls_walk(
+                    ctx,
+                    body,
+                    &inner_env,
+                    fuel,
+                    self_id,
+                    self_scc,
+                    &inner_bound,
+                    guards,
+                    &mut inner_out,
+                );
+                if !inner_out.is_empty() {
+                    let conj = inner_out
+                        .into_iter()
+                        .reduce(BoogieExpr::and)
+                        .unwrap_or(BoogieExpr::BoolLit(true));
+                    if binds.is_empty() {
+                        out.push(conj);
+                    } else {
+                        out.push(BoogieExpr::Let(binds, Box::new(conj)));
+                    }
+                }
+            }
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            ..
+        } => {
+            let mut inner_bound = bound.clone();
+            for b in binders {
+                inner_bound.insert(b.id);
+            }
+            if let Some(r) = range {
+                collect_can_calls_walk(
+                    ctx,
+                    r,
+                    env,
+                    fuel,
+                    self_id,
+                    self_scc,
+                    &inner_bound,
+                    guards,
+                    out,
+                );
+            }
+            collect_can_calls_walk(
+                ctx,
+                body,
+                env,
+                fuel,
+                self_id,
+                self_scc,
+                &inner_bound,
+                guards,
+                out,
+            );
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_can_calls_walk(ctx, cond, env, fuel, self_id, self_scc, bound, guards, out);
+            if !expr_uses_any_local(cond, bound) {
+                let lc = lower_expr(ctx, cond, env, fuel.cloned());
+                guards.push(lc.clone());
+                collect_can_calls_walk(
+                    ctx,
+                    then_branch,
+                    env,
+                    fuel,
+                    self_id,
+                    self_scc,
+                    bound,
+                    guards,
+                    out,
+                );
+                guards.pop();
+                guards.push(BoogieExpr::not(lc));
+                collect_can_calls_walk(
+                    ctx,
+                    else_branch,
+                    env,
+                    fuel,
+                    self_id,
+                    self_scc,
+                    bound,
+                    guards,
+                    out,
+                );
+                guards.pop();
+            }
+        }
+        TypedExprKind::Binary { op, left, right } => {
+            collect_can_calls_walk(ctx, left, env, fuel, self_id, self_scc, bound, guards, out);
+            match op {
+                bayleaf_syntax::BinOp::And | bayleaf_syntax::BinOp::Implies
+                    if !expr_uses_any_local(left, bound) =>
+                {
+                    let ll = lower_expr(ctx, left, env, fuel.cloned());
+                    guards.push(ll);
+                    collect_can_calls_walk(
+                        ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
+                    );
+                    guards.pop();
+                }
+                bayleaf_syntax::BinOp::Or if !expr_uses_any_local(left, bound) => {
+                    let ll = lower_expr(ctx, left, env, fuel.cloned());
+                    guards.push(BoogieExpr::not(ll));
+                    collect_can_calls_walk(
+                        ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
+                    );
+                    guards.pop();
+                }
+                bayleaf_syntax::BinOp::And
+                | bayleaf_syntax::BinOp::Or
+                | bayleaf_syntax::BinOp::Implies => {}
+                _ => {
+                    collect_can_calls_walk(
+                        ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
+                    );
+                }
+            }
+        }
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cardinality(inner)
+        | TypedExprKind::Cast { expr: inner, .. }
+        | TypedExprKind::FieldRead {
+            receiver: inner, ..
+        } => {
+            collect_can_calls_walk(ctx, inner, env, fuel, self_id, self_scc, bound, guards, out);
+        }
+        _ => {}
+    }
+}
+
+fn expr_uses_any_local(
+    expr: &bayleaf_resolve::TypedExpr,
+    set: &HashSet<bayleaf_resolve::LocalId>,
+) -> bool {
+    use bayleaf_resolve::TypedExprKind;
+    if set.is_empty() {
+        return false;
+    }
+    match &expr.kind {
+        TypedExprKind::Local(id, _) => set.contains(id),
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cardinality(inner)
+        | TypedExprKind::Cast { expr: inner, .. }
+        | TypedExprKind::IsType { expr: inner, .. }
+        | TypedExprKind::FieldRead {
+            receiver: inner, ..
+        }
+        | TypedExprKind::TupleIndex {
+            receiver: inner, ..
+        }
+        | TypedExprKind::MultiSetFrom(inner) => expr_uses_any_local(inner, set),
+        TypedExprKind::Binary { left, right, .. } => {
+            expr_uses_any_local(left, set) || expr_uses_any_local(right, set)
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_uses_any_local(cond, set)
+                || expr_uses_any_local(then_branch, set)
+                || expr_uses_any_local(else_branch, set)
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs) => xs.iter().any(|x| expr_uses_any_local(x, set)),
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            receiver
+                .as_deref()
+                .is_some_and(|r| expr_uses_any_local(r, set))
+                || args.iter().any(|a| expr_uses_any_local(a, set))
+        }
+        TypedExprKind::DatatypeCtor { args, .. } | TypedExprKind::Apply { args, .. } => {
+            args.iter().any(|a| expr_uses_any_local(a, set))
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            rhs.iter().any(|r| expr_uses_any_local(r, set)) || expr_uses_any_local(body, set)
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            expr_uses_any_local(receiver, set)
+                || indices.iter().any(|i| expr_uses_any_local(i, set))
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            expr_uses_any_local(receiver, set)
+                || start
+                    .as_deref()
+                    .is_some_and(|x| expr_uses_any_local(x, set))
+                || end.as_deref().is_some_and(|x| expr_uses_any_local(x, set))
+        }
+        _ => false,
     }
 }
 

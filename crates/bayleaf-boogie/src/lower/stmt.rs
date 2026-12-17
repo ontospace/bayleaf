@@ -2925,6 +2925,21 @@ fn lower_while(
 
     // 2. Collect all variables modified along paths that can continue/loop back to the loop header.
     let modified_ids = body.map_or_else(BTreeSet::new, collect_loop_carried_modified);
+    let mono_vars = body.map_or_else(Vec::new, |stmts| {
+        collect_loop_monotonic_vars(stmts, &modified_ids, &pb.local_tys)
+    });
+    let mut mono_inits = Vec::new();
+    for (lid, is_inc) in mono_vars {
+        if let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned() {
+            let init_slot = pb.ctx.fresh_var("mono_init");
+            pb.locals.push((init_slot.clone(), BoogieSort::Int));
+            out.push(BoogieCmd::Assign(vec![(
+                init_slot.clone(),
+                BoogieExpr::var(&vname),
+            )]));
+            mono_inits.push((BoogieExpr::var(vname), BoogieExpr::var(init_slot), is_inc));
+        }
+    }
     let mut havoc_vars = Vec::new();
     let mut mod_constraints = Vec::new();
     for lid in modified_ids {
@@ -2998,14 +3013,25 @@ fn lower_while(
     for c in mod_constraints {
         out.push(BoogieCmd::Assume(c));
     }
+    for (var_e, init_e, is_inc) in mono_inits {
+        let op = if is_inc { BBinOp::Ge } else { BBinOp::Le };
+        out.push(BoogieCmd::Assume(BoogieExpr::bin(op, var_e, init_e)));
+    }
 
     // 3. Assume all invariants (and bounded initial-decreases invariant) at loop head.
+    let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
     for inv in invariants {
         out.push(BoogieCmd::Assume(lower_expr(
             pb.ctx,
             &inv.expr,
             &pb.env,
             fuel.clone(),
+        )));
+        out.push(BoogieCmd::Assume(lower_expr(
+            pb.ctx,
+            &inv.expr,
+            &pb.env,
+            one_step_fuel.clone(),
         )));
     }
     for (de, init_v) in &decr_inits {
@@ -3255,4 +3281,163 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
         TypedStmtKind::Label { stmt: inner, .. } => collect_modified_locals(inner, out),
         _ => {}
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonoKind {
+    Inc,
+    Dec,
+    NonMono,
+}
+
+fn combine_mono(cur: Option<MonoKind>, next: MonoKind) -> MonoKind {
+    match (cur, next) {
+        (None, n) => n,
+        (Some(MonoKind::NonMono), _) | (_, MonoKind::NonMono) => MonoKind::NonMono,
+        (Some(a), b) if a == b => a,
+        _ => MonoKind::NonMono,
+    }
+}
+
+fn is_nonneg_int_expr(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::IntLit(s) => !s.trim().starts_with('-'),
+        TypedExprKind::Cardinality(_) => true,
+        TypedExprKind::Binary {
+            op: bayleaf_syntax::BinOp::Add | bayleaf_syntax::BinOp::Mul,
+            left,
+            right,
+        } => is_nonneg_int_expr(left) && is_nonneg_int_expr(right),
+        _ => matches!(expr.ty.unwrap_subset_base(), Ty::Nat),
+    }
+}
+
+fn classify_local_update(target: LocalId, rhs: &TypedExpr) -> MonoKind {
+    let is_target = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == target);
+    if is_target(rhs) {
+        // Self-assignment `x := x` preserves both monotonicity directions cleanly; treat as NonMono
+        // only when combined inconsistently? Better: wait — no self-assign changes value, so ignore if
+        // paired, or only accept explicit `+ k` / `- k`? Let's treat `+ 0` via Binary below.
+        return MonoKind::NonMono;
+    }
+    if let TypedExprKind::Binary { op, left, right } = &rhs.kind {
+        match op {
+            bayleaf_syntax::BinOp::Add => {
+                if is_target(left) && is_nonneg_int_expr(right) {
+                    return MonoKind::Inc;
+                }
+                if is_target(right) && is_nonneg_int_expr(left) {
+                    return MonoKind::Inc;
+                }
+            }
+            bayleaf_syntax::BinOp::Sub if is_target(left) && is_nonneg_int_expr(right) => {
+                return MonoKind::Dec;
+            }
+            _ => {}
+        }
+    }
+    MonoKind::NonMono
+}
+
+fn scan_mono_stmts(stmts: &[TypedStmt], state: &mut HashMap<LocalId, Option<MonoKind>>) {
+    for stmt in stmts {
+        scan_mono_stmt(stmt, state);
+    }
+}
+
+fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind>>) {
+    match &stmt.kind {
+        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
+            scan_mono_stmts(xs, state);
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            if lhs.len() == rhs.len() {
+                for (l, r) in lhs.iter().zip(rhs.iter()) {
+                    if let TypedAssignLhs::Local(id, _, _, _) = l
+                        && let Some(entry) = state.get_mut(id)
+                    {
+                        let next = match r {
+                            TypedAssignRhs::Expr(e) => classify_local_update(*id, e),
+                            TypedAssignRhs::Havoc(_) => MonoKind::NonMono,
+                        };
+                        *entry = Some(combine_mono(*entry, next));
+                    }
+                }
+            } else {
+                for l in lhs {
+                    if let TypedAssignLhs::Local(id, _, _, _) = l
+                        && let Some(entry) = state.get_mut(id)
+                    {
+                        *entry = Some(MonoKind::NonMono);
+                    }
+                }
+            }
+        }
+        TypedStmtKind::AssignSuchThat { lhs, .. } => {
+            for l in lhs {
+                if let TypedAssignLhs::Local(id, _, _, _) = l
+                    && let Some(entry) = state.get_mut(id)
+                {
+                    *entry = Some(MonoKind::NonMono);
+                }
+            }
+        }
+        TypedStmtKind::MethodCall { outs, .. } => {
+            for o in outs {
+                if let TypedAssignLhs::Local(id, _, _, _) = o
+                    && let Some(entry) = state.get_mut(id)
+                {
+                    *entry = Some(MonoKind::NonMono);
+                }
+            }
+        }
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            scan_mono_stmts(then_branch, state);
+            if let Some(el) = else_branch {
+                scan_mono_stmt(el, state);
+            }
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (_, b, _) in cases {
+                scan_mono_stmts(b, state);
+            }
+        }
+        TypedStmtKind::While { body: Some(b), .. } => scan_mono_stmts(b, state),
+        TypedStmtKind::Label { stmt: inner, .. } => scan_mono_stmt(inner, state),
+        _ => {}
+    }
+}
+
+fn collect_loop_monotonic_vars(
+    stmts: &[TypedStmt],
+    modified: &BTreeSet<LocalId>,
+    local_tys: &HashMap<LocalId, Ty>,
+) -> Vec<(LocalId, bool)> {
+    let mut state: HashMap<LocalId, Option<MonoKind>> = modified
+        .iter()
+        .copied()
+        .filter(|id| {
+            local_tys
+                .get(id)
+                .is_some_and(|t| matches!(t.unwrap_subset_base(), Ty::Int | Ty::Nat))
+        })
+        .map(|id| (id, None))
+        .collect();
+    if state.is_empty() {
+        return Vec::new();
+    }
+    scan_mono_stmts(stmts, &mut state);
+    let mut res = Vec::new();
+    for id in modified {
+        match state.get(id).copied().flatten() {
+            Some(MonoKind::Inc) => res.push((*id, true)),
+            Some(MonoKind::Dec) => res.push((*id, false)),
+            _ => {}
+        }
+    }
+    res
 }

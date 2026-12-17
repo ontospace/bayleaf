@@ -428,8 +428,8 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(_)
-        | TypedExprKind::StringLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
@@ -933,7 +933,27 @@ fn select_trigger_groups(
     if bound.is_empty() || candidates.is_empty() {
         return Vec::new();
     }
-    let full: Vec<&(TypedExpr, HashSet<LocalId>)> = candidates
+    // Filter out outer expressions that strictly contain simpler non-arithmetic sub-candidates
+    // whose union covers the same bound variables (matching Dafny FilterMoreSpecificCandidates).
+    let general_candidates: Vec<(TypedExpr, HashSet<LocalId>)> = candidates
+        .iter()
+        .filter(|(t, vars)| {
+            let mut sub_cov = HashSet::new();
+            for (sub, sv) in candidates {
+                if expr_strictly_contains(t, sub) && !uses_arith_on_bound(sub, bound) {
+                    sub_cov.extend(sv.iter().copied());
+                }
+            }
+            !vars.iter().all(|v| sub_cov.contains(v))
+        })
+        .cloned()
+        .collect();
+    let cand_pool = if general_candidates.is_empty() {
+        candidates
+    } else {
+        &general_candidates
+    };
+    let full: Vec<&(TypedExpr, HashSet<LocalId>)> = cand_pool
         .iter()
         .filter(|(_, vars)| bound.iter().all(|b| vars.contains(b)))
         .collect();
@@ -981,16 +1001,16 @@ fn select_trigger_groups(
     }
 
     // Greedy set cover for multi-variable triggers, filtering out non-minimal outer wrappers.
-    let minimal_cands: Vec<&(TypedExpr, HashSet<LocalId>)> = candidates
+    let minimal_cands: Vec<&(TypedExpr, HashSet<LocalId>)> = cand_pool
         .iter()
         .filter(|(t, vars)| {
-            !candidates
+            !cand_pool
                 .iter()
                 .any(|(other, ov)| ov == vars && expr_strictly_contains(t, other))
         })
         .collect();
     let active = if minimal_cands.is_empty() {
-        candidates.iter().collect::<Vec<_>>()
+        cand_pool.iter().collect::<Vec<_>>()
     } else {
         minimal_cands
     };

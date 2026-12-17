@@ -1201,8 +1201,8 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
         TypedExprKind::BoolLit(b) => b.to_string(),
         TypedExprKind::IntLit(s) => format!("{s}_i128"),
         TypedExprKind::RealLit(s) => format!("DafnyReal({s}_f64)"),
-        TypedExprKind::CharLit(s) => format!("'{}'", escape_char_lit(s, true)),
-        TypedExprKind::StringLit(s) => {
+        TypedExprKind::CharLit(s, _) => format!("'{}'", escape_char_lit(s, true)),
+        TypedExprKind::StringLit(s, _) => {
             format!(
                 "\"{}\".chars().collect::<Vec<char>>()",
                 escape_string_lit(s, true)

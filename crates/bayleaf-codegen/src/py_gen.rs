@@ -834,8 +834,8 @@ fn py_expr(ctx: &mut PyCtx<'_>, expr: &TypedExpr) -> String {
     match &expr.kind {
         TypedExprKind::BoolLit(b) => if *b { "True" } else { "False" }.to_owned(),
         TypedExprKind::IntLit(s) | TypedExprKind::RealLit(s) => s.clone(),
-        TypedExprKind::CharLit(s) => format!("'{}'", escape_char_lit(s, false)),
-        TypedExprKind::StringLit(s) => format!("\"{}\"", escape_string_lit(s, false)),
+        TypedExprKind::CharLit(s, _) => format!("'{}'", escape_char_lit(s, false)),
+        TypedExprKind::StringLit(s, _) => format!("\"{}\"", escape_string_lit(s, false)),
         TypedExprKind::Local(id, name) => ctx.lookup_local(*id, name),
         TypedExprKind::ConstRef(id, _) => ctx.const_name(*id),
         TypedExprKind::This => "self".to_owned(),
