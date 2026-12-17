@@ -87,7 +87,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             }
         }
         TypedStmtKind::VarDecl {
-            init: Some(TypedVarInit::SuchThat(e)),
+            init: Some(TypedVarInit::SuchThat { predicate: e, .. }),
             ..
         }
         | TypedStmtKind::AssignSuchThat { predicate: e, .. }
@@ -195,7 +195,8 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => rewrite_expr_quantifiers(e),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => rewrite_expr_quantifiers(e),
         TypedExprKind::Binary { left, right, .. } => {
             rewrite_expr_quantifiers(left);
             rewrite_expr_quantifiers(right);
@@ -777,7 +778,8 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => contains_expr_key(e, needle_key, false),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => contains_expr_key(e, needle_key, false),
         TypedExprKind::Binary { left, right, .. } => {
             contains_expr_key(left, needle_key, false)
                 || contains_expr_key(right, needle_key, false)

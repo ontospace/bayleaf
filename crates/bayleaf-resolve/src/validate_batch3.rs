@@ -325,7 +325,9 @@ fn pre_finalize_check_stmt(
                             }
                         }
                     }
-                    TypedVarInit::SuchThat(pred) => {
+                    TypedVarInit::SuchThat {
+                        predicate: pred, ..
+                    } => {
                         pre_finalize_check_expr(unifier, pred, param_proxies, diags);
                     }
                 }
@@ -708,6 +710,7 @@ fn pre_finalize_check_expr(
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e)
         | TypedExprKind::Cardinality(e)
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::Cast { expr: e, .. }
@@ -1415,6 +1418,7 @@ fn collect_fn_calls_expr(
         TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::Allocated(inner)
         | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::Cardinality(inner)
@@ -1591,7 +1595,9 @@ fn collect_fn_calls_stmt(
                     }
                 }
             }
-            TypedVarInit::SuchThat(pred) => collect_fn_calls_expr(pred, calls, naked),
+            TypedVarInit::SuchThat {
+                predicate: pred, ..
+            } => collect_fn_calls_expr(pred, calls, naked),
         },
         TypedStmtKind::Assign { rhs, .. } => {
             for r in rhs {
@@ -2442,6 +2448,7 @@ fn check_hir_expr_misc(ctx: &ResolverCtx, expr: &TypedExpr, diags: &mut Vec<(Spa
         TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::Allocated(inner)
         | TypedExprKind::Cardinality(inner)
         | TypedExprKind::MultiSetFrom(inner)
         | TypedExprKind::RealFloor(inner)

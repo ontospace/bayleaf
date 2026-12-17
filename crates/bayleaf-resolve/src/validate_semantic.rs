@@ -1018,7 +1018,8 @@ fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
         | TypedExprKind::DatatypeDestructor { receiver: e, .. }
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => collect_expr_decl_refs(e, out),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => collect_expr_decl_refs(e, out),
         TypedExprKind::If {
             cond,
             then_branch,
@@ -2009,6 +2010,13 @@ fn check_expr_sem(
             };
             check_expr_sem(ctx, meta, inner_sc, ghosts, inner, diags);
         }
+        TypedExprKind::Allocated(inner) => {
+            let inner_sc = SemCtx {
+                in_ghost: true,
+                ..sc
+            };
+            check_expr_sem(ctx, meta, inner_sc, ghosts, inner, diags);
+        }
         TypedExprKind::Local(id, name) => {
             if !sc.in_ghost && ghosts.contains(id) {
                 diags.push((
@@ -2709,7 +2717,9 @@ fn check_stmt_sem(
                             diags,
                         );
                     }
-                    TypedVarInit::SuchThat(pred) => {
+                    TypedVarInit::SuchThat {
+                        predicate: pred, ..
+                    } => {
                         let is_assume = ctx.assume_such_that_spans.contains(&stmt.span);
                         let any_ghost = vars.iter().any(|v| v.is_ghost)
                             || (!is_assume && expr_references_ghost(ctx, meta, ghosts, pred));
@@ -3441,6 +3451,7 @@ fn expr_references_ghost(
         TypedExprKind::ConstRef(cid, _) => meta.ghost_consts.contains(cid),
         TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
+        | TypedExprKind::Allocated(_)
         | TypedExprKind::Unchanged { .. } => true,
         TypedExprKind::Quantifier {
             kind,
@@ -4599,6 +4610,7 @@ fn collect_such_that_eq_expr(expr: &TypedExpr, out: &mut HashSet<Span>) {
         TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::Allocated(inner)
         | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::Cardinality(inner)
@@ -4743,7 +4755,9 @@ fn collect_such_that_eq_stmts(stmts: &[TypedStmt], out: &mut HashSet<Span>) {
                 vars,
                 init: Some(init),
             } => match init {
-                TypedVarInit::SuchThat(pred) => {
+                TypedVarInit::SuchThat {
+                    predicate: pred, ..
+                } => {
                     let ids: Vec<LocalId> = vars.iter().map(|v| v.id).collect();
                     mark_witness_eq_conjuncts(&ids, pred, out);
                     collect_such_that_eq_expr(pred, out);

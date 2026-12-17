@@ -879,11 +879,24 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     for p in &f.params {
         let pvar = BoogieExpr::var(format!("v_{}", p.id.0));
         assume_var_and_alloc_constraints(ctx, uses_heap, &pvar, &p.ty, &ctx.cur_heap, &mut body);
-        if uses_heap
-            && is_twostate
-            && let Some(ac) = ctx.alloc_constraint(&pvar, &p.ty, &ctx.old_heap)
-        {
-            body.push(BoogieCmd::Assume(ac));
+        if uses_heap && is_twostate {
+            if !p.is_new {
+                if let Some(ac) = ctx.alloc_constraint(&pvar, &p.ty, &ctx.old_heap) {
+                    body.push(BoogieCmd::Assume(ac));
+                } else if !ctx.is_no_references_ty(&p.ty) {
+                    let old_h = ctx.old_heap.clone();
+                    let alloc_old =
+                        crate::lower::expr::lower_allocated_val(ctx, pvar.clone(), &p.ty, &old_h);
+                    body.push(BoogieCmd::Assume(alloc_old));
+                }
+            }
+            if !ctx.is_no_references_ty(&p.ty)
+                && ctx.alloc_constraint(&pvar, &p.ty, &ctx.cur_heap).is_none()
+            {
+                let cur_h = ctx.cur_heap.clone();
+                let alloc_cur = crate::lower::expr::lower_allocated_val(ctx, pvar, &p.ty, &cur_h);
+                body.push(BoogieCmd::Assume(alloc_cur));
+            }
         }
     }
     if uses_heap && !f.reads_star {
@@ -1309,7 +1322,8 @@ fn replace_exact_self_calls(
         | bayleaf_resolve::TypedExprKind::MapMember { receiver: e, .. }
         | bayleaf_resolve::TypedExprKind::RealFloor(e)
         | bayleaf_resolve::TypedExprKind::Old { expr: e, .. }
-        | bayleaf_resolve::TypedExprKind::Fresh { expr: e, .. } => {
+        | bayleaf_resolve::TypedExprKind::Fresh { expr: e, .. }
+        | bayleaf_resolve::TypedExprKind::Allocated(e) => {
             replace_exact_self_calls(e, fn_id, param_ids, rep_id);
         }
         bayleaf_resolve::TypedExprKind::Binary { left, right, .. } => {
@@ -1648,6 +1662,7 @@ fn collect_read_locals_expr(
         | TypedExprKind::MultiSetFrom(receiver)
         | TypedExprKind::Old { expr: receiver, .. }
         | TypedExprKind::Fresh { expr: receiver, .. }
+        | TypedExprKind::Allocated(receiver)
         | TypedExprKind::StmtExpr { expr: receiver, .. } => {
             collect_read_locals_expr(receiver, bound, out);
         }
@@ -1986,16 +2001,32 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     }
 
     let fuel = Some(default_fuel());
+    let is_twostate = matches!(m.kind, bayleaf_syntax::MethodKind::TwostateLemma);
     let mut pre_cmds = Vec::new();
     if uses_heap {
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-            "$IsGoodHeap",
-            vec![ctx.cur_heap.clone()],
-        )));
-        pre_cmds.push(BoogieCmd::Assign(vec![(
-            "$Heap_old".to_owned(),
-            ctx.cur_heap.clone(),
-        )]));
+        if is_twostate {
+            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$IsGoodHeap",
+                vec![ctx.old_heap.clone()],
+            )));
+            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$IsGoodHeap",
+                vec![ctx.cur_heap.clone()],
+            )));
+            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$HeapSucc",
+                vec![ctx.old_heap.clone(), ctx.cur_heap.clone()],
+            )));
+        } else {
+            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$IsGoodHeap",
+                vec![ctx.cur_heap.clone()],
+            )));
+            pre_cmds.push(BoogieCmd::Assign(vec![(
+                "$Heap_old".to_owned(),
+                ctx.cur_heap.clone(),
+            )]));
+        }
     }
     if let Some(tp) = &m.this_param {
         let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
@@ -2027,6 +2058,12 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 &ctx.cur_heap,
                 &mut pre_cmds,
             );
+            if uses_heap
+                && is_twostate
+                && let Some(ac) = ctx.alloc_constraint(&t_var, &tp.ty, &ctx.old_heap)
+            {
+                pre_cmds.push(BoogieCmd::Assume(ac));
+            }
         }
         if uses_heap
             && ctx.is_ref_ty(&tp.ty)
@@ -2048,6 +2085,25 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             &ctx.cur_heap,
             &mut pre_cmds,
         );
+        if uses_heap && is_twostate {
+            if !p.is_new {
+                if let Some(ac) = ctx.alloc_constraint(&pvar, &p.ty, &ctx.old_heap) {
+                    pre_cmds.push(BoogieCmd::Assume(ac));
+                } else if !ctx.is_no_references_ty(&p.ty) {
+                    let old_h = ctx.old_heap.clone();
+                    let alloc_old =
+                        crate::lower::expr::lower_allocated_val(ctx, pvar.clone(), &p.ty, &old_h);
+                    pre_cmds.push(BoogieCmd::Assume(alloc_old));
+                }
+            }
+            if !ctx.is_no_references_ty(&p.ty)
+                && ctx.alloc_constraint(&pvar, &p.ty, &ctx.cur_heap).is_none()
+            {
+                let cur_h = ctx.cur_heap.clone();
+                let alloc_cur = crate::lower::expr::lower_allocated_val(ctx, pvar, &p.ty, &cur_h);
+                pre_cmds.push(BoogieCmd::Assume(alloc_cur));
+            }
+        }
     }
     if ctx.opts.relax_definite_assignment {
         for (rname, rty) in &return_vars {
@@ -3179,30 +3235,35 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                         out.push(BoogieCmd::Assign(pairs));
                     }
                 }
-                Some(TypedVarInit::SuchThat(pred)) => {
+                Some(TypedVarInit::SuchThat {
+                    predicate: pred,
+                    has_assume,
+                }) => {
                     let excluded: HashSet<LocalId> = vars.iter().map(|v| v.id).collect();
-                    check_expr_defass(pb, pred, &excluded, out);
-                    let bvars: Vec<(String, BoogieSort)> = lhs_names
-                        .iter()
-                        .map(|(n, ty, _)| (n.clone(), pb.ctx.sort_of_ty(ty)))
-                        .collect();
                     let lp = lower_expr(pb.ctx, pred, &pb.env, fuel);
-                    let meta = pb.ctx.alloc_assert(
-                        sp,
-                        None,
-                        "cannot establish the existence of LHS values that satisfy the such-that predicate",
-                        "assertion violation",
-                    );
-                    out.push(BoogieCmd::Assert(
-                        meta,
-                        BoogieExpr::Quant {
-                            is_forall: false,
-                            vars: bvars,
-                            triggers: Vec::new(),
-                            weight: None,
-                            body: Box::new(lp.clone()),
-                        },
-                    ));
+                    if !*has_assume {
+                        check_expr_defass(pb, pred, &excluded, out);
+                        let bvars: Vec<(String, BoogieSort)> = lhs_names
+                            .iter()
+                            .map(|(n, ty, _)| (n.clone(), pb.ctx.sort_of_ty(ty)))
+                            .collect();
+                        let meta = pb.ctx.alloc_assert(
+                            sp,
+                            None,
+                            "cannot establish the existence of LHS values that satisfy the such-that predicate",
+                            "assertion violation",
+                        );
+                        out.push(BoogieCmd::Assert(
+                            meta,
+                            BoogieExpr::Quant {
+                                is_forall: false,
+                                vars: bvars,
+                                triggers: Vec::new(),
+                                weight: None,
+                                body: Box::new(lp.clone()),
+                            },
+                        ));
+                    }
                     out.push(BoogieCmd::Havoc(
                         lhs_names.iter().map(|(n, _, _)| n.clone()).collect(),
                     ));
@@ -3548,6 +3609,25 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                         );
                         out.push(BoogieCmd::Assert(meta, tc));
                     }
+                    if pb.ctx.heap_in_scope
+                        && matches!(callee.kind, bayleaf_syntax::MethodKind::TwostateLemma)
+                        && !pb.ctx.is_no_references_ty(&r.ty)
+                    {
+                        let old_h = pb.ctx.old_heap.clone();
+                        let old_alloc = crate::lower::expr::lower_allocated_val(
+                            pb.ctx,
+                            lr.clone(),
+                            &r.ty,
+                            &old_h,
+                        );
+                        let meta = pb.ctx.alloc_assert(
+                            r.span,
+                            None,
+                            "receiver could not be proved to be allocated in the two-state lemma's previous state",
+                            "well-formedness",
+                        );
+                        out.push(BoogieCmd::Assert(meta, old_alloc));
+                    }
                     let coerced = pb.ctx.coerce_to_expected_sort(lr, &r.ty, &tp.ty);
                     let this_tmp = pb.ctx.fresh_var("call_this");
                     let this_sort = pb.ctx.sort_of_ty(&tp.ty);
@@ -3574,6 +3654,30 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             for (idx, p) in callee.params.iter().enumerate() {
                 if let Some(a) = args.get(idx) {
                     let la = lower_expr(pb.ctx, a, &pb.env, fuel.clone());
+                    if pb.ctx.heap_in_scope
+                        && matches!(callee.kind, bayleaf_syntax::MethodKind::TwostateLemma)
+                        && !p.is_new
+                        && !pb.ctx.is_no_references_ty(&p.ty)
+                        && !pb.ctx.is_no_references_ty(&a.ty)
+                    {
+                        let old_h = pb.ctx.old_heap.clone();
+                        let old_alloc = crate::lower::expr::lower_allocated_val(
+                            pb.ctx,
+                            la.clone(),
+                            &a.ty,
+                            &old_h,
+                        );
+                        let meta = pb.ctx.alloc_assert(
+                            a.span,
+                            Some(p.span),
+                            format!(
+                                "argument for parameter '{}' could not be proved to be allocated in the two-state lemma's previous state",
+                                p.name
+                            ),
+                            "well-formedness",
+                        );
+                        out.push(BoogieCmd::Assert(meta, old_alloc));
+                    }
                     let coerced = pb.ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
                     if let Some(tc) = pb.ctx.type_constraint(&coerced, &p.ty) {
                         let meta = pb.ctx.alloc_assert(
@@ -4280,10 +4384,14 @@ fn lower_while(
     for lid in &modified_ids {
         if let Some(BoogieExpr::Var(vname)) = pb.env.get(lid).cloned() {
             havoc_vars.push(vname.clone());
-            if let Some(ty) = pb.local_tys.get(lid)
-                && let Some(tc) = pb.ctx.type_constraint(&BoogieExpr::var(&vname), ty)
-            {
-                mod_constraints.push(tc);
+            if let Some(ty) = pb.local_tys.get(lid) {
+                let ve = BoogieExpr::var(&vname);
+                if let Some(tc) = pb.ctx.type_constraint(&ve, ty) {
+                    mod_constraints.push(tc);
+                }
+                if let Some(rt) = pb.ctx.box_roundtrip_assumption(&ve, ty) {
+                    mod_constraints.push(rt);
+                }
             }
         }
         if let Some((dvar, _)) = pb.tracked_defass.get(lid).cloned() {

@@ -10,8 +10,9 @@ use crate::decl_resolve::{
     PendingUnits, has_attr, make_local_scope_for_callable, resolve_type_expr,
 };
 use crate::expr_resolve::{
-    conjoin_binder_ranges, fill_default_arg_slots, resolve_bound_vars, resolve_expr,
-    resolve_new_expr, resolve_pattern, try_extract_module_path,
+    conjoin_binder_ranges, fill_default_arg_slots, resolve_bound_vars,
+    resolve_bound_vars_with_domains, resolve_expr, resolve_new_expr, resolve_pattern,
+    try_extract_module_path,
 };
 use crate::hir::{
     ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
@@ -652,7 +653,11 @@ fn generalize_fn_signature_proxies(ctx: &mut ResolverCtx, fid: DefId) {
             name: name.clone(),
         };
         if ctx.unifier.unify(&Ty::Proxy(pid), &tp_ty) {
-            added_tps.push(TypeParamHir { id: tp_id, name });
+            added_tps.push(TypeParamHir {
+                id: tp_id,
+                name,
+                is_no_ref: false,
+            });
         }
     }
     if added_tps.is_empty() {
@@ -1030,6 +1035,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         ty,
                         is_ghost: *is_ghost,
                         is_assumption: false,
+                        is_new: false,
                         default: None,
                         span: bv.span,
                     });
@@ -1204,6 +1210,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     is_ghost: *is_ghost,
                     is_assumption: (idx == 0 && has_attr(attrs, "assumption"))
                         || has_attr(&bv.attrs, "assumption"),
+                    is_new: false,
                     default: None,
                     span: bv.span,
                 });
@@ -1218,7 +1225,10 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     if *has_assume {
                         ctx.assume_such_that_spans.insert(*span);
                     }
-                    TypedVarInit::SuchThat(resolve_expr(ctx, scope, pred, Some(&Ty::Bool)))
+                    TypedVarInit::SuchThat {
+                        predicate: resolve_expr(ctx, scope, pred, Some(&Ty::Bool)),
+                        has_assume: *has_assume,
+                    }
                 }
             });
             crate::expr_resolve::flush_deferred_in_bounds(ctx, in_start);
@@ -1724,6 +1734,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 ty: final_ty,
                 is_ghost: false,
                 is_assumption: false,
+                is_new: false,
                 default: None,
                 span: var.span,
             };
@@ -1896,8 +1907,9 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             ..
         } => {
             scope.push_frame();
-            let r_binders = resolve_bound_vars(ctx, scope, binders);
-            let r_range = conjoin_binder_ranges(ctx, scope, binders, range.as_ref(), *span);
+            let (r_binders, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, binders);
+            let r_range =
+                conjoin_binder_ranges(ctx, scope, binders, dom_preds, range.as_ref(), *span);
             let r_ensures: Vec<TypedExpr> = ensures
                 .iter()
                 .map(|(_, e)| resolve_expr(ctx, scope, e, Some(&Ty::Bool)))
@@ -2339,6 +2351,7 @@ fn resolve_is_failure_expr(
                         ty: Ty::Bool,
                         is_ghost: tmp.is_ghost,
                         is_assumption: false,
+                        is_new: false,
                         default: None,
                         span: tmp.span,
                     }],
@@ -2486,6 +2499,7 @@ fn resolve_extract_into_expr(
                         ty: ety.clone(),
                         is_ghost: tmp.is_ghost,
                         is_assumption: false,
+                        is_new: false,
                         default: None,
                         span: tmp.span,
                     }],
@@ -2536,6 +2550,7 @@ fn hoist_expr_to_local(
                 ty: ty.clone(),
                 is_ghost,
                 is_assumption: false,
+                is_new: false,
                 default: None,
                 span: sp,
             }],
@@ -2635,6 +2650,7 @@ fn build_bind_or_return_method_stmts(
         ty: tmp_ty.clone(),
         is_ghost,
         is_assumption: false,
+        is_new: false,
         default: None,
         span,
     };
@@ -2678,6 +2694,7 @@ fn build_bind_or_return_method_stmts(
                         ty: oty.clone(),
                         is_ghost,
                         is_assumption: false,
+                        is_new: false,
                         default: None,
                         span,
                     }],
@@ -2844,6 +2861,7 @@ fn build_bind_or_return_vardecl_expr_stmts(
         ty: tmp_ty.clone(),
         is_ghost,
         is_assumption: false,
+        is_new: false,
         default: None,
         span,
     };
@@ -2928,6 +2946,7 @@ fn build_bind_or_return_assign_expr_stmts(
         ty: tmp_ty.clone(),
         is_ghost,
         is_assumption: false,
+        is_new: false,
         default: None,
         span,
     };

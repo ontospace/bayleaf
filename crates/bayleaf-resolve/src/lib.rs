@@ -306,7 +306,8 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => finalize_expr_types(unifier, e),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => finalize_expr_types(unifier, e),
         TypedExprKind::Binary { left, right, .. } => {
             finalize_expr_types(unifier, left);
             finalize_expr_types(unifier, right);
@@ -608,7 +609,7 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
                         finalize_expr_types(unifier, e);
                     }
                 }
-            } else if let Some(TypedVarInit::SuchThat(e)) = init {
+            } else if let Some(TypedVarInit::SuchThat { predicate: e, .. }) = init {
                 finalize_expr_types(unifier, e);
             }
         }

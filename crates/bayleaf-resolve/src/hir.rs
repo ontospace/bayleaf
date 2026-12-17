@@ -14,6 +14,7 @@ pub struct ResolvedAttribute {
 pub struct TypeParamHir {
     pub id: u32,
     pub name: String,
+    pub is_no_ref: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct VarDeclHir {
     pub ty: Ty,
     pub is_ghost: bool,
     pub is_assumption: bool,
+    pub is_new: bool,
     pub default: Option<Box<TypedExpr>>,
     pub span: Span,
 }
@@ -148,6 +150,7 @@ pub struct OpaqueTypeHir {
     pub name: String,
     pub boogie_name: String,
     pub type_params: Vec<TypeParamHir>,
+    pub is_no_ref: bool,
     pub extends: Vec<Ty>,
     pub consts: Vec<DefId>,
     pub functions: Vec<DefId>,
@@ -436,6 +439,7 @@ pub enum TypedExprKind {
         at_label: Option<String>,
         expr: Box<TypedExpr>,
     },
+    Allocated(Box<TypedExpr>),
     StmtExpr {
         stmt: Box<TypedStmt>,
         expr: Box<TypedExpr>,
@@ -655,7 +659,10 @@ pub enum TypedStmtKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedVarInit {
     Assign(Vec<TypedAssignRhs>),
-    SuchThat(TypedExpr),
+    SuchThat {
+        predicate: TypedExpr,
+        has_assume: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

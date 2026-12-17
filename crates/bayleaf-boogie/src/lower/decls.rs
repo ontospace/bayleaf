@@ -317,6 +317,7 @@ impl<'a> ReachBuilder<'a> {
             | TypedExprKind::Unary { expr: e, .. }
             | TypedExprKind::Old { expr: e, .. }
             | TypedExprKind::Fresh { expr: e, .. }
+            | TypedExprKind::Allocated(e)
             | TypedExprKind::TupleIndex { receiver: e, .. } => self.visit_expr(e),
             TypedExprKind::MapMember {
                 receiver: e,
@@ -613,7 +614,9 @@ impl<'a> ReachBuilder<'a> {
                                 }
                             }
                         }
-                        TypedVarInit::SuchThat(pred) => self.visit_expr(pred),
+                        TypedVarInit::SuchThat {
+                            predicate: pred, ..
+                        } => self.visit_expr(pred),
                     }
                 }
             }
@@ -1120,6 +1123,7 @@ fn expr_uses_heap(
         | TypedExprKind::NewArray { .. }
         | TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
+        | TypedExprKind::Allocated(_)
         | TypedExprKind::Unchanged { .. } => true,
         TypedExprKind::ArrayLength { receiver, .. } => {
             expr_uses_heap(receiver, heap_funcs, heap_methods)
@@ -1339,7 +1343,9 @@ fn stmt_uses_heap(
                         TypedAssignRhs::Expr(e) => expr_uses_heap(e, heap_funcs, heap_methods),
                         TypedAssignRhs::Havoc(_) => false,
                     }),
-                    TypedVarInit::SuchThat(p) => expr_uses_heap(p, heap_funcs, heap_methods),
+                    TypedVarInit::SuchThat { predicate: p, .. } => {
+                        expr_uses_heap(p, heap_funcs, heap_methods)
+                    }
                 })
         }
         TypedStmtKind::Assign { lhs, rhs } => {
@@ -1539,7 +1545,8 @@ fn compute_heap_usage(prog: &ResolvedProgram) -> (HashSet<DefId>, HashSet<DefId>
             if heap_methods.contains(&m.id) {
                 continue;
             }
-            let uses = !m.reads.is_empty()
+            let uses = matches!(m.kind, bayleaf_syntax::MethodKind::TwostateLemma)
+                || !m.reads.is_empty()
                 || !m.modifies.is_empty()
                 || m.this_param.as_ref().is_some_and(|tp| ty_uses_heap(&tp.ty))
                 || m.params

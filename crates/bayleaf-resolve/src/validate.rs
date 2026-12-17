@@ -808,7 +808,8 @@ fn validate_expr(
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => {
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => {
             validate_expr(ctx, meta, bctx, e, diags);
         }
         TypedExprKind::Binary { left, right, .. } => {
@@ -1042,7 +1043,9 @@ fn validate_stmt(
                             }
                         }
                     }
-                    TypedVarInit::SuchThat(pred) => validate_expr(ctx, meta, bctx, pred, diags),
+                    TypedVarInit::SuchThat {
+                        predicate: pred, ..
+                    } => validate_expr(ctx, meta, bctx, pred, diags),
                 }
             }
         }

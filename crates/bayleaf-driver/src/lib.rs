@@ -3579,4 +3579,81 @@ method Dup() returns (r: R<int>) {
             "elephant :- detects duplicate parallel LHS",
         );
     }
+
+    #[test]
+    fn wave2c_hof_domain_and_collection_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+function Inc(x: int): int { x + 1 }
+method HofSeqAndHandle() {
+  var s := seq(3, Inc);
+  assert s[2] == 3;
+  assert Inc == Inc;
+}
+method QuantDomain(s: set<int>)
+  requires forall x <- s :: x > 0
+{
+  assert 0 !in s;
+}
+method LoopMapAndAssume(m: map<int, int>) {
+  assert |m.Items| == |m|;
+  var m2 := map k | k in {1, 2} :: k := k + 1;
+  assert m2[1] == 2;
+  var items := {1, 2};
+  while items != {} {
+    var x :| x in items;
+    items := items - {x};
+  }
+  var a: int :| assume a > 10;
+  assert a > 10;
+}
+",
+            "HOF handle, <- domain, loop box roundtrip, non-lambda seq, Map#Items card, map comp, :| assume",
+        );
+    }
+
+    #[test]
+    fn wave2c_fresh_corec_and_allocated_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+class Node {
+  ghost var Repr: set<object>
+  constructor() ensures Repr == {this} { Repr := {this}; }
+  method Expand() modifies this ensures fresh(Repr - old(Repr)) {
+    var n := new Node();
+    Repr := Repr + {n};
+  }
+}
+function FilterPos(s: set<int>): set<int> { set x | x in s && x > 0 }
+lemma InSetCompCheck(s: set<int>, y: int)
+  requires y in FilterPos(s)
+  ensures y > 0
+{ }
+codatatype Stream = SCons(head: int, tail: Stream)
+function ConstStream(x: int): Stream { SCons(x, ConstStream(x)) }
+trait PairConst<X> { const p: (int, X) }
+class IntPair extends PairConst<int> { constructor() { p := (1, 2); } }
+lemma CheckTraitConst(c: IntPair) ensures c.p == c.p { }
+twostate predicate NoRefOk<X(!new), Y>(x: X, new y: Y)
+  ensures old(allocated(x)) && allocated(y)
+{ true }
+",
+            "fresh set diff, InSetComp, guarded corecursion, generic trait const WF, allocated/(!new)/twostate new",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+class O { constructor() {} }
+twostate predicate NeedOld(o: O) ensures old(allocated(o)) { true }
+method BadCall() {
+  var o := new O();
+  assert NeedOld(o);
+}
+",
+            "twostate predicate rejects newly allocated argument for non-new parameter",
+        );
+    }
 }

@@ -2263,6 +2263,22 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
+    let items_card = BoogieExpr::app(
+        "Set#Card",
+        vec![BoogieExpr::app("Map#Items", vec![vm.clone()])],
+    );
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("m".to_owned(), BoogieSort::Map)],
+            vec![
+                vec![BoogieExpr::app("Map#Items", vec![vm.clone()])],
+                vec![items_card.clone()],
+            ],
+            None,
+            BoogieExpr::eq(items_card, card(vm.clone())),
+        ),
+        uses: uses.clone(),
+    });
     let empty = BoogieExpr::app("Map#Empty", Vec::new());
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::eq(dom(empty), BoogieExpr::app("Set#Empty", Vec::new())),

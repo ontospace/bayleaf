@@ -1656,6 +1656,7 @@ fn resolve_expr_inner(
                     ty,
                     is_ghost: eff_ghost,
                     is_assumption: false,
+                    is_new: false,
                     default: None,
                     span: bv.span,
                 });
@@ -1779,6 +1780,7 @@ fn resolve_expr_inner(
                     ty,
                     is_ghost: false,
                     is_assumption: false,
+                    is_new: false,
                     default: None,
                     span: p.span,
                 });
@@ -1867,9 +1869,9 @@ fn resolve_expr_inner(
             }
         }
         Expr::Allocated(inner, sp) => {
-            let _ = resolve_expr(ctx, scope, inner, None);
+            let r = resolve_expr(ctx, scope, inner, None);
             TypedExpr {
-                kind: TypedExprKind::BoolLit(true),
+                kind: TypedExprKind::Allocated(Box::new(r)),
                 ty: Ty::Bool,
                 span: *sp,
             }
@@ -4260,6 +4262,7 @@ fn resolve_call_target(
                     ty: p.ty.clone(),
                     is_ghost: false,
                     is_assumption: false,
+                    is_new: false,
                     default: p.default.clone(),
                     span: p.span,
                 })
@@ -5430,8 +5433,8 @@ fn resolve_comprehension(
     span: Span,
 ) -> TypedExpr {
     scope.push_frame();
-    let r_binders = resolve_bound_vars(ctx, scope, binders);
-    let r_range = conjoin_binder_ranges(ctx, scope, binders, range, span).map(Box::new);
+    let (r_binders, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, binders);
+    let r_range = conjoin_binder_ranges(ctx, scope, binders, dom_preds, range, span).map(Box::new);
     let r_term = term.map(|t| Box::new(resolve_expr(ctx, scope, t, None)));
     let r_map_val = map_val.map(|v| Box::new(resolve_expr(ctx, scope, v, None)));
     let r_triggers = resolve_attr_triggers(ctx, scope, attrs);
@@ -5503,8 +5506,8 @@ fn resolve_quantifier(
 ) -> TypedExpr {
     let in_start = ctx.deferred_in_bounds.len();
     scope.push_frame();
-    let r_binders = resolve_bound_vars(ctx, scope, binders);
-    let r_range = conjoin_binder_ranges(ctx, scope, binders, range, span).map(Box::new);
+    let (r_binders, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, binders);
+    let r_range = conjoin_binder_ranges(ctx, scope, binders, dom_preds, range, span).map(Box::new);
     let r_body = resolve_expr(ctx, scope, body, Some(&Ty::Bool));
     let r_triggers = resolve_attr_triggers(ctx, scope, attrs);
     scope.pop_frame();
@@ -5559,17 +5562,16 @@ pub fn conjoin_binder_ranges(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     binders: &[bayleaf_syntax::BoundVar],
+    domain_preds: Vec<TypedExpr>,
     range: Option<&Expr>,
     span: Span,
 ) -> Option<TypedExpr> {
-    let mut parts: Vec<TypedExpr> = binders
-        .iter()
-        .filter_map(|bv| {
-            bv.range
-                .as_ref()
-                .map(|r| resolve_expr(ctx, scope, r, Some(&Ty::Bool)))
-        })
-        .collect();
+    let mut parts = domain_preds;
+    for bv in binders {
+        if let Some(r) = &bv.range {
+            parts.push(resolve_expr(ctx, scope, r, Some(&Ty::Bool)));
+        }
+    }
     if let Some(r) = range {
         parts.push(resolve_expr(ctx, scope, r, Some(&Ty::Bool)));
     }
@@ -5589,18 +5591,22 @@ pub fn conjoin_binder_ranges(
     Some(combined)
 }
 
-pub fn resolve_bound_vars(
+pub fn resolve_bound_vars_with_domains(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     binders: &[bayleaf_syntax::BoundVar],
-) -> Vec<VarDeclHir> {
+) -> (Vec<VarDeclHir>, Vec<TypedExpr>) {
     let mut out = Vec::with_capacity(binders.len());
+    let mut dom_preds = Vec::new();
     for bv in binders {
         let id = ctx.alloc_local();
-        let dom_ty = bv.domain.as_ref().map(|d| {
-            let rd = resolve_expr(ctx, scope, d, None);
-            collection_elem_ty(ctx, &rd.ty)
-        });
+        let resolved_dom = bv
+            .domain
+            .as_ref()
+            .map(|d| resolve_expr(ctx, scope, d, None));
+        let dom_ty = resolved_dom
+            .as_ref()
+            .map(|rd| collection_elem_ty(ctx, &rd.ty));
         let ty = match &bv.ty {
             Some(te) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
             None => dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
@@ -5614,17 +5620,41 @@ pub fn resolve_bound_vars(
                 is_mutable: false,
             },
         );
+        if let Some(rd) = resolved_dom {
+            dom_preds.push(TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op: bayleaf_syntax::BinOp::In,
+                    left: Box::new(TypedExpr {
+                        kind: TypedExprKind::Local(id, bv.name.name.clone()),
+                        ty: ty.clone(),
+                        span: bv.span,
+                    }),
+                    right: Box::new(rd),
+                },
+                ty: Ty::Bool,
+                span: bv.span,
+            });
+        }
         out.push(VarDeclHir {
             id,
             name: bv.name.name.clone(),
             ty,
             is_ghost: true,
             is_assumption: false,
+            is_new: false,
             default: None,
             span: bv.span,
         });
     }
-    out
+    (out, dom_preds)
+}
+
+pub fn resolve_bound_vars(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    binders: &[bayleaf_syntax::BoundVar],
+) -> Vec<VarDeclHir> {
+    resolve_bound_vars_with_domains(ctx, scope, binders).0
 }
 
 fn resolve_attr_triggers(
@@ -5853,6 +5883,7 @@ pub fn resolve_pattern(
                 ty: exp,
                 is_ghost: pat_is_ghost,
                 is_assumption: false,
+                is_new: false,
                 default: None,
                 span: ident.span,
             })

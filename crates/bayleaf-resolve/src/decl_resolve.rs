@@ -420,6 +420,7 @@ fn build_type_params(
         out.push(TypeParamHir {
             id,
             name: p.name.name.clone(),
+            is_no_ref: p.characteristics.contains(&TypeCharacteristic::NoReference),
         });
     }
     (out, map)
@@ -810,6 +811,7 @@ fn register_iterator(
             ty: Ty::Bool,
             is_ghost: false,
             is_assumption: false,
+            is_new: false,
             default: None,
             span: it.span,
         }],
@@ -864,6 +866,9 @@ fn register_type_decl(
                 name: td.name.name.clone(),
                 boogie_name,
                 type_params: tp_hirs,
+                is_no_ref: td
+                    .characteristics
+                    .contains(&TypeCharacteristic::NoReference),
                 extends: Vec::new(),
                 consts: Vec::new(),
                 functions: Vec::new(),
@@ -934,6 +939,7 @@ fn register_type_decl(
                     ty: binder_ty.clone(),
                     is_ghost: false,
                     is_assumption: false,
+                    is_new: false,
                     default: None,
                     span: binder.span,
                 },
@@ -1597,6 +1603,7 @@ fn apply_refinement(
                     ty: child_base,
                     is_ghost: false,
                     is_assumption: false,
+                    is_new: false,
                     default: None,
                     span: b.span,
                 })
@@ -3536,6 +3543,7 @@ fn register_newtype(
         ty: init_base.clone(),
         is_ghost: false,
         is_assumption: false,
+        is_new: false,
         default: None,
         span: b.span,
     });
@@ -3988,6 +3996,7 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
         ty,
         is_ghost: false,
         is_assumption: false,
+        is_new: false,
         default: None,
         span,
     })
@@ -4252,6 +4261,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ty,
                 is_ghost: p.is_ghost,
                 is_assumption: false,
+                is_new: p.is_new,
                 default: None,
                 span: p.span,
             });
@@ -4278,6 +4288,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             ty: return_ty.clone(),
             is_ghost: false,
             is_assumption: false,
+            is_new: false,
             default: None,
             span: rn.span,
         });
@@ -4328,6 +4339,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ty,
                 is_ghost: p.is_ghost,
                 is_assumption: false,
+                is_new: p.is_new,
                 default: None,
                 span: p.span,
             });
@@ -4355,6 +4367,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ty,
                 is_ghost: r.is_ghost,
                 is_assumption: false,
+                is_new: false,
                 default: None,
                 span: r.span,
             });
@@ -4976,6 +4989,7 @@ fn fill_omitted_named_args(
             extra.push(TypeParamHir {
                 id,
                 name: tp.name.clone(),
+                is_no_ref: tp.is_no_ref,
             });
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -5360,6 +5374,7 @@ fn parse_array_type(
         imp.push(TypeParamHir {
             id: tp_id,
             name: tp_name.clone(),
+            is_no_ref: false,
         });
         Ty::TypeParam {
             id: tp_id,
@@ -5684,7 +5699,8 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => collect_func_calls(e, out),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => collect_func_calls(e, out),
         TypedExprKind::Binary { left, right, .. } => {
             collect_func_calls(left, out);
             collect_func_calls(right, out);

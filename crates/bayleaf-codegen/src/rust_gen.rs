@@ -965,7 +965,7 @@ fn emit_var_decl(ctx: &mut RustCtx<'_>, vars: &[VarDeclHir], init: Option<&Typed
                 }
             }
         }
-        Some(TypedVarInit::SuchThat(_)) | None => {
+        Some(TypedVarInit::SuchThat { .. }) | None => {
             for v in exec_vars {
                 let vname = ctx.local_name(v);
                 let vty = rust_ty(ctx, &v.ty);
@@ -1652,6 +1652,7 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
         | TypedExprKind::ArrowReads { .. }
         | TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
+        | TypedExprKind::Allocated(_)
         | TypedExprKind::Unchanged { .. }
         | TypedExprKind::MemLoc { .. }
         | TypedExprKind::Unreachable

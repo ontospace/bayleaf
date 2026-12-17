@@ -126,7 +126,8 @@ fn collect_rec_call_locals(
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => {
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => {
             collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals)
         }
         TypedExprKind::Binary { left, right, .. } => {
@@ -270,7 +271,8 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => collect_all_locals(e, out),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => collect_all_locals(e, out),
         TypedExprKind::Binary { left, right, .. } => {
             collect_all_locals(left, out);
             collect_all_locals(right, out);
@@ -332,6 +334,7 @@ fn build_induction_assumption(
         ty: param.ty.clone(),
         is_ghost: true,
         is_assumption: false,
+        is_new: false,
         default: None,
         span: sp,
     };
@@ -447,7 +450,8 @@ fn collect_rec_call_triggers(
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => {
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => {
             collect_rec_call_triggers(e, rec_fns, target, seen, out);
         }
         TypedExprKind::Binary { left, right, .. } => {
@@ -603,7 +607,8 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => {
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => {
             **e = subst_local(e, target, rep);
         }
         TypedExprKind::Binary { left, right, .. } => {

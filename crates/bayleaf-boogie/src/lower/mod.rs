@@ -19,6 +19,7 @@ use crate::prelude::{build_core_theory, preprocess_prelude};
 pub type LambdaCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>);
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct LowerCtx<'a> {
     pub prog: &'a RewrittenProgram,
     pub opts: &'a DafnyOptions,
@@ -43,7 +44,10 @@ pub struct LowerCtx<'a> {
     pub bv_widths: HashSet<u32>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
+    pub fn_handles: HashMap<(DefId, String, bool), String>,
     pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
+    pub seq_create_emitted: bool,
+    pub is_alloc_box_emitted: bool,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
@@ -54,6 +58,8 @@ pub struct LowerCtx<'a> {
     pub type_tags: HashMap<String, i64>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
+    pub no_ref_type_params: HashSet<u32>,
+    pub no_ref_opaques: HashSet<DefId>,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -76,6 +82,31 @@ impl<'a> LowerCtx<'a> {
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
+        let mut no_ref_type_params = HashSet::new();
+        for tp in prog
+            .program
+            .datatypes
+            .iter()
+            .flat_map(|d| &d.type_params)
+            .chain(prog.program.subsets.iter().flat_map(|s| &s.type_params))
+            .chain(prog.program.newtypes.iter().flat_map(|n| &n.type_params))
+            .chain(prog.program.opaques.iter().flat_map(|o| &o.type_params))
+            .chain(prog.program.classes.iter().flat_map(|c| &c.type_params))
+            .chain(prog.program.traits.iter().flat_map(|t| &t.type_params))
+            .chain(prog.program.functions.iter().flat_map(|f| &f.type_params))
+            .chain(prog.program.methods.iter().flat_map(|m| &m.type_params))
+        {
+            if tp.is_no_ref {
+                no_ref_type_params.insert(tp.id);
+            }
+        }
+        let no_ref_opaques = prog
+            .program
+            .opaques
+            .iter()
+            .filter(|o| o.is_no_ref)
+            .map(|o| o.id)
+            .collect();
 
         Self {
             prog,
@@ -101,7 +132,10 @@ impl<'a> LowerCtx<'a> {
             bv_widths: HashSet::new(),
             cur_reads_frames: None,
             lambda_handles: HashMap::new(),
+            fn_handles: HashMap::new(),
             seq_gen_handles: HashMap::new(),
+            seq_create_emitted: false,
+            is_alloc_box_emitted: false,
             instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
             lit_unroll_scc: None,
@@ -112,6 +146,8 @@ impl<'a> LowerCtx<'a> {
             type_tags: HashMap::new(),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
+            no_ref_type_params,
+            no_ref_opaques,
             next_assert_id: 0,
             next_tmp_id: 0,
         }
@@ -853,6 +889,119 @@ impl<'a> LowerCtx<'a> {
         if arity >= 2 {
             self.tuple_arities.insert(arity);
         }
+    }
+
+    #[must_use]
+    pub fn is_no_references_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Bool
+            | Ty::Int
+            | Ty::Nat
+            | Ty::Real
+            | Ty::Char
+            | Ty::Ordinal
+            | Ty::BitVec(_)
+            | Ty::Field
+            | Ty::Error => true,
+            Ty::Subset { base, .. }
+            | Ty::Newtype { base, .. }
+            | Ty::Seq(base)
+            | Ty::Set(base)
+            | Ty::ISet(base)
+            | Ty::MultiSet(base)
+            | Ty::Ghost(base) => self.is_no_references_ty(base),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                self.is_no_references_ty(k) && self.is_no_references_ty(v)
+            }
+            Ty::Tuple(elems) => elems.iter().all(|e| self.is_no_references_ty(e)),
+            Ty::TypeParam { id, .. } => self.active_type_param_tys.get(id).map_or_else(
+                || self.no_ref_type_params.contains(id),
+                |arg| self.is_no_references_ty(arg),
+            ),
+            Ty::Opaque { id, args, .. } => {
+                self.no_ref_opaques.contains(id) && args.iter().all(|a| self.is_no_references_ty(a))
+            }
+            Ty::Datatype { id, args, .. } => {
+                !self.alloc_datatypes.contains(id)
+                    && args.iter().all(|a| self.is_no_references_ty(a))
+            }
+            Ty::Object { .. }
+            | Ty::Class { .. }
+            | Ty::Array { .. }
+            | Ty::Trait { .. }
+            | Ty::Arrow { .. }
+            | Ty::Proxy(_) => false,
+        }
+    }
+
+    pub fn ensure_is_alloc_box_decl(&mut self) {
+        if self.is_alloc_box_emitted {
+            return;
+        }
+        self.is_alloc_box_emitted = true;
+        let fn_name = "$IsAllocBox".to_owned();
+        let uses = vec![fn_name.clone()];
+        self.decls.push(BoogieDecl::Function {
+            name: fn_name.clone(),
+            params: vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("bx".to_owned(), BoogieSort::Box),
+            ],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: uses.clone(),
+        });
+        let h = BoogieExpr::var("h");
+        let k = BoogieExpr::var("k");
+        let bx = BoogieExpr::var("bx");
+        let heap_succ = BoogieExpr::app("$HeapSucc", vec![h.clone(), k.clone()]);
+        let is_h = BoogieExpr::app(&fn_name, vec![h, bx.clone()]);
+        let is_k = BoogieExpr::app(&fn_name, vec![k, bx]);
+        self.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![
+                    ("h".to_owned(), BoogieSort::Heap),
+                    ("k".to_owned(), BoogieSort::Heap),
+                    ("bx".to_owned(), BoogieSort::Box),
+                ],
+                vec![vec![heap_succ.clone(), is_h.clone()]],
+                None,
+                BoogieExpr::implies(BoogieExpr::and(heap_succ, is_h), is_k),
+            ),
+            uses: uses.clone(),
+        });
+        let h2 = BoogieExpr::var("h");
+        let r = BoogieExpr::var("r");
+        let boxed_r = BoogieExpr::app("Box_Ref", vec![r.clone()]);
+        let alloc_r = BoogieExpr::or(
+            BoogieExpr::eq(r.clone(), BoogieExpr::var("null")),
+            BoogieExpr::app(
+                "Unbox_Bool",
+                vec![BoogieExpr::app(
+                    "read",
+                    vec![h2.clone(), r, BoogieExpr::var("alloc")],
+                )],
+            ),
+        );
+        self.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![
+                    ("h".to_owned(), BoogieSort::Heap),
+                    ("r".to_owned(), BoogieSort::Ref),
+                ],
+                vec![vec![BoogieExpr::app(
+                    &fn_name,
+                    vec![h2.clone(), boxed_r.clone()],
+                )]],
+                None,
+                BoogieExpr::bin(
+                    BBinOp::Equiv,
+                    BoogieExpr::app(&fn_name, vec![h2, boxed_r]),
+                    alloc_r,
+                ),
+            ),
+            uses,
+        });
     }
 }
 

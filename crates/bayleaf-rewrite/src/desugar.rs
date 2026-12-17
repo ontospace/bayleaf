@@ -21,6 +21,7 @@ impl DesugarCtx<'_> {
             ty,
             is_ghost: true,
             is_assumption: false,
+            is_new: false,
             default: None,
             span,
         }
@@ -105,7 +106,8 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => desugar_expr(ctx, e),
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => desugar_expr(ctx, e),
         TypedExprKind::Binary { left, right, .. } => {
             desugar_expr(ctx, left);
             desugar_expr(ctx, right);
@@ -477,7 +479,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     }
                 }
             }
-            Some(TypedVarInit::SuchThat(e)) => desugar_expr(ctx, e),
+            Some(TypedVarInit::SuchThat { predicate: e, .. }) => desugar_expr(ctx, e),
             None => {}
         },
         TypedStmtKind::Assign { rhs, .. } => {
