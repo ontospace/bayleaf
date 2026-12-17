@@ -1192,6 +1192,7 @@ fn decreases_rank_expr(e: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
 
 #[must_use]
 pub fn lower_decreases_pair_typed(
+    ctx: &LowerCtx<'_>,
     smaller: &BoogieExpr,
     smaller_ty: &Ty,
     larger: &BoogieExpr,
@@ -1209,13 +1210,25 @@ pub fn lower_decreases_pair_typed(
     {
         return BoogieExpr::bin(BBinOp::Lt, r_small, r_large);
     }
+    if matches!(smaller_ty.unwrap_newtype_and_subset_base(), Ty::BitVec(w) if *w > 0)
+        && matches!(larger_ty.unwrap_newtype_and_subset_base(), Ty::BitVec(w) if *w > 0)
+    {
+        return BoogieExpr::bin(
+            BBinOp::Lt,
+            BoogieExpr::BvToInt(Box::new(smaller.clone())),
+            BoogieExpr::BvToInt(Box::new(larger.clone())),
+        );
+    }
+    if ctx.sort_of_ty(smaller_ty) != ctx.sort_of_ty(larger_ty) {
+        return BoogieExpr::BoolLit(false);
+    }
     lower_decreases_pair(smaller, larger, larger_ty)
 }
 
 #[must_use]
 pub fn lower_decreases_pair(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> BoogieExpr {
     match ty.unwrap_newtype_and_subset_base() {
-        Ty::Int | Ty::Nat => BoogieExpr::and(
+        Ty::Int | Ty::Nat | Ty::Ordinal => BoogieExpr::and(
             BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), larger.clone()),
             BoogieExpr::bin(BBinOp::Lt, smaller.clone(), larger.clone()),
         ),
@@ -1234,10 +1247,19 @@ pub fn lower_decreases_pair(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) 
             BoogieExpr::app("Seq#Length", vec![smaller.clone()]),
             BoogieExpr::app("Seq#Length", vec![larger.clone()]),
         ),
-        Ty::Set(_) | Ty::ISet(_) => BoogieExpr::bin(
-            BBinOp::Lt,
-            BoogieExpr::app("Set#Card", vec![smaller.clone()]),
-            BoogieExpr::app("Set#Card", vec![larger.clone()]),
+        Ty::Set(_) | Ty::ISet(_) => BoogieExpr::and(
+            BoogieExpr::app("Set#Subset", vec![smaller.clone(), larger.clone()]),
+            BoogieExpr::not(BoogieExpr::app(
+                "Set#Equal",
+                vec![smaller.clone(), larger.clone()],
+            )),
+        ),
+        Ty::MultiSet(_) => BoogieExpr::and(
+            BoogieExpr::app("MultiSet#Subset", vec![smaller.clone(), larger.clone()]),
+            BoogieExpr::not(BoogieExpr::app(
+                "MultiSet#Equal",
+                vec![smaller.clone(), larger.clone()],
+            )),
         ),
         Ty::Map(_, _) => BoogieExpr::bin(
             BBinOp::Lt,
@@ -3726,12 +3748,15 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
             args,
             ..
         } => {
+            let was_co = ctx.in_codatatype_ctor;
+            ctx.in_codatatype_ctor = false;
             if let Some(r) = receiver {
                 wf_expr_inner(ctx, r, env, current_fn, fuel, out);
             }
             for a in args {
                 wf_expr_inner(ctx, a, env, current_fn, fuel, out);
             }
+            ctx.in_codatatype_ctor = was_co;
             if let Some(callee) = ctx.functions_by_id.get(func).copied() {
                 let mut call_args = Vec::new();
                 if ctx.heap_funcs.contains(func) {
@@ -3852,12 +3877,13 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                         }
                     }
                 }
-                let is_co = !callee.has_explicit_decreases
-                    && (matches!(
-                        callee.kind,
-                        bayleaf_syntax::FunctionKind::GreatestPredicate
-                            | bayleaf_syntax::FunctionKind::LeastPredicate
-                    ) || returns_codatatype(ctx, &callee.return_ty));
+                let is_co = (was_co && returns_codatatype(ctx, &callee.return_ty))
+                    || (!callee.has_explicit_decreases
+                        && (matches!(
+                            callee.kind,
+                            bayleaf_syntax::FunctionKind::GreatestPredicate
+                                | bayleaf_syntax::FunctionKind::LeastPredicate
+                        ) || returns_codatatype(ctx, &callee.return_ty)));
                 let caller_star = current_fn.is_some_and(|(cur_id, _, _)| {
                     ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
                         f.decreases
@@ -3874,26 +3900,21 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                             && callee.scc_id
                                 == ctx.functions_by_id.get(&cur_id).and_then(|f| f.scc_id)))
                 {
-                    if old_decs.is_empty() {
-                        out.push(WfItem::Assert(
-                            sp,
-                            "decreases expression might not decrease".to_owned(),
-                            BoogieExpr::BoolLit(false),
-                        ));
-                    } else {
-                        let (new_decs, new_tys) =
-                            crate::lower::stmt::eval_callee_decreases(ctx, callee, args, env);
-                        if new_decs.len() == old_decs.len() {
-                            let cond = crate::lower::stmt::build_lex_decreases(
-                                ctx, &new_decs, &new_tys, old_decs, dec_tys,
-                            );
-                            out.push(WfItem::Assert(
-                                sp,
-                                "decreases expression might not decrease".to_owned(),
-                                cond,
-                            ));
-                        }
-                    }
+                    let (new_decs, new_tys) = crate::lower::stmt::eval_callee_decreases(
+                        ctx,
+                        callee,
+                        receiver.as_deref(),
+                        args,
+                        env,
+                    );
+                    let cond = crate::lower::stmt::build_lex_decreases(
+                        ctx, &new_decs, &new_tys, old_decs, dec_tys,
+                    );
+                    out.push(WfItem::Assert(
+                        sp,
+                        "decreases expression might not decrease".to_owned(),
+                        cond,
+                    ));
                 }
                 if !callee.type_params.is_empty() && ty_contains_type_param(&callee.return_ty) {
                     let call_expr = lower_expr(ctx, expr, env, fuel.cloned());
@@ -4021,11 +4042,26 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                 wf_expr_inner(ctx, i, env, current_fn, fuel, out);
             }
         }
+        TypedExprKind::DatatypeCtor {
+            datatype, args: xs, ..
+        } => {
+            let is_co_ctor = ctx
+                .datatypes_by_id
+                .get(datatype)
+                .is_some_and(|d| d.is_codatatype);
+            let prev = ctx.in_codatatype_ctor;
+            if is_co_ctor {
+                ctx.in_codatatype_ctor = true;
+            }
+            for x in xs {
+                wf_expr_inner(ctx, x, env, current_fn, fuel, out);
+            }
+            ctx.in_codatatype_ctor = prev;
+        }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+        | TypedExprKind::MultiSetDisplay(xs) => {
             for x in xs {
                 wf_expr_inner(ctx, x, env, current_fn, fuel, out);
             }

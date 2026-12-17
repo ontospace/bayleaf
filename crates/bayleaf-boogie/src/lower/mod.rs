@@ -45,6 +45,7 @@ pub struct LowerCtx<'a> {
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
+    pub in_codatatype_ctor: bool,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -87,6 +88,7 @@ impl<'a> LowerCtx<'a> {
             instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
             lit_unroll_scc: None,
+            in_codatatype_ctor: false,
             next_assert_id: 0,
             next_tmp_id: 0,
         }

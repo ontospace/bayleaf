@@ -224,18 +224,87 @@ fn default_fuel() -> BoogieExpr {
     )
 }
 
+fn is_default_decreases_ty(ty: &Ty) -> bool {
+    matches!(
+        ty.unwrap_newtype_and_subset_base(),
+        Ty::Int
+            | Ty::Nat
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Ordinal
+            | Ty::Seq(_)
+            | Ty::Set(_)
+            | Ty::MultiSet(_)
+            | Ty::Map(_, _)
+            | Ty::Datatype { .. }
+    ) || matches!(ty.unwrap_newtype_and_subset_base(), Ty::BitVec(w) if *w > 0)
+}
+
+fn build_reads_frame_set<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    reads: &[TypedExpr],
+    reads_star: bool,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+) -> Option<BoogieExpr> {
+    if reads_star || reads.is_empty() {
+        return None;
+    }
+    let mut set_exprs = Vec::new();
+    let mut ref_exprs = Vec::new();
+    for r in reads {
+        let lr = lower_expr(ctx, r, env, None);
+        match r.ty.unwrap_newtype_and_subset_base() {
+            Ty::Set(_) | Ty::ISet(_) => set_exprs.push(lr),
+            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
+                ref_exprs.push(lr);
+            }
+            _ => return None,
+        }
+    }
+    let mut acc = set_exprs.first().map(|first| {
+        let mut s = first.clone();
+        for rest in set_exprs.iter().skip(1) {
+            s = BoogieExpr::app("Set#Union", vec![s, rest.clone()]);
+        }
+        s
+    });
+    for rf in ref_exprs {
+        let base = acc.unwrap_or_else(|| BoogieExpr::app("Set#Empty", Vec::new()));
+        acc = Some(BoogieExpr::app(
+            "Set#UnionOne",
+            vec![base, BoogieExpr::app("Box_Ref", vec![rf])],
+        ));
+    }
+    acc
+}
+
 #[must_use]
-pub fn default_decreases_for_params<S: BuildHasher>(
+pub fn default_decreases_for_member<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    reads: &[TypedExpr],
+    reads_star: bool,
+    this_param: Option<&bayleaf_resolve::VarDeclHir>,
     params: &[bayleaf_resolve::VarDeclHir],
     env: &HashMap<LocalId, BoogieExpr, S>,
 ) -> (Vec<BoogieExpr>, Vec<Ty>) {
     let mut exprs = Vec::new();
     let mut tys = Vec::new();
+    if let Some(reads_set) = build_reads_frame_set(ctx, reads, reads_star, env) {
+        exprs.push(reads_set);
+        tys.push(Ty::Set(Box::new(Ty::Object { nullable: true })));
+    }
+    if let Some(tp) = this_param
+        && is_default_decreases_ty(&tp.ty)
+    {
+        exprs.push(
+            env.get(&tp.id)
+                .cloned()
+                .unwrap_or_else(|| BoogieExpr::var(format!("v_{}", tp.id.0))),
+        );
+        tys.push(tp.ty.clone());
+    }
     for p in params {
-        if matches!(
-            p.ty.unwrap_subset_base(),
-            Ty::Int | Ty::Nat | Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::Datatype { .. }
-        ) {
+        if is_default_decreases_ty(&p.ty) {
             exprs.push(
                 env.get(&p.id)
                     .cloned()
@@ -251,16 +320,43 @@ pub fn default_decreases_for_params<S: BuildHasher>(
 pub fn eval_callee_decreases<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     callee: &FunctionHir,
+    receiver: Option<&TypedExpr>,
     args: &[TypedExpr],
     env: &HashMap<LocalId, BoogieExpr, S>,
 ) -> (Vec<BoogieExpr>, Vec<Ty>) {
+    let prev_this = ctx.cur_this.clone();
+    let prev_this_sort = ctx.cur_this_sort.clone();
+
+    let lowered_receiver = receiver.map(|r| (lower_expr(ctx, r, env, None), &r.ty));
+    let lowered_args: Vec<(BoogieExpr, &Ty)> = args
+        .iter()
+        .map(|a| (lower_expr(ctx, a, env, None), &a.ty))
+        .collect();
+
     let mut c_env = HashMap::new();
-    for (p, a) in callee.params.iter().zip(args.iter()) {
-        let la = lower_expr(ctx, a, env, None);
-        c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
+    if let Some(tp) = &callee.this_param {
+        if let Some((lr, r_ty)) = lowered_receiver {
+            let coerced = ctx.coerce_to_expected_sort(lr, r_ty, &tp.ty);
+            c_env.insert(tp.id, coerced.clone());
+            ctx.cur_this = Some(coerced);
+            ctx.cur_this_sort = Some(ctx.sort_of_ty(&tp.ty));
+        } else if let Some(t_e) = prev_this.clone() {
+            c_env.insert(tp.id, t_e);
+        }
     }
-    if callee.decreases.is_empty() {
-        default_decreases_for_params(&callee.params, &c_env)
+    for (p, (la, a_ty)) in callee.params.iter().zip(lowered_args) {
+        c_env.insert(p.id, ctx.coerce_to_expected_sort(la, a_ty, &p.ty));
+    }
+
+    let result = if callee.decreases.is_empty() {
+        default_decreases_for_member(
+            ctx,
+            &callee.reads,
+            callee.reads_star,
+            callee.this_param.as_ref(),
+            &callee.params,
+            &c_env,
+        )
     } else {
         let mut exprs = Vec::new();
         let mut tys = Vec::new();
@@ -271,7 +367,11 @@ pub fn eval_callee_decreases<S: BuildHasher + Clone>(
             }
         }
         (exprs, tys)
-    }
+    };
+
+    ctx.cur_this = prev_this;
+    ctx.cur_this_sort = prev_this_sort;
+    result
 }
 
 #[must_use]
@@ -282,14 +382,15 @@ pub fn build_lex_decreases(
     old_decs: &[BoogieExpr],
     old_tys: &[Ty],
 ) -> BoogieExpr {
-    if new_decs.is_empty() || new_decs.len() != old_decs.len() {
-        return BoogieExpr::BoolLit(true);
+    if new_decs.is_empty() {
+        return BoogieExpr::BoolLit(false);
     }
-    let mut acc = BoogieExpr::BoolLit(false);
-    for idx in (0..new_decs.len()).rev() {
+    let min_len = new_decs.len().min(old_decs.len());
+    let mut acc = BoogieExpr::BoolLit(new_decs.len() > old_decs.len());
+    for idx in (0..min_len).rev() {
         let n_ty = new_tys.get(idx).unwrap_or(&Ty::Int);
         let o_ty = old_tys.get(idx).unwrap_or(&Ty::Int);
-        let lt = lower_decreases_pair_typed(&new_decs[idx], n_ty, &old_decs[idx], o_ty);
+        let lt = lower_decreases_pair_typed(ctx, &new_decs[idx], n_ty, &old_decs[idx], o_ty);
         let eq = if ctx.sort_of_ty(n_ty) == ctx.sort_of_ty(o_ty) {
             BoogieExpr::eq(new_decs[idx].clone(), old_decs[idx].clone())
         } else {
@@ -395,7 +496,14 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
 
     // Determine effective decreases tuple for recursive calls
     let (dec_exprs, dec_tys): (Vec<BoogieExpr>, Vec<Ty>) = if f.decreases.is_empty() {
-        default_decreases_for_params(&f.params, &env)
+        default_decreases_for_member(
+            ctx,
+            &f.reads,
+            f.reads_star,
+            f.this_param.as_ref(),
+            &f.params,
+            &env,
+        )
     } else {
         let mut es = Vec::new();
         let mut ts = Vec::new();
@@ -1825,8 +1933,11 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 );
                 out.push(BoogieCmd::Assert(meta, cond));
             }
-            // If recursive call to self, check termination!
-            if callee.id == pb.method.id
+            // If recursive call to self or mutual SCC, check termination!
+            if (callee.id == pb.method.id
+                || (callee.is_recursive
+                    && callee.scc_id.is_some()
+                    && callee.scc_id == pb.method.scc_id))
                 && !pb
                     .method
                     .decreases
@@ -1838,8 +1949,19 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                         | bayleaf_syntax::MethodKind::LeastLemma
                 ) && callee.decreases.is_empty())
             {
+                let callee_this = pb.ctx.cur_this.clone();
+                let callee_this_sort = pb.ctx.cur_this_sort.clone();
+                pb.ctx.cur_this.clone_from(&prev_this);
+                pb.ctx.cur_this_sort.clone_from(&prev_this_sort);
                 let (old_decs, dec_tys) = if pb.method.decreases.is_empty() {
-                    default_decreases_for_params(&pb.method.params, &pb.env)
+                    default_decreases_for_member(
+                        pb.ctx,
+                        &[],
+                        true,
+                        pb.method.this_param.as_ref(),
+                        &pb.method.params,
+                        &pb.env,
+                    )
                 } else {
                     let mut es = Vec::new();
                     let mut ts = Vec::new();
@@ -1851,8 +1973,17 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     }
                     (es, ts)
                 };
+                pb.ctx.cur_this = callee_this;
+                pb.ctx.cur_this_sort = callee_this_sort;
                 let (new_decs, new_tys) = if callee.decreases.is_empty() {
-                    default_decreases_for_params(&callee.params, &c_env)
+                    default_decreases_for_member(
+                        pb.ctx,
+                        &[],
+                        true,
+                        callee.this_param.as_ref(),
+                        &callee.params,
+                        &c_env,
+                    )
                 } else {
                     let mut es = Vec::new();
                     let mut ts = Vec::new();
@@ -1870,13 +2001,8 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     "cannot prove termination; try supplying a decreases clause",
                     "termination violation",
                 );
-                if old_decs.is_empty() {
-                    out.push(BoogieCmd::Assert(meta, BoogieExpr::BoolLit(false)));
-                } else if new_decs.len() == old_decs.len() {
-                    let term =
-                        build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
-                    out.push(BoogieCmd::Assert(meta, term));
-                }
+                let term = build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
+                out.push(BoogieCmd::Assert(meta, term));
             }
             let this_uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
             let target_uses_heap = pb.ctx.heap_methods.contains(&callee.id);

@@ -1599,4 +1599,117 @@ lemma CheckAssumeFuel(x: int)
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::Success, "out={out}");
     }
+
+    #[test]
+    fn verifies_datatype_member_default_this_decreases() {
+        let src = r"
+datatype Nat = Zero | Succ(prev: Nat) {
+  function ToInt(): int {
+    if Zero? then 0 else 1 + prev.ToInt()
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_datatype_method_explicit_decreases_on_updated_receiver() {
+        let src = r"
+datatype Step = Step(clock: nat) {
+  method Run()
+    decreases clock
+  {
+    if clock > 0 {
+      this.(clock := clock - 1).Run();
+    }
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_class_predicate_reads_repr_subset_decreases() {
+        let src = r"
+class Node {
+  var next: Node?
+  ghost var Repr: set<object>
+
+  ghost predicate Valid()
+    reads this, Repr
+    ensures Valid() ==> this in Repr
+  {
+    this in Repr &&
+    (next != null ==>
+      next in Repr &&
+      next.Repr <= Repr &&
+      this !in next.Repr &&
+      next.Valid())
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_guarded_corecursion_with_explicit_decreases() {
+        let src = r"
+codatatype Stream<T> = Cons(head: T, tail: Stream<T>)
+
+function Next(s: Stream<int>, P: int -> bool): nat
+
+function Filter(s: Stream<int>, P: int -> bool): Stream<int>
+  decreases Next(s, P)
+{
+  if P(s.head) then
+    Cons(s.head, Filter(s.tail, P))
+  else if Next(s.tail, P) < Next(s, P) then
+    Filter(s.tail, P)
+  else
+    Cons(s.head, Filter(s.tail, P))
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_unequal_length_mutual_decreases_with_top_padding() {
+        let src = r"
+lemma M(x: nat)
+  decreases x
+{
+  if x > 0 {
+    MPrime(x - 1, 1);
+  }
+}
+
+lemma MPrime(x: nat, k: nat)
+  decreases x, k
+{
+  if k > 0 {
+    MPrime(x, k - 1);
+  } else if x > 0 {
+    M(x - 1);
+  }
+}
+
+ghost function EmptyReadsMutual(n: nat): int
+  reads {}
+{
+  if n == 0 then 0 else EmptyReadsHelper(n, 1)
+}
+
+ghost function EmptyReadsHelper(n: nat, k: nat): int
+  reads {}
+{
+  if k > 0 then EmptyReadsHelper(n, k - 1) else if n > 0 then EmptyReadsMutual(n - 1) else 0
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
 }
