@@ -326,8 +326,16 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
             }
             desugar_expr(ctx, body);
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             for r in requires {
+                desugar_expr(ctx, r);
+            }
+            for r in reads {
                 desugar_expr(ctx, r);
             }
             desugar_expr(ctx, body);

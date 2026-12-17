@@ -1361,7 +1361,7 @@ fn resolve_expr_inner(
             let rec = resolve_expr(ctx, scope, receiver, None);
             let rec_ty = ctx.unifier.resolve(&rec.ty);
             let base_slice = match rec_ty.unwrap_newtype_and_subset_base() {
-                Ty::Array { elem, .. } => Ty::Seq(elem.clone()),
+                Ty::Array { elem, .. } | Ty::Seq(elem) => Ty::Seq(elem.clone()),
                 _ => rec_ty,
             };
             let slice_ty = match expected.map(|t| ctx.unifier.resolve(t)) {
@@ -1786,9 +1786,33 @@ fn resolve_expr_inner(
             let prev_ghost = scope.in_ghost_or_spec;
             scope.in_ghost_or_spec = true;
             let mut reqs = Vec::new();
+            let mut reads = Vec::new();
+            let mut reads_star = false;
             for s in specs {
-                if let bayleaf_syntax::SpecClause::Requires { expr, .. } = s {
-                    reqs.push(resolve_expr(ctx, scope, expr, Some(&Ty::Bool)));
+                match s {
+                    bayleaf_syntax::SpecClause::Requires { expr, .. } => {
+                        reqs.push(resolve_expr(ctx, scope, expr, Some(&Ty::Bool)));
+                    }
+                    bayleaf_syntax::SpecClause::Reads { frames, .. } => {
+                        for fr in frames {
+                            match fr {
+                                bayleaf_syntax::FrameExpr::Expr(e) => {
+                                    reads.push(resolve_expr(ctx, scope, e, None));
+                                }
+                                bayleaf_syntax::FrameExpr::Star(_) => reads_star = true,
+                                bayleaf_syntax::FrameExpr::Backtick(id) => {
+                                    if let Some((this_ty, _)) = &scope.this_binding {
+                                        reads.push(TypedExpr {
+                                            kind: TypedExprKind::This,
+                                            ty: this_ty.clone(),
+                                            span: id.span,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             scope.in_ghost_or_spec = prev_ghost;
@@ -1803,6 +1827,8 @@ fn resolve_expr_inner(
                 kind: TypedExprKind::Lambda {
                     params: r_params,
                     requires: reqs,
+                    reads,
+                    reads_star,
                     body: Box::new(r_body),
                 },
                 ty: arrow_ty,
@@ -4603,8 +4629,15 @@ fn compound_mentions_any_local(kind: &TypedExprKind, ids: &HashSet<LocalId>) -> 
                 .is_some_and(|r| expr_mentions_any_local(r, ids))
                 || expr_mentions_any_local(body, ids)
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
-            slice_mentions_any_local(requires, ids) || expr_mentions_any_local(body, ids)
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
+            slice_mentions_any_local(requires, ids)
+                || slice_mentions_any_local(reads, ids)
+                || expr_mentions_any_local(body, ids)
         }
         _ => false,
     }
@@ -5306,6 +5339,30 @@ fn unify_bin_operands(ctx: &mut ResolverCtx, lhs: &Ty, rhs: &Ty) -> bool {
     }
 }
 
+fn widen_ref_nullable(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Class { id, name, args, .. } => Ty::Class {
+            id: *id,
+            name: name.clone(),
+            args: args.clone(),
+            nullable: true,
+        },
+        Ty::Trait { id, name, args, .. } => Ty::Trait {
+            id: *id,
+            name: name.clone(),
+            args: args.clone(),
+            nullable: true,
+        },
+        Ty::Array { dims, elem, .. } => Ty::Array {
+            dims: *dims,
+            elem: elem.clone(),
+            nullable: true,
+        },
+        Ty::Object { .. } => Ty::Object { nullable: true },
+        other => other.clone(),
+    }
+}
+
 fn resolve_display_elements(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -5317,7 +5374,19 @@ fn resolve_display_elements(
         .unwrap_or_else(|| ctx.unifier.fresh_proxy());
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
-        if exp_elem.is_some() || needs_expected_context(e) || is_numeric_lit_expr(e) {
+        if exp_elem.is_some() {
+            out.push(resolve_expr(ctx, scope, e, Some(&cur_elem)));
+        } else if matches!(e, Expr::Null(_)) {
+            let cur_res = ctx.unifier.resolve(&cur_elem);
+            if matches!(cur_res, Ty::Proxy(_) | Ty::Error) {
+                let re = resolve_expr(ctx, scope, e, None);
+                cur_elem = re.ty.clone();
+                out.push(re);
+            } else {
+                cur_elem = widen_ref_nullable(&cur_res);
+                out.push(resolve_expr(ctx, scope, e, Some(&cur_elem)));
+            }
+        } else if needs_expected_context(e) || is_numeric_lit_expr(e) {
             out.push(resolve_expr(ctx, scope, e, Some(&cur_elem)));
         } else {
             let re = resolve_expr(ctx, scope, e, None);

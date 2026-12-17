@@ -1,8 +1,8 @@
 use bayleaf_core::Span;
 
 use crate::ast::{
-    AssignRhs, BinOp, BlockStmt, BoundVar, CalcLine, Expr, ForDir, MatchCaseStmt, Pattern,
-    QuantKind, SpecClause, Stmt, VarInit,
+    AssignRhs, BinOp, BlockStmt, BoundVar, CalcLine, ExpectKind, Expr, ForDir, MatchCaseStmt,
+    Pattern, QuantKind, SpecClause, Stmt, VarInit,
 };
 use crate::parser::{Parser, is_ident_like};
 use crate::token::TokenKind;
@@ -303,6 +303,13 @@ impl Parser<'_> {
             } else if self.at(&TokenKind::KwExpect)
                 || (is_elephant && (self.at(&TokenKind::KwAssume) || self.at(&TokenKind::KwAssert)))
             {
+                let kind = if self.at(&TokenKind::KwAssert) {
+                    ExpectKind::Assert
+                } else if self.at(&TokenKind::KwAssume) {
+                    ExpectKind::Assume
+                } else {
+                    ExpectKind::Expect
+                };
                 let e_start = self.advance().span;
                 let attrs = self.parse_attributes();
                 let expr = self.parse_expr();
@@ -319,6 +326,7 @@ impl Parser<'_> {
                 let e_end = self.current().span;
                 rhs.push(AssignRhs::Expect {
                     attrs,
+                    kind,
                     expr,
                     msg,
                     by_block,

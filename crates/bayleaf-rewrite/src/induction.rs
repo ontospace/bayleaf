@@ -235,9 +235,17 @@ fn collect_rec_call_locals(
             }
             found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             let mut found = false;
             for r in requires {
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for r in reads {
                 found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
@@ -712,9 +720,14 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
         TypedExprKind::Lambda {
             params,
             requires,
+            reads,
             body,
+            ..
         } if params.iter().all(|p| p.id != target) => {
             for r in requires {
+                *r = subst_local(r, target, rep);
+            }
+            for r in reads {
                 *r = subst_local(r, target, rep);
             }
             **body = subst_local(body, target, rep);

@@ -482,12 +482,17 @@ impl<'a> ReachBuilder<'a> {
             TypedExprKind::Lambda {
                 params,
                 requires,
+                reads,
                 body,
+                ..
             } => {
                 for p in params {
                     self.visit_ty(&p.ty);
                 }
                 for r in requires {
+                    self.visit_expr(r);
+                }
+                for r in reads {
                     self.visit_expr(r);
                 }
                 self.visit_expr(body);
@@ -788,7 +793,7 @@ impl<'a> ReachBuilder<'a> {
                     self.visit_expr(v);
                 }
             }
-            TypedStmtKind::Reveal { targets } => {
+            TypedStmtKind::Reveal { targets, .. } => {
                 for id in targets {
                     self.enqueue_def(*id);
                 }
@@ -992,6 +997,7 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
         .extend(reachable.tuple_arities.iter().copied());
     ctx.bv_widths.extend(reachable.bv_widths.iter().copied());
     emit_opaque_sorts(ctx, &reachable);
+    emit_alloc_collection_helpers(ctx);
     emit_datatypes(ctx, &reachable);
     emit_subsets(ctx, &reachable);
     emit_newtypes(ctx, &reachable);
@@ -1274,10 +1280,18 @@ fn expr_uses_heap(
                     .flatten()
                     .any(|e| expr_uses_heap(e, heap_funcs, heap_methods))
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             requires
                 .iter()
                 .any(|r| expr_uses_heap(r, heap_funcs, heap_methods))
+                || reads
+                    .iter()
+                    .any(|r| expr_uses_heap(r, heap_funcs, heap_methods))
                 || expr_uses_heap(body, heap_funcs, heap_methods)
         }
         TypedExprKind::StmtExpr { stmt, expr } => {
@@ -1582,7 +1596,7 @@ fn emit_field_decls(
         );
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
         let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
-        if ctx.is_ref_ty(&fld.ty) {
+        if let Some(val_ac) = ctx.alloc_constraint(&unboxed, &fld.ty, &h) {
             let o_alloc = BoogieExpr::app(
                 "Unbox_Bool",
                 vec![BoogieExpr::Select(
@@ -1590,19 +1604,7 @@ fn emit_field_decls(
                     Box::new(BoogieExpr::var("alloc")),
                 )],
             );
-            let val_alloc = BoogieExpr::implies(
-                o_alloc,
-                BoogieExpr::or(
-                    BoogieExpr::eq(unboxed.clone(), BoogieExpr::var("null")),
-                    BoogieExpr::app(
-                        "Unbox_Bool",
-                        vec![BoogieExpr::Select(
-                            Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(unboxed))),
-                            Box::new(BoogieExpr::var("alloc")),
-                        )],
-                    ),
-                ),
-            );
+            let val_alloc = BoogieExpr::implies(o_alloc, val_ac);
             prop = Some(match prop {
                 None => val_alloc,
                 Some(prev) => BoogieExpr::and(prev, val_alloc),
@@ -1840,302 +1842,638 @@ fn emit_container_rank_axioms(
 }
 
 #[allow(clippy::too_many_lines)]
+fn emit_alloc_collection_helpers(ctx: &mut LowerCtx<'_>) {
+    emit_alloc_set_ref_helper(ctx);
+    emit_alloc_seq_ref_helper(ctx);
+}
+
+fn ref_is_alloc_expr(heap: &BoogieExpr, r: BoogieExpr) -> BoogieExpr {
+    BoogieExpr::or(
+        BoogieExpr::eq(r.clone(), BoogieExpr::var("null")),
+        BoogieExpr::app(
+            "Unbox_Bool",
+            vec![BoogieExpr::app(
+                "read",
+                vec![heap.clone(), r, BoogieExpr::var("alloc")],
+            )],
+        ),
+    )
+}
+
+fn emit_alloc_set_ref_helper(ctx: &mut LowerCtx<'_>) {
+    let h = BoogieExpr::var("h");
+    let k = BoogieExpr::var("k");
+    let s = BoogieExpr::var("s");
+    let bx = BoogieExpr::var("$bx");
+    let set_fn = "$Alloc#SetRef".to_owned();
+    let set_uses = vec![set_fn.clone()];
+    ctx.decls.push(BoogieDecl::Function {
+        name: set_fn.clone(),
+        params: vec![
+            ("h".to_owned(), BoogieSort::Heap),
+            ("s".to_owned(), BoogieSort::Set),
+        ],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: set_uses.clone(),
+    });
+    let set_alloc = BoogieExpr::app(&set_fn, vec![h.clone(), s.clone()]);
+    let set_mem = BoogieExpr::Select(Box::new(s.clone()), Box::new(bx.clone()));
+    let unboxed_bx = BoogieExpr::app("Unbox_Ref", vec![bx]);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("s".to_owned(), BoogieSort::Set),
+                ("$bx".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![set_alloc.clone(), set_mem.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(set_alloc.clone(), set_mem),
+                ref_is_alloc_expr(&h, unboxed_bx),
+            ),
+        ),
+        uses: set_uses.clone(),
+    });
+    let heap_succ = BoogieExpr::app("$HeapSucc", vec![h, k.clone()]);
+    let set_alloc_k = BoogieExpr::app(&set_fn, vec![k, s]);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("k".to_owned(), BoogieSort::Heap),
+                ("s".to_owned(), BoogieSort::Set),
+            ],
+            vec![vec![heap_succ.clone(), set_alloc.clone()]],
+            None,
+            BoogieExpr::implies(BoogieExpr::and(heap_succ, set_alloc), set_alloc_k),
+        ),
+        uses: set_uses,
+    });
+}
+
+fn emit_alloc_seq_ref_helper(ctx: &mut LowerCtx<'_>) {
+    let h = BoogieExpr::var("h");
+    let k = BoogieExpr::var("k");
+    let q = BoogieExpr::var("q");
+    let idx = BoogieExpr::var("$i");
+    let seq_fn = "$Alloc#SeqRef".to_owned();
+    let seq_uses = vec![seq_fn.clone()];
+    ctx.decls.push(BoogieDecl::Function {
+        name: seq_fn.clone(),
+        params: vec![
+            ("h".to_owned(), BoogieSort::Heap),
+            ("q".to_owned(), BoogieSort::Seq),
+        ],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: seq_uses.clone(),
+    });
+    let seq_alloc = BoogieExpr::app(&seq_fn, vec![h.clone(), q.clone()]);
+    let seq_elem = BoogieExpr::app("Seq#Index", vec![q.clone(), idx.clone()]);
+    let unboxed_elem = BoogieExpr::app("Unbox_Ref", vec![seq_elem.clone()]);
+    let in_bounds = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx.clone()),
+        BoogieExpr::bin(
+            BBinOp::Lt,
+            idx,
+            BoogieExpr::app("Seq#Length", vec![q.clone()]),
+        ),
+    );
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("q".to_owned(), BoogieSort::Seq),
+                ("$i".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![seq_alloc.clone(), seq_elem]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(seq_alloc.clone(), in_bounds),
+                ref_is_alloc_expr(&h, unboxed_elem),
+            ),
+        ),
+        uses: seq_uses.clone(),
+    });
+    let heap_succ = BoogieExpr::app("$HeapSucc", vec![h, k.clone()]);
+    let seq_alloc_k = BoogieExpr::app(&seq_fn, vec![k, q]);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("k".to_owned(), BoogieSort::Heap),
+                ("q".to_owned(), BoogieSort::Seq),
+            ],
+            vec![vec![heap_succ.clone(), seq_alloc.clone()]],
+            None,
+            BoogieExpr::implies(BoogieExpr::and(heap_succ, seq_alloc), seq_alloc_k),
+        ),
+        uses: seq_uses,
+    });
+}
+
 fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
+    ctx.alloc_datatypes = compute_alloc_datatypes(ctx, reachable);
     let instantiated_specs = seed_instantiated_datatypes(ctx, reachable);
     let datatypes: Vec<DatatypeHir> = ctx.prog.program.datatypes.clone();
     for dt in datatypes {
         if !reachable.datatypes.contains(&dt.id) {
             continue;
         }
-        let is_name = format!("$Is_{}", dt.boogie_name);
-        let dt_uses = vec![dt.boogie_name.clone(), is_name.clone()];
-        ctx.decls.push(BoogieDecl::Function {
-            name: is_name.clone(),
-            params: vec![("d".to_owned(), BoogieSort::Datatype)],
-            ret: BoogieSort::Bool,
-            body: None,
-            uses: dt_uses.clone(),
-        });
+        let (is_name, dt_uses, ctor_names, disc_names, all_fields) = emit_datatype_decls(ctx, &dt);
+        for (c_idx, ctor) in dt.ctors.iter().enumerate() {
+            emit_datatype_ctor_axioms(
+                ctx,
+                &dt,
+                c_idx,
+                ctor,
+                &ctor_names[c_idx],
+                &disc_names,
+                &is_name,
+                &dt_uses,
+            );
+        }
+        emit_datatype_exhaustiveness_axioms(ctx, &dt, &is_name, &dt_uses, &ctor_names, &disc_names);
+        if ctx.alloc_datatypes.contains(&dt.id) {
+            emit_datatype_alloc_axioms(ctx, &dt, &ctor_names, &disc_names, &all_fields);
+        }
+    }
+    emit_instantiated_datatype_predicates(ctx, &instantiated_specs);
+}
 
-        let mut ctor_names = Vec::with_capacity(dt.ctors.len());
-        let mut disc_names = Vec::with_capacity(dt.ctors.len());
-        let mut all_fields: Vec<(String, BoogieSort)> = Vec::new();
-        let mut seen_fields = HashSet::new();
+#[allow(clippy::type_complexity)]
+fn emit_datatype_decls(
+    ctx: &mut LowerCtx<'_>,
+    dt: &DatatypeHir,
+) -> (
+    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<(String, BoogieSort)>,
+) {
+    let is_name = format!("$Is_{}", dt.boogie_name);
+    let dt_uses = vec![dt.boogie_name.clone(), is_name.clone()];
+    ctx.decls.push(BoogieDecl::Function {
+        name: is_name.clone(),
+        params: vec![("d".to_owned(), BoogieSort::Datatype)],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: dt_uses.clone(),
+    });
 
-        for ctor in &dt.ctors {
-            let c_fn = format!("{}.{}", dt.boogie_name, ctor.name);
-            let ctor_disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
-            ctor_names.push(c_fn.clone());
-            disc_names.push(ctor_disc.clone());
+    let mut ctor_names = Vec::with_capacity(dt.ctors.len());
+    let mut disc_names = Vec::with_capacity(dt.ctors.len());
+    let mut all_fields: Vec<(String, BoogieSort)> = Vec::new();
+    let mut seen_fields = HashSet::new();
 
-            let params: Vec<(String, BoogieSort)> = ctor
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let s = ctx.sort_of_ty(&p.ty);
-                    if seen_fields.insert(p.name.clone()) {
-                        all_fields.push((p.name.clone(), s.clone()));
-                    }
-                    (format!("a{i}"), s)
-                })
-                .collect();
+    for ctor in &dt.ctors {
+        let c_fn = format!("{}.{}", dt.boogie_name, ctor.name);
+        let ctor_disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
+        ctor_names.push(c_fn.clone());
+        disc_names.push(ctor_disc.clone());
 
-            let mut c_uses = dt_uses.clone();
-            c_uses.push(c_fn.clone());
-            c_uses.push(ctor_disc.clone());
+        let params: Vec<(String, BoogieSort)> = ctor
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let s = ctx.sort_of_ty(&p.ty);
+                if seen_fields.insert(p.name.clone()) {
+                    all_fields.push((p.name.clone(), s.clone()));
+                }
+                (format!("a{i}"), s)
+            })
+            .collect();
 
-            if ctor.params.is_empty() {
-                ctx.decls.push(BoogieDecl::Const {
-                    name: c_fn,
-                    sort: BoogieSort::Datatype,
-                    unique: false,
-                    uses: c_uses.clone(),
-                });
-            } else {
-                ctx.decls.push(BoogieDecl::Function {
-                    name: c_fn,
-                    params,
-                    ret: BoogieSort::Datatype,
-                    body: None,
-                    uses: c_uses.clone(),
-                });
-            }
+        let mut c_uses = dt_uses.clone();
+        c_uses.push(c_fn.clone());
+        c_uses.push(ctor_disc.clone());
 
+        if ctor.params.is_empty() {
+            ctx.decls.push(BoogieDecl::Const {
+                name: c_fn,
+                sort: BoogieSort::Datatype,
+                unique: false,
+                uses: c_uses.clone(),
+            });
+        } else {
             ctx.decls.push(BoogieDecl::Function {
-                name: ctor_disc,
-                params: vec![("d".to_owned(), BoogieSort::Datatype)],
-                ret: BoogieSort::Bool,
+                name: c_fn,
+                params,
+                ret: BoogieSort::Datatype,
                 body: None,
                 uses: c_uses.clone(),
             });
         }
 
-        // Destructors shared across constructors by field name
-        for (fname, fsort) in &all_fields {
-            let dest_fn = format!("{}.{}", dt.boogie_name, fname);
-            let mut f_uses = dt_uses.clone();
-            f_uses.push(dest_fn.clone());
-            ctx.decls.push(BoogieDecl::Function {
-                name: dest_fn,
-                params: vec![("d".to_owned(), BoogieSort::Datatype)],
-                ret: fsort.clone(),
-                body: None,
-                uses: f_uses,
-            });
+        ctx.decls.push(BoogieDecl::Function {
+            name: ctor_disc,
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: c_uses,
+        });
+    }
+
+    for (fname, fsort) in &all_fields {
+        let dest_fn = format!("{}.{}", dt.boogie_name, fname);
+        let mut f_uses = dt_uses.clone();
+        f_uses.push(dest_fn.clone());
+        ctx.decls.push(BoogieDecl::Function {
+            name: dest_fn,
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: fsort.clone(),
+            body: None,
+            uses: f_uses,
+        });
+    }
+
+    (is_name, dt_uses, ctor_names, disc_names, all_fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_datatype_ctor_axioms(
+    ctx: &mut LowerCtx<'_>,
+    dt: &DatatypeHir,
+    c_idx: usize,
+    ctor: &bayleaf_resolve::hir::DatatypeCtorHir,
+    c_fn: &str,
+    disc_names: &[String],
+    is_name: &str,
+    dt_uses: &[String],
+) {
+    let disc_fn = &disc_names[c_idx];
+    let arg_vars: Vec<(String, BoogieSort)> = ctor
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("$a{i}"), ctx.sort_of_ty(&p.ty)))
+        .collect();
+    let arg_exprs: Vec<BoogieExpr> = arg_vars.iter().map(|(n, _)| BoogieExpr::var(n)).collect();
+    let ctor_term = if ctor.params.is_empty() {
+        BoogieExpr::var(c_fn)
+    } else {
+        BoogieExpr::app(c_fn, arg_exprs.clone())
+    };
+
+    let mut fact = BoogieExpr::app(disc_fn, vec![ctor_term.clone()]);
+    for (o_idx, o_disc) in disc_names.iter().enumerate() {
+        if o_idx != c_idx {
+            fact = BoogieExpr::and(
+                fact,
+                BoogieExpr::not(BoogieExpr::app(o_disc, vec![ctor_term.clone()])),
+            );
         }
+    }
+    for (f_idx, field) in ctor.params.iter().enumerate() {
+        let dest_fn = format!("{}.{}", dt.boogie_name, field.name);
+        let proj = BoogieExpr::app(&dest_fn, vec![ctor_term.clone()]);
+        fact = BoogieExpr::and(fact, BoogieExpr::eq(proj, arg_exprs[f_idx].clone()));
+        let field_sort = ctx.sort_of_ty(&field.ty);
+        let rank_lt = if field_sort == BoogieSort::Datatype {
+            Some(BoogieExpr::app("DtRank", vec![arg_exprs[f_idx].clone()]))
+        } else if field_sort == BoogieSort::Seq {
+            Some(BoogieExpr::app("Seq#Rank", vec![arg_exprs[f_idx].clone()]))
+        } else if field_sort == BoogieSort::Box {
+            Some(BoogieExpr::app(
+                "DtRank",
+                vec![BoogieExpr::app("Unbox_Dt", vec![arg_exprs[f_idx].clone()])],
+            ))
+        } else {
+            None
+        };
+        if let Some(lhs_rank) = rank_lt {
+            fact = BoogieExpr::and(
+                fact,
+                BoogieExpr::bin(
+                    BBinOp::Lt,
+                    lhs_rank,
+                    BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
+                ),
+            );
+        }
+        emit_container_rank_axioms(
+            ctx,
+            &field.ty,
+            &arg_exprs[f_idx],
+            &arg_vars,
+            &ctor_term,
+            dt_uses,
+        );
+    }
 
-        // Constructor axioms: discriminator, $Is_DT, injectivity, DtRank
-        for (c_idx, ctor) in dt.ctors.iter().enumerate() {
-            let c_fn = &ctor_names[c_idx];
-            let disc_fn = &disc_names[c_idx];
-            let arg_vars: Vec<(String, BoogieSort)> = ctor
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (format!("$a{i}"), ctx.sort_of_ty(&p.ty)))
-                .collect();
-            let arg_exprs: Vec<BoogieExpr> =
-                arg_vars.iter().map(|(n, _)| BoogieExpr::var(n)).collect();
-            let ctor_term = if ctor.params.is_empty() {
-                BoogieExpr::var(c_fn)
-            } else {
-                BoogieExpr::app(c_fn, arg_exprs.clone())
-            };
+    emit_dt_ctor_is_and_lit(
+        ctx, ctor, c_fn, is_name, dt_uses, &arg_vars, &arg_exprs, &ctor_term, fact,
+    );
+}
 
-            let mut fact = BoogieExpr::app(disc_fn, vec![ctor_term.clone()]);
-            for (o_idx, o_disc) in disc_names.iter().enumerate() {
-                if o_idx != c_idx {
-                    fact = BoogieExpr::and(
-                        fact,
-                        BoogieExpr::not(BoogieExpr::app(o_disc, vec![ctor_term.clone()])),
-                    );
-                }
-            }
-            for (f_idx, field) in ctor.params.iter().enumerate() {
-                let dest_fn = format!("{}.{}", dt.boogie_name, field.name);
-                let proj = BoogieExpr::app(&dest_fn, vec![ctor_term.clone()]);
-                fact = BoogieExpr::and(fact, BoogieExpr::eq(proj, arg_exprs[f_idx].clone()));
-                if ctx.sort_of_ty(&field.ty) == BoogieSort::Datatype {
-                    fact = BoogieExpr::and(
-                        fact,
-                        BoogieExpr::bin(
-                            BBinOp::Lt,
-                            BoogieExpr::app("DtRank", vec![arg_exprs[f_idx].clone()]),
-                            BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
-                        ),
-                    );
-                } else if ctx.sort_of_ty(&field.ty) == BoogieSort::Seq {
-                    fact = BoogieExpr::and(
-                        fact,
-                        BoogieExpr::bin(
-                            BBinOp::Lt,
-                            BoogieExpr::app("Seq#Rank", vec![arg_exprs[f_idx].clone()]),
-                            BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
-                        ),
-                    );
-                } else if ctx.sort_of_ty(&field.ty) == BoogieSort::Box {
-                    fact = BoogieExpr::and(
-                        fact,
-                        BoogieExpr::bin(
-                            BBinOp::Lt,
-                            BoogieExpr::app(
-                                "DtRank",
-                                vec![BoogieExpr::app("Unbox_Dt", vec![arg_exprs[f_idx].clone()])],
-                            ),
-                            BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
-                        ),
-                    );
-                }
-                emit_container_rank_axioms(
-                    ctx,
-                    &field.ty,
-                    &arg_exprs[f_idx],
-                    &arg_vars,
-                    &ctor_term,
-                    &dt_uses,
+#[allow(clippy::too_many_arguments)]
+fn emit_dt_ctor_is_and_lit(
+    ctx: &mut LowerCtx<'_>,
+    ctor: &bayleaf_resolve::hir::DatatypeCtorHir,
+    c_fn: &str,
+    is_name: &str,
+    dt_uses: &[String],
+    arg_vars: &[(String, BoogieSort)],
+    arg_exprs: &[BoogieExpr],
+    ctor_term: &BoogieExpr,
+    fact: BoogieExpr,
+) {
+    let mut prem = BoogieExpr::BoolLit(true);
+    for (f_idx, field) in ctor.params.iter().enumerate() {
+        if let Some(c) = ctx.type_constraint(&arg_exprs[f_idx], &field.ty) {
+            prem = BoogieExpr::and(prem, c);
+        }
+    }
+    let is_term = BoogieExpr::app(is_name, vec![ctor_term.clone()]);
+
+    if arg_vars.is_empty() {
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: fact,
+            uses: dt_uses.to_vec(),
+        });
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: is_term,
+            uses: dt_uses.to_vec(),
+        });
+    } else {
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(arg_vars.to_vec(), vec![vec![ctor_term.clone()]], None, fact),
+            uses: dt_uses.to_vec(),
+        });
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                arg_vars.to_vec(),
+                vec![vec![ctor_term.clone()]],
+                None,
+                BoogieExpr::implies(prem, is_term),
+            ),
+            uses: dt_uses.to_vec(),
+        });
+        let lit_args: Vec<BoogieExpr> = ctor
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ctx.lit_wrap(arg_exprs[i].clone(), &p.ty))
+            .collect();
+        let lit_ctor = BoogieExpr::app("LitDt", vec![ctor_term.clone()]);
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                arg_vars.to_vec(),
+                vec![vec![lit_ctor.clone()]],
+                None,
+                BoogieExpr::eq(lit_ctor, BoogieExpr::app(c_fn, lit_args)),
+            ),
+            uses: dt_uses.to_vec(),
+        });
+    }
+}
+
+fn emit_datatype_exhaustiveness_axioms(
+    ctx: &mut LowerCtx<'_>,
+    dt: &DatatypeHir,
+    is_name: &str,
+    dt_uses: &[String],
+    ctor_names: &[String],
+    disc_names: &[String],
+) {
+    let d = BoogieExpr::var("d");
+    let mut disj = BoogieExpr::BoolLit(false);
+    for dn in disc_names {
+        disj = BoogieExpr::or(disj, BoogieExpr::app(dn, vec![d.clone()]));
+    }
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("d".to_owned(), BoogieSort::Datatype)],
+            vec![vec![BoogieExpr::app(is_name, vec![d.clone()])]],
+            None,
+            BoogieExpr::implies(BoogieExpr::app(is_name, vec![d]), disj),
+        ),
+        uses: dt_uses.to_vec(),
+    });
+
+    for (c_idx, ctor) in dt.ctors.iter().enumerate() {
+        let dvar = BoogieExpr::var("d");
+        let disc_expr = BoogieExpr::app(&disc_names[c_idx], vec![dvar.clone()]);
+        let mut eqs = BoogieExpr::BoolLit(true);
+        for (o_idx, o_disc) in disc_names.iter().enumerate() {
+            if o_idx != c_idx {
+                eqs = BoogieExpr::and(
+                    eqs,
+                    BoogieExpr::not(BoogieExpr::app(o_disc, vec![dvar.clone()])),
                 );
             }
-
-            // $Is_DT propagation
-            let mut prem = BoogieExpr::BoolLit(true);
-            for (f_idx, field) in ctor.params.iter().enumerate() {
-                if let Some(c) = ctx.type_constraint(&arg_exprs[f_idx], &field.ty) {
-                    prem = BoogieExpr::and(prem, c);
-                }
-            }
-            let is_term = BoogieExpr::app(&is_name, vec![ctor_term.clone()]);
-
-            if arg_vars.is_empty() {
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: fact,
-                    uses: dt_uses.clone(),
-                });
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: is_term,
-                    uses: dt_uses.clone(),
-                });
-            } else {
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: BoogieExpr::forall(
-                        arg_vars.clone(),
-                        vec![vec![ctor_term.clone()]],
-                        None,
-                        fact,
-                    ),
-                    uses: dt_uses.clone(),
-                });
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: BoogieExpr::forall(
-                        arg_vars.clone(),
-                        vec![vec![ctor_term.clone()]],
-                        None,
-                        BoogieExpr::implies(prem, is_term),
-                    ),
-                    uses: dt_uses.clone(),
-                });
-                // LitDt propagation through constructor
-                let lit_args: Vec<BoogieExpr> = ctor
-                    .params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| ctx.lit_wrap(arg_exprs[i].clone(), &p.ty))
-                    .collect();
-                let lit_ctor = BoogieExpr::app("LitDt", vec![ctor_term]);
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: BoogieExpr::forall(
-                        arg_vars,
-                        vec![vec![lit_ctor.clone()]],
-                        None,
-                        BoogieExpr::eq(lit_ctor, BoogieExpr::app(c_fn, lit_args)),
-                    ),
-                    uses: dt_uses.clone(),
-                });
-            }
         }
-
-        // Exhaustiveness + field constraints under $Is_DT(d)
-        let d = BoogieExpr::var("d");
-        let mut disj = BoogieExpr::BoolLit(false);
-        for dn in &disc_names {
-            disj = BoogieExpr::or(disj, BoogieExpr::app(dn, vec![d.clone()]));
-        }
+        let reconstructed = if ctor.params.is_empty() {
+            BoogieExpr::var(&ctor_names[c_idx])
+        } else {
+            let fields: Vec<BoogieExpr> = ctor
+                .params
+                .iter()
+                .map(|p| {
+                    BoogieExpr::app(format!("{}.{}", dt.boogie_name, p.name), vec![dvar.clone()])
+                })
+                .collect();
+            BoogieExpr::app(&ctor_names[c_idx], fields)
+        };
+        eqs = BoogieExpr::and(eqs, BoogieExpr::eq(dvar.clone(), reconstructed));
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(
                 vec![("d".to_owned(), BoogieSort::Datatype)],
-                vec![vec![BoogieExpr::app(&is_name, vec![d.clone()])]],
+                vec![vec![disc_expr.clone()]],
                 None,
-                BoogieExpr::implies(BoogieExpr::app(&is_name, vec![d]), disj),
+                BoogieExpr::implies(disc_expr, eqs),
             ),
-            uses: dt_uses.clone(),
+            uses: dt_uses.to_vec(),
         });
 
-        // Disjointness & reconstruction: if is#C(d), d == C(d.f0, ...)
-        for (c_idx, ctor) in dt.ctors.iter().enumerate() {
-            let dvar = BoogieExpr::var("d");
-            let disc_expr = BoogieExpr::app(&disc_names[c_idx], vec![dvar.clone()]);
-            let mut eqs = BoogieExpr::BoolLit(true);
-            for (o_idx, o_disc) in disc_names.iter().enumerate() {
-                if o_idx != c_idx {
-                    eqs = BoogieExpr::and(
-                        eqs,
-                        BoogieExpr::not(BoogieExpr::app(o_disc, vec![dvar.clone()])),
-                    );
-                }
-            }
-            let reconstructed = if ctor.params.is_empty() {
-                BoogieExpr::var(&ctor_names[c_idx])
-            } else {
-                let fields: Vec<BoogieExpr> = ctor
-                    .params
-                    .iter()
-                    .map(|p| {
-                        BoogieExpr::app(
-                            format!("{}.{}", dt.boogie_name, p.name),
-                            vec![dvar.clone()],
-                        )
-                    })
-                    .collect();
-                BoogieExpr::app(&ctor_names[c_idx], fields)
-            };
-            eqs = BoogieExpr::and(eqs, BoogieExpr::eq(dvar.clone(), reconstructed));
-            ctx.decls.push(BoogieDecl::Axiom {
-                expr: BoogieExpr::forall(
-                    vec![("d".to_owned(), BoogieSort::Datatype)],
-                    vec![vec![disc_expr.clone()]],
-                    None,
-                    BoogieExpr::implies(disc_expr, eqs),
-                ),
-                uses: dt_uses.clone(),
-            });
-
-            // Field type constraints when $Is_DT(d) && is#C(d)
-            for field in &ctor.params {
-                let f_expr = BoogieExpr::app(
-                    format!("{}.{}", dt.boogie_name, field.name),
-                    vec![dvar.clone()],
-                );
-                if let Some(fc) = ctx.type_constraint(&f_expr, &field.ty) {
-                    ctx.decls.push(BoogieDecl::Axiom {
-                        expr: BoogieExpr::forall(
-                            vec![("d".to_owned(), BoogieSort::Datatype)],
-                            vec![vec![f_expr]],
-                            None,
-                            BoogieExpr::implies(
-                                BoogieExpr::and(
-                                    BoogieExpr::app(&is_name, vec![dvar.clone()]),
-                                    BoogieExpr::app(&disc_names[c_idx], vec![dvar.clone()]),
-                                ),
-                                fc,
+        for field in &ctor.params {
+            let f_expr = BoogieExpr::app(
+                format!("{}.{}", dt.boogie_name, field.name),
+                vec![dvar.clone()],
+            );
+            if let Some(fc) = ctx.type_constraint(&f_expr, &field.ty) {
+                ctx.decls.push(BoogieDecl::Axiom {
+                    expr: BoogieExpr::forall(
+                        vec![("d".to_owned(), BoogieSort::Datatype)],
+                        vec![vec![f_expr]],
+                        None,
+                        BoogieExpr::implies(
+                            BoogieExpr::and(
+                                BoogieExpr::app(is_name, vec![dvar.clone()]),
+                                BoogieExpr::app(&disc_names[c_idx], vec![dvar.clone()]),
                             ),
+                            fc,
                         ),
-                        uses: dt_uses.clone(),
-                    });
-                }
+                    ),
+                    uses: dt_uses.to_vec(),
+                });
             }
         }
     }
-    emit_instantiated_datatype_predicates(ctx, &instantiated_specs);
+}
+
+fn ty_needs_alloc_tracking(ctx: &LowerCtx<'_>, ty: &Ty, alloc_dts: &HashSet<DefId>) -> bool {
+    if ctx.is_ref_ty(ty) {
+        return true;
+    }
+    match ty.unwrap_subset_base() {
+        Ty::Datatype { id, args, .. } => {
+            alloc_dts.contains(id)
+                || args
+                    .iter()
+                    .any(|a| ty_needs_alloc_tracking(ctx, a, alloc_dts))
+        }
+        Ty::Set(inner) | Ty::ISet(inner) | Ty::Seq(inner) => {
+            ty_needs_alloc_tracking(ctx, inner, alloc_dts)
+        }
+        Ty::Tuple(elems) => elems
+            .iter()
+            .any(|e| ty_needs_alloc_tracking(ctx, e, alloc_dts)),
+        _ => false,
+    }
+}
+
+fn compute_alloc_datatypes(ctx: &LowerCtx<'_>, reachable: &ReachableDefs) -> HashSet<DefId> {
+    let mut alloc_dts = HashSet::new();
+    loop {
+        let mut changed = false;
+        for dt in &ctx.prog.program.datatypes {
+            if !reachable.datatypes.contains(&dt.id) || alloc_dts.contains(&dt.id) {
+                continue;
+            }
+            let needs = dt.ctors.iter().any(|c| {
+                c.params
+                    .iter()
+                    .any(|p| ty_needs_alloc_tracking(ctx, &p.ty, &alloc_dts))
+            });
+            if needs {
+                alloc_dts.insert(dt.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    alloc_dts
+}
+
+fn emit_datatype_alloc_axioms(
+    ctx: &mut LowerCtx<'_>,
+    dt: &DatatypeHir,
+    ctor_names: &[String],
+    disc_names: &[String],
+    all_fields: &[(String, BoogieSort)],
+) {
+    let alloc_fn = format!("$Alloc#{}", dt.boogie_name);
+    let mut fn_uses = vec![dt.boogie_name.clone(), "Heap".to_owned(), alloc_fn.clone()];
+    fn_uses.dedup();
+    ctx.decls.push(BoogieDecl::Function {
+        name: alloc_fn.clone(),
+        params: vec![
+            ("h".to_owned(), BoogieSort::Heap),
+            ("d".to_owned(), BoogieSort::Datatype),
+        ],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: fn_uses,
+    });
+
+    let ax_uses = vec![alloc_fn.clone()];
+    let h = BoogieExpr::var("h");
+    let field_sorts: HashMap<&str, &BoogieSort> =
+        all_fields.iter().map(|(n, s)| (n.as_str(), s)).collect();
+
+    for (c_idx, ctor) in dt.ctors.iter().enumerate() {
+        let mut qvars = vec![("h".to_owned(), BoogieSort::Heap)];
+        let mut arg_exprs = Vec::with_capacity(ctor.params.len());
+        for (i, p) in ctor.params.iter().enumerate() {
+            let vname = format!("$a{i}");
+            qvars.push((vname.clone(), ctx.sort_of_ty(&p.ty)));
+            arg_exprs.push(BoogieExpr::var(vname));
+        }
+        let ctor_term = if ctor.params.is_empty() {
+            BoogieExpr::var(&ctor_names[c_idx])
+        } else {
+            BoogieExpr::app(&ctor_names[c_idx], arg_exprs.clone())
+        };
+        let app_alloc = BoogieExpr::app(&alloc_fn, vec![h.clone(), ctor_term]);
+        let mut field_allocs = Vec::new();
+        for (f_idx, field) in ctor.params.iter().enumerate() {
+            if let Some(ac) = ctx.alloc_constraint(&arg_exprs[f_idx], &field.ty, &h) {
+                field_allocs.push(ac);
+            }
+        }
+        let body = if field_allocs.is_empty() {
+            app_alloc.clone()
+        } else {
+            let prem = field_allocs
+                .into_iter()
+                .reduce(BoogieExpr::and)
+                .unwrap_or(BoogieExpr::BoolLit(true));
+            BoogieExpr::bin(BBinOp::Equiv, app_alloc.clone(), prem)
+        };
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(qvars, vec![vec![app_alloc]], None, body),
+            uses: ax_uses.clone(),
+        });
+
+        // Destructor unfolding axioms (multi-triggered on {$Alloc#dt(h, d), dt.field(d)})
+        let dvar = BoogieExpr::var("d");
+        let disc_term = BoogieExpr::app(&disc_names[c_idx], vec![dvar.clone()]);
+        let alloc_d = BoogieExpr::app(&alloc_fn, vec![h.clone(), dvar.clone()]);
+        for field in &ctor.params {
+            let expected_sort = ctx.sort_of_ty(&field.ty);
+            if field_sorts.get(field.name.as_str()).copied() != Some(&expected_sort) {
+                continue;
+            }
+            let f_expr = BoogieExpr::app(
+                format!("{}.{}", dt.boogie_name, field.name),
+                vec![dvar.clone()],
+            );
+            if let Some(fac) = ctx.alloc_constraint(&f_expr, &field.ty, &h) {
+                ctx.decls.push(BoogieDecl::Axiom {
+                    expr: BoogieExpr::forall(
+                        vec![
+                            ("h".to_owned(), BoogieSort::Heap),
+                            ("d".to_owned(), BoogieSort::Datatype),
+                        ],
+                        vec![vec![alloc_d.clone(), f_expr]],
+                        None,
+                        BoogieExpr::implies(
+                            BoogieExpr::and(alloc_d.clone(), disc_term.clone()),
+                            fac,
+                        ),
+                    ),
+                    uses: ax_uses.clone(),
+                });
+            }
+        }
+    }
+
+    // Heap monotonicity axiom
+    let k = BoogieExpr::var("k");
+    let d = BoogieExpr::var("d");
+    let heap_succ = BoogieExpr::app("$HeapSucc", vec![h.clone(), k.clone()]);
+    let alloc_h = BoogieExpr::app(&alloc_fn, vec![h, d.clone()]);
+    let alloc_k = BoogieExpr::app(&alloc_fn, vec![k, d]);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("k".to_owned(), BoogieSort::Heap),
+                ("d".to_owned(), BoogieSort::Datatype),
+            ],
+            vec![vec![heap_succ.clone(), alloc_h.clone()]],
+            None,
+            BoogieExpr::implies(BoogieExpr::and(heap_succ, alloc_h), alloc_k),
+        ),
+        uses: ax_uses,
+    });
 }
 
 fn ty_may_have_constraint(
@@ -2859,6 +3197,8 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             .flatten();
         let prev_this = ctx.cur_this.clone();
         let prev_this_sort = ctx.cur_this_sort.clone();
+        let prev_heap_in_scope = ctx.heap_in_scope;
+        ctx.heap_in_scope = false;
         if let Some(ref oty) = owner_ty {
             let this_sort = ctx.sort_of_ty(oty);
             ctx.cur_this = Some(BoogieExpr::var("this"));
@@ -2892,9 +3232,11 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 ctx.decls.push(BoogieDecl::Axiom { expr: eq, uses });
             }
             if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
+                let const_uses_heap = expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods);
+                ctx.heap_in_scope = const_uses_heap;
                 let mut wf_params = Vec::new();
                 let mut cmds = Vec::new();
-                if expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods) {
+                if const_uses_heap {
                     wf_params.push(("$Heap".to_owned(), BoogieSort::Heap));
                     cmds.push(BoogieCmd::Assume(BoogieExpr::app(
                         "$IsGoodHeap",
@@ -2938,6 +3280,7 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
         ctx.cur_this = prev_this;
         ctx.cur_this_sort = prev_this_sort;
+        ctx.heap_in_scope = prev_heap_in_scope;
     }
 }
 
@@ -2957,14 +3300,16 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let Some(tf_this) = &tf.this_param else {
         return;
     };
+    let tf_uses_heap = ctx.heap_funcs.contains(&tf.id);
+    let f_uses_heap = ctx.heap_funcs.contains(&f.id);
     if tf.params.len() != f.params.len()
         || tf.is_recursive != f.is_recursive
-        || ctx.heap_funcs.contains(&tf.id) != ctx.heap_funcs.contains(&f.id)
         || is_twostate_fn(tf) != is_twostate_fn(f)
     {
         return;
     }
 
+    let needs_heap = tf_uses_heap || f_uses_heap;
     let mut qvars = Vec::new();
     let mut tf_call_args = Vec::new();
     let mut f_call_args = Vec::new();
@@ -2978,10 +3323,14 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         tf_call_args.push(BoogieExpr::var("$Heap_old"));
         f_call_args.push(BoogieExpr::var("$Heap_old"));
     }
-    if ctx.heap_funcs.contains(&f.id) {
+    if needs_heap {
         qvars.push(("$Heap".to_owned(), BoogieSort::Heap));
-        tf_call_args.push(BoogieExpr::var("$Heap"));
-        f_call_args.push(BoogieExpr::var("$Heap"));
+        if tf_uses_heap {
+            tf_call_args.push(BoogieExpr::var("$Heap"));
+        }
+        if f_uses_heap {
+            f_call_args.push(BoogieExpr::var("$Heap"));
+        }
     }
     let this_v = format!("v_{}", this_f.id.0);
     qvars.push((this_v.clone(), ctx.sort_of_ty(&this_f.ty)));
@@ -3005,6 +3354,10 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         BoogieExpr::app("dtype", vec![BoogieExpr::var(this_v)]),
         BoogieExpr::int(i64::from(owner_id.0)),
     );
+    let mut uses = vec![tf.boogie_name.clone()];
+    if needs_heap {
+        uses.push("Heap".to_owned());
+    }
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             qvars,
@@ -3012,7 +3365,7 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             None,
             BoogieExpr::implies(dtype_guard, BoogieExpr::eq(tf_app, f_coerced)),
         ),
-        uses: vec![tf.boogie_name.clone()],
+        uses,
     });
 }
 
@@ -3113,6 +3466,8 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             .as_ref()
             .map(|tp| BoogieExpr::var(format!("v_{}", tp.id.0)));
         ctx.cur_this_sort = f.this_param.as_ref().map(|tp| ctx.sort_of_ty(&tp.ty));
+        let prev_heap_in_scope = ctx.heap_in_scope;
+        ctx.heap_in_scope = uses_heap;
         let mut req_conj = BoogieExpr::BoolLit(true);
         if let Some(tp) = &f.this_param
             && let Some(c) = ctx.type_constraint(&BoogieExpr::var(format!("v_{}", tp.id.0)), &tp.ty)
@@ -3362,6 +3717,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
         ctx.cur_this = None;
         ctx.cur_this_sort = None;
+        ctx.heap_in_scope = prev_heap_in_scope;
         emit_trait_dispatch_bridge(ctx, &f);
 
         // Well-formedness check procedure

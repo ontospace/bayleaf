@@ -2492,7 +2492,9 @@ fn check_expr_sem(
         TypedExprKind::Lambda {
             params,
             requires,
+            reads,
             body,
+            ..
         } => {
             let l_sc = SemCtx {
                 allow_fresh: false,
@@ -2507,6 +2509,9 @@ fn check_expr_sem(
                 in_ghost: true,
                 ..l_sc
             };
+            for r in reads {
+                check_expr_sem(ctx, meta, r_sc, ghosts, r, diags);
+            }
             for r in requires {
                 check_expr_sem(ctx, meta, r_sc, ghosts, r, diags);
             }
@@ -4690,8 +4695,16 @@ fn collect_such_that_eq_expr(expr: &TypedExpr, out: &mut HashSet<Span>) {
                 collect_such_that_eq_expr(v, out);
             }
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             for r in requires {
+                collect_such_that_eq_expr(r, out);
+            }
+            for r in reads {
                 collect_such_that_eq_expr(r, out);
             }
             collect_such_that_eq_expr(body, out);

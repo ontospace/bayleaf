@@ -420,6 +420,8 @@ pub enum TypedExprKind {
     Lambda {
         params: Vec<VarDeclHir>,
         requires: Vec<TypedExpr>,
+        reads: Vec<TypedExpr>,
+        reads_star: bool,
         body: Box<TypedExpr>,
     },
     Old {
@@ -613,6 +615,7 @@ pub enum TypedStmtKind {
     },
     Reveal {
         targets: Vec<DefId>,
+        labels: Vec<String>,
     },
     Calc {
         default_op: BinOp,

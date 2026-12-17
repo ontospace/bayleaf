@@ -48,6 +48,9 @@ pub struct LowerCtx<'a> {
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
     pub in_codatatype_ctor: bool,
+    pub heap_in_scope: bool,
+    pub in_ghost_wf: bool,
+    pub alloc_datatypes: HashSet<DefId>,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -100,6 +103,9 @@ impl<'a> LowerCtx<'a> {
             def_rec_scc: None,
             lit_unroll_scc: None,
             in_codatatype_ctor: false,
+            heap_in_scope: false,
+            in_ghost_wf: false,
+            alloc_datatypes: HashSet::new(),
             next_assert_id: 0,
             next_tmp_id: 0,
         }
@@ -622,6 +628,144 @@ impl<'a> LowerCtx<'a> {
             )),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn alloc_constraint(
+        &self,
+        expr: &BoogieExpr,
+        ty: &Ty,
+        heap: &BoogieExpr,
+    ) -> Option<BoogieExpr> {
+        self.alloc_constraint_at(expr, ty, heap, 0)
+    }
+
+    #[must_use]
+    pub fn binder_alloc_constraint(
+        &self,
+        expr: &BoogieExpr,
+        ty: &Ty,
+        heap: &BoogieExpr,
+    ) -> Option<BoogieExpr> {
+        if self.is_ref_ty(ty)
+            || matches!(
+                ty.unwrap_subset_base(),
+                Ty::Datatype { id, .. } if self.alloc_datatypes.contains(id)
+            )
+        {
+            self.alloc_constraint(expr, ty, heap)
+        } else {
+            None
+        }
+    }
+
+    fn alloc_constraint_at(
+        &self,
+        expr: &BoogieExpr,
+        ty: &Ty,
+        heap: &BoogieExpr,
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        if self.is_ref_ty(ty) {
+            return Some(BoogieExpr::or(
+                BoogieExpr::eq(expr.clone(), BoogieExpr::var("null")),
+                BoogieExpr::app(
+                    "Unbox_Bool",
+                    vec![BoogieExpr::app(
+                        "read",
+                        vec![heap.clone(), expr.clone(), BoogieExpr::var("alloc")],
+                    )],
+                ),
+            ));
+        }
+        if depth >= 4 {
+            return None;
+        }
+        match ty.unwrap_subset_base() {
+            Ty::Set(elem) | Ty::ISet(elem) => self
+                .is_ref_ty(elem)
+                .then(|| BoogieExpr::app("$Alloc#SetRef", vec![heap.clone(), expr.clone()])),
+            Ty::Seq(elem) => self
+                .is_ref_ty(elem)
+                .then(|| BoogieExpr::app("$Alloc#SeqRef", vec![heap.clone(), expr.clone()])),
+            Ty::Datatype { id, args, .. } => {
+                self.alloc_datatype_constraint(expr, *id, args, heap, depth)
+            }
+            Ty::Tuple(elems) if elems.len() >= 2 => {
+                let mut acc: Option<BoogieExpr> = None;
+                for (i, e_ty) in elems.iter().enumerate() {
+                    let proj = BoogieExpr::app(
+                        format!("_System.Tuple{}._{i}", elems.len()),
+                        vec![expr.clone()],
+                    );
+                    if let Some(ec) = self.alloc_constraint_at(
+                        &self.unbox_expr(proj, e_ty),
+                        e_ty,
+                        heap,
+                        depth + 1,
+                    ) {
+                        acc = Some(match acc {
+                            None => ec,
+                            Some(prev) => BoogieExpr::and(prev, ec),
+                        });
+                    }
+                }
+                acc
+            }
+            _ => None,
+        }
+    }
+
+    fn alloc_datatype_constraint(
+        &self,
+        expr: &BoogieExpr,
+        id: DefId,
+        args: &[Ty],
+        heap: &BoogieExpr,
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        let dt = self.datatypes_by_id.get(&id)?;
+        let mut acc = self.alloc_datatypes.contains(&id).then(|| {
+            BoogieExpr::app(
+                format!("$Alloc#{}", dt.boogie_name),
+                vec![heap.clone(), expr.clone()],
+            )
+        });
+        if !args.is_empty() && dt.type_params.len() == args.len() && !dt_is_self_recursive(dt) {
+            let mapping: Vec<(u32, Ty)> = dt
+                .type_params
+                .iter()
+                .zip(args.iter())
+                .map(|(tp, arg)| (tp.id, arg.clone()))
+                .collect();
+            for ctor in &dt.ctors {
+                let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
+                for field in &ctor.params {
+                    let inst_ty = field.ty.substitute_params(&mapping);
+                    if inst_ty == field.ty {
+                        continue;
+                    }
+                    if matches!(&inst_ty, Ty::Datatype { id: fid, .. } if *fid == id) {
+                        continue;
+                    }
+                    let proj = BoogieExpr::app(
+                        format!("{}.{}", dt.boogie_name, field.name),
+                        vec![expr.clone()],
+                    );
+                    let coerced = self.coerce_to_expected_sort(proj, &field.ty, &inst_ty);
+                    if let Some(fc) = self.alloc_constraint_at(&coerced, &inst_ty, heap, depth + 1)
+                    {
+                        let guarded =
+                            BoogieExpr::implies(BoogieExpr::app(&disc, vec![expr.clone()]), fc);
+                        acc = Some(match acc {
+                            None => guarded,
+                            Some(prev) => BoogieExpr::and(prev, guarded),
+                        });
+                    }
+                }
+            }
+        }
+        acc
     }
 
     #[must_use]

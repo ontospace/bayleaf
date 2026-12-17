@@ -392,8 +392,16 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
                 triggers.extend(select_trigger_groups(&bound, &cands));
             }
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             for r in requires {
+                rewrite_expr_quantifiers(r);
+            }
+            for r in reads {
                 rewrite_expr_quantifiers(r);
             }
             rewrite_expr_quantifiers(body);
@@ -567,11 +575,22 @@ fn collect_trigger_candidates(
                 collect_trigger_candidates(v, bound, out);
             }
         }
-        TypedExprKind::Let { rhs, body, .. } => {
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
             for r in rhs {
                 collect_trigger_candidates(r, bound, out);
             }
-            collect_trigger_candidates(body, bound, out);
+            let let_ids: HashSet<LocalId> = vars.iter().map(|v| v.id).collect();
+            let mut body_out = Vec::new();
+            collect_trigger_candidates(body, bound, &mut body_out);
+            for (cand, cvars) in body_out {
+                let mut used_let = HashSet::new();
+                collect_free_locals(&cand, &let_ids, &mut used_let);
+                if used_let.is_empty() {
+                    out.push((cand, cvars));
+                }
+            }
         }
         TypedExprKind::SeqComprehension { len, init } => {
             collect_trigger_candidates(len, bound, out);

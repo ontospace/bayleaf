@@ -129,6 +129,15 @@ fn mark_symbol_tags(sym: &str, syms: &mut HashSet<String>, tags: &mut HashSet<St
         tags.insert("Heap".to_owned());
     } else if sym == "$LZ" || sym == "$LS" || sym == "AsFuelBottom" {
         tags.insert("LayerType".to_owned());
+    } else if sym == "$Alloc#SetRef" {
+        tags.insert("Heap".to_owned());
+        tags.insert("Set".to_owned());
+    } else if sym == "$Alloc#SeqRef" {
+        tags.insert("Heap".to_owned());
+        tags.insert("Seq".to_owned());
+    } else if let Some(dt_name) = sym.strip_prefix("$Alloc#") {
+        tags.insert(dt_name.to_owned());
+        tags.insert("Heap".to_owned());
     } else if sym.starts_with("is#") {
         tags.insert(sym.strip_prefix("is#").unwrap_or(sym).to_owned());
     }

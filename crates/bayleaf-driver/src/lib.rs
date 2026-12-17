@@ -3019,6 +3019,20 @@ method M(d: D) {
         );
     }
 
+    fn assert_verify_err(extra_args: &[&str], src: &str, label: &str) {
+        let mut args = vec!["verify", "--no-cache"];
+        args.extend_from_slice(extra_args);
+        args.push("--stdin");
+        let opts = parse_cli_args(args).expect("parse verify args");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::VerificationError,
+            "{label}: out={}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
     #[test]
     fn wave1_smt_regressions_calls_and_ordinals() {
         assert_verify_ok(
@@ -3232,6 +3246,163 @@ lemma Test(c: C) {
 }
 ",
             "trait non-static const",
+        );
+    }
+
+    #[test]
+    fn wave2a_alloc_and_soundness_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+class A { predicate Valid() { true } }
+datatype B = B(a: A) {
+  predicate Valid() reads a { a.Valid() }
+}
+class C {
+  var a: A
+  predicate Valid() reads this, this`a { a.Valid() }
+  twostate predicate OldOk() reads this, a { old(a.Valid()) && a.Valid() }
+}
+method MakeB(a: A) returns (b: B)
+  requires a.Valid()
+  ensures b.Valid()
+{
+  b := B(a);
+}
+",
+            "datatype alloc + reads this`field + old reads clearing",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+datatype Status = Failure | Success {
+  function IsFailure(): bool { Failure? }
+  function PropagateFailure(): Status { this }
+}
+method Check(ok: bool) returns (r: Status)
+  ensures ok ==> !r.Failure?
+  ensures !ok ==> r.Failure?
+{
+  r := if ok then Success else Failure;
+}
+method GoodAssert() { :- assert Check(true); }
+method GoodAssume() { :- assume Check(false); assert false; }
+",
+            "elephant :- assert/assume valid",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+datatype Status = Failure | Success {
+  function IsFailure(): bool { Failure? }
+  function PropagateFailure(): Status { this }
+}
+method Check(ok: bool) returns (r: Status) { r := if ok then Success else Failure; }
+method BadAssert() { :- assert Check(false); }
+",
+            "elephant :- assert rejects failing check",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+function BadSeq(a: seq<int>): seq<int> { seq(|a|, i => a[i]) }
+",
+            "seq comprehension rejects unguarded lambda index",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+function GoodSeq(a: seq<int>): seq<int> { seq(|a|, i requires 0 <= i < |a| => a[i]) }
+",
+            "seq comprehension accepts guarded lambda index",
+        );
+    }
+
+    #[test]
+    fn wave2a_trait_const_and_type_regressions() {
+        assert_verify_err(
+            &[],
+            r"
+class C {
+  var x: int
+  method M() returns (f: () ~> int) modifies this {
+    x := 5;
+    f := () => 5 / x;
+  }
+}
+",
+            "lambda without reads clause rejects heap read",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+datatype G = G(v: nat)
+function q(): G { var v: nat :| true; G(v) }
+",
+            "compilable let-such-that rejects non-unique witness",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+lemma L(x: int) requires X: x == 1 { assert x == 1; }
+",
+            "labeled requires stays hidden until revealed",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+lemma L(x: int) requires X: x == 1 { reveal X; assert x == 1; }
+",
+            "labeled requires succeeds after reveal",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+method M() {
+  var a := new nat[3](_ => 0);
+  var b: array<int>;
+  b := a;
+}
+",
+            "invariant array element mismatch rejected",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+ghost predicate P(s: seq<int>)
+ghost predicate Q(s: seq<int>) ensures Q(s) ==> P(s)
+trait T extends object {
+  ghost function F(x: int): int
+    requires Q([x])
+    reads if P([x]) then {} else {this}
+}
+class C extends T {
+  const Repr: set<object>
+  ghost function F(x: int): int
+    requires P([x])
+    reads if Q([x]) then {} else {this}
+  {
+    |Repr|
+  }
+}
+abstract module A { newtype Pos = n: nat | n > 0 witness 1 }
+module B refines A { newtype Pos ... { method Print() { print this; } } }
+type SubSeq = s: seq<int> | |s| >= 0
+method SliceAndDisplay(c: C, s: SubSeq) {
+  var s2: seq<int> := s[..];
+  var xs: seq<C?> := [c, null];
+}
+",
+            "trait override + const field reads + refined newtype witness + slice + null display",
         );
     }
 }

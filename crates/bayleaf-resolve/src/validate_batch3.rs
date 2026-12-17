@@ -579,12 +579,17 @@ fn pre_finalize_check_expr(
         TypedExprKind::Lambda {
             params,
             requires,
+            reads,
             body,
+            ..
         } => {
             for p in params {
                 check_pre_finalize_ty(unifier, &p.ty, p.span, param_proxies, diags);
             }
             for r in requires {
+                pre_finalize_check_expr(unifier, r, param_proxies, diags);
+            }
+            for r in reads {
                 pre_finalize_check_expr(unifier, r, param_proxies, diags);
             }
             pre_finalize_check_expr(unifier, body, param_proxies, diags);
@@ -1450,8 +1455,16 @@ fn collect_fn_calls_expr(
             }
             collect_fn_calls_expr(body, calls, naked);
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             for r in requires {
+                collect_fn_calls_expr(r, calls, naked);
+            }
+            for r in reads {
                 collect_fn_calls_expr(r, calls, naked);
             }
             collect_fn_calls_expr(body, calls, naked);

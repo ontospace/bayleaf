@@ -545,6 +545,13 @@ pub enum VarInit {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectKind {
+    Expect,
+    Assert,
+    Assume,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssignRhs {
     Expr(Expr),
@@ -559,6 +566,7 @@ pub enum AssignRhs {
     },
     Expect {
         attrs: Vec<Attribute>,
+        kind: ExpectKind,
         expr: Expr,
         msg: Option<Expr>,
         by_block: Option<BlockStmt>,

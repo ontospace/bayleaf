@@ -457,12 +457,17 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         TypedExprKind::Lambda {
             params,
             requires,
+            reads,
             body,
+            ..
         } => {
             for p in params {
                 p.ty = default_proxy(&unifier.resolve(&p.ty));
             }
             for r in requires {
+                finalize_expr_types(unifier, r);
+            }
+            for r in reads {
                 finalize_expr_types(unifier, r);
             }
             finalize_expr_types(unifier, body);

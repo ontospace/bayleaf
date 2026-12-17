@@ -1028,9 +1028,9 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     });
                 }
                 if is_bind && let Some(rhs0_ty) = m_returns.first() {
-                    let expect_msg = match &rhs_list[0] {
-                        AssignRhs::Expect { msg, .. } => msg.as_ref(),
-                        _ => None,
+                    let (expect_kind, expect_msg) = match &rhs_list[0] {
+                        AssignRhs::Expect { kind, msg, .. } => (Some(*kind), msg.as_ref()),
+                        _ => (None, None),
                     };
                     if let Some(stmts) = build_bind_or_return_method_stmts(
                         ctx,
@@ -1041,7 +1041,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         &outs,
                         *is_ghost,
                         shift_void,
-                        matches!(rhs_list[0], AssignRhs::Expect { .. }),
+                        expect_kind,
                         expect_msg,
                         *span,
                     ) {
@@ -1226,9 +1226,9 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 )
                 && let Some(TypedVarInit::Assign(mut resolved_rhs_vec)) = r_init.clone()
                 && let Some(TypedAssignRhs::Expr(rhs0_expr)) = resolved_rhs_vec.first().cloned()
-                && let expect_msg = match first_rhs {
-                    AssignRhs::Expect { msg, .. } => msg.as_ref(),
-                    _ => None,
+                && let (expect_kind, expect_msg) = match first_rhs {
+                    AssignRhs::Expect { kind, msg, .. } => (Some(*kind), msg.as_ref()),
+                    _ => (None, None),
                 }
                 && let Some(stmts) = build_bind_or_return_vardecl_expr_stmts(
                     ctx,
@@ -1237,7 +1237,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     rhs0_expr,
                     &mut resolved_rhs_vec,
                     *is_ghost,
-                    matches!(first_rhs, AssignRhs::Expect { .. }),
+                    expect_kind,
                     expect_msg,
                     *span,
                 )
@@ -1327,9 +1327,9 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     }
                 }
                 if is_bind && let Some(rhs0_ty) = m_returns.first() {
-                    let expect_msg = match &rhs[0] {
-                        AssignRhs::Expect { msg, .. } => msg.as_ref(),
-                        _ => None,
+                    let (expect_kind, expect_msg) = match &rhs[0] {
+                        AssignRhs::Expect { kind, msg, .. } => (Some(*kind), msg.as_ref()),
+                        _ => (None, None),
                     };
                     if let Some(stmts) = build_bind_or_return_method_stmts(
                         ctx,
@@ -1340,7 +1340,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         &outs,
                         scope.in_ghost_or_spec,
                         shift_void,
-                        matches!(rhs[0], AssignRhs::Expect { .. }),
+                        expect_kind,
                         expect_msg,
                         *span,
                     ) {
@@ -1480,9 +1480,9 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     AssignRhs::BindOrReturn(_) | AssignRhs::Expect { .. }
                 )
                 && let Some(TypedAssignRhs::Expr(rhs0_expr)) = r_rhs.first().cloned()
-                && let expect_msg = match first_rhs {
-                    AssignRhs::Expect { msg, .. } => msg.as_ref(),
-                    _ => None,
+                && let (expect_kind, expect_msg) = match first_rhs {
+                    AssignRhs::Expect { kind, msg, .. } => (Some(*kind), msg.as_ref()),
+                    _ => (None, None),
                 }
                 && let Some(stmts) = build_bind_or_return_assign_expr_stmts(
                     ctx,
@@ -1491,7 +1491,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     rhs0_expr,
                     &mut r_rhs,
                     scope.in_ghost_or_spec,
-                    matches!(first_rhs, AssignRhs::Expect { .. }),
+                    expect_kind,
                     expect_msg,
                     *span,
                 )
@@ -1549,12 +1549,27 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             if let Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } = expr
                 && args.is_empty()
                 && let Some(reveal_expr) = strip_reveal_prefix_expr(callee)
-                && let RevealLookup::Def(id) = resolve_reveal_target(ctx, scope, &reveal_expr)
             {
-                return TypedStmt {
-                    kind: TypedStmtKind::Reveal { targets: vec![id] },
-                    span: *span,
-                };
+                if let RevealLookup::Def(id) = resolve_reveal_target(ctx, scope, &reveal_expr) {
+                    return TypedStmt {
+                        kind: TypedStmtKind::Reveal {
+                            targets: vec![id],
+                            labels: Vec::new(),
+                        },
+                        span: *span,
+                    };
+                }
+                if let Expr::Ident(id) = &reveal_expr
+                    && scope.assert_labels.contains(&id.name)
+                {
+                    return TypedStmt {
+                        kind: TypedStmtKind::Reveal {
+                            targets: Vec::new(),
+                            labels: vec![id.name.clone()],
+                        },
+                        span: *span,
+                    };
+                }
             }
             let re = resolve_expr(ctx, scope, expr, None);
             TypedStmt {
@@ -1810,6 +1825,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
         }
         Stmt::Reveal { targets, span } => {
             let mut ids = Vec::new();
+            let mut labels = Vec::new();
             for t in targets {
                 match resolve_reveal_target(ctx, scope, t) {
                     RevealLookup::Def(id) => ids.push(id),
@@ -1817,18 +1833,21 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         ctx.error(sp, "only functions and constants can be revealed");
                     }
                     RevealLookup::Missing => {
-                        if let Expr::Ident(id) = t
-                            && id.name != "*"
-                            && !scope.assert_labels.contains(&id.name)
-                            && !ctx.included_files.contains(&span.file)
-                        {
-                            ctx.error(id.span, format!("unresolved identifier: {}", id.name));
+                        if let Expr::Ident(id) = t {
+                            if scope.assert_labels.contains(&id.name) {
+                                labels.push(id.name.clone());
+                            } else if id.name != "*" && !ctx.included_files.contains(&span.file) {
+                                ctx.error(id.span, format!("unresolved identifier: {}", id.name));
+                            }
                         }
                     }
                 }
             }
             TypedStmt {
-                kind: TypedStmtKind::Reveal { targets: ids },
+                kind: TypedStmtKind::Reveal {
+                    targets: ids,
+                    labels,
+                },
                 span: *span,
             }
         }
@@ -2348,25 +2367,37 @@ fn append_bind_check_stmts(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     tmp: BindTmp<'_>,
-    is_expect: bool,
+    expect_kind: Option<bayleaf_syntax::ExpectKind>,
     expect_msg: Option<&Expr>,
     stmts: &mut Vec<TypedStmt>,
 ) {
     let fail_expr = resolve_is_failure_expr(ctx, scope, tmp, stmts);
-    if is_expect {
+    if let Some(kind) = expect_kind {
         let rm = expect_msg.map(|m| resolve_expr(ctx, scope, m, Some(&Ty::string())));
-        stmts.push(TypedStmt {
-            kind: TypedStmtKind::Expect {
-                expr: TypedExpr {
-                    kind: TypedExprKind::Unary {
-                        op: UnOp::Not,
-                        expr: Box::new(fail_expr),
-                    },
-                    ty: Ty::Bool,
-                    span: tmp.span,
-                },
+        let ok_expr = TypedExpr {
+            kind: TypedExprKind::Unary {
+                op: UnOp::Not,
+                expr: Box::new(fail_expr),
+            },
+            ty: Ty::Bool,
+            span: tmp.span,
+        };
+        let stmt_kind = match kind {
+            bayleaf_syntax::ExpectKind::Expect => TypedStmtKind::Expect {
+                expr: ok_expr,
                 msg: rm,
             },
+            bayleaf_syntax::ExpectKind::Assert => TypedStmtKind::Assert {
+                label: None,
+                expr: ok_expr,
+                by_block: None,
+                is_split_here: false,
+                is_focus: false,
+            },
+            bayleaf_syntax::ExpectKind::Assume => TypedStmtKind::Assume { expr: ok_expr },
+        };
+        stmts.push(TypedStmt {
+            kind: stmt_kind,
             span: tmp.span,
         });
         return;
@@ -2489,7 +2520,7 @@ fn build_bind_or_return_method_stmts(
     outs: &[TypedAssignLhs],
     is_ghost: bool,
     shift_void: bool,
-    is_expect: bool,
+    expect_kind: Option<bayleaf_syntax::ExpectKind>,
     expect_msg: Option<&Expr>,
     span: Span,
 ) -> Option<Vec<TypedStmt>> {
@@ -2554,7 +2585,7 @@ fn build_bind_or_return_method_stmts(
         is_ghost,
         span,
     };
-    append_bind_check_stmts(ctx, scope, bind_tmp, is_expect, expect_msg, &mut stmts);
+    append_bind_check_stmts(ctx, scope, bind_tmp, expect_kind, expect_msg, &mut stmts);
     if !shift_void
         && let Some(lhs0) = outs.first().cloned()
         && has_failure_member(ctx, &tmp_ty, "Extract")
@@ -2596,7 +2627,7 @@ fn build_bind_or_return_vardecl_expr_stmts(
     rhs0_expr: TypedExpr,
     resolved_rhs_vec: &mut [TypedAssignRhs],
     is_ghost: bool,
-    is_expect: bool,
+    expect_kind: Option<bayleaf_syntax::ExpectKind>,
     expect_msg: Option<&Expr>,
     span: Span,
 ) -> Option<Vec<TypedStmt>> {
@@ -2641,7 +2672,7 @@ fn build_bind_or_return_vardecl_expr_stmts(
         is_ghost,
         span,
     };
-    append_bind_check_stmts(ctx, scope, bind_tmp, is_expect, expect_msg, &mut stmts);
+    append_bind_check_stmts(ctx, scope, bind_tmp, expect_kind, expect_msg, &mut stmts);
     if shift_void {
         let rest_init = (resolved_rhs_vec.len() > 1)
             .then(|| TypedVarInit::Assign(resolved_rhs_vec[1..].to_vec()));
@@ -2680,7 +2711,7 @@ fn build_bind_or_return_assign_expr_stmts(
     rhs0_expr: TypedExpr,
     r_rhs: &mut [TypedAssignRhs],
     is_ghost: bool,
-    is_expect: bool,
+    expect_kind: Option<bayleaf_syntax::ExpectKind>,
     expect_msg: Option<&Expr>,
     span: Span,
 ) -> Option<Vec<TypedStmt>> {
@@ -2725,7 +2756,7 @@ fn build_bind_or_return_assign_expr_stmts(
         is_ghost,
         span,
     };
-    append_bind_check_stmts(ctx, scope, bind_tmp, is_expect, expect_msg, &mut stmts);
+    append_bind_check_stmts(ctx, scope, bind_tmp, expect_kind, expect_msg, &mut stmts);
     if !shift_void {
         let exp0 = r_lhs.first().map(|l| match l {
             TypedAssignLhs::Local(_, _, ty, _)

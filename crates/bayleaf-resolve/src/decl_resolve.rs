@@ -1575,6 +1575,9 @@ fn apply_refinement(
             if pn.decl.extends.is_empty() {
                 pn.decl.extends = orig.decl.extends.clone();
             }
+            if pn.decl.witness.is_none() {
+                pn.decl.witness = orig.decl.witness.clone();
+            }
             let orig_hir = ctx.newtype(orig.id).cloned();
             let allocated_binder = if let Some(b) = pn.decl.constraint_binder.clone()
                 && let Some(child_base) = ctx
@@ -5683,8 +5686,16 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
             }
             collect_func_calls(body, out);
         }
-        TypedExprKind::Lambda { requires, body, .. } => {
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
             for r in requires {
+                collect_func_calls(r, out);
+            }
+            for r in reads {
                 collect_func_calls(r, out);
             }
             collect_func_calls(body, out);

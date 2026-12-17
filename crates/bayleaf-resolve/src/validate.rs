@@ -915,12 +915,17 @@ fn validate_expr(
         TypedExprKind::Lambda {
             params,
             requires,
+            reads,
             body,
+            ..
         } => {
             for p in params {
                 check_no_proxy(&p.ty, p.span, diags);
             }
             for r in requires {
+                validate_expr(ctx, meta, bctx, r, diags);
+            }
+            for r in reads {
                 validate_expr(ctx, meta, bctx, r, diags);
             }
             validate_expr(ctx, meta, bctx, body, diags);
