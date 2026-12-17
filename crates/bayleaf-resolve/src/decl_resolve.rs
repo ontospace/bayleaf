@@ -805,6 +805,8 @@ fn register_iterator(
         }],
         requires: Vec::new(),
         ensures: Vec::new(),
+        reads: Vec::new(),
+        modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
@@ -3470,6 +3472,8 @@ fn register_method(
         returns: Vec::new(),
         requires: Vec::new(),
         ensures: Vec::new(),
+        reads: Vec::new(),
+        modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
@@ -4792,7 +4796,9 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
                 collect_func_calls(v, out);
             }
         }
-        TypedExprKind::DatatypeCtor { args, .. } => {
+        TypedExprKind::DatatypeCtor { args, .. }
+        | TypedExprKind::NewObject { args, .. }
+        | TypedExprKind::Unchanged { exprs: args, .. } => {
             for a in args {
                 collect_func_calls(a, out);
             }
@@ -4878,6 +4884,17 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
             let mut m = HashSet::new();
             collect_method_calls_and_funcs(stmt, out, &mut m);
             collect_func_calls(expr, out);
+        }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            collect_func_calls(receiver, out);
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                collect_func_calls(d, out);
+            }
+            if let Some(i) = init {
+                collect_func_calls(i, out);
+            }
         }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)

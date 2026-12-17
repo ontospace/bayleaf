@@ -33,6 +33,11 @@ pub fn generate_vcs(
     opts: &DafnyOptions,
     sources: &SourceMap,
 ) -> Vec<VerificationCondition> {
+    let split_every_assert = opts.isolate_assertions
+        || opts
+            .boogie_options
+            .iter()
+            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
     let mut out = Vec::new();
     for proc_decl in &boogie.procs {
         if !should_verify_proc(proc_decl, opts, sources) {
@@ -40,7 +45,7 @@ pub fn generate_vcs(
         }
         let cfg = build_cfg(&proc_decl.body);
         let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-        let plans = generate_vc_plans(&dsa, opts.isolate_assertions);
+        let plans = generate_vc_plans(&dsa, split_every_assert);
         for (idx, plan) in plans.into_iter().enumerate() {
             let pruned = prune_decls(&boogie.decls, &plan);
             let smt2 = emit_smt2(&plan, &pruned, opts);
@@ -69,26 +74,52 @@ fn should_verify_proc(proc_decl: &BoogieProc, opts: &DafnyOptions, sources: &Sou
     if proc_decl.is_included && !opts.verify_included_files {
         return false;
     }
-    if !opts.filter_symbol.is_empty()
-        && !opts
-            .filter_symbol
-            .iter()
+    let boogie_procs: Vec<&str> = opts
+        .boogie_options
+        .iter()
+        .filter_map(|b| {
+            b.strip_prefix("/proc:")
+                .or_else(|| b.strip_prefix("-proc:"))
+        })
+        .collect();
+    let matches_symbol = |pats: &[String]| {
+        pats.iter()
             .any(|pat| proc_decl.member_name.contains(pat) || proc_decl.name.contains(pat))
+    };
+    if (!opts.filter_symbol.is_empty() && !matches_symbol(&opts.filter_symbol))
+        || (!boogie_procs.is_empty()
+            && !boogie_procs
+                .iter()
+                .any(|pat| proc_decl.member_name.contains(pat) || proc_decl.name.contains(pat)))
     {
         return false;
     }
     if !opts.filter_position.is_empty()
         && let Some(file) = sources.get(proc_decl.span.file)
     {
-        let lc = file.line_col(proc_decl.span.start);
-        let pos_str = format!("{}:{}", file.basename(), lc.line);
+        let start_lc = file.line_col(proc_decl.span.start);
         let matches_pos = opts.filter_position.iter().any(|fp| {
-            fp == &lc.line.to_string()
-                || pos_str.ends_with(fp)
-                || file
-                    .path
-                    .to_string_lossy()
-                    .ends_with(fp.split(':').next().unwrap_or(""))
+            if let Ok(line) = fp.parse::<u32>() {
+                return start_lc.line == line;
+            }
+            if let Some((fpart, loc_part)) = fp.rsplit_once(':') {
+                let path_str = file.path.to_string_lossy();
+                let file_ok = path_str.ends_with(fpart) || file.basename() == fpart;
+                if !file_ok {
+                    return false;
+                }
+                if let Some((s_str, e_str)) = loc_part.split_once('-')
+                    && let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>())
+                {
+                    return start_lc.line >= s && start_lc.line <= e;
+                }
+                let line_str = loc_part.split(':').next().unwrap_or("");
+                if let Ok(line) = line_str.parse::<u32>() {
+                    return start_lc.line == line;
+                }
+                return file_ok;
+            }
+            file.path.to_string_lossy().ends_with(fp.as_str())
         });
         if !matches_pos {
             return false;
@@ -135,6 +166,8 @@ mod tests {
                         related: None,
                         message: "x nonneg".to_owned(),
                         kind: "assertion violation",
+                        is_split_here: false,
+                        is_focus: false,
                     },
                     BoogieExpr::bin(
                         bayleaf_boogie::BBinOp::Le,
@@ -148,5 +181,69 @@ mod tests {
         assert_eq!(vcs.len(), 1);
         assert!(vcs[0].smt2.contains("(check-sat)"));
         assert!(vcs[0].smt2.contains("bayleaf_fail_0"));
+    }
+
+    #[test]
+    fn split_here_and_focus_partition_vcs() {
+        let mut opts = DafnyOptions::default();
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("test.dfy", false, "a\nb\nc\nd\n".to_owned());
+        let mut bpl = BoogieProgram {
+            decls: bayleaf_boogie::build_core_theory(true),
+            ..BoogieProgram::default()
+        };
+        let make_assert = |id: usize, split: bool, focus: bool| {
+            BoogieCmd::Assert(
+                AssertMeta {
+                    id,
+                    span: Span::new(fid, 2, 3),
+                    related: None,
+                    message: format!("a{id}"),
+                    kind: "assertion violation",
+                    is_split_here: split,
+                    is_focus: focus,
+                },
+                BoogieExpr::bin(
+                    bayleaf_boogie::BBinOp::Le,
+                    BoogieExpr::int(0),
+                    BoogieExpr::var("x"),
+                ),
+            )
+        };
+        bpl.procs.push(BoogieProc {
+            name: "Impl$$SplitFocus".to_owned(),
+            verbose_name: "SplitFocus (correctness)".to_owned(),
+            member_name: "SplitFocus".to_owned(),
+            kind: "correctness",
+            file_id: fid,
+            is_included: false,
+            span: Span::new(fid, 2, 3), // line 2
+            params: vec![("x".to_owned(), BoogieSort::Int)],
+            locals: Vec::new(),
+            body: vec![
+                make_assert(0, false, false),
+                make_assert(1, true, false),
+                make_assert(2, false, false),
+            ],
+        });
+
+        let vcs_split = generate_vcs(&bpl, &opts, &sm);
+        assert_eq!(vcs_split.len(), 2);
+
+        bpl.procs[0].body = vec![make_assert(0, false, false), make_assert(1, false, true)];
+        let vcs_focus = generate_vcs(&bpl, &opts, &sm);
+        assert_eq!(vcs_focus.len(), 1);
+        assert_eq!(vcs_focus[0].assertions.len(), 1);
+        assert_eq!(vcs_focus[0].assertions[0].id, 1);
+
+        opts.boogie_options = vec!["/vcsSplitOnEveryAssert".to_owned()];
+        bpl.procs[0].body = vec![make_assert(0, false, false), make_assert(1, false, false)];
+        let vcs_iso = generate_vcs(&bpl, &opts, &sm);
+        assert_eq!(vcs_iso.len(), 2);
+
+        opts.filter_position = vec!["test.dfy:2".to_owned()];
+        assert_eq!(generate_vcs(&bpl, &opts, &sm).len(), 2);
+        opts.filter_position = vec!["test.dfy:99".to_owned()];
+        assert_eq!(generate_vcs(&bpl, &opts, &sm).len(), 0);
     }
 }

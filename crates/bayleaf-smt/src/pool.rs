@@ -52,6 +52,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                 duration_micros: 0,
                 resource_count: 0,
                 error_detail: Some("Z3 executable not found".to_owned()),
+                counterexample: None,
             })
             .collect();
         return SolveReport {
@@ -93,6 +94,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                                 .unwrap_or(u64::MAX),
                             resource_count: rlimit,
                             error_detail: None,
+                            counterexample: None,
                         }
                     } else {
                         if worker.is_none() {
@@ -109,6 +111,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                                         .unwrap_or(u64::MAX),
                                         resource_count: 0,
                                         error_detail: Some(format!("failed to spawn z3: {err}")),
+                                        counterexample: None,
                                     };
                                     if let Ok(mut guard) = slots[vc_idx].lock() {
                                         *guard = Some(fail_res);
@@ -125,9 +128,14 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                                 duration_micros: 0,
                                 resource_count: 0,
                                 error_detail: Some("missing Z3 worker".to_owned()),
+                                counterexample: None,
                             },
                             |w| {
-                                let eval = w.eval_vc(&vc.smt2, &vc.flag_names);
+                                let eval = w.eval_vc(
+                                    &vc.smt2,
+                                    &vc.flag_names,
+                                    opts.extract_counterexample,
+                                );
                                 if eval.status == Z3Status::Unsat {
                                     cache.store_unsat(&cache_key, eval.resource_count);
                                 }
@@ -139,6 +147,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                                         .unwrap_or(u64::MAX),
                                     resource_count: eval.resource_count,
                                     error_detail: eval.error_detail,
+                                    counterexample: eval.counterexample,
                                 }
                             },
                         )
@@ -165,6 +174,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                 duration_micros: 0,
                 resource_count: 0,
                 error_detail: Some("missing VC result".to_owned()),
+                counterexample: None,
             });
         match item.status {
             Z3Status::Unsat => {}

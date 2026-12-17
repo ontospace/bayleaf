@@ -489,6 +489,8 @@ fn resolve_method_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         }
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
+        let reads = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
+        let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
 
         let body = pm
             .decl
@@ -500,6 +502,8 @@ fn resolve_method_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         if let Some(target) = ctx.method_mut(pm.id) {
             target.requires = requires;
             target.ensures = ensures;
+            target.reads = reads;
+            target.modifies = modifies;
             target.decreases = decreases;
             target.has_explicit_decreases = has_explicit_decreases;
             target.body = body;
@@ -611,6 +615,28 @@ pub fn resolve_reads_clauses(
     }
     scope.in_ghost_or_spec = prev_ghost;
     reads
+}
+
+pub fn resolve_modifies_clauses(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    specs: &[SpecClause],
+) -> Vec<TypedExpr> {
+    let mut modifies = Vec::new();
+    let prev_ghost = scope.in_ghost_or_spec;
+    scope.in_ghost_or_spec = true;
+    for sp in specs {
+        if let SpecClause::Modifies { frames, .. } = sp {
+            for fr in frames {
+                match fr {
+                    FrameExpr::Expr(e) => modifies.push(resolve_expr(ctx, scope, e, None)),
+                    FrameExpr::Star(_) | FrameExpr::Backtick(_) => {}
+                }
+            }
+        }
+    }
+    scope.in_ghost_or_spec = prev_ghost;
+    modifies
 }
 
 pub fn resolve_block(
@@ -1137,12 +1163,14 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 .as_ref()
                 .map(|c| resolve_expr(ctx, scope, c, Some(&Ty::Bool)));
             let (_, invs, decs, _) = resolve_specs(ctx, scope, specs, None);
+            let modifies = resolve_modifies_clauses(ctx, scope, specs);
             let r_body = body.as_ref().map(|b| resolve_block(ctx, scope, b));
             TypedStmt {
                 kind: TypedStmtKind::While {
                     cond: r_cond,
                     invariants: invs,
                     decreases: decs,
+                    modifies,
                     body: r_body,
                 },
                 span: *span,
@@ -1202,6 +1230,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 },
             );
             let (_, invs, decs, _) = resolve_specs(ctx, scope, specs, None);
+            let modifies = resolve_modifies_clauses(ctx, scope, specs);
             let r_body = body.as_ref().map(|b| resolve_block(ctx, scope, b));
             scope.pop_frame();
             let final_ty = match ctx.unifier.resolve(&ty) {
@@ -1223,6 +1252,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     end: r_end,
                     invariants: invs,
                     decreases: decs,
+                    modifies,
                     body: r_body,
                 },
                 span: *span,
@@ -1257,17 +1287,19 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             }
         }
         Stmt::Assert {
+            attrs,
             label,
             expr,
             by_block,
             span,
-            ..
         } => {
             let prev_ghost = scope.in_ghost_or_spec;
             scope.in_ghost_or_spec = true;
             if let Some(l) = label {
                 scope.assert_labels.insert(l.name.clone());
             }
+            let is_split_here = attrs.iter().any(|a| a.name == "split_here");
+            let is_focus = attrs.iter().any(|a| a.name == "focus");
             let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
             let r_by = by_block.as_ref().map(|b| resolve_block(ctx, scope, b));
             scope.in_ghost_or_spec = prev_ghost;
@@ -1276,6 +1308,8 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     label: label.as_ref().map(|i| i.name.clone()),
                     expr: re,
                     by_block: r_by,
+                    is_split_here,
+                    is_focus,
                 },
                 span: *span,
             }
@@ -1483,12 +1517,14 @@ fn resolve_assign_lhs(
                 && let Some(field_ty) =
                     crate::pretype::lookup_member_type_on_ty(&ctx.program, &this_ty, &id.name)
             {
+                let owner = crate::expr_resolve::lookup_field_owner_on_ty(ctx, &this_ty, &id.name);
                 return Some(TypedAssignLhs::Field {
                     receiver: Box::new(TypedExpr {
                         kind: TypedExprKind::This,
                         ty: this_ty,
                         span: id.span,
                     }),
+                    owner,
                     field: id.name.clone(),
                     ty: field_ty,
                     span: id.span,
@@ -1508,6 +1544,7 @@ fn resolve_assign_lhs(
         } => {
             let rec = resolve_expr(ctx, scope, receiver, None);
             let rec_ty = ctx.unifier.resolve(&rec.ty);
+            let owner = crate::expr_resolve::lookup_field_owner_on_ty(ctx, &rec_ty, &member.name);
             let ty = if matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
                 let res = ctx.unifier.fresh_proxy();
                 if matches!(rec_ty, Ty::Proxy(_)) {
@@ -1537,6 +1574,7 @@ fn resolve_assign_lhs(
             };
             Some(TypedAssignLhs::Field {
                 receiver: Box::new(rec),
+                owner,
                 field: member.name.clone(),
                 ty,
                 span: *span,

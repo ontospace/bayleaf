@@ -23,6 +23,7 @@ pub struct Z3EvalOutput {
     pub failing_flags: Vec<usize>,
     pub resource_count: u64,
     pub error_detail: Option<String>,
+    pub counterexample: Option<String>,
 }
 
 /// Locate the Z3 executable using CLI override, environment variable, PATH, or Homebrew defaults.
@@ -117,7 +118,12 @@ impl Z3Worker {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub fn eval_vc(&mut self, smt2: &str, flag_names: &[String]) -> Z3EvalOutput {
+    pub fn eval_vc(
+        &mut self,
+        smt2: &str,
+        flag_names: &[String],
+        extract_counterexample: bool,
+    ) -> Z3EvalOutput {
         if let Err(err) = self.write_and_flush(smt2, "\n(echo \"__BAYLEAF_RES__\")\n") {
             self.respawn();
             return Z3EvalOutput {
@@ -125,6 +131,7 @@ impl Z3Worker {
                 failing_flags: Vec::new(),
                 resource_count: 0,
                 error_detail: Some(format!("z3 write failed: {err}")),
+                counterexample: None,
             };
         }
 
@@ -145,6 +152,8 @@ impl Z3Worker {
             }
         }
 
+        let mut used_split = false;
+        let mut incomplete_single = false;
         if status == Z3Status::Unknown
             && error_detail.is_none()
             && self
@@ -156,29 +165,36 @@ impl Z3Worker {
         {
             let rlines = self.read_until("__BAYLEAF_REASON__");
             let joined = rlines.join(" ");
-            if joined.contains("timeout") {
+            if joined.contains("timeout") || joined.contains("canceled") {
                 status = Z3Status::TimedOut;
             } else if joined.contains("rlimit") || joined.contains("resource") {
                 status = Z3Status::OutOfResource;
+            } else if joined.contains("incomplete") && flag_names.len() <= 1 {
+                status = Z3Status::Sat;
+                incomplete_single = true;
             }
         }
 
         let mut failing_flags = Vec::new();
         if status == Z3Status::Sat && !flag_names.is_empty() {
-            let query = format!(
-                "(get-value ({}))\n",
-                flag_names
-                    .iter()
-                    .map(|f| bayleaf_vc::smt2::smt_sym(f))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            if self
-                .write_and_flush(&query, "(echo \"__BAYLEAF_VALS__\")\n")
-                .is_ok()
-            {
-                let val_lines = self.read_until("__BAYLEAF_VALS__");
-                failing_flags = parse_failing_flags(&val_lines.join(" "), flag_names);
+            if incomplete_single {
+                failing_flags = vec![0];
+            } else {
+                let query = format!(
+                    "(get-value ({}))\n",
+                    flag_names
+                        .iter()
+                        .map(|f| bayleaf_vc::smt2::smt_sym(f))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                if self
+                    .write_and_flush(&query, "(echo \"__BAYLEAF_VALS__\")\n")
+                    .is_ok()
+                {
+                    let val_lines = self.read_until("__BAYLEAF_VALS__");
+                    failing_flags = parse_failing_flags(&val_lines.join(" "), flag_names);
+                }
             }
         } else if matches!(
             status,
@@ -187,6 +203,7 @@ impl Z3Worker {
             && flag_names.len() > 1
             && let Some((base_smt2, _)) = smt2.rsplit_once("\n(assert ")
         {
+            used_split = true;
             match self.eval_split_flags(base_smt2, flag_names) {
                 Ok(found) if found.is_empty() => {
                     status = Z3Status::Unsat;
@@ -200,6 +217,56 @@ impl Z3Worker {
                 }
             }
         }
+
+        let counterexample = if status == Z3Status::Sat && extract_counterexample {
+            let model_ready = if incomplete_single {
+                if let Some((prefix, _)) = smt2.rsplit_once("(check-sat)") {
+                    if self.load_base(prefix) {
+                        let q = "(push 1)\n(check-sat)\n(echo \"__BAYLEAF_MOD_PREP__\")\n";
+                        if self.write_and_flush(q, "").is_ok() {
+                            let _ = self.read_until("__BAYLEAF_MOD_PREP__");
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else if used_split
+                && let Some(&fidx) = failing_flags.first()
+                && let Some(flag_name) = flag_names.get(fidx)
+                && let Some((base_smt2, _)) = smt2.rsplit_once("\n(assert ")
+                && self.load_base(base_smt2)
+            {
+                let sym = bayleaf_vc::smt2::smt_sym(flag_name);
+                let q = format!(
+                    "(push 1)\n(assert {sym})\n(check-sat)\n(echo \"__BAYLEAF_SUBMOD__\")\n"
+                );
+                if self.write_and_flush(&q, "").is_ok() {
+                    let _ = self.read_until("__BAYLEAF_SUBMOD__");
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if model_ready
+                && self
+                    .write_and_flush("(get-model)\n", "(echo \"__BAYLEAF_MODEL__\")\n")
+                    .is_ok()
+            {
+                let mlines = self.read_until("__BAYLEAF_MODEL__");
+                format_counterexample(&mlines)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let resource_count = if self
             .write_and_flush(
@@ -230,6 +297,7 @@ impl Z3Worker {
             failing_flags,
             resource_count,
             error_detail,
+            counterexample,
         }
     }
 
@@ -354,6 +422,28 @@ impl Z3Worker {
                 match fresh_status {
                     Z3Status::Unsat => Ok(Vec::new()),
                     Z3Status::Sat => Ok(vec![start]),
+                    Z3Status::Unknown => {
+                        if self
+                            .write_and_flush(
+                                "(get-info :reason-unknown)\n",
+                                "(echo \"__BAYLEAF_FREASON__\")\n",
+                            )
+                            .is_ok()
+                        {
+                            let rlines = self.read_until("__BAYLEAF_FREASON__");
+                            let joined = rlines.join(" ");
+                            if joined.contains("incomplete") {
+                                return Ok(vec![start]);
+                            }
+                            if joined.contains("timeout") || joined.contains("canceled") {
+                                return Err(Z3Status::TimedOut);
+                            }
+                            if joined.contains("rlimit") || joined.contains("resource") {
+                                return Err(Z3Status::OutOfResource);
+                            }
+                        }
+                        Err(Z3Status::Unknown)
+                    }
                     s => Err(s),
                 }
             }
@@ -439,4 +529,142 @@ fn parse_rlimit_count(stats: &str) -> u64 {
         }
     }
     0
+}
+
+fn is_internal_model_sym(raw_name: &str) -> bool {
+    raw_name.starts_with("bb_in_")
+        || raw_name.starts_with("step_")
+        || raw_name.starts_with("bayleaf_fail_")
+        || raw_name.starts_with("Lit")
+        || raw_name.starts_with('$')
+        || raw_name.starts_with("Seq#")
+        || raw_name.starts_with("Set#")
+        || raw_name.starts_with("Map#")
+        || raw_name.starts_with("MultiSet#")
+        || raw_name.starts_with("decr_init_")
+        || raw_name.starts_with("old_heap")
+        || raw_name.starts_with("call_")
+        || raw_name.starts_with("ctor_")
+        || raw_name.starts_with("loop_")
+        || raw_name.starts_with("heap_lbl")
+}
+
+fn format_counterexample(lines: &[String]) -> Option<String> {
+    use std::fmt::Write as _;
+    let joined = lines.join(" ");
+    let mut entries = Vec::new();
+    let mut rest = joined.as_str();
+    while let Some(pos) = rest.find("(define-fun ") {
+        rest = rest.get(pos + "(define-fun ".len()..)?;
+        let trimmed = rest.trim_start();
+        let (raw_name, after_name) = if let Some(inner) = trimmed.strip_prefix('|')
+            && let Some(end_pipe) = inner.find('|')
+        {
+            (inner.get(..end_pipe)?, inner.get(end_pipe + 1..)?)
+        } else {
+            let end_tok = trimmed
+                .find(|c: char| c.is_whitespace() || c == '(')
+                .unwrap_or(trimmed.len());
+            (trimmed.get(..end_tok)?, trimmed.get(end_tok..)?)
+        };
+        let after_ws = after_name.trim_start();
+        let Some(body_area_raw) = after_ws.strip_prefix("()") else {
+            continue;
+        };
+        let body_area = body_area_raw.trim_start();
+        let Some(val) = extract_define_fun_value(body_area) else {
+            continue;
+        };
+        if is_internal_model_sym(raw_name) {
+            continue;
+        }
+        entries.push((raw_name.to_owned(), val));
+    }
+    if entries.is_empty() {
+        let mut brace_depth = 0_usize;
+        for line in lines {
+            let clean = line.trim().trim_matches('"').trim();
+            if brace_depth > 0 {
+                let opens = clean.matches('{').count();
+                let closes = clean.matches('}').count();
+                brace_depth = (brace_depth + opens).saturating_sub(closes);
+                continue;
+            }
+            if clean.ends_with('{') {
+                let opens = clean.matches('{').count();
+                let closes = clean.matches('}').count();
+                brace_depth = opens.saturating_sub(closes);
+                continue;
+            }
+            if let Some((raw_lhs, rhs)) = clean.split_once(" -> ") {
+                let raw_name = raw_lhs
+                    .trim()
+                    .strip_prefix('|')
+                    .and_then(|s| s.strip_suffix('|'))
+                    .unwrap_or_else(|| raw_lhs.trim());
+                let val = rhs.trim();
+                if !raw_name.is_empty() && !val.starts_with('{') && !is_internal_model_sym(raw_name)
+                {
+                    entries.push((raw_name.to_owned(), val.to_owned()));
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = String::from("Counterexample:\n");
+    for (k, v) in entries {
+        let _ = writeln!(out, "  {k} = {v}");
+    }
+    Some(out)
+}
+
+fn extract_define_fun_value(s: &str) -> Option<String> {
+    let after_ret = if s.starts_with('(') {
+        let mut depth = 0_usize;
+        let mut end = 0_usize;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.get(end..)?
+    } else {
+        let end = s.find(char::is_whitespace).unwrap_or(s.len());
+        s.get(end..)?
+    };
+    let val_start = after_ret.trim_start();
+    if val_start.starts_with('(') {
+        let mut depth = 0_usize;
+        let mut end = 0_usize;
+        for (i, ch) in val_start.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        val_start.get(..end).map(str::to_owned)
+    } else {
+        let end = val_start
+            .find(|c: char| c.is_whitespace() || c == ')')
+            .unwrap_or(val_start.len());
+        let tok = val_start.get(..end)?;
+        (!tok.is_empty()).then(|| tok.to_owned())
+    }
 }

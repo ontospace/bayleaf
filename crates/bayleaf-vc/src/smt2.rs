@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
@@ -25,7 +25,7 @@ const BASE_Z3_OPTIONS: &str = "\
 (set-option :smt.arith.solver 2)
 ";
 
-const CORE_SORTS: [&str; 10] = [
+const CORE_SORTS: [&str; 11] = [
     "DafnyBox",
     "DafnyTy",
     "DafnyLayer",
@@ -36,6 +36,7 @@ const CORE_SORTS: [&str; 10] = [
     "DafnyDt",
     "DafnyHandle",
     "DafnyRef",
+    "DafnyField",
 ];
 
 #[must_use]
@@ -50,6 +51,30 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
     }
     if let Some(rlimit) = opts.resource_limit {
         let _ = writeln!(out, "(set-option :rlimit {rlimit})");
+    }
+    for bopt in &opts.boogie_options {
+        if let Some(kv) = bopt
+            .strip_prefix("/proverOpt:O:")
+            .or_else(|| bopt.strip_prefix("-proverOpt:O:"))
+        {
+            if let Some((k, v)) = kv.split_once('=') {
+                let _ = writeln!(out, "(set-option :{k} {v})");
+            } else {
+                let _ = writeln!(out, "(set-option :{kv} true)");
+            }
+        } else if let Some(secs_s) = bopt
+            .strip_prefix("/timeLimit:")
+            .or_else(|| bopt.strip_prefix("-timeLimit:"))
+            && let Ok(secs) = secs_s.parse::<u64>()
+        {
+            let _ = writeln!(out, "(set-option :timeout {})", secs.saturating_mul(1000));
+        } else if let Some(rl_s) = bopt
+            .strip_prefix("/rlimit:")
+            .or_else(|| bopt.strip_prefix("-rlimit:"))
+            && let Ok(rl) = rl_s.parse::<u64>()
+        {
+            let _ = writeln!(out, "(set-option :rlimit {rl})");
+        }
     }
     for sopt in &opts.solver_options {
         if let Some((k, v)) = sopt.split_once('=') {
@@ -80,6 +105,7 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
                     | "DatatypeType"
                     | "HandleType"
                     | "ref"
+                    | "Field"
             )
             && !declared_sorts.contains(name)
         {
@@ -89,21 +115,24 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
     }
 
     // 1. Declare uninterpreted Consts
-    let mut distinct_consts = Vec::new();
+    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for decl in &pruned.decls {
         if let BoogieDecl::Const {
             name, sort, unique, ..
         } = decl
         {
             let sym = smt_sym(name);
-            let _ = writeln!(out, "(declare-const {sym} {})", smt_sort(sort));
+            let sname = smt_sort(sort);
+            let _ = writeln!(out, "(declare-const {sym} {sname})");
             if *unique {
-                distinct_consts.push(sym);
+                distinct_by_sort.entry(sname).or_default().push(sym);
             }
         }
     }
-    if distinct_consts.len() >= 2 {
-        let _ = writeln!(out, "(assert (distinct {}))", distinct_consts.join(" "));
+    for syms in distinct_by_sort.values() {
+        if syms.len() >= 2 {
+            let _ = writeln!(out, "(assert (distinct {}))", syms.join(" "));
+        }
     }
 
     // 2. Declare uninterpreted Functions (before defined functions so order never breaks).
@@ -260,6 +289,8 @@ fn smt_sort(sort: &BoogieSort) -> String {
         BoogieSort::Datatype => "DafnyDt".to_owned(),
         BoogieSort::Handle => "DafnyHandle".to_owned(),
         BoogieSort::Ref => "DafnyRef".to_owned(),
+        BoogieSort::Field => "DafnyField".to_owned(),
+        BoogieSort::Heap => "(Array DafnyRef (Array DafnyField DafnyBox))".to_owned(),
         BoogieSort::Named(s) => {
             if s == "(Array Box Box)" {
                 "(Array DafnyBox DafnyBox)".to_owned()

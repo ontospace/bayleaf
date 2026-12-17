@@ -4,13 +4,22 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+fn arg_dir_or(args: &[String], default: impl FnOnce() -> PathBuf) -> PathBuf {
+    args.iter()
+        .find(|a| !a.starts_with('-'))
+        .map_or_else(default, PathBuf::from)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let smoke_only = args.iter().any(|a| a == "--smoke-only");
     let bench = args.iter().any(|a| a == "--bench");
     let upstream_parse = args.iter().any(|a| a == "--upstream-parse");
+    let verify_lit = args.iter().any(|a| a == "--verify-lit");
     let verify_mode = args.iter().any(|a| a == "--verify");
     let mutation_mode = args.iter().any(|a| a == "--mutation");
     let bench_verify = args.iter().any(|a| a == "--bench-verify");
@@ -33,11 +42,11 @@ fn main() -> ExitCode {
     }
 
     if upstream_parse {
-        let dir = args
-            .iter()
-            .find(|a| !a.starts_with('-'))
-            .map_or_else(default_upstream_dir, PathBuf::from);
-        return run_upstream_parse(&bayleaf_bin, &dir);
+        return run_upstream_parse(&bayleaf_bin, &arg_dir_or(&args, default_upstream_dir));
+    }
+
+    if verify_lit {
+        return run_verify_lit(&bayleaf_bin, &arg_dir_or(&args, default_upstream_dir));
     }
 
     let corpus_dir = args
@@ -552,6 +561,199 @@ fn run_upstream_parse(bayleaf: &Path, root: &Path) -> ExitCode {
         }
     }
 
+    ExitCode::SUCCESS
+}
+
+fn classify_lit_verify_failure(
+    expects_verify_err: bool,
+    code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    if expects_verify_err && code == 0 {
+        return "missed verification error (expected fail, got pass)".to_owned();
+    }
+    let out_s = String::from_utf8_lossy(stdout);
+    let err_s = String::from_utf8_lossy(stderr);
+    let first_err = out_s
+        .lines()
+        .chain(err_s.lines())
+        .find(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.starts_with("Dafny program verifier finished")
+                && (t.contains("Error:")
+                    || t.contains("error:")
+                    || t.contains("unknown")
+                    || t.contains("could not be proved")
+                    || t.contains("might "))
+        })
+        .or_else(|| {
+            out_s
+                .lines()
+                .chain(err_s.lines())
+                .find(|l| !l.trim().is_empty())
+        })
+        .unwrap_or("unknown failure");
+    let norm = first_err
+        .split_once("Error:")
+        .map_or_else(|| first_err.trim(), |(_, rhs)| rhs.trim());
+    let short: String = norm.chars().take(90).collect();
+    format!("exit {code}: {short}")
+}
+
+struct LitVerifyItem {
+    suite: &'static str,
+    file: PathBuf,
+    expects_verify_err: bool,
+    extra_flags: Vec<String>,
+}
+
+fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVerifyItem>, usize) {
+    let mut items = Vec::new();
+    let mut total_skipped = 0_usize;
+    for &suite in suites {
+        let suite_dir = root.join(suite);
+        if !suite_dir.exists() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_dfy_files(&suite_dir, &mut files);
+        files.sort();
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            let expect_path = PathBuf::from(format!("{}.expect", file.display()));
+            let expect_text = fs::read_to_string(&expect_path).unwrap_or_default();
+            if expect_text.contains("parse error")
+                || expect_text.contains("resolution/type error")
+                || expect_text.contains("Unrecognized option")
+                || expect_text.contains("CLI: Error:")
+                || !expect_text.contains("Dafny program verifier finished")
+            {
+                total_skipped += 1;
+                continue;
+            }
+            let expects_verify_err = expect_text.lines().any(|l| {
+                l.contains("Dafny program verifier finished") && !l.contains(", 0 errors")
+            });
+            let extra_flags = extract_upstream_flags(&file, &text);
+            items.push(LitVerifyItem {
+                suite,
+                file,
+                expects_verify_err,
+                extra_flags,
+            });
+        }
+    }
+    (items, total_skipped)
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
+    const SUITES: [&str; 9] = [
+        "dafny0",
+        "dafny1",
+        "dafny2",
+        "dafny3",
+        "dafny4",
+        "git-issues",
+        "triggers",
+        "traits",
+        "hofs",
+    ];
+    if !root.exists() {
+        eprintln!(
+            "Upstream Dafny LitTest directory not found at {}. Run `just setup-dafny-tests` first.",
+            root.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let started = Instant::now();
+    let (items, total_skipped) = collect_lit_verify_items(root, &SUITES);
+    let next_idx = AtomicUsize::new(0);
+    let results = Mutex::new((
+        BTreeMap::<String, DirStats>::new(),
+        BTreeMap::<String, usize>::new(),
+    ));
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local_dirs: BTreeMap<String, DirStats> = BTreeMap::new();
+                let mut local_buckets: BTreeMap<String, usize> = BTreeMap::new();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else {
+                        break;
+                    };
+                    let out = Command::new(bayleaf)
+                        .arg("verify")
+                        .arg("--no-cache")
+                        .arg("--verification-time-limit:5")
+                        .args(&item.extra_flags)
+                        .arg(&item.file)
+                        .output()
+                        .expect("failed to execute bayleaf");
+                    let code = out.status.code().unwrap_or(-1);
+                    let ok = if item.expects_verify_err {
+                        code == 4
+                    } else {
+                        out.status.success()
+                    };
+                    let entry = local_dirs.entry(item.suite.to_owned()).or_default();
+                    if ok {
+                        entry.passed += 1;
+                    } else {
+                        entry.failed += 1;
+                        let bucket = classify_lit_verify_failure(
+                            item.expects_verify_err,
+                            code,
+                            &out.stdout,
+                            &out.stderr,
+                        );
+                        *local_buckets.entry(bucket).or_insert(0) += 1;
+                    }
+                }
+                let mut guard = results.lock().expect("lock results");
+                for (dir, st) in local_dirs {
+                    let e = guard.0.entry(dir).or_default();
+                    e.passed += st.passed;
+                    e.failed += st.failed;
+                }
+                for (b, c) in local_buckets {
+                    *guard.1.entry(b).or_insert(0) += c;
+                }
+            });
+        }
+    });
+
+    let (by_dir, buckets) = results.into_inner().expect("unwrap results");
+    let total_passed: usize = by_dir.values().map(|s| s.passed).sum();
+    let total_failed: usize = by_dir.values().map(|s| s.failed).sum();
+    let elapsed = started.elapsed();
+    let total_checked = total_passed + total_failed;
+    let pct = if total_checked == 0 {
+        0.0
+    } else {
+        (total_passed as f64) * 100.0 / (total_checked as f64)
+    };
+    println!(
+        "Upstream Dafny 4.11.0 LitTest verify parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_skipped} non-verify/error tests skipped, {workers} workers) in {:.2}s",
+        elapsed.as_secs_f64()
+    );
+    println!("Breakdown by suite directory:");
+    for (dir, st) in &by_dir {
+        let tot = st.passed + st.failed;
+        println!("  {dir:<20} {}/{} passed", st.passed, tot);
+    }
+    let mut ranked: Vec<(String, usize)> = buckets.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    println!("Top {} failure buckets:", ranked.len().min(20));
+    for (bucket, count) in ranked.into_iter().take(20) {
+        println!("  {count:>4}  {bucket}");
+    }
     ExitCode::SUCCESS
 }
 

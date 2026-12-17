@@ -448,6 +448,37 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
             finalize_stmt_types(unifier, stmt);
             finalize_expr_types(unifier, expr);
         }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            finalize_expr_types(unifier, receiver);
+        }
+        TypedExprKind::NewObject {
+            type_args, args, ..
+        } => {
+            for ta in type_args {
+                *ta = default_proxy(&unifier.resolve(ta));
+            }
+            for a in args {
+                finalize_expr_types(unifier, a);
+            }
+        }
+        TypedExprKind::NewArray {
+            elem_ty,
+            dims,
+            init,
+        } => {
+            *elem_ty = default_proxy(&unifier.resolve(elem_ty));
+            for d in dims {
+                finalize_expr_types(unifier, d);
+            }
+            if let Some(i) = init {
+                finalize_expr_types(unifier, i);
+            }
+        }
+        TypedExprKind::Unchanged { exprs, .. } => {
+            for e in exprs {
+                finalize_expr_types(unifier, e);
+            }
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
@@ -607,6 +638,7 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
         TypedStmtKind::While {
             cond,
             invariants,
+            modifies,
             body,
             ..
         } => {
@@ -615,6 +647,9 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
             for i in invariants {
                 finalize_expr_types(unifier, &mut i.expr);
+            }
+            for m in modifies {
+                finalize_expr_types(unifier, m);
             }
             if let Some(b) = body {
                 for s in b {
@@ -627,6 +662,7 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             start,
             end,
             invariants,
+            modifies,
             body,
             ..
         } => {
@@ -637,6 +673,9 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
             for i in invariants {
                 finalize_expr_types(unifier, &mut i.expr);
+            }
+            for m in modifies {
+                finalize_expr_types(unifier, m);
             }
             if let Some(b) = body {
                 for s in b {

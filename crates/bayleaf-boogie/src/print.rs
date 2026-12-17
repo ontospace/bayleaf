@@ -89,6 +89,8 @@ fn fmt_sort(sort: &BoogieSort) -> String {
         BoogieSort::Datatype => "DatatypeType".to_owned(),
         BoogieSort::Handle => "HandleType".to_owned(),
         BoogieSort::Ref => "ref".to_owned(),
+        BoogieSort::Field => "Field".to_owned(),
+        BoogieSort::Heap => "Heap".to_owned(),
         BoogieSort::Named(s) => s.clone(),
     }
 }

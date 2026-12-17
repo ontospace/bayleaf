@@ -61,6 +61,7 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
         "DatatypeType",
         "HandleType",
         "ref",
+        "Field",
     ] {
         d.push(BoogieDecl::Sort(sort.to_owned()));
     }
@@ -309,6 +310,8 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
     add_multiset_theory(&mut d);
     // Map axioms
     add_map_theory(&mut d);
+    // Heap, reference, and array axioms
+    add_heap_and_array_theory(&mut d);
     // Higher-order Apply#N declarations (pruned when unused)
     for arity in 0..=6 {
         let name = format!("Apply#{arity}");
@@ -340,6 +343,7 @@ fn add_boxing_theory(d: &mut Vec<BoogieDecl>) {
         ("Map", BoogieSort::Map),
         ("Dt", BoogieSort::Datatype),
         ("Handle", BoogieSort::Handle),
+        ("Ref", BoogieSort::Ref),
     ] {
         let box_fn = format!("Box_{tag}");
         let unbox_fn = format!("Unbox_{tag}");
@@ -1938,6 +1942,358 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
                         BoogieExpr::eq(vv, get(vm, vk)),
                     )),
                 },
+            ),
+        ),
+        uses,
+    });
+}
+
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
+    let uses = vec!["Heap".to_owned()];
+    d.push(BoogieDecl::Const {
+        name: "null".to_owned(),
+        sort: BoogieSort::Ref,
+        unique: true,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Const {
+        name: "alloc".to_owned(),
+        sort: BoogieSort::Field,
+        unique: true,
+        uses: uses.clone(),
+    });
+
+    let vh = BoogieExpr::var("H");
+    let vr = BoogieExpr::var("r");
+    let vf = BoogieExpr::var("f");
+    let vv = BoogieExpr::var("v");
+    let obj_map = BoogieExpr::Select(Box::new(vh.clone()), Box::new(vr.clone()));
+    d.push(BoogieDecl::Function {
+        name: "read".to_owned(),
+        params: vec![
+            ("H".to_owned(), BoogieSort::Heap),
+            ("r".to_owned(), BoogieSort::Ref),
+            ("f".to_owned(), BoogieSort::Field),
+        ],
+        ret: BoogieSort::Box,
+        body: Some(BoogieExpr::Select(
+            Box::new(obj_map.clone()),
+            Box::new(vf.clone()),
+        )),
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
+        name: "update".to_owned(),
+        params: vec![
+            ("H".to_owned(), BoogieSort::Heap),
+            ("r".to_owned(), BoogieSort::Ref),
+            ("f".to_owned(), BoogieSort::Field),
+            ("v".to_owned(), BoogieSort::Box),
+        ],
+        ret: BoogieSort::Heap,
+        body: Some(BoogieExpr::Store(
+            Box::new(vh),
+            Box::new(vr),
+            Box::new(BoogieExpr::Store(
+                Box::new(obj_map),
+                Box::new(vf),
+                Box::new(vv),
+            )),
+        )),
+        uses: uses.clone(),
+    });
+
+    d.push(BoogieDecl::Function {
+        name: "$IsGoodHeap".to_owned(),
+        params: vec![("h".to_owned(), BoogieSort::Heap)],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
+        name: "$HeapSucc".to_owned(),
+        params: vec![
+            ("h0".to_owned(), BoogieSort::Heap),
+            ("h1".to_owned(), BoogieSort::Heap),
+        ],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: uses.clone(),
+    });
+
+    let h = BoogieExpr::var("h");
+    let good_h = BoogieExpr::app("$IsGoodHeap", vec![h.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("h".to_owned(), BoogieSort::Heap)],
+            vec![vec![good_h.clone()]],
+            None,
+            BoogieExpr::implies(
+                good_h,
+                BoogieExpr::app("$HeapSucc", vec![h.clone(), h.clone()]),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+
+    let ha = BoogieExpr::var("a");
+    let hb = BoogieExpr::var("b");
+    let hc = BoogieExpr::var("c");
+    let sab = BoogieExpr::app("$HeapSucc", vec![ha.clone(), hb.clone()]);
+    let sbc = BoogieExpr::app("$HeapSucc", vec![hb, hc.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::Heap),
+                ("b".to_owned(), BoogieSort::Heap),
+                ("c".to_owned(), BoogieSort::Heap),
+            ],
+            vec![vec![sab.clone(), sbc.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(sab, sbc),
+                BoogieExpr::app("$HeapSucc", vec![ha, hc]),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+
+    let r = BoogieExpr::var("r");
+    let f = BoogieExpr::var("f");
+    let x = BoogieExpr::var("x");
+    let upd = BoogieExpr::app("update", vec![h.clone(), r, f, x.clone()]);
+    let good_upd = BoogieExpr::app("$IsGoodHeap", vec![upd.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("r".to_owned(), BoogieSort::Ref),
+                ("f".to_owned(), BoogieSort::Field),
+                ("x".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![good_upd.clone()]],
+            None,
+            BoogieExpr::implies(good_upd, BoogieExpr::app("$HeapSucc", vec![h.clone(), upd])),
+        ),
+        uses: uses.clone(),
+    });
+
+    let hk = BoogieExpr::var("k");
+    let vo = BoogieExpr::var("o");
+    let alloc_c = BoogieExpr::var("alloc");
+    let read_alloc_k_sel = BoogieExpr::Select(
+        Box::new(BoogieExpr::Select(
+            Box::new(hk.clone()),
+            Box::new(vo.clone()),
+        )),
+        Box::new(alloc_c.clone()),
+    );
+    let succ_hk = BoogieExpr::app("$HeapSucc", vec![h.clone(), hk.clone()]);
+    let is_alloc_h = BoogieExpr::app(
+        "Unbox_Bool",
+        vec![BoogieExpr::app(
+            "read",
+            vec![h.clone(), vo.clone(), alloc_c.clone()],
+        )],
+    );
+    let is_alloc_k = BoogieExpr::app(
+        "Unbox_Bool",
+        vec![BoogieExpr::app("read", vec![hk, vo, alloc_c])],
+    );
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("k".to_owned(), BoogieSort::Heap),
+                ("o".to_owned(), BoogieSort::Ref),
+            ],
+            vec![vec![succ_hk.clone(), read_alloc_k_sel]],
+            None,
+            BoogieExpr::implies(succ_hk, BoogieExpr::implies(is_alloc_h, is_alloc_k)),
+        ),
+        uses: uses.clone(),
+    });
+
+    d.push(BoogieDecl::Function {
+        name: "IndexField".to_owned(),
+        params: vec![("i".to_owned(), BoogieSort::Int)],
+        ret: BoogieSort::Field,
+        body: None,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
+        name: "IndexField_Inverse".to_owned(),
+        params: vec![("f".to_owned(), BoogieSort::Field)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: uses.clone(),
+    });
+    let vi = BoogieExpr::var("i");
+    let idx_f = BoogieExpr::app("IndexField", vec![vi.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("i".to_owned(), BoogieSort::Int)],
+            vec![vec![idx_f.clone()]],
+            None,
+            BoogieExpr::eq(
+                BoogieExpr::app("IndexField_Inverse", vec![idx_f]),
+                vi.clone(),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+
+    for len_name in [
+        "_System.array.Length",
+        "_System.array2.Length0",
+        "_System.array2.Length1",
+        "_System.array3.Length0",
+        "_System.array3.Length1",
+        "_System.array3.Length2",
+    ] {
+        d.push(BoogieDecl::Function {
+            name: len_name.to_owned(),
+            params: vec![("a".to_owned(), BoogieSort::Ref)],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: uses.clone(),
+        });
+        let va = BoogieExpr::var("a");
+        let lapp = BoogieExpr::app(len_name, vec![va]);
+        d.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("a".to_owned(), BoogieSort::Ref)],
+                vec![vec![lapp.clone()]],
+                None,
+                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), lapp),
+            ),
+            uses: uses.clone(),
+        });
+    }
+
+    d.push(BoogieDecl::Function {
+        name: "Seq#FromArray".to_owned(),
+        params: vec![
+            ("h".to_owned(), BoogieSort::Heap),
+            ("a".to_owned(), BoogieSort::Ref),
+        ],
+        ret: BoogieSort::Seq,
+        body: None,
+        uses: uses.clone(),
+    });
+    let va = BoogieExpr::var("a");
+    let from_arr = BoogieExpr::app("Seq#FromArray", vec![h.clone(), va.clone()]);
+    let arr_len = BoogieExpr::app("_System.array.Length", vec![va.clone()]);
+    let seq_len_arr = BoogieExpr::app("Seq#Length", vec![from_arr.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("a".to_owned(), BoogieSort::Ref),
+            ],
+            vec![vec![seq_len_arr.clone()]],
+            None,
+            BoogieExpr::eq(seq_len_arr, arr_len.clone()),
+        ),
+        uses: uses.clone(),
+    });
+    let seq_idx_arr = BoogieExpr::app("Seq#Index", vec![from_arr.clone(), vi.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("a".to_owned(), BoogieSort::Ref),
+                ("i".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![seq_idx_arr.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::app("$IsGoodHeap", vec![h.clone()]),
+                    BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vi.clone()),
+                        BoogieExpr::bin(BBinOp::Lt, vi.clone(), arr_len.clone()),
+                    ),
+                ),
+                BoogieExpr::eq(
+                    seq_idx_arr,
+                    BoogieExpr::app(
+                        "read",
+                        vec![
+                            h.clone(),
+                            va.clone(),
+                            BoogieExpr::app("IndexField", vec![vi.clone()]),
+                        ],
+                    ),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    let upd_arr = BoogieExpr::app(
+        "update",
+        vec![
+            h,
+            va.clone(),
+            BoogieExpr::app("IndexField", vec![vi.clone()]),
+            x,
+        ],
+    );
+    let from_upd = BoogieExpr::app("Seq#FromArray", vec![upd_arr, va.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("i".to_owned(), BoogieSort::Int),
+                ("x".to_owned(), BoogieSort::Box),
+                ("a".to_owned(), BoogieSort::Ref),
+            ],
+            vec![vec![from_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vi.clone()),
+                    BoogieExpr::bin(BBinOp::Lt, vi.clone(), arr_len),
+                ),
+                BoogieExpr::eq(
+                    from_upd,
+                    BoogieExpr::app("Seq#Update", vec![from_arr, vi, BoogieExpr::var("x")]),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+
+    let h0 = BoogieExpr::var("h0");
+    let h1 = BoogieExpr::var("h1");
+    let fa0 = BoogieExpr::app("Seq#FromArray", vec![h0.clone(), va.clone()]);
+    let fa1 = BoogieExpr::app("Seq#FromArray", vec![h1.clone(), va.clone()]);
+    let succ_01 = BoogieExpr::app("$HeapSucc", vec![h0.clone(), h1.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h0".to_owned(), BoogieSort::Heap),
+                ("h1".to_owned(), BoogieSort::Heap),
+                ("a".to_owned(), BoogieSort::Ref),
+            ],
+            vec![vec![fa1.clone(), succ_01.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::and(
+                        BoogieExpr::app("$IsGoodHeap", vec![h0.clone()]),
+                        BoogieExpr::app("$IsGoodHeap", vec![h1.clone()]),
+                    ),
+                    BoogieExpr::and(
+                        succ_01,
+                        BoogieExpr::eq(
+                            BoogieExpr::Select(Box::new(h0), Box::new(va.clone())),
+                            BoogieExpr::Select(Box::new(h1), Box::new(va)),
+                        ),
+                    ),
+                ),
+                BoogieExpr::eq(fa0, fa1),
             ),
         ),
         uses,

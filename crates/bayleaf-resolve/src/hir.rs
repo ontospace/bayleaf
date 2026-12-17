@@ -231,6 +231,8 @@ pub struct MethodHir {
     pub returns: Vec<VarDeclHir>,
     pub requires: Vec<SpecClauseHir>,
     pub ensures: Vec<SpecClauseHir>,
+    pub reads: Vec<TypedExpr>,
+    pub modifies: Vec<TypedExpr>,
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<Vec<TypedStmt>>,
@@ -411,6 +413,30 @@ pub enum TypedExprKind {
         stmt: Box<TypedStmt>,
         expr: Box<TypedExpr>,
     },
+    FieldRead {
+        receiver: Box<TypedExpr>,
+        owner: Option<DefId>,
+        field: String,
+    },
+    ArrayLength {
+        receiver: Box<TypedExpr>,
+        dim: usize,
+    },
+    NewObject {
+        class_id: Option<DefId>,
+        ctor_id: Option<DefId>,
+        type_args: Vec<Ty>,
+        args: Vec<TypedExpr>,
+    },
+    NewArray {
+        elem_ty: Ty,
+        dims: Vec<TypedExpr>,
+        init: Option<Box<TypedExpr>>,
+    },
+    Unchanged {
+        at_label: Option<String>,
+        exprs: Vec<TypedExpr>,
+    },
     Error,
 }
 
@@ -465,6 +491,7 @@ pub enum TypedAssignLhs {
     Local(LocalId, String, Ty, Span),
     Field {
         receiver: Box<TypedExpr>,
+        owner: Option<DefId>,
         field: String,
         ty: Ty,
         span: Span,
@@ -491,6 +518,7 @@ pub struct TypedCalcLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TypedStmtKind {
     Block(Vec<TypedStmt>),
     VarDecl {
@@ -525,6 +553,7 @@ pub enum TypedStmtKind {
         cond: Option<TypedExpr>,
         invariants: Vec<SpecClauseHir>,
         decreases: Vec<TypedDecreases>,
+        modifies: Vec<TypedExpr>,
         body: Option<Vec<TypedStmt>>,
     },
     For {
@@ -534,6 +563,7 @@ pub enum TypedStmtKind {
         end: Option<TypedExpr>,
         invariants: Vec<SpecClauseHir>,
         decreases: Vec<TypedDecreases>,
+        modifies: Vec<TypedExpr>,
         body: Option<Vec<TypedStmt>>,
     },
     Match {
@@ -544,6 +574,8 @@ pub enum TypedStmtKind {
         label: Option<String>,
         expr: TypedExpr,
         by_block: Option<Vec<TypedStmt>>,
+        is_split_here: bool,
+        is_focus: bool,
     },
     Assume {
         expr: TypedExpr,

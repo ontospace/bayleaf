@@ -24,6 +24,7 @@ pub struct VcSolveResult {
     pub duration_micros: u64,
     pub resource_count: u64,
     pub error_detail: Option<String>,
+    pub counterexample: Option<String>,
 }
 
 /// Solve generated verification conditions via Z3.
@@ -58,6 +59,8 @@ mod tests {
                 related: None,
                 message: "valid".to_owned(),
                 kind: "assertion",
+                is_split_here: false,
+                is_focus: false,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
         };
@@ -74,6 +77,8 @@ mod tests {
                 related: None,
                 message: "invalid".to_owned(),
                 kind: "assertion",
+                is_split_here: false,
+                is_focus: false,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
         };

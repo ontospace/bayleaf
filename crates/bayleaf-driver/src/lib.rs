@@ -243,6 +243,11 @@ fn run_resolve_or_verify(
                             .as_bytes(),
                     );
                 }
+                if opts.extract_counterexample
+                    && let Some(ce) = &res.counterexample
+                {
+                    let _ = stdout.write_all(ce.as_bytes());
+                }
                 LogMemberOutcome::Errors
             }
             Z3Status::TimedOut => {
@@ -841,6 +846,110 @@ method FindLast(s: seq<int>, target: int) returns (res: int)
     i := i + 1;
   }
   return found;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn verifies_split_here_focus_and_filter_position() {
+        let src = r"
+method Focused(x: int) {
+  assert false;
+  assert {:focus} x == x;
+}
+
+method BadOther(x: int) {
+  assert x != x;
+}
+
+method Splitted(x: int)
+  requires x >= 0
+{
+  assert {:split_here} x >= 0;
+  assert x + 1 >= 1;
+}
+";
+        // Focus ignores failing unfocused assertion in Focused; filter-position selects Focused+Splitted only.
+        let (exit, out) = verify_src(
+            src,
+            &["--filter-position:2-5", "--boogie:/vcsSplitOnEveryAssert"],
+        );
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn extracts_counterexample_on_failing_vc() {
+        let src = r"
+method FailModel(x: int) {
+  assert x > 10;
+}
+";
+        let (exit, out) = verify_src(src, &["--extract-counterexample"]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+        assert!(out.contains("Counterexample:"), "out={out}");
+    }
+
+    #[test]
+    fn verifies_class_ctor_field_old_fresh_unchanged_and_modifies() {
+        let src_ok = r"
+class Counter {
+  var count: int
+  constructor (init: int)
+    ensures count == init
+  {
+    count := init;
+  }
+  method Inc()
+    modifies this
+    ensures count == old(count) + 1
+  {
+    count := count + 1;
+  }
+}
+
+method UseCounter(other: Counter) returns (c: Counter)
+  requires other.count == 10
+  ensures fresh(c) && c.count == 6
+  ensures unchanged(other) && other.count == 10
+{
+  c := new Counter(5);
+  var local := new Counter(20);
+  c.Inc();
+  assert unchanged(other);
+  assert local.count == 20;
+}
+";
+        let (exit_ok, out_ok) = verify_src(src_ok, &[]);
+        assert_eq!(exit_ok, ExitValue::Success, "out={out_ok}");
+
+        let src_bad_mod = r"
+class Boxed {
+  var val: int
+}
+
+method BadWrite(b: Boxed) {
+  b.val := 42;
+}
+";
+        let (exit_bad, out_bad) = verify_src(src_bad_mod, &[]);
+        assert_eq!(exit_bad, ExitValue::VerificationError, "out={out_bad}");
+    }
+
+    #[test]
+    fn verifies_array_alloc_index_assign_and_slice() {
+        let src = r"
+method ArrayOps()
+{
+  var a := new int[3](i => i + 1);
+  assert a.Length == 3;
+  assert a[0] == 1 && a[2] == 3;
+  a[1] := 42;
+  assert a[1] == 42;
+  var s := a[..2];
+  assert |s| == 2 && s[0] == 1 && s[1] == 42;
 }
 ";
         let (exit, out) = verify_src(src, &[]);

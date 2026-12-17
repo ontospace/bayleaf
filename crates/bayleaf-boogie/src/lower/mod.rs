@@ -5,7 +5,9 @@ pub mod stmt;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_resolve::{DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, SubsetTypeHir, Ty};
+use bayleaf_resolve::{
+    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, SubsetTypeHir, TraitHir, Ty,
+};
 use bayleaf_rewrite::RewrittenProgram;
 
 use crate::ast::{
@@ -22,6 +24,14 @@ pub struct LowerCtx<'a> {
     pub subsets_by_id: HashMap<DefId, &'a SubsetTypeHir>,
     pub functions_by_id: HashMap<DefId, &'a FunctionHir>,
     pub methods_by_id: HashMap<DefId, &'a MethodHir>,
+    pub classes_by_id: HashMap<DefId, &'a ClassHir>,
+    pub traits_by_id: HashMap<DefId, &'a TraitHir>,
+    pub heap_funcs: HashSet<DefId>,
+    pub heap_methods: HashSet<DefId>,
+    pub cur_heap: BoogieExpr,
+    pub old_heap: BoogieExpr,
+    pub cur_this: Option<BoogieExpr>,
+    pub label_heaps: HashMap<String, String>,
     pub tuple_arities: HashSet<usize>,
     pub lambda_handles: HashMap<(Span, Vec<LocalId>, Option<String>), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
@@ -37,6 +47,8 @@ impl<'a> LowerCtx<'a> {
         let subsets_by_id = prog.program.subsets.iter().map(|s| (s.id, s)).collect();
         let functions_by_id = prog.program.functions.iter().map(|f| (f.id, f)).collect();
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
+        let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
+        let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
 
         Self {
             prog,
@@ -47,6 +59,14 @@ impl<'a> LowerCtx<'a> {
             subsets_by_id,
             functions_by_id,
             methods_by_id,
+            classes_by_id,
+            traits_by_id,
+            heap_funcs: HashSet::new(),
+            heap_methods: HashSet::new(),
+            cur_heap: BoogieExpr::var("$Heap"),
+            old_heap: BoogieExpr::var("$Heap_old"),
+            cur_this: None,
+            label_heaps: HashMap::new(),
             tuple_arities: HashSet::new(),
             lambda_handles: HashMap::new(),
             def_rec_scc: None,
@@ -63,6 +83,18 @@ impl<'a> LowerCtx<'a> {
         message: impl Into<String>,
         kind: &'static str,
     ) -> AssertMeta {
+        self.alloc_assert_full(span, related, message, kind, false, false)
+    }
+
+    pub fn alloc_assert_full(
+        &mut self,
+        span: Span,
+        related: Option<Span>,
+        message: impl Into<String>,
+        kind: &'static str,
+        is_split_here: bool,
+        is_focus: bool,
+    ) -> AssertMeta {
         let id = self.next_assert_id;
         self.next_assert_id += 1;
         AssertMeta {
@@ -71,6 +103,31 @@ impl<'a> LowerCtx<'a> {
             related,
             message: message.into(),
             kind,
+            is_split_here,
+            is_focus,
+        }
+    }
+
+    #[must_use]
+    pub fn field_boogie_name(&self, owner: Option<DefId>, rec_ty: &Ty, field: &str) -> String {
+        if let Some(oid) = owner {
+            if let Some(c) = self.classes_by_id.get(&oid) {
+                return format!("{}.{}", c.boogie_name, field);
+            }
+            if let Some(t) = self.traits_by_id.get(&oid) {
+                return format!("{}.{}", t.boogie_name, field);
+            }
+        }
+        match rec_ty.unwrap_newtype_and_subset_base() {
+            Ty::Class { id, .. } => self.classes_by_id.get(id).map_or_else(
+                || format!("_Field.{field}"),
+                |c| format!("{}.{}", c.boogie_name, field),
+            ),
+            Ty::Trait { id, .. } => self.traits_by_id.get(id).map_or_else(
+                || format!("_Field.{field}"),
+                |t| format!("{}.{}", t.boogie_name, field),
+            ),
+            _ => format!("_Field.{field}"),
         }
     }
 
@@ -116,6 +173,7 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Map => BoogieExpr::app("Box_Map", vec![expr]),
             BoogieSort::Datatype => BoogieExpr::app("Box_Dt", vec![expr]),
             BoogieSort::Handle => BoogieExpr::app("Box_Handle", vec![expr]),
+            BoogieSort::Ref => BoogieExpr::app("Box_Ref", vec![expr]),
             BoogieSort::Box => expr,
             BoogieSort::Named(n) => BoogieExpr::app(format!("Box_{n}"), vec![expr]),
             _ => BoogieExpr::app("Box_Int", vec![expr]),
@@ -134,6 +192,7 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Map => BoogieExpr::app("Unbox_Map", vec![expr]),
             BoogieSort::Datatype => BoogieExpr::app("Unbox_Dt", vec![expr]),
             BoogieSort::Handle => BoogieExpr::app("Unbox_Handle", vec![expr]),
+            BoogieSort::Ref => BoogieExpr::app("Unbox_Ref", vec![expr]),
             BoogieSort::Box => expr,
             BoogieSort::Named(n) => BoogieExpr::app(format!("Unbox_{n}"), vec![expr]),
             _ => BoogieExpr::app("Unbox_Int", vec![expr]),
@@ -396,6 +455,20 @@ impl<'a> LowerCtx<'a> {
                         }
                     })
             }
+            Ty::Class {
+                nullable: false, ..
+            }
+            | Ty::Trait {
+                nullable: false, ..
+            }
+            | Ty::Array {
+                nullable: false, ..
+            }
+            | Ty::Object { nullable: false } => Some(BoogieExpr::bin(
+                BBinOp::Neq,
+                expr.clone(),
+                BoogieExpr::var("null"),
+            )),
             _ => None,
         }
     }

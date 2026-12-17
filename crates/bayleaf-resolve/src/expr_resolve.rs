@@ -1767,11 +1767,26 @@ fn resolve_expr_inner(
                 span: *sp,
             }
         }
-        Expr::Unchanged { span, .. } => TypedExpr {
-            kind: TypedExprKind::BoolLit(true),
-            ty: Ty::Bool,
-            span: *span,
-        },
+        Expr::Unchanged {
+            at_label,
+            frames,
+            span,
+        } => {
+            let mut exprs = Vec::new();
+            for fr in frames {
+                if let bayleaf_syntax::FrameExpr::Expr(e) = fr {
+                    exprs.push(resolve_expr(ctx, scope, e, None));
+                }
+            }
+            TypedExpr {
+                kind: TypedExprKind::Unchanged {
+                    at_label: at_label.as_ref().map(|id| id.name.clone()),
+                    exprs,
+                },
+                ty: Ty::Bool,
+                span: *span,
+            }
+        }
         Expr::StmtExpr { stmt, expr, span } => {
             let r_stmt = crate::stmt_resolve::resolve_stmt(ctx, scope, stmt);
             let r_expr = resolve_expr(ctx, scope, expr, expected);
@@ -1842,6 +1857,7 @@ pub fn resolve_new_expr(
     expected: Option<&Ty>,
     span: Span,
 ) -> TypedExpr {
+    let mut r_dims = Vec::with_capacity(dims.len());
     for d in dims {
         let rd = resolve_expr(ctx, scope, d, None);
         if !rd.ty.is_int_family()
@@ -1849,8 +1865,9 @@ pub fn resolve_new_expr(
         {
             let _ = ctx.unifier.unify(&rd.ty, &Ty::Int);
         }
+        r_dims.push(rd);
     }
-    let out_ty = if !dims.is_empty() {
+    if !dims.is_empty() {
         let elem_ty = match ty {
             Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
             None => match expected.map(|e| ctx.unifier.resolve(e)) {
@@ -1858,20 +1875,31 @@ pub fn resolve_new_expr(
                 _ => ctx.unifier.fresh_proxy(),
             },
         };
-        if let Some(init_expr) = init {
+        let r_init = init.map(|init_expr| {
             let init_exp = matches!(init_expr, Expr::Lambda { .. }).then(|| Ty::Arrow {
                 kind: bayleaf_syntax::ArrowKind::Total,
                 params: vec![Ty::Int; dims.len()],
                 ret: Box::new(elem_ty.clone()),
             });
-            let _ = resolve_expr(ctx, scope, init_expr, init_exp.as_ref());
-        }
-        Ty::Array {
+            Box::new(resolve_expr(ctx, scope, init_expr, init_exp.as_ref()))
+        });
+        let elem_resolved = ctx.unifier.resolve(&elem_ty);
+        let arr_ty = Ty::Array {
             dims: dims.len(),
-            elem: Box::new(ctx.unifier.resolve(&elem_ty)),
+            elem: Box::new(elem_resolved.clone()),
             nullable: false,
-        }
-    } else if matches!(init, Some(Expr::SeqDisplay(_, _))) {
+        };
+        return TypedExpr {
+            kind: TypedExprKind::NewArray {
+                elem_ty: elem_resolved,
+                dims: r_dims,
+                init: r_init,
+            },
+            ty: arr_ty,
+            span,
+        };
+    }
+    if matches!(init, Some(Expr::SeqDisplay(_, _))) {
         let elem_ty = match ty {
             Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
             None => match expected.map(|e| ctx.unifier.resolve(e)) {
@@ -1879,76 +1907,90 @@ pub fn resolve_new_expr(
                 _ => ctx.unifier.fresh_proxy(),
             },
         };
-        if let Some(init_expr) = init {
+        let r_init = init.map(|init_expr| {
             let seq_exp = Ty::Seq(Box::new(elem_ty.clone()));
-            let _ = resolve_expr(ctx, scope, init_expr, Some(&seq_exp));
-        }
-        Ty::Array {
+            Box::new(resolve_expr(ctx, scope, init_expr, Some(&seq_exp)))
+        });
+        let elem_resolved = ctx.unifier.resolve(&elem_ty);
+        let arr_ty = Ty::Array {
             dims: 1,
-            elem: Box::new(ctx.unifier.resolve(&elem_ty)),
+            elem: Box::new(elem_resolved.clone()),
             nullable: false,
-        }
-    } else {
-        let mut stripped_ctor_name: Option<String> = None;
-        let mut out = match ty {
-            Some(t) => {
-                let mut resolved = if let TypeExpr::Named {
-                    path,
-                    args,
-                    span: tspan,
-                } = t
-                    && path.len() >= 2
-                {
-                    let prev = ctx.report_unresolved_types;
-                    ctx.report_unresolved_types = false;
-                    let attempt = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
-                    ctx.report_unresolved_types = prev;
-                    if matches!(attempt, Ty::Error) {
-                        stripped_ctor_name = path.last().map(|id| id.name.clone());
-                        let stripped = TypeExpr::Named {
-                            path: path[..path.len() - 1].to_vec(),
-                            args: args.clone(),
-                            span: *tspan,
-                        };
-                        resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
-                    } else {
-                        attempt
-                    }
-                } else {
-                    resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
-                };
-                if let Ty::Class {
-                    id,
-                    name,
-                    args,
-                    nullable,
-                } = &resolved
-                    && args.is_empty()
-                    && let Some(cl) = ctx.class_decl(*id).cloned()
-                    && !cl.type_params.is_empty()
-                {
-                    let proxies = cl
-                        .type_params
-                        .iter()
-                        .map(|_| ctx.unifier.fresh_proxy())
-                        .collect();
-                    resolved = Ty::Class {
-                        id: *id,
-                        name: name.clone(),
-                        args: proxies,
-                        nullable: *nullable,
-                    };
-                }
-                resolved
-            }
-            None => expected.map_or(Ty::Object { nullable: false }, |e| ctx.unifier.resolve(e)),
         };
-        if let Some(exp) = expected {
-            let _ = ctx.unifier.unify(&out, exp);
-            out = ctx.unifier.resolve(&out);
+        return TypedExpr {
+            kind: TypedExprKind::NewArray {
+                elem_ty: elem_resolved,
+                dims: Vec::new(),
+                init: r_init,
+            },
+            ty: arr_ty,
+            span,
+        };
+    }
+
+    let mut stripped_ctor_name: Option<String> = None;
+    let mut out = match ty {
+        Some(t) => {
+            let mut resolved = if let TypeExpr::Named {
+                path,
+                args,
+                span: tspan,
+            } = t
+                && path.len() >= 2
+            {
+                let prev = ctx.report_unresolved_types;
+                ctx.report_unresolved_types = false;
+                let attempt = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
+                ctx.report_unresolved_types = prev;
+                if matches!(attempt, Ty::Error) {
+                    stripped_ctor_name = path.last().map(|id| id.name.clone());
+                    let stripped = TypeExpr::Named {
+                        path: path[..path.len() - 1].to_vec(),
+                        args: args.clone(),
+                        span: *tspan,
+                    };
+                    resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
+                } else {
+                    attempt
+                }
+            } else {
+                resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
+            };
+            if let Ty::Class {
+                id,
+                name,
+                args,
+                nullable,
+            } = &resolved
+                && args.is_empty()
+                && let Some(cl) = ctx.class_decl(*id).cloned()
+                && !cl.type_params.is_empty()
+            {
+                let proxies = cl
+                    .type_params
+                    .iter()
+                    .map(|_| ctx.unifier.fresh_proxy())
+                    .collect();
+                resolved = Ty::Class {
+                    id: *id,
+                    name: name.clone(),
+                    args: proxies,
+                    nullable: *nullable,
+                };
+            }
+            resolved
         }
-        if let Some(init_expr) = init {
-            let param_exps: Vec<Ty> = if let Ty::Class { id, args, .. } = &out
+        None => expected.map_or(Ty::Object { nullable: false }, |e| ctx.unifier.resolve(e)),
+    };
+    if let Some(exp) = expected {
+        let _ = ctx.unifier.unify(&out, exp);
+        out = ctx.unifier.resolve(&out);
+    }
+    let mut resolved_ctor_id: Option<DefId> = None;
+    let mut resolved_args: Vec<TypedExpr> = Vec::new();
+    if let Some(init_expr) = init {
+        let (ctor_found, param_exps): (Option<DefId>, Vec<Ty>) =
+            if let Ty::Class { id, args, .. } = &out
                 && let Some(cl) = ctx.class_decl(*id).cloned()
             {
                 let mapping: Vec<(u32, Ty)> = cl
@@ -1967,35 +2009,58 @@ pub fn resolve_new_expr(
                     }
                     wanted_ctor.map_or(Some(m), |cname| (m.name == cname).then_some(m))
                 });
-                ctor_opt.map_or_else(Vec::new, |m| {
-                    m.params
-                        .iter()
-                        .map(|p| p.ty.substitute_params(&mapping))
-                        .collect()
-                })
+                ctor_opt.map_or_else(
+                    || (None, Vec::new()),
+                    |m| {
+                        (
+                            Some(m.id),
+                            m.params
+                                .iter()
+                                .map(|p| p.ty.substitute_params(&mapping))
+                                .collect(),
+                        )
+                    },
+                )
             } else {
-                Vec::new()
+                (None, Vec::new())
             };
-            match init_expr {
-                Expr::Tuple(elems, _) => {
-                    for (idx, elem) in elems.iter().enumerate() {
-                        let _ = resolve_expr(ctx, scope, elem, param_exps.get(idx));
-                    }
-                }
-                Expr::Paren(inner, _) => {
-                    let _ = resolve_expr(ctx, scope, inner, param_exps.first());
-                }
-                other => {
-                    let _ = resolve_expr(ctx, scope, other, param_exps.first());
+        resolved_ctor_id = ctor_found;
+        match init_expr {
+            Expr::Tuple(elems, _) => {
+                for (idx, elem) in elems.iter().enumerate() {
+                    resolved_args.push(resolve_expr(ctx, scope, elem, param_exps.get(idx)));
                 }
             }
+            Expr::Paren(inner, _) => {
+                resolved_args.push(resolve_expr(ctx, scope, inner, param_exps.first()));
+            }
+            other => {
+                resolved_args.push(resolve_expr(ctx, scope, other, param_exps.first()));
+            }
         }
-        out
-    };
-    TypedExpr {
-        kind: TypedExprKind::Null,
-        ty: out_ty,
-        span,
+    }
+    let out_ty = ctx.unifier.resolve(&out);
+    match &out_ty {
+        Ty::Class { id, args, .. } => TypedExpr {
+            kind: TypedExprKind::NewObject {
+                class_id: Some(*id),
+                ctor_id: resolved_ctor_id,
+                type_args: args.clone(),
+                args: resolved_args,
+            },
+            ty: out_ty,
+            span,
+        },
+        _ => TypedExpr {
+            kind: TypedExprKind::NewObject {
+                class_id: None,
+                ctor_id: None,
+                type_args: Vec::new(),
+                args: resolved_args,
+            },
+            ty: out_ty,
+            span,
+        },
     }
 }
 
@@ -2048,8 +2113,13 @@ fn resolve_ident_expr(
         if let Some(member_ty) =
             crate::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, name)
         {
+            let owner = lookup_field_owner_on_ty(ctx, this_ty, name);
             return TypedExpr {
-                kind: TypedExprKind::Error,
+                kind: TypedExprKind::FieldRead {
+                    receiver: Box::new(this_expr),
+                    owner,
+                    field: name.to_owned(),
+                },
                 ty: member_ty,
                 span,
             };
@@ -2715,8 +2785,13 @@ fn resolve_member_expr(
     if let Some(member_ty) =
         crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
     {
+        let owner = lookup_field_owner_on_ty(ctx, &rec_ty, member_name);
         return TypedExpr {
-            kind: TypedExprKind::Error,
+            kind: TypedExprKind::FieldRead {
+                receiver: Box::new(rec),
+                owner,
+                field: member_name.to_owned(),
+            },
             ty: member_ty,
             span,
         };
@@ -2805,6 +2880,71 @@ fn resolve_builtin_member(
                 ty: set_ty,
                 span,
             })
+        }
+        (Ty::Array { dims, .. }, "Length") if *dims == 1 => Some(TypedExpr {
+            kind: TypedExprKind::ArrayLength {
+                receiver: Box::new(rec.clone()),
+                dim: 0,
+            },
+            ty: Ty::Int,
+            span,
+        }),
+        (Ty::Array { dims, .. }, name) if *dims > 1 && name.starts_with("Length") => name
+            .strip_prefix("Length")
+            .and_then(|rest| rest.parse::<usize>().ok())
+            .filter(|&d| d < *dims)
+            .map(|dim| TypedExpr {
+                kind: TypedExprKind::ArrayLength {
+                    receiver: Box::new(rec.clone()),
+                    dim,
+                },
+                ty: Ty::Int,
+                span,
+            }),
+        _ => None,
+    }
+}
+
+fn lookup_field_in_traits(
+    ctx: &ResolverCtx,
+    traits: &[Ty],
+    name: &str,
+    visited: &mut HashSet<DefId>,
+) -> Option<DefId> {
+    for ext in traits {
+        if let Ty::Trait { id, .. } = ext
+            && visited.insert(*id)
+            && let Some(tr) = ctx.trait_decl(*id)
+        {
+            if tr.fields.iter().any(|f| f.name == name) {
+                return Some(*id);
+            }
+            if let Some(found) = lookup_field_in_traits(ctx, &tr.extends, name, visited) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn lookup_field_owner_on_ty(ctx: &ResolverCtx, rec_ty: &Ty, name: &str) -> Option<DefId> {
+    let base = rec_ty.unwrap_newtype_and_subset_base();
+    let mut visited = HashSet::new();
+    match base {
+        Ty::Class { id, .. } => {
+            let cl = ctx.class_decl(*id)?;
+            if let Some(tid) = lookup_field_in_traits(ctx, &cl.extends, name, &mut visited) {
+                return Some(tid);
+            }
+            cl.fields.iter().any(|f| f.name == name).then_some(*id)
+        }
+        Ty::Trait { id, .. } => {
+            let tr = ctx.trait_decl(*id)?;
+            if tr.fields.iter().any(|f| f.name == name) {
+                return Some(*id);
+            }
+            lookup_field_in_traits(ctx, &tr.extends, name, &mut visited)
         }
         _ => None,
     }

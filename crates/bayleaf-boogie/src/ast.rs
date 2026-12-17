@@ -18,6 +18,8 @@ pub enum BoogieSort {
     Datatype,
     Handle,
     Ref,
+    Field,
+    Heap,
     Named(String),
 }
 
@@ -140,6 +142,11 @@ impl BoogieExpr {
     }
 
     #[must_use]
+    pub fn neq(left: Self, right: Self) -> Self {
+        Self::bin(BBinOp::Neq, left, right)
+    }
+
+    #[must_use]
     pub fn forall(
         vars: Vec<(String, BoogieSort)>,
         triggers: Vec<Vec<Self>>,
@@ -163,6 +170,8 @@ pub struct AssertMeta {
     pub related: Option<Span>,
     pub message: String,
     pub kind: &'static str,
+    pub is_split_here: bool,
+    pub is_focus: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

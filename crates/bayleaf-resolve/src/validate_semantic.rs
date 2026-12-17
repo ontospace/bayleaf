@@ -2364,6 +2364,43 @@ fn check_expr_sem(
             check_stmt_sem(ctx, meta, stmt_sc, &empty, ghosts, stmt, diags);
             check_expr_sem(ctx, meta, sc, ghosts, inner, diags);
         }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            check_expr_sem(ctx, meta, sc, ghosts, receiver, diags);
+        }
+        TypedExprKind::NewObject { ctor_id, args, .. } => {
+            let ctor_opt = ctor_id.and_then(|cid| ctx.method(cid));
+            let m_ghost = ctor_opt.is_some_and(|m| is_method_ghost(meta, m));
+            for (idx, a) in args.iter().enumerate() {
+                let p_ghost = m_ghost
+                    || ctor_opt.is_some_and(|m| m.params.get(idx).is_some_and(|p| p.is_ghost));
+                let a_sc = if p_ghost {
+                    SemCtx {
+                        in_ghost: true,
+                        ..sc
+                    }
+                } else {
+                    sc
+                };
+                check_expr_sem(ctx, meta, a_sc, ghosts, a, diags);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                check_expr_sem(ctx, meta, sc, ghosts, d, diags);
+            }
+            if let Some(i) = init {
+                check_expr_sem(ctx, meta, sc, ghosts, i, diags);
+            }
+        }
+        TypedExprKind::Unchanged { exprs, .. } => {
+            let u_sc = SemCtx {
+                allow_old: true,
+                ..sc
+            };
+            for e in exprs {
+                check_expr_sem(ctx, meta, u_sc, ghosts, e, diags);
+            }
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
@@ -2691,6 +2728,7 @@ fn check_stmt_sem(
             invariants,
             decreases,
             body,
+            ..
         } => {
             let cond_ghost = cond
                 .as_ref()
@@ -3221,7 +3259,9 @@ fn expr_references_ghost(
     match &expr.kind {
         TypedExprKind::Local(id, _) => ghosts.contains(id),
         TypedExprKind::ConstRef(cid, _) => meta.ghost_consts.contains(cid),
-        TypedExprKind::Old { .. } | TypedExprKind::Fresh { .. } => true,
+        TypedExprKind::Old { .. }
+        | TypedExprKind::Fresh { .. }
+        | TypedExprKind::Unchanged { .. } => true,
         TypedExprKind::Quantifier {
             kind,
             binders,
@@ -3346,8 +3386,26 @@ fn expr_references_ghost(
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
         | TypedExprKind::DatatypeDestructor { receiver: e, .. }
-        | TypedExprKind::TupleIndex { receiver: e, .. } => {
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => {
             expr_references_ghost(ctx, meta, ghosts, e)
+        }
+        TypedExprKind::NewObject { ctor_id, args, .. } => {
+            let ctor_opt = ctor_id.and_then(|cid| ctx.method(cid));
+            ctor_opt.is_some_and(|m| is_method_ghost(meta, m))
+                || args.iter().enumerate().any(|(idx, a)| {
+                    let is_ghost_param =
+                        ctor_opt.is_some_and(|m| m.params.get(idx).is_some_and(|p| p.is_ghost));
+                    !is_ghost_param && expr_references_ghost(ctx, meta, ghosts, a)
+                })
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            dims.iter()
+                .any(|d| expr_references_ghost(ctx, meta, ghosts, d))
+                || init
+                    .as_deref()
+                    .is_some_and(|i| expr_references_ghost(ctx, meta, ghosts, i))
         }
         TypedExprKind::If {
             cond,

@@ -109,6 +109,22 @@ fn mark_symbol_tags(sym: &str, syms: &mut HashSet<String>, tags: &mut HashSet<St
         tags.insert("Map".to_owned());
     } else if sym.starts_with("char#") {
         tags.insert("char".to_owned());
+    } else if matches!(
+        sym,
+        "null"
+            | "alloc"
+            | "read"
+            | "update"
+            | "$HeapSucc"
+            | "$IsGoodHeap"
+            | "IndexField"
+            | "IndexField_Inverse"
+            | "Seq#FromArray"
+            | "Box_Ref"
+            | "Unbox_Ref"
+    ) || sym.starts_with("_System.array")
+    {
+        tags.insert("Heap".to_owned());
     } else if sym == "$LZ" || sym == "$LS" || sym == "AsFuelBottom" {
         tags.insert("LayerType".to_owned());
     } else if sym.starts_with("is#") {
@@ -135,6 +151,9 @@ fn collect_sort(sort: &BoogieSort, syms: &mut HashSet<String>, tags: &mut HashSe
         }
         BoogieSort::Char => {
             tags.insert("char".to_owned());
+        }
+        BoogieSort::Heap | BoogieSort::Field | BoogieSort::Ref => {
+            tags.insert("Heap".to_owned());
         }
         BoogieSort::Named(s) => {
             syms.insert(s.clone());

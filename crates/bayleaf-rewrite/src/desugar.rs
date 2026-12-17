@@ -316,6 +316,27 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
             desugar_stmt(ctx, stmt);
             desugar_expr(ctx, inner);
         }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            desugar_expr(ctx, receiver);
+        }
+        TypedExprKind::NewObject { args, .. } => {
+            for a in args {
+                desugar_expr(ctx, a);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                desugar_expr(ctx, d);
+            }
+            if let Some(i) = init {
+                desugar_expr(ctx, i);
+            }
+        }
+        TypedExprKind::Unchanged { exprs, .. } => {
+            for e in exprs {
+                desugar_expr(ctx, e);
+            }
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
@@ -391,6 +412,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             cond,
             invariants,
             decreases,
+            modifies,
             body,
         } => {
             if let Some(c) = cond {
@@ -404,6 +426,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     desugar_expr(ctx, e);
                 }
             }
+            for m in modifies {
+                desugar_expr(ctx, m);
+            }
             if let Some(b) = body {
                 desugar_stmt_list(ctx, b);
             }
@@ -415,6 +440,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             end,
             invariants,
             decreases,
+            modifies,
             body,
         } => {
             desugar_expr(ctx, start);
@@ -428,6 +454,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 if let TypedDecreases::Expr(e) = d {
                     desugar_expr(ctx, e);
                 }
+            }
+            for m in modifies.iter_mut() {
+                desugar_expr(ctx, m);
             }
             if let Some(b) = body {
                 desugar_stmt_list(ctx, b);
@@ -549,6 +578,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                             cond: cond_expr,
                             invariants: all_invs,
                             decreases: all_decs,
+                            modifies: modifies.clone(),
                             body: loop_body,
                         },
                         span: sp,
@@ -623,6 +653,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             label,
             expr: inner,
             by_block,
+            ..
         } => {
             desugar_expr(ctx, inner);
             if let Some(blk) = by_block {
@@ -633,6 +664,8 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         label: label.clone(),
                         expr: inner.clone(),
                         by_block: None,
+                        is_split_here: false,
+                        is_focus: false,
                     },
                     span: sp,
                 });
@@ -701,6 +734,8 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         label: None,
                         expr: step_expr,
                         by_block: None,
+                        is_split_here: false,
+                        is_focus: false,
                     },
                     span: lines[idx].expr.span,
                 });
@@ -787,6 +822,8 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                             label: None,
                             expr: ens.clone(),
                             by_block: None,
+                            is_split_here: false,
+                            is_focus: false,
                         },
                         span: ens.span,
                     });

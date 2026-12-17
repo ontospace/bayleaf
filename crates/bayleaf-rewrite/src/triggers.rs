@@ -121,6 +121,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             cond,
             invariants,
             decreases,
+            modifies,
             body,
         } => {
             if let Some(c) = cond {
@@ -133,6 +134,9 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
                 if let TypedDecreases::Expr(e) = d {
                     rewrite_expr_quantifiers(e);
                 }
+            }
+            for m in modifies {
+                rewrite_expr_quantifiers(m);
             }
             if let Some(b) = body {
                 rewrite_stmt_list(b);
@@ -386,6 +390,27 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
             rewrite_stmt(stmt);
             rewrite_expr_quantifiers(inner);
+        }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            rewrite_expr_quantifiers(receiver);
+        }
+        TypedExprKind::NewObject { args, .. } => {
+            for a in args {
+                rewrite_expr_quantifiers(a);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                rewrite_expr_quantifiers(d);
+            }
+            if let Some(i) = init {
+                rewrite_expr_quantifiers(i);
+            }
+        }
+        TypedExprKind::Unchanged { exprs, .. } => {
+            for e in exprs {
+                rewrite_expr_quantifiers(e);
+            }
         }
         TypedExprKind::ChainedRel { .. }
         | TypedExprKind::Match { .. }

@@ -929,6 +929,37 @@ fn validate_expr(
             validate_stmt(ctx, meta, bctx, stmt, diags);
             validate_expr(ctx, meta, bctx, inner, diags);
         }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            validate_expr(ctx, meta, bctx, receiver, diags);
+        }
+        TypedExprKind::NewObject {
+            type_args, args, ..
+        } => {
+            for ta in type_args {
+                check_no_proxy(ta, expr.span, diags);
+            }
+            for a in args {
+                validate_expr(ctx, meta, bctx, a, diags);
+            }
+        }
+        TypedExprKind::NewArray {
+            elem_ty,
+            dims,
+            init,
+        } => {
+            check_no_proxy(elem_ty, expr.span, diags);
+            for d in dims {
+                validate_expr(ctx, meta, bctx, d, diags);
+            }
+            if let Some(i) = init {
+                validate_expr(ctx, meta, bctx, i, diags);
+            }
+        }
+        TypedExprKind::Unchanged { exprs, .. } => {
+            for e in exprs {
+                validate_expr(ctx, meta, bctx, e, diags);
+            }
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(_)
@@ -1094,6 +1125,7 @@ fn validate_stmt(
             cond,
             invariants,
             decreases,
+            modifies,
             body,
         } => {
             if let Some(c) = cond {
@@ -1106,6 +1138,9 @@ fn validate_stmt(
                 if let TypedDecreases::Expr(e) = d {
                     validate_expr(ctx, meta, bctx, e, diags);
                 }
+            }
+            for m in modifies {
+                validate_expr(ctx, meta, bctx, m, diags);
             }
             if let Some(b) = body {
                 for s in b {
@@ -1257,6 +1292,7 @@ fn check_assign_lhs(
             field,
             ty,
             span,
+            ..
         } => {
             // Check mutable field vs function/method/const.
             if !is_mutable_member_on_ty(
