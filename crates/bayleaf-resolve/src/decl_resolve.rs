@@ -11,8 +11,8 @@ use bayleaf_syntax::{
 
 use crate::hir::{
     ClassHir, ConstHir, DatatypeCtorHir, DatatypeFieldHir, DatatypeHir, FieldHir, FunctionHir,
-    MethodHir, NewtypeHir, OpaqueTypeHir, SubsetTypeHir, TraitHir, TypeParamHir, TypedExpr,
-    TypedExprKind, VarDeclHir,
+    MethodHir, NewtypeHir, OpaqueTypeHir, ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir,
+    TypedExpr, TypedExprKind, VarDeclHir,
 };
 use crate::scope::{LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
 use crate::types::{DefId, Ty};
@@ -758,6 +758,7 @@ fn register_iterator(
         is_ghost: true,
         is_opaque: false,
         is_axiom: false,
+        is_concurrent: false,
         verify_disabled: true,
         is_recursive: false,
         scc_id: None,
@@ -794,6 +795,7 @@ fn register_iterator(
         is_test: false,
         is_opaque: false,
         is_axiom: false,
+        is_concurrent: false,
         verify_disabled: true,
         is_recursive: false,
         scc_id: None,
@@ -814,6 +816,8 @@ fn register_iterator(
         requires: Vec::new(),
         ensures: Vec::new(),
         reads: Vec::new(),
+        has_explicit_reads: false,
+        reads_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
@@ -3738,6 +3742,7 @@ fn register_function(
             && matches!(f.kind, FunctionKind::Function | FunctionKind::Predicate));
     let is_opaque = f.is_opaque || has_attr(&f.attrs, "opaque");
     let is_axiom = has_attr(&f.attrs, "axiom");
+    let is_concurrent = has_attr(&f.attrs, "concurrent");
     let verify_disabled = attr_bool(&f.attrs, "verify") == Some(false);
 
     ctx.program.functions.push(FunctionHir {
@@ -3752,6 +3757,7 @@ fn register_function(
         is_ghost,
         is_opaque,
         is_axiom,
+        is_concurrent,
         verify_disabled,
         is_recursive: false,
         scc_id: None,
@@ -3858,6 +3864,7 @@ fn register_method(
 
     let is_opaque = m.is_opaque || has_attr(&m.attrs, "opaque");
     let is_axiom = has_attr(&m.attrs, "axiom");
+    let is_concurrent = has_attr(&m.attrs, "concurrent");
     let verify_disabled = attr_bool(&m.attrs, "verify") == Some(false);
     let induction_disabled = attr_bool(&m.attrs, "induction") == Some(false);
     let is_ghost = is_lemma || m.is_ghost;
@@ -3876,6 +3883,7 @@ fn register_method(
         is_test,
         is_opaque,
         is_axiom,
+        is_concurrent,
         verify_disabled,
         is_recursive: false,
         scc_id: None,
@@ -3888,6 +3896,8 @@ fn register_method(
         requires: Vec::new(),
         ensures: Vec::new(),
         reads: Vec::new(),
+        has_explicit_reads: false,
+        reads_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
@@ -5458,6 +5468,107 @@ pub fn extract_fuel_attr(attrs: &[Attribute]) -> Option<usize> {
     }
 }
 
+fn extended_trait_ids(prog: &ResolvedProgram, owner: DefId) -> Vec<DefId> {
+    let extends: &[Ty] = prog
+        .classes
+        .iter()
+        .find(|c| c.id == owner)
+        .map(|c| c.extends.as_slice())
+        .or_else(|| {
+            prog.datatypes
+                .iter()
+                .find(|d| d.id == owner)
+                .map(|d| d.extends.as_slice())
+        })
+        .or_else(|| {
+            prog.newtypes
+                .iter()
+                .find(|n| n.id == owner)
+                .map(|n| n.extends.as_slice())
+        })
+        .or_else(|| {
+            prog.opaques
+                .iter()
+                .find(|o| o.id == owner)
+                .map(|o| o.extends.as_slice())
+        })
+        .or_else(|| {
+            prog.traits
+                .iter()
+                .find(|t| t.id == owner)
+                .map(|t| t.extends.as_slice())
+        })
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&[Ty]> = vec![extends];
+    while let Some(cur) = stack.pop() {
+        for ty in cur {
+            if let Ty::Trait { id, .. } = ty.unwrap_subset_base()
+                && seen.insert(*id)
+            {
+                out.push(*id);
+                if let Some(tr) = prog.traits.iter().find(|t| t.id == *id) {
+                    stack.push(&tr.extends);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn add_trait_override_func_edges(
+    prog: &ResolvedProgram,
+    id_to_idx: &HashMap<DefId, usize>,
+    func_edges: &mut [Vec<usize>],
+) {
+    for (idx, func) in prog.functions.iter().enumerate() {
+        if !func.is_static
+            && let Some(owner) = func.enclosing_datatype
+        {
+            for tid in extended_trait_ids(prog, owner) {
+                if let Some(tr) = prog.traits.iter().find(|t| t.id == tid) {
+                    for pfid in &tr.functions {
+                        if let Some(&pidx) = id_to_idx.get(pfid)
+                            && !prog.functions[pidx].is_static
+                            && prog.functions[pidx].name == func.name
+                            && pidx != idx
+                        {
+                            func_edges[pidx].push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_trait_override_meth_edges(
+    prog: &ResolvedProgram,
+    id_to_idx: &HashMap<DefId, usize>,
+    meth_edges: &mut [Vec<usize>],
+) {
+    for (idx, meth) in prog.methods.iter().enumerate() {
+        if !meth.is_static
+            && let Some(owner) = meth.enclosing_datatype
+        {
+            for tid in extended_trait_ids(prog, owner) {
+                if let Some(tr) = prog.traits.iter().find(|t| t.id == tid) {
+                    for pmid in &tr.methods {
+                        if let Some(&pidx) = id_to_idx.get(pmid)
+                            && !prog.methods[pidx].is_static
+                            && prog.methods[pidx].name == meth.name
+                            && pidx != idx
+                        {
+                            meth_edges[pidx].push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Tarjan SCC recursion analysis over function and method call graphs.
 pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
     let n_funcs = ctx.program.functions.len();
@@ -5487,6 +5598,7 @@ pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
             }
         }
     }
+    add_trait_override_func_edges(&ctx.program, &id_to_idx, &mut func_edges);
 
     let sccs = tarjan_scc(n_funcs, &func_edges);
     for (scc_id, comp) in sccs.iter().enumerate() {
@@ -5522,6 +5634,7 @@ pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
             }
         }
     }
+    add_trait_override_meth_edges(&ctx.program, &m_id_to_idx, &mut meth_edges);
 
     let m_sccs = tarjan_scc(n_methods, &meth_edges);
     for (scc_id, comp) in m_sccs.iter().enumerate() {

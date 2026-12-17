@@ -722,7 +722,12 @@ fn resolve_method_bodies(
         }
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
-        let (reads, _) = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
+        let has_explicit_reads = pm
+            .decl
+            .specs
+            .iter()
+            .any(|sp| matches!(sp, SpecClause::Reads { .. }));
+        let (reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
         let mut modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
         if !m.is_static
             && m.kind == MethodKind::Method
@@ -746,6 +751,8 @@ fn resolve_method_bodies(
             target.requires = requires;
             target.ensures = ensures;
             target.reads = reads;
+            target.has_explicit_reads = has_explicit_reads;
+            target.reads_star = reads_star;
             target.modifies = modifies;
             target.decreases = decreases;
             target.has_explicit_decreases = has_explicit_decreases;
@@ -2510,7 +2517,99 @@ fn resolve_extract_into_expr(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn hoist_expr_to_local(
+    ctx: &mut ResolverCtx,
+    expr: TypedExpr,
+    prefix: &str,
+    is_ghost: bool,
+    stmts: &mut Vec<TypedStmt>,
+) -> TypedExpr {
+    let lid = ctx.alloc_local();
+    let lname = format!("{prefix}_{}", lid.0);
+    let ty = expr.ty.clone();
+    let sp = expr.span;
+    stmts.push(TypedStmt {
+        kind: TypedStmtKind::VarDecl {
+            vars: vec![VarDeclHir {
+                id: lid,
+                name: lname.clone(),
+                ty: ty.clone(),
+                is_ghost,
+                is_assumption: false,
+                default: None,
+                span: sp,
+            }],
+            init: Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(expr)])),
+        },
+        span: sp,
+    });
+    TypedExpr {
+        kind: TypedExprKind::Local(lid, lname),
+        ty,
+        span: sp,
+    }
+}
+
+fn hoist_bind_lhs(
+    ctx: &mut ResolverCtx,
+    outs: &[TypedAssignLhs],
+    is_ghost: bool,
+    stmts: &mut Vec<TypedStmt>,
+) -> Vec<TypedAssignLhs> {
+    outs.iter()
+        .map(|lhs| match lhs {
+            TypedAssignLhs::Local(..) => lhs.clone(),
+            TypedAssignLhs::Field {
+                receiver,
+                owner,
+                field,
+                ty,
+                span,
+            } => {
+                let rec = hoist_expr_to_local(
+                    ctx,
+                    receiver.as_ref().clone(),
+                    "$lhs_rec",
+                    is_ghost,
+                    stmts,
+                );
+                TypedAssignLhs::Field {
+                    receiver: Box::new(rec),
+                    owner: *owner,
+                    field: field.clone(),
+                    ty: ty.clone(),
+                    span: *span,
+                }
+            }
+            TypedAssignLhs::Index {
+                receiver,
+                indices,
+                ty,
+                span,
+            } => {
+                let rec = hoist_expr_to_local(
+                    ctx,
+                    receiver.as_ref().clone(),
+                    "$lhs_rec",
+                    is_ghost,
+                    stmts,
+                );
+                let hoisted_idxs = indices
+                    .iter()
+                    .map(|idx| hoist_expr_to_local(ctx, idx.clone(), "$lhs_idx", is_ghost, stmts))
+                    .collect();
+                TypedAssignLhs::Index {
+                    receiver: Box::new(rec),
+                    indices: hoisted_idxs,
+                    ty: ty.clone(),
+                    span: *span,
+                }
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_bind_or_return_method_stmts(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -2540,9 +2639,6 @@ fn build_bind_or_return_method_stmts(
         span,
     };
     let tmp_lhs = TypedAssignLhs::Local(tmp_id, tmp_name.clone(), tmp_ty.clone(), span);
-    let mut mc_outs = Vec::with_capacity(outs.len() + 1);
-    mc_outs.push(tmp_lhs);
-    mc_outs.extend(outs.iter().skip(usize::from(!shift_void)).cloned());
 
     let mut stmts = Vec::new();
     if let Some(vars) = r_vars {
@@ -2551,6 +2647,7 @@ fn build_bind_or_return_method_stmts(
             span,
         });
     }
+    let hoisted_outs = hoist_bind_lhs(ctx, outs, is_ghost, &mut stmts);
     stmts.push(TypedStmt {
         kind: TypedStmtKind::VarDecl {
             vars: vec![tmp_var],
@@ -2558,6 +2655,43 @@ fn build_bind_or_return_method_stmts(
         },
         span,
     });
+
+    let use_parallel = hoisted_outs.len() >= 2;
+    let mut mc_outs = Vec::with_capacity(hoisted_outs.len() + 1);
+    mc_outs.push(tmp_lhs);
+    let mut captured_outs: Vec<(LocalId, String, Ty)> = Vec::new();
+    if use_parallel {
+        let start_idx = usize::from(!shift_void);
+        for lhs_i in &hoisted_outs[start_idx..] {
+            let oid = ctx.alloc_local();
+            let oname = format!("$bind_out_{}", oid.0);
+            let oty = match lhs_i {
+                TypedAssignLhs::Local(_, _, ty, _)
+                | TypedAssignLhs::Field { ty, .. }
+                | TypedAssignLhs::Index { ty, .. } => ty.clone(),
+            };
+            stmts.push(TypedStmt {
+                kind: TypedStmtKind::VarDecl {
+                    vars: vec![VarDeclHir {
+                        id: oid,
+                        name: oname.clone(),
+                        ty: oty.clone(),
+                        is_ghost,
+                        is_assumption: false,
+                        default: None,
+                        span,
+                    }],
+                    init: None,
+                },
+                span,
+            });
+            mc_outs.push(TypedAssignLhs::Local(oid, oname.clone(), oty.clone(), span));
+            captured_outs.push((oid, oname, oty));
+        }
+    } else {
+        mc_outs.extend(hoisted_outs.iter().skip(usize::from(!shift_void)).cloned());
+    }
+
     stmts.push(TypedStmt {
         kind: TypedStmtKind::MethodCall {
             method: call.0,
@@ -2586,8 +2720,72 @@ fn build_bind_or_return_method_stmts(
         span,
     };
     append_bind_check_stmts(ctx, scope, bind_tmp, expect_kind, expect_msg, &mut stmts);
-    if !shift_void
-        && let Some(lhs0) = outs.first().cloned()
+    if use_parallel {
+        if shift_void {
+            let rhs_all = captured_outs
+                .into_iter()
+                .map(|(oid, oname, oty)| {
+                    TypedAssignRhs::Expr(TypedExpr {
+                        kind: TypedExprKind::Local(oid, oname),
+                        ty: oty,
+                        span,
+                    })
+                })
+                .collect();
+            stmts.push(TypedStmt {
+                kind: TypedStmtKind::Assign {
+                    lhs: hoisted_outs,
+                    rhs: rhs_all,
+                },
+                span,
+            });
+        } else {
+            let exp0 = hoisted_outs.first().map(|lhs0| match lhs0 {
+                TypedAssignLhs::Local(_, _, ty, _)
+                | TypedAssignLhs::Field { ty, .. }
+                | TypedAssignLhs::Index { ty, .. } => ty.clone(),
+            });
+            let mut rhs_all: Vec<TypedAssignRhs> = Vec::with_capacity(hoisted_outs.len());
+            if has_failure_member(ctx, &tmp_ty, "Extract") {
+                let ext_expr =
+                    resolve_extract_into_expr(ctx, scope, bind_tmp, exp0.as_ref(), &mut stmts);
+                rhs_all.push(TypedAssignRhs::Expr(ext_expr));
+                for (oid, oname, oty) in captured_outs {
+                    rhs_all.push(TypedAssignRhs::Expr(TypedExpr {
+                        kind: TypedExprKind::Local(oid, oname),
+                        ty: oty,
+                        span,
+                    }));
+                }
+                stmts.push(TypedStmt {
+                    kind: TypedStmtKind::Assign {
+                        lhs: hoisted_outs,
+                        rhs: rhs_all,
+                    },
+                    span,
+                });
+            } else {
+                let rest_rhs = captured_outs
+                    .into_iter()
+                    .map(|(oid, oname, oty)| {
+                        TypedAssignRhs::Expr(TypedExpr {
+                            kind: TypedExprKind::Local(oid, oname),
+                            ty: oty,
+                            span,
+                        })
+                    })
+                    .collect();
+                stmts.push(TypedStmt {
+                    kind: TypedStmtKind::Assign {
+                        lhs: hoisted_outs[1..].to_vec(),
+                        rhs: rest_rhs,
+                    },
+                    span,
+                });
+            }
+        }
+    } else if !shift_void
+        && let Some(lhs0) = hoisted_outs.first().cloned()
         && has_failure_member(ctx, &tmp_ty, "Extract")
     {
         let exp0 = match &lhs0 {

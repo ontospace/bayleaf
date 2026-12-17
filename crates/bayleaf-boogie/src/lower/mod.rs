@@ -51,6 +51,9 @@ pub struct LowerCtx<'a> {
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
+    pub type_tags: HashMap<String, i64>,
+    pub active_type_param_tags: HashMap<u32, BoogieExpr>,
+    pub active_type_param_tys: HashMap<u32, Ty>,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -106,6 +109,9 @@ impl<'a> LowerCtx<'a> {
             heap_in_scope: false,
             in_ghost_wf: false,
             alloc_datatypes: HashSet::new(),
+            type_tags: HashMap::new(),
+            active_type_param_tags: HashMap::new(),
+            active_type_param_tys: HashMap::new(),
             next_assert_id: 0,
             next_tmp_id: 0,
         }
@@ -205,6 +211,34 @@ impl<'a> LowerCtx<'a> {
         let id = self.next_tmp_id;
         self.next_tmp_id += 1;
         format!("{prefix}_{id}")
+    }
+
+    pub fn type_tag_expr(&mut self, ty: &Ty) -> BoogieExpr {
+        let substituted;
+        let eff_ty = if self.active_type_param_tys.is_empty() {
+            ty
+        } else {
+            let mapping: Vec<(u32, Ty)> = self
+                .active_type_param_tys
+                .iter()
+                .map(|(&id, t)| (id, t.clone()))
+                .collect();
+            substituted = ty.substitute_params(&mapping);
+            &substituted
+        };
+        if let Ty::TypeParam { id, .. } = eff_ty
+            && let Some(e) = self.active_type_param_tags.get(id)
+        {
+            return e.clone();
+        }
+        let key = canonical_ty_key(eff_ty);
+        if let Some(&tag) = self.type_tags.get(&key) {
+            BoogieExpr::int(tag)
+        } else {
+            let tag = i64::try_from(self.type_tags.len() + 1).unwrap_or(1);
+            self.type_tags.insert(key, tag);
+            BoogieExpr::int(tag)
+        }
     }
 
     #[must_use]

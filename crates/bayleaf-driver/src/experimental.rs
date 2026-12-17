@@ -532,6 +532,7 @@ fn function_precondition_is_vacuous(
         is_test: false,
         is_opaque: false,
         is_axiom: false,
+        is_concurrent: false,
         verify_disabled: false,
         is_recursive: false,
         scc_id: None,
@@ -542,6 +543,8 @@ fn function_precondition_is_vacuous(
         params: f.params.clone(),
         returns: Vec::new(),
         requires: f.requires.clone(),
+        has_explicit_reads: false,
+        reads_star: false,
         ensures: vec![SpecClauseHir {
             kind: SpecKind::Ensures,
             is_free: false,

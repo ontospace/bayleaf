@@ -1569,10 +1569,29 @@ fn compute_heap_usage(prog: &ResolvedProgram) -> (HashSet<DefId>, HashSet<DefId>
     (heap_funcs, heap_methods)
 }
 
+fn collect_trait_ancestors(
+    ctx: &LowerCtx<'_>,
+    extends: &[Ty],
+    seen: &mut HashSet<DefId>,
+    out: &mut Vec<DefId>,
+) {
+    for ty in extends {
+        if let Ty::Trait { id, .. } = ty.unwrap_subset_base()
+            && seen.insert(*id)
+        {
+            out.push(*id);
+            if let Some(tr) = ctx.traits_by_id.get(id) {
+                collect_trait_ancestors(ctx, &tr.extends, seen, out);
+            }
+        }
+    }
+}
+
 fn emit_field_decls(
     ctx: &mut LowerCtx<'_>,
     owner_bname: &str,
     fields: &[FieldHir],
+    owner_ids: Option<&[DefId]>,
     seen: &mut HashSet<String>,
 ) {
     for fld in fields {
@@ -1588,6 +1607,13 @@ fn emit_field_decls(
             uses: uses.clone(),
         });
 
+        let Some(dtype_ids) = owner_ids else {
+            continue;
+        };
+        if dtype_ids.is_empty() {
+            continue;
+        }
+
         let h = BoogieExpr::var("h");
         let o = BoogieExpr::var("o");
         let sel = BoogieExpr::Select(
@@ -1596,24 +1622,37 @@ fn emit_field_decls(
         );
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
         let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
+        let o_alloc = BoogieExpr::app(
+            "Unbox_Bool",
+            vec![BoogieExpr::Select(
+                Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(o.clone()))),
+                Box::new(BoogieExpr::var("alloc")),
+            )],
+        );
         if let Some(val_ac) = ctx.alloc_constraint(&unboxed, &fld.ty, &h) {
-            let o_alloc = BoogieExpr::app(
-                "Unbox_Bool",
-                vec![BoogieExpr::Select(
-                    Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(o.clone()))),
-                    Box::new(BoogieExpr::var("alloc")),
-                )],
-            );
-            let val_alloc = BoogieExpr::implies(o_alloc, val_ac);
+            let val_alloc = BoogieExpr::implies(o_alloc.clone(), val_ac);
             prop = Some(match prop {
                 None => val_alloc,
                 Some(prev) => BoogieExpr::and(prev, val_alloc),
             });
         }
         if let Some(tc) = prop {
+            let dtype_guard = dtype_ids
+                .iter()
+                .map(|cid| {
+                    BoogieExpr::eq(
+                        BoogieExpr::app("dtype", vec![o.clone()]),
+                        BoogieExpr::int(i64::from(cid.0)),
+                    )
+                })
+                .reduce(BoogieExpr::or)
+                .unwrap_or(BoogieExpr::BoolLit(false));
             let guard = BoogieExpr::and(
-                BoogieExpr::app("$IsGoodHeap", vec![h]),
-                BoogieExpr::neq(o, BoogieExpr::var("null")),
+                BoogieExpr::and(
+                    BoogieExpr::app("$IsGoodHeap", vec![h]),
+                    BoogieExpr::neq(o, BoogieExpr::var("null")),
+                ),
+                BoogieExpr::and(o_alloc, dtype_guard),
             );
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
@@ -1634,15 +1673,30 @@ fn emit_field_decls(
 fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let classes: Vec<ClassHir> = ctx.prog.program.classes.clone();
     let traits: Vec<TraitHir> = ctx.prog.program.traits.clone();
+    let mut trait_implementors: HashMap<DefId, Vec<DefId>> = HashMap::new();
+    for cls in &classes {
+        if !reachable.classes.contains(&cls.id) {
+            continue;
+        }
+        let mut ancestors = Vec::new();
+        collect_trait_ancestors(ctx, &cls.extends, &mut HashSet::new(), &mut ancestors);
+        for tid in ancestors {
+            trait_implementors.entry(tid).or_default().push(cls.id);
+        }
+    }
     let mut seen = HashSet::new();
     for tr in &traits {
         if reachable.traits.contains(&tr.id) {
-            emit_field_decls(ctx, &tr.boogie_name, &tr.fields, &mut seen);
+            let impls = trait_implementors
+                .get(&tr.id)
+                .map_or(&[][..], Vec::as_slice);
+            emit_field_decls(ctx, &tr.boogie_name, &tr.fields, Some(impls), &mut seen);
         }
     }
     for cls in &classes {
         if reachable.classes.contains(&cls.id) {
-            emit_field_decls(ctx, &cls.boogie_name, &cls.fields, &mut seen);
+            let cid = [cls.id];
+            emit_field_decls(ctx, &cls.boogie_name, &cls.fields, Some(&cid), &mut seen);
         }
     }
 }
@@ -3215,7 +3269,11 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             uses: uses.clone(),
         });
         let c_var = BoogieExpr::var(&c_name);
-        if let Some(tc) = ctx.type_constraint(&c_var, &c.ty) {
+        let is_ref_instance_const = !c.is_static
+            && c.enclosing_type.is_some_and(|eid| {
+                ctx.classes_by_id.contains_key(&eid) || ctx.traits_by_id.contains_key(&eid)
+            });
+        if !is_ref_instance_const && let Some(tc) = ctx.type_constraint(&c_var, &c.ty) {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: tc,
                 uses: uses.clone(),
@@ -3303,6 +3361,7 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let tf_uses_heap = ctx.heap_funcs.contains(&tf.id);
     let f_uses_heap = ctx.heap_funcs.contains(&f.id);
     if tf.params.len() != f.params.len()
+        || tf.type_params.len() != f.type_params.len()
         || tf.is_recursive != f.is_recursive
         || is_twostate_fn(tf) != is_twostate_fn(f)
     {
@@ -3331,6 +3390,12 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         if f_uses_heap {
             f_call_args.push(BoogieExpr::var("$Heap"));
         }
+    }
+    for i in 0..f.type_params.len() {
+        let ty_var = format!("$ty_{i}");
+        qvars.push((ty_var.clone(), BoogieSort::Int));
+        tf_call_args.push(BoogieExpr::var(&ty_var));
+        f_call_args.push(BoogieExpr::var(ty_var));
     }
     let this_v = format!("v_{}", this_f.id.0);
     qvars.push((this_v.clone(), ctx.sort_of_ty(&this_f.ty)));
@@ -3393,6 +3458,16 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if uses_heap {
             params.push(("$Heap".to_owned(), BoogieSort::Heap));
             req_params.push(("$Heap".to_owned(), BoogieSort::Heap));
+        }
+        let mut type_tag_vars: Vec<(String, BoogieExpr)> = Vec::with_capacity(f.type_params.len());
+        let prev_tp_tags = std::mem::take(&mut ctx.active_type_param_tags);
+        for (i, tp) in f.type_params.iter().enumerate() {
+            let tname = format!("$ty_{i}");
+            params.push((tname.clone(), BoogieSort::Int));
+            req_params.push((tname.clone(), BoogieSort::Int));
+            let tv = BoogieExpr::var(&tname);
+            ctx.active_type_param_tags.insert(tp.id, tv.clone());
+            type_tag_vars.push((tname, tv));
         }
         if let Some(tp) = &f.this_param {
             let pname = format!("v_{}", tp.id.0);
@@ -3495,6 +3570,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             }
             if uses_heap {
                 full.push(BoogieExpr::var("$Heap"));
+            }
+            for (_, tv) in &type_tag_vars {
+                full.push(tv.clone());
             }
             full.extend(args);
             BoogieExpr::app(&f.boogie_name, full)
@@ -3691,6 +3769,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 if uses_heap {
                     lit_req_args.push(BoogieExpr::var("$Heap"));
                 }
+                for (_, tv) in &type_tag_vars {
+                    lit_req_args.push(tv.clone());
+                }
                 lit_req_args.extend(lit_args);
                 let lit_can_call = BoogieExpr::app(&can_call, lit_req_args);
                 ctx.cur_this = f
@@ -3718,6 +3799,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         ctx.cur_this = None;
         ctx.cur_this_sort = None;
         ctx.heap_in_scope = prev_heap_in_scope;
+        ctx.active_type_param_tags = prev_tp_tags;
         emit_trait_dispatch_bridge(ctx, &f);
 
         // Well-formedness check procedure
@@ -3777,9 +3859,9 @@ fn collect_can_calls_walk(
     match &expr.kind {
         TypedExprKind::FunctionCall {
             func,
+            type_args,
             receiver,
             args,
-            ..
         } => {
             if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
                 if let Some(r) = receiver {
@@ -3815,6 +3897,10 @@ fn collect_can_calls_walk(
                 }
                 if ctx.heap_funcs.contains(&callee.id) {
                     req_args.push(ctx.cur_heap.clone());
+                }
+                for i in 0..callee.type_params.len() {
+                    let ta = type_args.get(i).cloned().unwrap_or(Ty::Int);
+                    req_args.push(ctx.type_tag_expr(&ta));
                 }
                 if !callee.is_static
                     && callee.this_param.is_some()

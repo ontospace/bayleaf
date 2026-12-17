@@ -3405,4 +3405,178 @@ method SliceAndDisplay(c: C, s: SubSeq) {
             "trait override + const field reads + refined newtype witness + slice + null display",
         );
     }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn wave2b_trait_heap_and_type_tag_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+class CC { static function GetEmpty<Y>(): seq<Y> { [] } }
+type ParamSub<X> = s | s == CC.GetEmpty<X>()
+method Q0() returns (b: array<ParamSub<real>>) {
+  b := new ParamSub[2];
+  var d: array := b;
+}
+",
+            "same_invariant_ty allows on-demand parameterized subset ref assignment",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+class Cell { var x: int }
+method Alloc() returns (c: Cell) ensures fresh(c) { c := new Cell; }
+method Caller(a: Cell) {
+  var c := Alloc();
+  assert a == c;
+}
+",
+            "empty-modifies method call advances heap for fresh()",
+        );
+
+        assert_verify_ok(
+            &["--reads-clauses-on-methods"],
+            r"
+function {:concurrent} PureAdd(x: int): int reads {} { x + 1 }
+method {:concurrent} PureM(x: int) returns (y: int) reads {} modifies {} { y := x + 1; }
+",
+            "{:concurrent} accepts empty reads and modifies clauses",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+class C { var x: int function {:concurrent} Bad(): int reads this { x } }
+",
+            "{:concurrent} rejects non-empty reads clause",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+trait T extends object { function F(n: nat): int decreases n }
+class C extends T { function F(n: nat): int decreases n + 1 { n } }
+",
+            "trait override rejects larger decreases measure",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+type Empty = x: int | false witness *
+trait Unimpl extends object { const c: Empty }
+method Sound(o: object) ensures false {
+  if o is Unimpl { var u := o as Unimpl; var x: Empty := u.c; }
+}
+",
+            "unimplemented trait instance const cannot derive false",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+function Pick<T>(): set<T>
+lemma Bad<U>() { assert |Pick<int>()| == |Pick<bool>()|; }
+",
+            "polymorphic type tags distinguish instantiations",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+ghost function f<T>(s: seq<T>): seq<T>
+ghost function g<T>(ss: seq<seq<T>>): seq<T>
+lemma {:axiom} L<T>(s: seq<seq<T>>) ensures g(s) == g(f(s))
+lemma Test(s: seq<seq<nat>>) { L(s); assert g(s) == g(f(s)); }
+",
+            "generic lemma call substitutes composite type tags",
+        );
+    }
+
+    #[test]
+    fn wave2b_determinism_defass_and_elephant_regressions() {
+        assert_verify_err(
+            &["--enforce-determinism"],
+            r"
+method BadArr(n: nat) { var a := new int[n]; }
+",
+            "--enforce-determinism rejects non-empty uninitialized array",
+        );
+
+        assert_verify_ok(
+            &["--enforce-determinism"],
+            r"
+class C { var x: int constructor () { x := 1; } }
+method GoodArr() { var a := new int[0]; var b := new int[3](_ => 0); }
+",
+            "--enforce-determinism accepts empty uninitialized array and initialized ctor",
+        );
+
+        assert_verify_err(
+            &["--enforce-determinism"],
+            r"
+class C { var x: int var y: int constructor () { x := 1; } }
+",
+            "--enforce-determinism rejects unassigned field in constructor",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+method UninitRead() returns (x: int) { var y: int; x := y; }
+",
+            "definite assignment rejects read of uninitialized local",
+        );
+
+        assert_verify_ok(
+            &[],
+            r"
+method LoopPreserved(n: nat) returns (r: int) {
+  var y: int;
+  y := 0;
+  var i := 0;
+  while i < n { y := y + 1; i := i + 1; }
+  r := y;
+}
+",
+            "definite assignment preserves pre-loop initialization across while",
+        );
+
+        assert_verify_err(
+            &["--relax-definite-assignment"],
+            r"
+datatype R<T> = Fail | Ok(v: T) {
+  predicate IsFailure() { Fail? }
+  function PropagateFailure(): R<T> requires Fail? { this }
+  function Extract(): T requires !Fail? { v }
+}
+class Cell { var data: int }
+method M(c: Cell) returns (r: R<int>) modifies c ensures c.data == 1 { c.data := 1; r := Ok(5); }
+method P() returns (r: R<int>) {
+  var a := new int[10];
+  var c := new Cell;
+  a[c.data] :- M(c);
+}
+",
+            "elephant :- hoists LHS index before call mutates it",
+        );
+
+        assert_verify_err(
+            &["--relax-definite-assignment"],
+            r"
+datatype R<T> = Fail | Ok(v: T) {
+  predicate IsFailure() { Fail? }
+  function PropagateFailure(): R<T> requires Fail? { this }
+  function Extract(): T requires !Fail? { v }
+}
+method M() returns (r: R<int>, x: int, y: int) { r := Ok(1); x := 2; y := 3; }
+method Dup() returns (r: R<int>) {
+  var k: int; var i: int;
+  i, i, k :- M();
+}
+",
+            "elephant :- detects duplicate parallel LHS",
+        );
+    }
 }
