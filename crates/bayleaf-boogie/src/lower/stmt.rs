@@ -703,7 +703,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.cur_this_sort = None;
 }
 
-fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
+pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
     match cmd {
         BoogieCmd::Assert(..) => true,
         BoogieCmd::Block(cs) => cs.iter().any(cmd_has_assert),
@@ -2064,8 +2064,8 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 let mut pairs = Vec::new();
                 for (idx, val) in values.iter().enumerate() {
                     if let Some(rname) = pb.return_vars.get(idx).map(|(r, _)| r.clone()) {
-                        pb.emit_wf(val, out);
-                        pairs.push((rname, lower_expr(pb.ctx, val, &pb.env, fuel.clone())));
+                        let lowered = lower_rhs_with_alloc(pb, val, fuel.clone(), out);
+                        pairs.push((rname, lowered));
                     }
                 }
                 if !pairs.is_empty() {
@@ -2210,14 +2210,14 @@ fn lower_while(
     }
 
     let mut decr_inits = Vec::new();
-    for (de, _) in &dec_src_exprs {
-        if matches!(de.ty.unwrap_subset_base(), Ty::Int | Ty::Nat) {
-            let decr_expr = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
-            let decr_slot = pb.ctx.fresh_var("decr_init");
-            pb.locals.push((decr_slot.clone(), BoogieSort::Int));
-            out.push(BoogieCmd::Assign(vec![(decr_slot.clone(), decr_expr)]));
-            decr_inits.push((de.clone(), BoogieExpr::var(decr_slot)));
-        }
+    if let Some((de, _)) = dec_src_exprs.first()
+        && matches!(de.ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
+    {
+        let decr_expr = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
+        let decr_slot = pb.ctx.fresh_var("decr_init");
+        pb.locals.push((decr_slot.clone(), BoogieSort::Int));
+        out.push(BoogieCmd::Assign(vec![(decr_slot.clone(), decr_expr)]));
+        decr_inits.push((de.clone(), BoogieExpr::var(decr_slot)));
     }
 
     // 2. Collect all variables modified along paths that can continue/loop back to the loop header.

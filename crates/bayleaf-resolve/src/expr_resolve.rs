@@ -2235,7 +2235,8 @@ fn resolve_non_heap_member(
             }
         }
     }
-    if let Ty::Datatype { id, .. } | Ty::Newtype { id, .. } | Ty::Opaque { id, .. } = base_rec
+    if let Ty::Datatype { id, .. } | Ty::Newtype { id, .. } | Ty::Opaque { id, .. } =
+        rec_ty.unwrap_subset_base()
         && let Some(cid) = lookup_const_by_owner(ctx, *id, name)
         && let Some(c) = ctx.const_decl(cid)
     {

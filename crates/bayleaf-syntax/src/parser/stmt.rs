@@ -1,7 +1,8 @@
 use bayleaf_core::Span;
 
 use crate::ast::{
-    AssignRhs, BlockStmt, BoundVar, CalcLine, Expr, ForDir, MatchCaseStmt, Pattern, Stmt, VarInit,
+    AssignRhs, BinOp, BlockStmt, BoundVar, CalcLine, Expr, ForDir, MatchCaseStmt, Pattern,
+    QuantKind, SpecClause, Stmt, VarInit,
 };
 use crate::parser::{Parser, is_ident_like};
 use crate::token::TokenKind;
@@ -606,51 +607,13 @@ impl Parser<'_> {
         let specs = self.parse_spec_clauses();
         if self.at(&TokenKind::LBrace) && matches!(self.peek_kind(1), TokenKind::KwCase) {
             self.advance();
-            let mut cases = Vec::new();
-            while self.eat(&TokenKind::KwCase) {
-                let c_start = self.current().span;
-                let (guard_vars, guard) = self.parse_case_guard_expr();
-                self.expect(&TokenKind::FatArrow, "'=>' expected in while case");
-                let mut body = Vec::new();
-                while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof()
-                {
-                    let prev = self.pos;
-                    body.push(self.parse_stmt());
-                    if self.pos == prev {
-                        self.advance();
-                    }
-                }
-                let c_end = self.current().span;
-                cases.push((guard_vars, guard, body, c_start.merge(c_end)));
-            }
+            let cases = self.parse_while_case_branches();
             let end = self.expect(&TokenKind::RBrace, "'}' expected");
-            return Stmt::IfCase {
-                cases,
-                span: start.merge(end),
-            };
+            return desugar_while_cases(specs, cases, start.merge(end));
         } else if self.at(&TokenKind::KwCase) {
-            let mut cases = Vec::new();
-            while self.eat(&TokenKind::KwCase) {
-                let c_start = self.current().span;
-                let (guard_vars, guard) = self.parse_case_guard_expr();
-                self.expect(&TokenKind::FatArrow, "'=>' expected in while case");
-                let mut body = Vec::new();
-                while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof()
-                {
-                    let prev = self.pos;
-                    body.push(self.parse_stmt());
-                    if self.pos == prev {
-                        self.advance();
-                    }
-                }
-                let c_end = self.current().span;
-                cases.push((guard_vars, guard, body, c_start.merge(c_end)));
-            }
+            let cases = self.parse_while_case_branches();
             let end = self.current().span;
-            return Stmt::IfCase {
-                cases,
-                span: start.merge(end),
-            };
+            return desugar_while_cases(specs, cases, start.merge(end));
         }
         let body = if self.at(&TokenKind::LBrace) {
             Some(self.parse_block_stmt())
@@ -1243,5 +1206,67 @@ impl Parser<'_> {
         let sp = self.current().span;
         self.error(sp, "pattern expected");
         Pattern::Wildcard(sp)
+    }
+
+    fn parse_while_case_branches(&mut self) -> Vec<(Vec<BoundVar>, Expr, Vec<Stmt>, Span)> {
+        let mut cases = Vec::new();
+        while self.eat(&TokenKind::KwCase) {
+            let c_start = self.current().span;
+            let (guard_vars, guard) = self.parse_case_guard_expr();
+            self.expect(&TokenKind::FatArrow, "'=>' expected in while case");
+            let mut body = Vec::new();
+            while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof() {
+                let prev = self.pos;
+                body.push(self.parse_stmt());
+                if self.pos == prev {
+                    self.advance();
+                }
+            }
+            let c_end = self.current().span;
+            cases.push((guard_vars, guard, body, c_start.merge(c_end)));
+        }
+        cases
+    }
+}
+
+fn desugar_while_cases(
+    specs: Vec<SpecClause>,
+    cases: Vec<(Vec<BoundVar>, Expr, Vec<Stmt>, Span)>,
+    span: Span,
+) -> Stmt {
+    let mut cond: Option<Expr> = None;
+    for (guard_vars, guard, _, c_span) in &cases {
+        let disjunct = if guard_vars.is_empty() {
+            guard.clone()
+        } else {
+            Expr::Quantifier {
+                kind: QuantKind::Exists,
+                attrs: Vec::new(),
+                binders: guard_vars.clone(),
+                range: None,
+                body: Box::new(guard.clone()),
+                span: *c_span,
+            }
+        };
+        cond = Some(match cond {
+            None => disjunct,
+            Some(prev) => Expr::Binary {
+                op: BinOp::Or,
+                left: Box::new(prev),
+                right: Box::new(disjunct),
+                span,
+            },
+        });
+    }
+    let cond = cond.unwrap_or(Expr::BoolLit(false, span));
+    let if_case = Stmt::IfCase { cases, span };
+    Stmt::While {
+        cond: Some(cond),
+        specs,
+        body: Some(BlockStmt {
+            stmts: vec![if_case],
+            span,
+        }),
+        span,
     }
 }

@@ -645,15 +645,20 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
         TypedStmtKind::While {
             cond,
             invariants,
+            decreases,
             modifies,
             body,
-            ..
         } => {
             if let Some(c) = cond {
                 finalize_expr_types(unifier, c);
             }
             for i in invariants {
                 finalize_expr_types(unifier, &mut i.expr);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    finalize_expr_types(unifier, e);
+                }
             }
             for m in modifies {
                 finalize_expr_types(unifier, m);
@@ -669,6 +674,7 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             start,
             end,
             invariants,
+            decreases,
             modifies,
             body,
             ..
@@ -680,6 +686,11 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
             for i in invariants {
                 finalize_expr_types(unifier, &mut i.expr);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    finalize_expr_types(unifier, e);
+                }
             }
             for m in modifies {
                 finalize_expr_types(unifier, m);

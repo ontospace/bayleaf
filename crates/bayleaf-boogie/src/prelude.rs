@@ -1591,6 +1591,25 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             vec![
                 ("m".to_owned(), BoogieSort::MultiSet),
                 ("x".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![uone.clone()]],
+            None,
+            BoogieExpr::eq(
+                mult(uone.clone(), vx.clone()),
+                BoogieExpr::bin(
+                    BBinOp::Add,
+                    mult(vm.clone(), vx.clone()),
+                    BoogieExpr::int(1),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("m".to_owned(), BoogieSort::MultiSet),
+                ("x".to_owned(), BoogieSort::Box),
                 ("o".to_owned(), BoogieSort::Box),
             ],
             vec![vec![mult(uone.clone(), vo.clone())]],

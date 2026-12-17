@@ -1310,4 +1310,170 @@ function GoodRead(c: Cell): int
         let (exit_ok, out_ok) = verify_src(ok_src, &[]);
         assert_eq!(exit_ok, ExitValue::Success, "ok out={out_ok}");
     }
+
+    #[test]
+    fn verifies_unnamed_multi_ctor_datatype_fields() {
+        let src = r"
+datatype Tree<T> = Leaf(T) | Node(Tree, Tree)
+datatype AExp = V(string) | Plus(AExp, AExp)
+
+ghost function Size<T>(t: Tree<T>): nat {
+  match t
+  case Leaf(_) => 1
+  case Node(l, r) => 1 + Size(l) + Size(r)
+}
+
+ghost function Leaves(e: AExp): nat {
+  match e
+  case V(_) => 1
+  case Plus(a, b) => Leaves(a) + Leaves(b)
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_static_predicate_called_from_instance_predicate() {
+        let src = r"
+class Node {
+  var vals: seq<int>
+  static ghost predicate NonEmpty(s: seq<int>) {
+    |s| > 0
+  }
+  ghost predicate Valid()
+    reads this
+  {
+    NonEmpty(vals)
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_while_case_loop_with_decreases() {
+        let src = r"
+method RunWhileCase(init: bool) {
+  var g := init;
+  while
+    decreases g
+  {
+    case false =>
+    case g => g := false;
+  }
+  assert !g;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_loop_decreases_with_inferred_local_types() {
+        let src = r"
+method Jug() {
+  var x, y, z;
+  while x > 0 && y > 0 && z > 0
+    decreases x < y, z
+  {
+    if y > x {
+      y := z;
+      x := *;
+      z := x - 1;
+    } else {
+      z := z - 1;
+      x := *;
+      y := x - 1;
+    }
+  }
+}
+";
+        let (exit, out) = verify_src(src, &["--relax-definite-assignment"]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_return_new_object_allocation() {
+        let src = r"
+class Box {
+  var x: int
+  constructor Init(v: int)
+    ensures x == v
+  {
+    x := v;
+  }
+}
+method MakeBox(v: int) returns (b: Box)
+  ensures b.x == v
+{
+  return new Box.Init(v);
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_datatype_structural_lt_and_container_ranks() {
+        let src = r"
+datatype Expr = Leaf(int) | Node(seq<Expr>)
+datatype SetWrap = SW(set<SetWrap>)
+datatype MSetWrap = MW(multiset<MSetWrap>)
+
+lemma ChildLt(p: Expr, q: seq<Expr>, c: Expr)
+  requires p == Node(q) && c in q
+  ensures c < p
+{}
+
+lemma Ranks(a: SetWrap, b: MSetWrap)
+  ensures a != SW({a})
+  ensures b != MW(multiset{b})
+{}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_bv_real_cast_and_datatype_instance_const() {
+        let src = r"
+datatype T = T(f: map<nat, nat>) {
+  const Keys := f.Keys
+}
+newtype b7 = x | 0 <= x < 2000 as bv16 as real as int
+
+lemma Check(v: b7)
+  ensures 0 <= v < 2000
+{}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn verifies_autocontracts_class_without_explicit_reads() {
+        let src = r"
+class {:autocontracts} Box {
+  var x: int
+  ghost predicate Valid() {
+    x >= 0
+  }
+  constructor()
+    ensures x == 0
+  {
+    x := 0;
+  }
+  method Inc()
+    ensures x == old(x) + 1
+  {
+    x := x + 1;
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
 }

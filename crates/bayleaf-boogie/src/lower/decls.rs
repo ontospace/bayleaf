@@ -1754,6 +1754,91 @@ fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     }
 }
 
+fn push_container_rank_axiom(
+    ctx: &mut LowerCtx<'_>,
+    qv: Vec<(String, BoogieSort)>,
+    ctor_term: &BoogieExpr,
+    trig_term: BoogieExpr,
+    guard: BoogieExpr,
+    ranked_box: BoogieExpr,
+    uses: Vec<String>,
+) {
+    let rk = BoogieExpr::bin(
+        BBinOp::Lt,
+        BoogieExpr::app(
+            "DtRank",
+            vec![BoogieExpr::app("Unbox_Dt", vec![ranked_box])],
+        ),
+        BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
+    );
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            qv,
+            vec![vec![ctor_term.clone(), trig_term]],
+            None,
+            BoogieExpr::implies(guard, rk),
+        ),
+        uses,
+    });
+}
+
+fn emit_container_rank_axioms(
+    ctx: &mut LowerCtx<'_>,
+    field_ty: &Ty,
+    field_arg: &BoogieExpr,
+    arg_vars: &[(String, BoogieSort)],
+    ctor_term: &BoogieExpr,
+    dt_uses: &[String],
+) {
+    let mut qv = arg_vars.to_vec();
+    qv.push(("$e".to_owned(), BoogieSort::Box));
+    let ev = BoogieExpr::var("$e");
+    match field_ty.unwrap_subset_base() {
+        Ty::Set(inner) | Ty::ISet(inner)
+            if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) =>
+        {
+            let elem = BoogieExpr::Select(Box::new(field_arg.clone()), Box::new(ev.clone()));
+            let mut uses = dt_uses.to_vec();
+            uses.push("Set".to_owned());
+            push_container_rank_axiom(ctx, qv, ctor_term, elem.clone(), elem, ev, uses);
+        }
+        Ty::MultiSet(inner) if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) => {
+            let sel = BoogieExpr::Select(Box::new(field_arg.clone()), Box::new(ev.clone()));
+            let pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), sel.clone());
+            let mut uses = dt_uses.to_vec();
+            uses.push("MultiSet".to_owned());
+            push_container_rank_axiom(ctx, qv, ctor_term, sel, pos, ev, uses);
+        }
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            let dom = BoogieExpr::Select(
+                Box::new(BoogieExpr::app("Map#Domain", vec![field_arg.clone()])),
+                Box::new(ev.clone()),
+            );
+            let mut uses = dt_uses.to_vec();
+            uses.push("Map".to_owned());
+            if matches!(k.unwrap_subset_base(), Ty::Datatype { .. }) {
+                push_container_rank_axiom(
+                    ctx,
+                    qv.clone(),
+                    ctor_term,
+                    dom.clone(),
+                    dom.clone(),
+                    ev.clone(),
+                    uses.clone(),
+                );
+            }
+            if matches!(v.unwrap_subset_base(), Ty::Datatype { .. }) {
+                let el = BoogieExpr::Select(
+                    Box::new(BoogieExpr::app("Map#Elements", vec![field_arg.clone()])),
+                    Box::new(ev),
+                );
+                push_container_rank_axiom(ctx, qv, ctor_term, el.clone(), dom, el, uses);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let instantiated_specs = seed_instantiated_datatypes(ctx, reachable);
@@ -1902,6 +1987,14 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         ),
                     );
                 }
+                emit_container_rank_axioms(
+                    ctx,
+                    &field.ty,
+                    &arg_exprs[f_idx],
+                    &arg_vars,
+                    &ctor_term,
+                    &dt_uses,
+                );
             }
 
             // $Is_DT propagation
@@ -2703,6 +2796,51 @@ fn push_default_witness_checks(
     true
 }
 
+fn const_owner_ty(ctx: &LowerCtx<'_>, owner: DefId) -> Option<Ty> {
+    if let Some(dt) = ctx.datatypes_by_id.get(&owner) {
+        let args = dt
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        return Some(Ty::Datatype {
+            id: dt.id,
+            name: dt.name.clone(),
+            args,
+        });
+    }
+    if let Some(nt) = ctx.newtypes_by_id.get(&owner) {
+        return Some(Ty::Newtype {
+            id: nt.id,
+            name: nt.name.clone(),
+            base: Box::new(nt.base.clone()),
+        });
+    }
+    ctx.prog
+        .program
+        .opaques
+        .iter()
+        .find(|o| o.id == owner)
+        .map(|op| {
+            let args = op
+                .type_params
+                .iter()
+                .map(|tp| Ty::TypeParam {
+                    id: tp.id,
+                    name: tp.name.clone(),
+                })
+                .collect();
+            Ty::Opaque {
+                id: op.id,
+                name: op.name.clone(),
+                args,
+            }
+        })
+}
+
 fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let consts = ctx.prog.program.consts.clone();
     for c in consts {
@@ -2716,6 +2854,17 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         {
             continue;
         }
+        let owner_ty = (!c.is_static)
+            .then(|| c.enclosing_type.and_then(|eid| const_owner_ty(ctx, eid)))
+            .flatten();
+        let prev_this = ctx.cur_this.clone();
+        let prev_this_sort = ctx.cur_this_sort.clone();
+        if let Some(ref oty) = owner_ty {
+            let this_sort = ctx.sort_of_ty(oty);
+            ctx.cur_this = Some(BoogieExpr::var("this"));
+            ctx.cur_this_sort = Some(this_sort);
+        }
+
         let sort = ctx.sort_of_ty(&c.ty);
         let uses = vec![c.boogie_name.clone()];
         ctx.decls.push(BoogieDecl::Const {
@@ -2734,12 +2883,30 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if let Some(init) = &c.init {
             let env = HashMap::new();
             let rhs = lower_expr(ctx, init, &env, None);
-            if !c.is_opaque {
+            if !c.is_opaque
+                && !super::expr::boogie_expr_mentions_var(&rhs, "this")
+                && !super::expr::boogie_expr_mentions_var(&rhs, "$Heap")
+            {
                 let eq = BoogieExpr::eq(c_var, rhs.clone());
                 ctx.decls.push(BoogieDecl::Axiom { expr: eq, uses });
             }
             if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
+                let mut wf_params = Vec::new();
                 let mut cmds = Vec::new();
+                if expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods) {
+                    wf_params.push(("$Heap".to_owned(), BoogieSort::Heap));
+                    cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+                        "$IsGoodHeap",
+                        vec![BoogieExpr::var("$Heap")],
+                    )));
+                }
+                if let Some(ref oty) = owner_ty {
+                    let this_sort = ctx.sort_of_ty(oty);
+                    wf_params.push(("this".to_owned(), this_sort));
+                    if let Some(tc) = ctx.type_constraint(&BoogieExpr::var("this"), oty) {
+                        cmds.push(BoogieCmd::Assume(tc));
+                    }
+                }
                 let mut wf_guards = Vec::new();
                 wf_expr(ctx, init, &env, None, &mut wf_guards);
                 emit_wf_cmds(ctx, wf_guards, &mut cmds);
@@ -2752,7 +2919,7 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     );
                     cmds.push(BoogieCmd::Assert(meta, tc));
                 }
-                if !cmds.is_empty() {
+                if cmds.iter().any(super::stmt::cmd_has_assert) {
                     ctx.procs.push(BoogieProc {
                         name: format!("CheckWellformed$${}", c.boogie_name),
                         verbose_name: format!("{} (well-formedness)", c.name),
@@ -2761,13 +2928,15 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         file_id: c.file_id,
                         is_included: c.is_included,
                         span: c.span,
-                        params: Vec::new(),
+                        params: wf_params,
                         locals: Vec::new(),
                         body: cmds,
                     });
                 }
             }
         }
+        ctx.cur_this = prev_this;
+        ctx.cur_this_sort = prev_this_sort;
     }
 }
 

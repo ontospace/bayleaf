@@ -446,10 +446,10 @@ fn register_datatype(
         let mut fields = Vec::with_capacity(c.params.len());
         let mut seen_fields = HashSet::new();
         for (p_idx, p) in c.params.iter().enumerate() {
-            let name = p
-                .name
-                .as_ref()
-                .map_or_else(|| format!("_{p_idx}"), |id_n| id_n.name.clone());
+            let name = p.name.as_ref().map_or_else(
+                || format!("__anon_{}_{p_idx}", c.name.name),
+                |id_n| id_n.name.clone(),
+            );
             if p.name.is_some() && !seen_fields.insert(name.clone()) {
                 ctx.error(p.span, format!("Duplicate parameter name: {name}"));
             }
@@ -3083,10 +3083,10 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                 if !pd_subst.is_empty() {
                     ty = ty.substitute_opaques(&pd_subst);
                 }
-                let name = p
-                    .name
-                    .as_ref()
-                    .map_or_else(|| format!("_{p_idx}"), |id_n| id_n.name.clone());
+                let name = p.name.as_ref().map_or_else(
+                    || format!("__anon_{}_{p_idx}", c.name.name),
+                    |id_n| id_n.name.clone(),
+                );
                 fields.push(DatatypeFieldHir {
                     name,
                     ty,

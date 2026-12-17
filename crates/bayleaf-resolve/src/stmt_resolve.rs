@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 
-use bayleaf_core::DafnyOptions;
+use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{
     AssignRhs, BinOp, BlockStmt, DecreasesItem, Expr, FrameExpr, MethodKind, SpecClause, Stmt,
     TypeSynonymRhs, VarInit,
 };
 
-use crate::decl_resolve::{PendingUnits, make_local_scope_for_callable, resolve_type_expr};
+use crate::decl_resolve::{
+    PendingUnits, has_attr, make_local_scope_for_callable, resolve_type_expr,
+};
 use crate::expr_resolve::{
     conjoin_binder_ranges, resolve_bound_vars, resolve_expr, resolve_new_expr, resolve_pattern,
     try_extract_module_path,
@@ -23,8 +25,65 @@ pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: 
     resolve_newtype_constraints(ctx, pending);
     resolve_subset_constraints(ctx, pending);
     resolve_const_inits(ctx, pending);
-    resolve_function_bodies(ctx, pending);
-    resolve_method_bodies(ctx, pending);
+    let autocontracts = collect_autocontracts_owners(pending);
+    resolve_function_bodies(ctx, pending, &autocontracts);
+    resolve_method_bodies(ctx, pending, &autocontracts);
+}
+
+fn collect_autocontracts_owners(pending: &PendingUnits) -> HashSet<DefId> {
+    let mut owners = HashSet::new();
+    for pc in &pending.classes {
+        if has_attr(&pc.decl.attrs, "autocontracts") {
+            owners.insert(pc.id);
+        }
+    }
+    for pt in &pending.traits {
+        if has_attr(&pt.decl.attrs, "autocontracts") {
+            owners.insert(pt.id);
+        }
+    }
+    owners
+}
+
+fn synthesized_autocontract_frame(
+    ctx: &ResolverCtx,
+    scope: &LocalScope,
+    owner: DefId,
+    span: Span,
+) -> Option<Vec<TypedExpr>> {
+    let (this_ty, _) = scope.this_binding.as_ref()?;
+    let repr_ty = ctx
+        .program
+        .classes
+        .iter()
+        .find(|c| c.id == owner)
+        .and_then(|c| c.fields.iter().find(|f| f.name == "Repr"))
+        .or_else(|| {
+            ctx.program
+                .traits
+                .iter()
+                .find(|t| t.id == owner)
+                .and_then(|t| t.fields.iter().find(|f| f.name == "Repr"))
+        })
+        .map_or_else(
+            || Ty::Set(Box::new(Ty::Object { nullable: true })),
+            |f| f.ty.clone(),
+        );
+    let this_expr = TypedExpr {
+        kind: TypedExprKind::This,
+        ty: this_ty.clone(),
+        span,
+    };
+    let repr_expr = TypedExpr {
+        kind: TypedExprKind::FieldRead {
+            receiver: Box::new(this_expr.clone()),
+            owner: Some(owner),
+            field: "Repr".to_owned(),
+        },
+        ty: repr_ty,
+        span,
+    };
+    Some(vec![this_expr, repr_expr])
 }
 
 fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
@@ -250,39 +309,8 @@ fn resolve_const_inits(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 scope.type_params.insert(tp.name, tp.id);
             }
             scope.enclosing_datatype = Some(owner);
-            if !c_hir.is_static
-                && let Some((_, this_ty)) = owner_type_info(ctx, owner)
-            {
-                scope.this_binding = Some((this_ty, pc.decl.span));
-            }
             if !c_hir.is_static {
-                scope.this_binding = Some((this_ty.clone(), pc.decl.span));
-                let this_id = ctx.alloc_local();
-                scope.insert(
-                    "this".to_owned(),
-                    LocalBinding {
-                        id: this_id,
-                        ty: this_ty,
-                        is_ghost: false,
-                        is_mutable: false,
-                    },
-                );
-                if let Some(dt) = ctx.datatype(owner).cloned()
-                    && dt.ctors.len() == 1
-                {
-                    for field in &dt.ctors[0].params {
-                        let fid = ctx.alloc_local();
-                        scope.insert(
-                            field.name.clone(),
-                            LocalBinding {
-                                id: fid,
-                                ty: field.ty.clone(),
-                                is_ghost: false,
-                                is_mutable: false,
-                            },
-                        );
-                    }
-                }
+                scope.this_binding = Some((this_ty, pc.decl.span));
             }
         }
         let r_init = resolve_expr(ctx, &mut scope, init, Some(&c_hir.ty));
@@ -294,7 +322,11 @@ fn resolve_const_inits(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
 }
 
-fn resolve_function_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+fn resolve_function_bodies(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    autocontracts: &HashSet<DefId>,
+) {
     for pf in &pending.functions {
         let Some(f) = ctx.function(pf.id).cloned() else {
             continue;
@@ -338,7 +370,16 @@ fn resolve_function_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         scope.in_ghost_or_spec = true;
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pf.decl.specs, Some(&f.return_ty));
-        let (reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
+        let (mut reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
+        if !f.is_static
+            && !reads_star
+            && reads.is_empty()
+            && let Some(owner) = pf.enclosing_datatype
+            && autocontracts.contains(&owner)
+            && let Some(frames) = synthesized_autocontract_frame(ctx, &scope, owner, pf.decl.span)
+        {
+            reads = frames;
+        }
 
         let body = pf
             .decl
@@ -458,7 +499,11 @@ fn generalize_fn_signature_proxies(ctx: &mut ResolverCtx, fid: DefId) {
     }
 }
 
-fn resolve_method_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+fn resolve_method_bodies(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    autocontracts: &HashSet<DefId>,
+) {
     for pm in &pending.methods {
         let Some(m) = ctx.method(pm.id).cloned() else {
             continue;
@@ -503,7 +548,17 @@ fn resolve_method_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
         let (reads, _) = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
-        let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
+        let mut modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
+        if !m.is_static
+            && m.kind == MethodKind::Method
+            && !pm.decl.is_ghost
+            && modifies.is_empty()
+            && let Some(owner) = pm.enclosing_datatype
+            && autocontracts.contains(&owner)
+            && let Some(frames) = synthesized_autocontract_frame(ctx, &scope, owner, pm.decl.span)
+        {
+            modifies = frames;
+        }
 
         let body = pm
             .decl

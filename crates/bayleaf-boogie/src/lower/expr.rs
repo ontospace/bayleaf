@@ -324,16 +324,32 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 inner.ty.unwrap_newtype_and_subset_base(),
                 to.unwrap_newtype_and_subset_base(),
             ) {
-                (Ty::Int | Ty::Nat, Ty::Real) => BoogieExpr::app("Real#FromInt", vec![li]),
+                (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Real) => {
+                    BoogieExpr::app("Real#FromInt", vec![li])
+                }
                 (Ty::Real, Ty::Int | Ty::Nat) => BoogieExpr::app("Real#Floor", vec![li]),
                 (Ty::Char, Ty::Int | Ty::Nat) => BoogieExpr::app("char#ToInt", vec![li]),
                 (Ty::Char, Ty::Real) => BoogieExpr::app(
                     "Real#FromInt",
                     vec![BoogieExpr::app("char#ToInt", vec![li])],
                 ),
-                (Ty::Int | Ty::Nat, Ty::Char) => BoogieExpr::app("char#FromInt", vec![li]),
+                (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Char) => {
+                    BoogieExpr::app("char#FromInt", vec![li])
+                }
                 (Ty::BitVec(0), Ty::Int | Ty::Nat) => li,
                 (Ty::BitVec(_), Ty::Int | Ty::Nat) => BoogieExpr::BvToInt(Box::new(li)),
+                (Ty::BitVec(_), Ty::Real) => {
+                    BoogieExpr::app("Real#FromInt", vec![BoogieExpr::BvToInt(Box::new(li))])
+                }
+                (Ty::Real, Ty::BitVec(w)) => {
+                    coerce_bv_width(BoogieExpr::app("Real#Floor", vec![li]), &Ty::Int, *w)
+                }
+                (Ty::BitVec(_), Ty::Char) => {
+                    BoogieExpr::app("char#FromInt", vec![BoogieExpr::BvToInt(Box::new(li))])
+                }
+                (Ty::Char, Ty::BitVec(w)) => {
+                    coerce_bv_width(BoogieExpr::app("char#ToInt", vec![li]), &Ty::Int, *w)
+                }
                 (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::BitVec(w)) => {
                     coerce_bv_width(li, &inner.ty, *w)
                 }
@@ -460,7 +476,9 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             if ctx.heap_funcs.contains(func) {
                 full_args.push(ctx.cur_heap.clone());
             }
-            if let Some(rec) = receiver {
+            if let Some(rec) = receiver
+                && f.this_param.is_some()
+            {
                 let lrec = lower_expr(ctx, rec, env, fuel.clone());
                 let coerced = if let Some(tp) = f.this_param.as_ref() {
                     ctx.coerce_to_expected_sort(lrec, &rec.ty, &tp.ty)
@@ -1045,6 +1063,11 @@ fn lower_binary<S: BuildHasher + Clone>(
                 BoogieExpr::app("char#ToInt", vec![ll]),
                 BoogieExpr::app("char#ToInt", vec![lr]),
             ),
+            Ty::Datatype { .. } if matches!(rty, Ty::Datatype { .. }) => BoogieExpr::bin(
+                BBinOp::Lt,
+                BoogieExpr::app("DtRank", vec![ll]),
+                BoogieExpr::app("DtRank", vec![lr]),
+            ),
             _ => BoogieExpr::bin(BBinOp::Lt, ll, lr),
         },
         BinOp::Le => match lty {
@@ -1064,6 +1087,11 @@ fn lower_binary<S: BuildHasher + Clone>(
                 BBinOp::Le,
                 BoogieExpr::app("char#ToInt", vec![ll]),
                 BoogieExpr::app("char#ToInt", vec![lr]),
+            ),
+            Ty::Datatype { .. } if matches!(rty, Ty::Datatype { .. }) => BoogieExpr::bin(
+                BBinOp::Le,
+                BoogieExpr::app("DtRank", vec![ll]),
+                BoogieExpr::app("DtRank", vec![lr]),
             ),
             _ => BoogieExpr::bin(BBinOp::Le, ll, lr),
         },
@@ -1956,6 +1984,14 @@ fn lower_set_or_map_comprehension<S: BuildHasher + Clone>(
     } else {
         None
     };
+    if fuel
+        .as_ref()
+        .is_some_and(|f| boogie_expr_mentions_var(f, "$ly"))
+    {
+        fparams.push(("$ly".to_owned(), BoogieSort::LayerType));
+        qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
+        fargs.push(BoogieExpr::var("$ly"));
+    }
 
     let mut base_uses = vec![fn_name.clone()];
     if uses_heap {
@@ -2215,6 +2251,42 @@ fn emit_multi_set_comp_axioms(
 }
 
 #[must_use]
+pub(crate) fn boogie_expr_mentions_var(expr: &BoogieExpr, name: &str) -> bool {
+    match expr {
+        BoogieExpr::Var(v) => v == name,
+        BoogieExpr::App(_, args) => args.iter().any(|a| boogie_expr_mentions_var(a, name)),
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e)
+        | BoogieExpr::ConstArray(_, e) => boogie_expr_mentions_var(e, name),
+        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+            boogie_expr_mentions_var(l, name) || boogie_expr_mentions_var(r, name)
+        }
+        BoogieExpr::Store(m, k, v) | BoogieExpr::Ite(m, k, v) => {
+            boogie_expr_mentions_var(m, name)
+                || boogie_expr_mentions_var(k, name)
+                || boogie_expr_mentions_var(v, name)
+        }
+        BoogieExpr::Quant { vars, body, .. } => {
+            !vars.iter().any(|(v, _)| v == name) && boogie_expr_mentions_var(body, name)
+        }
+        BoogieExpr::Let(bindings, body) => {
+            bindings
+                .iter()
+                .any(|(_, e)| boogie_expr_mentions_var(e, name))
+                || (!bindings.iter().any(|(v, _)| v == name)
+                    && boogie_expr_mentions_var(body, name))
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _) => false,
+    }
+}
+
+#[must_use]
 pub(crate) fn obj_in_lowered_frames(obj: &BoogieExpr, frames: &[(BoogieExpr, Ty)]) -> BoogieExpr {
     let mut acc = BoogieExpr::BoolLit(false);
     for (lme, ty) in frames {
@@ -2334,6 +2406,7 @@ fn wf_lambda<S: BuildHasher + Clone>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_let_such_that<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     vars: &[VarDeclHir],
@@ -2386,6 +2459,13 @@ fn lower_let_such_that<S: BuildHasher + Clone>(
     } else {
         None
     };
+    if fuel
+        .as_ref()
+        .is_some_and(|f| boogie_expr_mentions_var(f, "$ly"))
+    {
+        qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
+        fargs.push(BoogieExpr::var("$ly"));
+    }
 
     let sk_names: Vec<String> = (0..vars.len()).map(|_| ctx.fresh_var("LetST")).collect();
     let mut ax_uses = sk_names.clone();
@@ -3601,7 +3681,9 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                     }
                     call_args.push(ctx.cur_heap.clone());
                 }
-                if let Some(r) = receiver {
+                if let Some(r) = receiver
+                    && callee.this_param.is_some()
+                {
                     let lr = lower_expr(ctx, r, env, None);
                     if ctx.heap_funcs.contains(func)
                         && matches!(
