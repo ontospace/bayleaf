@@ -1,6 +1,7 @@
 mod audit;
 mod codegen;
 mod complexity;
+mod experimental;
 mod format;
 
 pub use format::format_dafny_source;
@@ -94,13 +95,11 @@ pub fn run_with_options(
         Command::MeasureComplexity => {
             complexity::run_measure_complexity(opts, stdin_override, stdout)
         }
-        other => {
-            let _ = writeln!(
-                stdout,
-                "bayleaf: command '{other:?}' is not yet implemented."
-            );
-            ExitValue::DafnyError
-        }
+        Command::Server => bayleaf_lsp::run_stdio_server(opts),
+        Command::Doc => experimental::run_doc(opts, stdin_override, stdout),
+        Command::GenerateTests => experimental::run_generate_tests(opts, stdin_override, stdout),
+        Command::FindDeadCode => experimental::run_find_dead_code(opts, stdin_override, stdout),
+        Command::MergeCoverageReports => experimental::run_merge_coverage_reports(opts, stdout),
     }
 }
 
@@ -2598,5 +2597,135 @@ method {:test} FailingTest() {
             assert!(fs_out.contains("FAIL FailingTest"), "out={fs_out}");
             assert!(fs_out.contains("1 passed, 1 failed"), "out={fs_out}");
         }
+    }
+
+    #[test]
+    fn experimental_doc_generates_markdown_and_html() {
+        let src = r"
+/// A pair of values.
+datatype Pair<A, B> = Pair(first: A, second: B)
+
+/// Increment an integer by one.
+function Inc(x: int): int
+  ensures Inc(x) == x + 1
+{
+  x + 1
+}
+";
+        let md_opts = parse_cli_args(["doc", "--stdin"]).expect("parse doc md");
+        let mut md_out = Vec::new();
+        assert_eq!(
+            run_with_options(&md_opts, Some(src.to_owned()), &mut md_out),
+            ExitValue::Success
+        );
+        let md = String::from_utf8_lossy(&md_out);
+        assert!(md.contains("Increment an integer by one."), "md={md}");
+        assert!(md.contains("**Pair**"), "md={md}");
+        assert!(md.contains("`Inc`"), "md={md}");
+
+        let html_opts =
+            parse_cli_args(["doc", "--report-format:html", "--stdin"]).expect("parse doc html");
+        let mut html_out = Vec::new();
+        assert_eq!(
+            run_with_options(&html_opts, Some(src.to_owned()), &mut html_out),
+            ExitValue::Success
+        );
+        let html = String::from_utf8_lossy(&html_out);
+        assert!(html.contains("<!DOCTYPE html>"), "html={html}");
+        assert!(html.contains("Inc"), "html={html}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn experimental_generate_tests_emits_parseable_dafny_tests() {
+        let src = r"
+function Add(a: int, b: int): int { a + b }
+method Echo(s: string) returns (out: string) { out := s; }
+";
+        let opts = parse_cli_args(["generate-tests", "--stdin"]).expect("parse gen-tests");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success
+        );
+        let gen_s = String::from_utf8_lossy(&out).into_owned();
+        assert!(gen_s.contains("method {:test}"), "gen={gen_s}");
+        assert!(gen_s.contains("Add("), "gen={gen_s}");
+        assert!(gen_s.contains("Echo("), "gen={gen_s}");
+
+        let mut sources = SourceMap::new();
+        let fid = sources.add_file("gen.dfy", true, gen_s.clone());
+        let (toks, lex_d) = bayleaf_syntax::lex(fid, &gen_s, true);
+        let (_, parse_d) = bayleaf_syntax::parse(fid, &toks, &DafnyOptions::default());
+        assert!(lex_d.is_empty(), "lex={lex_d:?}");
+        assert!(parse_d.is_empty(), "parse={parse_d:?}");
+    }
+
+    #[test]
+    fn experimental_find_dead_code_detects_unreachable_and_vacuous() {
+        let src = r"
+method Unreachable(x: int) returns (y: int) {
+  y := x;
+  return;
+  y := x + 1;
+}
+
+method DeadBranch(x: int) {
+  if false {
+    print x;
+  }
+}
+
+method Vacuous(x: int)
+  requires x > 0 && x < 0
+{
+}
+";
+        let opts =
+            parse_cli_args(["find-dead-code", "--no-cache", "--stdin"]).expect("parse dead code");
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_options(&opts, Some(src.to_owned()), &mut out),
+            ExitValue::Success
+        );
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("Unreachable statement"), "out={s}");
+        assert!(s.contains("Unreachable then-branch"), "out={s}");
+        assert!(
+            s.contains("Precondition of `Vacuous` is unsatisfiable"),
+            "out={s}"
+        );
+        assert!(
+            s.contains("Dead code analysis complete: 3 finding(s)."),
+            "out={s}"
+        );
+    }
+
+    #[test]
+    fn experimental_merge_coverage_reports_merges_csvs() {
+        let dir = std::env::temp_dir().join(format!("bayleaf_cov_merge_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f1 = dir.join("c1.csv");
+        let f2 = dir.join("c2.csv");
+        let out_file = dir.join("merged.csv");
+        fs::write(&f1, "Location,Hits\nfoo.dfy:10,2\nfoo.dfy:20,0\n").expect("write c1");
+        fs::write(&f2, "Location,Hits\nfoo.dfy:10,3\nfoo.dfy:30,1\n").expect("write c2");
+
+        let opts = parse_cli_args([
+            "merge-coverage-reports",
+            "-o",
+            &out_file.to_string_lossy(),
+            &f1.to_string_lossy(),
+            &f2.to_string_lossy(),
+        ])
+        .expect("parse merge");
+        let mut out = Vec::new();
+        assert_eq!(run_with_options(&opts, None, &mut out), ExitValue::Success);
+        let merged = fs::read_to_string(&out_file).expect("read merged");
+        assert!(merged.contains("Location,Hits"), "merged={merged}");
+        assert!(merged.contains("foo.dfy:10,5"), "merged={merged}");
+        assert!(merged.contains("foo.dfy:20,0"), "merged={merged}");
+        assert!(merged.contains("foo.dfy:30,1"), "merged={merged}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

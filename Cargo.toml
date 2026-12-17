@@ -8,6 +8,7 @@ members = [
   "crates/bayleaf-vc",
   "crates/bayleaf-smt",
   "crates/bayleaf-codegen",
+  "crates/bayleaf-lsp",
   "crates/bayleaf-driver",
   "crates/bayleaf-cli",
   "tools/compat-harness",
@@ -47,6 +48,7 @@ bayleaf-boogie = { path = "crates/bayleaf-boogie", version = "0.1.0" }
 bayleaf-vc = { path = "crates/bayleaf-vc", version = "0.1.0" }
 bayleaf-smt = { path = "crates/bayleaf-smt", version = "0.1.0" }
 bayleaf-codegen = { path = "crates/bayleaf-codegen", version = "0.1.0" }
+bayleaf-lsp = { path = "crates/bayleaf-lsp", version = "0.1.0" }
 bayleaf-driver = { path = "crates/bayleaf-driver", version = "0.1.0" }
 
 [workspace.lints.rust]

@@ -39,6 +39,20 @@ dependencies = [
  "bayleaf-boogie",
  "bayleaf-codegen",
  "bayleaf-core",
+ "bayleaf-lsp",
+ "bayleaf-resolve",
+ "bayleaf-rewrite",
+ "bayleaf-smt",
+ "bayleaf-syntax",
+ "bayleaf-vc",
+]
+
+[[package]]
+name = "bayleaf-lsp"
+version = "0.1.0"
+dependencies = [
+ "bayleaf-boogie",
+ "bayleaf-core",
  "bayleaf-resolve",
  "bayleaf-rewrite",
  "bayleaf-smt",

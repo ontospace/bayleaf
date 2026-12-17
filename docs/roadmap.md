@@ -90,9 +90,13 @@
   - Upstream Dafny `4.11.0` `LitTest/comp/` (`--comp-lit`): `rs` `3/45`, `js` `5/45` (`Hello.dfy` and built-in suites passing on both).
   - `onto-new/.lemmascript` corpus (`264/264`) and mutation checks (`12/12`) remain at `100%`.
 
-### Phase 7 — Language Server (`server`) & Experimental Commands
+### Phase 7 — Language Server (`server`) & Experimental Commands (Done)
 
-- Implement `bayleaf-lsp` (incremental verification + gutter status) and `doc`, `generate-tests`, `find-dead-code`, and `merge-coverage-reports`.
+- Created zero-dependency `bayleaf-lsp` crate with pure-Rust JSON parser/serializer, `Content-Length` stdio framing, incremental verification, `textDocument/publishDiagnostics`, `dafny/verification/symbolStatus` gutter updates, `documentSymbol`, `hover`, and `definition`.
+- Implemented all experimental commands in `bayleaf-driver`: `doc` (Markdown/HTML API docs from `///` comments), `generate-tests` (counterexample + boundary `{:test}` synthesis), `find-dead-code` (static unreachable-statement scan + SMT precondition vacuity probe), and `merge-coverage-reports` (deterministic CSV union merging).
+- Verified baseline:
+  - `cargo test --workspace`: `112/112` passed (`0` failures across all `12` crates); `clippy -D warnings` clean; `cargo deny` clean.
+  - `onto-new/.lemmascript` corpus (`264/264`) and mutation checks (`12/12`) remain at `100%`.
 
 ### Phase 8 — LemmaScript Integration, Fork Validation on `onto-new` & Upstream PR
 
