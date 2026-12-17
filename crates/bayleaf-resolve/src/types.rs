@@ -25,6 +25,7 @@ pub enum Ty {
     Map(Box<Self>, Box<Self>),
     IMap(Box<Self>, Box<Self>),
     Tuple(Vec<Self>),
+    Ghost(Box<Self>),
     Arrow {
         kind: ArrowKind,
         params: Vec<Self>,
@@ -93,6 +94,14 @@ impl Ty {
     }
 
     #[must_use]
+    pub fn unwrap_ghost(&self) -> &Self {
+        match self {
+            Self::Ghost(inner) => inner.unwrap_ghost(),
+            other => other,
+        }
+    }
+
+    #[must_use]
     pub fn unwrap_subset_base(&self) -> &Self {
         match self {
             Self::Subset { base, .. } => base.unwrap_subset_base(),
@@ -101,10 +110,20 @@ impl Ty {
     }
 
     #[must_use]
+    pub fn unwrap_newtype_and_subset_base(&self) -> &Self {
+        match self {
+            Self::Subset { base, .. } | Self::Newtype { base, .. } => {
+                base.unwrap_newtype_and_subset_base()
+            }
+            other => other,
+        }
+    }
+
+    #[must_use]
     pub fn is_int_family(&self) -> bool {
         matches!(
-            self.unwrap_subset_base(),
-            Self::Int | Self::Nat | Self::Newtype { .. } | Self::BitVec(_) | Self::Ordinal
+            self.unwrap_newtype_and_subset_base(),
+            Self::Int | Self::Nat | Self::BitVec(_) | Self::Ordinal
         )
     }
 
@@ -133,6 +152,7 @@ impl Ty {
             Self::Tuple(elems) => {
                 Self::Tuple(elems.iter().map(|e| e.substitute_params(mapping)).collect())
             }
+            Self::Ghost(t) => Self::Ghost(Box::new(t.substitute_params(mapping))),
             Self::Arrow { kind, params, ret } => Self::Arrow {
                 kind: *kind,
                 params: params
@@ -156,6 +176,11 @@ impl Ty {
                 name: name.clone(),
                 base: Box::new(base.substitute_params(mapping)),
                 args: args.iter().map(|a| a.substitute_params(mapping)).collect(),
+            },
+            Self::Newtype { id, name, base } => Self::Newtype {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(base.substitute_params(mapping)),
             },
             Self::Opaque { id, name, args } => Self::Opaque {
                 id: *id,
@@ -196,6 +221,106 @@ impl Ty {
             other => other.clone(),
         }
     }
+
+    #[must_use]
+    pub fn substitute_opaques(&self, mapping: &[(DefId, Self)]) -> Self {
+        if mapping.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Opaque { id, args, .. } => mapping.iter().find(|(oid, _)| oid == id).map_or_else(
+                || Self::Opaque {
+                    id: *id,
+                    name: match self {
+                        Self::Opaque { name, .. } => name.clone(),
+                        _ => String::new(),
+                    },
+                    args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
+                },
+                |(_, rep)| rep.clone(),
+            ),
+            Self::Seq(t) => Self::Seq(Box::new(t.substitute_opaques(mapping))),
+            Self::Set(t) => Self::Set(Box::new(t.substitute_opaques(mapping))),
+            Self::ISet(t) => Self::ISet(Box::new(t.substitute_opaques(mapping))),
+            Self::MultiSet(t) => Self::MultiSet(Box::new(t.substitute_opaques(mapping))),
+            Self::Map(k, v) => Self::Map(
+                Box::new(k.substitute_opaques(mapping)),
+                Box::new(v.substitute_opaques(mapping)),
+            ),
+            Self::IMap(k, v) => Self::IMap(
+                Box::new(k.substitute_opaques(mapping)),
+                Box::new(v.substitute_opaques(mapping)),
+            ),
+            Self::Tuple(elems) => Self::Tuple(
+                elems
+                    .iter()
+                    .map(|e| e.substitute_opaques(mapping))
+                    .collect(),
+            ),
+            Self::Ghost(t) => Self::Ghost(Box::new(t.substitute_opaques(mapping))),
+            Self::Arrow { kind, params, ret } => Self::Arrow {
+                kind: *kind,
+                params: params
+                    .iter()
+                    .map(|p| p.substitute_opaques(mapping))
+                    .collect(),
+                ret: Box::new(ret.substitute_opaques(mapping)),
+            },
+            Self::Datatype { id, name, args } => Self::Datatype {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
+            },
+            Self::Subset {
+                id,
+                name,
+                base,
+                args,
+            } => Self::Subset {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(base.substitute_opaques(mapping)),
+                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
+            },
+            Self::Newtype { id, name, base } => Self::Newtype {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(base.substitute_opaques(mapping)),
+            },
+            Self::Class {
+                id,
+                name,
+                args,
+                nullable,
+            } => Self::Class {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
+                nullable: *nullable,
+            },
+            Self::Trait {
+                id,
+                name,
+                args,
+                nullable,
+            } => Self::Trait {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
+                nullable: *nullable,
+            },
+            Self::Array {
+                dims,
+                elem,
+                nullable,
+            } => Self::Array {
+                dims: *dims,
+                elem: Box::new(elem.substitute_opaques(mapping)),
+                nullable: *nullable,
+            },
+            other => other.clone(),
+        }
+    }
 }
 
 impl fmt::Display for Ty {
@@ -224,6 +349,7 @@ impl fmt::Display for Ty {
                 }
                 f.write_str(")")
             }
+            Self::Ghost(t) => write!(f, "ghost {t}"),
             Self::Arrow { kind, params, ret } => {
                 let sym = match kind {
                     ArrowKind::Pure => "->",

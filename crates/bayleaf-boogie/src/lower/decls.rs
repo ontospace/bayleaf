@@ -1,26 +1,901 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use bayleaf_resolve::{DatatypeHir, FunctionHir, MethodHir, SubsetTypeHir, Ty};
+use bayleaf_resolve::{
+    DatatypeHir, DefId, FunctionHir, MethodHir, ResolvedProgram, SubsetTypeHir, Ty, TypedAssignLhs,
+    TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
+    TypedStmtKind, TypedVarInit,
+};
 
 use crate::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{collect_used_tuple_arities, emit_wf_cmds, lower_expr, wf_expr};
 use crate::lower::stmt::{emit_proc_wf, lower_method_impl};
 
-pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
-    collect_tuple_arities_in_program(ctx);
-    emit_opaque_sorts(ctx);
-    emit_datatypes(ctx);
-    emit_tuples(ctx);
-    emit_subsets(ctx);
-    emit_consts(ctx);
-    emit_functions(ctx);
-    emit_methods(ctx);
+#[derive(Default)]
+struct ReachableDefs {
+    funcs: HashSet<DefId>,
+    methods: HashSet<DefId>,
+    consts: HashSet<DefId>,
+    datatypes: HashSet<DefId>,
+    subsets: HashSet<DefId>,
+    opaques: HashSet<DefId>,
+    newtypes: HashSet<DefId>,
+    classes: HashSet<DefId>,
+    traits: HashSet<DefId>,
 }
 
-fn collect_tuple_arities_in_program(ctx: &mut LowerCtx<'_>) {
+enum ReachWorkItem {
+    Func(usize),
+    Method(usize),
+    Const(usize),
+    Datatype(usize),
+    Subset(usize),
+    Opaque(usize),
+    Newtype(usize),
+    Class(usize),
+    Trait(usize),
+}
+
+struct ReachBuilder<'a> {
+    prog: &'a ResolvedProgram,
+    verify_included: bool,
+    func_idx: HashMap<DefId, usize>,
+    method_idx: HashMap<DefId, usize>,
+    const_idx: HashMap<DefId, usize>,
+    dt_idx: HashMap<DefId, usize>,
+    sub_idx: HashMap<DefId, usize>,
+    op_idx: HashMap<DefId, usize>,
+    nt_idx: HashMap<DefId, usize>,
+    cls_idx: HashMap<DefId, usize>,
+    tr_idx: HashMap<DefId, usize>,
+    defs: ReachableDefs,
+    queue: VecDeque<ReachWorkItem>,
+}
+
+impl<'a> ReachBuilder<'a> {
+    fn new(prog: &'a ResolvedProgram, verify_included: bool) -> Self {
+        Self {
+            prog,
+            verify_included,
+            func_idx: prog
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            method_idx: prog
+                .methods
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            const_idx: prog
+                .consts
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            dt_idx: prog
+                .datatypes
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            sub_idx: prog
+                .subsets
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            op_idx: prog
+                .opaques
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            nt_idx: prog
+                .newtypes
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            cls_idx: prog
+                .classes
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            tr_idx: prog
+                .traits
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.id, i))
+                .collect(),
+            defs: ReachableDefs::default(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn enqueue_def(&mut self, id: DefId) {
+        if let Some(&i) = self.func_idx.get(&id) {
+            if self.defs.funcs.insert(id) {
+                self.queue.push_back(ReachWorkItem::Func(i));
+            }
+        } else if let Some(&i) = self.method_idx.get(&id) {
+            if self.defs.methods.insert(id) {
+                self.queue.push_back(ReachWorkItem::Method(i));
+            }
+        } else if let Some(&i) = self.const_idx.get(&id) {
+            if self.defs.consts.insert(id) {
+                self.queue.push_back(ReachWorkItem::Const(i));
+            }
+        } else if let Some(&i) = self.dt_idx.get(&id) {
+            if self.defs.datatypes.insert(id) {
+                self.queue.push_back(ReachWorkItem::Datatype(i));
+            }
+        } else if let Some(&i) = self.sub_idx.get(&id) {
+            if self.defs.subsets.insert(id) {
+                self.queue.push_back(ReachWorkItem::Subset(i));
+            }
+        } else if let Some(&i) = self.op_idx.get(&id) {
+            if self.defs.opaques.insert(id) {
+                self.queue.push_back(ReachWorkItem::Opaque(i));
+            }
+        } else if let Some(&i) = self.nt_idx.get(&id) {
+            if self.defs.newtypes.insert(id) {
+                self.queue.push_back(ReachWorkItem::Newtype(i));
+            }
+        } else if let Some(&i) = self.cls_idx.get(&id) {
+            if self.defs.classes.insert(id) {
+                self.queue.push_back(ReachWorkItem::Class(i));
+            }
+        } else if let Some(&i) = self.tr_idx.get(&id)
+            && self.defs.traits.insert(id)
+        {
+            self.queue.push_back(ReachWorkItem::Trait(i));
+        }
+    }
+
+    fn visit_ty(&mut self, ty: &Ty) {
+        match ty {
+            Ty::Seq(t)
+            | Ty::Set(t)
+            | Ty::ISet(t)
+            | Ty::MultiSet(t)
+            | Ty::Ghost(t)
+            | Ty::Array { elem: t, .. } => self.visit_ty(t),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                self.visit_ty(k);
+                self.visit_ty(v);
+            }
+            Ty::Tuple(es) => {
+                for e in es {
+                    self.visit_ty(e);
+                }
+            }
+            Ty::Arrow { params, ret, .. } => {
+                for p in params {
+                    self.visit_ty(p);
+                }
+                self.visit_ty(ret);
+            }
+            Ty::Datatype { id, args, .. }
+            | Ty::Opaque { id, args, .. }
+            | Ty::Class { id, args, .. }
+            | Ty::Trait { id, args, .. } => {
+                self.enqueue_def(*id);
+                for a in args {
+                    self.visit_ty(a);
+                }
+            }
+            Ty::Subset { id, base, args, .. } => {
+                self.enqueue_def(*id);
+                self.visit_ty(base);
+                for a in args {
+                    self.visit_ty(a);
+                }
+            }
+            Ty::Newtype { id, base, .. } => {
+                self.enqueue_def(*id);
+                self.visit_ty(base);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_pat(&mut self, pat: &TypedPattern) {
+        match pat {
+            TypedPattern::Wildcard(ty, _) => self.visit_ty(ty),
+            TypedPattern::Var(v) => self.visit_ty(&v.ty),
+            TypedPattern::Lit(e) => self.visit_expr(e),
+            TypedPattern::Ctor {
+                datatype,
+                type_args,
+                args,
+                ty,
+                ..
+            } => {
+                self.enqueue_def(*datatype);
+                self.visit_ty(ty);
+                for ta in type_args {
+                    self.visit_ty(ta);
+                }
+                for a in args {
+                    self.visit_pat(a);
+                }
+            }
+            TypedPattern::Tuple { elems, ty, .. } => {
+                self.visit_ty(ty);
+                for e in elems {
+                    self.visit_pat(e);
+                }
+            }
+            TypedPattern::Or {
+                left, right, ty, ..
+            } => {
+                self.visit_ty(ty);
+                self.visit_pat(left);
+                self.visit_pat(right);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn visit_expr(&mut self, expr: &TypedExpr) {
+        self.visit_ty(&expr.ty);
+        match &expr.kind {
+            TypedExprKind::ConstRef(cid, _) => self.enqueue_def(*cid),
+            TypedExprKind::SeqDisplay(es)
+            | TypedExprKind::MultiSetDisplay(es)
+            | TypedExprKind::Tuple(es)
+            | TypedExprKind::SetDisplay { elems: es, .. } => {
+                for e in es {
+                    self.visit_expr(e);
+                }
+            }
+            TypedExprKind::MapDisplay { entries, .. } => {
+                for (k, v) in entries {
+                    self.visit_expr(k);
+                    self.visit_expr(v);
+                }
+            }
+            TypedExprKind::SeqComprehension { len, init } => {
+                self.visit_expr(len);
+                self.visit_expr(init);
+            }
+            TypedExprKind::SetComprehension {
+                binders,
+                range,
+                term,
+                map_val,
+                triggers,
+                ..
+            } => {
+                for b in binders {
+                    self.visit_ty(&b.ty);
+                }
+                if let Some(r) = range {
+                    self.visit_expr(r);
+                }
+                if let Some(t) = term {
+                    self.visit_expr(t);
+                }
+                if let Some(mv) = map_val {
+                    self.visit_expr(mv);
+                }
+                for tr in triggers {
+                    for e in tr {
+                        self.visit_expr(e);
+                    }
+                }
+            }
+            TypedExprKind::Cardinality(e)
+            | TypedExprKind::MultiSetFrom(e)
+            | TypedExprKind::RealFloor(e)
+            | TypedExprKind::Unary { expr: e, .. }
+            | TypedExprKind::Old { expr: e, .. }
+            | TypedExprKind::Fresh { expr: e, .. }
+            | TypedExprKind::TupleIndex { receiver: e, .. }
+            | TypedExprKind::MapMember { receiver: e, .. } => self.visit_expr(e),
+            TypedExprKind::Cast { expr: e, to } => {
+                self.visit_ty(to);
+                self.visit_expr(e);
+            }
+            TypedExprKind::IsType { expr: e, target } => {
+                self.visit_ty(target);
+                self.visit_expr(e);
+            }
+            TypedExprKind::Binary { left, right, .. } => {
+                self.visit_expr(left);
+                self.visit_expr(right);
+            }
+            TypedExprKind::ChainedRel { first, ops } => {
+                self.visit_expr(first);
+                for (_, r) in ops {
+                    self.visit_expr(r);
+                }
+            }
+            TypedExprKind::DatatypeCtor {
+                datatype,
+                type_args,
+                args,
+                ..
+            } => {
+                self.enqueue_def(*datatype);
+                for ta in type_args {
+                    self.visit_ty(ta);
+                }
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            TypedExprKind::DatatypeDiscriminator {
+                receiver, datatype, ..
+            }
+            | TypedExprKind::DatatypeDestructor {
+                receiver, datatype, ..
+            } => {
+                self.enqueue_def(*datatype);
+                self.visit_expr(receiver);
+            }
+            TypedExprKind::DatatypeUpdate {
+                receiver,
+                datatype,
+                updates,
+            } => {
+                self.enqueue_def(*datatype);
+                self.visit_expr(receiver);
+                for (_, v) in updates {
+                    self.visit_expr(v);
+                }
+            }
+            TypedExprKind::FunctionCall {
+                func,
+                type_args,
+                receiver,
+                args,
+            } => {
+                self.enqueue_def(*func);
+                for ta in type_args {
+                    self.visit_ty(ta);
+                }
+                if let Some(r) = receiver {
+                    self.visit_expr(r);
+                }
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            TypedExprKind::Apply { callee, args }
+            | TypedExprKind::ArrowRequires { callee, args }
+            | TypedExprKind::ArrowReads { callee, args } => {
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            TypedExprKind::Index { receiver, indices } => {
+                self.visit_expr(receiver);
+                for i in indices {
+                    self.visit_expr(i);
+                }
+            }
+            TypedExprKind::IndexUpdate {
+                receiver,
+                index,
+                value,
+            } => {
+                self.visit_expr(receiver);
+                self.visit_expr(index);
+                self.visit_expr(value);
+            }
+            TypedExprKind::Slice {
+                receiver,
+                start,
+                end,
+            } => {
+                self.visit_expr(receiver);
+                if let Some(s) = start {
+                    self.visit_expr(s);
+                }
+                if let Some(e) = end {
+                    self.visit_expr(e);
+                }
+            }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_expr(cond);
+                self.visit_expr(then_branch);
+                self.visit_expr(else_branch);
+            }
+            TypedExprKind::Let {
+                vars, rhs, body, ..
+            } => {
+                for v in vars {
+                    self.visit_ty(&v.ty);
+                }
+                for r in rhs {
+                    self.visit_expr(r);
+                }
+                self.visit_expr(body);
+            }
+            TypedExprKind::Match { scrutinee, cases } => {
+                self.visit_expr(scrutinee);
+                for c in cases {
+                    self.visit_pat(&c.pattern);
+                    self.visit_expr(&c.body);
+                }
+            }
+            TypedExprKind::Quantifier {
+                binders,
+                range,
+                body,
+                triggers,
+                ..
+            } => {
+                for b in binders {
+                    self.visit_ty(&b.ty);
+                }
+                if let Some(r) = range {
+                    self.visit_expr(r);
+                }
+                self.visit_expr(body);
+                for tr in triggers {
+                    for e in tr {
+                        self.visit_expr(e);
+                    }
+                }
+            }
+            TypedExprKind::Lambda {
+                params,
+                requires,
+                body,
+            } => {
+                for p in params {
+                    self.visit_ty(&p.ty);
+                }
+                for r in requires {
+                    self.visit_expr(r);
+                }
+                self.visit_expr(body);
+            }
+            TypedExprKind::StmtExpr { stmt, expr } => {
+                self.visit_stmt(stmt);
+                self.visit_expr(expr);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_assign_lhs(&mut self, lhs: &TypedAssignLhs) {
+        match lhs {
+            TypedAssignLhs::Local(_, _, ty, _) => self.visit_ty(ty),
+            TypedAssignLhs::Field { receiver, ty, .. } => {
+                self.visit_expr(receiver);
+                self.visit_ty(ty);
+            }
+            TypedAssignLhs::Index {
+                receiver,
+                indices,
+                ty,
+                ..
+            } => {
+                self.visit_expr(receiver);
+                for i in indices {
+                    self.visit_expr(i);
+                }
+                self.visit_ty(ty);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn visit_stmt(&mut self, stmt: &TypedStmt) {
+        match &stmt.kind {
+            TypedStmtKind::Block(stmts) => {
+                for s in stmts {
+                    self.visit_stmt(s);
+                }
+            }
+            TypedStmtKind::Label { stmt: inner, .. } => self.visit_stmt(inner),
+            TypedStmtKind::Opaque { ensures, body } => {
+                for e in ensures {
+                    self.visit_expr(&e.expr);
+                }
+                for s in body {
+                    self.visit_stmt(s);
+                }
+            }
+            TypedStmtKind::VarDecl { vars, init } => {
+                for v in vars {
+                    self.visit_ty(&v.ty);
+                }
+                if let Some(init) = init {
+                    match init {
+                        TypedVarInit::Assign(rhs) => {
+                            for r in rhs {
+                                if let TypedAssignRhs::Expr(e) = r {
+                                    self.visit_expr(e);
+                                }
+                            }
+                        }
+                        TypedVarInit::SuchThat(pred) => self.visit_expr(pred),
+                    }
+                }
+            }
+            TypedStmtKind::Assign { lhs, rhs } => {
+                for l in lhs {
+                    self.visit_assign_lhs(l);
+                }
+                for r in rhs {
+                    if let TypedAssignRhs::Expr(e) = r {
+                        self.visit_expr(e);
+                    }
+                }
+            }
+            TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+                for l in lhs {
+                    self.visit_assign_lhs(l);
+                }
+                self.visit_expr(predicate);
+            }
+            TypedStmtKind::MethodCall {
+                method,
+                receiver,
+                args,
+                outs,
+                ..
+            } => {
+                self.enqueue_def(*method);
+                if let Some(r) = receiver {
+                    self.visit_expr(r);
+                }
+                for a in args {
+                    self.visit_expr(a);
+                }
+                for o in outs {
+                    self.visit_assign_lhs(o);
+                }
+            }
+            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => self.visit_expr(e),
+            TypedStmtKind::Assert { expr, by_block, .. } => {
+                self.visit_expr(expr);
+                if let Some(b) = by_block {
+                    for s in b {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            TypedStmtKind::Expect { expr, msg } => {
+                self.visit_expr(expr);
+                if let Some(m) = msg {
+                    self.visit_expr(m);
+                }
+            }
+            TypedStmtKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if let Some(c) = cond {
+                    self.visit_expr(c);
+                }
+                for s in then_branch {
+                    self.visit_stmt(s);
+                }
+                if let Some(eb) = else_branch {
+                    self.visit_stmt(eb);
+                }
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (g, body, _) in cases {
+                    self.visit_expr(g);
+                    for s in body {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            TypedStmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                if let Some(c) = cond {
+                    self.visit_expr(c);
+                }
+                for cl in invariants {
+                    self.visit_expr(&cl.expr);
+                }
+                for d in decreases {
+                    if let TypedDecreases::Expr(e) = d {
+                        self.visit_expr(e);
+                    }
+                }
+                if let Some(b) = body {
+                    for s in b {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            TypedStmtKind::For {
+                var,
+                start,
+                end,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                self.visit_ty(&var.ty);
+                self.visit_expr(start);
+                if let Some(e) = end {
+                    self.visit_expr(e);
+                }
+                for cl in invariants {
+                    self.visit_expr(&cl.expr);
+                }
+                for d in decreases {
+                    if let TypedDecreases::Expr(e) = d {
+                        self.visit_expr(e);
+                    }
+                }
+                if let Some(b) = body {
+                    for s in b {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            TypedStmtKind::Forall {
+                binders,
+                range,
+                ensures,
+                body,
+            } => {
+                for b in binders {
+                    self.visit_ty(&b.ty);
+                }
+                if let Some(r) = range {
+                    self.visit_expr(r);
+                }
+                for e in ensures {
+                    self.visit_expr(e);
+                }
+                if let Some(b) = body {
+                    for s in b {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            TypedStmtKind::Match { scrutinee, cases } => {
+                self.visit_expr(scrutinee);
+                for c in cases {
+                    self.visit_pat(&c.pattern);
+                    for s in &c.body {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            TypedStmtKind::Calc { lines, .. } => {
+                for l in lines {
+                    self.visit_expr(&l.expr);
+                    for h in &l.hints {
+                        for s in h {
+                            self.visit_stmt(s);
+                        }
+                    }
+                }
+            }
+            TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+                for v in values {
+                    self.visit_expr(v);
+                }
+            }
+            TypedStmtKind::Reveal { targets } => {
+                for id in targets {
+                    self.enqueue_def(*id);
+                }
+            }
+            TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run(mut self) -> ReachableDefs {
+        let inc_files = &self.prog.included_files;
+        for f in &self.prog.functions {
+            if self.verify_included || !f.is_included {
+                self.enqueue_def(f.id);
+            }
+        }
+        for m in &self.prog.methods {
+            if self.verify_included || !m.is_included {
+                self.enqueue_def(m.id);
+            }
+        }
+        for c in &self.prog.consts {
+            if self.verify_included || !c.is_included {
+                self.enqueue_def(c.id);
+            }
+        }
+        for d in &self.prog.datatypes {
+            if self.verify_included || !inc_files.contains(&d.span.file) {
+                self.enqueue_def(d.id);
+            }
+        }
+        for s in &self.prog.subsets {
+            if self.verify_included || !inc_files.contains(&s.span.file) {
+                self.enqueue_def(s.id);
+            }
+        }
+        for o in &self.prog.opaques {
+            if self.verify_included || !inc_files.contains(&o.span.file) {
+                self.enqueue_def(o.id);
+            }
+        }
+        for n in &self.prog.newtypes {
+            if self.verify_included || !inc_files.contains(&n.span.file) {
+                self.enqueue_def(n.id);
+            }
+        }
+        for c in &self.prog.classes {
+            if self.verify_included || !inc_files.contains(&c.span.file) {
+                self.enqueue_def(c.id);
+            }
+        }
+        for t in &self.prog.traits {
+            if self.verify_included || !inc_files.contains(&t.span.file) {
+                self.enqueue_def(t.id);
+            }
+        }
+
+        while let Some(item) = self.queue.pop_front() {
+            match item {
+                ReachWorkItem::Func(idx) => {
+                    let f = &self.prog.functions[idx];
+                    if let Some(tp) = &f.this_param {
+                        self.visit_ty(&tp.ty);
+                    }
+                    for p in &f.params {
+                        self.visit_ty(&p.ty);
+                    }
+                    if let Some(rv) = &f.return_var {
+                        self.visit_ty(&rv.ty);
+                    }
+                    self.visit_ty(&f.return_ty);
+                    for cl in f.requires.iter().chain(&f.ensures) {
+                        self.visit_expr(&cl.expr);
+                    }
+                    for r in &f.reads {
+                        self.visit_expr(r);
+                    }
+                    for d in &f.decreases {
+                        if let TypedDecreases::Expr(e) = d {
+                            self.visit_expr(e);
+                        }
+                    }
+                    if let Some(b) = &f.body {
+                        self.visit_expr(b);
+                    }
+                    if (self.verify_included || !f.is_included)
+                        && let Some(bm) = &f.by_method
+                    {
+                        for s in bm {
+                            self.visit_stmt(s);
+                        }
+                    }
+                }
+                ReachWorkItem::Method(idx) => {
+                    let m = &self.prog.methods[idx];
+                    if let Some(tp) = &m.this_param {
+                        self.visit_ty(&tp.ty);
+                    }
+                    for p in &m.params {
+                        self.visit_ty(&p.ty);
+                    }
+                    for r in &m.returns {
+                        self.visit_ty(&r.ty);
+                    }
+                    for cl in m.requires.iter().chain(&m.ensures) {
+                        self.visit_expr(&cl.expr);
+                    }
+                    for d in &m.decreases {
+                        if let TypedDecreases::Expr(e) = d {
+                            self.visit_expr(e);
+                        }
+                    }
+                    if (self.verify_included || !m.is_included)
+                        && let Some(b) = &m.body
+                    {
+                        for s in b {
+                            self.visit_stmt(s);
+                        }
+                    }
+                }
+                ReachWorkItem::Const(idx) => {
+                    let c = &self.prog.consts[idx];
+                    self.visit_ty(&c.ty);
+                    if let Some(init) = &c.init {
+                        self.visit_expr(init);
+                    }
+                }
+                ReachWorkItem::Datatype(idx) => {
+                    let d = &self.prog.datatypes[idx];
+                    for ext in &d.extends {
+                        self.visit_ty(ext);
+                    }
+                    for c in &d.ctors {
+                        for p in &c.params {
+                            self.visit_ty(&p.ty);
+                        }
+                    }
+                }
+                ReachWorkItem::Subset(idx) => {
+                    let s = &self.prog.subsets[idx];
+                    self.visit_ty(&s.base);
+                    self.visit_expr(&s.constraint);
+                }
+                ReachWorkItem::Opaque(idx) => {
+                    let o = &self.prog.opaques[idx];
+                    for ext in &o.extends {
+                        self.visit_ty(ext);
+                    }
+                }
+                ReachWorkItem::Newtype(idx) => {
+                    let n = &self.prog.newtypes[idx];
+                    for ext in &n.extends {
+                        self.visit_ty(ext);
+                    }
+                    self.visit_ty(&n.base);
+                    if let Some(c) = &n.constraint {
+                        self.visit_expr(c);
+                    }
+                }
+                ReachWorkItem::Class(idx) => {
+                    let c = &self.prog.classes[idx];
+                    for ext in &c.extends {
+                        self.visit_ty(ext);
+                    }
+                    for fld in &c.fields {
+                        self.visit_ty(&fld.ty);
+                    }
+                }
+                ReachWorkItem::Trait(idx) => {
+                    let t = &self.prog.traits[idx];
+                    for ext in &t.extends {
+                        self.visit_ty(ext);
+                    }
+                    for fld in &t.fields {
+                        self.visit_ty(&fld.ty);
+                    }
+                }
+            }
+        }
+        self.defs
+    }
+}
+
+pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
+    let reachable = ReachBuilder::new(&ctx.prog.program, ctx.opts.verify_included_files).run();
+    collect_tuple_arities_in_program(ctx, &reachable);
+    emit_opaque_sorts(ctx, &reachable);
+    emit_datatypes(ctx, &reachable);
+    emit_tuples(ctx);
+    emit_subsets(ctx, &reachable);
+    emit_consts(ctx, &reachable);
+    emit_functions(ctx, &reachable);
+    emit_methods(ctx, &reachable);
+}
+
+fn collect_tuple_arities_in_program(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let mut arities = HashSet::new();
     for f in &ctx.prog.program.functions {
+        if !reachable.funcs.contains(&f.id) {
+            continue;
+        }
         for p in &f.params {
             collect_ty_tuples(&p.ty, &mut arities);
         }
@@ -36,6 +911,9 @@ fn collect_tuple_arities_in_program(ctx: &mut LowerCtx<'_>) {
         }
     }
     for m in &ctx.prog.program.methods {
+        if !reachable.methods.contains(&m.id) {
+            continue;
+        }
         for p in &m.params {
             collect_ty_tuples(&p.ty, &mut arities);
         }
@@ -82,8 +960,11 @@ fn collect_ty_tuples(ty: &Ty, out: &mut HashSet<usize>) {
     }
 }
 
-fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>) {
+fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     for op in &ctx.prog.program.opaques {
+        if !reachable.opaques.contains(&op.id) {
+            continue;
+        }
         let sort_name = format!("Opaque.{}", op.name);
         ctx.decls.push(BoogieDecl::Sort(sort_name.clone()));
         let sort = BoogieSort::Named(sort_name.clone());
@@ -119,9 +1000,12 @@ fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_datatypes(ctx: &mut LowerCtx<'_>) {
+fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let datatypes: Vec<DatatypeHir> = ctx.prog.program.datatypes.clone();
     for dt in datatypes {
+        if !reachable.datatypes.contains(&dt.id) {
+            continue;
+        }
         let is_name = format!("$Is_{}", dt.boogie_name);
         let dt_uses = vec![dt.boogie_name.clone(), is_name.clone()];
         ctx.decls.push(BoogieDecl::Function {
@@ -444,9 +1328,12 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
     }
 }
 
-fn emit_subsets(ctx: &mut LowerCtx<'_>) {
+fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let subsets: Vec<SubsetTypeHir> = ctx.prog.program.subsets.clone();
     for sub in subsets {
+        if !reachable.subsets.contains(&sub.id) {
+            continue;
+        }
         let pred_fn = format!("Subset#{}.pred", sub.boogie_name);
         let base_sort = ctx.sort_of_ty(&sub.base);
         let env = HashMap::from([(sub.binder.id, BoogieExpr::var(&sub.binder.name))]);
@@ -461,9 +1348,12 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>) {
     }
 }
 
-fn emit_consts(ctx: &mut LowerCtx<'_>) {
+fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let consts = ctx.prog.program.consts.clone();
     for c in consts {
+        if !reachable.consts.contains(&c.id) {
+            continue;
+        }
         let sort = ctx.sort_of_ty(&c.ty);
         let uses = vec![c.boogie_name.clone()];
         ctx.decls.push(BoogieDecl::Const {
@@ -483,10 +1373,10 @@ fn emit_consts(ctx: &mut LowerCtx<'_>) {
             let env = HashMap::new();
             let rhs = lower_expr(ctx, init, &env, None);
             if !c.is_opaque {
-                let eq = ctx.eq_expr(c_var, rhs.clone(), &c.ty);
+                let eq = BoogieExpr::eq(c_var, rhs.clone());
                 ctx.decls.push(BoogieDecl::Axiom { expr: eq, uses });
             }
-            if !c.is_axiom {
+            if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
                 let mut cmds = Vec::new();
                 let mut wf_guards = Vec::new();
                 wf_expr(ctx, init, &env, None, &mut wf_guards);
@@ -520,9 +1410,12 @@ fn emit_consts(ctx: &mut LowerCtx<'_>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_functions(ctx: &mut LowerCtx<'_>) {
+fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let funcs: Vec<FunctionHir> = ctx.prog.program.functions.clone();
     for f in funcs {
+        if !reachable.funcs.contains(&f.id) {
+            continue;
+        }
         let mut params: Vec<(String, BoogieSort)> = Vec::new();
         let mut param_vars: Vec<(String, BoogieSort)> = Vec::new();
         let mut env = HashMap::new();
@@ -701,9 +1594,15 @@ fn emit_functions(ctx: &mut LowerCtx<'_>) {
         let mut conseq = ctx
             .type_constraint(&f_conseq_call, &f.return_ty)
             .unwrap_or(BoogieExpr::BoolLit(true));
+        let rec_fuel = f.is_recursive.then(|| ly_var.clone());
+        ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
         for ens in &f.ensures {
-            conseq = BoogieExpr::and(conseq, lower_expr(ctx, &ens.expr, &ens_env, None));
+            conseq = BoogieExpr::and(
+                conseq,
+                lower_expr(ctx, &ens.expr, &ens_env, rec_fuel.clone()),
+            );
         }
+        ctx.def_rec_scc = None;
         if !matches!(conseq, BoogieExpr::BoolLit(true)) {
             let axiom_body = BoogieExpr::implies(can_call_app.clone(), conseq);
             let qvars = if f.is_recursive {
@@ -735,7 +1634,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>) {
             ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
             let body_expr = lower_expr(ctx, body, &env, f.is_recursive.then(|| ly_var.clone()));
             ctx.def_rec_scc = None;
-            let eq = ctx.eq_expr(def_lhs.clone(), body_expr, &f.return_ty);
+            let eq = BoogieExpr::eq(def_lhs.clone(), body_expr);
             let def_body =
                 BoogieExpr::implies(BoogieExpr::and(reveal_guard.clone(), can_call_app), eq);
 
@@ -778,7 +1677,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>) {
                 ctx.lit_unroll_scc = Some((f.scc_id, f.id));
                 let lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
                 ctx.lit_unroll_scc = None;
-                let lit_eq = ctx.eq_expr(lit_lhs.clone(), lit_body, &f.return_ty);
+                let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
                 let mut qvars = vec![("$ly".to_owned(), BoogieSort::LayerType)];
                 qvars.extend(param_vars);
                 ctx.decls.push(BoogieDecl::Axiom {
@@ -794,21 +1693,29 @@ fn emit_functions(ctx: &mut LowerCtx<'_>) {
         }
 
         // Well-formedness check procedure
-        if !f.verify_disabled && !f.is_axiom {
+        if !f.verify_disabled && !f.is_axiom && (!f.is_included || ctx.opts.verify_included_files) {
             emit_proc_wf(ctx, &f);
         }
 
         // Optional `by method` implementation procedure
-        if f.by_method.is_some() && !f.verify_disabled && !f.is_axiom {
+        if f.by_method.is_some()
+            && !f.verify_disabled
+            && !f.is_axiom
+            && (!f.is_included || ctx.opts.verify_included_files)
+        {
             crate::lower::stmt::lower_function_by_method(ctx, &f);
         }
     }
 }
 
-fn emit_methods(ctx: &mut LowerCtx<'_>) {
+fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let methods: Vec<MethodHir> = ctx.prog.program.methods.clone();
     for m in methods {
-        if !m.verify_disabled && !m.is_axiom {
+        if reachable.methods.contains(&m.id)
+            && (!m.is_included || ctx.opts.verify_included_files)
+            && !m.verify_disabled
+            && !m.is_axiom
+        {
             lower_method_impl(ctx, &m);
         }
     }

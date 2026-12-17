@@ -97,6 +97,18 @@ pub struct DafnyOptions {
     pub disable_nonlinear_arithmetic: bool,
     pub manual_lemma_induction: bool,
     pub extract_counterexample: bool,
+    pub reads_clauses_on_methods: bool,
+    pub enforce_determinism: bool,
+    pub track_print_effects: bool,
+    pub relax_definite_assignment: bool,
+    pub warn_shadowing: bool,
+    pub default_function_opacity: String,
+    pub allow_axioms: bool,
+    pub allow_external_contracts: bool,
+    pub warn_missing_constructor_parentheses: bool,
+    pub warn_contradictory_assumptions: bool,
+    pub warn_redundant_assumptions: bool,
+    pub referrers: bool,
     pub translate_target: Option<String>,
     pub inputs: Vec<PathBuf>,
     pub cli_warnings: Vec<String>,
@@ -141,6 +153,18 @@ impl Default for DafnyOptions {
             disable_nonlinear_arithmetic: false,
             manual_lemma_induction: false,
             extract_counterexample: false,
+            reads_clauses_on_methods: false,
+            enforce_determinism: false,
+            track_print_effects: false,
+            relax_definite_assignment: false,
+            warn_shadowing: false,
+            default_function_opacity: "Transparent".to_owned(),
+            allow_axioms: false,
+            allow_external_contracts: false,
+            warn_missing_constructor_parentheses: false,
+            warn_contradictory_assumptions: false,
+            warn_redundant_assumptions: false,
+            referrers: false,
             translate_target: None,
             inputs: Vec::new(),
             cli_warnings: Vec::new(),
@@ -379,8 +403,76 @@ where
                     opts.extract_counterexample =
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
+                "reads-clauses-on-methods" => {
+                    opts.reads_clauses_on_methods =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "enforce-determinism" => {
+                    opts.enforce_determinism =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "track-print-effects" => {
+                    opts.track_print_effects =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "relax-definite-assignment" => {
+                    opts.relax_definite_assignment =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "warn-shadowing" => {
+                    opts.warn_shadowing = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "default-function-opacity" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.default_function_opacity = v;
+                }
+                "allow-axioms" => {
+                    opts.allow_axioms = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "allow-external-contracts" => {
+                    opts.allow_external_contracts =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "warn-missing-constructor-parentheses" => {
+                    opts.warn_missing_constructor_parentheses =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "warn-contradictory-assumptions" => {
+                    opts.warn_contradictory_assumptions =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "warn-redundant-assumptions" => {
+                    opts.warn_redundant_assumptions =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "referrers" => {
+                    opts.referrers = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "show-hints"
+                | "analyze-proofs"
+                | "suggest-proof-refactoring"
+                | "legacy-module-names"
+                | "manual-triggers"
+                | "find-project"
+                | "no-verify"
+                | "hidden-no-verify"
+                | "include-runtime"
+                | "optimize-erasable-datatype-wrapper" => {
+                    let _ = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
                 // Recognized informational / compatibility flags accepted without error.
-                "progress" | "log-level" | "log-location" | "boogie-filter" | "target" => {
+                "progress"
+                | "log-level"
+                | "log-location"
+                | "boogie-filter"
+                | "target"
+                | "t"
+                | "output"
+                | "o"
+                | "print"
+                | "rprint"
+                | "print-mode"
+                | "rewrite-focal-predicates" => {
                     if inline_val.is_some()
                         || raw.get(idx + 1).is_some_and(|next| !next.starts_with('-'))
                     {
@@ -488,6 +580,17 @@ fn normalize_flag_name(raw: &str) -> String {
         "disableNonlinearArithmetic" => "disable-nonlinear-arithmetic".to_owned(),
         "manualLemmaInduction" => "manual-lemma-induction".to_owned(),
         "extractCounterexample" => "extract-counterexample".to_owned(),
+        "readsClausesOnMethods" => "reads-clauses-on-methods".to_owned(),
+        "enforceDeterminism" => "enforce-determinism".to_owned(),
+        "trackPrintEffects" => "track-print-effects".to_owned(),
+        "relaxDefiniteAssignment" => "relax-definite-assignment".to_owned(),
+        "warnShadowing" => "warn-shadowing".to_owned(),
+        "defaultFunctionOpacity" => "default-function-opacity".to_owned(),
+        "allowAxioms" => "allow-axioms".to_owned(),
+        "allowExternalContracts" => "allow-external-contracts".to_owned(),
+        "warnMissingConstructorParentheses" => "warn-missing-constructor-parentheses".to_owned(),
+        "warnContradictoryAssumptions" => "warn-contradictory-assumptions".to_owned(),
+        "warnRedundantAssumptions" => "warn-redundant-assumptions".to_owned(),
         other => other.to_owned(),
     }
 }

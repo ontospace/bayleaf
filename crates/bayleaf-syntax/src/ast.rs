@@ -48,6 +48,8 @@ pub enum TopDecl {
 pub struct ModuleDecl {
     pub attrs: Vec<Attribute>,
     pub is_abstract: bool,
+    pub is_replaceable: bool,
+    pub is_replaces: bool,
     pub name: Vec<Ident>,
     pub refines: Option<Vec<Ident>>,
     pub decls: Vec<TopDecl>,
@@ -58,6 +60,7 @@ pub struct ModuleDecl {
 pub struct ImportDecl {
     pub attrs: Vec<Attribute>,
     pub opened: bool,
+    pub is_abstract: bool,
     pub local_name: Option<Ident>,
     pub target: Vec<Ident>,
     pub export_sets: Vec<Ident>,
@@ -101,6 +104,7 @@ pub struct TypeParam {
     pub variance: TypeVariance,
     pub name: Ident,
     pub characteristics: Vec<TypeCharacteristic>,
+    pub bounds: Vec<TypeExpr>,
     pub span: Span,
 }
 
@@ -119,6 +123,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatatypeCtor {
     pub attrs: Vec<Attribute>,
+    pub is_ghost: bool,
     pub name: Ident,
     pub params: Vec<Param>,
     pub span: Span,
@@ -128,6 +133,7 @@ pub struct DatatypeCtor {
 pub struct DatatypeDecl {
     pub attrs: Vec<Attribute>,
     pub is_codatatype: bool,
+    pub is_refining: bool,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub extends: Vec<TypeExpr>,
@@ -139,6 +145,7 @@ pub struct DatatypeDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassDecl {
     pub attrs: Vec<Attribute>,
+    pub is_refining: bool,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub extends: Vec<TypeExpr>,
@@ -149,6 +156,7 @@ pub struct ClassDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitDecl {
     pub attrs: Vec<Attribute>,
+    pub is_refining: bool,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub extends: Vec<TypeExpr>,
@@ -160,9 +168,11 @@ pub struct TraitDecl {
 pub struct TypeDecl {
     pub attrs: Vec<Attribute>,
     pub is_opaque: bool,
+    pub is_refining: bool,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub characteristics: Vec<TypeCharacteristic>,
+    pub extends: Vec<TypeExpr>,
     pub rhs: Option<TypeSynonymRhs>,
     pub members: Vec<TopDecl>,
     pub span: Span,
@@ -188,8 +198,11 @@ pub enum Witness {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewtypeDecl {
     pub attrs: Vec<Attribute>,
+    pub is_refining: bool,
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub base: Option<TypeExpr>,
+    pub extends: Vec<TypeExpr>,
     pub constraint_binder: Option<Ident>,
     pub constraint: Option<Expr>,
     pub witness: Option<Witness>,
@@ -230,11 +243,13 @@ pub enum FunctionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FunctionDecl {
     pub attrs: Vec<Attribute>,
     pub is_static: bool,
     pub is_ghost: bool,
     pub is_opaque: bool,
+    pub is_refining: bool,
     pub kind: FunctionKind,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
@@ -259,11 +274,13 @@ pub enum MethodKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MethodDecl {
     pub attrs: Vec<Attribute>,
     pub is_static: bool,
     pub is_ghost: bool,
     pub is_opaque: bool,
+    pub is_refining: bool,
     pub kind: MethodKind,
     pub name: Option<Ident>,
     pub type_params: Vec<TypeParam>,
@@ -278,6 +295,7 @@ pub struct MethodDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IteratorDecl {
     pub attrs: Vec<Attribute>,
+    pub is_refining: bool,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
@@ -297,6 +315,7 @@ pub enum TypeExpr {
     },
     Tuple {
         elems: Vec<Self>,
+        ghost_elems: Vec<bool>,
         span: Span,
     },
     Arrow {
@@ -320,6 +339,7 @@ pub enum SpecClause {
     Requires {
         attrs: Vec<Attribute>,
         is_free: bool,
+        is_yield: bool,
         label: Option<Ident>,
         expr: Expr,
         span: Span,
@@ -327,11 +347,13 @@ pub enum SpecClause {
     Ensures {
         attrs: Vec<Attribute>,
         is_free: bool,
+        is_yield: bool,
         expr: Expr,
         span: Span,
     },
     Reads {
         attrs: Vec<Attribute>,
+        is_yield: bool,
         frames: Vec<FrameExpr>,
         span: Span,
     },
@@ -355,6 +377,7 @@ pub enum SpecClause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameExpr {
     Star(Span),
+    Backtick(Ident),
     Expr(Expr),
 }
 
@@ -398,13 +421,14 @@ pub enum Stmt {
     },
     If {
         is_binding: bool,
+        guard_vars: Vec<BoundVar>,
         cond: Option<Expr>,
         then_branch: BlockStmt,
         else_branch: Option<Box<Self>>,
         span: Span,
     },
     IfCase {
-        cases: Vec<(Expr, Vec<Self>, Span)>,
+        cases: Vec<(Vec<BoundVar>, Expr, Vec<Self>, Span)>,
         span: Span,
     },
     While {
@@ -443,6 +467,7 @@ pub enum Stmt {
         attrs: Vec<Attribute>,
         expr: Expr,
         msg: Option<Expr>,
+        by_block: Option<BlockStmt>,
         span: Span,
     },
     Reveal {
@@ -500,6 +525,7 @@ pub enum Stmt {
         span: Span,
     },
     New(Span),
+    Skeleton(Span),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,7 +537,11 @@ pub enum ForDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VarInit {
     Assign(Vec<AssignRhs>),
-    SuchThat { attrs: Vec<Attribute>, pred: Expr },
+    SuchThat {
+        attrs: Vec<Attribute>,
+        has_assume: bool,
+        pred: Expr,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,10 +551,19 @@ pub enum AssignRhs {
     New {
         attrs: Vec<Attribute>,
         ty: Option<TypeExpr>,
+        ctor: Option<Ident>,
         dims: Vec<Expr>,
         init: Option<Expr>,
         span: Span,
     },
+    Expect {
+        attrs: Vec<Attribute>,
+        expr: Expr,
+        msg: Option<Expr>,
+        by_block: Option<BlockStmt>,
+        span: Span,
+    },
+    BindOrReturn(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +588,7 @@ pub struct BoundVar {
     pub ty: Option<TypeExpr>,
     pub domain: Option<Expr>,
     pub range: Option<Expr>,
+    pub destruct_path: Option<(usize, Vec<usize>)>,
     pub span: Span,
 }
 
@@ -606,6 +646,7 @@ pub enum BinOp {
     BitOr,
     BitXor,
     DecreasesTo,
+    NonincreasesTo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,6 +682,7 @@ pub enum Expr {
     Ident(Ident),
     Wildcard(Span),
     Tuple(Vec<Self>, Span),
+    Ghost(Box<Self>, Span),
     Paren(Box<Self>, Span),
     SeqDisplay(Vec<Self>, Span),
     SeqComprehension {
@@ -755,6 +797,7 @@ pub enum Expr {
         span: Span,
     },
     If {
+        guard_vars: Vec<BoundVar>,
         cond: Box<Self>,
         then_branch: Box<Self>,
         else_branch: Box<Self>,
@@ -765,6 +808,7 @@ pub enum Expr {
         is_ghost: bool,
         vars: Vec<BoundVar>,
         is_such_that: bool,
+        is_bind: bool,
         rhs: Vec<Self>,
         body: Box<Self>,
         span: Span,
@@ -817,6 +861,28 @@ pub enum Expr {
     TypeAppliedIdent {
         ident: Ident,
         type_args: Vec<TypeExpr>,
+        span: Span,
+    },
+    PrefixEq {
+        is_neq: bool,
+        k: Box<Self>,
+        left: Box<Self>,
+        right: Box<Self>,
+        span: Span,
+    },
+    PrefixCall {
+        callee: Box<Self>,
+        type_args: Vec<TypeExpr>,
+        k: Box<Self>,
+        args: Vec<Self>,
+        span: Span,
+    },
+    New {
+        attrs: Vec<Attribute>,
+        ty: Option<TypeExpr>,
+        ctor: Option<Ident>,
+        dims: Vec<Self>,
+        init: Option<Box<Self>>,
         span: Span,
     },
 }

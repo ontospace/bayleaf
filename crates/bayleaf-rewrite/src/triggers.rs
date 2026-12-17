@@ -59,6 +59,7 @@ fn rewrite_stmt_list(stmts: &mut [TypedStmt]) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn rewrite_stmt(stmt: &mut TypedStmt) {
     match &mut stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
@@ -149,6 +150,11 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             }
         }
         TypedStmtKind::Label { stmt: inner, .. } => rewrite_stmt(inner),
+        TypedStmtKind::Print(args) => {
+            for a in args {
+                rewrite_expr_quantifiers(a);
+            }
+        }
         TypedStmtKind::VarDecl { init: None, .. }
         | TypedStmtKind::For { .. }
         | TypedStmtKind::Match { .. }
@@ -156,8 +162,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Forall { .. }
         | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print => {}
+        | TypedStmtKind::Continue { .. } => {}
     }
 }
 
@@ -244,7 +249,9 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
                 rewrite_expr_quantifiers(a);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             rewrite_expr_quantifiers(callee);
             for a in args {
                 rewrite_expr_quantifiers(a);
@@ -489,7 +496,9 @@ fn collect_trigger_candidates(
                 collect_trigger_candidates(a, bound, out);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             let mut vars = HashSet::new();
             collect_free_locals(expr, bound, &mut vars);
             if !vars.is_empty() {
@@ -584,6 +593,7 @@ fn collect_trigger_candidates(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut HashSet<LocalId>) {
     match &expr.kind {
         TypedExprKind::Local(id, _) => {
@@ -642,7 +652,9 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
                 collect_free_locals(a, target, out);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             collect_free_locals(callee, target, out);
             for a in args {
                 collect_free_locals(a, target, out);
@@ -747,7 +759,9 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
                 .is_some_and(|r| contains_expr_key(r, needle_key, false))
                 || args.iter().any(|a| contains_expr_key(a, needle_key, false))
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             contains_expr_key(callee, needle_key, false)
                 || args.iter().any(|a| contains_expr_key(a, needle_key, false))
         }
@@ -855,7 +869,9 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
                 .is_some_and(|r| uses_arith_on_bound(r, bound))
                 || args.iter().any(|a| uses_arith_on_bound(a, bound))
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             uses_arith_on_bound(callee, bound) || args.iter().any(|a| uses_arith_on_bound(a, bound))
         }
         TypedExprKind::DatatypeCtor { args, .. }

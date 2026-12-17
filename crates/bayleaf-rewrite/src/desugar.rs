@@ -188,7 +188,9 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 desugar_expr(ctx, a);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             desugar_expr(ctx, callee);
             for a in args {
                 desugar_expr(ctx, a);
@@ -842,10 +844,14 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
             desugar_stmt_list(ctx, body);
         }
+        TypedStmtKind::Print(args) => {
+            for a in args {
+                desugar_expr(ctx, a);
+            }
+        }
         TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print => {}
+        | TypedStmtKind::Continue { .. } => {}
     }
 }
 

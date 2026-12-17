@@ -26,9 +26,66 @@ pub struct VarDeclHir {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldHir {
+    pub name: String,
+    pub ty: Ty,
+    pub is_ghost: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub type_params: Vec<TypeParamHir>,
+    pub extends: Vec<Ty>,
+    pub fields: Vec<FieldHir>,
+    pub consts: Vec<DefId>,
+    pub functions: Vec<DefId>,
+    pub methods: Vec<DefId>,
+    pub is_iterator: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub type_params: Vec<TypeParamHir>,
+    pub extends: Vec<Ty>,
+    pub fields: Vec<FieldHir>,
+    pub consts: Vec<DefId>,
+    pub functions: Vec<DefId>,
+    pub methods: Vec<DefId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewtypeHir {
+    pub id: DefId,
+    pub module_path: Vec<String>,
+    pub name: String,
+    pub boogie_name: String,
+    pub type_params: Vec<TypeParamHir>,
+    pub extends: Vec<Ty>,
+    pub base: Ty,
+    pub binder: Option<VarDeclHir>,
+    pub constraint: Option<TypedExpr>,
+    pub consts: Vec<DefId>,
+    pub functions: Vec<DefId>,
+    pub methods: Vec<DefId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatatypeFieldHir {
     pub name: String,
     pub ty: Ty,
+    pub is_ghost: bool,
     pub span: Span,
 }
 
@@ -47,7 +104,9 @@ pub struct DatatypeHir {
     pub boogie_name: String,
     pub is_codatatype: bool,
     pub type_params: Vec<TypeParamHir>,
+    pub extends: Vec<Ty>,
     pub ctors: Vec<DatatypeCtorHir>,
+    pub consts: Vec<DefId>,
     pub methods: Vec<DefId>,
     pub functions: Vec<DefId>,
     pub span: Span,
@@ -73,15 +132,22 @@ pub struct OpaqueTypeHir {
     pub name: String,
     pub boogie_name: String,
     pub type_params: Vec<TypeParamHir>,
+    pub extends: Vec<Ty>,
+    pub consts: Vec<DefId>,
+    pub functions: Vec<DefId>,
+    pub methods: Vec<DefId>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ConstHir {
     pub id: DefId,
     pub module_path: Vec<String>,
     pub name: String,
     pub boogie_name: String,
+    pub enclosing_type: Option<DefId>,
+    pub is_static: bool,
     pub ty: Ty,
     pub is_opaque: bool,
     pub is_axiom: bool,
@@ -116,6 +182,7 @@ pub struct FunctionHir {
     pub full_name: String,
     pub boogie_name: String,
     pub enclosing_datatype: Option<DefId>,
+    pub is_static: bool,
     pub kind: FunctionKind,
     pub is_opaque: bool,
     pub is_axiom: bool,
@@ -130,6 +197,7 @@ pub struct FunctionHir {
     pub return_ty: Ty,
     pub requires: Vec<SpecClauseHir>,
     pub ensures: Vec<SpecClauseHir>,
+    pub reads: Vec<TypedExpr>,
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,
@@ -148,6 +216,7 @@ pub struct MethodHir {
     pub full_name: String,
     pub boogie_name: String,
     pub enclosing_datatype: Option<DefId>,
+    pub is_static: bool,
     pub kind: MethodKind,
     pub is_opaque: bool,
     pub is_axiom: bool,
@@ -275,6 +344,14 @@ pub enum TypedExprKind {
         callee: Box<TypedExpr>,
         args: Vec<TypedExpr>,
     },
+    ArrowRequires {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+    },
+    ArrowReads {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+    },
     Index {
         receiver: Box<TypedExpr>,
         indices: Vec<TypedExpr>,
@@ -386,6 +463,18 @@ pub struct TypedStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedAssignLhs {
     Local(LocalId, String, Ty, Span),
+    Field {
+        receiver: Box<TypedExpr>,
+        field: String,
+        ty: Ty,
+        span: Span,
+    },
+    Index {
+        receiver: Box<TypedExpr>,
+        indices: Vec<TypedExpr>,
+        ty: Ty,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,7 +579,7 @@ pub enum TypedStmtKind {
         label: String,
         stmt: Box<TypedStmt>,
     },
-    Print,
+    Print(Vec<TypedExpr>),
     Opaque {
         ensures: Vec<SpecClauseHir>,
         body: Vec<TypedStmt>,
@@ -513,10 +602,17 @@ pub struct TypedMatchCaseStmt {
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedProgram {
     pub datatypes: Vec<DatatypeHir>,
+    pub classes: Vec<ClassHir>,
+    pub traits: Vec<TraitHir>,
+    pub newtypes: Vec<NewtypeHir>,
     pub subsets: Vec<SubsetTypeHir>,
     pub opaques: Vec<OpaqueTypeHir>,
     pub consts: Vec<ConstHir>,
     pub functions: Vec<FunctionHir>,
     pub methods: Vec<MethodHir>,
+    pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
+    pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
+    pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
+    pub included_files: std::collections::HashSet<FileId>,
     pub warnings: Vec<String>,
 }

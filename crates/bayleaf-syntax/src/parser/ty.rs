@@ -24,11 +24,19 @@ impl Parser<'_> {
             };
             let name = self.parse_ident("type parameter name expected");
             let characteristics = self.parse_type_characteristics();
+            let mut bounds = Vec::new();
+            if self.eat(&TokenKind::KwExtends) {
+                bounds.push(self.parse_type());
+                while self.eat(&TokenKind::Plus) || self.eat(&TokenKind::KwExtends) {
+                    bounds.push(self.parse_type());
+                }
+            }
             let end = self.current().span;
             params.push(TypeParam {
                 variance,
                 name,
                 characteristics,
+                bounds,
                 span: start.merge(end),
             });
             if !self.eat(&TokenKind::Comma) {
@@ -134,9 +142,11 @@ impl Parser<'_> {
             if self.eat(&TokenKind::RParen) {
                 return TypeExpr::Tuple {
                     elems: Vec::new(),
+                    ghost_elems: Vec::new(),
                     span: start.merge(self.current().span),
                 };
             }
+            let mut ghost_elems = vec![self.eat(&TokenKind::KwGhost)];
             let mut elems = vec![self.parse_type()];
             let mut is_tuple = false;
             while self.eat(&TokenKind::Comma) {
@@ -144,14 +154,16 @@ impl Parser<'_> {
                 if self.at(&TokenKind::RParen) {
                     break;
                 }
+                ghost_elems.push(self.eat(&TokenKind::KwGhost));
                 elems.push(self.parse_type());
             }
             let end = self.expect(&TokenKind::RParen, "')' expected in type");
-            if !is_tuple && elems.len() == 1 {
+            if !is_tuple && !ghost_elems[0] && elems.len() == 1 {
                 return elems.pop().unwrap_or(TypeExpr::Infer(start));
             }
             return TypeExpr::Tuple {
                 elems,
+                ghost_elems,
                 span: start.merge(end),
             };
         }
@@ -226,9 +238,10 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_optional_type_args(&mut self) -> Vec<TypeExpr> {
-        if !self.eat(&TokenKind::Lt) {
+        if !self.at(&TokenKind::Lt) || matches!(self.peek_kind(1), TokenKind::Minus) {
             return Vec::new();
         }
+        self.advance(); // <
         let mut args = Vec::new();
         while !self.at_gt() && !self.at_eof() {
             args.push(self.parse_type());
@@ -249,6 +262,9 @@ impl Parser<'_> {
             next,
             Some(
                 TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::At
+                    | TokenKind::Hash
                     | TokenKind::Dot
                     | TokenKind::Comma
                     | TokenKind::RParen
@@ -309,7 +325,8 @@ impl Parser<'_> {
                 | TokenKind::KwIset
                 | TokenKind::KwMultiset
                 | TokenKind::KwMap
-                | TokenKind::KwImap => {}
+                | TokenKind::KwImap
+                | TokenKind::KwGhost => {}
                 kind if ident_name(kind).is_some() => {}
                 _ => return None,
             }

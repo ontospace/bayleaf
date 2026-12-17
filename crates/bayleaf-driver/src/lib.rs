@@ -135,6 +135,9 @@ fn run_resolve_or_verify(
                 diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
             let _ = stdout.write_all(rendered.as_bytes());
         }
+        if let Some(exit) = loaded.exit_override {
+            return exit;
+        }
         let _ = stdout.write_all(
             format_parse_error_summary(loaded.diagnostics.len(), &primary_basename).as_bytes(),
         );
@@ -322,6 +325,15 @@ fn write_text_file(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
+        let mut args = vec!["resolve", "--stdin"];
+        args.extend_from_slice(extra_flags);
+        let opts = parse_cli_args(args).expect("parse opts");
+        let mut out = Vec::new();
+        let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+        (exit, String::from_utf8_lossy(&out).into_owned())
+    }
 
     fn verify_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
         let mut args = vec!["verify", "--no-cache", "--stdin"];
@@ -620,5 +632,218 @@ function BadPost(x: int): int
 ";
         let (exit, out) = verify_src(bad, &[]);
         assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn verifies_stdlib_seq_filter_nonzero_count() {
+        let src = r"
+datatype Item = Item(id: string, ok: bool)
+
+function KeepOk(items: seq<Item>): seq<Item>
+{
+  Std.Collections.Seq.Filter((x: Item) => x.ok, items)
+}
+
+lemma KeepOkSound(items: seq<Item>)
+  ensures forall k: int :: 0 <= k < |KeepOk(items)| ==> KeepOk(items)[k].ok
+{}
+";
+        let (exit, out) = verify_src(src, &["--standard-libraries"]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+        assert!(out.contains("verified, 0 errors"), "out={out}");
+        assert!(!out.contains("0 verified, 0 errors"), "out={out}");
+    }
+
+    #[test]
+    fn verifies_seq_datatype_decreases_via_seq_rank() {
+        let src = r"
+datatype FlowStep = Story(uid: string) | Group(steps: seq<FlowStep>)
+
+method CollectUids(steps: seq<FlowStep>) returns (res: seq<string>)
+  decreases steps
+{
+  var out: seq<string> := [];
+  var i := 0;
+  while i < |steps|
+    invariant 0 <= i <= |steps|
+  {
+    var step := steps[i];
+    match step {
+      case Story(u) => out := out + [u];
+      case Group(inner) =>
+        var sub := CollectUids(inner);
+        out := out + sub;
+    }
+    i := i + 1;
+  }
+  return out;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_lemma_induction_selects_explicit_decreases_param() {
+        let src = r"
+function PrefixEq(a: seq<int>, b: seq<int>, n: int): bool
+  requires 0 <= n <= |a| && n <= |b|
+  decreases n
+{
+  n == 0 || (PrefixEq(a, b, n - 1) && a[n - 1] == b[n - 1])
+}
+
+lemma PrefixEqSpec(a: seq<int>, b: seq<int>, n: int)
+  requires 0 <= n <= |a| && n <= |b|
+  ensures PrefixEq(a, b, n) <==> forall k: int :: 0 <= k < n ==> a[k] == b[k]
+{}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn resolves_opaque_type_refinement_inherited_consts() {
+        let src = r"
+abstract module A {
+  type Ty {
+    const c: nat
+    method M(x: nat) returns (r: nat)
+      ensures r == x
+  }
+}
+module OpaqueType refines A {
+  type Ty ... {
+    method M(x: nat) returns (r: nat) { r := c; }
+  }
+}
+module Datatype refines A {
+  datatype Ty = Make(w: int) {
+    method M(x: nat) returns (r: nat) { r := c; }
+  }
+}
+module Trait refines A {
+  trait Ty {
+    method M(x: nat) returns (r: nat) { r := c; }
+  }
+}
+";
+        let (exit, out) = resolve_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn resolves_sibling_refinements_without_opaque_subst_collision() {
+        let src = r"
+abstract module Order {
+  type T(==)
+}
+module CharOrder refines Order {
+  type T = char
+}
+module CharSetOrder refines Order {
+  type T = set<char>
+}
+abstract module PrintSet {
+  import O : Order
+  method Print(s: set<O.T>) {
+    var elem: O.T :| elem in s;
+    PrintElem(elem);
+  }
+  method PrintElem(e: O.T)
+}
+module CharPrinter refines PrintSet {
+  import O = CharOrder
+  method PrintElem(e: O.T) { print e; }
+}
+module CharSetPrinter refines PrintSet {
+  import O = CharSetOrder
+  import P = CharPrinter
+  method PrintElem(e: O.T) { P.Print(e); }
+}
+method Main(S: set<set<char>>) {
+  CharSetPrinter.Print(S);
+}
+";
+        let (exit, out) = resolve_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn resolves_generic_collection_newtype_subtraction_and_slicing() {
+        let src = r"
+newtype BoolSet<X> = s: set<X> | true
+newtype IntSeq<X> = s: seq<X> | true
+
+method Test(t: BoolSet<bool>, arr: array<int>)
+  requires t != {} && arr.Length >= 2
+{
+  var b :| b in t;
+  var t': BoolSet<bool> := t - {b};
+  var s: IntSeq<int> := arr[..2];
+}
+";
+        let (exit, out) = resolve_src(src, &["--general-newtypes"]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn rejects_naked_recursive_fn_in_assert_requires() {
+        let src = r"
+ghost function fact(n: int): int
+  requires n >= 0
+{
+  if n == 0 then 1 else (assert fact.requires(n - 1); n * fact(n - 1))
+}
+";
+        let (exit, out) = resolve_src(src, &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+        assert!(
+            out.contains("cannot use naked function in recursive setting"),
+            "out={out}"
+        );
+    }
+
+    #[test]
+    fn resolves_non_ghost_assign_in_opaque_block() {
+        let src = r"
+method Foo() returns (x: int)
+  ensures x > 3
+{
+  x := 1;
+  opaque ensures x > 2 {
+    x := x + 2;
+  }
+  x := x + 1;
+}
+";
+        let (exit, out) = resolve_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_unannotated_negative_local_compared_with_seq_len() {
+        let src = r"
+method FindLast(s: seq<int>, target: int) returns (res: int)
+  ensures -1 <= res < |s|
+  ensures res >= 0 ==> s[res] == target
+{
+  var found := -1;
+  var i := 0;
+  while i < |s|
+    invariant 0 <= i <= |s|
+    invariant -1 <= found < i
+    invariant found >= 0 ==> s[found] == target
+  {
+    if s[i] == target {
+      found := i;
+    }
+    i := i + 1;
+  }
+  return found;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
     }
 }

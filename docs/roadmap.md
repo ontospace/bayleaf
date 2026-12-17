@@ -48,11 +48,18 @@
   - Seed parity (`10` seeds x `10` files): `100` passed, `0` failed.
   - 10-file verify benchmark (`<= 500` LOC): `10.609s` Dafny vs `0.577s` bayleaf cold (**`18.4x`**) and `0.156s` bayleaf warm (**`68.1x`**).
 
-### Phase 3 — Full Language, Modules & `.doo` Standard Libraries
+### Phase 3 — Full Language, Modules & `.doo` Standard Libraries (Done)
 
-- Complete module system (`include`, dotted modules, `import opened`, `refines`, abstract modules, `export provides/reveals`), `.doo`/`.dtr` option-compatibility checks, and `DafnyStandardLibraries.doo` resolution (unlocking the final 2 `Std.*` files in `onto-new` for `265/265` verified).
+- Complete module system (`include`, dotted modules, `import opened`, `refines`, abstract modules, `export provides/reveals`), `.doo`/`.dtr` option-compatibility checks, and `DafnyStandardLibraries.doo` resolution (unlocking all `Std.*` files in `onto-new`).
 - Support `class`, `trait`, arrays, dynamic frames (`reads`/`modifies`/`fresh`/`old`/`unchanged`), `twostate`, `newtype`/`subset` witnesses, bitvectors, `ORDINAL`, `codatatype`/`least`/`greatest`, iterators, and opt-in `--type-system-refresh` (`PreTypeResolver`).
-- **Gate:** `>= 99%` `resolve` parity on upstream `dafny-lang/dafny@v4.11.0` `LitTest`; `100%` of `onto-new` verified.
+- Verified baseline:
+  - `Smoke checks`: `5/5` matched Dafny `4.11.0`.
+  - `DafnyStandardLibraries.doo` (`18,501` LOC): `PASS` in `124.3ms` (`0 errors`).
+  - Upstream Dafny `4.11.0` `LitTest` resolve parity: `1,560/1,575` (`99.0%`; `0` negative-parse failures).
+  - `onto-new/.lemmascript` full corpus (`--no-cache`, including `Std.*` files): `264/264` (`100%`) resolved in `1.242s` and verified in `20.891s`.
+  - Mutation soundness check: `12` rejected with exit `4`, `0` false accepts.
+  - Seed parity (`10` seeds x `10` files): `100` passed, `0` failed.
+  - 10-file verify benchmark (`<= 500` LOC): `10.871s` Dafny vs `0.545s` bayleaf cold (**`19.9x`**) and `0.233s` bayleaf warm (**`46.6x`**).
 
 ### Phase 4 — Full Boogie 3.5.5 Parity & Upstream Verification Suite
 

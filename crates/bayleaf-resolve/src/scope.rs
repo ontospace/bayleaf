@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
+use bayleaf_syntax::ExportDecl;
 
 use crate::hir::{
-    ConstHir, DatatypeHir, FunctionHir, MethodHir, OpaqueTypeHir, ResolvedProgram, SubsetTypeHir,
+    ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, OpaqueTypeHir,
+    ResolvedProgram, SubsetTypeHir, TraitHir,
 };
 use crate::types::{DefId, LocalId, Ty};
 use crate::unify::TypeUnifier;
@@ -13,10 +15,24 @@ pub enum TypeDef {
     Datatype(DefId),
     Subset(DefId),
     Opaque(DefId),
-    Synonym { param_ids: Vec<u32>, rhs: Ty },
-    Newtype { id: DefId, name: String, base: Ty },
-    Class { id: DefId, name: String },
-    Trait { id: DefId, name: String },
+    Synonym {
+        id: DefId,
+        params: Vec<crate::hir::TypeParamHir>,
+        rhs: Ty,
+    },
+    Newtype {
+        id: DefId,
+        name: String,
+        base: Ty,
+    },
+    Class {
+        id: DefId,
+        name: String,
+    },
+    Trait {
+        id: DefId,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +40,12 @@ pub enum ValueDef {
     Const(DefId),
     Function(DefId),
     Method(DefId),
+    Field {
+        owner: DefId,
+        ty: Ty,
+        is_mutable: bool,
+        is_ghost: bool,
+    },
     DatatypeCtor {
         datatype: DefId,
         ctor_idx: usize,
@@ -54,11 +76,23 @@ impl ModuleScope {
 #[derive(Debug, Clone, Default)]
 pub struct ModuleScope {
     pub path: Vec<String>,
+    pub parent: Option<usize>,
+    pub is_abstract: bool,
+    pub is_replaceable: bool,
+    pub is_export_view: bool,
+    pub export_source_mod: Option<usize>,
+    pub default_export_view: Option<usize>,
+    pub compile_name: Option<String>,
     pub types: HashMap<String, TypeDef>,
     pub values: HashMap<String, ValueDef>,
+    pub declared_datatypes: HashSet<DefId>,
+    pub revealed_datatypes: HashSet<DefId>,
     pub submodules: HashMap<String, usize>,
     pub opened_imports: Vec<usize>,
     pub alias_imports: HashMap<String, usize>,
+    pub exports: Vec<ExportDecl>,
+    pub cached_export_views: HashMap<Vec<String>, usize>,
+    pub opaque_subst: Vec<(DefId, Ty)>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +100,17 @@ pub struct LocalBinding {
     pub id: LocalId,
     pub ty: Ty,
     pub is_ghost: bool,
+    pub is_mutable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeferredMemberCheck {
+    pub mod_idx: usize,
+    pub rec_ty: Ty,
+    pub member: String,
+    pub result_ty: Ty,
+    pub is_call: bool,
+    pub span: Span,
 }
 
 /// Shared resolution state across all compilation units.
@@ -74,6 +119,19 @@ pub struct ResolverCtx {
     pub unifier: TypeUnifier,
     pub program: ResolvedProgram,
     pub diagnostics: Vec<Diagnostic>,
+    pub deferred_members: Vec<DeferredMemberCheck>,
+    pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
+    pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
+    pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
+    pub export_const_tys: HashMap<(usize, DefId), Ty>,
+    pub export_ctor_tys: HashMap<(usize, DefId, usize), Vec<Ty>>,
+    pub synonym_tps: HashMap<DefId, Vec<crate::hir::TypeParamHir>>,
+    pub datatype_owner_mod: HashMap<DefId, usize>,
+    pub type_system_refresh: bool,
+    pub included_files: HashSet<FileId>,
+    pub report_unresolved_types: bool,
+    pub assume_such_that_spans: HashSet<Span>,
+    pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
     next_def_id: u32,
     next_local_id: u32,
     next_type_param_id: u32,
@@ -90,6 +148,7 @@ impl ResolverCtx {
     pub fn new() -> Self {
         let root_mod = ModuleScope {
             path: Vec::new(),
+            parent: None,
             ..ModuleScope::default()
         };
         Self {
@@ -97,6 +156,19 @@ impl ResolverCtx {
             unifier: TypeUnifier::new(),
             program: ResolvedProgram::default(),
             diagnostics: Vec::new(),
+            deferred_members: Vec::new(),
+            deferred_in_bounds: Vec::new(),
+            export_fn_sigs: HashMap::new(),
+            export_method_sigs: HashMap::new(),
+            export_const_tys: HashMap::new(),
+            export_ctor_tys: HashMap::new(),
+            synonym_tps: HashMap::new(),
+            datatype_owner_mod: HashMap::new(),
+            type_system_refresh: false,
+            included_files: HashSet::new(),
+            report_unresolved_types: false,
+            assume_such_that_spans: HashSet::new(),
+            bind_or_return_info: HashMap::new(),
             next_def_id: 0,
             next_local_id: 0,
             next_type_param_id: 0,
@@ -137,6 +209,7 @@ impl ResolverCtx {
             let new_idx = self.modules.len();
             self.modules.push(ModuleScope {
                 path: next_path,
+                parent: Some(cur),
                 ..ModuleScope::default()
             });
             self.modules[cur].submodules.insert(seg.clone(), new_idx);
@@ -148,22 +221,88 @@ impl ResolverCtx {
         cur
     }
 
+    /// Look up a module path starting from `start_mod`, checking local scope and direct
+    /// sibling submodules first, then `opened_imports` and enclosing ancestor scopes.
     #[must_use]
     pub fn lookup_module_path(&self, start_mod: usize, path: &[String]) -> Option<usize> {
         if path.is_empty() {
             return Some(start_mod);
         }
+        let mut chain = Vec::new();
+        let mut visited_mods = HashSet::new();
+        let mut cur_opt = Some(start_mod);
+        while let Some(cur) = cur_opt {
+            if visited_mods.insert(cur) {
+                chain.push(cur);
+            }
+            cur_opt = self.modules.get(cur).and_then(|m| m.parent);
+        }
+        if start_mod != 0 && !visited_mods.contains(&0) {
+            chain.push(0);
+        }
+        if let Some(found) = self.lookup_module_direct(start_mod, path) {
+            return Some(found);
+        }
+        if let Some(found) = self.lookup_module_via_opened_submodules(start_mod, path) {
+            return Some(found);
+        }
+        if let Some(&parent) = chain.get(1)
+            && let Some(first) = path.first()
+            && self
+                .modules
+                .get(parent)
+                .is_some_and(|p| p.submodules.contains_key(first))
+            && let Some(found) = self.walk_submodules(parent, path)
+        {
+            return Some(found);
+        }
+        for &scope_mod in &chain {
+            if let Some(found) = self.lookup_module_via_opened(scope_mod, path) {
+                return Some(found);
+            }
+            if scope_mod != start_mod
+                && let Some(found) = self.lookup_module_direct(scope_mod, path)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn lookup_module_direct(&self, scope_mod: usize, path: &[String]) -> Option<usize> {
         let first = path.first()?;
-        if let Some(&alias) = self.modules[start_mod].alias_imports.get(first) {
-            return self.walk_submodules(alias, path.get(1..).unwrap_or(&[]));
-        }
-        if let Some(found) = self.walk_submodules(start_mod, path) {
+        let scope = self.modules.get(scope_mod)?;
+        if let Some(&alias) = scope.alias_imports.get(first)
+            && let Some(found) = self.walk_submodules(alias, path.get(1..).unwrap_or(&[]))
+        {
             return Some(found);
         }
-        if let Some(found) = self.walk_submodules(0, path) {
-            return Some(found);
+        self.walk_submodules(scope_mod, path)
+    }
+
+    fn lookup_module_via_opened_submodules(
+        &self,
+        scope_mod: usize,
+        path: &[String],
+    ) -> Option<usize> {
+        let first = path.first()?;
+        let scope = self.modules.get(scope_mod)?;
+        for &opened in &scope.opened_imports {
+            if let Some(&sub) = self
+                .modules
+                .get(opened)
+                .and_then(|m| m.submodules.get(first))
+                && let Some(found) = self.walk_submodules(sub, path.get(1..).unwrap_or(&[]))
+            {
+                return Some(found);
+            }
         }
-        for &opened in &self.modules[start_mod].opened_imports {
+        None
+    }
+
+    fn lookup_module_via_opened(&self, scope_mod: usize, path: &[String]) -> Option<usize> {
+        let scope = self.modules.get(scope_mod)?;
+        for &opened in &scope.opened_imports {
             if let Some(found) = self.walk_submodules(opened, path) {
                 return Some(found);
             }
@@ -173,9 +312,10 @@ impl ResolverCtx {
 
     fn walk_submodules(&self, mut cur: usize, rest: &[String]) -> Option<usize> {
         for seg in rest {
-            if let Some(&sub) = self.modules[cur].submodules.get(seg) {
+            let scope = self.modules.get(cur)?;
+            if let Some(&sub) = scope.submodules.get(seg) {
                 cur = sub;
-            } else if let Some(&alias) = self.modules[cur].alias_imports.get(seg) {
+            } else if let Some(&alias) = scope.alias_imports.get(seg) {
                 cur = alias;
             } else {
                 return None;
@@ -185,32 +325,180 @@ impl ResolverCtx {
     }
 
     #[must_use]
+    pub fn effective_mod_view(&self, viewer_mod: usize, target_mod: usize) -> usize {
+        if let Some(def_v) = self
+            .modules
+            .get(target_mod)
+            .and_then(|m| m.default_export_view)
+        {
+            // Inside `target_mod` or its descendant submodules, full internal visibility applies.
+            let mut cur = Some(viewer_mod);
+            let mut depth = 0usize;
+            while let Some(c) = cur {
+                if c == target_mod {
+                    return target_mod;
+                }
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+                cur = self.modules.get(c).and_then(|m| m.parent);
+            }
+            return def_v;
+        }
+        target_mod
+    }
+
+    #[must_use]
+    pub fn module_reveals_datatype(&self, mod_idx: usize, dt_id: DefId) -> bool {
+        if let Some(&owner) = self.datatype_owner_mod.get(&dt_id)
+            && self
+                .modules
+                .get(owner)
+                .is_some_and(|m| m.exports.is_empty())
+        {
+            return true;
+        }
+        let Some(m) = self.modules.get(mod_idx) else {
+            return false;
+        };
+        if m.revealed_datatypes.contains(&dt_id) {
+            return true;
+        }
+        for &opened in &m.opened_imports {
+            if self
+                .modules
+                .get(opened)
+                .is_some_and(|om| om.revealed_datatypes.contains(&dt_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[must_use]
     pub fn lookup_type_def(&self, mod_idx: usize, path: &[String]) -> Option<TypeDef> {
         let last = path.last()?;
         let target_mod = if path.len() == 1 {
             mod_idx
         } else {
-            self.lookup_module_path(mod_idx, path.get(..path.len() - 1).unwrap_or(&[]))?
+            let m = self.lookup_module_path(mod_idx, path.get(..path.len() - 1).unwrap_or(&[]))?;
+            self.effective_mod_view(mod_idx, m)
         };
-        if let Some(td) = self.modules[target_mod].types.get(last) {
+        if let Some(td) = self.lookup_type_direct(target_mod, last) {
+            return Some(td);
+        }
+        None
+    }
+
+    fn lookup_type_direct(&self, target_mod: usize, name: &str) -> Option<TypeDef> {
+        let scope = self.modules.get(target_mod)?;
+        if let Some(td) = scope.types.get(name) {
             return Some(td.clone());
         }
-        for &opened in &self.modules[target_mod].opened_imports {
-            if let Some(td) = self.modules[opened].types.get(last) {
+        for &opened in &scope.opened_imports {
+            if let Some(td) = self.modules.get(opened).and_then(|m| m.types.get(name)) {
                 return Some(td.clone());
-            }
-        }
-        if path.len() == 1 && mod_idx != 0 {
-            if let Some(td) = self.modules[0].types.get(last) {
-                return Some(td.clone());
-            }
-            for &opened in &self.modules[0].opened_imports {
-                if let Some(td) = self.modules[opened].types.get(last) {
-                    return Some(td.clone());
-                }
             }
         }
         None
+    }
+
+    /// Emits an ambiguity diagnostic if an unqualified type name matches >=2 distinct opened-import targets.
+    pub fn check_type_ambiguity(&mut self, mod_idx: usize, path: &[String], span: Span) {
+        if !self.report_unresolved_types
+            || path.len() != 1
+            || span == Span::dummy()
+            || self.included_files.contains(&span.file)
+        {
+            return;
+        }
+        let Some(name) = path.first() else { return };
+        let Some(scope) = self.modules.get(mod_idx) else {
+            return;
+        };
+        if scope.types.contains_key(name) {
+            return;
+        }
+        let check_opened_in = |m_idx: usize| -> Vec<(u8, u32)> {
+            let mut ids = Vec::new();
+            let Some(sc) = self.modules.get(m_idx) else {
+                return ids;
+            };
+            for &opened in &sc.opened_imports {
+                if let Some(td) = self.modules.get(opened).and_then(|m| m.types.get(name)) {
+                    let key = match td {
+                        TypeDef::Datatype(id) => (0, id.0),
+                        TypeDef::Subset(id) => (1, id.0),
+                        TypeDef::Opaque(id) => (2, id.0),
+                        TypeDef::Newtype { id, .. } => (3, id.0),
+                        TypeDef::Class { id, .. } => (4, id.0),
+                        TypeDef::Trait { id, .. } => (5, id.0),
+                        TypeDef::Synonym { .. } => (6, u32::try_from(opened).unwrap_or(0)),
+                    };
+                    if !ids.contains(&key) {
+                        ids.push(key);
+                    }
+                }
+            }
+            ids
+        };
+        let ids = check_opened_in(mod_idx);
+        let ambig = if ids.len() > 1 {
+            true
+        } else if ids.is_empty() && mod_idx != 0 && !self.modules[0].types.contains_key(name) {
+            check_opened_in(0).len() > 1
+        } else {
+            false
+        };
+        if ambig {
+            self.error(
+                span,
+                format!("The name {name} ambiguously refers to a type in multiple modules"),
+            );
+        }
+    }
+
+    /// Emits an ambiguity diagnostic if an unqualified value name matches >=2 distinct opened-import targets.
+    pub fn check_value_ambiguity(&mut self, mod_idx: usize, name: &str, span: Span) {
+        if !self.report_unresolved_types
+            || span == Span::dummy()
+            || self.included_files.contains(&span.file)
+        {
+            return;
+        }
+        let Some(scope) = self.modules.get(mod_idx) else {
+            return;
+        };
+        if scope.values.contains_key(name) {
+            return;
+        }
+        let mut ids: Vec<(u8, u32, usize)> = Vec::new();
+        for &opened in &scope.opened_imports {
+            if let Some(vd) = self.modules.get(opened).and_then(|m| m.values.get(name)) {
+                let key = match vd {
+                    ValueDef::Const(id) => (0, id.0, 0),
+                    ValueDef::Function(id) => (1, id.0, 0),
+                    ValueDef::Method(id) => (2, id.0, 0),
+                    ValueDef::Field { owner, .. } => (3, owner.0, 0),
+                    ValueDef::DatatypeCtor {
+                        datatype, ctor_idx, ..
+                    } => (4, datatype.0, *ctor_idx),
+                    ValueDef::Module(mid) => (5, u32::try_from(*mid).unwrap_or(0), 0),
+                    ValueDef::Overloaded(_) => (6, u32::try_from(opened).unwrap_or(0), 0),
+                };
+                if !ids.contains(&key) {
+                    ids.push(key);
+                }
+            }
+        }
+        if ids.len() > 1 {
+            self.error(
+                span,
+                format!("The name {name} ambiguously refers to a member in multiple modules"),
+            );
+        }
     }
 
     #[must_use]
@@ -239,6 +527,21 @@ impl ResolverCtx {
     #[must_use]
     pub fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
         self.program.datatypes.iter().find(|d| d.id == id)
+    }
+
+    #[must_use]
+    pub fn class_decl(&self, id: DefId) -> Option<&ClassHir> {
+        self.program.classes.iter().find(|c| c.id == id)
+    }
+
+    #[must_use]
+    pub fn trait_decl(&self, id: DefId) -> Option<&TraitHir> {
+        self.program.traits.iter().find(|t| t.id == id)
+    }
+
+    #[must_use]
+    pub fn newtype(&self, id: DefId) -> Option<&NewtypeHir> {
+        self.program.newtypes.iter().find(|n| n.id == id)
     }
 
     #[must_use]
@@ -281,9 +584,12 @@ pub struct LocalScope {
     pub mod_idx: usize,
     pub file_id: FileId,
     pub is_included: bool,
+    pub in_ghost_or_spec: bool,
     pub type_params: HashMap<String, u32>,
     pub frames: Vec<HashMap<String, LocalBinding>>,
     pub return_vars: Vec<LocalBinding>,
+    pub unannotated_locals: HashSet<LocalId>,
+    pub assert_labels: HashSet<String>,
     pub enclosing_datatype: Option<DefId>,
     pub this_binding: Option<(Ty, Span)>,
 }
@@ -295,9 +601,12 @@ impl LocalScope {
             mod_idx,
             file_id,
             is_included,
+            in_ghost_or_spec: false,
             type_params: HashMap::new(),
             frames: vec![HashMap::new()],
             return_vars: Vec::new(),
+            unannotated_locals: HashSet::new(),
+            assert_labels: HashSet::new(),
             enclosing_datatype: None,
             this_binding: None,
         }

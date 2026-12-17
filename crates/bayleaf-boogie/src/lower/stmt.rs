@@ -225,6 +225,7 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         full_name: f.full_name.clone(),
         boogie_name: format!("{}_by_method", f.boogie_name),
         enclosing_datatype: f.enclosing_datatype,
+        is_static: f.is_static,
         kind: bayleaf_syntax::MethodKind::Method,
         is_opaque: f.is_opaque,
         is_axiom: false,
@@ -333,7 +334,9 @@ fn replace_exact_self_calls(
                 replace_exact_self_calls(a, fn_id, param_ids, rep_id);
             }
         }
-        bayleaf_resolve::TypedExprKind::Apply { callee, args } => {
+        bayleaf_resolve::TypedExprKind::Apply { callee, args }
+        | bayleaf_resolve::TypedExprKind::ArrowRequires { callee, args }
+        | bayleaf_resolve::TypedExprKind::ArrowReads { callee, args } => {
             replace_exact_self_calls(callee, fn_id, param_ids, rep_id);
             for a in args {
                 replace_exact_self_calls(a, fn_id, param_ids, rep_id);
@@ -635,24 +638,44 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             let mut pairs = Vec::new();
             let mut havocs = Vec::new();
             for (idx, l) in lhs.iter().enumerate() {
-                let TypedAssignLhs::Local(lid, _, lty, lsp) = l;
-                let vname = pb.register_local(*lid, lty);
-                match rhs.get(idx) {
-                    Some(TypedAssignRhs::Expr(e)) => {
-                        pb.emit_wf(e, out);
-                        let le = lower_expr(pb.ctx, e, &pb.env, fuel.clone());
-                        if let Some(tc) = pb.ctx.type_constraint(&le, lty) {
-                            let meta = pb.ctx.alloc_assert(
-                                e.span,
-                                Some(*lsp),
-                                format!("value might not satisfy type '{lty}'"),
-                                "well-formedness",
-                            );
-                            out.push(BoogieCmd::Assert(meta, tc));
+                match l {
+                    TypedAssignLhs::Local(lid, _, lty, lsp) => {
+                        let vname = pb.register_local(*lid, lty);
+                        match rhs.get(idx) {
+                            Some(TypedAssignRhs::Expr(e)) => {
+                                pb.emit_wf(e, out);
+                                let le = lower_expr(pb.ctx, e, &pb.env, fuel.clone());
+                                if let Some(tc) = pb.ctx.type_constraint(&le, lty) {
+                                    let meta = pb.ctx.alloc_assert(
+                                        e.span,
+                                        Some(*lsp),
+                                        format!("value might not satisfy type '{lty}'"),
+                                        "well-formedness",
+                                    );
+                                    out.push(BoogieCmd::Assert(meta, tc));
+                                }
+                                pairs.push((vname, le));
+                            }
+                            _ => havocs.push(vname),
                         }
-                        pairs.push((vname, le));
                     }
-                    _ => havocs.push(vname),
+                    TypedAssignLhs::Field { receiver, .. } => {
+                        pb.emit_wf(receiver, out);
+                        if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
+                            pb.emit_wf(e, out);
+                        }
+                    }
+                    TypedAssignLhs::Index {
+                        receiver, indices, ..
+                    } => {
+                        pb.emit_wf(receiver, out);
+                        for i in indices {
+                            pb.emit_wf(i, out);
+                        }
+                        if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
+                            pb.emit_wf(e, out);
+                        }
+                    }
                 }
             }
             if !pairs.is_empty() {
@@ -665,12 +688,13 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {
             let vars: Vec<(String, BoogieSort, Ty)> = lhs
                 .iter()
-                .map(|TypedAssignLhs::Local(id, _, ty, _)| {
-                    (
+                .filter_map(|l| match l {
+                    TypedAssignLhs::Local(id, _, ty, _) => Some((
                         pb.register_local(*id, ty),
                         pb.ctx.sort_of_ty(ty),
                         ty.clone(),
-                    )
+                    )),
+                    TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. } => None,
                 })
                 .collect();
             let lp = lower_expr(pb.ctx, predicate, &pb.env, fuel);
@@ -1245,14 +1269,18 @@ fn collect_loop_carried_stmt(
             true
         }
         TypedStmtKind::Assign { lhs, .. } | TypedStmtKind::AssignSuchThat { lhs, .. } => {
-            for TypedAssignLhs::Local(id, _, _, _) in lhs {
-                cur.insert(*id);
+            for l in lhs {
+                if let TypedAssignLhs::Local(id, _, _, _) = l {
+                    cur.insert(*id);
+                }
             }
             true
         }
         TypedStmtKind::MethodCall { outs, .. } => {
-            for TypedAssignLhs::Local(id, _, _, _) in outs {
-                cur.insert(*id);
+            for o in outs {
+                if let TypedAssignLhs::Local(id, _, _, _) = o {
+                    cur.insert(*id);
+                }
             }
             true
         }
@@ -1318,13 +1346,17 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
             }
         }
         TypedStmtKind::Assign { lhs, .. } | TypedStmtKind::AssignSuchThat { lhs, .. } => {
-            for TypedAssignLhs::Local(id, _, _, _) in lhs {
-                out.insert(*id);
+            for l in lhs {
+                if let TypedAssignLhs::Local(id, _, _, _) = l {
+                    out.insert(*id);
+                }
             }
         }
         TypedStmtKind::MethodCall { outs, .. } => {
-            for TypedAssignLhs::Local(id, _, _, _) in outs {
-                out.insert(*id);
+            for o in outs {
+                if let TypedAssignLhs::Local(id, _, _, _) = o {
+                    out.insert(*id);
+                }
             }
         }
         TypedStmtKind::If {

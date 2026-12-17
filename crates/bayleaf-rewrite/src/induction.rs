@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_resolve::{
-    DefId, LocalId, MethodHir, ResolvedProgram, Ty, TypedExpr, TypedExprKind, TypedStmt,
-    TypedStmtKind, VarDeclHir,
+    DefId, LocalId, MethodHir, ResolvedProgram, Ty, TypedDecreases, TypedExpr, TypedExprKind,
+    TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, MethodKind, QuantKind};
 
@@ -17,6 +17,26 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
         .filter(|f| f.is_recursive)
         .map(|f| f.id)
         .collect();
+    let mut rec_fn_dec_indices: HashMap<DefId, Vec<usize>> = HashMap::new();
+    for f in &prog.functions {
+        if f.is_recursive && !f.decreases.is_empty() {
+            let mut dec_locals = HashSet::new();
+            for d in &f.decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    collect_all_locals(e, &mut dec_locals);
+                }
+            }
+            let indices: Vec<usize> = f
+                .params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| dec_locals.contains(&p.id).then_some(i))
+                .collect();
+            if !indices.is_empty() {
+                rec_fn_dec_indices.insert(f.id, indices);
+            }
+        }
+    }
     let mut next_id = 2_000_000_u32;
     for m in &mut prog.methods {
         if m.kind != MethodKind::Lemma || m.induction_disabled || m.ensures.is_empty() {
@@ -29,10 +49,20 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
         let mut rec_arg_locals = HashSet::new();
         let mut has_rec_call = m.is_recursive;
         for req in &m.requires {
-            has_rec_call |= collect_rec_call_locals(&req.expr, &recursive_fns, &mut rec_arg_locals);
+            has_rec_call |= collect_rec_call_locals(
+                &req.expr,
+                &recursive_fns,
+                &rec_fn_dec_indices,
+                &mut rec_arg_locals,
+            );
         }
         for ens in &m.ensures {
-            has_rec_call |= collect_rec_call_locals(&ens.expr, &recursive_fns, &mut rec_arg_locals);
+            has_rec_call |= collect_rec_call_locals(
+                &ens.expr,
+                &recursive_fns,
+                &rec_fn_dec_indices,
+                &mut rec_arg_locals,
+            );
         }
         if !has_rec_call {
             continue;
@@ -50,6 +80,7 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
 fn collect_rec_call_locals(
     expr: &TypedExpr,
     rec_fns: &HashSet<DefId>,
+    rec_fn_dec_indices: &HashMap<DefId, Vec<usize>>,
     out_locals: &mut HashSet<LocalId>,
 ) -> bool {
     match &expr.kind {
@@ -61,18 +92,26 @@ fn collect_rec_call_locals(
         } => {
             let mut found = rec_fns.contains(func);
             if found {
-                if let Some(r) = receiver {
-                    collect_all_locals(r, out_locals);
-                }
-                for a in args {
-                    collect_all_locals(a, out_locals);
+                if let Some(indices) = rec_fn_dec_indices.get(func) {
+                    for &idx in indices {
+                        if let Some(arg) = args.get(idx) {
+                            collect_all_locals(arg, out_locals);
+                        }
+                    }
+                } else {
+                    if let Some(r) = receiver {
+                        collect_all_locals(r, out_locals);
+                    }
+                    for a in args {
+                        collect_all_locals(a, out_locals);
+                    }
                 }
             }
             if let Some(r) = receiver {
-                found |= collect_rec_call_locals(r, rec_fns, out_locals);
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
             for a in args {
-                found |= collect_rec_call_locals(a, rec_fns, out_locals);
+                found |= collect_rec_call_locals(a, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
@@ -87,10 +126,12 @@ fn collect_rec_call_locals(
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. } => collect_rec_call_locals(e, rec_fns, out_locals),
+        | TypedExprKind::Fresh { expr: e, .. } => {
+            collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals)
+        }
         TypedExprKind::Binary { left, right, .. } => {
-            let l = collect_rec_call_locals(left, rec_fns, out_locals);
-            let r = collect_rec_call_locals(right, rec_fns, out_locals);
+            let l = collect_rec_call_locals(left, rec_fns, rec_fn_dec_indices, out_locals);
+            let r = collect_rec_call_locals(right, rec_fns, rec_fn_dec_indices, out_locals);
             l || r
         }
         TypedExprKind::Tuple(xs)
@@ -100,43 +141,48 @@ fn collect_rec_call_locals(
         | TypedExprKind::DatatypeCtor { args: xs, .. } => {
             let mut found = false;
             for x in xs {
-                found |= collect_rec_call_locals(x, rec_fns, out_locals);
+                found |= collect_rec_call_locals(x, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
         TypedExprKind::SeqComprehension { len, init } => {
-            let a = collect_rec_call_locals(len, rec_fns, out_locals);
-            let b = collect_rec_call_locals(init, rec_fns, out_locals);
+            let a = collect_rec_call_locals(len, rec_fns, rec_fn_dec_indices, out_locals);
+            let b = collect_rec_call_locals(init, rec_fns, rec_fn_dec_indices, out_locals);
             a || b
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             let mut found = false;
             for (k, v) in entries {
-                found |= collect_rec_call_locals(k, rec_fns, out_locals);
-                found |= collect_rec_call_locals(v, rec_fns, out_locals);
+                found |= collect_rec_call_locals(k, rec_fns, rec_fn_dec_indices, out_locals);
+                found |= collect_rec_call_locals(v, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
-            let mut found = collect_rec_call_locals(receiver, rec_fns, out_locals);
+            let mut found =
+                collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals);
             for (_, v) in updates {
-                found |= collect_rec_call_locals(v, rec_fns, out_locals);
+                found |= collect_rec_call_locals(v, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
-        TypedExprKind::Apply { callee, args } => {
-            let mut found = collect_rec_call_locals(callee, rec_fns, out_locals);
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            let mut found =
+                collect_rec_call_locals(callee, rec_fns, rec_fn_dec_indices, out_locals);
             for a in args {
-                found |= collect_rec_call_locals(a, rec_fns, out_locals);
+                found |= collect_rec_call_locals(a, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
         TypedExprKind::Index { receiver, indices } => {
-            let mut found = collect_rec_call_locals(receiver, rec_fns, out_locals);
+            let mut found =
+                collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals);
             for i in indices {
-                found |= collect_rec_call_locals(i, rec_fns, out_locals);
+                found |= collect_rec_call_locals(i, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
@@ -145,9 +191,9 @@ fn collect_rec_call_locals(
             index,
             value,
         } => {
-            let a = collect_rec_call_locals(receiver, rec_fns, out_locals);
-            let b = collect_rec_call_locals(index, rec_fns, out_locals);
-            let c = collect_rec_call_locals(value, rec_fns, out_locals);
+            let a = collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals);
+            let b = collect_rec_call_locals(index, rec_fns, rec_fn_dec_indices, out_locals);
+            let c = collect_rec_call_locals(value, rec_fns, rec_fn_dec_indices, out_locals);
             a || b || c
         }
         TypedExprKind::Slice {
@@ -155,12 +201,13 @@ fn collect_rec_call_locals(
             start,
             end,
         } => {
-            let mut found = collect_rec_call_locals(receiver, rec_fns, out_locals);
+            let mut found =
+                collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals);
             if let Some(s) = start {
-                found |= collect_rec_call_locals(s, rec_fns, out_locals);
+                found |= collect_rec_call_locals(s, rec_fns, rec_fn_dec_indices, out_locals);
             }
             if let Some(e) = end {
-                found |= collect_rec_call_locals(e, rec_fns, out_locals);
+                found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
@@ -169,31 +216,31 @@ fn collect_rec_call_locals(
             then_branch,
             else_branch,
         } => {
-            let a = collect_rec_call_locals(cond, rec_fns, out_locals);
-            let b = collect_rec_call_locals(then_branch, rec_fns, out_locals);
-            let c = collect_rec_call_locals(else_branch, rec_fns, out_locals);
+            let a = collect_rec_call_locals(cond, rec_fns, rec_fn_dec_indices, out_locals);
+            let b = collect_rec_call_locals(then_branch, rec_fns, rec_fn_dec_indices, out_locals);
+            let c = collect_rec_call_locals(else_branch, rec_fns, rec_fn_dec_indices, out_locals);
             a || b || c
         }
         TypedExprKind::Let { rhs, body, .. } => {
             let mut found = false;
             for r in rhs {
-                found |= collect_rec_call_locals(r, rec_fns, out_locals);
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
-            found | collect_rec_call_locals(body, rec_fns, out_locals)
+            found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
         TypedExprKind::Quantifier { range, body, .. } => {
             let mut found = false;
             if let Some(r) = range {
-                found |= collect_rec_call_locals(r, rec_fns, out_locals);
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
-            found | collect_rec_call_locals(body, rec_fns, out_locals)
+            found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
         TypedExprKind::Lambda { requires, body, .. } => {
             let mut found = false;
             for r in requires {
-                found |= collect_rec_call_locals(r, rec_fns, out_locals);
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
-            found | collect_rec_call_locals(body, rec_fns, out_locals)
+            found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
         _ => false,
     }
@@ -588,7 +635,9 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
                 *a = subst_local(a, target, rep);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             **callee = subst_local(callee, target, rep);
             for a in args {
                 *a = subst_local(a, target, rep);

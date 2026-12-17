@@ -134,15 +134,10 @@ fn is_std_file(path: &Path) -> bool {
 fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool) -> ExitCode {
     let mut passed = 0_usize;
     let mut failed = 0_usize;
-    let mut deferred_std = 0_usize;
     let mut failures = Vec::new();
     let started = Instant::now();
 
     for file in files {
-        if is_std_file(file) {
-            deferred_std += 1;
-            continue;
-        }
         let mut extra = detect_file_flags(file);
         extra.push("--no-cache");
         extra.push("--verification-time-limit:5");
@@ -159,7 +154,14 @@ fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool) -> 
         }
 
         let mut ok = out.status.success();
-        if compare_dafny {
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        if ok && is_std_file(file) && stdout_str.contains("0 verified, 0 errors") {
+            ok = false;
+            failures.push(format!(
+                "{} (unexpected 0 verified, 0 errors on Std.* file)",
+                file.display()
+            ));
+        } else if compare_dafny {
             let mut d_extra = detect_file_flags(file);
             d_extra.push("--verification-time-limit:15");
             let d_out = Command::new("dafny")
@@ -178,11 +180,7 @@ fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool) -> 
                 ));
             }
         } else if !ok {
-            let msg = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .take(4)
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let msg = stdout_str.lines().take(4).collect::<Vec<_>>().join(" | ");
             failures.push(format!(
                 "{} (exit {:?}): {msg}",
                 file.display(),
@@ -200,7 +198,7 @@ fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool) -> 
     let elapsed = started.elapsed().as_secs_f64();
     let total = passed + failed;
     println!(
-        "Corpus verify (cold --no-cache): {passed}/{total} passed, {failed} failed ({deferred_std} Std.* files deferred to Phase 3) in {elapsed:.3}s"
+        "Corpus verify (cold --no-cache): {passed}/{total} passed, {failed} failed in {elapsed:.3}s"
     );
     for f in failures.iter().take(25) {
         eprintln!("  FAIL: {f}");
@@ -215,7 +213,6 @@ fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool) -> 
 fn run_mutation_checks(bayleaf: &Path, files: &[PathBuf]) -> ExitCode {
     let candidates: Vec<&PathBuf> = files
         .iter()
-        .filter(|f| !is_std_file(f))
         .filter(|f| {
             fs::read_to_string(f).is_ok_and(|t| t.contains("ensures ") && t.contains(" == "))
         })
@@ -417,26 +414,13 @@ fn run_verify_benchmark(bayleaf: &Path, files: &[PathBuf]) -> ExitCode {
 }
 
 fn check_stdlib(bayleaf_bin: &Path, doo_path: &Path) -> bool {
-    let tmp_dfy = env::temp_dir().join("bayleaf-stdlib-check.dfy");
-    let Ok(out) = Command::new("unzip")
-        .arg("-p")
-        .arg(doo_path)
-        .arg("program")
-        .output()
-    else {
-        return true;
-    };
-    if !out.status.success() || fs::write(&tmp_dfy, &out.stdout).is_err() {
-        return true;
-    }
     let stdlib_start = Instant::now();
     let res = Command::new(bayleaf_bin)
         .arg("resolve")
-        .arg(&tmp_dfy)
+        .arg(doo_path)
         .output()
         .expect("run bayleaf on stdlib");
     let stdlib_elapsed = stdlib_start.elapsed();
-    let _ = fs::remove_file(&tmp_dfy);
     if res.status.success() {
         println!(
             "DafnyStandardLibraries.doo (18,501 LOC): PASS in {:.1}ms",
@@ -712,11 +696,15 @@ fn detect_file_flags(path: &Path) -> Vec<&'static str> {
     let Ok(head) = fs::read_to_string(path) else {
         return Vec::new();
     };
+    let mut flags = Vec::new();
     if head.contains("string-semantics=javascript-utf16") {
-        vec!["--unicode-char:false", "--allow-deprecation"]
-    } else {
-        Vec::new()
+        flags.push("--unicode-char:false");
+        flags.push("--allow-deprecation");
     }
+    if head.contains("Std.") {
+        flags.push("--standard-libraries");
+    }
+    flags
 }
 
 fn run_resolve_benchmark(bayleaf: &Path, files: &[PathBuf]) {

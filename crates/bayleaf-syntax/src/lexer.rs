@@ -300,16 +300,25 @@ impl<'a> Lexer<'a> {
         }
 
         let mut is_real = false;
-        // Careful not to consume `..` range/slice operator as decimal point!
-        if self.peek(0) == Some(b'.') && self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
-            is_real = true;
-            self.pos += 1;
-            while let Some(b) = self.peek(0) {
-                if b.is_ascii_digit() || b == b'_' {
-                    self.pos += 1;
-                } else {
-                    break;
+        // Careful not to consume `..` range/slice operator or `0.Ident` member access!
+        if self.peek(0) == Some(b'.') {
+            if self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+                is_real = true;
+                self.pos += 1;
+                while let Some(b) = self.peek(0) {
+                    if b.is_ascii_digit() || b == b'_' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
                 }
+            } else if self
+                .peek(1)
+                .is_none_or(|c| c != b'.' && !is_ident_start(c) && c != b':')
+            {
+                // Trailing-dot real shorthand (e.g. `1.;`, `1_000.`).
+                is_real = true;
+                self.pos += 1;
             }
         }
 
@@ -409,6 +418,23 @@ impl<'a> Lexer<'a> {
     fn lex_char(&mut self) {
         let start = self.pos;
         self.pos += 1; // '
+        if self.peek(0).is_some_and(is_ident_start) && self.peek(1) != Some(b'\'') {
+            // Tick-prefixed type parameter identifier (e.g. `'a`), if no closing `'` immediately follows.
+            let mut look = self.pos + 1;
+            while let Some(b) = self.bytes.get(look).copied() {
+                if is_ident_continue(b) {
+                    look += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.bytes.get(look).copied() != Some(b'\'') {
+                self.pos = look;
+                let slice = self.text.get(start..self.pos).unwrap_or("");
+                self.push(TokenKind::Ident(slice.to_owned()), start, self.pos);
+                return;
+            }
+        }
         let mut out = String::new();
         let mut closed = false;
         if self.peek(0) == Some(b'\\') {

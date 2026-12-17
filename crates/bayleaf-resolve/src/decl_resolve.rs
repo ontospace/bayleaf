@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
-use bayleaf_core::FileId;
+use bayleaf_core::{DafnyOptions, FileId, Span};
 use bayleaf_syntax::{
-    Attribute, ConstDecl, DatatypeDecl, Expr, FunctionDecl, ImportDecl, MethodDecl, MethodKind,
-    ModuleDecl, NewtypeDecl, TopDecl, TypeDecl, TypeExpr, TypeParam, TypeSynonymRhs,
+    Attribute, ClassDecl, ConstDecl, DatatypeDecl, ExportDecl, Expr, FieldDecl, FunctionDecl,
+    FunctionKind, ImportDecl, IteratorDecl, MethodDecl, MethodKind, ModuleDecl, NewtypeDecl,
+    TopDecl, TraitDecl, TypeCharacteristic, TypeDecl, TypeExpr, TypeParam, TypeSynonymRhs,
+    TypeVariance,
 };
 
 use crate::hir::{
-    ConstHir, DatatypeCtorHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MethodHir,
-    OpaqueTypeHir, SubsetTypeHir, TypeParamHir, TypedExpr, TypedExprKind, VarDeclHir,
+    ClassHir, ConstHir, DatatypeCtorHir, DatatypeFieldHir, DatatypeHir, FieldHir, FunctionHir,
+    MethodHir, NewtypeHir, OpaqueTypeHir, SubsetTypeHir, TraitHir, TypeParamHir, TypedExpr,
+    TypedExprKind, VarDeclHir,
 };
 use crate::scope::{LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
 use crate::types::{DefId, Ty};
@@ -18,15 +21,70 @@ use crate::types::{DefId, Ty};
 #[derive(Debug)]
 pub struct PendingUnits {
     pub datatypes: Vec<PendingDatatype>,
+    pub classes: Vec<PendingClass>,
+    pub traits: Vec<PendingTrait>,
     pub newtypes: Vec<PendingNewtype>,
     pub types: Vec<PendingType>,
     pub subsets: Vec<PendingSubset>,
+    pub opaques: Vec<PendingOpaque>,
     pub consts: Vec<PendingConst>,
     pub functions: Vec<PendingFunction>,
     pub methods: Vec<PendingMethod>,
+    pub iterators: Vec<PendingIterator>,
+    pub imports: Vec<(usize, usize, ImportDecl)>,
+    pub exports: Vec<(usize, ExportDecl)>,
+    pub refinements: Vec<PendingRefinement>,
+    pub resolved_refinements: Vec<(usize, usize)>,
+    pub included_files: HashSet<FileId>,
+    pub declared_modules: HashSet<usize>,
+    pub inherited_imports: HashSet<(usize, Span)>,
+    pub replaced_targets: HashMap<usize, usize>,
+    pub pre_validation_diags: Vec<(Span, String)>,
 }
 
-#[derive(Debug)]
+impl PendingUnits {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            datatypes: Vec::new(),
+            classes: Vec::new(),
+            traits: Vec::new(),
+            newtypes: Vec::new(),
+            types: Vec::new(),
+            subsets: Vec::new(),
+            opaques: Vec::new(),
+            consts: Vec::new(),
+            functions: Vec::new(),
+            methods: Vec::new(),
+            iterators: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            refinements: Vec::new(),
+            resolved_refinements: Vec::new(),
+            included_files: HashSet::new(),
+            declared_modules: HashSet::new(),
+            inherited_imports: HashSet::new(),
+            replaced_targets: HashMap::new(),
+            pre_validation_diags: Vec::new(),
+        }
+    }
+}
+
+impl Default for PendingUnits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRefinement {
+    pub mod_idx: usize,
+    pub parent_path: Vec<String>,
+    pub is_replaces: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingDatatype {
     pub id: DefId,
     pub mod_idx: usize,
@@ -34,15 +92,55 @@ pub struct PendingDatatype {
     pub decl: DatatypeDecl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+pub struct PendingClass {
+    pub id: DefId,
+    pub mod_idx: usize,
+    pub type_param_map: HashMap<String, u32>,
+    pub decl: ClassDecl,
+    pub fields: Vec<(FieldDecl, FileId, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTrait {
+    pub id: DefId,
+    pub mod_idx: usize,
+    pub type_param_map: HashMap<String, u32>,
+    pub decl: TraitDecl,
+    pub fields: Vec<(FieldDecl, FileId, bool)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingNewtype {
     pub id: DefId,
     pub mod_idx: usize,
+    pub type_param_map: HashMap<String, u32>,
     pub decl: NewtypeDecl,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOpaque {
+    pub id: DefId,
+    pub mod_idx: usize,
+    pub type_param_map: HashMap<String, u32>,
+    pub decl: TypeDecl,
+}
+
+#[derive(Debug)]
+pub struct PendingIterator {
+    pub class_id: DefId,
+    pub valid_fn_id: DefId,
+    pub move_next_id: DefId,
+    pub mod_idx: usize,
+    pub type_param_map: HashMap<String, u32>,
+    pub file_id: FileId,
+    pub is_included: bool,
+    pub decl: IteratorDecl,
 }
 
 #[derive(Debug)]
 pub struct PendingType {
+    pub id: DefId,
     pub mod_idx: usize,
     pub decl: TypeDecl,
 }
@@ -59,6 +157,7 @@ pub struct PendingSubset {
 pub struct PendingConst {
     pub id: DefId,
     pub mod_idx: usize,
+    pub enclosing_type: Option<DefId>,
     pub decl: ConstDecl,
 }
 
@@ -107,15 +206,16 @@ pub fn make_type_boogie_name(module_path: &[String], name: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn register_declarations(
     ctx: &mut ResolverCtx,
     decls: &[TopDecl],
     mod_idx: usize,
     file_id: FileId,
     is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
-    let mut imports: Vec<(usize, ImportDecl)> = Vec::new();
     register_top_decls(
         ctx,
         decls,
@@ -123,12 +223,9 @@ pub fn register_declarations(
         None,
         file_id,
         is_included,
+        opts,
         pending,
-        &mut imports,
     );
-    for (imp_mod, imp) in imports {
-        resolve_import(ctx, imp_mod, &imp);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,43 +233,80 @@ fn register_top_decls(
     ctx: &mut ResolverCtx,
     decls: &[TopDecl],
     mod_idx: usize,
-    enclosing_dt: Option<DefId>,
+    enclosing_type: Option<DefId>,
     file_id: FileId,
     is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
-    imports: &mut Vec<(usize, ImportDecl)>,
 ) {
     for decl in decls {
         match decl {
             TopDecl::Module(m) => {
-                register_module(ctx, m, mod_idx, file_id, is_included, pending, imports);
+                register_module(ctx, m, mod_idx, file_id, is_included, opts, pending);
             }
             TopDecl::Import(imp) => {
-                imports.push((mod_idx, imp.clone()));
+                pending.imports.push((mod_idx, mod_idx, imp.clone()));
+            }
+            TopDecl::Export(exp) => {
+                ctx.modules[mod_idx].exports.push(exp.clone());
+                pending.exports.push((mod_idx, exp.clone()));
             }
             TopDecl::Datatype(dt) => {
-                register_datatype(ctx, dt, mod_idx, file_id, is_included, pending, imports);
+                register_datatype(ctx, dt, mod_idx, file_id, is_included, opts, pending);
+            }
+            TopDecl::Class(c) => {
+                register_class(ctx, c, mod_idx, file_id, is_included, opts, pending);
+            }
+            TopDecl::Trait(t) => {
+                register_trait(ctx, t, mod_idx, file_id, is_included, opts, pending);
             }
             TopDecl::TypeDecl(td) => {
-                register_type_decl(ctx, td, mod_idx, pending);
+                register_type_decl(ctx, td, mod_idx, file_id, is_included, opts, pending);
             }
             TopDecl::Newtype(nt) => {
-                register_newtype(ctx, nt, mod_idx, pending);
+                register_newtype(ctx, nt, mod_idx, file_id, is_included, opts, pending);
             }
             TopDecl::Const(c) => {
-                register_const(ctx, c, mod_idx, file_id, is_included, pending);
+                register_const(
+                    ctx,
+                    c,
+                    mod_idx,
+                    enclosing_type,
+                    file_id,
+                    is_included,
+                    pending,
+                );
+            }
+            TopDecl::Field(f) => {
+                register_field(ctx, f, enclosing_type, file_id, is_included, pending);
             }
             TopDecl::Function(f) => {
-                register_function(ctx, f, mod_idx, enclosing_dt, file_id, is_included, pending);
+                register_function(
+                    ctx,
+                    f,
+                    mod_idx,
+                    enclosing_type,
+                    file_id,
+                    is_included,
+                    opts,
+                    pending,
+                );
             }
             TopDecl::Method(m) => {
-                register_method(ctx, m, mod_idx, enclosing_dt, file_id, is_included, pending);
+                register_method(
+                    ctx,
+                    m,
+                    mod_idx,
+                    enclosing_type,
+                    file_id,
+                    is_included,
+                    opts,
+                    pending,
+                );
             }
-            TopDecl::Export(_)
-            | TopDecl::Class(_)
-            | TopDecl::Trait(_)
-            | TopDecl::Field(_)
-            | TopDecl::Iterator(_) => {}
+            TopDecl::Iterator(it) => {
+                register_iterator(ctx, it, mod_idx, file_id, is_included, pending);
+            }
         }
     }
 }
@@ -183,11 +317,57 @@ fn register_module(
     parent_mod: usize,
     file_id: FileId,
     is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
-    imports: &mut Vec<(usize, ImportDecl)>,
 ) {
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
+    if !is_included && !pending.declared_modules.insert(child_mod) {
+        let leaf = segs.last().map_or("module", String::as_str);
+        pending
+            .pre_validation_diags
+            .push((m.span, format!("Duplicate module name: {leaf}")));
+    }
+    if m.is_abstract {
+        ctx.modules[child_mod].is_abstract = true;
+    }
+    if m.is_replaceable {
+        ctx.modules[child_mod].is_replaceable = true;
+    }
+    if let Some(ext_name) = extract_extern_name(&m.attrs) {
+        let mod_short = segs.last().cloned().unwrap_or_default();
+        let sib_indices: Vec<usize> = ctx.modules[parent_mod]
+            .submodules
+            .values()
+            .copied()
+            .collect();
+        for sib_idx in sib_indices {
+            if sib_idx != child_mod
+                && ctx.modules[sib_idx].compile_name.as_deref() == Some(ext_name.as_str())
+            {
+                let sib_name = ctx.modules[sib_idx]
+                    .path
+                    .last()
+                    .cloned()
+                    .unwrap_or_default();
+                ctx.error(
+                    m.span,
+                    format!(
+                        "modules '{sib_name}' and '{mod_short}' both have CompileName '{ext_name}'"
+                    ),
+                );
+            }
+        }
+        ctx.modules[child_mod].compile_name = Some(ext_name);
+    }
+    if let Some(refines_path) = &m.refines {
+        pending.refinements.push(PendingRefinement {
+            mod_idx: child_mod,
+            parent_path: refines_path.iter().map(|i| i.name.clone()).collect(),
+            is_replaces: m.is_replaces,
+            span: m.span,
+        });
+    }
     register_top_decls(
         ctx,
         &m.decls,
@@ -195,31 +375,28 @@ fn register_module(
         None,
         file_id,
         is_included,
+        opts,
         pending,
-        imports,
     );
 }
 
-fn resolve_import(ctx: &mut ResolverCtx, mod_idx: usize, imp: &ImportDecl) {
-    let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
-    let Some(target_idx) = ctx.lookup_module_path(mod_idx, &target_segs) else {
-        return;
-    };
-    let local_name = imp
-        .local_name
-        .as_ref()
-        .map(|i| i.name.clone())
-        .or_else(|| target_segs.last().cloned());
-    if let Some(alias) = local_name {
-        ctx.modules[mod_idx]
-            .alias_imports
-            .insert(alias.clone(), target_idx);
-        ctx.modules[mod_idx]
-            .values
-            .insert(alias, ValueDef::Module(target_idx));
+fn extract_extern_name(attrs: &[Attribute]) -> Option<String> {
+    let attr = attrs.iter().find(|a| a.name == "extern")?;
+    match attr.args.first() {
+        Some(Expr::StringLit(s, _)) => Some(s.clone()),
+        _ => None,
     }
-    if imp.opened {
-        ctx.modules[mod_idx].opened_imports.push(target_idx);
+}
+
+fn check_incompatible_attrs(ctx: &mut ResolverCtx, attrs: &[Attribute]) {
+    if has_attr(attrs, "rlimit")
+        && has_attr(attrs, "resource_limit")
+        && let Some(attr) = attrs.iter().find(|a| a.name == "rlimit")
+    {
+        ctx.error(
+            attr.span,
+            "the rlimit and resource_limit attributes cannot be used together",
+        );
     }
 }
 
@@ -230,8 +407,16 @@ fn build_type_params(
     let mut out = Vec::with_capacity(params.len());
     let mut map = HashMap::new();
     for p in params {
+        if map.contains_key(&p.name.name) {
+            ctx.error(
+                p.span,
+                format!("Duplicate type-parameter name: {}", p.name.name),
+            );
+            continue;
+        }
         let id = ctx.alloc_type_param();
         map.insert(p.name.name.clone(), id);
+        ctx.program.type_param_variances.insert(id, p.variance);
         out.push(TypeParamHir {
             id,
             name: p.name.name.clone(),
@@ -240,15 +425,17 @@ fn build_type_params(
     (out, map)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_datatype(
     ctx: &mut ResolverCtx,
     dt: &DatatypeDecl,
     mod_idx: usize,
     file_id: FileId,
     is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
-    imports: &mut Vec<(usize, ImportDecl)>,
 ) {
+    check_incompatible_attrs(ctx, &dt.attrs);
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
     let boogie_name = make_type_boogie_name(&mod_path, &dt.name.name);
@@ -257,14 +444,19 @@ fn register_datatype(
     let mut ctor_hirs = Vec::with_capacity(dt.ctors.len());
     for (idx, c) in dt.ctors.iter().enumerate() {
         let mut fields = Vec::with_capacity(c.params.len());
+        let mut seen_fields = HashSet::new();
         for (p_idx, p) in c.params.iter().enumerate() {
             let name = p
                 .name
                 .as_ref()
                 .map_or_else(|| format!("_{p_idx}"), |id_n| id_n.name.clone());
+            if p.name.is_some() && !seen_fields.insert(name.clone()) {
+                ctx.error(p.span, format!("Duplicate parameter name: {name}"));
+            }
             fields.push(DatatypeFieldHir {
                 name,
                 ty: Ty::Error,
+                is_ghost: c.is_ghost || p.is_ghost,
                 span: p.span,
             });
         }
@@ -294,12 +486,17 @@ fn register_datatype(
         boogie_name,
         is_codatatype: dt.is_codatatype,
         type_params: tp_hirs,
+        extends: Vec::new(),
         ctors: ctor_hirs,
+        consts: Vec::new(),
         methods: Vec::new(),
         functions: Vec::new(),
         span: dt.span,
     });
 
+    ctx.datatype_owner_mod.insert(id, mod_idx);
+    ctx.modules[mod_idx].declared_datatypes.insert(id);
+    ctx.modules[mod_idx].revealed_datatypes.insert(id);
     pending.datatypes.push(PendingDatatype {
         id,
         mod_idx,
@@ -314,22 +511,335 @@ fn register_datatype(
         Some(id),
         file_id,
         is_included,
+        opts,
         pending,
-        imports,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn register_class(
+    ctx: &mut ResolverCtx,
+    c: &ClassDecl,
+    mod_idx: usize,
+    file_id: FileId,
+    is_included: bool,
+    opts: &DafnyOptions,
+    pending: &mut PendingUnits,
+) {
+    check_incompatible_attrs(ctx, &c.attrs);
+    let id = ctx.alloc_def();
+    let mod_path = ctx.modules[mod_idx].path.clone();
+    let boogie_name = make_type_boogie_name(&mod_path, &c.name.name);
+    let (tp_hirs, tp_map) = build_type_params(ctx, &c.type_params);
+    ctx.modules[mod_idx].types.insert(
+        c.name.name.clone(),
+        TypeDef::Class {
+            id,
+            name: c.name.name.clone(),
+        },
+    );
+    ctx.program.classes.push(ClassHir {
+        id,
+        module_path: mod_path,
+        name: c.name.name.clone(),
+        boogie_name,
+        type_params: tp_hirs,
+        extends: Vec::new(),
+        fields: Vec::new(),
+        consts: Vec::new(),
+        functions: Vec::new(),
+        methods: Vec::new(),
+        is_iterator: false,
+        span: c.span,
+    });
+    pending.classes.push(PendingClass {
+        id,
+        mod_idx,
+        type_param_map: tp_map,
+        decl: c.clone(),
+        fields: Vec::new(),
+    });
+    register_top_decls(
+        ctx,
+        &c.members,
+        mod_idx,
+        Some(id),
+        file_id,
+        is_included,
+        opts,
+        pending,
+    );
+    if has_attr(&c.attrs, "autocontracts") && !c.is_refining && !c.members.iter().any(|m| {
+        matches!(m, TopDecl::Function(f) if f.name.name == "Valid")
+            || matches!(m, TopDecl::Method(m) if m.name.as_ref().is_some_and(|n| n.name == "Valid"))
+    }) {
+        let valid_fn = synthetic_valid_fn(c.span);
+        register_function(
+            ctx,
+            &valid_fn,
+            mod_idx,
+            Some(id),
+            file_id,
+            is_included,
+            opts,
+            pending,
+        );
+    }
+}
+
+fn synthetic_valid_fn(span: Span) -> FunctionDecl {
+    FunctionDecl {
+        attrs: Vec::new(),
+        is_static: false,
+        is_ghost: true,
+        is_opaque: false,
+        is_refining: false,
+        kind: FunctionKind::Predicate,
+        name: bayleaf_syntax::Ident {
+            name: "Valid".to_owned(),
+            span,
+        },
+        type_params: Vec::new(),
+        params: Vec::new(),
+        return_name: None,
+        return_type: None,
+        k_type: None,
+        specs: Vec::new(),
+        body: None,
+        by_method: None,
+        span,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_trait(
+    ctx: &mut ResolverCtx,
+    t: &TraitDecl,
+    mod_idx: usize,
+    file_id: FileId,
+    is_included: bool,
+    opts: &DafnyOptions,
+    pending: &mut PendingUnits,
+) {
+    check_incompatible_attrs(ctx, &t.attrs);
+    let id = ctx.alloc_def();
+    let mod_path = ctx.modules[mod_idx].path.clone();
+    let boogie_name = make_type_boogie_name(&mod_path, &t.name.name);
+    let (tp_hirs, tp_map) = build_type_params(ctx, &t.type_params);
+    ctx.modules[mod_idx].types.insert(
+        t.name.name.clone(),
+        TypeDef::Trait {
+            id,
+            name: t.name.name.clone(),
+        },
+    );
+    ctx.program.traits.push(TraitHir {
+        id,
+        module_path: mod_path,
+        name: t.name.name.clone(),
+        boogie_name,
+        type_params: tp_hirs,
+        extends: Vec::new(),
+        fields: Vec::new(),
+        consts: Vec::new(),
+        functions: Vec::new(),
+        methods: Vec::new(),
+        span: t.span,
+    });
+    pending.traits.push(PendingTrait {
+        id,
+        mod_idx,
+        type_param_map: tp_map,
+        decl: t.clone(),
+        fields: Vec::new(),
+    });
+    register_top_decls(
+        ctx,
+        &t.members,
+        mod_idx,
+        Some(id),
+        file_id,
+        is_included,
+        opts,
+        pending,
+    );
+    if has_attr(&t.attrs, "autocontracts") && !t.is_refining && !t.members.iter().any(|m| {
+        matches!(m, TopDecl::Function(f) if f.name.name == "Valid")
+            || matches!(m, TopDecl::Method(m) if m.name.as_ref().is_some_and(|n| n.name == "Valid"))
+    }) {
+        let valid_fn = synthetic_valid_fn(t.span);
+        register_function(
+            ctx,
+            &valid_fn,
+            mod_idx,
+            Some(id),
+            file_id,
+            is_included,
+            opts,
+            pending,
+        );
+    }
+}
+
+fn register_field(
+    ctx: &mut ResolverCtx,
+    f: &FieldDecl,
+    enclosing_type: Option<DefId>,
+    file_id: FileId,
+    is_included: bool,
+    pending: &mut PendingUnits,
+) {
+    let Some(owner) = enclosing_type else {
+        return;
+    };
+    if let Some(pc) = pending.classes.iter_mut().find(|c| c.id == owner) {
+        pc.fields.push((f.clone(), file_id, is_included));
+        return;
+    }
+    if let Some(pt) = pending.traits.iter_mut().find(|t| t.id == owner) {
+        pt.fields.push((f.clone(), file_id, is_included));
+        return;
+    }
+    ctx.error(
+        f.span,
+        "mutable fields are allowed only in reference types (consider declaring the field as `const`)",
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn register_iterator(
+    ctx: &mut ResolverCtx,
+    it: &IteratorDecl,
+    mod_idx: usize,
+    file_id: FileId,
+    is_included: bool,
+    pending: &mut PendingUnits,
+) {
+    let class_id = ctx.alloc_def();
+    let valid_fn_id = ctx.alloc_def();
+    let move_next_id = ctx.alloc_def();
+    let mod_path = ctx.modules[mod_idx].path.clone();
+    let boogie_name = make_type_boogie_name(&mod_path, &it.name.name);
+    let (tp_hirs, tp_map) = build_type_params(ctx, &it.type_params);
+    ctx.modules[mod_idx].types.insert(
+        it.name.name.clone(),
+        TypeDef::Class {
+            id: class_id,
+            name: it.name.name.clone(),
+        },
+    );
+
+    ctx.program.classes.push(ClassHir {
+        id: class_id,
+        module_path: mod_path.clone(),
+        name: it.name.name.clone(),
+        boogie_name,
+        type_params: tp_hirs.clone(),
+        extends: Vec::new(),
+        fields: Vec::new(),
+        consts: Vec::new(),
+        functions: vec![valid_fn_id],
+        methods: vec![move_next_id],
+        is_iterator: true,
+        span: it.span,
+    });
+
+    ctx.program.functions.push(FunctionHir {
+        id: valid_fn_id,
+        module_path: mod_path.clone(),
+        name: "Valid".to_owned(),
+        full_name: format!("{}.Valid", it.name.name),
+        boogie_name: make_boogie_name(&mod_path, Some(&it.name.name), "Valid"),
+        enclosing_datatype: Some(class_id),
+        is_static: false,
+        kind: FunctionKind::Predicate,
+        is_opaque: false,
+        is_axiom: false,
+        verify_disabled: true,
+        is_recursive: false,
+        scc_id: None,
+        fuel: None,
+        type_params: tp_hirs.clone(),
+        this_param: None,
+        params: Vec::new(),
+        return_var: None,
+        return_ty: Ty::Bool,
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        reads: Vec::new(),
+        decreases: Vec::new(),
+        has_explicit_decreases: false,
+        body: None,
+        by_method: None,
+        file_id,
+        is_included: true,
+        span: it.span,
+    });
+
+    let more_id = ctx.alloc_local();
+    ctx.program.methods.push(MethodHir {
+        id: move_next_id,
+        module_path: mod_path.clone(),
+        name: "MoveNext".to_owned(),
+        full_name: format!("{}.MoveNext", it.name.name),
+        boogie_name: make_boogie_name(&mod_path, Some(&it.name.name), "MoveNext"),
+        enclosing_datatype: Some(class_id),
+        is_static: false,
+        kind: MethodKind::Method,
+        is_opaque: false,
+        is_axiom: false,
+        verify_disabled: true,
+        is_recursive: false,
+        scc_id: None,
+        induction_disabled: false,
+        induction_vars: Vec::new(),
+        type_params: tp_hirs,
+        this_param: None,
+        params: Vec::new(),
+        returns: vec![VarDeclHir {
+            id: more_id,
+            name: "more".to_owned(),
+            ty: Ty::Bool,
+            is_ghost: false,
+            span: it.span,
+        }],
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        decreases: Vec::new(),
+        has_explicit_decreases: false,
+        body: None,
+        file_id,
+        is_included: true,
+        span: it.span,
+    });
+
+    pending.iterators.push(PendingIterator {
+        class_id,
+        valid_fn_id,
+        move_next_id,
+        mod_idx,
+        type_param_map: tp_map,
+        file_id,
+        is_included,
+        decl: it.clone(),
+    });
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn register_type_decl(
     ctx: &mut ResolverCtx,
     td: &TypeDecl,
     mod_idx: usize,
+    file_id: FileId,
+    is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
     let mod_path = ctx.modules[mod_idx].path.clone();
     match &td.rhs {
         None => {
             let id = ctx.alloc_def();
-            let (tp_hirs, _) = build_type_params(ctx, &td.type_params);
+            let (tp_hirs, tp_map) = build_type_params(ctx, &td.type_params);
             let boogie_name = make_type_boogie_name(&mod_path, &td.name.name);
             ctx.modules[mod_idx]
                 .types
@@ -340,14 +850,54 @@ fn register_type_decl(
                 name: td.name.name.clone(),
                 boogie_name,
                 type_params: tp_hirs,
+                extends: Vec::new(),
+                consts: Vec::new(),
+                functions: Vec::new(),
+                methods: Vec::new(),
                 span: td.span,
             });
+            pending.opaques.push(PendingOpaque {
+                id,
+                mod_idx,
+                type_param_map: tp_map,
+                decl: td.clone(),
+            });
+            register_top_decls(
+                ctx,
+                &td.members,
+                mod_idx,
+                Some(id),
+                file_id,
+                is_included,
+                opts,
+                pending,
+            );
         }
         Some(TypeSynonymRhs::Synonym(_)) => {
+            let id = ctx.alloc_def();
+            ctx.modules[mod_idx].types.insert(
+                td.name.name.clone(),
+                TypeDef::Synonym {
+                    id,
+                    params: Vec::new(),
+                    rhs: Ty::Error,
+                },
+            );
             pending.types.push(PendingType {
+                id,
                 mod_idx,
                 decl: td.clone(),
             });
+            register_top_decls(
+                ctx,
+                &td.members,
+                mod_idx,
+                Some(id),
+                file_id,
+                is_included,
+                opts,
+                pending,
+            );
         }
         Some(TypeSynonymRhs::Subset { binder, .. }) => {
             let id = ctx.alloc_def();
@@ -357,6 +907,7 @@ fn register_type_decl(
                 .types
                 .insert(td.name.name.clone(), TypeDef::Subset(id));
             let binder_id = ctx.alloc_local();
+            let binder_ty = ctx.unifier.fresh_proxy();
             ctx.program.subsets.push(SubsetTypeHir {
                 id,
                 module_path: mod_path,
@@ -366,11 +917,11 @@ fn register_type_decl(
                 binder: VarDeclHir {
                     id: binder_id,
                     name: binder.name.clone(),
-                    ty: Ty::Int,
+                    ty: binder_ty.clone(),
                     is_ghost: false,
                     span: binder.span,
                 },
-                base: Ty::Int,
+                base: binder_ty,
                 constraint: TypedExpr {
                     kind: TypedExprKind::BoolLit(true),
                     ty: Ty::Bool,
@@ -384,47 +935,2149 @@ fn register_type_decl(
                 type_param_map: tp_map,
                 decl: td.clone(),
             });
+            register_top_decls(
+                ctx,
+                &td.members,
+                mod_idx,
+                Some(id),
+                file_id,
+                is_included,
+                opts,
+                pending,
+            );
         }
     }
 }
 
+pub fn resolve_refinements(
+    ctx: &mut ResolverCtx,
+    pending: &mut PendingUnits,
+    report_missing: bool,
+) {
+    let items = std::mem::take(&mut pending.refinements);
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    for item in &items {
+        apply_refinement(
+            ctx,
+            pending,
+            item,
+            &items,
+            &mut visiting,
+            &mut visited,
+            report_missing,
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_refinement(
+    ctx: &mut ResolverCtx,
+    pending: &mut PendingUnits,
+    item: &PendingRefinement,
+    all: &[PendingRefinement],
+    visiting: &mut HashSet<usize>,
+    visited: &mut HashSet<usize>,
+    report_missing: bool,
+) {
+    if visited.contains(&item.mod_idx) {
+        return;
+    }
+    if !visiting.insert(item.mod_idx) {
+        ctx.error(item.span, "cyclic module refinement");
+        return;
+    }
+    let start_scope = ctx.modules[item.mod_idx].parent.unwrap_or(0);
+    let Some(parent_mod) = ctx.lookup_module_path(start_scope, &item.parent_path) else {
+        if report_missing {
+            ctx.error(
+                item.span,
+                format!("refined module '{}' not found", item.parent_path.join(".")),
+            );
+            visited.insert(item.mod_idx);
+        } else {
+            pending.refinements.push(item.clone());
+        }
+        visiting.remove(&item.mod_idx);
+        return;
+    };
+    if let Some(parent_ref) = all.iter().find(|r| r.mod_idx == parent_mod) {
+        apply_refinement(
+            ctx,
+            pending,
+            parent_ref,
+            all,
+            visiting,
+            visited,
+            report_missing,
+        );
+    }
+
+    if !pending
+        .resolved_refinements
+        .contains(&(item.mod_idx, parent_mod))
+    {
+        pending
+            .resolved_refinements
+            .push((item.mod_idx, parent_mod));
+        if !item.is_replaces && ctx.modules[parent_mod].is_replaceable {
+            pending
+                .pre_validation_diags
+                .push((item.span, "replaceable module cannot be refined".to_owned()));
+        }
+        if item.is_replaces {
+            if let Some(&prev) = pending.replaced_targets.get(&parent_mod)
+                && prev != item.mod_idx
+            {
+                pending.pre_validation_diags.push((
+                    item.span,
+                    "a replaceable module may only be replaced once".to_owned(),
+                ));
+            } else {
+                pending.replaced_targets.insert(parent_mod, item.mod_idx);
+            }
+        }
+    }
+
+    let child_imports: Vec<(String, bool, Span)> = pending
+        .imports
+        .iter()
+        .filter(|(dest, _, _)| *dest == item.mod_idx)
+        .filter_map(|(_, _, imp)| {
+            imp.local_name
+                .as_ref()
+                .map(|i| i.name.clone())
+                .or_else(|| imp.target.last().map(|i| i.name.clone()))
+                .map(|a| (a, imp.opened, imp.span))
+        })
+        .collect();
+    let child_import_aliases: HashSet<String> =
+        child_imports.iter().map(|(a, _, _)| a.clone()).collect();
+
+    for (dest, _, p_imp) in &pending.imports {
+        if *dest != parent_mod {
+            continue;
+        }
+        let p_alias = p_imp
+            .local_name
+            .as_ref()
+            .map(|i| i.name.as_str())
+            .or_else(|| p_imp.target.last().map(|i| i.name.as_str()));
+        if let Some(pa) = p_alias
+            && let Some((_, c_opened, c_span)) = child_imports.iter().find(|(a, _, _)| a == pa)
+            && *c_opened != p_imp.opened
+        {
+            pending.pre_validation_diags.push((
+                *c_span,
+                format!("import '{pa}' in refining module must match parent's 'opened' modifier"),
+            ));
+        }
+    }
+
+    // Inherit imports targeting `parent_mod` into `item.mod_idx` unless overridden by child.
+    let parent_imports: Vec<(usize, ImportDecl)> = pending
+        .imports
+        .iter()
+        .filter(|(dest, _, imp)| {
+            if *dest != parent_mod {
+                return false;
+            }
+            let alias = imp
+                .local_name
+                .as_ref()
+                .map(|i| i.name.clone())
+                .or_else(|| imp.target.last().map(|i| i.name.clone()));
+            !alias.is_some_and(|a| child_import_aliases.contains(&a))
+        })
+        .map(|(_, lookup, imp)| (*lookup, imp.clone()))
+        .collect();
+    for (lookup, imp) in parent_imports {
+        pending.inherited_imports.insert((item.mod_idx, imp.span));
+        pending.imports.push((item.mod_idx, lookup, imp));
+    }
+
+    let parent_short = ctx.modules[parent_mod].path.last().cloned();
+    let parent_exports = ctx.modules[parent_mod].exports.clone();
+    for mut exp in parent_exports {
+        if exp.name.is_none()
+            && let Some(ref p_name) = parent_short
+        {
+            exp.name = Some(bayleaf_syntax::Ident {
+                name: p_name.clone(),
+                span: exp.span,
+            });
+        }
+        let dup = ctx.modules[item.mod_idx]
+            .exports
+            .iter()
+            .any(|e| e.name.as_ref().map(|n| &n.name) == exp.name.as_ref().map(|n| &n.name));
+        if !dup {
+            ctx.modules[item.mod_idx].exports.push(exp);
+        }
+    }
+
+    let parent_types = ctx.modules[parent_mod].types.clone();
+    for (k, v) in parent_types {
+        ctx.modules[item.mod_idx].types.entry(k).or_insert(v);
+    }
+    let parent_vals = ctx.modules[parent_mod].values.clone();
+    for (k, v) in parent_vals {
+        ctx.modules[item.mod_idx].values.entry(k).or_insert(v);
+    }
+
+    // Merge refining `function F ...`, `method M ...`, `class C ...`, `datatype D ...`, `newtype N ...` with parent signatures.
+    let mut owner_names: HashMap<DefId, String> = HashMap::new();
+    for d in &ctx.program.datatypes {
+        owner_names.insert(d.id, d.name.clone());
+    }
+    for c in &ctx.program.classes {
+        owner_names.insert(c.id, c.name.clone());
+    }
+    for t in &ctx.program.traits {
+        owner_names.insert(t.id, t.name.clone());
+    }
+    for n in &ctx.program.newtypes {
+        owner_names.insert(n.id, n.name.clone());
+    }
+    for o in &ctx.program.opaques {
+        owner_names.insert(o.id, o.name.clone());
+    }
+
+    let mut ancestor_mods = Vec::new();
+    let mut cur_anc = parent_mod;
+    for _ in 0..16 {
+        ancestor_mods.push(cur_anc);
+        if let Some((_, p)) = pending
+            .resolved_refinements
+            .iter()
+            .find(|&&(c, _)| c == cur_anc)
+        {
+            cur_anc = *p;
+        } else {
+            break;
+        }
+    }
+
+    let mut parent_funcs: HashMap<(Option<String>, String), FunctionDecl> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for f in &pending.functions {
+            if f.mod_idx == anc {
+                let oname = f
+                    .enclosing_datatype
+                    .and_then(|id| owner_names.get(&id).cloned());
+                parent_funcs.insert((oname, f.decl.name.name.clone()), f.decl.clone());
+            }
+        }
+    }
+    for pf in &mut pending.functions {
+        if pf.mod_idx == item.mod_idx
+            && let Some(orig) = parent_funcs.get(&(
+                pf.enclosing_datatype
+                    .and_then(|id| owner_names.get(&id).cloned()),
+                pf.decl.name.name.clone(),
+            ))
+        {
+            if orig.body.is_some() && pf.decl.body.is_some() {
+                pending.pre_validation_diags.push((
+                    pf.decl.span,
+                    "a refining function is not allowed to extend/change the body".to_owned(),
+                ));
+            }
+            if pf
+                .decl
+                .specs
+                .iter()
+                .any(|s| matches!(s, bayleaf_syntax::SpecClause::Requires { .. }))
+            {
+                pending.pre_validation_diags.push((
+                    pf.decl.span,
+                    "a refining function is not allowed to add preconditions".to_owned(),
+                ));
+            }
+        }
+        if pf.mod_idx == item.mod_idx
+            && pf.decl.is_refining
+            && let Some(orig) = parent_funcs.get(&(
+                pf.enclosing_datatype
+                    .and_then(|id| owner_names.get(&id).cloned()),
+                pf.decl.name.name.clone(),
+            ))
+        {
+            if pf.decl.params.is_empty() {
+                pf.decl.params.clone_from(&orig.params);
+            }
+            if pf.decl.return_type.is_none() {
+                pf.decl.return_type.clone_from(&orig.return_type);
+                pf.decl.return_name.clone_from(&orig.return_name);
+            }
+            if pf.decl.type_params.is_empty() {
+                pf.decl.type_params.clone_from(&orig.type_params);
+            }
+            if pf.decl.body.is_none() {
+                pf.decl.body.clone_from(&orig.body);
+            }
+            let mut merged_specs = orig.specs.clone();
+            merged_specs.extend(pf.decl.specs.clone());
+            pf.decl.specs = merged_specs;
+        }
+    }
+
+    let mut parent_methods: HashMap<(Option<String>, String), MethodDecl> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for m in &pending.methods {
+            if m.mod_idx == anc
+                && let Some(n) = m.decl.name.as_ref()
+            {
+                let oname = m
+                    .enclosing_datatype
+                    .and_then(|id| owner_names.get(&id).cloned());
+                parent_methods.insert((oname, n.name.clone()), m.decl.clone());
+            }
+        }
+    }
+    for pm in &mut pending.methods {
+        if pm.mod_idx == item.mod_idx
+            && let Some(name) = pm.decl.name.as_ref().map(|n| &n.name)
+            && let Some(orig) = parent_methods.get(&(
+                pm.enclosing_datatype
+                    .and_then(|id| owner_names.get(&id).cloned()),
+                name.clone(),
+            ))
+        {
+            if orig.body.is_some() && pm.decl.body.is_some() && !pm.decl.is_refining {
+                pending.pre_validation_diags.push((
+                    pm.decl.span,
+                    format!("member '{name}' already has a body in the refined module"),
+                ));
+            }
+            if pm.decl.specs.iter().any(|s| {
+                matches!(
+                    s,
+                    bayleaf_syntax::SpecClause::Requires { .. }
+                        | bayleaf_syntax::SpecClause::Modifies { .. }
+                )
+            }) {
+                pending.pre_validation_diags.push((
+                    pm.decl.span,
+                    "a refining method is not allowed to add preconditions or modifies clauses"
+                        .to_owned(),
+                ));
+            }
+        }
+        if pm.mod_idx == item.mod_idx
+            && pm.decl.is_refining
+            && let Some(name) = pm.decl.name.as_ref().map(|n| &n.name)
+            && let Some(orig) = parent_methods.get(&(
+                pm.enclosing_datatype
+                    .and_then(|id| owner_names.get(&id).cloned()),
+                name.clone(),
+            ))
+        {
+            if pm.decl.params.is_empty() {
+                pm.decl.params.clone_from(&orig.params);
+            }
+            if pm.decl.returns.is_empty() {
+                pm.decl.returns.clone_from(&orig.returns);
+            }
+            if pm.decl.type_params.is_empty() {
+                pm.decl.type_params.clone_from(&orig.type_params);
+            }
+            if pm.decl.body.is_none() {
+                pm.decl.body.clone_from(&orig.body);
+            } else if let (Some(child_blk), Some(orig_blk)) = (&mut pm.decl.body, &orig.body)
+                && block_has_skeleton(child_blk)
+            {
+                merge_skeleton_block(child_blk, orig_blk);
+            }
+            let mut merged_specs = orig.specs.clone();
+            merged_specs.extend(pm.decl.specs.clone());
+            pm.decl.specs = merged_specs;
+        }
+    }
+
+    let parent_synonyms: HashSet<String> = pending
+        .types
+        .iter()
+        .filter(|pt| {
+            ancestor_mods.contains(&pt.mod_idx)
+                && matches!(pt.decl.rhs, Some(TypeSynonymRhs::Synonym(_)))
+        })
+        .map(|pt| pt.decl.name.name.clone())
+        .collect();
+    for pt in &pending.types {
+        if pt.mod_idx == item.mod_idx
+            && matches!(pt.decl.rhs, Some(TypeSynonymRhs::Synonym(_)))
+            && parent_synonyms.contains(&pt.decl.name.name)
+        {
+            pending.pre_validation_diags.push((
+                pt.decl.span,
+                format!(
+                    "a type synonym ({}) is not allowed to replace a type synonym from the refined module",
+                    pt.decl.name.name
+                ),
+            ));
+        }
+    }
+    let parent_newtype_names: HashSet<String> = pending
+        .newtypes
+        .iter()
+        .filter(|pn| ancestor_mods.contains(&pn.mod_idx))
+        .map(|pn| pn.decl.name.name.clone())
+        .collect();
+    for pn in &pending.newtypes {
+        if pn.mod_idx == item.mod_idx
+            && !pn.decl.is_refining
+            && parent_newtype_names.contains(&pn.decl.name.name)
+        {
+            pending.pre_validation_diags.push((
+                pn.decl.span,
+                format!(
+                    "to redeclare and refine declaration '{}' from parent module, you must use refining notation",
+                    pn.decl.name.name
+                ),
+            ));
+        }
+    }
+
+    // Merge refining `class C ...`, `datatype D ...`, and `newtype N ...` declarations.
+    let parent_classes: Vec<PendingClass> = pending
+        .classes
+        .iter()
+        .filter(|c| c.mod_idx == parent_mod)
+        .cloned()
+        .collect();
+    for pc in &mut pending.classes {
+        if pc.mod_idx == item.mod_idx
+            && pc.decl.is_refining
+            && let Some(orig) = parent_classes
+                .iter()
+                .find(|c| c.decl.name.name == pc.decl.name.name)
+        {
+            if pc.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
+                let tps = ctx
+                    .class_decl(orig.id)
+                    .map_or_else(Vec::new, |c| c.type_params.clone());
+                pc.type_param_map = orig.type_param_map.clone();
+                if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == pc.id) {
+                    ch.type_params = tps;
+                }
+            }
+            for a in &orig.decl.attrs {
+                if !has_attr(&pc.decl.attrs, &a.name) {
+                    pc.decl.attrs.push(a.clone());
+                }
+            }
+            ctx.program.refined_type_parents.insert(pc.id, orig.id);
+            let existing_fields: HashSet<String> = pc
+                .fields
+                .iter()
+                .flat_map(|(f, _, _)| f.names.iter().map(|(n, _)| n.name.clone()))
+                .collect();
+            for (fld, fid, inc) in &orig.fields {
+                if !fld
+                    .names
+                    .iter()
+                    .all(|(n, _)| existing_fields.contains(&n.name))
+                {
+                    pc.fields.push((fld.clone(), *fid, *inc));
+                }
+            }
+            if pc.decl.extends.is_empty() {
+                pc.decl.extends = orig.decl.extends.clone();
+            }
+            if let (Some(orig_hir), Some(child_hir)) = (
+                ctx.class_decl(orig.id).cloned(),
+                ctx.program.classes.iter_mut().find(|c| c.id == pc.id),
+            ) {
+                for cid in orig_hir.consts {
+                    if !child_hir.consts.contains(&cid) {
+                        child_hir.consts.push(cid);
+                    }
+                }
+                for fid in orig_hir.functions {
+                    if !child_hir.functions.contains(&fid) {
+                        child_hir.functions.push(fid);
+                    }
+                }
+                for mid in orig_hir.methods {
+                    if !child_hir.methods.contains(&mid) {
+                        child_hir.methods.push(mid);
+                    }
+                }
+            }
+        }
+    }
+
+    let parent_dts: Vec<PendingDatatype> = pending
+        .datatypes
+        .iter()
+        .filter(|d| d.mod_idx == parent_mod)
+        .cloned()
+        .collect();
+    for pd in &mut pending.datatypes {
+        if pd.mod_idx == item.mod_idx
+            && pd.decl.is_refining
+            && let Some(orig) = parent_dts
+                .iter()
+                .find(|d| d.decl.name.name == pd.decl.name.name)
+        {
+            ctx.program.refined_type_parents.insert(pd.id, orig.id);
+            if pd.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
+                let tps = ctx
+                    .datatype(orig.id)
+                    .map_or_else(Vec::new, |d| d.type_params.clone());
+                pd.type_param_map = orig.type_param_map.clone();
+                if let Some(dt) = ctx.program.datatypes.iter_mut().find(|d| d.id == pd.id) {
+                    dt.type_params = tps;
+                }
+            }
+            if pd.decl.ctors.is_empty() && !orig.decl.ctors.is_empty() {
+                pd.decl.ctors = orig.decl.ctors.clone();
+                for (cidx, c) in pd.decl.ctors.iter().enumerate() {
+                    ctx.modules[item.mod_idx].insert_value(
+                        c.name.name.clone(),
+                        ValueDef::DatatypeCtor {
+                            datatype: pd.id,
+                            ctor_idx: cidx,
+                            ambiguous: false,
+                        },
+                    );
+                }
+            }
+            if pd.decl.extends.is_empty() {
+                pd.decl.extends = orig.decl.extends.clone();
+            }
+            if let (Some(orig_hir), Some(child_hir)) = (
+                ctx.datatype(orig.id).cloned(),
+                ctx.program.datatypes.iter_mut().find(|d| d.id == pd.id),
+            ) {
+                for cid in orig_hir.consts {
+                    if !child_hir.consts.contains(&cid) {
+                        child_hir.consts.push(cid);
+                    }
+                }
+                for fid in orig_hir.functions {
+                    if !child_hir.functions.contains(&fid) {
+                        child_hir.functions.push(fid);
+                    }
+                }
+                for mid in orig_hir.methods {
+                    if !child_hir.methods.contains(&mid) {
+                        child_hir.methods.push(mid);
+                    }
+                }
+            }
+        }
+    }
+
+    let parent_newtypes: Vec<PendingNewtype> = pending
+        .newtypes
+        .iter()
+        .filter(|n| n.mod_idx == parent_mod)
+        .cloned()
+        .collect();
+    for pn in &mut pending.newtypes {
+        if pn.mod_idx == item.mod_idx
+            && pn.decl.is_refining
+            && let Some(orig) = parent_newtypes
+                .iter()
+                .find(|n| n.decl.name.name == pn.decl.name.name)
+        {
+            ctx.program.refined_type_parents.insert(pn.id, orig.id);
+            if pn.decl.base.is_none() {
+                pn.decl.base = orig.decl.base.clone();
+            }
+            if pn.decl.constraint.is_none() {
+                pn.decl.constraint = orig.decl.constraint.clone();
+                pn.decl.constraint_binder = orig.decl.constraint_binder.clone();
+            }
+            if pn.decl.extends.is_empty() {
+                pn.decl.extends = orig.decl.extends.clone();
+            }
+            let orig_hir = ctx.newtype(orig.id).cloned();
+            let allocated_binder = if let Some(b) = pn.decl.constraint_binder.clone()
+                && let Some(child_base) = ctx
+                    .program
+                    .newtypes
+                    .iter()
+                    .find(|n| n.id == pn.id && n.binder.is_none())
+                    .map(|n| n.base.clone())
+            {
+                Some(VarDeclHir {
+                    id: ctx.alloc_local(),
+                    name: b.name,
+                    ty: child_base,
+                    is_ghost: false,
+                    span: b.span,
+                })
+            } else {
+                None
+            };
+            if let (Some(orig_hir), Some(child_hir)) = (
+                orig_hir,
+                ctx.program.newtypes.iter_mut().find(|n| n.id == pn.id),
+            ) {
+                if child_hir.binder.is_none() {
+                    child_hir.binder = allocated_binder;
+                }
+                for cid in orig_hir.consts {
+                    if !child_hir.consts.contains(&cid) {
+                        child_hir.consts.push(cid);
+                    }
+                }
+                for fid in orig_hir.functions {
+                    if !child_hir.functions.contains(&fid) {
+                        child_hir.functions.push(fid);
+                    }
+                }
+                for mid in orig_hir.methods {
+                    if !child_hir.methods.contains(&mid) {
+                        child_hir.methods.push(mid);
+                    }
+                }
+            }
+        }
+    }
+
+    let parent_traits: Vec<PendingTrait> = pending
+        .traits
+        .iter()
+        .filter(|t| t.mod_idx == parent_mod)
+        .cloned()
+        .collect();
+    for pt in &mut pending.traits {
+        if pt.mod_idx == item.mod_idx
+            && pt.decl.is_refining
+            && let Some(orig) = parent_traits
+                .iter()
+                .find(|t| t.decl.name.name == pt.decl.name.name)
+        {
+            if pt.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
+                let tps = ctx
+                    .trait_decl(orig.id)
+                    .map_or_else(Vec::new, |t| t.type_params.clone());
+                pt.type_param_map = orig.type_param_map.clone();
+                if let Some(tr) = ctx.program.traits.iter_mut().find(|t| t.id == pt.id) {
+                    tr.type_params = tps;
+                }
+            }
+            ctx.program.refined_type_parents.insert(pt.id, orig.id);
+            let existing_fields: HashSet<String> = pt
+                .fields
+                .iter()
+                .flat_map(|(f, _, _)| f.names.iter().map(|(n, _)| n.name.clone()))
+                .collect();
+            for (fld, fid, inc) in &orig.fields {
+                if !fld
+                    .names
+                    .iter()
+                    .all(|(n, _)| existing_fields.contains(&n.name))
+                {
+                    pt.fields.push((fld.clone(), *fid, *inc));
+                }
+            }
+            if pt.decl.extends.is_empty() {
+                pt.decl.extends = orig.decl.extends.clone();
+            }
+            if let (Some(orig_hir), Some(child_hir)) = (
+                ctx.trait_decl(orig.id).cloned(),
+                ctx.program.traits.iter_mut().find(|t| t.id == pt.id),
+            ) {
+                for cid in orig_hir.consts {
+                    if !child_hir.consts.contains(&cid) {
+                        child_hir.consts.push(cid);
+                    }
+                }
+                for fid in orig_hir.functions {
+                    if !child_hir.functions.contains(&fid) {
+                        child_hir.functions.push(fid);
+                    }
+                }
+                for mid in orig_hir.methods {
+                    if !child_hir.methods.contains(&mid) {
+                        child_hir.methods.push(mid);
+                    }
+                }
+            }
+        }
+    }
+
+    let parent_opaques: Vec<(String, DefId)> = pending
+        .opaques
+        .iter()
+        .filter(|po| po.mod_idx == parent_mod)
+        .map(|po| (po.decl.name.name.clone(), po.id))
+        .collect();
+    for (pname, orig_id) in parent_opaques {
+        let Some(orig_hir) = ctx.opaque(orig_id).cloned() else {
+            continue;
+        };
+        let child_id = pending
+            .opaques
+            .iter()
+            .find(|po| po.mod_idx == item.mod_idx && po.decl.name.name == pname)
+            .map(|po| po.id)
+            .or_else(|| {
+                pending
+                    .datatypes
+                    .iter()
+                    .find(|pd| pd.mod_idx == item.mod_idx && pd.decl.name.name == pname)
+                    .map(|pd| pd.id)
+            })
+            .or_else(|| {
+                pending
+                    .newtypes
+                    .iter()
+                    .find(|pn| pn.mod_idx == item.mod_idx && pn.decl.name.name == pname)
+                    .map(|pn| pn.id)
+            })
+            .or_else(|| {
+                pending
+                    .classes
+                    .iter()
+                    .find(|pc| pc.mod_idx == item.mod_idx && pc.decl.name.name == pname)
+                    .map(|pc| pc.id)
+            })
+            .or_else(|| {
+                pending
+                    .traits
+                    .iter()
+                    .find(|pt| pt.mod_idx == item.mod_idx && pt.decl.name.name == pname)
+                    .map(|pt| pt.id)
+            });
+        let Some(child_id) = child_id else {
+            continue;
+        };
+        ctx.program.refined_type_parents.insert(child_id, orig_id);
+
+        let existing_const_names: HashSet<String> = {
+            let cids = ctx
+                .opaque(child_id)
+                .map(|o| o.consts.as_slice())
+                .or_else(|| ctx.datatype(child_id).map(|d| d.consts.as_slice()))
+                .or_else(|| ctx.newtype(child_id).map(|n| n.consts.as_slice()))
+                .or_else(|| ctx.class_decl(child_id).map(|c| c.consts.as_slice()))
+                .or_else(|| ctx.trait_decl(child_id).map(|t| t.consts.as_slice()))
+                .unwrap_or(&[]);
+            cids.iter()
+                .filter_map(|cid| ctx.const_decl(*cid).map(|c| c.name.clone()))
+                .collect()
+        };
+        let existing_fn_names: HashSet<String> = {
+            let fids = ctx
+                .opaque(child_id)
+                .map(|o| o.functions.as_slice())
+                .or_else(|| ctx.datatype(child_id).map(|d| d.functions.as_slice()))
+                .or_else(|| ctx.newtype(child_id).map(|n| n.functions.as_slice()))
+                .or_else(|| ctx.class_decl(child_id).map(|c| c.functions.as_slice()))
+                .or_else(|| ctx.trait_decl(child_id).map(|t| t.functions.as_slice()))
+                .unwrap_or(&[]);
+            fids.iter()
+                .filter_map(|fid| ctx.function(*fid).map(|f| f.name.clone()))
+                .collect()
+        };
+        let existing_method_names: HashSet<String> = {
+            let mids = ctx
+                .opaque(child_id)
+                .map(|o| o.methods.as_slice())
+                .or_else(|| ctx.datatype(child_id).map(|d| d.methods.as_slice()))
+                .or_else(|| ctx.newtype(child_id).map(|n| n.methods.as_slice()))
+                .or_else(|| ctx.class_decl(child_id).map(|c| c.methods.as_slice()))
+                .or_else(|| ctx.trait_decl(child_id).map(|t| t.methods.as_slice()))
+                .unwrap_or(&[]);
+            mids.iter()
+                .filter_map(|mid| ctx.method(*mid).map(|m| m.name.clone()))
+                .collect()
+        };
+
+        let new_consts: Vec<DefId> = orig_hir
+            .consts
+            .iter()
+            .copied()
+            .filter(|cid| {
+                ctx.const_decl(*cid)
+                    .is_some_and(|c| !existing_const_names.contains(&c.name))
+            })
+            .collect();
+        let new_fns: Vec<DefId> = orig_hir
+            .functions
+            .iter()
+            .copied()
+            .filter(|fid| {
+                ctx.function(*fid)
+                    .is_some_and(|f| !existing_fn_names.contains(&f.name))
+            })
+            .collect();
+        let new_methods: Vec<DefId> = orig_hir
+            .methods
+            .iter()
+            .copied()
+            .filter(|mid| {
+                ctx.method(*mid)
+                    .is_some_and(|m| !existing_method_names.contains(&m.name))
+            })
+            .collect();
+
+        if let Some(child_hir) = ctx.program.opaques.iter_mut().find(|o| o.id == child_id) {
+            for cid in &new_consts {
+                if !child_hir.consts.contains(cid) {
+                    child_hir.consts.push(*cid);
+                }
+            }
+            for fid in &new_fns {
+                if !child_hir.functions.contains(fid) {
+                    child_hir.functions.push(*fid);
+                }
+            }
+            for mid in &new_methods {
+                if !child_hir.methods.contains(mid) {
+                    child_hir.methods.push(*mid);
+                }
+            }
+        } else if let Some(child_hir) = ctx.program.datatypes.iter_mut().find(|d| d.id == child_id)
+        {
+            for cid in &new_consts {
+                if !child_hir.consts.contains(cid) {
+                    child_hir.consts.push(*cid);
+                }
+            }
+            for fid in &new_fns {
+                if !child_hir.functions.contains(fid) {
+                    child_hir.functions.push(*fid);
+                }
+            }
+            for mid in &new_methods {
+                if !child_hir.methods.contains(mid) {
+                    child_hir.methods.push(*mid);
+                }
+            }
+        } else if let Some(child_hir) = ctx.program.newtypes.iter_mut().find(|n| n.id == child_id) {
+            for cid in &new_consts {
+                if !child_hir.consts.contains(cid) {
+                    child_hir.consts.push(*cid);
+                }
+            }
+            for fid in &new_fns {
+                if !child_hir.functions.contains(fid) {
+                    child_hir.functions.push(*fid);
+                }
+            }
+            for mid in &new_methods {
+                if !child_hir.methods.contains(mid) {
+                    child_hir.methods.push(*mid);
+                }
+            }
+        } else if let Some(child_hir) = ctx.program.classes.iter_mut().find(|c| c.id == child_id) {
+            for cid in &new_consts {
+                if !child_hir.consts.contains(cid) {
+                    child_hir.consts.push(*cid);
+                }
+            }
+            for fid in &new_fns {
+                if !child_hir.functions.contains(fid) {
+                    child_hir.functions.push(*fid);
+                }
+            }
+            for mid in &new_methods {
+                if !child_hir.methods.contains(mid) {
+                    child_hir.methods.push(*mid);
+                }
+            }
+        } else if let Some(child_hir) = ctx.program.traits.iter_mut().find(|t| t.id == child_id) {
+            for cid in &new_consts {
+                if !child_hir.consts.contains(cid) {
+                    child_hir.consts.push(*cid);
+                }
+            }
+            for fid in &new_fns {
+                if !child_hir.functions.contains(fid) {
+                    child_hir.functions.push(*fid);
+                }
+            }
+            for mid in &new_methods {
+                if !child_hir.methods.contains(mid) {
+                    child_hir.methods.push(*mid);
+                }
+            }
+        }
+    }
+
+    visiting.remove(&item.mod_idx);
+    visited.insert(item.mod_idx);
+}
+
+fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
+    match stmt {
+        bayleaf_syntax::Stmt::Skeleton(_) => true,
+        bayleaf_syntax::Stmt::Block(b) => block_has_skeleton(b),
+        bayleaf_syntax::Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_has_skeleton(then_branch) || else_branch.as_deref().is_some_and(stmt_has_skeleton)
+        }
+        bayleaf_syntax::Stmt::IfCase { cases, .. } => cases
+            .iter()
+            .any(|(_, _, body, _)| body.iter().any(stmt_has_skeleton)),
+        bayleaf_syntax::Stmt::While { body, .. } | bayleaf_syntax::Stmt::For { body, .. } => {
+            body.as_ref().is_some_and(block_has_skeleton)
+        }
+        _ => false,
+    }
+}
+
+fn block_has_skeleton(blk: &bayleaf_syntax::BlockStmt) -> bool {
+    blk.stmts.iter().any(stmt_has_skeleton)
+}
+
+fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax::Stmt) {
+    match (child, parent) {
+        (bayleaf_syntax::Stmt::Block(cb), bayleaf_syntax::Stmt::Block(pb)) => {
+            merge_skeleton_block(cb, pb);
+        }
+        (
+            bayleaf_syntax::Stmt::If {
+                cond: cc,
+                then_branch: ct,
+                else_branch: ce,
+                ..
+            },
+            bayleaf_syntax::Stmt::If {
+                cond: pc,
+                then_branch: pt,
+                else_branch: pe,
+                ..
+            },
+        ) => {
+            if cc.is_none() {
+                cc.clone_from(pc);
+            }
+            merge_skeleton_block(ct, pt);
+            if let (Some(ce_s), Some(pe_s)) = (ce.as_deref_mut(), pe.as_deref()) {
+                merge_skeleton_stmt(ce_s, pe_s);
+            } else if ce.is_none() {
+                ce.clone_from(pe);
+            }
+        }
+        (
+            bayleaf_syntax::Stmt::While {
+                cond: cc,
+                specs: cs,
+                body: cb,
+                ..
+            },
+            bayleaf_syntax::Stmt::While {
+                cond: pc,
+                specs: ps,
+                body: pb,
+                ..
+            },
+        ) => {
+            if cc.is_none() {
+                cc.clone_from(pc);
+            }
+            let mut merged_specs = ps.clone();
+            merged_specs.extend(cs.clone());
+            *cs = merged_specs;
+            if let (Some(cb_blk), Some(pb_blk)) = (cb.as_mut(), pb.as_ref()) {
+                merge_skeleton_block(cb_blk, pb_blk);
+            } else if cb.is_none() {
+                cb.clone_from(pb);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_control_match(a: &bayleaf_syntax::Stmt, b: &bayleaf_syntax::Stmt) -> bool {
+    matches!(
+        (a, b),
+        (
+            bayleaf_syntax::Stmt::If { .. },
+            bayleaf_syntax::Stmt::If { .. }
+        ) | (
+            bayleaf_syntax::Stmt::IfCase { .. },
+            bayleaf_syntax::Stmt::IfCase { .. }
+        ) | (
+            bayleaf_syntax::Stmt::While { .. },
+            bayleaf_syntax::Stmt::While { .. }
+        ) | (
+            bayleaf_syntax::Stmt::For { .. },
+            bayleaf_syntax::Stmt::For { .. }
+        )
+    )
+}
+
+fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_syntax::BlockStmt) {
+    let old = std::mem::take(&mut child.stmts);
+    let mut out = Vec::with_capacity(old.len() + parent.stmts.len());
+    let mut p_idx = 0_usize;
+    let p_len = parent.stmts.len();
+    for (idx, mut stmt) in old.iter().cloned().enumerate() {
+        if matches!(stmt, bayleaf_syntax::Stmt::Skeleton(_)) {
+            let stop_at = old.get(idx + 1..).and_then(|rest| {
+                rest.iter()
+                    .find(|s| !matches!(s, bayleaf_syntax::Stmt::Skeleton(_)))
+                    .and_then(|next| {
+                        (p_idx..p_len).find(|&j| is_control_match(next, &parent.stmts[j]))
+                    })
+            });
+            let end = stop_at.unwrap_or(p_len);
+            while p_idx < end {
+                let ps = &parent.stmts[p_idx];
+                if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
+                    out.push(ps.clone());
+                }
+                p_idx += 1;
+            }
+            continue;
+        }
+        if let Some(pos) = (p_idx..p_len).find(|&j| is_control_match(&stmt, &parent.stmts[j])) {
+            merge_skeleton_stmt(&mut stmt, &parent.stmts[pos]);
+            p_idx = pos + 1;
+        }
+        out.push(stmt);
+    }
+    // Wait: if a Skeleton appeared before a matching If/While, also splice any parent declarations preceding it
+    let _ = p_idx;
+    child.stmts = out;
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut PendingUnits) {
+    let imports = pending.imports.clone();
+    let mut resolved_flags = vec![false; imports.len()];
+    let mut resolved_targets: Vec<Option<(usize, usize)>> = Vec::new();
+
+    for _round in 0..(imports.len() + pending.exports.len() + 4) {
+        let mut progress = false;
+        for (idx, (dest_mod, lookup_mod, imp)) in imports.iter().enumerate() {
+            if resolved_flags[idx] {
+                continue;
+            }
+            let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
+            let Some(mut target_idx) = ctx.lookup_module_path(*lookup_mod, &target_segs) else {
+                continue;
+            };
+            if !imp.export_sets.is_empty()
+                && ctx.modules[target_idx].is_export_view
+                && ctx.modules[target_idx].exports.is_empty()
+                && let Some(src) = ctx.modules[target_idx].export_source_mod
+                && ctx.modules[src].path.last() == target_segs.last()
+            {
+                target_idx = src;
+            }
+            if target_idx == *dest_mod {
+                ctx.error(
+                    imp.span,
+                    format!("module '{}' cannot import itself", target_segs.join(".")),
+                );
+                resolved_flags[idx] = true;
+                progress = true;
+                continue;
+            }
+            let view_idx =
+                if !ctx.modules[target_idx].exports.is_empty() || !imp.export_sets.is_empty() {
+                    let set_names: Vec<String> =
+                        imp.export_sets.iter().map(|i| i.name.clone()).collect();
+                    build_export_view_for_module(ctx, target_idx, &set_names, imp.span)
+                } else {
+                    target_idx
+                };
+
+            let local_name = imp
+                .local_name
+                .as_ref()
+                .map(|i| i.name.clone())
+                .or_else(|| target_segs.last().cloned());
+            if let Some(alias) = local_name {
+                ctx.modules[*dest_mod]
+                    .alias_imports
+                    .insert(alias.clone(), view_idx);
+                ctx.modules[*dest_mod]
+                    .values
+                    .insert(alias, ValueDef::Module(view_idx));
+            }
+            if imp.opened {
+                ctx.modules[*dest_mod].opened_imports.push(view_idx);
+            }
+            if view_idx == target_idx {
+                let dec_dts = ctx.modules[target_idx].declared_datatypes.clone();
+                let rev_dts = ctx.modules[target_idx].revealed_datatypes.clone();
+                ctx.modules[*dest_mod].revealed_datatypes.extend(dec_dts);
+                ctx.modules[*dest_mod].revealed_datatypes.extend(rev_dts);
+            } else {
+                let rev_dts = ctx.modules[view_idx].revealed_datatypes.clone();
+                ctx.modules[*dest_mod].revealed_datatypes.extend(rev_dts);
+            }
+            resolved_targets.push(Some((*dest_mod, target_idx)));
+            resolved_flags[idx] = true;
+            progress = true;
+        }
+        // Rebuild any export views if opened imports in a module grew during this pass.
+        if progress {
+            refresh_cached_export_views(ctx);
+        } else {
+            break;
+        }
+    }
+
+    for (idx, (_, lookup_mod, imp)) in imports.iter().enumerate() {
+        if !resolved_flags[idx] {
+            let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
+            let missing_pos = find_first_missing_segment(ctx, *lookup_mod, &target_segs);
+            let seg = target_segs
+                .get(missing_pos.saturating_sub(1))
+                .cloned()
+                .unwrap_or_default();
+            ctx.error(
+                imp.span,
+                format!(
+                    "module {seg} does not exist (position {missing_pos} in path {})",
+                    target_segs.join(".")
+                ),
+            );
+        }
+    }
+
+    // Precompute default export views for submodules accessed directly without an explicit import.
+    let raw_mod_count = ctx.modules.len();
+    for m in 0..raw_mod_count {
+        if !ctx.modules[m].is_export_view && !ctx.modules[m].exports.is_empty() {
+            let def_v = build_export_view_for_module_opt(ctx, m, &[], None);
+            ctx.modules[m].default_export_view = Some(def_v);
+        }
+    }
+
+    // Check import cycles across modules via opened/qualified import graph.
+    check_import_cycles(ctx, &imports, &resolved_targets);
+    // Validate all explicit export declarations even if un-imported.
+    validate_all_exports(ctx, pending);
+}
+
+fn find_first_missing_segment(ctx: &ResolverCtx, mod_idx: usize, segs: &[String]) -> usize {
+    for len in 1..=segs.len() {
+        if let Some(prefix) = segs.get(..len)
+            && ctx.lookup_module_path(mod_idx, prefix).is_none()
+        {
+            return len;
+        }
+    }
+    segs.len().max(1)
+}
+
+fn check_import_cycles(
+    ctx: &mut ResolverCtx,
+    imports: &[(usize, usize, ImportDecl)],
+    _edges: &[Option<(usize, usize)>],
+) {
+    let mut adj: HashMap<usize, Vec<(usize, Span)>> = HashMap::new();
+    for (dest_mod, lookup_mod, imp) in imports {
+        let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
+        if let Some(target_idx) = ctx.lookup_module_path(*lookup_mod, &target_segs) {
+            adj.entry(*dest_mod)
+                .or_default()
+                .push((target_idx, imp.span));
+        }
+    }
+    let mut state: HashMap<usize, u8> = HashMap::new();
+    for &start in adj.keys() {
+        detect_import_cycle_dfs(ctx, start, &adj, &mut state);
+    }
+}
+
+fn detect_import_cycle_dfs(
+    ctx: &mut ResolverCtx,
+    node: usize,
+    adj: &HashMap<usize, Vec<(usize, Span)>>,
+    state: &mut HashMap<usize, u8>,
+) {
+    if state.get(&node).copied() == Some(2) {
+        return;
+    }
+    state.insert(node, 1);
+    if let Some(neighbors) = adj.get(&node) {
+        for &(next, sp) in neighbors {
+            if state.get(&next).copied() == Some(1) {
+                let name = ctx.modules[next].path.join(".");
+                ctx.error(sp, format!("module import cycle involving '{name}'"));
+            } else if !state.contains_key(&next) {
+                detect_import_cycle_dfs(ctx, next, adj, state);
+            }
+        }
+    }
+    state.insert(node, 2);
+}
+
+pub fn refresh_cached_export_views(ctx: &mut ResolverCtx) {
+    let mod_count = ctx.modules.len();
+    for mod_idx in 0..mod_count {
+        if ctx.modules[mod_idx].exports.is_empty() {
+            continue;
+        }
+        let cached: Vec<(Vec<String>, usize)> = ctx.modules[mod_idx]
+            .cached_export_views
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (sets, view_idx) in cached {
+            populate_export_view(ctx, mod_idx, view_idx, &sets, None);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn populate_export_member_sigs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    type FnSigsSnapshot = Vec<((usize, DefId), (Vec<Ty>, Ty))>;
+    let mut views: Vec<(usize, usize)> = Vec::new();
+    for (mod_idx, m) in ctx.modules.iter().enumerate() {
+        for &view_idx in m.cached_export_views.values() {
+            views.push((mod_idx, view_idx));
+        }
+    }
+    for (parent_mod, view_idx) in views {
+        let has_abstract = ctx.modules[view_idx]
+            .types
+            .values()
+            .any(|td| matches!(td, TypeDef::Opaque(_)))
+            || ctx.modules[view_idx]
+                .alias_imports
+                .values()
+                .chain(ctx.modules[view_idx].opened_imports.iter())
+                .any(|&sub_v| {
+                    ctx.modules.get(sub_v).is_some_and(|sm| {
+                        sm.types.values().any(|td| matches!(td, TypeDef::Opaque(_)))
+                    })
+                });
+        if !has_abstract {
+            continue;
+        }
+        let values: Vec<(String, ValueDef)> = ctx.modules[view_idx]
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let types: Vec<TypeDef> = ctx.modules[view_idx].types.values().cloned().collect();
+        let osubst = ctx.modules[view_idx].opaque_subst.clone();
+        for (_name, v) in values {
+            match v {
+                ValueDef::Function(fid) => {
+                    populate_export_fn_sig(ctx, pending, view_idx, fid, &osubst);
+                }
+                ValueDef::Method(mid) => {
+                    populate_export_method_sig(ctx, pending, view_idx, mid, &osubst);
+                }
+                ValueDef::Const(cid) => {
+                    populate_export_const_ty(ctx, pending, view_idx, cid, &osubst);
+                }
+                ValueDef::DatatypeCtor {
+                    datatype, ctor_idx, ..
+                } => {
+                    populate_export_ctor_ty(ctx, pending, view_idx, datatype, ctor_idx, &osubst);
+                }
+                ValueDef::Overloaded(cands) => {
+                    for c in cands {
+                        if let ValueDef::Function(fid) = c {
+                            populate_export_fn_sig(ctx, pending, view_idx, fid, &osubst);
+                        } else if let ValueDef::Method(mid) = c {
+                            populate_export_method_sig(ctx, pending, view_idx, mid, &osubst);
+                        } else if let ValueDef::DatatypeCtor {
+                            datatype, ctor_idx, ..
+                        } = c
+                        {
+                            populate_export_ctor_ty(
+                                ctx, pending, view_idx, datatype, ctor_idx, &osubst,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for td in types {
+            let (fn_ids, method_ids): (Vec<DefId>, Vec<DefId>) = match td {
+                TypeDef::Class { id, .. } => {
+                    ctx.class_decl(id).map_or((Vec::new(), Vec::new()), |c| {
+                        (c.functions.clone(), c.methods.clone())
+                    })
+                }
+                TypeDef::Trait { id, .. } => {
+                    ctx.trait_decl(id).map_or((Vec::new(), Vec::new()), |t| {
+                        (t.functions.clone(), t.methods.clone())
+                    })
+                }
+                TypeDef::Datatype(id) => ctx.datatype(id).map_or((Vec::new(), Vec::new()), |d| {
+                    (d.functions.clone(), d.methods.clone())
+                }),
+                _ => (Vec::new(), Vec::new()),
+            };
+            for fid in fn_ids {
+                populate_export_fn_sig(ctx, pending, view_idx, fid, &osubst);
+            }
+            for mid in method_ids {
+                populate_export_method_sig(ctx, pending, view_idx, mid, &osubst);
+            }
+        }
+        let _ = parent_mod;
+    }
+    let fn_sigs_snapshot: FnSigsSnapshot = ctx
+        .export_fn_sigs
+        .iter()
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    for mod_idx in 0..ctx.modules.len() {
+        if ctx.modules[mod_idx].is_export_view {
+            continue;
+        }
+        let imported_views: Vec<usize> = ctx.modules[mod_idx]
+            .opened_imports
+            .iter()
+            .chain(ctx.modules[mod_idx].alias_imports.values())
+            .copied()
+            .filter(|&v| ctx.modules.get(v).is_some_and(|m| m.is_export_view))
+            .collect();
+        for view_idx in imported_views {
+            for &((vm, fid), ref sig) in &fn_sigs_snapshot {
+                if vm == view_idx {
+                    ctx.export_fn_sigs
+                        .entry((mod_idx, fid))
+                        .or_insert_with(|| sig.clone());
+                }
+            }
+        }
+    }
+}
+
+fn populate_export_fn_sig(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    view_idx: usize,
+    fid: DefId,
+    osubst: &[(DefId, Ty)],
+) {
+    let Some(pf) = pending.functions.iter().find(|pf| pf.id == fid) else {
+        return;
+    };
+    let mut combined_tp = pf
+        .enclosing_datatype
+        .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+    combined_tp.extend(pf.type_param_map.clone());
+    let mut params = Vec::with_capacity(pf.decl.params.len());
+    for p in &pf.decl.params {
+        let mut ty = match &p.ty {
+            Some(t) => resolve_type_expr(ctx, view_idx, &combined_tp, t),
+            None => ctx.unifier.fresh_proxy(),
+        };
+        if !osubst.is_empty() {
+            ty = ty.substitute_opaques(osubst);
+        }
+        params.push(ty);
+    }
+    let mut ret_ty = match pf.decl.kind {
+        FunctionKind::Predicate
+        | FunctionKind::PredicateMethod
+        | FunctionKind::LeastPredicate
+        | FunctionKind::GreatestPredicate
+        | FunctionKind::TwostatePredicate => Ty::Bool,
+        _ => pf.decl.return_type.as_ref().map_or(Ty::Bool, |t| {
+            resolve_type_expr(ctx, view_idx, &combined_tp, t)
+        }),
+    };
+    if !osubst.is_empty() {
+        ret_ty = ret_ty.substitute_opaques(osubst);
+    }
+    ctx.export_fn_sigs.insert((view_idx, fid), (params, ret_ty));
+}
+
+fn populate_export_method_sig(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    view_idx: usize,
+    mid: DefId,
+    osubst: &[(DefId, Ty)],
+) {
+    let Some(pm) = pending.methods.iter().find(|pm| pm.id == mid) else {
+        return;
+    };
+    let mut combined_tp = pm
+        .enclosing_datatype
+        .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+    combined_tp.extend(pm.type_param_map.clone());
+    let mut params = Vec::with_capacity(pm.decl.params.len());
+    for p in &pm.decl.params {
+        let mut ty = match &p.ty {
+            Some(t) => resolve_type_expr(ctx, view_idx, &combined_tp, t),
+            None => ctx.unifier.fresh_proxy(),
+        };
+        if !osubst.is_empty() {
+            ty = ty.substitute_opaques(osubst);
+        }
+        params.push(ty);
+    }
+    let mut rets = Vec::with_capacity(pm.decl.returns.len());
+    for r in &pm.decl.returns {
+        let mut ty = match &r.ty {
+            Some(t) => resolve_type_expr(ctx, view_idx, &combined_tp, t),
+            None => ctx.unifier.fresh_proxy(),
+        };
+        if !osubst.is_empty() {
+            ty = ty.substitute_opaques(osubst);
+        }
+        rets.push(ty);
+    }
+    ctx.export_method_sigs
+        .insert((view_idx, mid), (params, rets));
+}
+
+fn populate_export_const_ty(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    view_idx: usize,
+    cid: DefId,
+    osubst: &[(DefId, Ty)],
+) {
+    let Some(pc) = pending.consts.iter().find(|pc| pc.id == cid) else {
+        return;
+    };
+    let owner_tp = pc
+        .enclosing_type
+        .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+    let Some(te) = &pc.decl.ty else {
+        return;
+    };
+    let mut ty = resolve_type_expr(ctx, view_idx, &owner_tp, te);
+    if !osubst.is_empty() {
+        ty = ty.substitute_opaques(osubst);
+    }
+    ctx.export_const_tys.insert((view_idx, cid), ty);
+}
+
+fn populate_export_ctor_ty(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    view_idx: usize,
+    datatype: DefId,
+    ctor_idx: usize,
+    osubst: &[(DefId, Ty)],
+) {
+    let Some(pd) = pending.datatypes.iter().find(|pd| pd.id == datatype) else {
+        return;
+    };
+    let Some(ctor) = pd.decl.ctors.get(ctor_idx) else {
+        return;
+    };
+    let mut tys = Vec::with_capacity(ctor.params.len());
+    for p in &ctor.params {
+        let mut ty = p.ty.as_ref().map_or(Ty::Error, |t| {
+            resolve_type_expr(ctx, view_idx, &pd.type_param_map, t)
+        });
+        if !osubst.is_empty() {
+            ty = ty.substitute_opaques(osubst);
+        }
+        tys.push(ty);
+    }
+    ctx.export_ctor_tys
+        .insert((view_idx, datatype, ctor_idx), tys);
+}
+
+fn build_export_view_for_module(
+    ctx: &mut ResolverCtx,
+    target_mod: usize,
+    requested_sets: &[String],
+    imp_span: Span,
+) -> usize {
+    build_export_view_for_module_opt(ctx, target_mod, requested_sets, Some(imp_span))
+}
+
+fn build_export_view_for_module_opt(
+    ctx: &mut ResolverCtx,
+    target_mod: usize,
+    requested_sets: &[String],
+    imp_span: Option<Span>,
+) -> usize {
+    if let Some(&cached) = ctx.modules[target_mod]
+        .cached_export_views
+        .get(requested_sets)
+    {
+        return cached;
+    }
+    let view_idx = ctx.modules.len();
+    let target_path = ctx.modules[target_mod].path.clone();
+    ctx.modules.push(crate::scope::ModuleScope {
+        path: target_path,
+        parent: ctx.modules[target_mod].parent,
+        is_export_view: true,
+        export_source_mod: Some(target_mod),
+        ..Default::default()
+    });
+    ctx.modules[target_mod]
+        .cached_export_views
+        .insert(requested_sets.to_vec(), view_idx);
+    populate_export_view(ctx, target_mod, view_idx, requested_sets, imp_span);
+    view_idx
+}
+
+#[allow(clippy::too_many_lines)]
+fn populate_export_view(
+    ctx: &mut ResolverCtx,
+    target_mod: usize,
+    view_idx: usize,
+    requested_sets: &[String],
+    imp_span: Option<Span>,
+) {
+    let exports = ctx.modules[target_mod].exports.clone();
+    let mod_short = ctx.modules[target_mod]
+        .path
+        .last()
+        .cloned()
+        .unwrap_or_default();
+
+    if exports.is_empty() && requested_sets.is_empty() {
+        return;
+    }
+
+    let mut active_indices = Vec::new();
+    if requested_sets.is_empty() {
+        for (i, exp) in exports.iter().enumerate() {
+            let is_default = exp.name.as_ref().is_none_or(|n| n.name == mod_short);
+            if is_default {
+                active_indices.push(i);
+            }
+        }
+        if active_indices.is_empty()
+            && !exports.is_empty()
+            && let Some(sp) = imp_span
+            && !ctx.included_files.contains(&sp.file)
+        {
+            ctx.error(
+                sp,
+                format!("no default export set declared in module: {mod_short}"),
+            );
+        }
+    } else {
+        for req in requested_sets {
+            let mut matched = false;
+            for (i, exp) in exports.iter().enumerate() {
+                if exp.name.as_ref().is_some_and(|n| n.name == *req) {
+                    active_indices.push(i);
+                    matched = true;
+                }
+            }
+            if !matched && let Some(sp) = imp_span {
+                ctx.error(
+                    sp,
+                    format!("module '{mod_short}' does not declare an export set '{req}'"),
+                );
+            }
+        }
+    }
+
+    // Expand `extends` transitively without looping.
+    let mut visited = HashSet::new();
+    let mut q = active_indices;
+    let mut expanded = Vec::new();
+    while let Some(idx) = q.pop() {
+        if !visited.insert(idx) {
+            continue;
+        }
+        expanded.push(idx);
+        for ext in &exports[idx].extends {
+            for (j, e) in exports.iter().enumerate() {
+                if e.name
+                    .as_ref()
+                    .map_or(ext.name == mod_short, |n| n.name == ext.name)
+                {
+                    q.push(j);
+                }
+            }
+        }
+    }
+
+    let mut view_types = HashMap::new();
+    let mut view_values = HashMap::new();
+    let mut view_revealed_dts = HashSet::new();
+    let target_types = ctx.modules[target_mod].types.clone();
+    let target_vals = ctx.modules[target_mod].values.clone();
+    let target_subs = ctx.modules[target_mod].submodules.clone();
+    let dts = ctx.program.datatypes.clone();
+
+    for idx in expanded {
+        let exp = &exports[idx];
+        for item in &exp.provides {
+            if item.all_members && item.path.is_empty() {
+                for (k, v) in &target_types {
+                    let td = match v {
+                        TypeDef::Datatype(id) => TypeDef::Datatype(*id),
+                        TypeDef::Opaque(id) | TypeDef::Subset(id) | TypeDef::Newtype { id, .. } => {
+                            TypeDef::Opaque(*id)
+                        }
+                        TypeDef::Class { id, name } => TypeDef::Class {
+                            id: *id,
+                            name: name.clone(),
+                        },
+                        TypeDef::Trait { id, .. } => TypeDef::Opaque(*id),
+                        TypeDef::Synonym { .. } => continue,
+                    };
+                    view_types.insert(k.clone(), td);
+                }
+                for (k, v) in &target_vals {
+                    if !matches!(v, ValueDef::DatatypeCtor { .. }) {
+                        view_values.insert(k.clone(), v.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(first) = item.path.first().map(|i| &i.name) {
+                if let Some(td) = target_types.get(first) {
+                    let hidden = match td {
+                        TypeDef::Synonym { id, .. } | TypeDef::Subset(id) => TypeDef::Opaque(*id),
+                        other => other.clone(),
+                    };
+                    view_types.insert(first.clone(), hidden);
+                    if item.all_members
+                        && let TypeDef::Datatype(dt_id) = td
+                        && let Some(dt) = dts.iter().find(|d| d.id == *dt_id)
+                    {
+                        view_revealed_dts.insert(*dt_id);
+                        for c in &dt.ctors {
+                            if let Some(cv) = target_vals.get(&c.name) {
+                                view_values.insert(c.name.clone(), cv.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(vd) = target_vals.get(first) {
+                    view_values.insert(first.clone(), vd.clone());
+                }
+            }
+        }
+        for item in &exp.reveals {
+            if item.all_members && item.path.is_empty() {
+                for (k, v) in &target_types {
+                    if let TypeDef::Datatype(dt_id) = v {
+                        view_revealed_dts.insert(*dt_id);
+                    }
+                    view_types.insert(k.clone(), v.clone());
+                }
+                for (k, v) in &target_vals {
+                    view_values.insert(k.clone(), v.clone());
+                }
+                continue;
+            }
+            if let Some(first) = item.path.first().map(|i| &i.name) {
+                if let Some(td) = target_types.get(first) {
+                    if let TypeDef::Datatype(dt_id) = td {
+                        view_revealed_dts.insert(*dt_id);
+                        if let Some(dt) = dts.iter().find(|d| d.id == *dt_id) {
+                            for c in &dt.ctors {
+                                if let Some(cv) = target_vals.get(&c.name) {
+                                    view_values.insert(c.name.clone(), cv.clone());
+                                }
+                            }
+                        }
+                    }
+                    view_types.insert(first.clone(), td.clone());
+                }
+                if let Some(vd) = target_vals.get(first) {
+                    view_values.insert(first.clone(), vd.clone());
+                }
+            }
+        }
+    }
+
+    let hidden_ids: HashSet<DefId> = view_types
+        .values()
+        .filter_map(|td| match td {
+            TypeDef::Opaque(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let target_opaque_subst: Vec<(DefId, Ty)> = ctx.modules[target_mod]
+        .opaque_subst
+        .iter()
+        .filter(|(oid, _)| !hidden_ids.contains(oid))
+        .cloned()
+        .collect();
+    let mut view_aliases = HashMap::new();
+    for (k, v) in &view_values {
+        if let ValueDef::Module(m_idx) = v {
+            view_aliases.insert(k.clone(), *m_idx);
+        }
+    }
+    if let Some(view) = ctx.modules.get_mut(view_idx) {
+        view.types = view_types;
+        view.values = view_values;
+        view.submodules = target_subs;
+        view.alias_imports = view_aliases;
+        view.revealed_datatypes = view_revealed_dts;
+        view.opaque_subst = target_opaque_subst;
+    }
+}
+
+fn collect_ast_type_names<'a>(te: &'a TypeExpr, skip_tps: &HashSet<&str>, out: &mut Vec<&'a str>) {
+    match te {
+        TypeExpr::Named { path, args, .. } => {
+            if path.len() == 1
+                && let Some(id) = path.first()
+                && !skip_tps.contains(id.name.as_str())
+            {
+                out.push(id.name.as_str());
+            }
+            for a in args {
+                collect_ast_type_names(a, skip_tps, out);
+            }
+        }
+        TypeExpr::Tuple { elems, .. } => {
+            for e in elems {
+                collect_ast_type_names(e, skip_tps, out);
+            }
+        }
+        TypeExpr::Arrow { params, ret, .. } => {
+            for p in params {
+                collect_ast_type_names(p, skip_tps, out);
+            }
+            collect_ast_type_names(ret, skip_tps, out);
+        }
+        TypeExpr::Primitive(..) | TypeExpr::Infer(_) => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_all_exports(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    let mut errors = Vec::new();
+    for (mod_idx, exp) in &pending.exports {
+        let mod_name = ctx.modules[*mod_idx]
+            .path
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        for ext in &exp.extends {
+            let exists = ctx.modules[*mod_idx].exports.iter().any(|e| {
+                e.name
+                    .as_ref()
+                    .map_or(ext.name == mod_name, |n| n.name == ext.name)
+            });
+            if !exists {
+                errors.push((
+                    ext.span,
+                    format!(
+                        "'{}' must be an export set of '{mod_name}' to be extended",
+                        ext.name
+                    ),
+                ));
+            }
+        }
+        for item in exp.provides.iter().chain(exp.reveals.iter()) {
+            if item.all_members && item.path.is_empty() {
+                continue;
+            }
+            let Some(first) = item.path.first().map(|i| &i.name) else {
+                continue;
+            };
+            let in_mod = ctx.modules[*mod_idx].types.contains_key(first)
+                || ctx.modules[*mod_idx].values.contains_key(first)
+                || ctx.modules[*mod_idx].submodules.contains_key(first)
+                || ctx.lookup_value_in_mod(*mod_idx, first).is_some()
+                || ctx
+                    .lookup_type_def(*mod_idx, std::slice::from_ref(first))
+                    .is_some();
+            if !in_mod {
+                errors.push((
+                    item.span,
+                    format!("'{first}' must be a member of '{mod_name}' to be exported"),
+                ));
+            }
+        }
+
+        if ctx.included_files.contains(&exp.span.file) {
+            continue;
+        }
+        // Check self-containedness: types defined in this module mentioned in signatures of exported decls.
+        let mod_exps = &ctx.modules[*mod_idx].exports;
+        let mut vis = HashSet::new();
+        let mut stack = vec![exp.clone()];
+        let mut exported_all = false;
+        let mut exported_names: HashSet<String> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            let key = cur
+                .name
+                .as_ref()
+                .map_or_else(String::new, |n| n.name.clone());
+            if !vis.insert(key) {
+                continue;
+            }
+            for item in cur.provides.iter().chain(cur.reveals.iter()) {
+                if item.all_members && item.path.is_empty() {
+                    exported_all = true;
+                } else if let Some(first) = item.path.first() {
+                    exported_names.insert(first.name.clone());
+                }
+            }
+            for ext in &cur.extends {
+                if let Some(found) = mod_exps.iter().find(|e| {
+                    e.name
+                        .as_ref()
+                        .map_or(ext.name == mod_name, |n| n.name == ext.name)
+                }) {
+                    stack.push(found.clone());
+                }
+            }
+        }
+        if exported_all {
+            continue;
+        }
+        let mod_types = &ctx.modules[*mod_idx].types;
+        for pf in &pending.functions {
+            if pf.mod_idx != *mod_idx || !exported_names.contains(&pf.decl.name.name) {
+                continue;
+            }
+            let skip: HashSet<&str> = pf
+                .decl
+                .type_params
+                .iter()
+                .map(|tp| tp.name.name.as_str())
+                .collect();
+            let mut refs = Vec::new();
+            for p in &pf.decl.params {
+                if let Some(t) = &p.ty {
+                    collect_ast_type_names(t, &skip, &mut refs);
+                }
+            }
+            if let Some(rt) = &pf.decl.return_type {
+                collect_ast_type_names(rt, &skip, &mut refs);
+            }
+            for tname in refs {
+                if mod_types.contains_key(tname) && !exported_names.contains(tname) {
+                    errors.push((
+                        pf.decl.span,
+                        format!(
+                            "type '{tname}' must be exported because it is mentioned in exported function '{}'",
+                            pf.decl.name.name
+                        ),
+                    ));
+                }
+            }
+        }
+        for pm in &pending.methods {
+            if pm.mod_idx != *mod_idx {
+                continue;
+            }
+            let Some(mname) = pm.decl.name.as_ref().map(|n| n.name.as_str()) else {
+                continue;
+            };
+            if !exported_names.contains(mname) {
+                continue;
+            }
+            let skip: HashSet<&str> = pm
+                .decl
+                .type_params
+                .iter()
+                .map(|tp| tp.name.name.as_str())
+                .collect();
+            let mut refs = Vec::new();
+            for p in pm.decl.params.iter().chain(pm.decl.returns.iter()) {
+                if let Some(t) = &p.ty {
+                    collect_ast_type_names(t, &skip, &mut refs);
+                }
+            }
+            for tname in refs {
+                if mod_types.contains_key(tname) && !exported_names.contains(tname) {
+                    errors.push((
+                        pm.decl.span,
+                        format!(
+                            "type '{tname}' must be exported because it is mentioned in exported method '{mname}'"
+                        ),
+                    ));
+                }
+            }
+        }
+        for pc in &pending.consts {
+            if pc.mod_idx != *mod_idx || !exported_names.contains(&pc.decl.name.name) {
+                continue;
+            }
+            if let Some(te) = &pc.decl.ty {
+                let mut refs = Vec::new();
+                collect_ast_type_names(te, &HashSet::new(), &mut refs);
+                for tname in refs {
+                    if mod_types.contains_key(tname) && !exported_names.contains(tname) {
+                        errors.push((
+                            pc.decl.span,
+                            format!(
+                                "type '{tname}' must be exported because it is mentioned in exported const '{}'",
+                                pc.decl.name.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (sp, msg) in errors {
+        ctx.error(sp, msg);
+    }
+}
+
+fn sync_revealed_synonym_substs(ctx: &mut ResolverCtx) {
+    let mod_count = ctx.modules.len();
+    for m in 0..mod_count {
+        if ctx.modules[m].is_export_view {
+            continue;
+        }
+        let mut sources = vec![m];
+        sources.extend(ctx.modules[m].opened_imports.iter().copied());
+        sources.extend(ctx.modules[m].alias_imports.values().copied());
+        let mut substs = Vec::new();
+        for src in sources {
+            let Some(sm) = ctx.modules.get(src) else {
+                continue;
+            };
+            for td in sm.types.values() {
+                if let TypeDef::Synonym { id, params, rhs } = td
+                    && params.is_empty()
+                    && !matches!(rhs, Ty::Error)
+                {
+                    substs.push((*id, rhs.clone()));
+                }
+            }
+        }
+        let list = &mut ctx.modules[m].opaque_subst;
+        for (oid, ty) in substs {
+            if let Some(existing) = list.iter_mut().find(|(id, _)| *id == oid) {
+                existing.1 = ty;
+            } else {
+                list.push((oid, ty));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &PendingUnits) {
-    // Iterate to fixed point in case type synonyms/newtypes reference later declarations.
-    for _pass in 0..3 {
+    // Iterate to fixed point in case type synonyms/newtypes/subsets reference later declarations.
+    for pass in 0..4 {
+        if pass == 3 {
+            ctx.report_unresolved_types = true;
+        }
         for pt in &pending.types {
             if let Some(TypeSynonymRhs::Synonym(rhs_te)) = &pt.decl.rhs {
                 let (tp_hirs, tp_map) = build_type_params(ctx, &pt.decl.type_params);
                 let rhs = resolve_type_expr(ctx, pt.mod_idx, &tp_map, rhs_te);
-                let param_ids = tp_hirs.into_iter().map(|t| t.id).collect();
+                ctx.synonym_tps.insert(pt.id, tp_hirs.clone());
                 ctx.modules[pt.mod_idx].types.insert(
                     pt.decl.name.name.clone(),
-                    TypeDef::Synonym { param_ids, rhs },
+                    TypeDef::Synonym {
+                        id: pt.id,
+                        params: tp_hirs,
+                        rhs,
+                    },
                 );
             }
         }
         for pn in &pending.newtypes {
-            let base = pn.decl.base.as_ref().map_or(Ty::Int, |b| {
-                resolve_type_expr(ctx, pn.mod_idx, &HashMap::new(), b)
-            });
+            let base = if let Some(b) = &pn.decl.base {
+                resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, b)
+            } else if let Some(nh) = ctx.newtype(pn.id) {
+                nh.base.clone()
+            } else {
+                ctx.unifier.fresh_proxy()
+            };
+            let base = match base {
+                Ty::Newtype { base: inner, .. } => *inner,
+                other => other,
+            };
             ctx.modules[pn.mod_idx].types.insert(
                 pn.decl.name.name.clone(),
                 TypeDef::Newtype {
                     id: pn.id,
                     name: pn.decl.name.name.clone(),
-                    base,
+                    base: base.clone(),
                 },
             );
+            if let Some(nh) = ctx.program.newtypes.iter_mut().find(|n| n.id == pn.id) {
+                nh.base = base;
+            }
         }
+        for ps in &pending.subsets {
+            if let Some(TypeSynonymRhs::Subset {
+                base: Some(base), ..
+            }) = &ps.decl.rhs
+            {
+                let base_ty = resolve_type_expr(ctx, ps.mod_idx, &ps.type_param_map, base);
+                if let Some(sub) = ctx.program.subsets.iter_mut().find(|s| s.id == ps.id) {
+                    sub.base = base_ty.clone();
+                    sub.binder.ty = base_ty;
+                }
+            }
+        }
+        sync_revealed_synonym_substs(ctx);
+        refresh_cached_export_views(ctx);
+    }
+
+    // Re-sync refined modules: re-resolve inherited type synonyms using child imports and record opaque substitutions.
+    let child_own_type_names: HashSet<(usize, String)> = pending
+        .types
+        .iter()
+        .map(|pt| (pt.mod_idx, pt.decl.name.name.clone()))
+        .chain(
+            pending
+                .subsets
+                .iter()
+                .map(|ps| (ps.mod_idx, ps.decl.name.name.clone())),
+        )
+        .chain(
+            pending
+                .newtypes
+                .iter()
+                .map(|pn| (pn.mod_idx, pn.decl.name.name.clone())),
+        )
+        .chain(
+            pending
+                .datatypes
+                .iter()
+                .map(|pd| (pd.mod_idx, pd.decl.name.name.clone())),
+        )
+        .chain(
+            pending
+                .opaques
+                .iter()
+                .map(|po| (po.mod_idx, po.decl.name.name.clone())),
+        )
+        .chain(
+            pending
+                .classes
+                .iter()
+                .map(|pc| (pc.mod_idx, pc.decl.name.name.clone())),
+        )
+        .chain(
+            pending
+                .traits
+                .iter()
+                .map(|pt| (pt.mod_idx, pt.decl.name.name.clone())),
+        )
+        .collect();
+    for _rpass in 0..3 {
+        for &(child_mod, parent_mod) in &pending.resolved_refinements {
+            for po in &pending.opaques {
+                if po.mod_idx == parent_mod
+                    && let Some(concrete_td) = ctx.modules[child_mod]
+                        .types
+                        .get(&po.decl.name.name)
+                        .cloned()
+                {
+                    let concrete_ty = match &concrete_td {
+                        TypeDef::Opaque(oid) if *oid == po.id => None,
+                        TypeDef::Synonym { rhs, .. } => Some(rhs.clone()),
+                        TypeDef::Subset(sid) => ctx.subset(*sid).map(|s| Ty::Subset {
+                            id: s.id,
+                            name: s.name.clone(),
+                            base: Box::new(s.base.clone()),
+                            args: Vec::new(),
+                        }),
+                        TypeDef::Newtype { id, name, base } => Some(Ty::Newtype {
+                            id: *id,
+                            name: name.clone(),
+                            base: Box::new(base.clone()),
+                        }),
+                        TypeDef::Datatype(did) => ctx.datatype(*did).map(|d| Ty::Datatype {
+                            id: d.id,
+                            name: d.name.clone(),
+                            args: Vec::new(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(ty) = concrete_ty {
+                        let list = &mut ctx.modules[child_mod].opaque_subst;
+                        if !list.iter().any(|(id, _)| *id == po.id) {
+                            list.push((po.id, ty));
+                        }
+                    }
+                }
+            }
+            for pt in &pending.types {
+                if pt.mod_idx == parent_mod
+                    && !child_own_type_names.contains(&(child_mod, pt.decl.name.name.clone()))
+                    && let Some(TypeSynonymRhs::Synonym(rhs_te)) = &pt.decl.rhs
+                {
+                    let (tp_hirs, tp_map) = build_type_params(ctx, &pt.decl.type_params);
+                    let mut rhs = resolve_type_expr(ctx, child_mod, &tp_map, rhs_te);
+                    let subst = ctx.modules[child_mod].opaque_subst.clone();
+                    rhs = rhs.substitute_opaques(&subst);
+                    ctx.modules[child_mod].types.insert(
+                        pt.decl.name.name.clone(),
+                        TypeDef::Synonym {
+                            id: pt.id,
+                            params: tp_hirs,
+                            rhs,
+                        },
+                    );
+                }
+            }
+            let parent_types = ctx.modules[parent_mod].types.clone();
+            for (k, v) in parent_types {
+                if !child_own_type_names.contains(&(child_mod, k.clone())) {
+                    match v {
+                        TypeDef::Synonym { .. } => {}
+                        other => {
+                            ctx.modules[child_mod].types.insert(k, other);
+                        }
+                    }
+                }
+            }
+            let parent_subst = ctx.modules[parent_mod].opaque_subst.clone();
+            for (oid, ty) in parent_subst {
+                let list = &mut ctx.modules[child_mod].opaque_subst;
+                if !list.iter().any(|(id, _)| *id == oid) {
+                    list.push((oid, ty));
+                }
+            }
+        }
+        for &(child_mod, parent_mod) in &pending.resolved_refinements {
+            let mut inherited = Vec::new();
+            let mut alias_keys: Vec<(&String, &usize)> = ctx.modules[child_mod]
+                .alias_imports
+                .iter()
+                .filter(|(alias_name, _)| {
+                    ctx.modules[parent_mod]
+                        .alias_imports
+                        .contains_key(*alias_name)
+                })
+                .collect();
+            alias_keys.sort_by_key(|(a, _)| *a);
+            let sources: Vec<usize> = ctx.modules[child_mod]
+                .opened_imports
+                .iter()
+                .copied()
+                .chain(alias_keys.into_iter().map(|(_, &src)| src))
+                .collect();
+            for src in sources {
+                if let Some(m) = ctx.modules.get(src) {
+                    inherited.extend(m.opaque_subst.iter().cloned());
+                }
+            }
+            let list = &mut ctx.modules[child_mod].opaque_subst;
+            for (oid, ty) in inherited {
+                if !list.iter().any(|(id, _)| *id == oid) {
+                    list.push((oid, ty));
+                }
+            }
+        }
+        sync_revealed_synonym_substs(ctx);
+        refresh_cached_export_views(ctx);
     }
 
     for pd in &pending.datatypes {
+        let pd_subst = ctx.modules[pd.mod_idx].opaque_subst.clone();
         let mut resolved_ctors = Vec::with_capacity(pd.decl.ctors.len());
         for c in &pd.decl.ctors {
             let mut fields = Vec::with_capacity(c.params.len());
             for (p_idx, p) in c.params.iter().enumerate() {
-                let ty = p.ty.as_ref().map_or(Ty::Error, |t| {
+                let mut ty = p.ty.as_ref().map_or(Ty::Error, |t| {
                     resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, t)
                 });
+                if !pd_subst.is_empty() {
+                    ty = ty.substitute_opaques(&pd_subst);
+                }
                 let name = p
                     .name
                     .as_ref()
@@ -432,6 +3085,7 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                 fields.push(DatatypeFieldHir {
                     name,
                     ty,
+                    is_ghost: c.is_ghost || p.is_ghost,
                     span: p.span,
                 });
             }
@@ -441,55 +3095,112 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                 span: c.span,
             });
         }
+        let exts: Vec<Ty> = pd
+            .decl
+            .extends
+            .iter()
+            .map(|e| resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, e))
+            .collect();
         if let Some(dt) = ctx.program.datatypes.iter_mut().find(|d| d.id == pd.id) {
             dt.ctors = resolved_ctors;
+            dt.extends = exts;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_newtype(
     ctx: &mut ResolverCtx,
     nt: &NewtypeDecl,
     mod_idx: usize,
+    file_id: FileId,
+    is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
     let id = ctx.alloc_def();
+    let mod_path = ctx.modules[mod_idx].path.clone();
+    let boogie_name = make_type_boogie_name(&mod_path, &nt.name.name);
+    let init_base = ctx.unifier.fresh_proxy();
     ctx.modules[mod_idx].types.insert(
         nt.name.name.clone(),
         TypeDef::Newtype {
             id,
             name: nt.name.name.clone(),
-            base: Ty::Int,
+            base: init_base.clone(),
         },
     );
+    let binder = nt.constraint_binder.as_ref().map(|b| VarDeclHir {
+        id: ctx.alloc_local(),
+        name: b.name.clone(),
+        ty: init_base.clone(),
+        is_ghost: false,
+        span: b.span,
+    });
+    let (tp_hirs, tp_map) = build_type_params(ctx, &nt.type_params);
+    ctx.program.newtypes.push(NewtypeHir {
+        id,
+        module_path: mod_path,
+        name: nt.name.name.clone(),
+        boogie_name,
+        type_params: tp_hirs,
+        extends: Vec::new(),
+        base: init_base,
+        binder,
+        constraint: None,
+        consts: Vec::new(),
+        functions: Vec::new(),
+        methods: Vec::new(),
+        span: nt.span,
+    });
     pending.newtypes.push(PendingNewtype {
         id,
         mod_idx,
+        type_param_map: tp_map,
         decl: nt.clone(),
     });
+    register_top_decls(
+        ctx,
+        &nt.members,
+        mod_idx,
+        Some(id),
+        file_id,
+        is_included,
+        opts,
+        pending,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_const(
     ctx: &mut ResolverCtx,
     c: &ConstDecl,
     mod_idx: usize,
+    enclosing_type: Option<DefId>,
     file_id: FileId,
     is_included: bool,
     pending: &mut PendingUnits,
 ) {
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
-    let boogie_name = make_boogie_name(&mod_path, None, &c.name.name);
+    let owner_name = enclosing_type.and_then(|eid| enclosing_type_name(ctx, eid));
+    let boogie_name = make_boogie_name(&mod_path, owner_name.as_deref(), &c.name.name);
     let ty = match &c.ty {
         Some(te) => resolve_type_expr(ctx, mod_idx, &HashMap::new(), te),
         None => ctx.unifier.fresh_proxy(),
     };
-    ctx.modules[mod_idx].insert_value(c.name.name.clone(), ValueDef::Const(id));
+    if let Some(owner) = enclosing_type {
+        push_const_to_owner(ctx, owner, id);
+    } else {
+        ctx.modules[mod_idx].insert_value(c.name.name.clone(), ValueDef::Const(id));
+    }
     ctx.program.consts.push(ConstHir {
         id,
         module_path: mod_path,
         name: c.name.name.clone(),
         boogie_name,
+        enclosing_type,
+        is_static: c.is_static || enclosing_type.is_none(),
         ty,
         is_opaque: c.is_opaque || has_attr(&c.attrs, "opaque"),
         is_axiom: has_attr(&c.attrs, "axiom"),
@@ -501,10 +3212,63 @@ fn register_const(
     pending.consts.push(PendingConst {
         id,
         mod_idx,
+        enclosing_type,
         decl: c.clone(),
     });
 }
 
+fn enclosing_type_name(ctx: &ResolverCtx, type_id: DefId) -> Option<String> {
+    ctx.datatype(type_id)
+        .map(|d| d.name.clone())
+        .or_else(|| ctx.class_decl(type_id).map(|c| c.name.clone()))
+        .or_else(|| ctx.trait_decl(type_id).map(|t| t.name.clone()))
+        .or_else(|| ctx.newtype(type_id).map(|n| n.name.clone()))
+        .or_else(|| ctx.opaque(type_id).map(|o| o.name.clone()))
+}
+
+fn push_const_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
+    if let Some(d) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
+        d.consts.push(id);
+    } else if let Some(c) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
+        c.consts.push(id);
+    } else if let Some(t) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
+        t.consts.push(id);
+    } else if let Some(n) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
+        n.consts.push(id);
+    } else if let Some(o) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
+        o.consts.push(id);
+    }
+}
+
+fn push_function_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
+    if let Some(d) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
+        d.functions.push(id);
+    } else if let Some(c) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
+        c.functions.push(id);
+    } else if let Some(t) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
+        t.functions.push(id);
+    } else if let Some(n) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
+        n.functions.push(id);
+    } else if let Some(o) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
+        o.functions.push(id);
+    }
+}
+
+fn push_method_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
+    if let Some(d) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
+        d.methods.push(id);
+    } else if let Some(c) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
+        c.methods.push(id);
+    } else if let Some(t) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
+        t.methods.push(id);
+    } else if let Some(n) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
+        n.methods.push(id);
+    } else if let Some(o) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
+        o.methods.push(id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn register_function(
     ctx: &mut ResolverCtx,
     f: &FunctionDecl,
@@ -512,13 +3276,36 @@ fn register_function(
     enclosing_datatype: Option<DefId>,
     file_id: FileId,
     is_included: bool,
+    _opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
+    check_incompatible_attrs(ctx, &f.attrs);
+    let is_pred = matches!(
+        f.kind,
+        FunctionKind::Predicate
+            | FunctionKind::PredicateMethod
+            | FunctionKind::LeastPredicate
+            | FunctionKind::GreatestPredicate
+            | FunctionKind::TwostatePredicate
+    );
+    let mut seen_params = HashSet::new();
+    for p in &f.params {
+        if p.is_older && !is_pred {
+            ctx.error(
+                p.span,
+                "only predicates and two-state predicates are allowed 'older' parameters",
+            );
+        }
+        if let Some(n) = &p.name
+            && !seen_params.insert(n.name.clone())
+        {
+            ctx.error(p.span, format!("Duplicate parameter name: {}", n.name));
+        }
+    }
+
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
-    let owner_name = enclosing_datatype
-        .and_then(|dt_id| ctx.datatype(dt_id))
-        .map(|d| d.name.clone());
+    let owner_name = enclosing_datatype.and_then(|dt_id| enclosing_type_name(ctx, dt_id));
     let boogie_name = make_boogie_name(&mod_path, owner_name.as_deref(), &f.name.name);
     let full_name = owner_name.as_ref().map_or_else(
         || {
@@ -531,12 +3318,10 @@ fn register_function(
         |o| format!("{o}.{}", f.name.name),
     );
     let (tp_hirs, tp_map) = build_type_params(ctx, &f.type_params);
-    if enclosing_datatype.is_none() {
+    if let Some(dt_id) = enclosing_datatype {
+        push_function_to_owner(ctx, dt_id, id);
+    } else {
         ctx.modules[mod_idx].insert_value(f.name.name.clone(), ValueDef::Function(id));
-    } else if let Some(dt_id) = enclosing_datatype
-        && let Some(dt) = ctx.program.datatypes.iter_mut().find(|d| d.id == dt_id)
-    {
-        dt.functions.push(id);
     }
 
     let fuel = extract_fuel_attr(&f.attrs);
@@ -551,6 +3336,7 @@ fn register_function(
         full_name,
         boogie_name,
         enclosing_datatype,
+        is_static: f.is_static || enclosing_datatype.is_none(),
         kind: f.kind,
         is_opaque,
         is_axiom,
@@ -565,6 +3351,7 @@ fn register_function(
         return_ty: Ty::Bool,
         requires: Vec::new(),
         ensures: Vec::new(),
+        reads: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
@@ -582,6 +3369,7 @@ fn register_function(
     });
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn register_method(
     ctx: &mut ResolverCtx,
     m: &MethodDecl,
@@ -589,17 +3377,54 @@ fn register_method(
     enclosing_datatype: Option<DefId>,
     file_id: FileId,
     is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
+    check_incompatible_attrs(ctx, &m.attrs);
+    let is_lemma = matches!(
+        m.kind,
+        MethodKind::Lemma
+            | MethodKind::LeastLemma
+            | MethodKind::GreatestLemma
+            | MethodKind::TwostateLemma
+    );
+    if (is_lemma || m.is_ghost) && has_attr(&m.attrs, "print") {
+        ctx.error(m.span, ":print attribute is not allowed on ghost methods");
+    }
+    for sp in &m.specs {
+        if let bayleaf_syntax::SpecClause::Reads { span, .. } = sp {
+            if is_lemma {
+                ctx.error(*span, "lemmas are not allowed to have reads clauses");
+            } else if !opts.reads_clauses_on_methods && !is_included {
+                ctx.error(
+                    *span,
+                    "reads clauses on methods are forbidden without the command-line flag `--reads-clauses-on-methods`",
+                );
+            }
+        }
+    }
+    let mut seen_params = HashSet::new();
+    for p in m.params.iter().chain(m.returns.iter()) {
+        if p.is_older {
+            ctx.error(
+                p.span,
+                "only predicates and two-state predicates are allowed 'older' parameters",
+            );
+        }
+        if let Some(n) = &p.name
+            && !seen_params.insert(n.name.clone())
+        {
+            ctx.error(p.span, format!("Duplicate parameter name: {}", n.name));
+        }
+    }
+
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
     let mname = m
         .name
         .as_ref()
         .map_or_else(|| "constructor".to_owned(), |n| n.name.clone());
-    let owner_name = enclosing_datatype
-        .and_then(|dt_id| ctx.datatype(dt_id))
-        .map(|d| d.name.clone());
+    let owner_name = enclosing_datatype.and_then(|dt_id| enclosing_type_name(ctx, dt_id));
     let boogie_name = make_boogie_name(&mod_path, owner_name.as_deref(), &mname);
     let full_name = owner_name.as_ref().map_or_else(
         || {
@@ -612,12 +3437,10 @@ fn register_method(
         |o| format!("{o}.{mname}"),
     );
     let (tp_hirs, tp_map) = build_type_params(ctx, &m.type_params);
-    if enclosing_datatype.is_none() {
+    if let Some(dt_id) = enclosing_datatype {
+        push_method_to_owner(ctx, dt_id, id);
+    } else {
         ctx.modules[mod_idx].insert_value(mname.clone(), ValueDef::Method(id));
-    } else if let Some(dt_id) = enclosing_datatype
-        && let Some(dt) = ctx.program.datatypes.iter_mut().find(|d| d.id == dt_id)
-    {
-        dt.methods.push(id);
     }
 
     let is_opaque = m.is_opaque || has_attr(&m.attrs, "opaque");
@@ -632,6 +3455,7 @@ fn register_method(
         full_name,
         boogie_name,
         enclosing_datatype,
+        is_static: m.is_static || enclosing_datatype.is_none(),
         kind: m.kind,
         is_opaque,
         is_axiom,
@@ -662,13 +3486,290 @@ fn register_method(
     });
 }
 
+fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option<VarDeclHir> {
+    let ty = if let Some(dt) = ctx.datatype(type_id) {
+        let args = dt
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        Ty::Datatype {
+            id: type_id,
+            name: dt.name.clone(),
+            args,
+        }
+    } else if let Some(cl) = ctx.class_decl(type_id) {
+        let args = cl
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        Ty::Class {
+            id: type_id,
+            name: cl.name.clone(),
+            args,
+            nullable: false,
+        }
+    } else if let Some(tr) = ctx.trait_decl(type_id) {
+        let args = tr
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        Ty::Trait {
+            id: type_id,
+            name: tr.name.clone(),
+            args,
+            nullable: false,
+        }
+    } else if let Some(nt) = ctx.newtype(type_id) {
+        Ty::Newtype {
+            id: type_id,
+            name: nt.name.clone(),
+            base: Box::new(nt.base.clone()),
+        }
+    } else {
+        let op = ctx.opaque(type_id)?;
+        let args = op
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        Ty::Opaque {
+            id: type_id,
+            name: op.name.clone(),
+            args,
+        }
+    };
+    Some(VarDeclHir {
+        id: ctx.alloc_local(),
+        name: "this".to_owned(),
+        ty,
+        is_ghost: false,
+        span,
+    })
+}
+
+fn type_param_map_for_owner(pending: &PendingUnits, owner: DefId) -> HashMap<String, u32> {
+    if let Some(d) = pending.datatypes.iter().find(|d| d.id == owner) {
+        return d.type_param_map.clone();
+    }
+    if let Some(c) = pending.classes.iter().find(|c| c.id == owner) {
+        return c.type_param_map.clone();
+    }
+    if let Some(t) = pending.traits.iter().find(|t| t.id == owner) {
+        return t.type_param_map.clone();
+    }
+    if let Some(o) = pending.opaques.iter().find(|o| o.id == owner) {
+        return o.type_param_map.clone();
+    }
+    HashMap::new()
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    for pc in &pending.classes {
+        let exts: Vec<Ty> = pc
+            .decl
+            .extends
+            .iter()
+            .map(|e| resolve_type_expr(ctx, pc.mod_idx, &pc.type_param_map, e))
+            .collect();
+        let mut fields = Vec::new();
+        for (fld, _, _) in &pc.fields {
+            for (name, ty_opt) in &fld.names {
+                let ty = match ty_opt {
+                    Some(t) => resolve_type_expr(ctx, pc.mod_idx, &pc.type_param_map, t),
+                    None => ctx.unifier.fresh_proxy(),
+                };
+                fields.push(FieldHir {
+                    name: name.name.clone(),
+                    ty,
+                    is_ghost: fld.is_ghost,
+                    span: name.span,
+                });
+            }
+        }
+        if has_attr(&pc.decl.attrs, "autocontracts") && !fields.iter().any(|f| f.name == "Repr") {
+            fields.push(FieldHir {
+                name: "Repr".to_owned(),
+                ty: Ty::Set(Box::new(Ty::Object { nullable: true })),
+                is_ghost: true,
+                span: pc.decl.span,
+            });
+        }
+        if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == pc.id) {
+            ch.extends = exts;
+            ch.fields = fields;
+        }
+        register_type_param_bounds(ctx, pc.mod_idx, &pc.type_param_map, &pc.decl.type_params);
+    }
+
+    for pd in &pending.datatypes {
+        register_type_param_bounds(ctx, pd.mod_idx, &pd.type_param_map, &pd.decl.type_params);
+    }
+
+    for pt in &pending.traits {
+        let exts: Vec<Ty> = pt
+            .decl
+            .extends
+            .iter()
+            .map(|e| resolve_type_expr(ctx, pt.mod_idx, &pt.type_param_map, e))
+            .collect();
+        let mut fields = Vec::new();
+        for (fld, _, _) in &pt.fields {
+            for (name, ty_opt) in &fld.names {
+                let ty = match ty_opt {
+                    Some(t) => resolve_type_expr(ctx, pt.mod_idx, &pt.type_param_map, t),
+                    None => ctx.unifier.fresh_proxy(),
+                };
+                fields.push(FieldHir {
+                    name: name.name.clone(),
+                    ty,
+                    is_ghost: fld.is_ghost,
+                    span: name.span,
+                });
+            }
+        }
+        if has_attr(&pt.decl.attrs, "autocontracts") && !fields.iter().any(|f| f.name == "Repr") {
+            fields.push(FieldHir {
+                name: "Repr".to_owned(),
+                ty: Ty::Set(Box::new(Ty::Object { nullable: true })),
+                is_ghost: true,
+                span: pt.decl.span,
+            });
+        }
+        if let Some(th) = ctx.program.traits.iter_mut().find(|t| t.id == pt.id) {
+            th.extends = exts;
+            th.fields = fields;
+        }
+    }
+
+    for pn in &pending.newtypes {
+        let exts: Vec<Ty> = pn
+            .decl
+            .extends
+            .iter()
+            .map(|e| resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, e))
+            .collect();
+        let base_ty = match &pn.decl.base {
+            Some(b) => resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, b),
+            None => {
+                if let Some(nh) = ctx.newtype(pn.id) {
+                    nh.base.clone()
+                } else {
+                    ctx.unifier.fresh_proxy()
+                }
+            }
+        };
+        if let Some(nh) = ctx.program.newtypes.iter_mut().find(|n| n.id == pn.id) {
+            nh.extends = exts;
+            nh.base = base_ty.clone();
+            if let Some(ref mut b) = nh.binder {
+                b.ty = base_ty;
+            }
+        }
+    }
+
+    for po in &pending.opaques {
+        let exts: Vec<Ty> = po
+            .decl
+            .extends
+            .iter()
+            .map(|e| resolve_type_expr(ctx, po.mod_idx, &po.type_param_map, e))
+            .collect();
+        if let Some(oh) = ctx.program.opaques.iter_mut().find(|o| o.id == po.id) {
+            oh.extends = exts;
+        }
+    }
+
+    for it in &pending.iterators {
+        let mut fields = Vec::new();
+        for p in &it.decl.params {
+            if let Some(n) = &p.name {
+                let ty = match &p.ty {
+                    Some(t) => resolve_type_expr(ctx, it.mod_idx, &it.type_param_map, t),
+                    None => ctx.unifier.fresh_proxy(),
+                };
+                fields.push(FieldHir {
+                    name: n.name.clone(),
+                    ty: ty.clone(),
+                    is_ghost: p.is_ghost,
+                    span: n.span,
+                });
+                let hist_name = format!("{}s", n.name);
+                if !fields.iter().any(|f| f.name == hist_name) {
+                    fields.push(FieldHir {
+                        name: hist_name,
+                        ty: Ty::Seq(Box::new(ty)),
+                        is_ghost: true,
+                        span: n.span,
+                    });
+                }
+            }
+        }
+        for y in &it.decl.yields {
+            if let Some(n) = &y.name {
+                let ty = match &y.ty {
+                    Some(t) => resolve_type_expr(ctx, it.mod_idx, &it.type_param_map, t),
+                    None => ctx.unifier.fresh_proxy(),
+                };
+                fields.push(FieldHir {
+                    name: n.name.clone(),
+                    ty: ty.clone(),
+                    is_ghost: y.is_ghost,
+                    span: n.span,
+                });
+                let hist_name = format!("{}s", n.name);
+                if !fields.iter().any(|f| f.name == hist_name) {
+                    fields.push(FieldHir {
+                        name: hist_name,
+                        ty: Ty::Seq(Box::new(ty.clone())),
+                        is_ghost: true,
+                        span: n.span,
+                    });
+                }
+                if !fields.iter().any(|f| f.name == "ys") {
+                    fields.push(FieldHir {
+                        name: "ys".to_owned(),
+                        ty: Ty::Seq(Box::new(ty)),
+                        is_ghost: true,
+                        span: n.span,
+                    });
+                }
+            }
+        }
+        for sys in ["_reads", "_modifies", "_new"] {
+            fields.push(FieldHir {
+                name: sys.to_owned(),
+                ty: Ty::Set(Box::new(Ty::Object { nullable: true })),
+                is_ghost: true,
+                span: it.decl.span,
+            });
+        }
+        if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
+            ch.fields = fields;
+        }
+    }
+
     for ps in &pending.subsets {
         if let Some(TypeSynonymRhs::Subset { binder, base, .. }) = &ps.decl.rhs {
-            let base_ty = base.as_ref().map_or(Ty::Int, |b| {
-                resolve_type_expr(ctx, ps.mod_idx, &ps.type_param_map, b)
-            });
+            let base_ty = match base {
+                Some(b) => resolve_type_expr(ctx, ps.mod_idx, &ps.type_param_map, b),
+                None => ctx.unifier.fresh_proxy(),
+            };
             if let Some(sub) = ctx.program.subsets.iter_mut().find(|s| s.id == ps.id) {
                 sub.base = base_ty.clone();
                 sub.binder.ty = base_ty;
@@ -678,8 +3779,11 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
 
     for pc in &pending.consts {
+        let owner_tp = pc
+            .enclosing_type
+            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
         let ty = match &pc.decl.ty {
-            Some(te) => resolve_type_expr(ctx, pc.mod_idx, &HashMap::new(), te),
+            Some(te) => resolve_type_expr(ctx, pc.mod_idx, &owner_tp, te),
             None => ctx.unifier.fresh_proxy(),
         };
         if let Some(c) = ctx.program.consts.iter_mut().find(|c| c.id == pc.id) {
@@ -688,11 +3792,23 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
 
     for pf in &pending.functions {
+        let mut combined_tp = pf
+            .enclosing_datatype
+            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+        combined_tp.extend(pf.type_param_map.clone());
+        let allow_implicit = pf.decl.type_params.is_empty();
+        let mut extra_tps: Vec<TypeParamHir> = Vec::new();
         let mut params = Vec::with_capacity(pf.decl.params.len());
         for p in &pf.decl.params {
             let id = ctx.alloc_local();
             let ty = match &p.ty {
-                Some(t) => resolve_type_expr(ctx, pf.mod_idx, &pf.type_param_map, t),
+                Some(t) => resolve_type_expr_impl(
+                    ctx,
+                    pf.mod_idx,
+                    &mut combined_tp,
+                    allow_implicit.then_some(&mut extra_tps),
+                    t,
+                ),
                 None => ctx.unifier.fresh_proxy(),
             };
             let name = p
@@ -708,13 +3824,19 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             });
         }
         let return_ty = match pf.decl.kind {
-            bayleaf_syntax::FunctionKind::Predicate
-            | bayleaf_syntax::FunctionKind::PredicateMethod
-            | bayleaf_syntax::FunctionKind::LeastPredicate
-            | bayleaf_syntax::FunctionKind::GreatestPredicate
-            | bayleaf_syntax::FunctionKind::TwostatePredicate => Ty::Bool,
+            FunctionKind::Predicate
+            | FunctionKind::PredicateMethod
+            | FunctionKind::LeastPredicate
+            | FunctionKind::GreatestPredicate
+            | FunctionKind::TwostatePredicate => Ty::Bool,
             _ => pf.decl.return_type.as_ref().map_or(Ty::Bool, |t| {
-                resolve_type_expr(ctx, pf.mod_idx, &pf.type_param_map, t)
+                resolve_type_expr_impl(
+                    ctx,
+                    pf.mod_idx,
+                    &mut combined_tp,
+                    allow_implicit.then_some(&mut extra_tps),
+                    t,
+                )
             }),
         };
         let return_var = pf.decl.return_name.as_ref().map(|rn| VarDeclHir {
@@ -724,29 +3846,16 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             is_ghost: false,
             span: rn.span,
         });
-        let this_param = pf.enclosing_datatype.and_then(|dt_id| {
-            let dt = ctx.datatype(dt_id)?.clone();
-            let args = dt
-                .type_params
-                .iter()
-                .map(|tp| Ty::TypeParam {
-                    id: tp.id,
-                    name: tp.name.clone(),
-                })
-                .collect();
-            Some(VarDeclHir {
-                id: ctx.alloc_local(),
-                name: "this".to_owned(),
-                ty: Ty::Datatype {
-                    id: dt_id,
-                    name: dt.name,
-                    args,
-                },
-                is_ghost: false,
-                span: pf.decl.span,
-            })
-        });
+        let this_param = if pf.decl.is_static {
+            None
+        } else {
+            pf.enclosing_datatype
+                .and_then(|eid| build_this_param(ctx, eid, pf.decl.span))
+        };
         if let Some(f) = ctx.function_mut(pf.id) {
+            if !extra_tps.is_empty() {
+                f.type_params.extend(extra_tps);
+            }
             f.params = params;
             f.return_ty = return_ty;
             f.return_var = return_var;
@@ -755,11 +3864,23 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
 
     for pm in &pending.methods {
+        let mut combined_tp = pm
+            .enclosing_datatype
+            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+        combined_tp.extend(pm.type_param_map.clone());
+        let allow_implicit = pm.decl.type_params.is_empty();
+        let mut extra_tps: Vec<TypeParamHir> = Vec::new();
         let mut params = Vec::with_capacity(pm.decl.params.len());
         for p in &pm.decl.params {
             let id = ctx.alloc_local();
             let ty = match &p.ty {
-                Some(t) => resolve_type_expr(ctx, pm.mod_idx, &pm.type_param_map, t),
+                Some(t) => resolve_type_expr_impl(
+                    ctx,
+                    pm.mod_idx,
+                    &mut combined_tp,
+                    allow_implicit.then_some(&mut extra_tps),
+                    t,
+                ),
                 None => ctx.unifier.fresh_proxy(),
             };
             let name = p
@@ -778,7 +3899,13 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         for r in &pm.decl.returns {
             let id = ctx.alloc_local();
             let ty = match &r.ty {
-                Some(t) => resolve_type_expr(ctx, pm.mod_idx, &pm.type_param_map, t),
+                Some(t) => resolve_type_expr_impl(
+                    ctx,
+                    pm.mod_idx,
+                    &mut combined_tp,
+                    allow_implicit.then_some(&mut extra_tps),
+                    t,
+                ),
                 None => ctx.unifier.fresh_proxy(),
             };
             let name = r
@@ -793,47 +3920,251 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 span: r.span,
             });
         }
-        let this_param = pm.enclosing_datatype.and_then(|dt_id| {
-            let dt = ctx.datatype(dt_id)?.clone();
-            let args = dt
-                .type_params
-                .iter()
-                .map(|tp| Ty::TypeParam {
-                    id: tp.id,
-                    name: tp.name.clone(),
-                })
-                .collect();
-            Some(VarDeclHir {
-                id: ctx.alloc_local(),
-                name: "this".to_owned(),
-                ty: Ty::Datatype {
-                    id: dt_id,
-                    name: dt.name,
-                    args,
-                },
-                is_ghost: false,
-                span: pm.decl.span,
-            })
-        });
+        let this_param = if pm.decl.is_static {
+            None
+        } else {
+            pm.enclosing_datatype
+                .and_then(|eid| build_this_param(ctx, eid, pm.decl.span))
+        };
         if let Some(m) = ctx.method_mut(pm.id) {
+            if !extra_tps.is_empty() {
+                m.type_params.extend(extra_tps);
+            }
             m.params = params;
             m.returns = returns;
             m.this_param = this_param;
         }
+        register_type_param_bounds(ctx, pm.mod_idx, &combined_tp, &pm.decl.type_params);
     }
-    let _ = MethodKind::Method;
+    for pf in &pending.functions {
+        let mut combined_tp = pf
+            .enclosing_datatype
+            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+        combined_tp.extend(pf.type_param_map.clone());
+        register_type_param_bounds(ctx, pf.mod_idx, &combined_tp, &pf.decl.type_params);
+    }
+    for pt in &pending.traits {
+        register_type_param_bounds(ctx, pt.mod_idx, &pt.type_param_map, &pt.decl.type_params);
+    }
+    for po in &pending.opaques {
+        register_type_param_bounds(ctx, po.mod_idx, &po.type_param_map, &po.decl.type_params);
+    }
 }
 
-#[must_use]
+fn register_type_param_bounds(
+    ctx: &mut ResolverCtx,
+    mod_idx: usize,
+    tp_map: &HashMap<String, u32>,
+    params: &[TypeParam],
+) {
+    for tp in params {
+        if !tp.bounds.is_empty()
+            && let Some(&id) = tp_map.get(&tp.name.name)
+        {
+            let bounds: Vec<Ty> = tp
+                .bounds
+                .iter()
+                .map(|b| resolve_type_expr(ctx, mod_idx, tp_map, b))
+                .collect();
+            ctx.program.type_param_bounds.insert(id, bounds);
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
+pub fn check_extends_and_overrides(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    _opts: &DafnyOptions,
+) {
+    // 1. Trait inheritance cycle detection.
+    let trait_map: HashMap<DefId, Vec<DefId>> = ctx
+        .program
+        .traits
+        .iter()
+        .map(|t| {
+            let parents = t
+                .extends
+                .iter()
+                .filter_map(|ty| match ty {
+                    Ty::Trait { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            (t.id, parents)
+        })
+        .collect();
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    let traits_snapshot = ctx.program.traits.clone();
+    for tr in &traits_snapshot {
+        detect_trait_cycle(ctx, tr.id, tr.span, &trait_map, &mut visiting, &mut visited);
+    }
+
+    // 2. Check trait override signatures on classes.
+    let classes_snapshot = ctx.program.classes.clone();
+    for ch in &classes_snapshot {
+        for ext in &ch.extends {
+            if let Ty::Trait { id: tid, .. } = ext
+                && let Some(tr) = traits_snapshot.iter().find(|t| t.id == *tid)
+            {
+                for &tfn_id in &tr.functions {
+                    if let Some((tfn_name, tfn_plen)) = ctx
+                        .function(tfn_id)
+                        .map(|f| (f.name.clone(), f.params.len()))
+                    {
+                        for &cfn_id in &ch.functions {
+                            if let Some((cfn_name, cfn_plen, cfn_span)) = ctx
+                                .function(cfn_id)
+                                .map(|f| (f.name.clone(), f.params.len(), f.span))
+                                && cfn_name == tfn_name
+                                && cfn_plen != tfn_plen
+                            {
+                                ctx.error(
+                                    cfn_span,
+                                    format!(
+                                        "function '{cfn_name}' is declared with a different number of parameters ({cfn_plen} instead of {tfn_plen})"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Variance check on datatype / class / trait / synonym / opaque type parameters.
+    for pd in &pending.datatypes {
+        for tp in &pd.decl.type_params {
+            if matches!(tp.variance, TypeVariance::Covariant) {
+                for c in &pd.decl.ctors {
+                    for p in &c.params {
+                        if let Some(ty) = &p.ty
+                            && type_expr_uses_in_arrow_domain(ty, &tp.name.name)
+                        {
+                            ctx.error(
+                                tp.span,
+                                format!(
+                                    "formal type parameter '{}' is not used according to its variance specification",
+                                    tp.name.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = TypeCharacteristic::Equality;
+}
+
+fn detect_trait_cycle(
+    ctx: &mut ResolverCtx,
+    tid: DefId,
+    span: Span,
+    edges: &HashMap<DefId, Vec<DefId>>,
+    visiting: &mut HashSet<DefId>,
+    visited: &mut HashSet<DefId>,
+) {
+    if visited.contains(&tid) {
+        return;
+    }
+    if !visiting.insert(tid) {
+        ctx.error(span, "trait definitions contain a cycle");
+        return;
+    }
+    if let Some(parents) = edges.get(&tid) {
+        for &pid in parents {
+            detect_trait_cycle(ctx, pid, span, edges, visiting, visited);
+        }
+    }
+    visiting.remove(&tid);
+    visited.insert(tid);
+}
+
+fn type_expr_uses_in_arrow_domain(te: &TypeExpr, tp_name: &str) -> bool {
+    match te {
+        TypeExpr::Arrow { params, ret, .. } => {
+            params.iter().any(|p| type_expr_mentions(p, tp_name))
+                || type_expr_uses_in_arrow_domain(ret, tp_name)
+        }
+        TypeExpr::Tuple { elems, .. } => elems
+            .iter()
+            .any(|e| type_expr_uses_in_arrow_domain(e, tp_name)),
+        TypeExpr::Named { args, .. } => args
+            .iter()
+            .any(|a| type_expr_uses_in_arrow_domain(a, tp_name)),
+        _ => false,
+    }
+}
+
+fn type_expr_mentions(te: &TypeExpr, tp_name: &str) -> bool {
+    match te {
+        TypeExpr::Named { path, args, .. } => {
+            (path.len() == 1 && path[0].name == tp_name)
+                || args.iter().any(|a| type_expr_mentions(a, tp_name))
+        }
+        TypeExpr::Tuple { elems, .. } => elems.iter().any(|e| type_expr_mentions(e, tp_name)),
+        TypeExpr::Arrow { params, ret, .. } => {
+            params.iter().any(|p| type_expr_mentions(p, tp_name))
+                || type_expr_mentions(ret, tp_name)
+        }
+        _ => false,
+    }
+}
+
 pub fn resolve_type_expr<S: BuildHasher>(
-    ctx: &ResolverCtx,
+    ctx: &mut ResolverCtx,
     mod_idx: usize,
     type_params: &HashMap<String, u32, S>,
     te: &TypeExpr,
 ) -> Ty {
+    let mut tp_copy: HashMap<String, u32> =
+        type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, te)
+}
+
+fn fill_omitted_named_args(
+    ctx: &mut ResolverCtx,
+    expected_tps: &[TypeParamHir],
+    resolved_args: &mut Vec<Ty>,
+    type_params: &mut HashMap<String, u32>,
+    mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
+) {
+    for tp in expected_tps.iter().skip(resolved_args.len()) {
+        if let Some(&id) = type_params.get(&tp.name) {
+            resolved_args.push(Ty::TypeParam {
+                id,
+                name: tp.name.clone(),
+            });
+        } else if let Some(ref mut extra) = implicit_tps {
+            let id = ctx.alloc_type_param();
+            type_params.insert(tp.name.clone(), id);
+            extra.push(TypeParamHir {
+                id,
+                name: tp.name.clone(),
+            });
+            resolved_args.push(Ty::TypeParam {
+                id,
+                name: tp.name.clone(),
+            });
+        } else {
+            resolved_args.push(ctx.unifier.fresh_proxy());
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_type_expr_impl(
+    ctx: &mut ResolverCtx,
+    mod_idx: usize,
+    type_params: &mut HashMap<String, u32>,
+    mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
+    te: &TypeExpr,
+) -> Ty {
     match te {
-        TypeExpr::Primitive(name, _) => match name.as_str() {
+        TypeExpr::Primitive(name, span) => match name.as_str() {
             "bool" => Ty::Bool,
             "int" => Ty::Int,
             "nat" => Ty::Nat,
@@ -843,35 +4174,75 @@ pub fn resolve_type_expr<S: BuildHasher>(
             "ORDINAL" => Ty::Ordinal,
             "object" => Ty::Object { nullable: false },
             "object?" => Ty::Object { nullable: true },
-            other => parse_bv_type(other).unwrap_or(Ty::Error),
+            other => parse_bv_type(other).unwrap_or_else(|| {
+                if ctx.report_unresolved_types
+                    && *span != Span::dummy()
+                    && !ctx.included_files.contains(&span.file)
+                {
+                    ctx.error(
+                        *span,
+                        format!("Type or type parameter is not declared in this scope: {other}"),
+                    );
+                }
+                Ty::Error
+            }),
         },
-        TypeExpr::Tuple { elems, .. } => {
-            if elems.len() == 1 {
-                return resolve_type_expr(ctx, mod_idx, type_params, &elems[0]);
+        TypeExpr::Tuple {
+            elems, ghost_elems, ..
+        } => {
+            if elems.len() == 1 && !ghost_elems.first().copied().unwrap_or(false) {
+                return resolve_type_expr_impl(ctx, mod_idx, type_params, implicit_tps, &elems[0]);
             }
-            let resolved = elems
-                .iter()
-                .map(|e| resolve_type_expr(ctx, mod_idx, type_params, e))
-                .collect();
+            let mut resolved = Vec::with_capacity(elems.len());
+            for (idx, e) in elems.iter().enumerate() {
+                let r = resolve_type_expr_impl(
+                    ctx,
+                    mod_idx,
+                    type_params,
+                    implicit_tps.as_deref_mut(),
+                    e,
+                );
+                if ghost_elems.get(idx).copied().unwrap_or(false) {
+                    resolved.push(Ty::Ghost(Box::new(r)));
+                } else {
+                    resolved.push(r);
+                }
+            }
             Ty::Tuple(resolved)
         }
         TypeExpr::Arrow {
             kind, params, ret, ..
-        } => Ty::Arrow {
-            kind: *kind,
-            params: params
-                .iter()
-                .map(|p| resolve_type_expr(ctx, mod_idx, type_params, p))
-                .collect(),
-            ret: Box::new(resolve_type_expr(ctx, mod_idx, type_params, ret)),
-        },
-        TypeExpr::Infer(_) => Ty::Error,
-        TypeExpr::Named { path, args, .. } => {
+        } => {
+            let mut r_params = Vec::with_capacity(params.len());
+            for p in params {
+                r_params.push(resolve_type_expr_impl(
+                    ctx,
+                    mod_idx,
+                    type_params,
+                    implicit_tps.as_deref_mut(),
+                    p,
+                ));
+            }
+            let r_ret = resolve_type_expr_impl(ctx, mod_idx, type_params, implicit_tps, ret);
+            Ty::Arrow {
+                kind: *kind,
+                params: r_params,
+                ret: Box::new(r_ret),
+            }
+        }
+        TypeExpr::Infer(_) => ctx.unifier.fresh_proxy(),
+        TypeExpr::Named { path, args, span } => {
             let segs: Vec<String> = path.iter().map(|i| i.name.clone()).collect();
-            let resolved_args: Vec<Ty> = args
-                .iter()
-                .map(|a| resolve_type_expr(ctx, mod_idx, type_params, a))
-                .collect();
+            let mut resolved_args: Vec<Ty> = Vec::with_capacity(args.len());
+            for a in args {
+                resolved_args.push(resolve_type_expr_impl(
+                    ctx,
+                    mod_idx,
+                    type_params,
+                    implicit_tps.as_deref_mut(),
+                    a,
+                ));
+            }
             if segs.len() == 1 {
                 let first = segs[0].as_str();
                 if let Some(&tp_id) = type_params.get(first) {
@@ -892,54 +4263,105 @@ pub fn resolve_type_expr<S: BuildHasher>(
                     "object?" => return Ty::Object { nullable: true },
                     "seq" => {
                         return Ty::Seq(Box::new(
-                            resolved_args.into_iter().next().unwrap_or(Ty::Error),
+                            resolved_args
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| ctx.unifier.fresh_proxy()),
                         ));
                     }
                     "set" => {
                         return Ty::Set(Box::new(
-                            resolved_args.into_iter().next().unwrap_or(Ty::Error),
+                            resolved_args
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| ctx.unifier.fresh_proxy()),
                         ));
                     }
                     "iset" => {
                         return Ty::ISet(Box::new(
-                            resolved_args.into_iter().next().unwrap_or(Ty::Error),
+                            resolved_args
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| ctx.unifier.fresh_proxy()),
                         ));
                     }
                     "multiset" => {
                         return Ty::MultiSet(Box::new(
-                            resolved_args.into_iter().next().unwrap_or(Ty::Error),
+                            resolved_args
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| ctx.unifier.fresh_proxy()),
                         ));
                     }
                     "map" => {
                         let mut it = resolved_args.into_iter();
-                        let k = it.next().unwrap_or(Ty::Error);
-                        let v = it.next().unwrap_or(Ty::Error);
+                        let k = it.next().unwrap_or_else(|| ctx.unifier.fresh_proxy());
+                        let v = it.next().unwrap_or_else(|| ctx.unifier.fresh_proxy());
                         return Ty::Map(Box::new(k), Box::new(v));
                     }
                     "imap" => {
                         let mut it = resolved_args.into_iter();
-                        let k = it.next().unwrap_or(Ty::Error);
-                        let v = it.next().unwrap_or(Ty::Error);
+                        let k = it.next().unwrap_or_else(|| ctx.unifier.fresh_proxy());
+                        let v = it.next().unwrap_or_else(|| ctx.unifier.fresh_proxy());
                         return Ty::IMap(Box::new(k), Box::new(v));
                     }
                     other => {
                         if let Some(bv) = parse_bv_type(other) {
                             return bv;
                         }
-                        if let Some(arr) = parse_array_type(other, &resolved_args) {
+                        if let Some(arr) = parse_array_type(
+                            ctx,
+                            other,
+                            &resolved_args,
+                            implicit_tps.as_deref_mut(),
+                        ) {
                             return arr;
                         }
                     }
                 }
             }
-            let Some(td) = ctx.lookup_type_def(mod_idx, &segs) else {
+            let (lookup_segs, nullable) = if let Some(last) = segs.last()
+                && let Some(stripped) = last.strip_suffix('?')
+            {
+                let mut s = segs.clone();
+                if let Some(slot) = s.last_mut() {
+                    stripped.clone_into(slot);
+                }
+                (s, true)
+            } else {
+                (segs.clone(), false)
+            };
+            let Some(td) = ctx.lookup_type_def(mod_idx, &lookup_segs) else {
+                let is_synth_tp = lookup_segs.len() == 1 && lookup_segs[0].starts_with("_T");
+                if !is_synth_tp
+                    && ctx.report_unresolved_types
+                    && *span != Span::dummy()
+                    && !ctx.included_files.contains(&span.file)
+                {
+                    ctx.error(
+                        *span,
+                        format!(
+                            "Type or type parameter is not declared in this scope: {}",
+                            lookup_segs.join(".")
+                        ),
+                    );
+                }
                 return Ty::Error;
             };
+            ctx.check_type_ambiguity(mod_idx, &lookup_segs, *span);
             match td {
                 TypeDef::Datatype(id) => {
-                    let name = ctx
-                        .datatype(id)
-                        .map_or_else(|| segs.join("."), |d| d.name.clone());
+                    let (name, tps) = ctx.datatype(id).map_or_else(
+                        || (lookup_segs.join("."), Vec::new()),
+                        |d| (d.name.clone(), d.type_params.clone()),
+                    );
+                    fill_omitted_named_args(
+                        ctx,
+                        &tps,
+                        &mut resolved_args,
+                        type_params,
+                        implicit_tps,
+                    );
                     Ty::Datatype {
                         id,
                         name,
@@ -947,49 +4369,136 @@ pub fn resolve_type_expr<S: BuildHasher>(
                     }
                 }
                 TypeDef::Subset(id) => {
-                    let (name, base) = ctx.subset(id).map_or_else(
-                        || (segs.join("."), Ty::Int),
-                        |s| (s.name.clone(), s.base.clone()),
+                    let (name, base, tps) = ctx.subset(id).map_or_else(
+                        || (lookup_segs.join("."), Ty::Int, Vec::new()),
+                        |s| (s.name.clone(), s.base.clone(), s.type_params.clone()),
                     );
+                    fill_omitted_named_args(
+                        ctx,
+                        &tps,
+                        &mut resolved_args,
+                        type_params,
+                        implicit_tps,
+                    );
+                    let mapping: Vec<(u32, Ty)> = tps
+                        .iter()
+                        .map(|tp| tp.id)
+                        .zip(resolved_args.iter().cloned())
+                        .collect();
+                    let sub_base = base.substitute_params(&mapping);
                     Ty::Subset {
                         id,
                         name,
-                        base: Box::new(base),
+                        base: Box::new(sub_base),
                         args: resolved_args,
                     }
                 }
                 TypeDef::Opaque(id) => {
-                    let name = ctx
-                        .opaque(id)
-                        .map_or_else(|| segs.join("."), |o| o.name.clone());
+                    let (name, tps) = ctx.opaque(id).map_or_else(
+                        || {
+                            (
+                                lookup_segs.join("."),
+                                ctx.synonym_tps.get(&id).cloned().unwrap_or_default(),
+                            )
+                        },
+                        |o| (o.name.clone(), o.type_params.clone()),
+                    );
+                    fill_omitted_named_args(
+                        ctx,
+                        &tps,
+                        &mut resolved_args,
+                        type_params,
+                        implicit_tps,
+                    );
+                    if resolved_args.is_empty()
+                        && let Some((_, concrete)) = ctx
+                            .modules
+                            .get(mod_idx)
+                            .and_then(|m| m.opaque_subst.iter().find(|(oid, _)| *oid == id))
+                    {
+                        return concrete.clone();
+                    }
                     Ty::Opaque {
                         id,
                         name,
                         args: resolved_args,
                     }
                 }
-                TypeDef::Synonym { param_ids, rhs } => {
-                    let mapping: Vec<(u32, Ty)> =
-                        param_ids.into_iter().zip(resolved_args).collect();
+                TypeDef::Synonym { params, rhs, .. } => {
+                    fill_omitted_named_args(
+                        ctx,
+                        &params,
+                        &mut resolved_args,
+                        type_params,
+                        implicit_tps,
+                    );
+                    let mapping: Vec<(u32, Ty)> = params
+                        .into_iter()
+                        .map(|tp| tp.id)
+                        .zip(resolved_args)
+                        .collect();
                     rhs.substitute_params(&mapping)
                 }
-                TypeDef::Newtype { id, name, base } => Ty::Newtype {
-                    id,
-                    name,
-                    base: Box::new(base),
-                },
-                TypeDef::Class { id, name } => Ty::Class {
-                    id,
-                    name,
-                    args: resolved_args,
-                    nullable: false,
-                },
-                TypeDef::Trait { id, name } => Ty::Trait {
-                    id,
-                    name,
-                    args: resolved_args,
-                    nullable: false,
-                },
+                TypeDef::Newtype { id, name, base } => {
+                    let tps = ctx
+                        .newtype(id)
+                        .map_or_else(Vec::new, |n| n.type_params.clone());
+                    let out_base = if tps.is_empty() {
+                        base
+                    } else {
+                        fill_omitted_named_args(
+                            ctx,
+                            &tps,
+                            &mut resolved_args,
+                            type_params,
+                            implicit_tps,
+                        );
+                        let mapping: Vec<(u32, Ty)> =
+                            tps.into_iter().map(|tp| tp.id).zip(resolved_args).collect();
+                        base.substitute_params(&mapping)
+                    };
+                    Ty::Newtype {
+                        id,
+                        name,
+                        base: Box::new(out_base),
+                    }
+                }
+                TypeDef::Class { id, name } => {
+                    let tps = ctx
+                        .class_decl(id)
+                        .map_or_else(Vec::new, |c| c.type_params.clone());
+                    fill_omitted_named_args(
+                        ctx,
+                        &tps,
+                        &mut resolved_args,
+                        type_params,
+                        implicit_tps,
+                    );
+                    Ty::Class {
+                        id,
+                        name,
+                        args: resolved_args,
+                        nullable,
+                    }
+                }
+                TypeDef::Trait { id, name } => {
+                    let tps = ctx
+                        .trait_decl(id)
+                        .map_or_else(Vec::new, |t| t.type_params.clone());
+                    fill_omitted_named_args(
+                        ctx,
+                        &tps,
+                        &mut resolved_args,
+                        type_params,
+                        implicit_tps,
+                    );
+                    Ty::Trait {
+                        id,
+                        name,
+                        args: resolved_args,
+                        nullable,
+                    }
+                }
             }
         }
     }
@@ -1001,7 +4510,12 @@ fn parse_bv_type(name: &str) -> Option<Ty> {
     Some(Ty::BitVec(bits))
 }
 
-fn parse_array_type(name: &str, args: &[Ty]) -> Option<Ty> {
+fn parse_array_type(
+    ctx: &mut ResolverCtx,
+    name: &str,
+    args: &[Ty],
+    implicit_tps: Option<&mut Vec<TypeParamHir>>,
+) -> Option<Ty> {
     let rest = name.strip_prefix("array")?;
     let (dims_str, nullable) = rest.strip_suffix('?').map_or((rest, false), |s| (s, true));
     let dims: usize = if dims_str.is_empty() {
@@ -1009,7 +4523,25 @@ fn parse_array_type(name: &str, args: &[Ty]) -> Option<Ty> {
     } else {
         dims_str.parse().ok()?
     };
-    let elem = args.first().cloned().unwrap_or(Ty::Error);
+    if dims == 0 {
+        return None;
+    }
+    let elem = if let Some(first) = args.first() {
+        first.clone()
+    } else if let Some(imp) = implicit_tps {
+        let tp_id = ctx.alloc_type_param();
+        let tp_name = format!("_T_arr_{tp_id}");
+        imp.push(TypeParamHir {
+            id: tp_id,
+            name: tp_name.clone(),
+        });
+        Ty::TypeParam {
+            id: tp_id,
+            name: tp_name,
+        }
+    } else {
+        ctx.unifier.fresh_proxy()
+    };
     Some(Ty::Array {
         dims,
         elem: Box::new(elem),
@@ -1032,6 +4564,18 @@ pub fn make_local_scope_for_callable(
 ) -> LocalScope {
     let mut scope = LocalScope::new(mod_idx, file_id, is_included);
     scope.enclosing_datatype = enclosing_datatype;
+    if let Some(enc_id) = enclosing_datatype {
+        let parent_tps: Vec<TypeParamHir> = ctx
+            .class_decl(enc_id)
+            .map(|c| c.type_params.clone())
+            .or_else(|| ctx.trait_decl(enc_id).map(|t| t.type_params.clone()))
+            .or_else(|| ctx.datatype(enc_id).map(|d| d.type_params.clone()))
+            .or_else(|| ctx.opaque(enc_id).map(|o| o.type_params.clone()))
+            .unwrap_or_default();
+        for tp in parent_tps {
+            scope.type_params.insert(tp.name, tp.id);
+        }
+    }
     for tp in type_params {
         scope.type_params.insert(tp.name.clone(), tp.id);
     }
@@ -1043,6 +4587,7 @@ pub fn make_local_scope_for_callable(
                 id: tp.id,
                 ty: tp.ty.clone(),
                 is_ghost: false,
+                is_mutable: false,
             },
         );
     }
@@ -1053,6 +4598,7 @@ pub fn make_local_scope_for_callable(
                 id: p.id,
                 ty: p.ty.clone(),
                 is_ghost: p.is_ghost,
+                is_mutable: false,
             },
         );
     }
@@ -1061,6 +4607,7 @@ pub fn make_local_scope_for_callable(
             id: r.id,
             ty: r.ty.clone(),
             is_ghost: r.is_ghost,
+            is_mutable: true,
         };
         scope.insert(r.name.clone(), b.clone());
         scope.return_vars.push(b);
@@ -1258,7 +4805,9 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
                 collect_func_calls(v, out);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             collect_func_calls(callee, out);
             for a in args {
                 collect_func_calls(a, out);
@@ -1448,6 +4997,11 @@ fn collect_method_calls_and_funcs(
         TypedStmtKind::Label { stmt: inner, .. } => {
             collect_method_calls_and_funcs(inner, funcs, methods);
         }
+        TypedStmtKind::Print(args) => {
+            for a in args {
+                collect_func_calls(a, funcs);
+            }
+        }
         TypedStmtKind::VarDecl { .. }
         | TypedStmtKind::Assign { .. }
         | TypedStmtKind::AssignSuchThat { .. }
@@ -1457,8 +5011,7 @@ fn collect_method_calls_and_funcs(
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print => {}
+        | TypedStmtKind::Continue { .. } => {}
     }
 }
 

@@ -5,7 +5,7 @@ pub mod stmt;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_resolve::{DatatypeHir, DefId, FunctionHir, MethodHir, SubsetTypeHir, Ty};
+use bayleaf_resolve::{DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, SubsetTypeHir, Ty};
 use bayleaf_rewrite::RewrittenProgram;
 
 use crate::ast::{
@@ -23,6 +23,7 @@ pub struct LowerCtx<'a> {
     pub functions_by_id: HashMap<DefId, &'a FunctionHir>,
     pub methods_by_id: HashMap<DefId, &'a MethodHir>,
     pub tuple_arities: HashSet<usize>,
+    pub lambda_handles: HashMap<(Span, Vec<LocalId>, Option<String>), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
     next_assert_id: usize,
@@ -47,6 +48,7 @@ impl<'a> LowerCtx<'a> {
             functions_by_id,
             methods_by_id,
             tuple_arities: HashSet::new(),
+            lambda_handles: HashMap::new(),
             def_rec_scc: None,
             lit_unroll_scc: None,
             next_assert_id: 0,
@@ -94,7 +96,7 @@ impl<'a> LowerCtx<'a> {
             Ty::Datatype { .. } | Ty::Tuple(_) => BoogieSort::Datatype,
             Ty::Arrow { .. } => BoogieSort::Handle,
             Ty::Opaque { name, .. } => BoogieSort::Named(format!("Opaque.{name}")),
-            Ty::Newtype { base, .. } => self.sort_of_ty(base),
+            Ty::Newtype { base, .. } | Ty::Ghost(base) => self.sort_of_ty(base),
             Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
                 BoogieSort::Ref
             }

@@ -9,12 +9,15 @@ use crate::ast::{Attribute, Ident, Include, Program};
 use crate::token::{Token, TokenKind};
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct SavedState {
     pos: usize,
     diag_len: usize,
     allow_pipe_binop: bool,
     pending_gt: bool,
     allow_stmt_expr_semi: bool,
+    allow_unparen_lambda: bool,
+    allow_top_level_new: bool,
 }
 
 /// Parse a token stream into a [`Program`] and any syntax diagnostics.
@@ -25,6 +28,7 @@ pub fn parse(file: FileId, tokens: &[Token], opts: &DafnyOptions) -> (Program, V
     (program, parser.diagnostics)
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Parser<'a> {
     pub(crate) tokens: &'a [Token],
     pub(crate) pos: usize,
@@ -32,6 +36,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_pipe_binop: bool,
     pub(crate) pending_gt: bool,
     pub(crate) allow_stmt_expr_semi: bool,
+    pub(crate) allow_unparen_lambda: bool,
+    pub(crate) allow_top_level_new: bool,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -44,6 +50,8 @@ impl<'a> Parser<'a> {
             allow_pipe_binop: true,
             pending_gt: false,
             allow_stmt_expr_semi: false,
+            allow_unparen_lambda: true,
+            allow_top_level_new: false,
             diagnostics: Vec::new(),
         }
     }
@@ -55,6 +63,8 @@ impl<'a> Parser<'a> {
             allow_pipe_binop: self.allow_pipe_binop,
             pending_gt: self.pending_gt,
             allow_stmt_expr_semi: self.allow_stmt_expr_semi,
+            allow_unparen_lambda: self.allow_unparen_lambda,
+            allow_top_level_new: self.allow_top_level_new,
         }
     }
 
@@ -64,6 +74,8 @@ impl<'a> Parser<'a> {
         self.allow_pipe_binop = state.allow_pipe_binop;
         self.pending_gt = state.pending_gt;
         self.allow_stmt_expr_semi = state.allow_stmt_expr_semi;
+        self.allow_unparen_lambda = state.allow_unparen_lambda;
+        self.allow_top_level_new = state.allow_top_level_new;
     }
 
     pub(crate) fn current(&self) -> &Token {
@@ -180,11 +192,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    pub(crate) fn parse_ident_or_int(&mut self, expected_msg: &str) -> Ident {
+        if let TokenKind::IntLit(s) = self.peek_kind(0).clone() {
+            let sp = self.advance().span;
+            return Ident { name: s, span: sp };
+        }
+        self.parse_ident(expected_msg)
+    }
+
     pub(crate) fn parse_qualified_ident(&mut self, expected_msg: &str) -> Vec<Ident> {
         let mut parts = vec![self.parse_ident(expected_msg)];
-        while self.at(&TokenKind::Dot) && is_ident_like(self.peek_kind(1)) {
+        while self.at(&TokenKind::Dot)
+            && (is_ident_like(self.peek_kind(1))
+                || matches!(self.peek_kind(1), TokenKind::IntLit(_)))
+        {
             self.advance();
-            parts.push(self.parse_ident(expected_msg));
+            parts.push(self.parse_ident_or_int(expected_msg));
         }
         parts
     }
@@ -245,7 +268,22 @@ impl<'a> Parser<'a> {
                 let mut args = Vec::new();
                 let end = if self.eat(&TokenKind::LParen) {
                     while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                        args.push(self.parse_expr());
+                        if is_ident_like(self.peek_kind(0))
+                            && matches!(self.peek_kind(1), TokenKind::ColonEq)
+                        {
+                            let n_start = self.current().span;
+                            let arg_name = self.parse_ident("attribute argument name expected");
+                            self.advance(); // :=
+                            let val = self.parse_expr();
+                            let sp = n_start.merge(crate::parser::expr::expr_span(&val));
+                            args.push(crate::ast::Expr::NamedArg {
+                                name: arg_name,
+                                value: Box::new(val),
+                                span: sp,
+                            });
+                        } else {
+                            args.push(self.parse_expr());
+                        }
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
@@ -342,6 +380,22 @@ impl<'a> Parser<'a> {
             span: start.merge(end),
         }
     }
+}
+
+pub(crate) fn is_reserved_type_ident(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("bv") {
+        return rest == "0"
+            || (!rest.is_empty()
+                && !rest.starts_with('0')
+                && rest.chars().all(|c| c.is_ascii_digit()));
+    }
+    if let Some(rest) = name.strip_prefix("array") {
+        return !rest.is_empty()
+            && !rest.starts_with('0')
+            && rest != "1"
+            && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
 }
 
 pub(crate) fn is_ident_like(kind: &TokenKind) -> bool {

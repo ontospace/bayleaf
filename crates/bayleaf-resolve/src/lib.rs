@@ -1,19 +1,22 @@
 pub mod decl_resolve;
 pub mod expr_resolve;
 pub mod hir;
+pub mod pretype;
 pub mod scope;
 pub mod stmt_resolve;
 pub mod types;
 pub mod unify;
-
-use std::collections::HashSet;
+pub mod validate;
+pub mod validate_batch3;
+pub mod validate_semantic;
 
 use bayleaf_core::{DafnyOptions, Diagnostic};
 use bayleaf_syntax::LoadedUnit;
 
 use crate::decl_resolve::{
-    PendingUnits, compute_recursion_sccs, populate_signatures, register_declarations,
-    resolve_type_synonyms_and_subsets,
+    PendingUnits, check_extends_and_overrides, compute_recursion_sccs, populate_export_member_sigs,
+    populate_signatures, refresh_cached_export_views, register_declarations,
+    resolve_all_imports_and_exports, resolve_refinements, resolve_type_synonyms_and_subsets,
 };
 pub use crate::hir::*;
 use crate::scope::ResolverCtx;
@@ -29,44 +32,43 @@ pub fn resolve_units(
     opts: &DafnyOptions,
 ) -> Result<ResolvedProgram, Vec<Diagnostic>> {
     let mut ctx = ResolverCtx::new();
-    let mut pending = PendingUnits {
-        datatypes: Vec::new(),
-        newtypes: Vec::new(),
-        types: Vec::new(),
-        subsets: Vec::new(),
-        consts: Vec::new(),
-        functions: Vec::new(),
-        methods: Vec::new(),
-    };
+    ctx.type_system_refresh = opts.type_system_refresh;
+    let mut pending = PendingUnits::new();
 
-    let root_files: HashSet<bayleaf_core::FileId> = opts
-        .inputs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, _)| units.get(idx).map(|u| u.file_id))
-        .collect();
-
-    for (idx, unit) in units.iter().enumerate() {
-        let is_included = if opts.stdin && idx == 0 {
-            false
-        } else {
-            idx >= opts.inputs.len().max(1) && !root_files.contains(&unit.file_id)
-        };
+    for unit in units {
+        let is_included = unit.is_library || !unit.is_root;
+        if is_included {
+            pending.included_files.insert(unit.file_id);
+            ctx.included_files.insert(unit.file_id);
+        }
         register_declarations(
             &mut ctx,
             &unit.program.decls,
             0,
             unit.file_id,
             is_included,
+            opts,
             &mut pending,
         );
     }
 
+    resolve_refinements(&mut ctx, &mut pending, false);
+    resolve_all_imports_and_exports(&mut ctx, &mut pending);
+    resolve_refinements(&mut ctx, &mut pending, true);
     resolve_type_synonyms_and_subsets(&mut ctx, &pending);
+    refresh_cached_export_views(&mut ctx);
     populate_signatures(&mut ctx, &pending);
-    resolve_all_bodies(&mut ctx, &pending);
+    refresh_cached_export_views(&mut ctx);
+    populate_export_member_sigs(&mut ctx, &pending);
+    check_extends_and_overrides(&mut ctx, &pending, opts);
+    resolve_all_bodies(&mut ctx, &pending, opts);
+    crate::pretype::solve_deferred_members(&mut ctx);
     compute_recursion_sccs(&mut ctx);
+    ctx.program.included_files.clone_from(&ctx.included_files);
+    crate::validate_batch3::validate_pre_finalize(&mut ctx, &pending, opts);
+    crate::validate_batch3::check_pre_finalize_bodies(&mut ctx, &pending);
     finalize_program_types(&mut ctx);
+    crate::validate::validate_program(&mut ctx, &pending, opts);
 
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
@@ -75,12 +77,47 @@ pub fn resolve_units(
     Ok(ctx.program)
 }
 
+#[allow(clippy::too_many_lines)]
 fn finalize_program_types(ctx: &mut ResolverCtx) {
     let unifier = &ctx.unifier;
     for s in &mut ctx.program.subsets {
         s.base = default_proxy(&unifier.resolve(&s.base));
         s.binder.ty = default_proxy(&unifier.resolve(&s.binder.ty));
         finalize_expr_types(unifier, &mut s.constraint);
+    }
+    for n in &mut ctx.program.newtypes {
+        n.base = default_proxy(&unifier.resolve(&n.base));
+        n.extends = n
+            .extends
+            .iter()
+            .map(|e| default_proxy(&unifier.resolve(e)))
+            .collect();
+        if let Some(b) = &mut n.binder {
+            b.ty = default_proxy(&unifier.resolve(&b.ty));
+        }
+        if let Some(c) = &mut n.constraint {
+            finalize_expr_types(unifier, c);
+        }
+    }
+    for c in &mut ctx.program.classes {
+        c.extends = c
+            .extends
+            .iter()
+            .map(|e| default_proxy(&unifier.resolve(e)))
+            .collect();
+        for f in &mut c.fields {
+            f.ty = default_proxy(&unifier.resolve(&f.ty));
+        }
+    }
+    for t in &mut ctx.program.traits {
+        t.extends = t
+            .extends
+            .iter()
+            .map(|e| default_proxy(&unifier.resolve(e)))
+            .collect();
+        for f in &mut t.fields {
+            f.ty = default_proxy(&unifier.resolve(&f.ty));
+        }
     }
     for c in &mut ctx.program.consts {
         c.ty = default_proxy(&unifier.resolve(&c.ty));
@@ -104,6 +141,9 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         }
         for s in &mut f.ensures {
             finalize_expr_types(unifier, &mut s.expr);
+        }
+        for r in &mut f.reads {
+            finalize_expr_types(unifier, r);
         }
         for d in &mut f.decreases {
             if let TypedDecreases::Expr(e) = d {
@@ -152,10 +192,68 @@ fn default_proxy(ty: &Ty) -> Ty {
         Ty::Map(k, v) => Ty::Map(Box::new(default_proxy(k)), Box::new(default_proxy(v))),
         Ty::IMap(k, v) => Ty::IMap(Box::new(default_proxy(k)), Box::new(default_proxy(v))),
         Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(default_proxy).collect()),
+        Ty::Ghost(t) => Ty::Ghost(Box::new(default_proxy(t))),
         Ty::Datatype { id, name, args } => Ty::Datatype {
             id: *id,
             name: name.clone(),
             args: args.iter().map(default_proxy).collect(),
+        },
+        Ty::Subset {
+            id,
+            name,
+            base,
+            args,
+        } => Ty::Subset {
+            id: *id,
+            name: name.clone(),
+            base: Box::new(default_proxy(base)),
+            args: args.iter().map(default_proxy).collect(),
+        },
+        Ty::Newtype { id, name, base } => Ty::Newtype {
+            id: *id,
+            name: name.clone(),
+            base: Box::new(default_proxy(base)),
+        },
+        Ty::Opaque { id, name, args } => Ty::Opaque {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(default_proxy).collect(),
+        },
+        Ty::Class {
+            id,
+            name,
+            args,
+            nullable,
+        } => Ty::Class {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(default_proxy).collect(),
+            nullable: *nullable,
+        },
+        Ty::Trait {
+            id,
+            name,
+            args,
+            nullable,
+        } => Ty::Trait {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(default_proxy).collect(),
+            nullable: *nullable,
+        },
+        Ty::Array {
+            dims,
+            elem,
+            nullable,
+        } => Ty::Array {
+            dims: *dims,
+            elem: Box::new(default_proxy(elem)),
+            nullable: *nullable,
+        },
+        Ty::Arrow { kind, params, ret } => Ty::Arrow {
+            kind: *kind,
+            params: params.iter().map(default_proxy).collect(),
+            ret: Box::new(default_proxy(ret)),
         },
         other => other.clone(),
     }
@@ -250,7 +348,9 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
                 finalize_expr_types(unifier, a);
             }
         }
-        TypedExprKind::Apply { callee, args } => {
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
             finalize_expr_types(unifier, callee);
             for a in args {
                 finalize_expr_types(unifier, a);
@@ -396,6 +496,30 @@ fn finalize_pattern_types(unifier: &crate::unify::TypeUnifier, pat: &mut TypedPa
     }
 }
 
+fn finalize_assign_lhs_types(unifier: &crate::unify::TypeUnifier, lhs: &mut TypedAssignLhs) {
+    match lhs {
+        TypedAssignLhs::Local(_, _, t, _) => {
+            *t = default_proxy(&unifier.resolve(t));
+        }
+        TypedAssignLhs::Field { receiver, ty, .. } => {
+            finalize_expr_types(unifier, receiver);
+            *ty = default_proxy(&unifier.resolve(ty));
+        }
+        TypedAssignLhs::Index {
+            receiver,
+            indices,
+            ty,
+            ..
+        } => {
+            finalize_expr_types(unifier, receiver);
+            for i in indices {
+                finalize_expr_types(unifier, i);
+            }
+            *ty = default_proxy(&unifier.resolve(ty));
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt) {
     match &mut stmt.kind {
@@ -419,8 +543,8 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
         }
         TypedStmtKind::Assign { lhs, rhs } => {
-            for TypedAssignLhs::Local(_, _, t, _) in lhs {
-                *t = default_proxy(&unifier.resolve(t));
+            for l in lhs {
+                finalize_assign_lhs_types(unifier, l);
             }
             for r in rhs {
                 if let TypedAssignRhs::Expr(e) = r {
@@ -429,8 +553,8 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
         }
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {
-            for TypedAssignLhs::Local(_, _, t, _) in lhs {
-                *t = default_proxy(&unifier.resolve(t));
+            for l in lhs {
+                finalize_assign_lhs_types(unifier, l);
             }
             finalize_expr_types(unifier, predicate);
         }
@@ -450,8 +574,8 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             for a in args {
                 finalize_expr_types(unifier, a);
             }
-            for TypedAssignLhs::Local(_, _, t, _) in outs {
-                *t = default_proxy(&unifier.resolve(t));
+            for o in outs {
+                finalize_assign_lhs_types(unifier, o);
             }
         }
         TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
@@ -580,10 +704,14 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
         }
         TypedStmtKind::Label { stmt: inner, .. } => finalize_stmt_types(unifier, inner),
+        TypedStmtKind::Print(args) => {
+            for a in args {
+                finalize_expr_types(unifier, a);
+            }
+        }
         TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print => {}
+        | TypedStmtKind::Continue { .. } => {}
     }
 }
 

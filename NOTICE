@@ -6,7 +6,9 @@ This project targets drop-in behavioral and diagnostic compatibility with:
 1. Dafny 4.11.0 (https://github.com/dafny-lang/dafny)
    SPDX: MIT
    Used as the compatibility oracle, including the pinned `v4.11.0` `LitTest`
-   integration suite fetched on demand via `scripts/setup_dafny_tests.sh`.
+   integration suite fetched on demand via `scripts/setup_dafny_tests.sh`, and
+   the bundled `DafnyStandardLibraries.doo` archive embedded for
+   `--standard-libraries`.
 
 2. Boogie 3.5.5 (https://github.com/boogie-org/boogie)
    SPDX: MIT
