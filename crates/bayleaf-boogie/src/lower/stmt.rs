@@ -10,8 +10,8 @@ use bayleaf_resolve::{
 use crate::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    emit_wf_cmds, lower_decreases_pair_typed, lower_expr, obj_in_lowered_frames, wf_expr,
-    wf_expr_with_callee_decreases,
+    array_dim_length_fn, array_index_field, emit_wf_cmds, lower_decreases_pair_typed, lower_expr,
+    obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
 
 fn assume_var_constraints(
@@ -1461,6 +1461,76 @@ fn stmt_mutates_heap(stmt: &TypedStmt) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_array_write_checks_and_update(
+    pb: &mut ProcBuilder<'_, '_>,
+    receiver: &TypedExpr,
+    indices: &[TypedExpr],
+    dims: usize,
+    elem: &Ty,
+    lv: BoogieExpr,
+    stmt_span: Span,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.cloned());
+    let lowered_indices: Vec<BoogieExpr> = indices
+        .iter()
+        .map(|i| lower_expr(pb.ctx, i, &pb.env, fuel.cloned()))
+        .collect();
+    let meta_null = pb.ctx.alloc_assert(
+        receiver.span,
+        None,
+        "target object might be null",
+        "well-formedness",
+    );
+    out.push(BoogieCmd::Assert(
+        meta_null,
+        BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
+    ));
+    for (d, (idx_e, li)) in indices.iter().zip(&lowered_indices).enumerate() {
+        let meta_bounds =
+            pb.ctx
+                .alloc_assert(idx_e.span, None, "index out of range", "well-formedness");
+        out.push(BoogieCmd::Assert(
+            meta_bounds,
+            BoogieExpr::and(
+                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), li.clone()),
+                BoogieExpr::bin(
+                    BBinOp::Lt,
+                    li.clone(),
+                    BoogieExpr::app(array_dim_length_fn(dims, d), vec![lr.clone()]),
+                ),
+            ),
+        ));
+    }
+    let mod_cond = obj_modifiable_in_method(pb, &lr, fuel);
+    let meta_mod = pb.ctx.alloc_assert(
+        stmt_span,
+        None,
+        "assignment might update an array element not in the enclosing context's modifies clause",
+        "modifies violation",
+    );
+    out.push(BoogieCmd::Assert(meta_mod, mod_cond));
+    let boxed = pb.ctx.box_expr(lv, elem);
+    out.push(BoogieCmd::Assign(vec![(
+        "$Heap".to_owned(),
+        BoogieExpr::app(
+            "update",
+            vec![
+                pb.ctx.cur_heap.clone(),
+                lr,
+                array_index_field(&lowered_indices),
+                boxed,
+            ],
+        ),
+    )]));
+    out.push(BoogieCmd::Assume(BoogieExpr::app(
+        "$IsGoodHeap",
+        vec![pb.ctx.cur_heap.clone()],
+    )));
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
@@ -1719,12 +1789,9 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                         for i in indices {
                             pb.emit_wf(i, out);
                         }
-                        if let Ty::Array { elem, .. } = receiver.ty.unwrap_subset_base().clone() {
-                            let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.clone());
-                            let li = indices.first().map_or_else(
-                                || BoogieExpr::int(0),
-                                |i| lower_expr(pb.ctx, i, &pb.env, fuel.clone()),
-                            );
+                        if let Ty::Array { dims, elem, .. } =
+                            receiver.ty.unwrap_subset_base().clone()
+                        {
                             let lv = if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
                                 lower_rhs_with_alloc(pb, e, fuel.clone(), out)
                             } else {
@@ -1733,42 +1800,6 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                                 out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
                                 BoogieExpr::var(tmp)
                             };
-                            let meta_null = pb.ctx.alloc_assert(
-                                receiver.span,
-                                None,
-                                "target object might be null",
-                                "well-formedness",
-                            );
-                            out.push(BoogieCmd::Assert(
-                                meta_null,
-                                BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
-                            ));
-                            let idx_span = indices.first().map_or(sp, |i| i.span);
-                            let meta_bounds = pb.ctx.alloc_assert(
-                                idx_span,
-                                None,
-                                "index out of range",
-                                "well-formedness",
-                            );
-                            out.push(BoogieCmd::Assert(
-                                meta_bounds,
-                                BoogieExpr::and(
-                                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), li.clone()),
-                                    BoogieExpr::bin(
-                                        BBinOp::Lt,
-                                        li.clone(),
-                                        BoogieExpr::app("_System.array.Length", vec![lr.clone()]),
-                                    ),
-                                ),
-                            ));
-                            let mod_cond = obj_modifiable_in_method(pb, &lr, fuel.as_ref());
-                            let meta_mod = pb.ctx.alloc_assert(
-                                sp,
-                                None,
-                                "assignment might update an array element not in the enclosing context's modifies clause",
-                                "modifies violation",
-                            );
-                            out.push(BoogieCmd::Assert(meta_mod, mod_cond));
                             if let Some(tc) = pb.ctx.type_constraint(&lv, &elem) {
                                 let rspan = match rhs.get(idx) {
                                     Some(TypedAssignRhs::Expr(e)) => e.span,
@@ -1783,23 +1814,17 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                                 out.push(BoogieCmd::Assert(meta, tc));
                             }
                             let _ = ty;
-                            let boxed = pb.ctx.box_expr(lv, &elem);
-                            out.push(BoogieCmd::Assign(vec![(
-                                "$Heap".to_owned(),
-                                BoogieExpr::app(
-                                    "update",
-                                    vec![
-                                        pb.ctx.cur_heap.clone(),
-                                        lr,
-                                        BoogieExpr::app("IndexField", vec![li]),
-                                        boxed,
-                                    ],
-                                ),
-                            )]));
-                            out.push(BoogieCmd::Assume(BoogieExpr::app(
-                                "$IsGoodHeap",
-                                vec![pb.ctx.cur_heap.clone()],
-                            )));
+                            emit_array_write_checks_and_update(
+                                pb,
+                                receiver,
+                                indices,
+                                dims,
+                                &elem,
+                                lv,
+                                sp,
+                                fuel.as_ref(),
+                                out,
+                            );
                         } else if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
                             pb.emit_wf(e, out);
                         }
@@ -2202,65 +2227,20 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                         for i in indices {
                             pb.emit_wf(i, out);
                         }
-                        if let Ty::Array { elem, .. } = receiver.ty.unwrap_subset_base().clone() {
-                            let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.clone());
-                            let li = indices.first().map_or_else(
-                                || BoogieExpr::int(0),
-                                |i| lower_expr(pb.ctx, i, &pb.env, fuel.clone()),
-                            );
-                            let meta_null = pb.ctx.alloc_assert(
-                                receiver.span,
-                                None,
-                                "target object might be null",
-                                "well-formedness",
-                            );
-                            out.push(BoogieCmd::Assert(
-                                meta_null,
-                                BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
-                            ));
-                            let idx_span = indices.first().map_or(sp, |i| i.span);
-                            let meta_bounds = pb.ctx.alloc_assert(
-                                idx_span,
-                                None,
-                                "index out of range",
-                                "well-formedness",
-                            );
-                            out.push(BoogieCmd::Assert(
-                                meta_bounds,
-                                BoogieExpr::and(
-                                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), li.clone()),
-                                    BoogieExpr::bin(
-                                        BBinOp::Lt,
-                                        li.clone(),
-                                        BoogieExpr::app("_System.array.Length", vec![lr.clone()]),
-                                    ),
-                                ),
-                            ));
-                            let mod_cond = obj_modifiable_in_method(pb, &lr, fuel.as_ref());
-                            let meta_mod = pb.ctx.alloc_assert(
+                        if let Ty::Array { dims, elem, .. } =
+                            receiver.ty.unwrap_subset_base().clone()
+                        {
+                            emit_array_write_checks_and_update(
+                                pb,
+                                receiver,
+                                indices,
+                                dims,
+                                &elem,
+                                lv,
                                 sp,
-                                None,
-                                "assignment might update an array element not in the enclosing context's modifies clause",
-                                "modifies violation",
+                                fuel.as_ref(),
+                                out,
                             );
-                            out.push(BoogieCmd::Assert(meta_mod, mod_cond));
-                            let boxed = pb.ctx.box_expr(lv, &elem);
-                            out.push(BoogieCmd::Assign(vec![(
-                                "$Heap".to_owned(),
-                                BoogieExpr::app(
-                                    "update",
-                                    vec![
-                                        pb.ctx.cur_heap.clone(),
-                                        lr,
-                                        BoogieExpr::app("IndexField", vec![li]),
-                                        boxed,
-                                    ],
-                                ),
-                            )]));
-                            out.push(BoogieCmd::Assume(BoogieExpr::app(
-                                "$IsGoodHeap",
-                                vec![pb.ctx.cur_heap.clone()],
-                            )));
                         }
                     }
                     TypedAssignLhs::Local(..) => {}

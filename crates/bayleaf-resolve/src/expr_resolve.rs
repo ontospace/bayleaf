@@ -3173,7 +3173,10 @@ fn resolve_call_expr(
             }
         }
         Expr::Member {
-            receiver, member, ..
+            receiver,
+            member,
+            span: callee_span,
+            ..
         } => {
             let (type_path_opt, receiver_ta): (Option<Vec<String>>, Vec<Ty>) =
                 match receiver.as_ref() {
@@ -3331,11 +3334,24 @@ fn resolve_call_expr(
             if let Some(Ty::Arrow { params, ret, .. }) =
                 crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, &member.name)
             {
+                let member_callee = resolve_member_expr(
+                    ctx,
+                    scope,
+                    receiver,
+                    &member.name,
+                    &[],
+                    *callee_span,
+                    None,
+                );
+                let mut r_args = Vec::with_capacity(args.len());
                 for (idx, a) in args.iter().enumerate() {
-                    let _ = resolve_expr(ctx, scope, a, params.get(idx));
+                    r_args.push(resolve_expr(ctx, scope, a, params.get(idx)));
                 }
                 return TypedExpr {
-                    kind: TypedExprKind::Error,
+                    kind: TypedExprKind::Apply {
+                        callee: Box::new(member_callee),
+                        args: r_args,
+                    },
                     ty: *ret,
                     span,
                 };

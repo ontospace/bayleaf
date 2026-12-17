@@ -2243,7 +2243,13 @@ enum RevealLookup {
 }
 
 fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> RevealLookup {
-    let Some(segs) = try_extract_module_path(expr) else {
+    let target = match expr {
+        Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } if args.is_empty() => {
+            callee.as_ref()
+        }
+        _ => expr,
+    };
+    let Some(segs) = try_extract_module_path(target) else {
         return RevealLookup::Missing;
     };
     let Some(last) = segs.last() else {

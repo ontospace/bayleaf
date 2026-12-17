@@ -2368,6 +2368,75 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: uses.clone(),
     });
 
+    d.push(BoogieDecl::Function {
+        name: "MultiIndexField".to_owned(),
+        params: vec![
+            ("f".to_owned(), BoogieSort::Field),
+            ("i".to_owned(), BoogieSort::Int),
+        ],
+        ret: BoogieSort::Field,
+        body: None,
+        uses: vec!["MultiIndexField".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "MultiIndexField_Inverse0".to_owned(),
+        params: vec![("f".to_owned(), BoogieSort::Field)],
+        ret: BoogieSort::Field,
+        body: None,
+        uses: vec![
+            "MultiIndexField".to_owned(),
+            "MultiIndexField_Inverse0".to_owned(),
+        ],
+    });
+    d.push(BoogieDecl::Function {
+        name: "MultiIndexField_Inverse1".to_owned(),
+        params: vec![("f".to_owned(), BoogieSort::Field)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec![
+            "MultiIndexField".to_owned(),
+            "MultiIndexField_Inverse1".to_owned(),
+        ],
+    });
+    let vf = BoogieExpr::var("f");
+    let midx_f = BoogieExpr::app("MultiIndexField", vec![vf.clone(), vi.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("f".to_owned(), BoogieSort::Field),
+                ("i".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![midx_f.clone()]],
+            None,
+            BoogieExpr::eq(
+                BoogieExpr::app("MultiIndexField_Inverse0", vec![midx_f.clone()]),
+                vf,
+            ),
+        ),
+        uses: vec![
+            "MultiIndexField".to_owned(),
+            "MultiIndexField_Inverse0".to_owned(),
+        ],
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("f".to_owned(), BoogieSort::Field),
+                ("i".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![midx_f.clone()]],
+            None,
+            BoogieExpr::eq(
+                BoogieExpr::app("MultiIndexField_Inverse1", vec![midx_f]),
+                vi.clone(),
+            ),
+        ),
+        uses: vec![
+            "MultiIndexField".to_owned(),
+            "MultiIndexField_Inverse1".to_owned(),
+        ],
+    });
+
     for len_name in [
         "_System.array.Length",
         "_System.array2.Length0",

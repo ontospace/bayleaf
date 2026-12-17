@@ -126,27 +126,59 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn find_declaring_trait_field(
+        &self,
+        extends: &[Ty],
+        field: &str,
+        visited: &mut HashSet<DefId>,
+    ) -> Option<String> {
+        for ext in extends {
+            if let Ty::Trait { id, .. } = ext.unwrap_newtype_and_subset_base()
+                && visited.insert(*id)
+                && let Some(t) = self.traits_by_id.get(id)
+            {
+                if let Some(anc) = self.find_declaring_trait_field(&t.extends, field, visited) {
+                    return Some(anc);
+                }
+                let has_field = t.fields.iter().any(|f| f.name == field)
+                    || t.consts.iter().any(|cid| {
+                        self.prog
+                            .program
+                            .consts
+                            .iter()
+                            .any(|k| k.id == *cid && k.name == field)
+                    });
+                if has_field {
+                    return Some(t.boogie_name.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn field_boogie_name(&mut self, owner: Option<DefId>, rec_ty: &Ty, field: &str) -> String {
-        let name = if let Some(oid) = owner {
+        let target_oid = owner.or_else(|| match rec_ty.unwrap_newtype_and_subset_base() {
+            Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
+            _ => None,
+        });
+        let name = if let Some(oid) = target_oid {
             if let Some(c) = self.classes_by_id.get(&oid) {
-                format!("{}.{}", c.boogie_name, field)
+                self.find_declaring_trait_field(&c.extends, field, &mut HashSet::new())
+                    .map_or_else(
+                        || format!("{}.{field}", c.boogie_name),
+                        |tname| format!("{tname}.{field}"),
+                    )
             } else if let Some(t) = self.traits_by_id.get(&oid) {
-                format!("{}.{}", t.boogie_name, field)
+                self.find_declaring_trait_field(&t.extends, field, &mut HashSet::new())
+                    .map_or_else(
+                        || format!("{}.{field}", t.boogie_name),
+                        |tname| format!("{tname}.{field}"),
+                    )
             } else {
                 format!("_Field.{field}")
             }
         } else {
-            match rec_ty.unwrap_newtype_and_subset_base() {
-                Ty::Class { id, .. } => self.classes_by_id.get(id).map_or_else(
-                    || format!("_Field.{field}"),
-                    |c| format!("{}.{}", c.boogie_name, field),
-                ),
-                Ty::Trait { id, .. } => self.traits_by_id.get(id).map_or_else(
-                    || format!("_Field.{field}"),
-                    |t| format!("{}.{}", t.boogie_name, field),
-                ),
-                _ => format!("_Field.{field}"),
-            }
+            format!("_Field.{field}")
         };
         self.extra_fields.insert(name.clone());
         name

@@ -1712,4 +1712,218 @@ ghost function EmptyReadsHelper(n: nat, k: nat): int
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::Success, "out={out}");
     }
+
+    #[test]
+    fn rejects_arrow_typed_field_application_without_precondition() {
+        let src = r"
+class Ref<A(0)> {
+  var val: A
+}
+
+method BadArrowField() {
+  var r := new Ref<int --> bool>;
+  assert r.val(0);
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn verifies_and_enforces_stmtexpr_and_general_arrow_reads_in_fn() {
+        let ok_src = r"
+lemma HelperPos(x: int)
+  requires x > 0
+  ensures x + 1 > 1
+{}
+
+ghost function UseStmtExpr(x: int, f: int -> int): int
+  requires x > 0
+  ensures UseStmtExpr(x, f) > x - f(x) + 1 || true
+{
+  HelperPos(x);
+  assert x + 1 > 1;
+  f(x)
+}
+";
+        let (exit_ok, out_ok) = verify_src(ok_src, &[]);
+        assert_eq!(exit_ok, ExitValue::Success, "ok out={out_ok}");
+
+        let bad_reads_src = r"
+ghost function BadGeneralArrow(f: int ~> int, x: int): int {
+  assert true;
+  f(x)
+}
+";
+        let (exit_bad_r, out_bad_r) = verify_src(bad_reads_src, &[]);
+        assert_eq!(
+            exit_bad_r,
+            ExitValue::VerificationError,
+            "bad reads out={out_bad_r}"
+        );
+
+        let bad_partial_src = r"
+ghost function BadPartialArrow(f: int --> int, x: int): int {
+  assert true;
+  f(x)
+}
+";
+        let (exit_bad_p, out_bad_p) = verify_src(bad_partial_src, &[]);
+        assert_eq!(
+            exit_bad_p,
+            ExitValue::VerificationError,
+            "bad partial out={out_bad_p}"
+        );
+    }
+
+    #[test]
+    fn verifies_trait_override_with_inherited_const_repr() {
+        let src = r"
+trait Spec<U> extends object {
+  ghost const Repr: set<object>
+
+  ghost predicate Valid()
+    reads this, Repr
+    ensures Valid() ==> this in Repr
+}
+
+class Impl<T> extends Spec<T> {
+  constructor ()
+    ensures Valid()
+  {
+    Repr := {this};
+  }
+
+  ghost predicate Valid()
+    reads this, Repr
+    ensures Valid() ==> this in Repr
+  {
+    this in Repr
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_generic_trait_tuple_field_read() {
+        let src = r"
+trait Tr<X(0)> extends object {
+  var w: X
+}
+
+class Cl<Y(0)> extends Tr<(Y, Y)> {}
+
+lemma ReadTraitTupleField(c: Cl<int>) {
+  var x := c.w;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_and_bounds_checks_multidim_array2() {
+        let src = r"
+method FillRow(m: array2<int>)
+  requires m.Length0 > 0 && m.Length1 > 1
+  modifies m
+{
+  m[0, 0] := 10;
+  m[0, 1] := 20;
+  assert m[0, 0] == 10 && m[0, 1] == 20;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+
+        let bad_oob = r"
+method BadSecondDim(m: array2<int>)
+  requires m.Length0 > 0
+  modifies m
+{
+  m[0, 0] := 10;
+}
+";
+        let (exit_bad, out_bad) = verify_src(bad_oob, &[]);
+        assert_eq!(
+            exit_bad,
+            ExitValue::VerificationError,
+            "bad oob out={out_bad}"
+        );
+    }
+
+    #[test]
+    fn verifies_and_rejects_assert_by_stmtexpr_in_fn() {
+        let bad_src = r"
+ghost predicate UnprovedProp(x: int)
+
+ghost function UnprovedAssertBy(): (i: int)
+  ensures UnprovedProp(i)
+{
+  assert UnprovedProp(12) by {}
+  12
+}
+";
+        let (exit_bad, out_bad) = verify_src(bad_src, &[]);
+        assert_eq!(
+            exit_bad,
+            ExitValue::VerificationError,
+            "bad assert-by out={out_bad}"
+        );
+
+        let ok_src = r"
+ghost predicate ProvedProp(x: int)
+
+lemma ProveIt()
+  ensures ProvedProp(12)
+{
+  assume ProvedProp(12);
+}
+
+ghost function ProvedAssertBy(): (i: int)
+  ensures ProvedProp(i)
+{
+  assert ProvedProp(12) by {
+    ProveIt();
+  }
+  12
+}
+";
+        let (exit_ok, out_ok) = verify_src(ok_src, &[]);
+        assert_eq!(exit_ok, ExitValue::Success, "ok assert-by out={out_ok}");
+    }
+
+    #[test]
+    fn verifies_reveal_call_syntax_in_lemma_and_stmtexpr_and_rejects_unrevealed() {
+        let ok_src = r"
+ghost opaque function OpaqueId(i: int): int { i }
+
+lemma TestRevealInLemma() {
+  assert 1 == OpaqueId(1) by { reveal OpaqueId(); }
+  assert 1 == OpaqueId(1);
+}
+
+ghost function TestRevealInFn(): (r: int)
+  ensures r == 37
+{
+  var x := OpaqueId(37);
+  assert x == 37 by { reveal OpaqueId(); }
+  x
+}
+";
+        let (exit_ok, out_ok) = verify_src(ok_src, &[]);
+        assert_eq!(exit_ok, ExitValue::Success, "ok out={out_ok}");
+
+        let bad_src = r"
+ghost opaque function HiddenFn(i: int): int { i }
+
+lemma MissingReveal() {
+  assert 1 == HiddenFn(1);
+}
+";
+        let (exit_bad, out_bad) = verify_src(bad_src, &[]);
+        assert_eq!(exit_bad, ExitValue::VerificationError, "bad out={out_bad}");
+    }
 }
