@@ -103,9 +103,11 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     if let Some(tp) = &f.this_param {
         let v = format!("v_{}", tp.id.0);
-        params.push((v.clone(), ctx.sort_of_ty(&tp.ty)));
+        let this_sort = ctx.sort_of_ty(&tp.ty);
+        params.push((v.clone(), this_sort.clone()));
         env.insert(tp.id, BoogieExpr::var(&v));
         ctx.cur_this = Some(BoogieExpr::var(&v));
+        ctx.cur_this_sort = Some(this_sort);
         if let Some(tc) = ctx.type_constraint(&BoogieExpr::var(&v), &tp.ty) {
             body.push(BoogieCmd::Assume(tc));
         }
@@ -238,6 +240,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         });
     }
     ctx.cur_this = None;
+    ctx.cur_this_sort = None;
 }
 
 pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
@@ -470,6 +473,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.old_heap = BoogieExpr::var("$Heap_old");
     ctx.label_heaps.clear();
     ctx.cur_this = None;
+    ctx.cur_this_sort = None;
 
     if uses_heap {
         locals.push(("$Heap".to_owned(), BoogieSort::Heap));
@@ -478,10 +482,12 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
 
     if let Some(tp) = &m.this_param {
         let v = format!("v_{}", tp.id.0);
-        params.push((v.clone(), ctx.sort_of_ty(&tp.ty)));
+        let this_sort = ctx.sort_of_ty(&tp.ty);
+        params.push((v.clone(), this_sort.clone()));
         local_tys.insert(tp.id, tp.ty.clone());
         env.insert(tp.id, BoogieExpr::var(&v));
         ctx.cur_this = Some(BoogieExpr::var(v));
+        ctx.cur_this_sort = Some(this_sort);
     }
     for p in &m.params {
         let v = format!("v_{}", p.id.0);
@@ -624,6 +630,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         });
     }
     ctx.cur_this = None;
+    ctx.cur_this_sort = None;
 }
 
 fn is_ref_ty(ty: &Ty) -> bool {
@@ -822,6 +829,7 @@ fn lower_rhs_with_alloc(
                     out.push(BoogieCmd::Assign(arg_binds));
                 }
                 let prev_this = pb.ctx.cur_this.replace(nw_e.clone());
+                let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
                 for req in &callee.requires {
                     let cond = lower_expr(pb.ctx, &req.expr, &c_env, fuel.clone());
                     let meta = pb.ctx.alloc_assert(
@@ -863,6 +871,7 @@ fn lower_rhs_with_alloc(
                 }
                 pb.ctx.old_heap = prev_old;
                 pb.ctx.cur_this = prev_this;
+                pb.ctx.cur_this_sort = prev_this_sort;
             }
             nw_e
         }
@@ -1422,6 +1431,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             let mut c_env = HashMap::new();
             let mut arg_binds = Vec::new();
             let prev_this = pb.ctx.cur_this.clone();
+            let prev_this_sort = pb.ctx.cur_this_sort.clone();
             if let Some(r) = receiver {
                 let lr = lower_expr(pb.ctx, r, &pb.env, fuel.clone());
                 if let Some(tp) = &callee.this_param {
@@ -1436,17 +1446,19 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     }
                     let coerced = pb.ctx.coerce_to_expected_sort(lr, &r.ty, &tp.ty);
                     let this_tmp = pb.ctx.fresh_var("call_this");
-                    pb.locals
-                        .push((this_tmp.clone(), pb.ctx.sort_of_ty(&tp.ty)));
+                    let this_sort = pb.ctx.sort_of_ty(&tp.ty);
+                    pb.locals.push((this_tmp.clone(), this_sort.clone()));
                     arg_binds.push((this_tmp.clone(), coerced));
                     c_env.insert(tp.id, BoogieExpr::var(&this_tmp));
                     pb.ctx.cur_this = Some(BoogieExpr::var(this_tmp));
+                    pb.ctx.cur_this_sort = Some(this_sort);
                 }
             } else if let Some(tp) = &callee.this_param
                 && let Some(t_e) = prev_this.clone()
             {
                 c_env.insert(tp.id, t_e.clone());
                 pb.ctx.cur_this = Some(t_e);
+                pb.ctx.cur_this_sort = Some(pb.ctx.sort_of_ty(&tp.ty));
             }
             for (p, a) in callee.params.iter().zip(args.iter()) {
                 let la = lower_expr(pb.ctx, a, &pb.env, fuel.clone());
@@ -1665,6 +1677,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 pb.ctx.old_heap = prev_old;
             }
             pb.ctx.cur_this = prev_this;
+            pb.ctx.cur_this_sort = prev_this_sort;
             for (tmp, oty, out_lhs) in heap_out_writes {
                 let lv = BoogieExpr::var(&tmp);
                 match out_lhs {
@@ -1876,10 +1889,15 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             out.push(BoogieCmd::Assert(meta, le));
         }
         TypedStmtKind::Assume { expr } => {
-            let eff_fuel = if let bayleaf_resolve::TypedExprKind::Quantifier { binders, .. } =
-                &expr.kind
-                && binders.iter().any(|b| b.id.0 >= 2_000_000)
-            {
+            let is_synth_induction = matches!(
+                &expr.kind,
+                bayleaf_resolve::TypedExprKind::Quantifier { binders, .. }
+                    if binders.iter().any(|b| b.id.0 >= 2_000_000)
+            );
+            if !is_synth_induction {
+                pb.emit_wf(expr, out);
+            }
+            let eff_fuel = if is_synth_induction {
                 Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
             } else {
                 fuel

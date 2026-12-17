@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::{
-    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, SubsetTypeHir, TraitHir, Ty,
+    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
+    TraitHir, Ty,
 };
 use bayleaf_rewrite::RewrittenProgram;
 
@@ -15,6 +16,8 @@ use crate::ast::{
 };
 use crate::prelude::{build_core_theory, preprocess_prelude};
 
+pub type LambdaCaptureKey = (Span, Vec<LocalId>, Option<String>, bool, bool);
+
 pub struct LowerCtx<'a> {
     pub prog: &'a RewrittenProgram,
     pub opts: &'a DafnyOptions,
@@ -22,6 +25,7 @@ pub struct LowerCtx<'a> {
     pub procs: Vec<BoogieProc>,
     pub datatypes_by_id: HashMap<DefId, &'a DatatypeHir>,
     pub subsets_by_id: HashMap<DefId, &'a SubsetTypeHir>,
+    pub newtypes_by_id: HashMap<DefId, &'a NewtypeHir>,
     pub functions_by_id: HashMap<DefId, &'a FunctionHir>,
     pub methods_by_id: HashMap<DefId, &'a MethodHir>,
     pub classes_by_id: HashMap<DefId, &'a ClassHir>,
@@ -31,9 +35,12 @@ pub struct LowerCtx<'a> {
     pub cur_heap: BoogieExpr,
     pub old_heap: BoogieExpr,
     pub cur_this: Option<BoogieExpr>,
+    pub cur_this_sort: Option<BoogieSort>,
+    pub extra_fields: HashSet<String>,
     pub label_heaps: HashMap<String, String>,
     pub tuple_arities: HashSet<usize>,
-    pub lambda_handles: HashMap<(Span, Vec<LocalId>, Option<String>), String>,
+    pub lambda_handles: HashMap<LambdaCaptureKey, String>,
+    pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
     next_assert_id: usize,
@@ -45,6 +52,7 @@ impl<'a> LowerCtx<'a> {
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
         let datatypes_by_id = prog.program.datatypes.iter().map(|d| (d.id, d)).collect();
         let subsets_by_id = prog.program.subsets.iter().map(|s| (s.id, s)).collect();
+        let newtypes_by_id = prog.program.newtypes.iter().map(|n| (n.id, n)).collect();
         let functions_by_id = prog.program.functions.iter().map(|f| (f.id, f)).collect();
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
@@ -57,6 +65,7 @@ impl<'a> LowerCtx<'a> {
             procs: Vec::new(),
             datatypes_by_id,
             subsets_by_id,
+            newtypes_by_id,
             functions_by_id,
             methods_by_id,
             classes_by_id,
@@ -66,9 +75,12 @@ impl<'a> LowerCtx<'a> {
             cur_heap: BoogieExpr::var("$Heap"),
             old_heap: BoogieExpr::var("$Heap_old"),
             cur_this: None,
+            cur_this_sort: None,
+            extra_fields: HashSet::new(),
             label_heaps: HashMap::new(),
             tuple_arities: HashSet::new(),
             lambda_handles: HashMap::new(),
+            instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
             lit_unroll_scc: None,
             next_assert_id: 0,
@@ -108,27 +120,30 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    #[must_use]
-    pub fn field_boogie_name(&self, owner: Option<DefId>, rec_ty: &Ty, field: &str) -> String {
-        if let Some(oid) = owner {
+    pub fn field_boogie_name(&mut self, owner: Option<DefId>, rec_ty: &Ty, field: &str) -> String {
+        let name = if let Some(oid) = owner {
             if let Some(c) = self.classes_by_id.get(&oid) {
-                return format!("{}.{}", c.boogie_name, field);
+                format!("{}.{}", c.boogie_name, field)
+            } else if let Some(t) = self.traits_by_id.get(&oid) {
+                format!("{}.{}", t.boogie_name, field)
+            } else {
+                format!("_Field.{field}")
             }
-            if let Some(t) = self.traits_by_id.get(&oid) {
-                return format!("{}.{}", t.boogie_name, field);
+        } else {
+            match rec_ty.unwrap_newtype_and_subset_base() {
+                Ty::Class { id, .. } => self.classes_by_id.get(id).map_or_else(
+                    || format!("_Field.{field}"),
+                    |c| format!("{}.{}", c.boogie_name, field),
+                ),
+                Ty::Trait { id, .. } => self.traits_by_id.get(id).map_or_else(
+                    || format!("_Field.{field}"),
+                    |t| format!("{}.{}", t.boogie_name, field),
+                ),
+                _ => format!("_Field.{field}"),
             }
-        }
-        match rec_ty.unwrap_newtype_and_subset_base() {
-            Ty::Class { id, .. } => self.classes_by_id.get(id).map_or_else(
-                || format!("_Field.{field}"),
-                |c| format!("{}.{}", c.boogie_name, field),
-            ),
-            Ty::Trait { id, .. } => self.traits_by_id.get(id).map_or_else(
-                || format!("_Field.{field}"),
-                |t| format!("{}.{}", t.boogie_name, field),
-            ),
-            _ => format!("_Field.{field}"),
-        }
+        };
+        self.extra_fields.insert(name.clone());
+        name
     }
 
     pub fn fresh_var(&mut self, prefix: &str) -> String {
@@ -274,6 +289,22 @@ impl<'a> LowerCtx<'a> {
                 }
                 acc
             }
+            Ty::Newtype { id, base, .. } => {
+                let mut acc = self.type_constraint_at(expr, base, depth);
+                if let Some(nt) = self.newtypes_by_id.get(id)
+                    && nt.constraint.is_some()
+                {
+                    let p = BoogieExpr::app(
+                        format!("Newtype#{}.pred", nt.boogie_name),
+                        vec![expr.clone()],
+                    );
+                    acc = Some(match acc {
+                        None => p,
+                        Some(prev) => BoogieExpr::and(prev, p),
+                    });
+                }
+                acc
+            }
             Ty::Seq(inner) => self
                 .type_constraint_at(
                     &self.unbox_expr(
@@ -310,9 +341,20 @@ impl<'a> LowerCtx<'a> {
                     )
                 }),
             Ty::Datatype { id, args, .. } => self.datatypes_by_id.get(id).map(|dt| {
+                if !args.is_empty()
+                    && let Some(inst_name) = self
+                        .instantiated_dt_is
+                        .get(&(*id, canonical_ty_list_key(args)))
+                {
+                    return BoogieExpr::app(inst_name, vec![expr.clone()]);
+                }
                 let mut acc =
                     BoogieExpr::app(format!("$Is_{}", dt.boogie_name), vec![expr.clone()]);
-                if depth < 4 && !args.is_empty() && dt.type_params.len() == args.len() {
+                if depth < 4
+                    && !args.is_empty()
+                    && dt.type_params.len() == args.len()
+                    && !dt_is_self_recursive(dt)
+                {
                     let mapping: Vec<(u32, Ty)> = dt
                         .type_params
                         .iter()
@@ -491,4 +533,99 @@ pub fn translate_to_boogie(program: &RewrittenProgram, opts: &DafnyOptions) -> B
         decls: ctx.decls,
         procs: ctx.procs,
     }
+}
+
+pub(crate) fn canonical_ty_key(ty: &Ty) -> String {
+    match ty {
+        Ty::Bool => "B".to_owned(),
+        Ty::Int => "I".to_owned(),
+        Ty::Nat => "N".to_owned(),
+        Ty::Real => "R".to_owned(),
+        Ty::Char => "C".to_owned(),
+        Ty::Ordinal => "Ord".to_owned(),
+        Ty::Error => "Err".to_owned(),
+        Ty::BitVec(w) => format!("BV{w}"),
+        Ty::Object { nullable } => format!("Obj({nullable})"),
+        Ty::Seq(inner) => format!("Seq({})", canonical_ty_key(inner)),
+        Ty::Set(inner) => format!("Set({})", canonical_ty_key(inner)),
+        Ty::ISet(inner) => format!("ISet({})", canonical_ty_key(inner)),
+        Ty::MultiSet(inner) => format!("MSet({})", canonical_ty_key(inner)),
+        Ty::Ghost(inner) => format!("Ghost({})", canonical_ty_key(inner)),
+        Ty::Map(k, v) => format!("Map({},{})", canonical_ty_key(k), canonical_ty_key(v)),
+        Ty::IMap(k, v) => format!("IMap({},{})", canonical_ty_key(k), canonical_ty_key(v)),
+        Ty::Array {
+            dims,
+            elem,
+            nullable,
+        } => format!("Arr({dims},{nullable},{})", canonical_ty_key(elem)),
+        Ty::Tuple(es) => format!("Tup({})", canonical_ty_list_key(es)),
+        Ty::Arrow { kind, params, ret } => format!(
+            "Arrow({kind:?},{}->{})",
+            canonical_ty_list_key(params),
+            canonical_ty_key(ret)
+        ),
+        Ty::Datatype { id, args, .. } => {
+            format!("Dt({},{})", id.0, canonical_ty_list_key(args))
+        }
+        Ty::Subset { id, base, args, .. } => format!(
+            "Sub({},{},{})",
+            id.0,
+            canonical_ty_key(base),
+            canonical_ty_list_key(args)
+        ),
+        Ty::Newtype { id, base, .. } => format!("Nt({},{})", id.0, canonical_ty_key(base)),
+        Ty::Opaque { id, args, .. } => {
+            format!("Op({},{})", id.0, canonical_ty_list_key(args))
+        }
+        Ty::Class {
+            id, args, nullable, ..
+        } => format!("Cls({},{nullable},{})", id.0, canonical_ty_list_key(args)),
+        Ty::Trait {
+            id, args, nullable, ..
+        } => format!("Tr({},{nullable},{})", id.0, canonical_ty_list_key(args)),
+        Ty::TypeParam { id, .. } => format!("Tp({id})"),
+        Ty::Proxy(id) => format!("Px({id})"),
+    }
+}
+
+pub(crate) fn canonical_ty_list_key(tys: &[Ty]) -> String {
+    tys.iter()
+        .map(canonical_ty_key)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn ty_mentions_def(ty: &Ty, target: DefId) -> bool {
+    match ty {
+        Ty::Datatype { id, args, .. }
+        | Ty::Opaque { id, args, .. }
+        | Ty::Class { id, args, .. }
+        | Ty::Trait { id, args, .. } => {
+            *id == target || args.iter().any(|a| ty_mentions_def(a, target))
+        }
+        Ty::Subset { id, base, args, .. } => {
+            *id == target
+                || ty_mentions_def(base, target)
+                || args.iter().any(|a| ty_mentions_def(a, target))
+        }
+        Ty::Newtype { id, base, .. } => *id == target || ty_mentions_def(base, target),
+        Ty::Seq(inner)
+        | Ty::Set(inner)
+        | Ty::ISet(inner)
+        | Ty::MultiSet(inner)
+        | Ty::Ghost(inner)
+        | Ty::Array { elem: inner, .. } => ty_mentions_def(inner, target),
+        Ty::Map(k, v) | Ty::IMap(k, v) => ty_mentions_def(k, target) || ty_mentions_def(v, target),
+        Ty::Tuple(es) => es.iter().any(|e| ty_mentions_def(e, target)),
+        Ty::Arrow { params, ret, .. } => {
+            params.iter().any(|p| ty_mentions_def(p, target)) || ty_mentions_def(ret, target)
+        }
+        _ => false,
+    }
+}
+
+fn dt_is_self_recursive(dt: &DatatypeHir) -> bool {
+    dt.ctors
+        .iter()
+        .any(|ctor| ctor.params.iter().any(|f| ty_mentions_def(&f.ty, dt.id)))
 }

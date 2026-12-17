@@ -1986,45 +1986,63 @@ pub fn resolve_new_expr(
         let _ = ctx.unifier.unify(&out, exp);
         out = ctx.unifier.resolve(&out);
     }
-    let mut resolved_ctor_id: Option<DefId> = None;
+    let wanted_ctor = ctor
+        .map(|c| c.name.as_str())
+        .or(stripped_ctor_name.as_deref());
+    let (resolved_ctor_id, param_exps): (Option<DefId>, Vec<Ty>) =
+        if let Ty::Class { id, args, .. } = &out
+            && let Some(cl) = ctx.class_decl(*id).cloned()
+        {
+            let mapping: Vec<(u32, Ty)> = cl
+                .type_params
+                .iter()
+                .map(|tp| tp.id)
+                .zip(args.iter().cloned())
+                .collect();
+            let mut fallback_ctor = None;
+            let mut found = None;
+            for &mid in &cl.methods {
+                let Some(m) = ctx.method(mid) else {
+                    continue;
+                };
+                if m.kind != bayleaf_syntax::MethodKind::Constructor {
+                    continue;
+                }
+                if let Some(cname) = wanted_ctor {
+                    if m.name == cname {
+                        found = Some(m);
+                        break;
+                    }
+                } else if init.is_some() {
+                    if m.name == "constructor" {
+                        found = Some(m);
+                        break;
+                    }
+                    if fallback_ctor.is_none() {
+                        fallback_ctor = Some(m);
+                    }
+                } else if m.name == "constructor" && m.params.is_empty() {
+                    found = Some(m);
+                    break;
+                }
+            }
+            found.or(fallback_ctor).map_or_else(
+                || (None, Vec::new()),
+                |m| {
+                    (
+                        Some(m.id),
+                        m.params
+                            .iter()
+                            .map(|p| p.ty.substitute_params(&mapping))
+                            .collect(),
+                    )
+                },
+            )
+        } else {
+            (None, Vec::new())
+        };
     let mut resolved_args: Vec<TypedExpr> = Vec::new();
     if let Some(init_expr) = init {
-        let (ctor_found, param_exps): (Option<DefId>, Vec<Ty>) =
-            if let Ty::Class { id, args, .. } = &out
-                && let Some(cl) = ctx.class_decl(*id).cloned()
-            {
-                let mapping: Vec<(u32, Ty)> = cl
-                    .type_params
-                    .iter()
-                    .map(|tp| tp.id)
-                    .zip(args.iter().cloned())
-                    .collect();
-                let wanted_ctor = ctor
-                    .map(|c| c.name.as_str())
-                    .or(stripped_ctor_name.as_deref());
-                let ctor_opt = cl.methods.iter().find_map(|&mid| {
-                    let m = ctx.method(mid)?;
-                    if m.kind != bayleaf_syntax::MethodKind::Constructor {
-                        return None;
-                    }
-                    wanted_ctor.map_or(Some(m), |cname| (m.name == cname).then_some(m))
-                });
-                ctor_opt.map_or_else(
-                    || (None, Vec::new()),
-                    |m| {
-                        (
-                            Some(m.id),
-                            m.params
-                                .iter()
-                                .map(|p| p.ty.substitute_params(&mapping))
-                                .collect(),
-                        )
-                    },
-                )
-            } else {
-                (None, Vec::new())
-            };
-        resolved_ctor_id = ctor_found;
         match init_expr {
             Expr::Tuple(elems, _) => {
                 for (idx, elem) in elems.iter().enumerate() {

@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use bayleaf_resolve::{
-    ClassHir, DatatypeHir, DefId, FieldHir, FunctionHir, MethodHir, ResolvedProgram, SubsetTypeHir,
-    TraitHir, Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    ClassHir, DatatypeHir, DefId, FieldHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
+    SubsetTypeHir, TraitHir, Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
+    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
 };
 
 use crate::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
@@ -17,6 +17,7 @@ struct ReachableDefs {
     methods: HashSet<DefId>,
     consts: HashSet<DefId>,
     datatypes: HashSet<DefId>,
+    instantiated_datatypes: Vec<(DefId, Vec<Ty>)>,
     subsets: HashSet<DefId>,
     opaques: HashSet<DefId>,
     newtypes: HashSet<DefId>,
@@ -48,6 +49,7 @@ struct ReachBuilder<'a> {
     nt_idx: HashMap<DefId, usize>,
     cls_idx: HashMap<DefId, usize>,
     tr_idx: HashMap<DefId, usize>,
+    seen_inst_dts: HashSet<(DefId, String)>,
     defs: ReachableDefs,
     queue: VecDeque<ReachWorkItem>,
 }
@@ -111,6 +113,7 @@ impl<'a> ReachBuilder<'a> {
                 .enumerate()
                 .map(|(i, x)| (x.id, i))
                 .collect(),
+            seen_inst_dts: HashSet::new(),
             defs: ReachableDefs::default(),
             queue: VecDeque::new(),
         }
@@ -179,8 +182,19 @@ impl<'a> ReachBuilder<'a> {
                 }
                 self.visit_ty(ret);
             }
-            Ty::Datatype { id, args, .. }
-            | Ty::Opaque { id, args, .. }
+            Ty::Datatype { id, args, .. } => {
+                self.enqueue_def(*id);
+                if !args.is_empty() && !args.iter().any(super::expr::ty_contains_type_param) {
+                    let key = (*id, super::canonical_ty_list_key(args));
+                    if self.seen_inst_dts.insert(key) {
+                        self.defs.instantiated_datatypes.push((*id, args.clone()));
+                    }
+                }
+                for a in args {
+                    self.visit_ty(a);
+                }
+            }
+            Ty::Opaque { id, args, .. }
             | Ty::Class { id, args, .. }
             | Ty::Trait { id, args, .. } => {
                 self.enqueue_def(*id);
@@ -956,10 +970,42 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     emit_datatypes(ctx, &reachable);
     emit_tuples(ctx);
     emit_subsets(ctx, &reachable);
+    emit_newtypes(ctx, &reachable);
     emit_classes_and_traits(ctx, &reachable);
     emit_consts(ctx, &reachable);
     emit_functions(ctx, &reachable);
     emit_methods(ctx, &reachable);
+    emit_extra_fields(ctx);
+}
+
+fn emit_extra_fields(ctx: &mut LowerCtx<'_>) {
+    if ctx.extra_fields.is_empty() {
+        return;
+    }
+    let existing: HashSet<String> = ctx
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            BoogieDecl::Const { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut missing: Vec<String> = ctx
+        .extra_fields
+        .iter()
+        .filter(|name| !existing.contains(*name))
+        .cloned()
+        .collect();
+    missing.sort();
+    for fname in missing {
+        let uses = vec!["Heap".to_owned(), fname.clone()];
+        ctx.decls.push(BoogieDecl::Const {
+            name: fname,
+            sort: BoogieSort::Field,
+            unique: true,
+            uses,
+        });
+    }
 }
 
 fn ty_uses_heap(ty: &Ty) -> bool {
@@ -1460,7 +1506,37 @@ fn emit_field_decls(
             Box::new(BoogieExpr::var(&fname)),
         );
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
-        if let Some(tc) = ctx.type_constraint(&unboxed, &fld.ty) {
+        let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
+        if matches!(
+            fld.ty.unwrap_newtype_and_subset_base(),
+            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. }
+        ) {
+            let o_alloc = BoogieExpr::app(
+                "Unbox_Bool",
+                vec![BoogieExpr::Select(
+                    Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(o.clone()))),
+                    Box::new(BoogieExpr::var("alloc")),
+                )],
+            );
+            let val_alloc = BoogieExpr::implies(
+                o_alloc,
+                BoogieExpr::or(
+                    BoogieExpr::eq(unboxed.clone(), BoogieExpr::var("null")),
+                    BoogieExpr::app(
+                        "Unbox_Bool",
+                        vec![BoogieExpr::Select(
+                            Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(unboxed))),
+                            Box::new(BoogieExpr::var("alloc")),
+                        )],
+                    ),
+                ),
+            );
+            prop = Some(match prop {
+                None => val_alloc,
+                Some(prev) => BoogieExpr::and(prev, val_alloc),
+            });
+        }
+        if let Some(tc) = prop {
             let guard = BoogieExpr::and(
                 BoogieExpr::app("$IsGoodHeap", vec![h]),
                 BoogieExpr::neq(o, BoogieExpr::var("null")),
@@ -1608,6 +1684,7 @@ fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
 
 #[allow(clippy::too_many_lines)]
 fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
+    let instantiated_specs = seed_instantiated_datatypes(ctx, reachable);
     let datatypes: Vec<DatatypeHir> = ctx.prog.program.datatypes.clone();
     for dt in datatypes {
         if !reachable.datatypes.contains(&dt.id) {
@@ -1737,6 +1814,18 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         BoogieExpr::bin(
                             BBinOp::Lt,
                             BoogieExpr::app("Seq#Rank", vec![arg_exprs[f_idx].clone()]),
+                            BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
+                        ),
+                    );
+                } else if ctx.sort_of_ty(&field.ty) == BoogieSort::Box {
+                    fact = BoogieExpr::and(
+                        fact,
+                        BoogieExpr::bin(
+                            BBinOp::Lt,
+                            BoogieExpr::app(
+                                "DtRank",
+                                vec![BoogieExpr::app("Unbox_Dt", vec![arg_exprs[f_idx].clone()])],
+                            ),
                             BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
                         ),
                     );
@@ -1881,6 +1970,266 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             }
         }
     }
+    emit_instantiated_datatype_predicates(ctx, &instantiated_specs);
+}
+
+fn ty_may_have_constraint(
+    ty: &Ty,
+    subsets: &HashMap<DefId, &SubsetTypeHir>,
+    newtypes: &HashMap<DefId, &NewtypeHir>,
+) -> bool {
+    match ty {
+        Ty::Nat
+        | Ty::Datatype { .. }
+        | Ty::Object { nullable: false }
+        | Ty::Class {
+            nullable: false, ..
+        }
+        | Ty::Trait {
+            nullable: false, ..
+        }
+        | Ty::Array {
+            nullable: false, ..
+        } => true,
+        Ty::Subset { id, base, .. } => {
+            subsets.contains_key(id) || ty_may_have_constraint(base, subsets, newtypes)
+        }
+        Ty::Newtype { id, base, .. } => {
+            newtypes.get(id).is_some_and(|n| n.constraint.is_some())
+                || ty_may_have_constraint(base, subsets, newtypes)
+        }
+        Ty::Seq(inner)
+        | Ty::Set(inner)
+        | Ty::ISet(inner)
+        | Ty::MultiSet(inner)
+        | Ty::Ghost(inner) => ty_may_have_constraint(inner, subsets, newtypes),
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            ty_may_have_constraint(k, subsets, newtypes)
+                || ty_may_have_constraint(v, subsets, newtypes)
+        }
+        Ty::Tuple(es) => es.len() >= 2,
+        Ty::Arrow { ret, .. } => ty_may_have_constraint(ret, subsets, newtypes),
+        _ => false,
+    }
+}
+
+fn collect_concrete_dt_insts_in_ty(ty: &Ty, out: &mut Vec<(DefId, Vec<Ty>)>) {
+    match ty {
+        Ty::Datatype { id, args, .. } => {
+            if !args.is_empty() && !args.iter().any(super::expr::ty_contains_type_param) {
+                out.push((*id, args.clone()));
+            }
+            for a in args {
+                collect_concrete_dt_insts_in_ty(a, out);
+            }
+        }
+        Ty::Seq(inner)
+        | Ty::Set(inner)
+        | Ty::ISet(inner)
+        | Ty::MultiSet(inner)
+        | Ty::Ghost(inner)
+        | Ty::Array { elem: inner, .. } => collect_concrete_dt_insts_in_ty(inner, out),
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            collect_concrete_dt_insts_in_ty(k, out);
+            collect_concrete_dt_insts_in_ty(v, out);
+        }
+        Ty::Tuple(es) => {
+            for e in es {
+                collect_concrete_dt_insts_in_ty(e, out);
+            }
+        }
+        Ty::Arrow { params, ret, .. } => {
+            for p in params {
+                collect_concrete_dt_insts_in_ty(p, out);
+            }
+            collect_concrete_dt_insts_in_ty(ret, out);
+        }
+        Ty::Subset { base, args, .. } => {
+            collect_concrete_dt_insts_in_ty(base, out);
+            for a in args {
+                collect_concrete_dt_insts_in_ty(a, out);
+            }
+        }
+        Ty::Newtype { base, .. } => collect_concrete_dt_insts_in_ty(base, out),
+        Ty::Opaque { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => {
+            for a in args {
+                collect_concrete_dt_insts_in_ty(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn seed_instantiated_datatypes(
+    ctx: &mut LowerCtx<'_>,
+    reachable: &ReachableDefs,
+) -> Vec<(DefId, Vec<Ty>, String)> {
+    const MAX_INSTANTIATED_DTS: usize = 128;
+    let mut queue: VecDeque<(DefId, Vec<Ty>)> =
+        reachable.instantiated_datatypes.iter().cloned().collect();
+    let mut specs = Vec::new();
+    while let Some((id, args)) = queue.pop_front() {
+        if specs.len() >= MAX_INSTANTIATED_DTS {
+            break;
+        }
+        let Some(dt) = ctx.datatypes_by_id.get(&id).copied() else {
+            continue;
+        };
+        if dt.type_params.len() != args.len()
+            || !args
+                .iter()
+                .any(|a| ty_may_have_constraint(a, &ctx.subsets_by_id, &ctx.newtypes_by_id))
+        {
+            continue;
+        }
+        let key = (id, super::canonical_ty_list_key(&args));
+        if ctx.instantiated_dt_is.contains_key(&key) {
+            continue;
+        }
+        let inst_is_name = format!("$Is_{}$I{}", dt.boogie_name, specs.len());
+        ctx.instantiated_dt_is.insert(key, inst_is_name.clone());
+        specs.push((id, args.clone(), inst_is_name));
+
+        let mapping: Vec<(u32, Ty)> = dt
+            .type_params
+            .iter()
+            .zip(args.iter())
+            .map(|(tp, arg)| (tp.id, arg.clone()))
+            .collect();
+        let mut nested = Vec::new();
+        for ctor in &dt.ctors {
+            for field in &ctor.params {
+                let inst_ty = field.ty.substitute_params(&mapping);
+                collect_concrete_dt_insts_in_ty(&inst_ty, &mut nested);
+            }
+        }
+        for item in nested {
+            queue.push_back(item);
+        }
+    }
+    specs
+}
+
+fn emit_instantiated_datatype_predicates(
+    ctx: &mut LowerCtx<'_>,
+    specs: &[(DefId, Vec<Ty>, String)],
+) {
+    for (id, args, inst_is_name) in specs {
+        let Some(dt) = ctx.datatypes_by_id.get(id).copied().cloned() else {
+            continue;
+        };
+        let inst_uses = vec![inst_is_name.clone()];
+        ctx.decls.push(BoogieDecl::Function {
+            name: inst_is_name.clone(),
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: inst_uses.clone(),
+        });
+
+        let d_var = BoogieExpr::var("d");
+        let inst_d = BoogieExpr::app(inst_is_name, vec![d_var.clone()]);
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("d".to_owned(), BoogieSort::Datatype)],
+                vec![vec![inst_d.clone()]],
+                None,
+                BoogieExpr::implies(
+                    inst_d,
+                    BoogieExpr::app(format!("$Is_{}", dt.boogie_name), vec![d_var]),
+                ),
+            ),
+            uses: inst_uses.clone(),
+        });
+
+        let mapping: Vec<(u32, Ty)> = dt
+            .type_params
+            .iter()
+            .zip(args.iter())
+            .map(|(tp, arg)| (tp.id, arg.clone()))
+            .collect();
+        for ctor in &dt.ctors {
+            emit_instantiated_ctor_axioms(ctx, &dt, ctor, &mapping, inst_is_name, &inst_uses);
+        }
+    }
+}
+
+fn emit_instantiated_ctor_axioms(
+    ctx: &mut LowerCtx<'_>,
+    dt: &DatatypeHir,
+    ctor: &bayleaf_resolve::DatatypeCtorHir,
+    mapping: &[(u32, Ty)],
+    inst_is_name: &str,
+    inst_uses: &[String],
+) {
+    let d_var = BoogieExpr::var("d");
+    let inst_d = BoogieExpr::app(inst_is_name, vec![d_var.clone()]);
+    let c_fn = format!("{}.{}", dt.boogie_name, ctor.name);
+    let disc_fn = format!("is#{}.{}", dt.boogie_name, ctor.name);
+    let arg_vars: Vec<(String, BoogieSort)> = ctor
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("$a{i}"), ctx.sort_of_ty(&p.ty)))
+        .collect();
+    let arg_exprs: Vec<BoogieExpr> = arg_vars.iter().map(|(n, _)| BoogieExpr::var(n)).collect();
+    let ctor_term = if ctor.params.is_empty() {
+        BoogieExpr::var(&c_fn)
+    } else {
+        BoogieExpr::app(&c_fn, arg_exprs.clone())
+    };
+
+    let mut prem = BoogieExpr::BoolLit(true);
+    for (f_idx, field) in ctor.params.iter().enumerate() {
+        let inst_ty = field.ty.substitute_params(mapping);
+        let coerced = ctx.coerce_to_expected_sort(arg_exprs[f_idx].clone(), &field.ty, &inst_ty);
+        if let Some(c) = ctx.type_constraint(&coerced, &inst_ty) {
+            prem = BoogieExpr::and(prem, c);
+        }
+    }
+    let inst_ctor = BoogieExpr::app(inst_is_name, vec![ctor_term.clone()]);
+    if arg_vars.is_empty() {
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: inst_ctor,
+            uses: inst_uses.to_vec(),
+        });
+    } else {
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                arg_vars,
+                vec![vec![ctor_term]],
+                None,
+                BoogieExpr::implies(prem, inst_ctor),
+            ),
+            uses: inst_uses.to_vec(),
+        });
+    }
+
+    for field in &ctor.params {
+        let inst_ty = field.ty.substitute_params(mapping);
+        let f_expr = BoogieExpr::app(
+            format!("{}.{}", dt.boogie_name, field.name),
+            vec![d_var.clone()],
+        );
+        let coerced = ctx.coerce_to_expected_sort(f_expr.clone(), &field.ty, &inst_ty);
+        if let Some(fc) = ctx.type_constraint(&coerced, &inst_ty) {
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr: BoogieExpr::forall(
+                    vec![("d".to_owned(), BoogieSort::Datatype)],
+                    vec![vec![inst_d.clone(), f_expr]],
+                    None,
+                    BoogieExpr::implies(
+                        BoogieExpr::and(
+                            inst_d.clone(),
+                            BoogieExpr::app(&disc_fn, vec![d_var.clone()]),
+                        ),
+                        fc,
+                    ),
+                ),
+                uses: inst_uses.to_vec(),
+            });
+        }
+    }
 }
 
 fn emit_tuples(ctx: &mut LowerCtx<'_>) {
@@ -1902,7 +2251,7 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
             uses: uses.clone(),
         });
         ctx.decls.push(BoogieDecl::Function {
-            name: is_name,
+            name: is_name.clone(),
             params: vec![("d".to_owned(), BoogieSort::Datatype)],
             ret: BoogieSort::Bool,
             body: None,
@@ -1928,6 +2277,7 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
             let proj = BoogieExpr::app(format!("{dt_name}._{i}"), vec![ctor_app.clone()]);
             conj = BoogieExpr::and(conj, BoogieExpr::eq(proj, arg.clone()));
         }
+        conj = BoogieExpr::and(conj, BoogieExpr::app(&is_name, vec![ctor_app.clone()]));
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(vars, vec![vec![ctor_app]], None, conj),
             uses,
@@ -1955,10 +2305,41 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     }
 }
 
+fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
+    let newtypes: Vec<NewtypeHir> = ctx.prog.program.newtypes.clone();
+    for nt in newtypes {
+        if !reachable.newtypes.contains(&nt.id) {
+            continue;
+        }
+        let (Some(binder), Some(constraint)) = (&nt.binder, &nt.constraint) else {
+            continue;
+        };
+        let pred_fn = format!("Newtype#{}.pred", nt.boogie_name);
+        let base_sort = ctx.sort_of_ty(&nt.base);
+        let mut env = HashMap::new();
+        env.insert(binder.id, BoogieExpr::var(&binder.name));
+        let body = lower_expr(ctx, constraint, &env, None);
+        ctx.decls.push(BoogieDecl::Function {
+            name: pred_fn.clone(),
+            params: vec![(binder.name.clone(), base_sort)],
+            ret: BoogieSort::Bool,
+            body: Some(body),
+            uses: vec![pred_fn],
+        });
+    }
+}
+
 fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let consts = ctx.prog.program.consts.clone();
     for c in consts {
         if !reachable.consts.contains(&c.id) {
+            continue;
+        }
+        if !c.is_static
+            && c.enclosing_type.is_some_and(|eid| {
+                ctx.classes_by_id.contains_key(&eid) || ctx.traits_by_id.contains_key(&eid)
+            })
+        {
             continue;
         }
         let sort = ctx.sort_of_ty(&c.ty);
@@ -2107,6 +2488,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             .this_param
             .as_ref()
             .map(|tp| BoogieExpr::var(format!("v_{}", tp.id.0)));
+        ctx.cur_this_sort = f.this_param.as_ref().map(|tp| ctx.sort_of_ty(&tp.ty));
         let mut req_conj = BoogieExpr::BoolLit(true);
         if let Some(tp) = &f.this_param
             && let Some(c) = ctx.type_constraint(&BoogieExpr::var(format!("v_{}", tp.id.0)), &tp.ty)
@@ -2332,6 +2714,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             }
         }
         ctx.cur_this = None;
+        ctx.cur_this_sort = None;
 
         // Well-formedness check procedure
         if !f.verify_disabled && !f.is_axiom && (!f.is_included || ctx.opts.verify_included_files) {

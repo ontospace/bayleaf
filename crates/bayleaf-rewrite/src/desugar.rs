@@ -35,6 +35,11 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
     for sub in &mut prog.subsets {
         desugar_expr(&mut ctx, &mut sub.constraint);
     }
+    for nt in &mut prog.newtypes {
+        if let Some(constraint) = &mut nt.constraint {
+            desugar_expr(&mut ctx, constraint);
+        }
+    }
     for c in &mut prog.consts {
         if let Some(init) = &mut c.init {
             desugar_expr(&mut ctx, init);

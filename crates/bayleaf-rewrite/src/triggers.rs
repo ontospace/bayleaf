@@ -11,6 +11,11 @@ pub fn rewrite_quantifiers_and_triggers(prog: &mut ResolvedProgram) {
     for sub in &mut prog.subsets {
         rewrite_expr_quantifiers(&mut sub.constraint);
     }
+    for nt in &mut prog.newtypes {
+        if let Some(constraint) = &mut nt.constraint {
+            rewrite_expr_quantifiers(constraint);
+        }
+    }
     for c in &mut prog.consts {
         if let Some(init) = &mut c.init {
             rewrite_expr_quantifiers(init);

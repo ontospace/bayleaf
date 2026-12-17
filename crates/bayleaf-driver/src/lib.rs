@@ -955,4 +955,105 @@ method ArrayOps()
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::Success, "out={out}");
     }
+
+    #[test]
+    fn verifies_tuple_return_type() {
+        let src = r"
+method Pair() returns (r: (int, int))
+  ensures r.0 == 0 && r.1 == 0
+{
+  return (0, 0);
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_scientific_and_trailing_dot_reals() {
+        let src = r"
+method RealLiterals()
+{
+  assert 1.23e2 == 123.0;
+  assert 5e-1 == 0.5;
+  assert 1_000. == 1000.0;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_set_comprehension_over_class_field() {
+        let src = r"
+class Holder {
+  var elems: set<int>
+  constructor() ensures elems == {1, 2} { elems := {1, 2}; }
+  function CopyElems(): set<int>
+    reads this
+  {
+    set x | x in this.elems
+  }
+}
+method CheckHolder()
+{
+  var h := new Holder();
+  var s := h.CopyElems();
+  assert 1 in s && 2 in s;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn rejects_assume_with_wf_violation() {
+        let src = r"
+method AssumeDivZero(x: int)
+{
+  assume 10 / x == 1;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn rejects_newtype_arithmetic_overflow() {
+        let src = r"
+newtype int32 = x | -2147483648 <= x < 2147483648
+method NewtypeOverflow(a: int32, b: int32) returns (c: int32)
+{
+  c := a + b;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn verifies_generic_datatype_mutual_decreases() {
+        let src = r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+datatype Expr = Num(n: int) | Add(args: List<Expr>)
+
+function Eval(e: Expr): int
+  decreases e
+{
+  match e
+  case Num(n) => n
+  case Add(args) => EvalList(args)
+}
+
+function EvalList(es: List<Expr>): int
+  decreases es
+{
+  match es
+  case Nil => 0
+  case Cons(h, t) => Eval(h) + EvalList(t)
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
 }

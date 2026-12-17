@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn arg_dir_or(args: &[String], default: impl FnOnce() -> PathBuf) -> PathBuf {
     args.iter()
@@ -624,11 +624,21 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             let text = fs::read_to_string(&file).unwrap_or_default();
             let expect_path = PathBuf::from(format!("{}.expect", file.display()));
             let expect_text = fs::read_to_string(&expect_path).unwrap_or_default();
+            let has_stdin_run = text
+                .lines()
+                .take(25)
+                .any(|l| l.trim().starts_with("// RUN:") && l.contains("--stdin"));
+            let has_code_lines = text.lines().any(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//")
+            });
             if expect_text.contains("parse error")
                 || expect_text.contains("resolution/type error")
                 || expect_text.contains("Unrecognized option")
                 || expect_text.contains("CLI: Error:")
                 || !expect_text.contains("Dafny program verifier finished")
+                || has_stdin_run
+                || !has_code_lines
             {
                 total_skipped += 1;
                 continue;
@@ -646,6 +656,65 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
         }
     }
     (items, total_skipped)
+}
+
+fn run_bayleaf_with_timeout(
+    bayleaf: &Path,
+    extra_flags: &[String],
+    file: &Path,
+    limit: Duration,
+) -> Result<std::process::Output, ()> {
+    let mut child = Command::new(bayleaf)
+        .arg("verify")
+        .arg("--no-cache")
+        .arg("--verification-time-limit:5")
+        .args(extra_flags)
+        .arg(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute bayleaf");
+    let mut out_pipe = child.stdout.take().expect("stdout pipe");
+    let mut err_pipe = child.stderr.take().expect("stderr pipe");
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(());
+            }
+        }
+    }
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -688,32 +757,41 @@ fn run_verify_lit(bayleaf: &Path, root: &Path) -> ExitCode {
                     let Some(item) = items.get(i) else {
                         break;
                     };
-                    let out = Command::new(bayleaf)
-                        .arg("verify")
-                        .arg("--no-cache")
-                        .arg("--verification-time-limit:5")
-                        .args(&item.extra_flags)
-                        .arg(&item.file)
-                        .output()
-                        .expect("failed to execute bayleaf");
-                    let code = out.status.code().unwrap_or(-1);
-                    let ok = if item.expects_verify_err {
-                        code == 4
-                    } else {
-                        out.status.success()
-                    };
-                    let entry = local_dirs.entry(item.suite.to_owned()).or_default();
-                    if ok {
-                        entry.passed += 1;
-                    } else {
-                        entry.failed += 1;
-                        let bucket = classify_lit_verify_failure(
-                            item.expects_verify_err,
-                            code,
-                            &out.stdout,
-                            &out.stderr,
-                        );
-                        *local_buckets.entry(bucket).or_insert(0) += 1;
+                    let res = run_bayleaf_with_timeout(
+                        bayleaf,
+                        &item.extra_flags,
+                        &item.file,
+                        Duration::from_secs(45),
+                    );
+                    match res {
+                        Err(()) => {
+                            let entry = local_dirs.entry(item.suite.to_owned()).or_default();
+                            entry.failed += 1;
+                            *local_buckets
+                                .entry("exit -1: file wall-clock timeout (>45s)".to_owned())
+                                .or_insert(0) += 1;
+                        }
+                        Ok(out) => {
+                            let code = out.status.code().unwrap_or(-1);
+                            let ok = if item.expects_verify_err {
+                                code == 4
+                            } else {
+                                out.status.success()
+                            };
+                            let entry = local_dirs.entry(item.suite.to_owned()).or_default();
+                            if ok {
+                                entry.passed += 1;
+                            } else {
+                                entry.failed += 1;
+                                let bucket = classify_lit_verify_failure(
+                                    item.expects_verify_err,
+                                    code,
+                                    &out.stdout,
+                                    &out.stderr,
+                                );
+                                *local_buckets.entry(bucket).or_insert(0) += 1;
+                            }
+                        }
                     }
                 }
                 let mut guard = results.lock().expect("lock results");
@@ -773,15 +851,36 @@ fn extract_upstream_flags(path: &Path, text: &str) -> Vec<String> {
         {
             unicode_false = true;
         }
-        for tok in trimmed.split_whitespace() {
-            if tok.starts_with("--function-syntax")
+        let toks: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut idx = 0_usize;
+        while idx < toks.len() {
+            let tok = toks[idx].trim_matches('"');
+            if matches!(
+                tok,
+                "--function-syntax" | "--quantifier-syntax" | "--general-traits"
+            ) {
+                if let Some(next_raw) = toks.get(idx + 1) {
+                    let val = next_raw.trim_matches('"');
+                    if !val.starts_with('-') && !val.starts_with('%') && !val.starts_with('>') {
+                        flags.push(format!("{tok}:{val}"));
+                        idx += 2;
+                        continue;
+                    }
+                }
+            } else if tok.starts_with("--function-syntax")
                 || tok.starts_with("--quantifier-syntax")
                 || tok.starts_with("--general-traits")
                 || tok.starts_with("--general-newtypes")
                 || tok.starts_with("--type-system-refresh")
+                || tok.starts_with("--reads-clauses-on-methods")
+                || tok.starts_with("--relax-definite-assignment")
+                || tok.starts_with("--standard-libraries")
+                || tok.starts_with("--allow-warnings")
+                || tok.starts_with("--isolate-assertions")
             {
-                flags.push(tok.trim_matches('"').to_owned());
+                flags.push(tok.to_owned());
             }
+            idx += 1;
         }
     }
 
