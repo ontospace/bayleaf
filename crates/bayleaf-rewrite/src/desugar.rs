@@ -34,10 +34,16 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
 
     for sub in &mut prog.subsets {
         desugar_expr(&mut ctx, &mut sub.constraint);
+        if let bayleaf_resolve::TypedWitness::Expr(w) = &mut sub.witness {
+            desugar_expr(&mut ctx, w);
+        }
     }
     for nt in &mut prog.newtypes {
         if let Some(constraint) = &mut nt.constraint {
             desugar_expr(&mut ctx, constraint);
+        }
+        if let bayleaf_resolve::TypedWitness::Expr(w) = &mut nt.witness {
+            desugar_expr(&mut ctx, w);
         }
     }
     for c in &mut prog.consts {
@@ -256,7 +262,14 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 ty: tmp.ty.clone(),
                 span: sp,
             };
-            let mut chain: Option<TypedExpr> = None;
+            let case_pats: Vec<&TypedPattern> = cases.iter().map(|c| &c.pattern).collect();
+            let exhaustive = !cases.is_empty()
+                && match_is_syntactically_exhaustive(&scrutinee.ty, &case_pats, ctx.datatypes);
+            let mut chain: Option<TypedExpr> = (!exhaustive).then(|| TypedExpr {
+                kind: TypedExprKind::Unreachable,
+                ty: out_ty.clone(),
+                span: sp,
+            });
             for c in cases.iter().rev() {
                 let (cond, bindings) = compile_pattern(&tmp_ref, &c.pattern, ctx.datatypes);
                 let mut body = c.body.clone();
@@ -351,7 +364,86 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
+        | TypedExprKind::Unreachable
         | TypedExprKind::Error => {}
+    }
+}
+
+fn pat_is_irrefutable(pat: &TypedPattern) -> bool {
+    match pat {
+        TypedPattern::Wildcard(..) | TypedPattern::Var(..) => true,
+        TypedPattern::Tuple { elems, .. } => elems.iter().all(pat_is_irrefutable),
+        TypedPattern::Or { left, right, .. } => {
+            pat_is_irrefutable(left) || pat_is_irrefutable(right)
+        }
+        TypedPattern::Lit(..) | TypedPattern::Ctor { .. } => false,
+    }
+}
+
+fn collect_covered_ctors(
+    pat: &TypedPattern,
+    dt_id: bayleaf_resolve::DefId,
+    covered: &mut Vec<usize>,
+) {
+    match pat {
+        TypedPattern::Ctor {
+            datatype,
+            ctor_idx,
+            args,
+            ..
+        } if *datatype == dt_id && args.iter().all(pat_is_irrefutable) => {
+            covered.push(*ctor_idx);
+        }
+        TypedPattern::Or { left, right, .. } => {
+            collect_covered_ctors(left, dt_id, covered);
+            collect_covered_ctors(right, dt_id, covered);
+        }
+        _ => {}
+    }
+}
+
+fn collect_covered_bools(pat: &TypedPattern, seen_true: &mut bool, seen_false: &mut bool) {
+    match pat {
+        TypedPattern::Lit(e) => match e.kind {
+            TypedExprKind::BoolLit(true) => *seen_true = true,
+            TypedExprKind::BoolLit(false) => *seen_false = true,
+            _ => {}
+        },
+        TypedPattern::Or { left, right, .. } => {
+            collect_covered_bools(left, seen_true, seen_false);
+            collect_covered_bools(right, seen_true, seen_false);
+        }
+        _ => {}
+    }
+}
+
+fn match_is_syntactically_exhaustive(
+    scrut_ty: &Ty,
+    cases: &[&TypedPattern],
+    datatypes: &[DatatypeHir],
+) -> bool {
+    if cases.iter().any(|p| pat_is_irrefutable(p)) {
+        return true;
+    }
+    match scrut_ty.unwrap_newtype_and_subset_base() {
+        Ty::Datatype { id, .. } => {
+            let Some(dt) = datatypes.iter().find(|d| d.id == *id) else {
+                return false;
+            };
+            let mut covered = Vec::new();
+            for p in cases {
+                collect_covered_ctors(p, *id, &mut covered);
+            }
+            (0..dt.ctors.len()).all(|idx| covered.contains(&idx))
+        }
+        Ty::Bool => {
+            let (mut t, mut f) = (false, false);
+            for p in cases {
+                collect_covered_bools(p, &mut t, &mut f);
+            }
+            t && f
+        }
+        _ => false,
     }
 }
 
@@ -603,7 +695,23 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 ty: tmp.ty.clone(),
                 span: sp,
             };
-            let mut chain: Option<TypedStmt> = None;
+            let case_pats: Vec<&TypedPattern> = cases.iter().map(|c| &c.pattern).collect();
+            let exhaustive = !cases.is_empty()
+                && match_is_syntactically_exhaustive(&scrutinee.ty, &case_pats, ctx.datatypes);
+            let mut chain: Option<TypedStmt> = (!exhaustive).then_some(TypedStmt {
+                kind: TypedStmtKind::Assert {
+                    label: None,
+                    expr: TypedExpr {
+                        kind: TypedExprKind::BoolLit(false),
+                        ty: Ty::Bool,
+                        span: sp,
+                    },
+                    by_block: None,
+                    is_split_here: false,
+                    is_focus: false,
+                },
+                span: sp,
+            });
             for c in cases.iter().rev() {
                 let (cond, bindings) = compile_pattern(&tmp_ref, &c.pattern, ctx.datatypes);
                 let mut branch_stmts = Vec::new();

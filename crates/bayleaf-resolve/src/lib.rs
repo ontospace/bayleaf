@@ -84,6 +84,9 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         s.base = default_proxy(&unifier.resolve(&s.base));
         s.binder.ty = default_proxy(&unifier.resolve(&s.binder.ty));
         finalize_expr_types(unifier, &mut s.constraint);
+        if let TypedWitness::Expr(w) = &mut s.witness {
+            finalize_expr_types(unifier, w);
+        }
     }
     for n in &mut ctx.program.newtypes {
         n.base = default_proxy(&unifier.resolve(&n.base));
@@ -97,6 +100,9 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         }
         if let Some(c) = &mut n.constraint {
             finalize_expr_types(unifier, c);
+        }
+        if let TypedWitness::Expr(w) = &mut n.witness {
+            finalize_expr_types(unifier, w);
         }
     }
     for c in &mut ctx.program.classes {
@@ -488,7 +494,8 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
-        | TypedExprKind::Error => {}
+        | TypedExprKind::Error
+        | TypedExprKind::Unreachable => {}
     }
 }
 

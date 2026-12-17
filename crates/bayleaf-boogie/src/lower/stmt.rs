@@ -10,7 +10,7 @@ use bayleaf_resolve::{
 use crate::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    emit_wf_cmds, lower_decreases_pair, lower_expr, wf_expr, wf_expr_with_callee_decreases,
+    emit_wf_cmds, lower_decreases_pair_typed, lower_expr, wf_expr, wf_expr_with_callee_decreases,
 };
 
 fn default_fuel() -> BoogieExpr {
@@ -49,40 +49,48 @@ pub fn eval_callee_decreases<S: BuildHasher + Clone>(
     callee: &FunctionHir,
     args: &[TypedExpr],
     env: &HashMap<LocalId, BoogieExpr, S>,
-) -> Vec<BoogieExpr> {
+) -> (Vec<BoogieExpr>, Vec<Ty>) {
     let mut c_env = HashMap::new();
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
     }
     if callee.decreases.is_empty() {
-        default_decreases_for_params(&callee.params, &c_env).0
+        default_decreases_for_params(&callee.params, &c_env)
     } else {
-        callee
-            .decreases
-            .iter()
-            .filter_map(|d| match d {
-                TypedDecreases::Expr(e) => Some(lower_expr(ctx, e, &c_env, None)),
-                TypedDecreases::Star(_) => None,
-            })
-            .collect()
+        let mut exprs = Vec::new();
+        let mut tys = Vec::new();
+        for d in &callee.decreases {
+            if let TypedDecreases::Expr(e) = d {
+                exprs.push(lower_expr(ctx, e, &c_env, None));
+                tys.push(e.ty.clone());
+            }
+        }
+        (exprs, tys)
     }
 }
 
 #[must_use]
 pub fn build_lex_decreases(
+    ctx: &LowerCtx<'_>,
     new_decs: &[BoogieExpr],
+    new_tys: &[Ty],
     old_decs: &[BoogieExpr],
-    tys: &[Ty],
+    old_tys: &[Ty],
 ) -> BoogieExpr {
     if new_decs.is_empty() || new_decs.len() != old_decs.len() {
         return BoogieExpr::BoolLit(true);
     }
     let mut acc = BoogieExpr::BoolLit(false);
     for idx in (0..new_decs.len()).rev() {
-        let ty = tys.get(idx).unwrap_or(&Ty::Int);
-        let lt = lower_decreases_pair(&new_decs[idx], &old_decs[idx], ty);
-        let eq = BoogieExpr::eq(new_decs[idx].clone(), old_decs[idx].clone());
+        let n_ty = new_tys.get(idx).unwrap_or(&Ty::Int);
+        let o_ty = old_tys.get(idx).unwrap_or(&Ty::Int);
+        let lt = lower_decreases_pair_typed(&new_decs[idx], n_ty, &old_decs[idx], o_ty);
+        let eq = if ctx.sort_of_ty(n_ty) == ctx.sort_of_ty(o_ty) {
+            BoogieExpr::eq(new_decs[idx].clone(), old_decs[idx].clone())
+        } else {
+            BoogieExpr::BoolLit(false)
+        };
         acc = BoogieExpr::or(lt, BoogieExpr::and(eq, acc));
     }
     acc
@@ -1108,28 +1116,58 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             match init {
                 Some(TypedVarInit::Assign(rhs_list)) => {
                     let mut pairs = Vec::new();
-                    for (idx, r) in rhs_list.iter().enumerate() {
-                        if let Some((vname, vty, vsp)) = lhs_names.get(idx) {
-                            match r {
-                                TypedAssignRhs::Expr(e) => {
-                                    let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
-                                    if let Some(tc) = pb.ctx.type_constraint(&le, vty) {
-                                        let meta = pb.ctx.alloc_assert(
-                                            e.span,
-                                            Some(*vsp),
-                                            format!("value might not satisfy type '{vty}'"),
-                                            "well-formedness",
-                                        );
-                                        out.push(BoogieCmd::Assert(meta, tc));
+                    if lhs_names.len() >= 2
+                        && rhs_list.len() == 1
+                        && let Some(TypedAssignRhs::Expr(e)) = rhs_list.first()
+                    {
+                        pb.ctx.ensure_tuple_arity(lhs_names.len());
+                        let le = lower_rhs_with_alloc(pb, e, fuel, out);
+                        let tup_var = pb.ctx.fresh_var("tup");
+                        pb.locals.push((tup_var.clone(), BoogieSort::Datatype));
+                        out.push(BoogieCmd::Assign(vec![(tup_var.clone(), le)]));
+                        for (idx, (vname, vty, vsp)) in lhs_names.iter().enumerate() {
+                            let proj = BoogieExpr::app(
+                                format!("_System.Tuple{}._{idx}", lhs_names.len()),
+                                vec![BoogieExpr::var(&tup_var)],
+                            );
+                            let unboxed = pb.ctx.unbox_expr(proj, vty);
+                            if let Some(tc) = pb.ctx.type_constraint(&unboxed, vty) {
+                                let meta = pb.ctx.alloc_assert(
+                                    e.span,
+                                    Some(*vsp),
+                                    format!("value might not satisfy type '{vty}'"),
+                                    "well-formedness",
+                                );
+                                out.push(BoogieCmd::Assert(meta, tc));
+                            }
+                            pairs.push((vname.clone(), unboxed));
+                        }
+                    } else {
+                        for (idx, r) in rhs_list.iter().enumerate() {
+                            if let Some((vname, vty, vsp)) = lhs_names.get(idx) {
+                                match r {
+                                    TypedAssignRhs::Expr(e) => {
+                                        let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
+                                        let coerced =
+                                            pb.ctx.coerce_to_expected_sort(le, &e.ty, vty);
+                                        if let Some(tc) = pb.ctx.type_constraint(&coerced, vty) {
+                                            let meta = pb.ctx.alloc_assert(
+                                                e.span,
+                                                Some(*vsp),
+                                                format!("value might not satisfy type '{vty}'"),
+                                                "well-formedness",
+                                            );
+                                            out.push(BoogieCmd::Assert(meta, tc));
+                                        }
+                                        pairs.push((vname.clone(), coerced));
                                     }
-                                    pairs.push((vname.clone(), le));
-                                }
-                                TypedAssignRhs::Havoc(_) => {
-                                    out.push(BoogieCmd::Havoc(vec![vname.clone()]));
-                                    if let Some(tc) =
-                                        pb.ctx.type_constraint(&BoogieExpr::var(vname), vty)
-                                    {
-                                        out.push(BoogieCmd::Assume(tc));
+                                    TypedAssignRhs::Havoc(_) => {
+                                        out.push(BoogieCmd::Havoc(vec![vname.clone()]));
+                                        if let Some(tc) =
+                                            pb.ctx.type_constraint(&BoogieExpr::var(vname), vty)
+                                        {
+                                            out.push(BoogieCmd::Assume(tc));
+                                        }
                                     }
                                 }
                             }
@@ -1181,27 +1219,59 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             }
         }
         TypedStmtKind::Assign { lhs, rhs } => {
+            let unpacked_tup = if lhs.len() >= 2
+                && rhs.len() == 1
+                && let Some(TypedAssignRhs::Expr(e)) = rhs.first()
+            {
+                pb.ctx.ensure_tuple_arity(lhs.len());
+                let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
+                let tup_var = pb.ctx.fresh_var("tup");
+                pb.locals.push((tup_var.clone(), BoogieSort::Datatype));
+                out.push(BoogieCmd::Assign(vec![(tup_var.clone(), le)]));
+                Some((tup_var, e.span))
+            } else {
+                None
+            };
             let mut pairs = Vec::new();
             let mut havocs = Vec::new();
             for (idx, l) in lhs.iter().enumerate() {
                 match l {
                     TypedAssignLhs::Local(lid, _, lty, lsp) => {
                         let vname = pb.register_local(*lid, lty);
-                        match rhs.get(idx) {
-                            Some(TypedAssignRhs::Expr(e)) => {
-                                let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
-                                if let Some(tc) = pb.ctx.type_constraint(&le, lty) {
-                                    let meta = pb.ctx.alloc_assert(
-                                        e.span,
-                                        Some(*lsp),
-                                        format!("value might not satisfy type '{lty}'"),
-                                        "well-formedness",
-                                    );
-                                    out.push(BoogieCmd::Assert(meta, tc));
-                                }
-                                pairs.push((vname, le));
+                        if let Some((tup_var, rhs_sp)) = &unpacked_tup {
+                            let proj = BoogieExpr::app(
+                                format!("_System.Tuple{}._{idx}", lhs.len()),
+                                vec![BoogieExpr::var(tup_var)],
+                            );
+                            let unboxed = pb.ctx.unbox_expr(proj, lty);
+                            if let Some(tc) = pb.ctx.type_constraint(&unboxed, lty) {
+                                let meta = pb.ctx.alloc_assert(
+                                    *rhs_sp,
+                                    Some(*lsp),
+                                    format!("value might not satisfy type '{lty}'"),
+                                    "well-formedness",
+                                );
+                                out.push(BoogieCmd::Assert(meta, tc));
                             }
-                            _ => havocs.push(vname),
+                            pairs.push((vname, unboxed));
+                        } else {
+                            match rhs.get(idx) {
+                                Some(TypedAssignRhs::Expr(e)) => {
+                                    let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
+                                    let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
+                                    if let Some(tc) = pb.ctx.type_constraint(&coerced, lty) {
+                                        let meta = pb.ctx.alloc_assert(
+                                            e.span,
+                                            Some(*lsp),
+                                            format!("value might not satisfy type '{lty}'"),
+                                            "well-formedness",
+                                        );
+                                        out.push(BoogieCmd::Assert(meta, tc));
+                                    }
+                                    pairs.push((vname, coerced));
+                                }
+                                _ => havocs.push(vname),
+                            }
                         }
                     }
                     TypedAssignLhs::Field {
@@ -1213,7 +1283,13 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     } => {
                         pb.emit_wf(receiver, out);
                         let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.clone());
-                        let lv = if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
+                        let lv = if let Some((tup_var, _)) = &unpacked_tup {
+                            let proj = BoogieExpr::app(
+                                format!("_System.Tuple{}._{idx}", lhs.len()),
+                                vec![BoogieExpr::var(tup_var)],
+                            );
+                            pb.ctx.unbox_expr(proj, ty)
+                        } else if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
                             lower_rhs_with_alloc(pb, e, fuel.clone(), out)
                         } else {
                             let tmp = pb.ctx.fresh_var("havoc_field");
@@ -1505,22 +1581,22 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     }
                     (es, ts)
                 };
-                let new_decs = if callee.decreases.is_empty() {
-                    default_decreases_for_params(&callee.params, &c_env).0
+                let (new_decs, new_tys) = if callee.decreases.is_empty() {
+                    default_decreases_for_params(&callee.params, &c_env)
                 } else {
-                    callee
-                        .decreases
-                        .iter()
-                        .filter_map(|d| match d {
-                            TypedDecreases::Expr(e) => {
-                                Some(lower_expr(pb.ctx, e, &c_env, fuel.clone()))
-                            }
-                            TypedDecreases::Star(_) => None,
-                        })
-                        .collect()
+                    let mut es = Vec::new();
+                    let mut ts = Vec::new();
+                    for d in &callee.decreases {
+                        if let TypedDecreases::Expr(e) = d {
+                            es.push(lower_expr(pb.ctx, e, &c_env, fuel.clone()));
+                            ts.push(e.ty.clone());
+                        }
+                    }
+                    (es, ts)
                 };
                 if !old_decs.is_empty() && new_decs.len() == old_decs.len() {
-                    let term = build_lex_decreases(&new_decs, &old_decs, &dec_tys);
+                    let term =
+                        build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
                     let meta = pb.ctx.alloc_assert(
                         sp,
                         None,
@@ -2221,7 +2297,7 @@ fn lower_while(
             .map(|(e, _)| lower_expr(pb.ctx, e, &pb.env, fuel.clone()))
             .collect();
         let old_decs: Vec<BoogieExpr> = dec_entry_vars.iter().map(|(_, v)| v.clone()).collect();
-        let term = build_lex_decreases(&new_decs, &old_decs, &dec_tys);
+        let term = build_lex_decreases(pb.ctx, &new_decs, &dec_tys, &old_decs, &dec_tys);
         let meta = pb.ctx.alloc_assert(
             sp,
             None,

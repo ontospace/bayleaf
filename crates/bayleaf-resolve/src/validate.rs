@@ -968,7 +968,8 @@ fn validate_expr(
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
-        | TypedExprKind::Error => {}
+        | TypedExprKind::Error
+        | TypedExprKind::Unreachable => {}
     }
 }
 

@@ -929,6 +929,8 @@ fn register_type_decl(
                     ty: Ty::Bool,
                     span: td.span,
                 },
+                witness: crate::hir::TypedWitness::Default,
+                file_id,
                 span: td.span,
             });
             pending.subsets.push(PendingSubset {
@@ -3150,6 +3152,8 @@ fn register_newtype(
         base: init_base,
         binder,
         constraint: None,
+        witness: crate::hir::TypedWitness::Default,
+        file_id,
         consts: Vec::new(),
         functions: Vec::new(),
         methods: Vec::new(),
@@ -4905,7 +4909,8 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
-        | TypedExprKind::Error => {}
+        | TypedExprKind::Error
+        | TypedExprKind::Unreachable => {}
     }
 }
 

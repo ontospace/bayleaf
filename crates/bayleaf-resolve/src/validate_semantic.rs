@@ -2407,7 +2407,8 @@ fn check_expr_sem(
         | TypedExprKind::CharLit(_)
         | TypedExprKind::StringLit(_)
         | TypedExprKind::Null
-        | TypedExprKind::Error => {}
+        | TypedExprKind::Error
+        | TypedExprKind::Unreachable => {}
     }
 }
 

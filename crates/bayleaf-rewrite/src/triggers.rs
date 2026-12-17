@@ -10,10 +10,16 @@ use bayleaf_syntax::{BinOp, QuantKind};
 pub fn rewrite_quantifiers_and_triggers(prog: &mut ResolvedProgram) {
     for sub in &mut prog.subsets {
         rewrite_expr_quantifiers(&mut sub.constraint);
+        if let bayleaf_resolve::TypedWitness::Expr(w) = &mut sub.witness {
+            rewrite_expr_quantifiers(w);
+        }
     }
     for nt in &mut prog.newtypes {
         if let Some(constraint) = &mut nt.constraint {
             rewrite_expr_quantifiers(constraint);
+        }
+        if let bayleaf_resolve::TypedWitness::Expr(w) = &mut nt.witness {
+            rewrite_expr_quantifiers(w);
         }
     }
     for c in &mut prog.consts {
@@ -428,7 +434,8 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
-        | TypedExprKind::Error => {}
+        | TypedExprKind::Error
+        | TypedExprKind::Unreachable => {}
     }
 }
 

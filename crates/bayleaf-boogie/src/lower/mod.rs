@@ -153,8 +153,13 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
-    #[allow(clippy::self_only_used_in_recursion)]
     pub fn sort_of_ty(&self, ty: &Ty) -> BoogieSort {
+        if let Ty::Subset { id, base, .. } = ty {
+            return self
+                .subsets_by_id
+                .get(id)
+                .map_or_else(|| self.sort_of_ty(base), |s| self.sort_of_ty(&s.base));
+        }
         match ty.unwrap_subset_base() {
             Ty::Bool => BoogieSort::Bool,
             Ty::Int | Ty::Nat | Ty::Ordinal => BoogieSort::Int,
@@ -168,7 +173,11 @@ impl<'a> LowerCtx<'a> {
             Ty::Datatype { .. } | Ty::Tuple(_) => BoogieSort::Datatype,
             Ty::Arrow { .. } => BoogieSort::Handle,
             Ty::Opaque { name, .. } => BoogieSort::Named(format!("Opaque.{name}")),
-            Ty::Newtype { base, .. } | Ty::Ghost(base) => self.sort_of_ty(base),
+            Ty::Newtype { id, base, .. } => self
+                .newtypes_by_id
+                .get(id)
+                .map_or_else(|| self.sort_of_ty(base), |nt| self.sort_of_ty(&nt.base)),
+            Ty::Ghost(base) => self.sort_of_ty(base),
             Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
                 BoogieSort::Ref
             }

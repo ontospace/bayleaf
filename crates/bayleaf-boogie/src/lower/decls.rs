@@ -18,6 +18,7 @@ struct ReachableDefs {
     consts: HashSet<DefId>,
     datatypes: HashSet<DefId>,
     instantiated_datatypes: Vec<(DefId, Vec<Ty>)>,
+    tuple_arities: HashSet<usize>,
     subsets: HashSet<DefId>,
     opaques: HashSet<DefId>,
     newtypes: HashSet<DefId>,
@@ -172,6 +173,9 @@ impl<'a> ReachBuilder<'a> {
                 self.visit_ty(v);
             }
             Ty::Tuple(es) => {
+                if es.len() >= 2 {
+                    self.defs.tuple_arities.insert(es.len());
+                }
                 for e in es {
                     self.visit_ty(e);
                 }
@@ -309,8 +313,16 @@ impl<'a> ReachBuilder<'a> {
             | TypedExprKind::Unary { expr: e, .. }
             | TypedExprKind::Old { expr: e, .. }
             | TypedExprKind::Fresh { expr: e, .. }
-            | TypedExprKind::TupleIndex { receiver: e, .. }
-            | TypedExprKind::MapMember { receiver: e, .. } => self.visit_expr(e),
+            | TypedExprKind::TupleIndex { receiver: e, .. } => self.visit_expr(e),
+            TypedExprKind::MapMember {
+                receiver: e,
+                member,
+            } => {
+                if matches!(member, bayleaf_resolve::MapMemberKind::Items) {
+                    self.defs.tuple_arities.insert(2);
+                }
+                self.visit_expr(e);
+            }
             TypedExprKind::Cast { expr: e, to } => {
                 self.visit_ty(to);
                 self.visit_expr(e);
@@ -921,6 +933,9 @@ impl<'a> ReachBuilder<'a> {
                     let s = &self.prog.subsets[idx];
                     self.visit_ty(&s.base);
                     self.visit_expr(&s.constraint);
+                    if let bayleaf_resolve::TypedWitness::Expr(w) = &s.witness {
+                        self.visit_expr(w);
+                    }
                 }
                 ReachWorkItem::Opaque(idx) => {
                     let o = &self.prog.opaques[idx];
@@ -936,6 +951,9 @@ impl<'a> ReachBuilder<'a> {
                     self.visit_ty(&n.base);
                     if let Some(c) = &n.constraint {
                         self.visit_expr(c);
+                    }
+                    if let bayleaf_resolve::TypedWitness::Expr(w) = &n.witness {
+                        self.visit_expr(w);
                     }
                 }
                 ReachWorkItem::Class(idx) => {
@@ -966,15 +984,17 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     let reachable = ReachBuilder::new(&ctx.prog.program, ctx.opts.verify_included_files).run();
     (ctx.heap_funcs, ctx.heap_methods) = compute_heap_usage(&ctx.prog.program);
     collect_tuple_arities_in_program(ctx, &reachable);
+    ctx.tuple_arities
+        .extend(reachable.tuple_arities.iter().copied());
     emit_opaque_sorts(ctx, &reachable);
     emit_datatypes(ctx, &reachable);
-    emit_tuples(ctx);
     emit_subsets(ctx, &reachable);
     emit_newtypes(ctx, &reachable);
     emit_classes_and_traits(ctx, &reachable);
     emit_consts(ctx, &reachable);
     emit_functions(ctx, &reachable);
     emit_methods(ctx, &reachable);
+    emit_tuples(ctx);
     emit_extra_fields(ctx);
 }
 
@@ -1230,6 +1250,7 @@ fn expr_uses_heap(
         | TypedExprKind::ConstRef(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
+        | TypedExprKind::Unreachable
         | TypedExprKind::Error => false,
     }
 }
@@ -2238,7 +2259,9 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
         let dt_name = format!("_System.Tuple{arity}");
         let ctor_name = format!("#_System._tuple#{arity}._#Make{arity}");
         let is_name = format!("$Is_Tuple{arity}");
-        let uses = vec![dt_name.clone(), ctor_name.clone(), is_name.clone()];
+        let mut uses = vec![dt_name.clone(), ctor_name.clone(), is_name.clone()];
+        let proj_names: Vec<String> = (0..arity).map(|i| format!("{dt_name}._{i}")).collect();
+        uses.extend(proj_names.iter().cloned());
 
         let params: Vec<(String, BoogieSort)> = (0..arity)
             .map(|i| (format!("a{i}"), BoogieSort::Box))
@@ -2257,10 +2280,9 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
             body: None,
             uses: uses.clone(),
         });
-        for i in 0..arity {
-            let proj = format!("{dt_name}._{i}");
+        for proj in &proj_names {
             ctx.decls.push(BoogieDecl::Function {
-                name: proj,
+                name: proj.clone(),
                 params: vec![("d".to_owned(), BoogieSort::Datatype)],
                 ret: BoogieSort::Box,
                 body: None,
@@ -2274,7 +2296,7 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
         let ctor_app = BoogieExpr::app(&ctor_name, arg_exprs.clone());
         let mut conj = BoogieExpr::BoolLit(true);
         for (i, arg) in arg_exprs.iter().enumerate() {
-            let proj = BoogieExpr::app(format!("{dt_name}._{i}"), vec![ctor_app.clone()]);
+            let proj = BoogieExpr::app(&proj_names[i], vec![ctor_app.clone()]);
             conj = BoogieExpr::and(conj, BoogieExpr::eq(proj, arg.clone()));
         }
         conj = BoogieExpr::and(conj, BoogieExpr::app(&is_name, vec![ctor_app.clone()]));
@@ -2282,7 +2304,92 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
             expr: BoogieExpr::forall(vars, vec![vec![ctor_app]], None, conj),
             uses,
         });
+        if arity == 2 {
+            emit_map_items_tuple_axioms(ctx, &ctor_name, &is_name);
+        }
     }
+}
+
+fn emit_map_items_tuple_axioms(ctx: &mut LowerCtx<'_>, ctor_name: &str, is_name: &str) {
+    let uses = vec![
+        "Map#Items".to_owned(),
+        ctor_name.to_owned(),
+        is_name.to_owned(),
+    ];
+    let m = BoogieExpr::var("m");
+    let k = BoogieExpr::var("k");
+    let v = BoogieExpr::var("v");
+    let pair = BoogieExpr::app(
+        "Box_Dt",
+        vec![BoogieExpr::app(ctor_name, vec![k.clone(), v.clone()])],
+    );
+    let lhs_item = BoogieExpr::Select(
+        Box::new(BoogieExpr::app("Map#Items", vec![m.clone()])),
+        Box::new(pair),
+    );
+    let rhs_kv = BoogieExpr::and(
+        BoogieExpr::Select(
+            Box::new(BoogieExpr::app("Map#Domain", vec![m.clone()])),
+            Box::new(k.clone()),
+        ),
+        BoogieExpr::eq(
+            BoogieExpr::Select(
+                Box::new(BoogieExpr::app("Map#Elements", vec![m.clone()])),
+                Box::new(k),
+            ),
+            v,
+        ),
+    );
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("m".to_owned(), BoogieSort::Map),
+                ("k".to_owned(), BoogieSort::Box),
+                ("v".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![lhs_item.clone()]],
+            None,
+            BoogieExpr::bin(BBinOp::Equiv, lhs_item, rhs_kv),
+        ),
+        uses: uses.clone(),
+    });
+
+    let p = BoogieExpr::var("p");
+    let unbox_p = BoogieExpr::app("Unbox_Dt", vec![p.clone()]);
+    let proj0 = BoogieExpr::app("_System.Tuple2._0", vec![unbox_p.clone()]);
+    let proj1 = BoogieExpr::app("_System.Tuple2._1", vec![unbox_p.clone()]);
+    let lhs_p = BoogieExpr::Select(
+        Box::new(BoogieExpr::app("Map#Items", vec![m.clone()])),
+        Box::new(p),
+    );
+    let rhs_p = BoogieExpr::and(
+        BoogieExpr::app(is_name, vec![unbox_p]),
+        BoogieExpr::and(
+            BoogieExpr::Select(
+                Box::new(BoogieExpr::app("Map#Domain", vec![m.clone()])),
+                Box::new(proj0.clone()),
+            ),
+            BoogieExpr::eq(
+                BoogieExpr::Select(
+                    Box::new(BoogieExpr::app("Map#Elements", vec![m])),
+                    Box::new(proj0),
+                ),
+                proj1,
+            ),
+        ),
+    );
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("m".to_owned(), BoogieSort::Map),
+                ("p".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![lhs_p.clone()]],
+            None,
+            BoogieExpr::bin(BBinOp::Equiv, lhs_p, rhs_p),
+        ),
+        uses,
+    });
 }
 
 fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
@@ -2300,8 +2407,18 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             params: vec![(sub.binder.name.clone(), base_sort)],
             ret: BoogieSort::Bool,
             body: Some(body),
-            uses: vec![pred_fn],
+            uses: vec![pred_fn.clone()],
         });
+        emit_witness_wf_proc(
+            ctx,
+            &sub.name,
+            &format!("Subset#{}", sub.boogie_name),
+            Some(&pred_fn),
+            &sub.base,
+            &sub.witness,
+            sub.file_id,
+            sub.span,
+        );
     }
 }
 
@@ -2311,22 +2428,227 @@ fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if !reachable.newtypes.contains(&nt.id) {
             continue;
         }
-        let (Some(binder), Some(constraint)) = (&nt.binder, &nt.constraint) else {
-            continue;
+        let pred_fn = if let (Some(binder), Some(constraint)) = (&nt.binder, &nt.constraint) {
+            let pred_name = format!("Newtype#{}.pred", nt.boogie_name);
+            let base_sort = ctx.sort_of_ty(&nt.base);
+            let mut env = HashMap::new();
+            env.insert(binder.id, BoogieExpr::var(&binder.name));
+            let body = lower_expr(ctx, constraint, &env, None);
+            ctx.decls.push(BoogieDecl::Function {
+                name: pred_name.clone(),
+                params: vec![(binder.name.clone(), base_sort)],
+                ret: BoogieSort::Bool,
+                body: Some(body),
+                uses: vec![pred_name.clone()],
+            });
+            Some(pred_name)
+        } else {
+            None
         };
-        let pred_fn = format!("Newtype#{}.pred", nt.boogie_name);
-        let base_sort = ctx.sort_of_ty(&nt.base);
-        let mut env = HashMap::new();
-        env.insert(binder.id, BoogieExpr::var(&binder.name));
-        let body = lower_expr(ctx, constraint, &env, None);
-        ctx.decls.push(BoogieDecl::Function {
-            name: pred_fn.clone(),
-            params: vec![(binder.name.clone(), base_sort)],
-            ret: BoogieSort::Bool,
-            body: Some(body),
-            uses: vec![pred_fn],
-        });
+        emit_witness_wf_proc(
+            ctx,
+            &nt.name,
+            &format!("Newtype#{}", nt.boogie_name),
+            pred_fn.as_deref(),
+            &nt.base,
+            &nt.witness,
+            nt.file_id,
+            nt.span,
+        );
     }
+}
+
+enum DefaultWitness {
+    SomeExpr(BoogieExpr),
+    ExistsCheck,
+    Skip,
+}
+
+fn default_witness_expr(ctx: &LowerCtx<'_>, ty: &Ty) -> DefaultWitness {
+    match ty {
+        Ty::Int | Ty::Nat | Ty::BitVec(_) => {
+            DefaultWitness::SomeExpr(BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]))
+        }
+        Ty::Real => DefaultWitness::SomeExpr(BoogieExpr::RealLit("0.0".to_owned())),
+        Ty::Bool => DefaultWitness::SomeExpr(BoogieExpr::BoolLit(false)),
+        Ty::Char => DefaultWitness::SomeExpr(BoogieExpr::app(
+            "LitChar",
+            vec![BoogieExpr::app("char#FromInt", vec![BoogieExpr::int(0)])],
+        )),
+        Ty::Seq(_) => DefaultWitness::SomeExpr(BoogieExpr::app("Seq#Empty", Vec::new())),
+        Ty::Set(_) | Ty::ISet(_) => {
+            DefaultWitness::SomeExpr(BoogieExpr::app("Set#Empty", Vec::new()))
+        }
+        Ty::MultiSet(_) => DefaultWitness::SomeExpr(BoogieExpr::app("MultiSet#Empty", Vec::new())),
+        Ty::Map(_, _) | Ty::IMap(_, _) => {
+            DefaultWitness::SomeExpr(BoogieExpr::app("Map#Empty", Vec::new()))
+        }
+        Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
+            DefaultWitness::SomeExpr(BoogieExpr::var("null"))
+        }
+        Ty::Subset { id, base, .. } => {
+            let next_ty = ctx
+                .subsets_by_id
+                .get(id)
+                .map_or_else(|| base.as_ref(), |s| &s.base);
+            default_witness_expr(ctx, next_ty)
+        }
+        Ty::Newtype { id, base, .. } => {
+            let next_ty = ctx
+                .newtypes_by_id
+                .get(id)
+                .map_or_else(|| base.as_ref(), |n| &n.base);
+            default_witness_expr(ctx, next_ty)
+        }
+        Ty::Datatype { id, .. } => {
+            if let Some(dt) = ctx.datatypes_by_id.get(id)
+                && let Some(ctor) = dt.ctors.iter().find(|c| c.params.is_empty())
+            {
+                DefaultWitness::SomeExpr(BoogieExpr::var(format!(
+                    "{}.{}",
+                    dt.boogie_name, ctor.name
+                )))
+            } else {
+                DefaultWitness::ExistsCheck
+            }
+        }
+        _ => DefaultWitness::Skip,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_witness_wf_proc(
+    ctx: &mut LowerCtx<'_>,
+    display_name: &str,
+    boogie_prefix: &str,
+    pred_fn: Option<&str>,
+    base: &Ty,
+    witness: &bayleaf_resolve::TypedWitness,
+    file_id: bayleaf_core::FileId,
+    span: bayleaf_core::Span,
+) {
+    let is_included = ctx.prog.program.included_files.contains(&file_id);
+    if (is_included && !ctx.opts.verify_included_files)
+        || matches!(witness, bayleaf_resolve::TypedWitness::Star)
+    {
+        return;
+    }
+    let mut cmds = Vec::new();
+    match witness {
+        bayleaf_resolve::TypedWitness::Star => return,
+        bayleaf_resolve::TypedWitness::Expr(w_expr) => {
+            let env = HashMap::new();
+            let mut wf_guards = Vec::new();
+            wf_expr(ctx, w_expr, &env, None, &mut wf_guards);
+            emit_wf_cmds(ctx, wf_guards, &mut cmds);
+            let lw = lower_expr(ctx, w_expr, &env, None);
+            let coerced = ctx.coerce_to_expected_sort(lw, &w_expr.ty, base);
+            if let Some(tc) = ctx.type_constraint(&coerced, base) {
+                let meta = ctx.alloc_assert(
+                    w_expr.span,
+                    None,
+                    format!("trying witness: value of expression might not satisfy type '{base}'"),
+                    "witness well-formedness",
+                );
+                cmds.push(BoogieCmd::Assert(meta, tc));
+            }
+            if let Some(pfn) = pred_fn {
+                let meta = ctx.alloc_assert(
+                    w_expr.span,
+                    None,
+                    format!("value might not satisfy constraint for '{display_name}'"),
+                    "witness well-formedness",
+                );
+                cmds.push(BoogieCmd::Assert(meta, BoogieExpr::app(pfn, vec![coerced])));
+            }
+        }
+        bayleaf_resolve::TypedWitness::Default => {
+            if !push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds) {
+                return;
+            }
+        }
+    }
+    if cmds.is_empty() {
+        return;
+    }
+    ctx.procs.push(BoogieProc {
+        name: format!("CheckWellformed$${boogie_prefix}"),
+        verbose_name: format!("{display_name} (well-formedness)"),
+        member_name: display_name.to_owned(),
+        kind: "well-formedness",
+        file_id,
+        is_included,
+        span,
+        params: Vec::new(),
+        locals: Vec::new(),
+        body: cmds,
+    });
+}
+
+fn push_default_witness_checks(
+    ctx: &mut LowerCtx<'_>,
+    display_name: &str,
+    pred_fn: Option<&str>,
+    base: &Ty,
+    span: bayleaf_core::Span,
+    cmds: &mut Vec<BoogieCmd>,
+) -> bool {
+    match default_witness_expr(ctx, base) {
+        DefaultWitness::Skip => return false,
+        DefaultWitness::SomeExpr(w) => {
+            let base_tc = ctx.type_constraint(&w, base);
+            if base_tc.is_none() && pred_fn.is_none() {
+                return false;
+            }
+            if let Some(tc) = base_tc {
+                let meta = ctx.alloc_assert(
+                    span,
+                    None,
+                    format!("cannot find witness that shows type '{display_name}' is inhabited"),
+                    "witness well-formedness",
+                );
+                cmds.push(BoogieCmd::Assert(meta, tc));
+            }
+            if let Some(pfn) = pred_fn {
+                let meta = ctx.alloc_assert(
+                    span,
+                    None,
+                    format!("cannot find witness that shows type '{display_name}' is inhabited"),
+                    "witness well-formedness",
+                );
+                cmds.push(BoogieCmd::Assert(meta, BoogieExpr::app(pfn, vec![w])));
+            }
+        }
+        DefaultWitness::ExistsCheck => {
+            let d_name = "$w".to_owned();
+            let d = BoogieExpr::var(&d_name);
+            let base_tc = ctx.type_constraint(&d, base);
+            let pred_check = pred_fn.map(|pfn| BoogieExpr::app(pfn, vec![d]));
+            let body = match (base_tc, pred_check) {
+                (None, None) => return false,
+                (Some(a), None) | (None, Some(a)) => a,
+                (Some(a), Some(b)) => BoogieExpr::and(a, b),
+            };
+            let sort = ctx.sort_of_ty(base);
+            let meta = ctx.alloc_assert(
+                span,
+                None,
+                format!("cannot find witness that shows type '{display_name}' is inhabited"),
+                "witness well-formedness",
+            );
+            cmds.push(BoogieCmd::Assert(
+                meta,
+                BoogieExpr::Quant {
+                    is_forall: false,
+                    vars: vec![(d_name, sort)],
+                    triggers: Vec::new(),
+                    weight: None,
+                    body: Box::new(body),
+                },
+            ));
+        }
+    }
+    true
 }
 
 fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {

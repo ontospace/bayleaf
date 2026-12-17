@@ -1056,4 +1056,116 @@ function EvalList(es: List<Expr>): int
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::Success, "out={out}");
     }
+
+    #[test]
+    fn verifies_datatype_member_discriminator() {
+        let src = r"
+datatype Res = Ok(v: int) | Err {
+  predicate IsErr() { Err? }
+  function GetOrZero(): int {
+    if Err? then 0 else v
+  }
+}
+method CheckRes()
+{
+  var r := Ok(7);
+  assert !r.IsErr();
+  assert r.GetOrZero() == 7;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_tuple_unpacking_and_map_items() {
+        let src = r"
+function MakePair(): (int, int) { (4, 5) }
+method CheckTupleAndMap()
+{
+  var (a, b) := MakePair();
+  assert a == 4 && b == 5;
+  var m := map[4 := 5];
+  assert (4, 5) in m.Items;
+  var d :=
+    var (x, y) := MakePair();
+    x + y;
+  assert d == 9;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_expr_let_such_that() {
+        let src = r"
+ghost function PickPositive(): int {
+  var x :| 0 < x <= 5; x
+}
+method CheckPick()
+{
+  var y := PickPositive();
+  assert 0 < y <= 5;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_nat_set_comprehension_and_term_map_values() {
+        let src = r"
+method CheckSetComp()
+{
+  var s: set<nat> := set n: nat | n in [-1, 2, 3];
+  assert 2 in s && -1 !in s;
+  var m := map[1 := 10, 2 := 20];
+  assert (set x | x in m :: m[x]) == m.Values;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_mutual_datatype_seq_decreases() {
+        let src = r"
+datatype Tree = Leaf | Branch(kids: seq<Tree>)
+
+ghost function TreeSize(t: Tree): int
+{
+  match t
+  case Leaf => 1
+  case Branch(kids) => 1 + KidsSize(kids)
+}
+
+ghost function KidsSize(ks: seq<Tree>): int
+{
+  if |ks| == 0 then 0 else TreeSize(ks[0]) + KidsSize(ks[1..])
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn rejects_uninhabited_subset_default_witness() {
+        let src = r"
+type Empty = x: int | false
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn rejects_non_exhaustive_match_expr() {
+        let src = r"
+function BadMatch(x: int): int {
+  match x { case 0 => 1 }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
 }

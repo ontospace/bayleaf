@@ -2128,6 +2128,9 @@ fn resolve_ident_expr(
                 span,
             };
         }
+        if let Some(resolved) = resolve_non_heap_member(ctx, &this_expr, this_ty, name, span) {
+            return resolved;
+        }
         if let Some(member_ty) =
             crate::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, name)
         {
@@ -2181,6 +2184,68 @@ fn resolve_ident_expr(
     }
     ctx.error(span, format!("unresolved identifier: {name}"));
     err_expr(span)
+}
+
+fn resolve_non_heap_member(
+    ctx: &ResolverCtx,
+    rec: &TypedExpr,
+    rec_ty: &Ty,
+    name: &str,
+    span: Span,
+) -> Option<TypedExpr> {
+    let base_rec = rec_ty.unwrap_newtype_and_subset_base();
+    if let Ty::Datatype { id, args, .. } = base_rec
+        && let Some(dt) = ctx.datatype(*id)
+    {
+        if let Some(cname) = name.strip_suffix('?')
+            && let Some(cidx) = dt.ctors.iter().position(|c| c.name == cname)
+        {
+            return Some(TypedExpr {
+                kind: TypedExprKind::DatatypeDiscriminator {
+                    receiver: Box::new(rec.clone()),
+                    datatype: *id,
+                    ctor_idx: cidx,
+                },
+                ty: Ty::Bool,
+                span,
+            });
+        }
+        let mapping: Vec<(u32, Ty)> = dt
+            .type_params
+            .iter()
+            .zip(args.iter())
+            .map(|(tp, a)| (tp.id, a.clone()))
+            .collect();
+        for ctor in &dt.ctors {
+            if let Some(field) = ctor.params.iter().find(|p| p.name == name) {
+                let field_ty = if mapping.is_empty() {
+                    field.ty.clone()
+                } else {
+                    field.ty.substitute_params(&mapping)
+                };
+                return Some(TypedExpr {
+                    kind: TypedExprKind::DatatypeDestructor {
+                        receiver: Box::new(rec.clone()),
+                        datatype: *id,
+                        field_name: name.to_owned(),
+                    },
+                    ty: field_ty,
+                    span,
+                });
+            }
+        }
+    }
+    if let Ty::Datatype { id, .. } | Ty::Newtype { id, .. } | Ty::Opaque { id, .. } = base_rec
+        && let Some(cid) = lookup_const_by_owner(ctx, *id, name)
+        && let Some(c) = ctx.const_decl(cid)
+    {
+        return Some(TypedExpr {
+            kind: TypedExprKind::ConstRef(cid, c.name.clone()),
+            ty: c.ty.clone(),
+            span,
+        });
+    }
+    None
 }
 
 fn resolve_value_def(
@@ -2798,6 +2863,10 @@ fn resolve_member_expr(
                 span,
             };
         }
+    }
+
+    if let Some(resolved) = resolve_non_heap_member(ctx, &rec, &rec_ty, member_name, span) {
+        return resolved;
     }
 
     if let Some(member_ty) =

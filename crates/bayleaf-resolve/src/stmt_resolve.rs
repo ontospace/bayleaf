@@ -52,16 +52,22 @@ fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             },
         );
         let r_constraint = resolve_expr(ctx, &mut scope, constraint, Some(&Ty::Bool));
-        if let Some(bayleaf_syntax::Witness::Expr { expr: w_expr, .. }) = witness.as_ref() {
-            let rw = resolve_expr(ctx, &mut scope, w_expr, Some(&sub.base));
-            let _ = ctx.unifier.unify(&sub.base, &rw.ty);
-        }
+        let r_witness = match witness.as_ref() {
+            Some(bayleaf_syntax::Witness::Star) => crate::hir::TypedWitness::Star,
+            Some(bayleaf_syntax::Witness::Expr { expr: w_expr, .. }) => {
+                let rw = resolve_expr(ctx, &mut scope, w_expr, Some(&sub.base));
+                let _ = ctx.unifier.unify(&sub.base, &rw.ty);
+                crate::hir::TypedWitness::Expr(rw)
+            }
+            None => crate::hir::TypedWitness::Default,
+        };
         let resolved_base = ctx.unifier.resolve(&sub.base);
         let _ = ctx.unifier.unify(&sub.base, &resolved_base);
         if let Some(target) = ctx.program.subsets.iter_mut().find(|s| s.id == ps.id) {
             target.base = resolved_base.clone();
             target.binder.ty = resolved_base;
             target.constraint = r_constraint;
+            target.witness = r_witness;
         }
     }
 }
@@ -90,10 +96,15 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             .constraint
             .as_ref()
             .map(|c| resolve_expr(ctx, &mut scope, c, Some(&Ty::Bool)));
-        if let Some(bayleaf_syntax::Witness::Expr { expr: w_expr, .. }) = &pn.decl.witness {
-            let rw = resolve_expr(ctx, &mut scope, w_expr, Some(&nt.base));
-            let _ = ctx.unifier.unify(&nt.base, &rw.ty);
-        }
+        let r_witness = match &pn.decl.witness {
+            Some(bayleaf_syntax::Witness::Star) => crate::hir::TypedWitness::Star,
+            Some(bayleaf_syntax::Witness::Expr { expr: w_expr, .. }) => {
+                let rw = resolve_expr(ctx, &mut scope, w_expr, Some(&nt.base));
+                let _ = ctx.unifier.unify(&nt.base, &rw.ty);
+                crate::hir::TypedWitness::Expr(rw)
+            }
+            None => crate::hir::TypedWitness::Default,
+        };
         let unresolved_base = pn.decl.base.is_none()
             && !pn.decl.is_refining
             && !ctx.included_files.contains(&pn.decl.span.file)
@@ -123,6 +134,7 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             if let Some(rc) = r_constraint {
                 target.constraint = Some(rc);
             }
+            target.witness = r_witness;
         }
         ctx.modules[pn.mod_idx].types.insert(
             pn.decl.name.name.clone(),

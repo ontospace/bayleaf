@@ -64,6 +64,14 @@ pub struct TraitHir {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TypedWitness {
+    #[default]
+    Default,
+    Star,
+    Expr(TypedExpr),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewtypeHir {
     pub id: DefId,
@@ -75,6 +83,8 @@ pub struct NewtypeHir {
     pub base: Ty,
     pub binder: Option<VarDeclHir>,
     pub constraint: Option<TypedExpr>,
+    pub witness: TypedWitness,
+    pub file_id: FileId,
     pub consts: Vec<DefId>,
     pub functions: Vec<DefId>,
     pub methods: Vec<DefId>,
@@ -122,6 +132,8 @@ pub struct SubsetTypeHir {
     pub binder: VarDeclHir,
     pub base: Ty,
     pub constraint: TypedExpr,
+    pub witness: TypedWitness,
+    pub file_id: FileId,
     pub span: Span,
 }
 
@@ -437,6 +449,7 @@ pub enum TypedExprKind {
         at_label: Option<String>,
         exprs: Vec<TypedExpr>,
     },
+    Unreachable,
     Error,
 }
 
