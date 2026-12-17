@@ -19,6 +19,7 @@ struct ReachableDefs {
     datatypes: HashSet<DefId>,
     instantiated_datatypes: Vec<(DefId, Vec<Ty>)>,
     tuple_arities: HashSet<usize>,
+    bv_widths: HashSet<u32>,
     subsets: HashSet<DefId>,
     opaques: HashSet<DefId>,
     newtypes: HashSet<DefId>,
@@ -216,6 +217,9 @@ impl<'a> ReachBuilder<'a> {
             Ty::Newtype { id, base, .. } => {
                 self.enqueue_def(*id);
                 self.visit_ty(base);
+            }
+            Ty::BitVec(w) if *w > 0 => {
+                self.defs.bv_widths.insert(*w);
             }
             _ => {}
         }
@@ -986,6 +990,7 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     collect_tuple_arities_in_program(ctx, &reachable);
     ctx.tuple_arities
         .extend(reachable.tuple_arities.iter().copied());
+    ctx.bv_widths.extend(reachable.bv_widths.iter().copied());
     emit_opaque_sorts(ctx, &reachable);
     emit_datatypes(ctx, &reachable);
     emit_subsets(ctx, &reachable);
@@ -995,7 +1000,43 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     emit_functions(ctx, &reachable);
     emit_methods(ctx, &reachable);
     emit_tuples(ctx);
+    emit_bv_box_decls(ctx);
     emit_extra_fields(ctx);
+}
+
+fn emit_bv_box_decls(ctx: &mut LowerCtx<'_>) {
+    let mut widths: Vec<u32> = ctx.bv_widths.iter().copied().collect();
+    widths.sort_unstable();
+    for w in widths {
+        let box_fn = format!("Box_Bv{w}");
+        let unbox_fn = format!("Unbox_Bv{w}");
+        let uses = vec![box_fn.clone(), unbox_fn.clone()];
+        ctx.decls.push(BoogieDecl::Function {
+            name: box_fn.clone(),
+            params: vec![("x".to_owned(), BoogieSort::BitVec(w))],
+            ret: BoogieSort::Box,
+            body: None,
+            uses: uses.clone(),
+        });
+        ctx.decls.push(BoogieDecl::Function {
+            name: unbox_fn.clone(),
+            params: vec![("b".to_owned(), BoogieSort::Box)],
+            ret: BoogieSort::BitVec(w),
+            body: None,
+            uses: uses.clone(),
+        });
+        let x = BoogieExpr::var("x");
+        let box_x = BoogieExpr::app(&box_fn, vec![x.clone()]);
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("x".to_owned(), BoogieSort::BitVec(w))],
+                vec![vec![box_x.clone()]],
+                None,
+                BoogieExpr::eq(BoogieExpr::app(&unbox_fn, vec![box_x]), x),
+            ),
+            uses,
+        });
+    }
 }
 
 fn emit_extra_fields(ctx: &mut LowerCtx<'_>) {
@@ -1442,6 +1483,14 @@ fn stmt_uses_heap(
     }
 }
 
+pub(crate) fn is_twostate_fn(f: &FunctionHir) -> bool {
+    matches!(
+        f.kind,
+        bayleaf_syntax::FunctionKind::TwostateFunction
+            | bayleaf_syntax::FunctionKind::TwostatePredicate
+    )
+}
+
 fn compute_heap_usage(prog: &ResolvedProgram) -> (HashSet<DefId>, HashSet<DefId>) {
     let mut heap_funcs = HashSet::new();
     let mut heap_methods = HashSet::new();
@@ -1451,7 +1500,9 @@ fn compute_heap_usage(prog: &ResolvedProgram) -> (HashSet<DefId>, HashSet<DefId>
             if heap_funcs.contains(&f.id) {
                 continue;
             }
-            let uses = !f.reads.is_empty()
+            let uses = is_twostate_fn(f)
+                || !f.reads.is_empty()
+                || f.reads_star
                 || f.requires
                     .iter()
                     .chain(&f.ensures)
@@ -2466,9 +2517,10 @@ enum DefaultWitness {
 
 fn default_witness_expr(ctx: &LowerCtx<'_>, ty: &Ty) -> DefaultWitness {
     match ty {
-        Ty::Int | Ty::Nat | Ty::BitVec(_) => {
+        Ty::Int | Ty::Nat | Ty::BitVec(0) => {
             DefaultWitness::SomeExpr(BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]))
         }
+        Ty::BitVec(w) => DefaultWitness::SomeExpr(BoogieExpr::BvLit("0".to_owned(), *w)),
         Ty::Real => DefaultWitness::SomeExpr(BoogieExpr::RealLit("0.0".to_owned())),
         Ty::Bool => DefaultWitness::SomeExpr(BoogieExpr::BoolLit(false)),
         Ty::Char => DefaultWitness::SomeExpr(BoogieExpr::app(
@@ -2727,6 +2779,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             continue;
         }
         let uses_heap = ctx.heap_funcs.contains(&f.id);
+        let is_twostate = is_twostate_fn(&f);
         let mut params: Vec<(String, BoogieSort)> = Vec::new();
         let mut value_params: Vec<(String, BoogieSort)> = Vec::new();
         let mut req_params: Vec<(String, BoogieSort)> = Vec::new();
@@ -2734,6 +2787,10 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
 
         if f.is_recursive {
             params.push(("$ly".to_owned(), BoogieSort::LayerType));
+        }
+        if is_twostate {
+            params.push(("$Heap_old".to_owned(), BoogieSort::Heap));
+            req_params.push(("$Heap_old".to_owned(), BoogieSort::Heap));
         }
         if uses_heap {
             params.push(("$Heap".to_owned(), BoogieSort::Heap));
@@ -2832,6 +2889,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let mut full = Vec::new();
             if let Some(l) = ly {
                 full.push(l);
+            }
+            if is_twostate {
+                full.push(BoogieExpr::var("$Heap_old"));
             }
             if uses_heap {
                 full.push(BoogieExpr::var("$Heap"));
@@ -3009,6 +3069,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 }
                 let lit_lhs = f_call_with_ly(Some(ls_ly.clone()), lit_args.clone());
                 let mut lit_req_args = Vec::new();
+                if is_twostate {
+                    lit_req_args.push(BoogieExpr::var("$Heap_old"));
+                }
                 if uses_heap {
                     lit_req_args.push(BoogieExpr::var("$Heap"));
                 }

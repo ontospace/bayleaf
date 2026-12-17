@@ -99,13 +99,20 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
     match expr {
         BoogieExpr::BoolLit(b) => b.to_string(),
         BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) | BoogieExpr::Var(s) => s.clone(),
+        BoogieExpr::BvLit(s, w) => format!("{s}bv{w}"),
+        BoogieExpr::BvZeroExtend(k, inner) => format!("bv_zero_extend({k}, {})", fmt_expr(inner)),
+        BoogieExpr::BvExtract(hi, lo, inner) => {
+            format!("{}[{hi}:{lo}]", fmt_expr(inner))
+        }
+        BoogieExpr::BvToInt(inner) => format!("bv2int({})", fmt_expr(inner)),
+        BoogieExpr::IntToBv(w, inner) => format!("int2bv{w}({})", fmt_expr(inner)),
         BoogieExpr::App(name, args) => {
             let args_s: Vec<String> = args.iter().map(fmt_expr).collect();
             format!("{name}({})", args_s.join(", "))
         }
         BoogieExpr::Unary(op, inner) => match op {
-            BUnOp::Not => format!("!({})", fmt_expr(inner)),
-            BUnOp::Neg => format!("-({})", fmt_expr(inner)),
+            BUnOp::Not | BUnOp::BvNot => format!("!({})", fmt_expr(inner)),
+            BUnOp::Neg | BUnOp::BvNeg => format!("-({})", fmt_expr(inner)),
         },
         BoogieExpr::Binary(op, l, r) => {
             let sym = match op {
@@ -115,16 +122,21 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
                 BBinOp::Or => "||",
                 BBinOp::Eq => "==",
                 BBinOp::Neq => "!=",
-                BBinOp::Lt => "<",
-                BBinOp::Le => "<=",
-                BBinOp::Gt => ">",
-                BBinOp::Ge => ">=",
-                BBinOp::Add => "+",
-                BBinOp::Sub => "-",
-                BBinOp::Mul => "*",
-                BBinOp::Div => "div",
+                BBinOp::Lt | BBinOp::BvULt => "<",
+                BBinOp::Le | BBinOp::BvULe => "<=",
+                BBinOp::Gt | BBinOp::BvUGt => ">",
+                BBinOp::Ge | BBinOp::BvUGe => ">=",
+                BBinOp::Add | BBinOp::BvAdd => "+",
+                BBinOp::Sub | BBinOp::BvSub => "-",
+                BBinOp::Mul | BBinOp::BvMul => "*",
+                BBinOp::Div | BBinOp::BvUDiv => "div",
                 BBinOp::RealDiv => "/",
-                BBinOp::Mod => "mod",
+                BBinOp::Mod | BBinOp::BvURem => "mod",
+                BBinOp::BvAnd => "&",
+                BBinOp::BvOr => "|",
+                BBinOp::BvXor => "^",
+                BBinOp::BvShl => "<<",
+                BBinOp::BvLShr => ">>",
             };
             format!("({} {sym} {})", fmt_expr(l), fmt_expr(r))
         }

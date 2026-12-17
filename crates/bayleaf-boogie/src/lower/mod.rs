@@ -39,6 +39,8 @@ pub struct LowerCtx<'a> {
     pub extra_fields: HashSet<String>,
     pub label_heaps: HashMap<String, String>,
     pub tuple_arities: HashSet<usize>,
+    pub bv_widths: HashSet<u32>,
+    pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
@@ -79,6 +81,8 @@ impl<'a> LowerCtx<'a> {
             extra_fields: HashSet::new(),
             label_heaps: HashMap::new(),
             tuple_arities: HashSet::new(),
+            bv_widths: HashSet::new(),
+            cur_reads_frames: None,
             lambda_handles: HashMap::new(),
             instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
@@ -165,7 +169,13 @@ impl<'a> LowerCtx<'a> {
             Ty::Int | Ty::Nat | Ty::Ordinal => BoogieSort::Int,
             Ty::Char => BoogieSort::Char,
             Ty::Real => BoogieSort::Real,
-            Ty::BitVec(w) => BoogieSort::BitVec(*w),
+            Ty::BitVec(w) => {
+                if *w == 0 {
+                    BoogieSort::Int
+                } else {
+                    BoogieSort::BitVec(*w)
+                }
+            }
             Ty::Seq(_) => BoogieSort::Seq,
             Ty::Set(_) | Ty::ISet(_) => BoogieSort::Set,
             Ty::MultiSet(_) => BoogieSort::MultiSet,
@@ -198,6 +208,7 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Datatype => BoogieExpr::app("Box_Dt", vec![expr]),
             BoogieSort::Handle => BoogieExpr::app("Box_Handle", vec![expr]),
             BoogieSort::Ref => BoogieExpr::app("Box_Ref", vec![expr]),
+            BoogieSort::BitVec(w) => BoogieExpr::app(format!("Box_Bv{w}"), vec![expr]),
             BoogieSort::Box => expr,
             BoogieSort::Named(n) => BoogieExpr::app(format!("Box_{n}"), vec![expr]),
             _ => BoogieExpr::app("Box_Int", vec![expr]),
@@ -217,6 +228,7 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Datatype => BoogieExpr::app("Unbox_Dt", vec![expr]),
             BoogieSort::Handle => BoogieExpr::app("Unbox_Handle", vec![expr]),
             BoogieSort::Ref => BoogieExpr::app("Unbox_Ref", vec![expr]),
+            BoogieSort::BitVec(w) => BoogieExpr::app(format!("Unbox_Bv{w}"), vec![expr]),
             BoogieSort::Box => expr,
             BoogieSort::Named(n) => BoogieExpr::app(format!("Unbox_{n}"), vec![expr]),
             _ => BoogieExpr::app("Unbox_Int", vec![expr]),
@@ -284,6 +296,7 @@ impl<'a> LowerCtx<'a> {
                 BoogieExpr::int(0),
                 expr.clone(),
             )),
+            Ty::BitVec(0) => Some(BoogieExpr::eq(expr.clone(), BoogieExpr::int(0))),
             Ty::Subset { id, base, .. } => {
                 let mut acc = self.type_constraint_at(expr, base, depth);
                 if let Some(sub) = self.subsets_by_id.get(id) {

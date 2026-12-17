@@ -233,7 +233,18 @@ fn subst_vars<S: BuildHasher + Clone>(
         BoogieExpr::Var(name) => map
             .get(name)
             .map_or_else(|| expr.clone(), |rep| BoogieExpr::Var(rep.clone())),
-        BoogieExpr::BoolLit(_) | BoogieExpr::IntLit(_) | BoogieExpr::RealLit(_) => expr.clone(),
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _) => expr.clone(),
+        BoogieExpr::BvZeroExtend(k, inner) => {
+            BoogieExpr::BvZeroExtend(*k, Box::new(subst_vars(inner, map)))
+        }
+        BoogieExpr::BvExtract(hi, lo, inner) => {
+            BoogieExpr::BvExtract(*hi, *lo, Box::new(subst_vars(inner, map)))
+        }
+        BoogieExpr::BvToInt(inner) => BoogieExpr::BvToInt(Box::new(subst_vars(inner, map))),
+        BoogieExpr::IntToBv(w, inner) => BoogieExpr::IntToBv(*w, Box::new(subst_vars(inner, map))),
         BoogieExpr::App(f, args) => {
             BoogieExpr::App(f.clone(), args.iter().map(|a| subst_vars(a, map)).collect())
         }

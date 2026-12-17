@@ -308,6 +308,13 @@ fn smt_expr(expr: &BoogieExpr) -> String {
     match expr {
         BoogieExpr::BoolLit(b) => b.to_string(),
         BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => s.clone(),
+        BoogieExpr::BvLit(val, w) => format!("(_ bv{val} {w})"),
+        BoogieExpr::BvZeroExtend(k, inner) => format!("((_ zero_extend {k}) {})", smt_expr(inner)),
+        BoogieExpr::BvExtract(hi, lo, inner) => {
+            format!("((_ extract {hi} {lo}) {})", smt_expr(inner))
+        }
+        BoogieExpr::BvToInt(inner) => format!("(bv2nat {})", smt_expr(inner)),
+        BoogieExpr::IntToBv(w, inner) => format!("((_ int2bv {w}) {})", smt_expr(inner)),
         BoogieExpr::Var(name) => smt_sym(name),
         BoogieExpr::App(name, args) => {
             if args.is_empty() {
@@ -320,6 +327,8 @@ fn smt_expr(expr: &BoogieExpr) -> String {
         BoogieExpr::Unary(op, inner) => match op {
             BUnOp::Not => format!("(not {})", smt_expr(inner)),
             BUnOp::Neg => format!("(- {})", smt_expr(inner)),
+            BUnOp::BvNot => format!("(bvnot {})", smt_expr(inner)),
+            BUnOp::BvNeg => format!("(bvneg {})", smt_expr(inner)),
         },
         BoogieExpr::Binary(op, l, r) => {
             let sym = match op {
@@ -340,6 +349,20 @@ fn smt_expr(expr: &BoogieExpr) -> String {
                 BBinOp::Div => "div",
                 BBinOp::RealDiv => "/",
                 BBinOp::Mod => "mod",
+                BBinOp::BvAdd => "bvadd",
+                BBinOp::BvSub => "bvsub",
+                BBinOp::BvMul => "bvmul",
+                BBinOp::BvUDiv => "bvudiv",
+                BBinOp::BvURem => "bvurem",
+                BBinOp::BvAnd => "bvand",
+                BBinOp::BvOr => "bvor",
+                BBinOp::BvXor => "bvxor",
+                BBinOp::BvShl => "bvshl",
+                BBinOp::BvLShr => "bvlshr",
+                BBinOp::BvULt => "bvult",
+                BBinOp::BvULe => "bvule",
+                BBinOp::BvUGt => "bvugt",
+                BBinOp::BvUGe => "bvuge",
             };
             format!("({sym} {} {})", smt_expr(l), smt_expr(r))
         }
@@ -438,7 +461,11 @@ fn is_valid_smt_pattern(expr: &BoogieExpr) -> bool {
 fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
     match expr {
         BoogieExpr::Quant { .. } | BoogieExpr::Let(_, _) => true,
-        BoogieExpr::Unary(_, e) => has_forbidden_pattern_node(e),
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e) => has_forbidden_pattern_node(e),
         BoogieExpr::Binary(op, l, r) => {
             matches!(
                 op,

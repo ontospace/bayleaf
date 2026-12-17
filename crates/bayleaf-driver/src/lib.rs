@@ -1168,4 +1168,146 @@ function BadMatch(x: int): int {
         let (exit, out) = verify_src(src, &[]);
         assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     }
+
+    #[test]
+    fn rejects_nondeterministic_if_case_failure() {
+        let src = r"
+method BadIfCase(x: int) returns (y: int)
+  ensures y > 0
+{
+  if {
+    case x >= 0 => y := 1;
+    case x <= 0 => y := -1;
+  }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn rejects_bodyless_trait_method_wf_violation() {
+        let src = r"
+trait BadTrait {
+  method M(x: int)
+    requires match x { case 0 => true }
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    }
+
+    #[test]
+    fn verifies_bitvector_ops_and_rejects_bad_bv0_cast() {
+        let ok_src = r"
+method BitvecOps(a: bv32, b: bv32) {
+  var c := a + b;
+  var d := (a & b) | (a ^ !b);
+  var s1 := a << 2;
+  var s2 := a >> 1;
+  assert a <= a + 0;
+  var i: int := (5 as bv32) as int;
+  assert i == 5;
+  var z: bv0 := 0 as bv0;
+  assert z as int == 0;
+  assert s1 == s1 && s2 == s2 && c == c && d == d;
+}
+";
+        let (exit_ok, out_ok) = verify_src(ok_src, &[]);
+        assert_eq!(exit_ok, ExitValue::Success, "ok out={out_ok}");
+
+        let bad_src = r"
+method BadBv0(x: int) returns (b: bv0) {
+  b := x as bv0;
+}
+";
+        let (exit_bad, out_bad) = verify_src(bad_src, &[]);
+        assert_eq!(exit_bad, ExitValue::VerificationError, "bad out={out_bad}");
+    }
+
+    #[test]
+    fn verifies_multi_binder_set_comprehension() {
+        let src = r"
+class Holder {
+  var Repr: set<object>
+}
+method MultiSetComp(s: set<Holder>, x: Holder, o: object)
+  requires x in s && o in x.Repr
+{
+  var u := set obj, b | b in s && obj in b.Repr :: obj;
+  assert o in u;
+  assert forall y | y in u :: exists b :: b in s && y in b.Repr;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_twostate_predicate() {
+        let src = r"
+class Counter {
+  var x: int
+}
+twostate predicate Increased(c: Counter)
+  reads c
+{
+  c.x > old(c.x)
+}
+method Inc(c: Counter)
+  modifies c
+  ensures Increased(c)
+{
+  c.x := c.x + 1;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_codatatype_and_coinductive_predicate_wf() {
+        let src = r"
+codatatype Stream<T> = Cons(head: T, tail: Stream<T>)
+
+function Up(n: int): Stream<int>
+{
+  Cons(n, Up(n + 1))
+}
+
+greatest predicate Pos(s: Stream<int>)
+{
+  s.head > 0 && Pos(s.tail)
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn enforces_function_reads_clause_wf() {
+        let bad_src = r"
+class Cell {
+  var x: int
+}
+function BadRead(c: Cell): int {
+  c.x
+}
+";
+        let (exit_bad, out_bad) = verify_src(bad_src, &[]);
+        assert_eq!(exit_bad, ExitValue::VerificationError, "bad out={out_bad}");
+
+        let ok_src = r"
+class Cell {
+  var x: int
+}
+function GoodRead(c: Cell): int
+  reads c
+{
+  c.x
+}
+";
+        let (exit_ok, out_ok) = verify_src(ok_src, &[]);
+        assert_eq!(exit_ok, ExitValue::Success, "ok out={out_ok}");
+    }
 }

@@ -210,6 +210,7 @@ pub struct FunctionHir {
     pub requires: Vec<SpecClauseHir>,
     pub ensures: Vec<SpecClauseHir>,
     pub reads: Vec<TypedExpr>,
+    pub reads_star: bool,
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,

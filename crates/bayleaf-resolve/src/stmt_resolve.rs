@@ -338,7 +338,7 @@ fn resolve_function_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         scope.in_ghost_or_spec = true;
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pf.decl.specs, Some(&f.return_ty));
-        let reads = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
+        let (reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
 
         let body = pf
             .decl
@@ -364,6 +364,7 @@ fn resolve_function_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             target.requires = requires;
             target.ensures = ensures;
             target.reads = reads;
+            target.reads_star = reads_star;
             target.decreases = decreases;
             target.has_explicit_decreases = has_explicit_decreases;
             target.body = body;
@@ -501,7 +502,7 @@ fn resolve_method_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         }
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
-        let reads = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
+        let (reads, _) = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
         let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
 
         let body = pm
@@ -607,12 +608,14 @@ pub fn resolve_specs(
     (requires, ensures, decreases, has_explicit_decreases)
 }
 
+#[must_use]
 pub fn resolve_reads_clauses(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     specs: &[SpecClause],
-) -> Vec<TypedExpr> {
+) -> (Vec<TypedExpr>, bool) {
     let mut reads = Vec::new();
+    let mut reads_star = false;
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
     for sp in specs {
@@ -620,13 +623,22 @@ pub fn resolve_reads_clauses(
             for fr in frames {
                 match fr {
                     FrameExpr::Expr(e) => reads.push(resolve_expr(ctx, scope, e, None)),
-                    FrameExpr::Star(_) | FrameExpr::Backtick(_) => {}
+                    FrameExpr::Star(_) => reads_star = true,
+                    FrameExpr::Backtick(id) => {
+                        if let Some((this_ty, _)) = &scope.this_binding {
+                            reads.push(TypedExpr {
+                                kind: TypedExprKind::This,
+                                ty: this_ty.clone(),
+                                span: id.span,
+                            });
+                        }
+                    }
                 }
             }
         }
     }
     scope.in_ghost_or_spec = prev_ghost;
-    reads
+    (reads, reads_star)
 }
 
 pub fn resolve_modifies_clauses(

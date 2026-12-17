@@ -171,7 +171,11 @@ fn collect_expr(expr: &BoogieExpr, syms: &mut HashSet<String>, tags: &mut HashSe
                 collect_expr(a, syms, tags);
             }
         }
-        BoogieExpr::Unary(_, e) => collect_expr(e, syms, tags),
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e) => collect_expr(e, syms, tags),
         BoogieExpr::Binary(_, l, r) => {
             collect_expr(l, syms, tags);
             collect_expr(r, syms, tags);
@@ -216,6 +220,9 @@ fn collect_expr(expr: &BoogieExpr, syms: &mut HashSet<String>, tags: &mut HashSe
             }
             collect_expr(body, syms, tags);
         }
-        BoogieExpr::BoolLit(_) | BoogieExpr::IntLit(_) | BoogieExpr::RealLit(_) => {}
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _) => {}
     }
 }

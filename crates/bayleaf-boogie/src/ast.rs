@@ -27,6 +27,8 @@ pub enum BoogieSort {
 pub enum BUnOp {
     Not,
     Neg,
+    BvNot,
+    BvNeg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,20 @@ pub enum BBinOp {
     Div,
     RealDiv,
     Mod,
+    BvAdd,
+    BvSub,
+    BvMul,
+    BvUDiv,
+    BvURem,
+    BvAnd,
+    BvOr,
+    BvXor,
+    BvShl,
+    BvLShr,
+    BvULt,
+    BvULe,
+    BvUGt,
+    BvUGe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +70,11 @@ pub enum BoogieExpr {
     BoolLit(bool),
     IntLit(String),
     RealLit(String),
+    BvLit(String, u32),
+    BvZeroExtend(u32, Box<Self>),
+    BvExtract(u32, u32, Box<Self>),
+    BvToInt(Box<Self>),
+    IntToBv(u32, Box<Self>),
     Var(String),
     App(String, Vec<Self>),
     Unary(BUnOp, Box<Self>),
