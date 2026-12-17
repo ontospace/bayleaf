@@ -1926,4 +1926,88 @@ lemma MissingReveal() {
         let (exit_bad, out_bad) = verify_src(bad_src, &[]);
         assert_eq!(exit_bad, ExitValue::VerificationError, "bad out={out_bad}");
     }
+
+    #[test]
+    fn verifies_parallel_array_swap_and_rejects_duplicate_lhs_distinct_rhs() {
+        let swap_src = r"
+method Swap(a: array<int>, i: nat, j: nat)
+  requires i < a.Length && j < a.Length
+  modifies a
+  ensures a[i] == old(a[j]) && a[j] == old(a[i])
+{
+  a[i], a[j] := a[j], a[i];
+}
+";
+        let (exit_swap, out_swap) = verify_src(swap_src, &[]);
+        assert_eq!(exit_swap, ExitValue::Success, "swap out={out_swap}");
+
+        let dup_local_src = r"
+method DupLocal(t0: int, t1: int) {
+  var a: int := 0;
+  a, a := t0, t1;
+}
+";
+        let (exit_dl, out_dl) = verify_src(dup_local_src, &[]);
+        assert_eq!(
+            exit_dl,
+            ExitValue::VerificationError,
+            "dup local out={out_dl}"
+        );
+
+        let dup_arr_src = r"
+method DupArr(a: array<int>, i: nat, j: nat)
+  requires i < a.Length && j < a.Length
+  modifies a
+{
+  a[i], a[j] := 1, 2;
+}
+";
+        let (exit_arr, out_arr) = verify_src(dup_arr_src, &[]);
+        assert_eq!(
+            exit_arr,
+            ExitValue::VerificationError,
+            "dup arr out={out_arr}"
+        );
+    }
+
+    #[test]
+    fn preserves_generic_codatatype_destructor_type_constraint() {
+        let src = r"
+codatatype CoList<T> = CoNil | CoCons(hd: T, tl: CoList<T>)
+
+ghost function StepFlatten(m: CoList<CoList<int>>): CoList<int> {
+  match m
+  case CoNil => CoNil
+  case CoCons(s, n) =>
+    match s
+    case CoNil => StepFlatten(n)
+    case CoCons(x, xs) => CoCons(x, StepFlatten(n))
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
+
+    #[test]
+    fn verifies_trait_function_dynamic_dispatch_via_dtype() {
+        let src = r"
+trait BaseT {
+  ghost function F(): nat
+}
+
+class SubC extends BaseT {
+  constructor () {}
+  ghost function F(): nat { 42 }
+}
+
+method TestDynamicDispatch() {
+  var c := new SubC();
+  assert c.F() == 42;
+  var g: BaseT := c;
+  assert g.F() == 42;
+}
+";
+        let (exit, out) = verify_src(src, &[]);
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+    }
 }

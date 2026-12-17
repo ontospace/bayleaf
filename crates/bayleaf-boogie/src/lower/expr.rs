@@ -4016,7 +4016,8 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                     .filter(|c| c.params.iter().any(|p| p.name == *field_name))
                     .map(|c| c.name.clone())
                     .collect();
-                if valid_ctors.len() < dt.ctors.len() && !valid_ctors.is_empty() {
+                let partial = valid_ctors.len() < dt.ctors.len() && !valid_ctors.is_empty();
+                let guard = if partial {
                     let lr = lower_expr(ctx, receiver, env, None);
                     let mut cond = BoogieExpr::BoolLit(false);
                     for cn in &valid_ctors {
@@ -4035,8 +4036,20 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
                             field_name,
                             valid_ctors.join(" or ")
                         ),
-                        cond,
+                        cond.clone(),
                     ));
+                    Some(cond)
+                } else {
+                    None
+                };
+                if !dt.type_params.is_empty() {
+                    let val = lower_expr(ctx, expr, env, fuel.cloned());
+                    if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+                        out.push(WfItem::Assume(match guard {
+                            Some(c) => BoogieExpr::implies(c, tc),
+                            None => tc,
+                        }));
+                    }
                 }
             }
         }

@@ -2940,6 +2940,74 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     }
 }
 
+fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
+    let Some(owner_id) = f.enclosing_datatype else {
+        return;
+    };
+    if !ctx.classes_by_id.contains_key(&owner_id) {
+        return;
+    }
+    let Some(this_f) = &f.this_param else {
+        return;
+    };
+    let Some(tf) = crate::lower::stmt::find_overridden_trait_function(ctx, f) else {
+        return;
+    };
+    if tf.this_param.is_none()
+        || tf.params.len() != f.params.len()
+        || tf.is_recursive != f.is_recursive
+        || ctx.heap_funcs.contains(&tf.id) != ctx.heap_funcs.contains(&f.id)
+        || is_twostate_fn(tf) != is_twostate_fn(f)
+        || ctx.sort_of_ty(&tf.return_ty) != ctx.sort_of_ty(&f.return_ty)
+        || tf
+            .params
+            .iter()
+            .zip(f.params.iter())
+            .any(|(tp, fp)| ctx.sort_of_ty(&tp.ty) != ctx.sort_of_ty(&fp.ty))
+    {
+        return;
+    }
+
+    let mut qvars = Vec::new();
+    let mut call_args = Vec::new();
+    if f.is_recursive {
+        qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
+        call_args.push(BoogieExpr::var("$ly"));
+    }
+    if is_twostate_fn(f) {
+        qvars.push(("$Heap_old".to_owned(), BoogieSort::Heap));
+        call_args.push(BoogieExpr::var("$Heap_old"));
+    }
+    if ctx.heap_funcs.contains(&f.id) {
+        qvars.push(("$Heap".to_owned(), BoogieSort::Heap));
+        call_args.push(BoogieExpr::var("$Heap"));
+    }
+    let this_v = format!("v_{}", this_f.id.0);
+    qvars.push((this_v.clone(), ctx.sort_of_ty(&this_f.ty)));
+    call_args.push(BoogieExpr::var(&this_v));
+    for p in &f.params {
+        let pv = format!("v_{}", p.id.0);
+        qvars.push((pv.clone(), ctx.sort_of_ty(&p.ty)));
+        call_args.push(BoogieExpr::var(pv));
+    }
+
+    let tf_app = BoogieExpr::app(&tf.boogie_name, call_args.clone());
+    let f_app = BoogieExpr::app(&f.boogie_name, call_args);
+    let dtype_guard = BoogieExpr::eq(
+        BoogieExpr::app("dtype", vec![BoogieExpr::var(this_v)]),
+        BoogieExpr::int(i64::from(owner_id.0)),
+    );
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            qvars,
+            vec![vec![tf_app.clone()]],
+            None,
+            BoogieExpr::implies(dtype_guard, BoogieExpr::eq(tf_app, f_app)),
+        ),
+        uses: vec![tf.boogie_name.clone()],
+    });
+}
+
 #[allow(clippy::too_many_lines)]
 fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let funcs: Vec<FunctionHir> = ctx.prog.program.functions.clone();
@@ -3269,6 +3337,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
         ctx.cur_this = None;
         ctx.cur_this_sort = None;
+        emit_trait_dispatch_bridge(ctx, &f);
 
         // Well-formedness check procedure
         if !f.verify_disabled && !f.is_axiom && (!f.is_included || ctx.opts.verify_included_files) {

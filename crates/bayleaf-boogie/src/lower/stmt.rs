@@ -69,7 +69,7 @@ fn find_overridden_trait_method<'a>(ctx: &'a LowerCtx<'_>, m: &MethodHir) -> Opt
     None
 }
 
-fn find_overridden_trait_function<'a>(
+pub(crate) fn find_overridden_trait_function<'a>(
     ctx: &'a LowerCtx<'_>,
     f: &FunctionHir,
 ) -> Option<&'a FunctionHir> {
@@ -451,8 +451,14 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             }
             body.push(BoogieCmd::Assume(alloc_or_null_assumption(
                 &ctx.cur_heap,
-                &BoogieExpr::var(v),
+                &BoogieExpr::var(&v),
             )));
+            if let Ty::Class { id, .. } = tp.ty.unwrap_newtype_and_subset_base() {
+                body.push(BoogieCmd::Assume(BoogieExpr::eq(
+                    BoogieExpr::app("dtype", vec![BoogieExpr::var(&v)]),
+                    BoogieExpr::int(i64::from(id.0)),
+                )));
+            }
         }
     }
     for p in &f.params {
@@ -886,7 +892,11 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                         "Unbox_Bool",
                         vec![BoogieExpr::app(
                             "read",
-                            vec![ctx.cur_heap.clone(), t_var, BoogieExpr::var("alloc")],
+                            vec![
+                                ctx.cur_heap.clone(),
+                                t_var.clone(),
+                                BoogieExpr::var("alloc"),
+                            ],
                         )],
                     ),
                 )));
@@ -894,6 +904,12 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 pre_cmds.push(BoogieCmd::Assume(alloc_or_null_assumption(
                     &ctx.cur_heap,
                     &t_var,
+                )));
+            }
+            if let Ty::Class { id, .. } = tp.ty.unwrap_newtype_and_subset_base() {
+                pre_cmds.push(BoogieCmd::Assume(BoogieExpr::eq(
+                    BoogieExpr::app("dtype", vec![t_var]),
+                    BoogieExpr::int(i64::from(id.0)),
                 )));
             }
         }
@@ -1132,7 +1148,12 @@ fn lower_rhs_with_alloc(
     out: &mut Vec<BoogieCmd>,
 ) -> BoogieExpr {
     match &rhs_expr.kind {
-        TypedExprKind::NewObject { ctor_id, args, .. } => {
+        TypedExprKind::NewObject {
+            class_id,
+            ctor_id,
+            args,
+            ..
+        } => {
             let nw = pb.ctx.fresh_var("nw");
             pb.locals.push((nw.clone(), BoogieSort::Ref));
             let nw_e = BoogieExpr::var(&nw);
@@ -1167,6 +1188,12 @@ fn lower_rhs_with_alloc(
                 "$IsGoodHeap",
                 vec![pb.ctx.cur_heap.clone()],
             )));
+            if let Some(cid) = class_id {
+                out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                    BoogieExpr::app("dtype", vec![nw_e.clone()]),
+                    BoogieExpr::int(i64::from(cid.0)),
+                )));
+            }
 
             if let Some(cid) = ctor_id
                 && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied().cloned()
@@ -1462,24 +1489,21 @@ fn stmt_mutates_heap(stmt: &TypedStmt) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_array_write_checks_and_update(
+fn emit_lowered_array_write(
     pb: &mut ProcBuilder<'_, '_>,
-    receiver: &TypedExpr,
-    indices: &[TypedExpr],
+    lr: BoogieExpr,
+    lowered_indices: &[BoogieExpr],
+    idx_spans: &[Span],
     dims: usize,
     elem: &Ty,
     lv: BoogieExpr,
+    rec_span: Span,
     stmt_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.cloned());
-    let lowered_indices: Vec<BoogieExpr> = indices
-        .iter()
-        .map(|i| lower_expr(pb.ctx, i, &pb.env, fuel.cloned()))
-        .collect();
     let meta_null = pb.ctx.alloc_assert(
-        receiver.span,
+        rec_span,
         None,
         "target object might be null",
         "well-formedness",
@@ -1488,10 +1512,10 @@ fn emit_array_write_checks_and_update(
         meta_null,
         BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
     ));
-    for (d, (idx_e, li)) in indices.iter().zip(&lowered_indices).enumerate() {
+    for (d, (idx_sp, li)) in idx_spans.iter().zip(lowered_indices).enumerate() {
         let meta_bounds =
             pb.ctx
-                .alloc_assert(idx_e.span, None, "index out of range", "well-formedness");
+                .alloc_assert(*idx_sp, None, "index out of range", "well-formedness");
         out.push(BoogieCmd::Assert(
             meta_bounds,
             BoogieExpr::and(
@@ -1520,7 +1544,7 @@ fn emit_array_write_checks_and_update(
             vec![
                 pb.ctx.cur_heap.clone(),
                 lr,
-                array_index_field(&lowered_indices),
+                array_index_field(lowered_indices),
                 boxed,
             ],
         ),
@@ -1529,6 +1553,364 @@ fn emit_array_write_checks_and_update(
         "$IsGoodHeap",
         vec![pb.ctx.cur_heap.clone()],
     )));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_lowered_field_write(
+    pb: &mut ProcBuilder<'_, '_>,
+    lr: BoogieExpr,
+    fname: String,
+    ty: &Ty,
+    lv: BoogieExpr,
+    rec_span: Span,
+    stmt_span: Span,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let meta_null = pb.ctx.alloc_assert(
+        rec_span,
+        None,
+        "target object might be null",
+        "well-formedness",
+    );
+    out.push(BoogieCmd::Assert(
+        meta_null,
+        BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
+    ));
+    let mod_cond = obj_modifiable_in_method(pb, &lr, fuel);
+    let meta_mod = pb.ctx.alloc_assert(
+        stmt_span,
+        None,
+        "assignment might update an object field not in the enclosing context's modifies clause",
+        "modifies violation",
+    );
+    out.push(BoogieCmd::Assert(meta_mod, mod_cond));
+    let boxed = pb.ctx.box_expr(lv, ty);
+    out.push(BoogieCmd::Assign(vec![(
+        "$Heap".to_owned(),
+        BoogieExpr::app(
+            "update",
+            vec![pb.ctx.cur_heap.clone(), lr, BoogieExpr::var(fname), boxed],
+        ),
+    )]));
+    out.push(BoogieCmd::Assume(BoogieExpr::app(
+        "$IsGoodHeap",
+        vec![pb.ctx.cur_heap.clone()],
+    )));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_array_write_checks_and_update(
+    pb: &mut ProcBuilder<'_, '_>,
+    receiver: &TypedExpr,
+    indices: &[TypedExpr],
+    dims: usize,
+    elem: &Ty,
+    lv: BoogieExpr,
+    stmt_span: Span,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.cloned());
+    let lowered_indices: Vec<BoogieExpr> = indices
+        .iter()
+        .map(|i| lower_expr(pb.ctx, i, &pb.env, fuel.cloned()))
+        .collect();
+    let idx_spans: Vec<Span> = indices.iter().map(|i| i.span).collect();
+    emit_lowered_array_write(
+        pb,
+        lr,
+        &lowered_indices,
+        &idx_spans,
+        dims,
+        elem,
+        lv,
+        receiver.span,
+        stmt_span,
+        fuel,
+        out,
+    );
+}
+
+enum PreparedLhs {
+    Local {
+        id: LocalId,
+        vname: String,
+    },
+    Field {
+        rec: BoogieExpr,
+        field_bname: String,
+        ty: Ty,
+        rec_span: Span,
+    },
+    Index {
+        rec: BoogieExpr,
+        indices: Vec<BoogieExpr>,
+        idx_spans: Vec<Span>,
+        dims: usize,
+        elem: Ty,
+        rec_span: Span,
+    },
+    Other,
+}
+
+fn prepare_parallel_lhs(
+    pb: &mut ProcBuilder<'_, '_>,
+    lhs: &[TypedAssignLhs],
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) -> Vec<PreparedLhs> {
+    let mut out_lhs = Vec::with_capacity(lhs.len());
+    for l in lhs {
+        match l {
+            TypedAssignLhs::Local(lid, _, lty, _) => {
+                let vname = pb.register_local(*lid, lty);
+                out_lhs.push(PreparedLhs::Local { id: *lid, vname });
+            }
+            TypedAssignLhs::Field {
+                receiver,
+                owner,
+                field,
+                ty,
+                ..
+            } => {
+                pb.emit_wf(receiver, out);
+                let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.cloned());
+                let rec_tmp = pb.ctx.fresh_var("assign_rec");
+                pb.locals.push((rec_tmp.clone(), BoogieSort::Ref));
+                out.push(BoogieCmd::Assign(vec![(rec_tmp.clone(), lr)]));
+                let field_bname = pb.ctx.field_boogie_name(*owner, &receiver.ty, field);
+                out_lhs.push(PreparedLhs::Field {
+                    rec: BoogieExpr::var(rec_tmp),
+                    field_bname,
+                    ty: ty.clone(),
+                    rec_span: receiver.span,
+                });
+            }
+            TypedAssignLhs::Index {
+                receiver, indices, ..
+            } => {
+                pb.emit_wf(receiver, out);
+                for i in indices {
+                    pb.emit_wf(i, out);
+                }
+                if let Ty::Array { dims, elem, .. } = receiver.ty.unwrap_subset_base().clone() {
+                    let lr = lower_expr(pb.ctx, receiver, &pb.env, fuel.cloned());
+                    let rec_tmp = pb.ctx.fresh_var("assign_rec");
+                    pb.locals.push((rec_tmp.clone(), BoogieSort::Ref));
+                    let mut idx_exprs = Vec::with_capacity(indices.len());
+                    let mut idx_spans = Vec::with_capacity(indices.len());
+                    let mut binds = vec![(rec_tmp.clone(), lr)];
+                    for i in indices {
+                        let li = lower_expr(pb.ctx, i, &pb.env, fuel.cloned());
+                        let itmp = pb.ctx.fresh_var("assign_idx");
+                        pb.locals.push((itmp.clone(), BoogieSort::Int));
+                        binds.push((itmp.clone(), li));
+                        idx_exprs.push(BoogieExpr::var(itmp));
+                        idx_spans.push(i.span);
+                    }
+                    out.push(BoogieCmd::Assign(binds));
+                    out_lhs.push(PreparedLhs::Index {
+                        rec: BoogieExpr::var(rec_tmp),
+                        indices: idx_exprs,
+                        idx_spans,
+                        dims,
+                        elem: *elem,
+                        rec_span: receiver.span,
+                    });
+                } else {
+                    out_lhs.push(PreparedLhs::Other);
+                }
+            }
+        }
+    }
+    out_lhs
+}
+
+fn emit_duplicate_lhs_checks(
+    pb: &mut ProcBuilder<'_, '_>,
+    prepared: &[PreparedLhs],
+    rhs_vals: &[Option<(BoogieExpr, Ty)>],
+    stmt_span: Span,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let msg = "left-hand sides for different values may refer to the same location";
+    for i in 0..prepared.len() {
+        let Some((vi, ti)) = &rhs_vals[i] else {
+            continue;
+        };
+        for j in (i + 1)..prepared.len() {
+            let Some((vj, tj)) = &rhs_vals[j] else {
+                continue;
+            };
+            if pb.ctx.sort_of_ty(ti) != pb.ctx.sort_of_ty(tj) {
+                continue;
+            }
+            let cond_opt = match (&prepared[i], &prepared[j]) {
+                (PreparedLhs::Local { id: id1, .. }, PreparedLhs::Local { id: id2, .. })
+                    if id1 == id2 =>
+                {
+                    Some(BoogieExpr::eq(vi.clone(), vj.clone()))
+                }
+                (
+                    PreparedLhs::Field {
+                        rec: r1,
+                        field_bname: f1,
+                        ..
+                    },
+                    PreparedLhs::Field {
+                        rec: r2,
+                        field_bname: f2,
+                        ..
+                    },
+                ) if f1 == f2 => Some(BoogieExpr::implies(
+                    BoogieExpr::eq(r1.clone(), r2.clone()),
+                    BoogieExpr::eq(vi.clone(), vj.clone()),
+                )),
+                (
+                    PreparedLhs::Index {
+                        rec: r1,
+                        indices: idxs1,
+                        dims: d1,
+                        ..
+                    },
+                    PreparedLhs::Index {
+                        rec: r2,
+                        indices: idxs2,
+                        dims: d2,
+                        ..
+                    },
+                ) if d1 == d2 && idxs1.len() == idxs2.len() => {
+                    let mut same = BoogieExpr::eq(r1.clone(), r2.clone());
+                    for (a, b) in idxs1.iter().zip(idxs2.iter()) {
+                        same = BoogieExpr::and(same, BoogieExpr::eq(a.clone(), b.clone()));
+                    }
+                    Some(BoogieExpr::implies(
+                        same,
+                        BoogieExpr::eq(vi.clone(), vj.clone()),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(cond) = cond_opt {
+                let meta = pb.ctx.alloc_assert(stmt_span, None, msg, "well-formedness");
+                out.push(BoogieCmd::Assert(meta, cond));
+            }
+        }
+    }
+}
+
+fn unwrap_or_havoc_tmp(
+    pb: &mut ProcBuilder<'_, '_>,
+    rval: Option<(BoogieExpr, Ty)>,
+    prefix: &str,
+    ty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) -> BoogieExpr {
+    if let Some((v, _)) = rval {
+        v
+    } else {
+        let tmp = pb.ctx.fresh_var(prefix);
+        pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(ty)));
+        out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
+        BoogieExpr::var(tmp)
+    }
+}
+
+fn lower_parallel_assign(
+    pb: &mut ProcBuilder<'_, '_>,
+    lhs: &[TypedAssignLhs],
+    rhs: &[TypedAssignRhs],
+    stmt_span: Span,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let prepared = prepare_parallel_lhs(pb, lhs, fuel, out);
+    let mut rhs_vals = Vec::with_capacity(lhs.len());
+    for (idx, l) in lhs.iter().enumerate() {
+        let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) else {
+            rhs_vals.push(None);
+            continue;
+        };
+        let (target_ty, rel_span): (Ty, Option<Span>) = match l {
+            TypedAssignLhs::Local(_, _, lty, lsp) => (lty.clone(), Some(*lsp)),
+            TypedAssignLhs::Field { ty, .. } => (ty.clone(), None),
+            TypedAssignLhs::Index { ty, .. } => match &prepared[idx] {
+                PreparedLhs::Index { elem, .. } => (elem.clone(), None),
+                _ => (ty.clone(), None),
+            },
+        };
+        let le = lower_rhs_with_alloc(pb, e, fuel.cloned(), out);
+        let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, &target_ty);
+        if let Some(tc) = pb.ctx.type_constraint(&coerced, &target_ty)
+            && !matches!(prepared[idx], PreparedLhs::Other)
+        {
+            let meta = pb.ctx.alloc_assert(
+                e.span,
+                rel_span,
+                format!("value might not satisfy type '{target_ty}'"),
+                "well-formedness",
+            );
+            out.push(BoogieCmd::Assert(meta, tc));
+        }
+        let rtmp = pb.ctx.fresh_var("assign_rhs");
+        pb.locals
+            .push((rtmp.clone(), pb.ctx.sort_of_ty(&target_ty)));
+        out.push(BoogieCmd::Assign(vec![(rtmp.clone(), coerced)]));
+        rhs_vals.push(Some((BoogieExpr::var(rtmp), target_ty)));
+    }
+
+    emit_duplicate_lhs_checks(pb, &prepared, &rhs_vals, stmt_span, out);
+
+    let mut pairs = Vec::new();
+    let mut havocs = Vec::new();
+    for (prep, rval) in prepared.into_iter().zip(rhs_vals) {
+        match prep {
+            PreparedLhs::Local { vname, .. } => match rval {
+                Some((v, _)) => pairs.push((vname, v)),
+                None => havocs.push(vname),
+            },
+            PreparedLhs::Field {
+                rec,
+                field_bname,
+                ty,
+                rec_span,
+            } => {
+                let lv = unwrap_or_havoc_tmp(pb, rval, "havoc_field", &ty, out);
+                emit_lowered_field_write(
+                    pb,
+                    rec,
+                    field_bname,
+                    &ty,
+                    lv,
+                    rec_span,
+                    stmt_span,
+                    fuel,
+                    out,
+                );
+            }
+            PreparedLhs::Index {
+                rec,
+                indices,
+                idx_spans,
+                dims,
+                elem,
+                rec_span,
+            } => {
+                let lv = unwrap_or_havoc_tmp(pb, rval, "havoc_elem", &elem, out);
+                emit_lowered_array_write(
+                    pb, rec, &indices, &idx_spans, dims, &elem, lv, rec_span, stmt_span, fuel, out,
+                );
+            }
+            PreparedLhs::Other => {}
+        }
+    }
+    if !pairs.is_empty() {
+        out.push(BoogieCmd::Assign(pairs));
+    }
+    if !havocs.is_empty() {
+        out.push(BoogieCmd::Havoc(havocs));
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1669,6 +2051,10 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             } else {
                 None
             };
+            if lhs.len() >= 2 && unpacked_tup.is_none() {
+                lower_parallel_assign(pb, lhs, rhs, sp, fuel.as_ref(), out);
+                return;
+            }
             let mut pairs = Vec::new();
             let mut havocs = Vec::new();
             for (idx, l) in lhs.iter().enumerate() {

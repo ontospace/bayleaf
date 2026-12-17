@@ -2187,6 +2187,13 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         unique: true,
         uses: uses.clone(),
     });
+    d.push(BoogieDecl::Function {
+        name: "dtype".to_owned(),
+        params: vec![("r".to_owned(), BoogieSort::Ref)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec!["dtype".to_owned()],
+    });
 
     let vh = BoogieExpr::var("H");
     let vr = BoogieExpr::var("r");
