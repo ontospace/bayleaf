@@ -2916,6 +2916,20 @@ fn resolve_var_decl_stmt(
     resolve_var_decl_exprs(ctx, scope, attrs, is_ghost, vars, init, span)
 }
 
+fn ty_has_proxy(ty: &Ty) -> bool {
+    if matches!(ty, Ty::Proxy(_)) {
+        return true;
+    }
+    let mut found = false;
+    let _ = ty.map_children(&mut |c| {
+        if !found && ty_has_proxy(c) {
+            found = true;
+        }
+        c.clone()
+    });
+    found
+}
+
 fn build_var_decl_method_outs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -2939,7 +2953,14 @@ fn build_var_decl_method_outs(
             m_returns.get(ret_idx).cloned()
         };
         let ty = if let Some(t) = bv.ty.as_ref() {
-            resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
+            let resolved_ty = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
+            if let Some(rt) = inferred_ret {
+                let rt_r = ctx.unifier.resolve(&rt);
+                if ty_has_proxy(&rt_r) {
+                    let _ = ctx.unifier.unify(&rt_r, &resolved_ty);
+                }
+            }
+            resolved_ty
         } else {
             inferred_ret.unwrap_or_else(|| ctx.unifier.fresh_proxy())
         };
@@ -3410,6 +3431,54 @@ fn resolve_assign_stmt(
     resolve_assign_exprs(ctx, scope, lhs, rhs, span)
 }
 
+fn unify_method_assign_outs(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    outs: &[TypedAssignLhs],
+    m_returns: &[Ty],
+    first_extracted: Option<&Option<Ty>>,
+    is_bind: bool,
+    shift_void: bool,
+) {
+    for (idx, out) in outs.iter().enumerate() {
+        let lhs_ty = match out {
+            TypedAssignLhs::Local(_, _, ty, _)
+            | TypedAssignLhs::Field { ty, .. }
+            | TypedAssignLhs::Index { ty, .. } => ty,
+        };
+        let is_unannotated_local = matches!(
+            out,
+            TypedAssignLhs::Local(lid, _, _, _) if scope.unannotated_locals.contains(lid)
+        );
+        let lhs_resolved = ctx.unifier.resolve(lhs_ty);
+        let ret_idx = if shift_void { idx + 1 } else { idx };
+        let ret_ty = if is_bind && idx == 0 && !shift_void {
+            first_extracted
+                .cloned()
+                .flatten()
+                .or_else(|| m_returns.get(ret_idx).cloned())
+        } else {
+            m_returns.get(ret_idx).cloned()
+        };
+        if let Some(rt) = ret_ty {
+            let rhs_resolved = ctx.unifier.resolve(&rt);
+            if is_unannotated_local
+                || matches!(lhs_resolved, Ty::Proxy(_))
+                || ty_has_proxy(&rhs_resolved)
+            {
+                if let Ty::Proxy(pid) = lhs_resolved
+                    && ctx.unifier.is_numeric_proxy(pid)
+                    && matches!(rhs_resolved, Ty::Nat)
+                {
+                    let _ = ctx.unifier.unify(lhs_ty, &Ty::Int);
+                } else {
+                    let _ = ctx.unifier.unify(lhs_ty, &rhs_resolved);
+                }
+            }
+        }
+    }
+}
+
 fn resolve_assign_method_call(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -3452,34 +3521,15 @@ fn resolve_assign_method_call(
     let first_extracted =
         is_bind.then(|| m_returns.first().and_then(|rt| resolve_extract_ty(ctx, rt)));
     let shift_void = is_bind && matches!(first_extracted, Some(None));
-    for (idx, out) in outs.iter().enumerate() {
-        if let TypedAssignLhs::Local(lid, _, lhs_ty, _) = out
-            && (scope.unannotated_locals.contains(lid)
-                || matches!(ctx.unifier.resolve(lhs_ty), Ty::Proxy(_)))
-        {
-            let ret_idx = if shift_void { idx + 1 } else { idx };
-            let ret_ty = if is_bind && idx == 0 && !shift_void {
-                first_extracted
-                    .clone()
-                    .flatten()
-                    .or_else(|| m_returns.get(ret_idx).cloned())
-            } else {
-                m_returns.get(ret_idx).cloned()
-            };
-            if let Some(rt) = ret_ty {
-                let lhs_resolved = ctx.unifier.resolve(lhs_ty);
-                let rhs_resolved = ctx.unifier.resolve(&rt);
-                if let Ty::Proxy(pid) = lhs_resolved
-                    && ctx.unifier.is_numeric_proxy(pid)
-                    && matches!(rhs_resolved, Ty::Nat)
-                {
-                    let _ = ctx.unifier.unify(lhs_ty, &Ty::Int);
-                } else {
-                    let _ = ctx.unifier.unify(lhs_ty, &rhs_resolved);
-                }
-            }
-        }
-    }
+    unify_method_assign_outs(
+        ctx,
+        scope,
+        &outs,
+        &m_returns,
+        first_extracted.as_ref(),
+        is_bind,
+        shift_void,
+    );
     if is_bind && let Some(rhs0_ty) = m_returns.first() {
         let (expect_kind, expect_msg) = expect_info(rhs0);
         let spec = BindCheckSpec {

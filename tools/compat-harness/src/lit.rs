@@ -424,6 +424,32 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     }
 }
 
+fn comp_case_matches(
+    bayleaf: &Path,
+    path: &Path,
+    expected: &str,
+    alt_expected: Option<&str>,
+    flags: &[String],
+    target: &str,
+) -> bool {
+    let mut full_flags = vec![
+        "--no-verify".to_owned(),
+        "--target".to_owned(),
+        target.to_owned(),
+    ];
+    full_flags.extend(flags.iter().cloned());
+    let Ok(out) =
+        run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(30))
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    actual == expected || alt_expected == Some(actual.as_str())
+}
+
 pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
     let comp_dir = root.join("comp");
     if !comp_dir.exists() {
@@ -476,23 +502,18 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
         let mut failed_names = Vec::new();
         for (path, expect_raw, flags, run_lines) in &cases {
             let expected = normalize_comp_expect_for_target(expect_raw, run_lines, target);
-            let mut full_flags = vec![
-                "--no-verify".to_owned(),
-                "--target".to_owned(),
-                target.to_owned(),
-            ];
-            full_flags.extend(flags.iter().cloned());
-            let res = run_bayleaf_with_timeout(
+            let target_expect_path = PathBuf::from(format!("{}.{target}.expect", path.display()));
+            let alt_expected = fs::read_to_string(&target_expect_path)
+                .ok()
+                .map(|raw| normalize_comp_expect_for_target(&raw, run_lines, target));
+            if comp_case_matches(
                 bayleaf,
-                "run",
-                &full_flags,
                 path,
-                Duration::from_secs(30),
-            );
-            if let Ok(out) = res
-                && out.status.success()
-                && String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n") == expected
-            {
+                &expected,
+                alt_expected.as_deref(),
+                flags,
+                target,
+            ) {
                 passed += 1;
             } else if let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) {
                 failed_names.push(name);

@@ -3189,11 +3189,12 @@ fn resolve_fn_value_def_in_mod(
         type_args.to_vec()
     };
     mapping.extend(f.type_params.iter().map(|tp| tp.id).zip(targs.clone()));
+    let kind = fn_arrow_kind(&f);
     let export_sig = target_mod.and_then(|tm| ctx.export_fn_sigs.get(&(tm, fid)).cloned());
     let (raw_params, raw_ret): (Vec<Ty>, Ty) = export_sig
         .unwrap_or_else(|| (f.params.iter().map(|p| p.ty.clone()).collect(), f.return_ty));
     let arrow = Ty::Arrow {
-        kind: bayleaf_syntax::ArrowKind::Pure,
+        kind,
         params: raw_params
             .iter()
             .map(|ty| ty.substitute_params(&mapping))
@@ -3565,6 +3566,64 @@ struct MemberLookupSpec<'a> {
     expected: Option<&'a Ty>,
 }
 
+fn resolve_typedef_const_ty(
+    ctx: &mut ResolverCtx,
+    tdef: &TypeDef,
+    c: &crate::hir::ConstHir,
+    receiver_ta: &[Ty],
+    span: Span,
+) -> Ty {
+    let tps = match tdef {
+        TypeDef::Datatype(id) => ctx.datatype(*id).map(|d| d.type_params.clone()),
+        TypeDef::Class { id, .. } => ctx.class_decl(*id).map(|cl| cl.type_params.clone()),
+        TypeDef::Trait { id, .. } => ctx.trait_decl(*id).map(|tr| tr.type_params.clone()),
+        TypeDef::Newtype { id, .. } => ctx.newtype(*id).map(|n| n.type_params.clone()),
+        TypeDef::Opaque(id) => ctx.opaque(*id).map(|o| o.type_params.clone()),
+        _ => None,
+    }
+    .unwrap_or_default();
+    if tps.is_empty() {
+        return c.ty.clone();
+    }
+    if receiver_ta.is_empty() && !ctx.included_files.contains(&span.file) {
+        let any_unmentioned = tps.iter().any(|tp| !ty_mentions_tp(&c.ty, tp.id));
+        if any_unmentioned {
+            ctx.error(
+                span,
+                "type of type parameter could not be determined; please specify the type explicitly",
+            );
+        }
+    }
+    let mut actual = receiver_ta.to_vec();
+    while actual.len() < tps.len() {
+        actual.push(ctx.unifier.fresh_proxy());
+    }
+    let mapping: Vec<(u32, Ty)> = tps.iter().map(|tp| tp.id).zip(actual.clone()).collect();
+    let owner_ty = match tdef {
+        TypeDef::Datatype(id) => Some(Ty::Datatype {
+            id: *id,
+            name: String::new(),
+            args: actual,
+        }),
+        TypeDef::Class { id, .. } => Some(Ty::Class {
+            id: *id,
+            name: String::new(),
+            args: actual,
+            nullable: false,
+        }),
+        TypeDef::Trait { id, .. } => Some(Ty::Trait {
+            id: *id,
+            name: String::new(),
+            args: actual,
+            nullable: false,
+        }),
+        _ => None,
+    };
+    owner_ty
+        .and_then(|oty| crate::pretype::lookup_member_type_on_ty(&ctx.program, &oty, &c.name))
+        .unwrap_or_else(|| c.ty.substitute_params(&mapping))
+}
+
 fn resolve_typedef_member(
     ctx: &mut ResolverCtx,
     scope: &LocalScope,
@@ -3607,34 +3666,7 @@ fn resolve_typedef_member(
     if let Some(cid) = lookup_const_in_typedef(ctx, tdef, spec.member_name)
         && let Some(c) = ctx.const_decl(cid).cloned()
     {
-        let tps = match tdef {
-            TypeDef::Datatype(id) => ctx.datatype(*id).map(|d| d.type_params.clone()),
-            TypeDef::Class { id, .. } => ctx.class_decl(*id).map(|c| c.type_params.clone()),
-            TypeDef::Trait { id, .. } => ctx.trait_decl(*id).map(|t| t.type_params.clone()),
-            TypeDef::Newtype { id, .. } => ctx.newtype(*id).map(|n| n.type_params.clone()),
-            TypeDef::Opaque(id) => ctx.opaque(*id).map(|o| o.type_params.clone()),
-            _ => None,
-        }
-        .unwrap_or_default();
-        let ty = if tps.is_empty() {
-            c.ty
-        } else {
-            if spec.receiver_ta.is_empty() && !ctx.included_files.contains(&spec.span.file) {
-                let any_unmentioned = tps.iter().any(|tp| !ty_mentions_tp(&c.ty, tp.id));
-                if any_unmentioned {
-                    ctx.error(
-                        spec.span,
-                        "type of type parameter could not be determined; please specify the type explicitly",
-                    );
-                }
-            }
-            let mut actual = spec.receiver_ta;
-            while actual.len() < tps.len() {
-                actual.push(ctx.unifier.fresh_proxy());
-            }
-            let mapping: Vec<(u32, Ty)> = tps.iter().map(|tp| tp.id).zip(actual).collect();
-            c.ty.substitute_params(&mapping)
-        };
+        let ty = resolve_typedef_const_ty(ctx, tdef, &c, &spec.receiver_ta, spec.span);
         return Some(TypedExpr {
             kind: TypedExprKind::ConstRef(cid, c.name, None),
             ty,
@@ -3703,6 +3735,16 @@ fn resolve_module_member(
     None
 }
 
+fn fn_arrow_kind(f: &crate::hir::FunctionHir) -> bayleaf_syntax::ArrowKind {
+    if !f.reads.is_empty() {
+        bayleaf_syntax::ArrowKind::Total
+    } else if !f.requires.is_empty() {
+        bayleaf_syntax::ArrowKind::Partial
+    } else {
+        bayleaf_syntax::ArrowKind::Pure
+    }
+}
+
 fn resolve_fn_member_on_rec(
     ctx: &mut ResolverCtx,
     rec: TypedExpr,
@@ -3732,7 +3774,7 @@ fn resolve_fn_member_on_rec(
         mapping.push((tp.id, ctx.unifier.fresh_proxy()));
     }
     let arrow = Ty::Arrow {
-        kind: bayleaf_syntax::ArrowKind::Pure,
+        kind: fn_arrow_kind(&f),
         params: f
             .params
             .iter()

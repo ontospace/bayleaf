@@ -7,7 +7,7 @@ use bayleaf_resolve::hir::{
     TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
+use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
@@ -18,10 +18,11 @@ use crate::common::{
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
-    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier, escape_char_lit,
-    escape_string_lit, expr_has_tail_fn_call, expr_mentions_any_local, expr_uses_this,
-    extract_binder_domain, func_is_callable, is_compiled_noop, is_erasable_wrapper_dt,
-    is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts, quantifier_domain_parts,
+    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
+    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
+    expr_mentions_any_local, expr_uses_this, extract_binder_domain, func_is_callable,
+    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, quantifier_domain_parts,
     sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
     unwrap_single_assign,
 };
@@ -109,6 +110,13 @@ impl DafnyPrint for char {
         f.write_str("'")?;
         write_dafny_char_escaped(*self, f)?;
         f.write_str("'")
+    }
+    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if DAFNY_UNICODE_CHAR {
+            self.fmt_dafny(f)
+        } else {
+            write!(f, "{self}")
+        }
     }
     fn dafny_is_char() -> bool { true }
     fn dafny_as_char(&self) -> std::option::Option<char> { std::option::Option::Some(*self) }
@@ -603,24 +611,33 @@ impl<T: DafnyClassName> DafnyPrint for DafnyRef<T> {
     }
 }
 
-struct DafnyFn<F: ?Sized>(Rc<F>);
+struct DafnyFn<F: ?Sized>(std::option::Option<Rc<F>>);
+impl<F: ?Sized> DafnyFn<F> {
+    fn new(f: Rc<F>) -> Self { Self(std::option::Option::Some(f)) }
+    fn null() -> Self { Self(std::option::Option::None) }
+    fn ptr_addr(&self) -> usize {
+        self.0.as_ref().map_or(0, |r| Rc::as_ptr(r) as *const () as usize)
+    }
+}
 impl<F: ?Sized> Clone for DafnyFn<F> {
-    fn clone(&self) -> Self { Self(Rc::clone(&self.0)) }
+    fn clone(&self) -> Self { Self(self.0.clone()) }
 }
 impl<F: ?Sized> std::ops::Deref for DafnyFn<F> {
     type Target = F;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("null function dereference")
+    }
 }
 impl<F: ?Sized> fmt::Debug for DafnyFn<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DafnyFn({:p})", Rc::as_ptr(&self.0) as *const ())
+        match &self.0 {
+            std::option::Option::None => f.write_str("DafnyFn(null)"),
+            std::option::Option::Some(r) => write!(f, "DafnyFn({:p})", Rc::as_ptr(r) as *const ()),
+        }
     }
 }
 impl<F: ?Sized> PartialEq for DafnyFn<F> {
-    fn eq(&self, other: &Self) -> bool {
-        (Rc::as_ptr(&self.0) as *const () as usize)
-            == (Rc::as_ptr(&other.0) as *const () as usize)
-    }
+    fn eq(&self, other: &Self) -> bool { self.ptr_addr() == other.ptr_addr() }
 }
 impl<F: ?Sized> Eq for DafnyFn<F> {}
 impl<F: ?Sized> PartialOrd for DafnyFn<F> {
@@ -629,30 +646,16 @@ impl<F: ?Sized> PartialOrd for DafnyFn<F> {
     }
 }
 impl<F: ?Sized> Ord for DafnyFn<F> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (Rc::as_ptr(&self.0) as *const () as usize)
-            .cmp(&(Rc::as_ptr(&other.0) as *const () as usize))
-    }
+    fn cmp(&self, other: &Self) -> Ordering { self.ptr_addr().cmp(&other.ptr_addr()) }
 }
 impl<F: ?Sized> DafnyPrint for DafnyFn<F> {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "<function>") }
+    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_none() { write!(f, "null") } else { write!(f, "<function>") }
+    }
 }
-impl<R: Default + 'static> Default for DafnyFn<dyn Fn() -> R> {
-    fn default() -> Self { Self(Rc::new(|| R::default())) }
+impl<F: ?Sized> Default for DafnyFn<F> {
+    fn default() -> Self { Self::null() }
 }
-macro_rules! impl_dafny_fn_default {
-    ($($A:ident),+) => {
-        impl<$($A: 'static,)+ R: Default + 'static> Default for DafnyFn<dyn Fn($($A),+) -> R> {
-            fn default() -> Self { Self(Rc::new(|$(_: $A),+| R::default())) }
-        }
-    };
-}
-impl_dafny_fn_default!(A0);
-impl_dafny_fn_default!(A0, A1);
-impl_dafny_fn_default!(A0, A1, A2);
-impl_dafny_fn_default!(A0, A1, A2, A3);
-impl_dafny_fn_default!(A0, A1, A2, A3, A4);
-impl_dafny_fn_default!(A0, A1, A2, A3, A4, A5);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct DafnyMultiSet<T: Ord + Clone>(BTreeMap<T, i128>);
@@ -781,6 +784,10 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
         "const DAFNY_OPTIMIZE_WRAPPERS: bool = {};",
         opts.optimize_erasable_datatype_wrappers
     ));
+    g.ctx.line(&format!(
+        "const DAFNY_UNICODE_CHAR: bool = {};",
+        opts.unicode_char
+    ));
 
     for dt in &cp.program.datatypes {
         emit_datatype(&mut g, dt)?;
@@ -907,11 +914,16 @@ fn emit_datatype(g: &mut RustGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
         name.clone()
     };
     let tp_decl = fmt_type_params_decl(&dt.type_params, "");
+    let enum_tp_decl = if dt.is_codatatype && !dt.type_params.is_empty() {
+        fmt_type_params_decl(&dt.type_params, ": Clone + 'static")
+    } else {
+        tp_decl
+    };
     let tp_use = fmt_type_params_use(&dt.type_params);
     let unused_tp = has_unused_dt_type_param(g.ctx.cp, dt);
     g.ctx
         .line("#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]");
-    g.ctx.line(&format!("enum {enum_name}{tp_decl} {{"));
+    g.ctx.line(&format!("enum {enum_name}{enum_tp_decl} {{"));
     g.ctx.indent();
     for ctor in &dt.ctors {
         let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
@@ -945,7 +957,7 @@ fn emit_datatype(g: &mut RustGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     emit_datatype_print(g, dt, &enum_name, &tp_use, unused_tp);
     emit_datatype_default(g, dt, &enum_name, &tp_use)?;
     if dt.is_codatatype {
-        emit_codatatype_wrapper(g, dt, &name, &enum_name, &tp_decl, &tp_use);
+        emit_codatatype_wrapper(g, dt, &name, &enum_name, &enum_tp_decl, &tp_use);
     }
     emit_datatype_impl(g, dt, &name, &tp_use)?;
     g.ctx.blank();
@@ -966,7 +978,7 @@ fn emit_codatatype_wrapper(
     let ord_eq_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + Eq + 'static");
     let pord_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + PartialOrd + 'static");
     let ord_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + Ord + 'static");
-    let def_bounds = fmt_type_params_decl(&dt.type_params, ": Default");
+    let def_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + Default + 'static");
     let prt_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + DafnyPrint + 'static");
     g.ctx.line("#[derive(Clone)]");
     g.ctx.line(&format!(
@@ -1001,7 +1013,7 @@ fn emit_codatatype_wrapper(
         "impl{ord_bounds} Ord for {name}{tp_use} {{ fn cmp(&self, other: &Self) -> Ordering {{ self.0.cmp(&other.0) }} }}"
     ));
     g.ctx.line(&format!(
-        "impl{def_bounds} Default for {name}{tp_use} {{ fn default() -> Self {{ Self(Default::default()) }} }}"
+        "impl{def_bounds} Default for {name}{tp_use} {{ fn default() -> Self {{ Self::lazy(Rc::new(|| {enum_name}::default())) }} }}"
     ));
     g.ctx.line(&format!(
         "impl{prt_bounds} DafnyPrint for {name}{tp_use} {{ fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{ self.0.fmt_dafny(f) }} }}"
@@ -1015,7 +1027,11 @@ fn emit_datatype_print(
     tp_use: &str,
     unused_tp: bool,
 ) {
-    let impl_bounds = fmt_type_params_decl(&dt.type_params, ": DafnyPrint");
+    let impl_bounds = if dt.is_codatatype && !dt.type_params.is_empty() {
+        fmt_type_params_decl(&dt.type_params, ": Clone + DafnyPrint + 'static")
+    } else {
+        fmt_type_params_decl(&dt.type_params, ": DafnyPrint")
+    };
     g.ctx.line(&format!(
         "impl{impl_bounds} DafnyPrint for {name}{tp_use} {{"
     ));
@@ -1081,8 +1097,41 @@ fn emit_datatype_print(
     g.ctx.line("}");
     g.ctx.dedent();
     g.ctx.line("}");
+    emit_erasable_wrapper_raw_print(g, dt);
     g.ctx.dedent();
     g.ctx.line("}");
+}
+
+fn emit_erasable_wrapper_raw_print(g: &mut RustGen<'_>, dt: &DatatypeHir) {
+    if is_erasable_wrapper_dt(g.ctx.cp, dt)
+        && let Some(ctor) = dt.ctors.iter().find(|c| !c.is_ghost)
+    {
+        let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
+        let non_ghost: Vec<String> = ctor
+            .params
+            .iter()
+            .filter(|p| !p.is_ghost)
+            .map(|p| sanitize_ident(&p.name, RUST_RESERVED))
+            .collect();
+        if !non_ghost.is_empty() {
+            let pat = non_ghost.join(", ");
+            g.ctx.line(
+                "fn fmt_dafny_raw(&self, _dafny_fmt: &mut fmt::Formatter<'_>) -> fmt::Result {",
+            );
+            g.ctx.indent();
+            g.ctx.line("match self {");
+            g.ctx.indent();
+            g.ctx.line(&format!(
+                "Self::{cname} {{ {pat} }} => {}.fmt_dafny_raw(_dafny_fmt),",
+                non_ghost[0]
+            ));
+            g.ctx.line("_ => self.fmt_dafny(_dafny_fmt),");
+            g.ctx.dedent();
+            g.ctx.line("}");
+            g.ctx.dedent();
+            g.ctx.line("}");
+        }
+    }
 }
 
 fn emit_datatype_default(
@@ -1091,7 +1140,11 @@ fn emit_datatype_default(
     name: &str,
     tp_use: &str,
 ) -> Result<(), String> {
-    let default_bounds = fmt_type_params_decl(&dt.type_params, ": Default");
+    let default_bounds = if dt.is_codatatype && !dt.type_params.is_empty() {
+        fmt_type_params_decl(&dt.type_params, ": Clone + Default + 'static")
+    } else {
+        fmt_type_params_decl(&dt.type_params, ": Default")
+    };
     g.ctx.line(&format!(
         "impl{default_bounds} Default for {name}{tp_use} {{"
     ));
@@ -1261,7 +1314,7 @@ fn emit_static_namespace_struct(
 fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     let name = g.ctx.ty_name(cls.id);
     let traits = collect_class_traits(g.ctx.cp, cls);
-    let tp_unbounded = fmt_type_params_decl(&cls.type_params, "");
+    let tp_unbounded = fmt_type_params_decl(&cls.type_params, ": Clone + 'static");
     let tp_use = fmt_type_params_use(&cls.type_params);
     let mut seen_fields = HashSet::new();
     let mut fields: Vec<(String, Ty)> = Vec::new();
@@ -1340,7 +1393,7 @@ fn emit_class_default(
     name: &str,
     tp_use: &str,
 ) -> Result<(), String> {
-    let def_bounds = fmt_type_params_decl(&cls.type_params, ": Default");
+    let def_bounds = fmt_type_params_decl(&cls.type_params, ": Clone + Default + 'static");
     g.ctx
         .line(&format!("impl{def_bounds} Default for {name}{tp_use} {{"));
     g.ctx.indent();
@@ -1464,6 +1517,38 @@ fn emit_class_impl(
 
 fn emit_const(g: &mut RustGen<'_>, c: &ConstHir) -> Result<(), String> {
     let name = g.ctx.const_name(c.id);
+    if c.is_static
+        && let Some(eid) = c.enclosing_type
+        && enclosing_takes_tp_args(g.ctx.cp, eid, true)
+    {
+        let otps = owner_type_params(g.ctx.cp, eid);
+        let prev_tps = g.in_scope_type_params.clone();
+        let prev_td = std::mem::take(&mut g.type_param_defaults);
+        let mut params = Vec::new();
+        for tp in otps {
+            g.in_scope_type_params
+                .insert(sanitize_ident(&tp.name, RUST_RESERVED));
+            if tp.is_auto_init {
+                let td = format!("_td_{}", tp.id);
+                let tp_ty = sanitize_ident(&tp.name, RUST_RESERVED);
+                g.type_param_defaults.insert(tp.id, format!("{td}.clone()"));
+                params.push(format!("{td}: {tp_ty}"));
+            }
+        }
+        let tp_decl = fmt_type_params_decl(otps, ": Clone + Ord + Default + DafnyPrint + 'static");
+        let ty = rust_ty(g.ctx.cp, &g.ctx, &c.ty);
+        let expr_s = match &c.init {
+            Some(init) => rust_expr(g, init)?,
+            None => rust_default(g, &c.ty)?,
+        };
+        g.in_scope_type_params = prev_tps;
+        g.type_param_defaults = prev_td;
+        g.ctx.line(&format!(
+            "fn {name}{tp_decl}({}) -> {ty} {{ {expr_s} }}",
+            params.join(", ")
+        ));
+        return Ok(());
+    }
     let ty = rust_ty(g.ctx.cp, &g.ctx, &c.ty);
     let expr_s = match &c.init {
         Some(init) => rust_expr(g, init)?,
@@ -2981,7 +3066,10 @@ fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
                 _ => Ok(format!("({})", ds.join(", "))),
             }
         }
-        Ty::Arrow { params, ret, .. } => {
+        Ty::Arrow { kind, params, ret } => {
+            if !matches!(kind, ArrowKind::Pure) {
+                return Ok("DafnyFn::null()".to_owned());
+            }
             let compiled: Vec<&Ty> = params
                 .iter()
                 .filter(|p| !matches!(p, Ty::Ghost(_)))
@@ -2994,7 +3082,7 @@ fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
             let rty = rust_ty(cp, &g.ctx, ret);
             let def_ret = rust_default(g, ret)?;
             Ok(format!(
-                "DafnyFn::<dyn Fn({}) -> {rty}>(Rc::new(move |{}| {def_ret}))",
+                "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {def_ret}))",
                 ptys.join(", "),
                 pbinds.join(", ")
             ))
@@ -3106,7 +3194,7 @@ fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
         )),
         TypedExprKind::Local(id, name) => Ok(format!("{}.clone()", g.ctx.lookup_local(*id, name))),
         TypedExprKind::ConstRef(id, _, receiver) => {
-            rust_const_ref_expr(g, *id, receiver.as_deref())
+            rust_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => g
             .this_override
@@ -3180,6 +3268,7 @@ fn rust_const_ref_expr(
     g: &mut RustGen<'_>,
     id: DefId,
     receiver: Option<&TypedExpr>,
+    expr_ty: &Ty,
 ) -> Result<String, String> {
     if let Some(c) = is_instance_ref_const(g.ctx.cp, id) {
         let fname = sanitize_ident(&c.name, RUST_RESERVED);
@@ -3202,6 +3291,20 @@ fn rust_const_ref_expr(
         } else {
             Err("instance constant reference outside class".to_owned())
         }
+    } else if let Some(c) = g.ctx.cp.consts.get(&id).copied()
+        && c.is_static
+        && let Some(eid) = c.enclosing_type
+        && enclosing_takes_tp_args(g.ctx.cp, eid, true)
+    {
+        let otps = owner_type_params(g.ctx.cp, eid);
+        let enc_args = infer_enclosing_type_args(g.ctx.cp, eid, receiver, &[(&c.ty, expr_ty)]);
+        let cargs = rust_tp_default_args(g, otps, &enc_args)?;
+        let targs = turbofish_suffix(g, otps.len(), &enc_args);
+        Ok(format!(
+            "{}{targs}({})",
+            g.ctx.const_name(id),
+            cargs.join(", ")
+        ))
     } else {
         Ok(format!("{}()", g.ctx.const_name(id)))
     }
@@ -3299,7 +3402,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             }
             let b = rust_expr(g, body)?;
             let fn_expr = format!(
-                "DafnyFn::<dyn Fn({}) -> {rty}>(Rc::new(move |{}| {b}))",
+                "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {b}))",
                 ptys.join(", "),
                 ps.join(", ")
             );
@@ -5377,7 +5480,7 @@ fn rust_fn_value(
         let mut all_args = vec!["_r.clone()".to_owned()];
         all_args.extend(cargs);
         Ok(format!(
-            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({}))) }}",
+            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({}))) }}",
             g.ctx.ty_name(oid),
             all_args.join(", ")
         ))
@@ -5390,24 +5493,24 @@ fn rust_fn_value(
             let mut all_args = vec!["_r.clone()".to_owned()];
             all_args.extend(cargs);
             Ok(format!(
-                "{{ let _r = _dafny_this.clone(); DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| Self::{fname}{targs}({}))) }}",
+                "{{ let _r = _dafny_this.clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| Self::{fname}{targs}({}))) }}",
                 all_args.join(", ")
             ))
         } else {
             Ok(format!(
-                "DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
+                "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
                 cargs.join(", ")
             ))
         }
     } else if let Some(oid) = f.enclosing_datatype {
         Ok(format!(
-            "DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({})))",
+            "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({})))",
             g.ctx.ty_name(oid),
             cargs.join(", ")
         ))
     } else {
         Ok(format!(
-            "DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| {fname}{targs}({})))",
+            "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {fname}{targs}({})))",
             cargs.join(", ")
         ))
     }
@@ -5431,13 +5534,13 @@ fn rust_fn_value_recv(
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
             return Ok(format!(
-                "DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
+                "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
                 cargs.join(", ")
             ));
         }
         let rs = rust_expr(g, recv)?;
         return Ok(format!(
-            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| _r.{fname}{targs}({}))) }}",
+            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| _r.{fname}{targs}({}))) }}",
             cargs.join(", ")
         ));
     }
@@ -5446,13 +5549,13 @@ fn rust_fn_value_recv(
     all_args.extend(cargs);
     if let Some(cid) = class_owner_id(g.ctx.cp, f.enclosing_datatype, &recv.ty) {
         Ok(format!(
-            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({}))) }}",
+            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({}))) }}",
             g.ctx.ty_name(cid),
             all_args.join(", ")
         ))
     } else if g.impl_kind == ImplKind::Class {
         Ok(format!(
-            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>(Rc::new(move |{pbinds_s}| Self::{fname}{targs}({}))) }}",
+            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| Self::{fname}{targs}({}))) }}",
             all_args.join(", ")
         ))
     } else {

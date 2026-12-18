@@ -61,6 +61,7 @@ pub struct CodegenOptions {
     pub test_mode: bool,
     pub test_filters: Vec<String>,
     pub optimize_erasable_datatype_wrappers: bool,
+    pub unicode_char: bool,
 }
 
 /// Generated source artifact(s) ready to write to disk.

@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir,
-    ResolvedProgram, SubsetTypeHir, TraitHir, TypedAssignLhs, TypedAssignRhs, TypedExpr,
-    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
+    ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind, UnOp};
@@ -1440,11 +1440,10 @@ pub fn tail_fn_assign_call<'a, S: std::hash::BuildHasher>(
 /// Formats the Dafny display label for a datatype constructor (`Module.Dt.Ctor` or `Dt.Ctor`).
 #[must_use]
 pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
-    if dt.module_path.is_empty() {
-        format!("{}.{ctor_name}", dt.name)
-    } else {
-        format!("{}.{}.{ctor_name}", dt.module_path.join("."), dt.name)
-    }
+    dt.module_path.last().map_or_else(
+        || format!("{}.{ctor_name}", dt.name),
+        |last| format!("{last}.{}.{ctor_name}", dt.name),
+    )
 }
 
 /// Picks a grounding constructor for default datatype initialization, preferring nullary compiled ctors.
@@ -1458,11 +1457,22 @@ pub fn choose_grounding_ctor<'a>(
             .iter()
             .any(|p| !p.is_ghost && ty_mentions_dt_id(cp, &p.ty, dt.id))
     };
-    dt.ctors
+    let ground = dt
+        .ctors
         .iter()
         .find(|c| !c.is_ghost && c.params.iter().all(|p| p.is_ghost))
         .or_else(|| dt.ctors.iter().find(|c| !c.is_ghost && is_ground(c)))
-        .or_else(|| dt.ctors.iter().find(|c| is_ground(c)))
+        .or_else(|| dt.ctors.iter().find(|c| is_ground(c)));
+    if dt.is_codatatype {
+        ground.or_else(|| {
+            dt.ctors
+                .iter()
+                .find(|c| !c.is_ghost)
+                .or_else(|| dt.ctors.first())
+        })
+    } else {
+        ground
+    }
 }
 
 fn collect_pat_bound_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
@@ -2198,4 +2208,269 @@ pub fn binder_type_constraints(
         }
     }
     out
+}
+
+/// Returns the type parameters declared by a class, trait, datatype, newtype, or subset type.
+#[must_use]
+pub fn owner_type_params<'a>(cp: &'a CompiledProgram<'a>, oid: DefId) -> &'a [TypeParamHir] {
+    if let Some(cls) = cp.classes.get(&oid) {
+        &cls.type_params
+    } else if let Some(tr) = cp.traits.get(&oid) {
+        &tr.type_params
+    } else if let Some(dt) = cp.datatypes.get(&oid) {
+        &dt.type_params
+    } else if let Some(nt) = cp.newtypes.get(&oid) {
+        &nt.type_params
+    } else if let Some(sub) = cp.subsets.get(&oid) {
+        &sub.type_params
+    } else {
+        &[]
+    }
+}
+
+/// Returns whether a member enclosed in `oid` accepts prepended enclosing auto-init RTD args.
+#[must_use]
+pub fn enclosing_takes_tp_args(cp: &CompiledProgram<'_>, oid: DefId, is_static: bool) -> bool {
+    (is_static || cp.datatypes.contains_key(&oid))
+        && owner_type_params(cp, oid).iter().any(|tp| tp.is_auto_init)
+}
+
+fn owner_extends<'a>(cp: &'a CompiledProgram<'a>, oid: DefId) -> &'a [Ty] {
+    if let Some(cls) = cp.classes.get(&oid) {
+        &cls.extends
+    } else if let Some(tr) = cp.traits.get(&oid) {
+        &tr.extends
+    } else if let Some(dt) = cp.datatypes.get(&oid) {
+        &dt.extends
+    } else {
+        &[]
+    }
+}
+
+/// Collects all transitively extended traits together with their instantiated type arguments.
+#[must_use]
+pub fn collect_transitive_traits<'a>(
+    cp: &'a CompiledProgram<'a>,
+    oid: DefId,
+    owner_args: &[Ty],
+) -> Vec<(&'a TraitHir, Vec<Ty>)> {
+    fn visit<'a>(
+        cp: &'a CompiledProgram<'a>,
+        cur_id: DefId,
+        cur_args: &[Ty],
+        visited: &mut HashSet<DefId>,
+        out: &mut Vec<(&'a TraitHir, Vec<Ty>)>,
+    ) {
+        let tps = owner_type_params(cp, cur_id);
+        let subst: Vec<(u32, Ty)> = tps
+            .iter()
+            .map(|tp| tp.id)
+            .zip(cur_args.iter().cloned())
+            .collect();
+        for ext in owner_extends(cp, cur_id) {
+            if let Ty::Trait { id, args, .. } = cp.unwrap_ty(ext) {
+                let Some(tr) = cp.traits.get(id).copied() else {
+                    continue;
+                };
+                let actual: Vec<Ty> = if subst.is_empty() {
+                    args.clone()
+                } else {
+                    args.iter().map(|a| a.substitute_params(&subst)).collect()
+                };
+                if visited.insert(tr.id) {
+                    visit(cp, tr.id, &actual, visited, out);
+                    out.push((tr, actual));
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    visit(cp, oid, owner_args, &mut visited, &mut out);
+    out
+}
+
+/// Matches a parameterized `pat` type against `concrete` to populate a type-parameter mapping.
+fn extract_ty_param_slice<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    pats: &[Ty],
+    concretes: &[Ty],
+    out: &mut HashMap<u32, Ty, S>,
+) {
+    for (a, b) in pats.iter().zip(concretes.iter()) {
+        extract_ty_param_map(cp, a, b, out);
+    }
+}
+
+/// Matches a parameterized `pat` type against `concrete` to populate a type-parameter mapping.
+pub fn extract_ty_param_map<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    pat: &Ty,
+    concrete: &Ty,
+    out: &mut HashMap<u32, Ty, S>,
+) {
+    let pat = pat.unwrap_ghost();
+    let concrete = concrete.unwrap_ghost();
+    if let Ty::TypeParam { id, .. } = pat {
+        out.entry(*id).or_insert_with(|| concrete.clone());
+        return;
+    }
+    match (pat, concrete) {
+        (Ty::Seq(a), Ty::Seq(b))
+        | (Ty::Set(a), Ty::Set(b))
+        | (Ty::ISet(a), Ty::ISet(b))
+        | (Ty::MultiSet(a), Ty::MultiSet(b)) => extract_ty_param_map(cp, a, b, out),
+        (Ty::Map(ak, av), Ty::Map(bk, bv)) | (Ty::IMap(ak, av), Ty::IMap(bk, bv)) => {
+            extract_ty_param_map(cp, ak, bk, out);
+            extract_ty_param_map(cp, av, bv, out);
+        }
+        (Ty::Tuple(as_), Ty::Tuple(bs)) => extract_ty_param_slice(cp, as_, bs, out),
+        (
+            Ty::Arrow {
+                params: ap,
+                ret: ar,
+                ..
+            },
+            Ty::Arrow {
+                params: bp,
+                ret: br,
+                ..
+            },
+        ) => {
+            extract_ty_param_slice(cp, ap, bp, out);
+            extract_ty_param_map(cp, ar, br, out);
+        }
+        _ => extract_ty_param_nominal(cp, pat, concrete, out),
+    }
+}
+
+fn extract_ty_param_nominal<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    pat: &Ty,
+    concrete: &Ty,
+    out: &mut HashMap<u32, Ty, S>,
+) {
+    match (pat, concrete) {
+        (
+            Ty::Datatype {
+                id: aid, args: aa, ..
+            },
+            Ty::Datatype {
+                id: bid, args: ba, ..
+            },
+        )
+        | (
+            Ty::Class {
+                id: aid, args: aa, ..
+            },
+            Ty::Class {
+                id: bid, args: ba, ..
+            },
+        )
+        | (
+            Ty::Trait {
+                id: aid, args: aa, ..
+            },
+            Ty::Trait {
+                id: bid, args: ba, ..
+            },
+        )
+        | (
+            Ty::Subset {
+                id: aid, args: aa, ..
+            },
+            Ty::Subset {
+                id: bid, args: ba, ..
+            },
+        ) if aid == bid => {
+            extract_ty_param_slice(cp, aa, ba, out);
+        }
+        (
+            Ty::Trait {
+                id: tid, args: ta, ..
+            },
+            Ty::Class {
+                id: cid, args: ca, ..
+            },
+        ) => {
+            if let Some((_, tr_args)) = collect_transitive_traits(cp, *cid, ca)
+                .into_iter()
+                .find(|(tr, _)| tr.id == *tid)
+            {
+                extract_ty_param_slice(cp, ta, &tr_args, out);
+            }
+        }
+        (
+            Ty::Array {
+                elem: ae, dims: ad, ..
+            },
+            Ty::Array {
+                elem: be, dims: bd, ..
+            },
+        ) if ad == bd => extract_ty_param_map(cp, ae, be, out),
+        (
+            Ty::Newtype {
+                id: aid, base: ab, ..
+            },
+            Ty::Newtype {
+                id: bid, base: bb, ..
+            },
+        ) if aid == bid => extract_ty_param_map(cp, ab, bb, out),
+        _ => {
+            let pu = cp.unwrap_ty(pat);
+            let cu = cp.unwrap_ty(concrete);
+            if !std::ptr::eq(pu, pat) || !std::ptr::eq(cu, concrete) {
+                extract_ty_param_map(cp, pu, cu, out);
+            }
+        }
+    }
+}
+
+/// Infers the type arguments for enclosing type `oid` from `receiver` or member signature pairs.
+#[must_use]
+pub fn infer_enclosing_type_args(
+    cp: &CompiledProgram<'_>,
+    oid: DefId,
+    receiver: Option<&TypedExpr>,
+    pat_pairs: &[(&Ty, &Ty)],
+) -> Vec<Ty> {
+    let tps = owner_type_params(cp, oid);
+    if tps.is_empty() {
+        return Vec::new();
+    }
+    if let Some(rec) = receiver {
+        match cp.unwrap_ty(&rec.ty) {
+            Ty::Datatype { id, args, .. }
+            | Ty::Class { id, args, .. }
+            | Ty::Trait { id, args, .. }
+                if *id == oid =>
+            {
+                return args.clone();
+            }
+            Ty::Datatype { id, args, .. }
+            | Ty::Class { id, args, .. }
+            | Ty::Trait { id, args, .. } => {
+                if let Some((_, tr_args)) = collect_transitive_traits(cp, *id, args)
+                    .into_iter()
+                    .find(|(tr, _)| tr.id == oid)
+                {
+                    return tr_args;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut map = HashMap::new();
+    for &(pat, conc) in pat_pairs {
+        extract_ty_param_map(cp, pat, conc, &mut map);
+    }
+    tps.iter()
+        .map(|tp| {
+            map.get(&tp.id).cloned().unwrap_or_else(|| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+        })
+        .collect()
 }
