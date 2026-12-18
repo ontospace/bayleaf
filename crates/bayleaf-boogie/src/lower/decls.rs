@@ -3592,6 +3592,150 @@ fn emit_older_consequence_axiom(
 }
 
 #[allow(clippy::too_many_lines)]
+fn emit_function_frame_axiom(
+    ctx: &mut LowerCtx<'_>,
+    f: &FunctionHir,
+    uses_heap: bool,
+    type_tag_vars: &[(String, BoogieExpr)],
+) {
+    if !uses_heap || is_twostate_fn(f) || (f.reads.is_empty() && !f.reads_star) {
+        return;
+    }
+
+    let h0 = BoogieExpr::var("$h0");
+    let h1 = BoogieExpr::var("$h1");
+    let ly_var = BoogieExpr::var("$ly");
+    let mut qvars = Vec::new();
+    let mut f0_args = Vec::new();
+    let mut f1_args = Vec::new();
+    let mut cc0_args = Vec::new();
+    let mut cc1_args = Vec::new();
+    if f.is_recursive {
+        qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
+        f0_args.push(ly_var.clone());
+        f1_args.push(ly_var.clone());
+    }
+    qvars.push(("$h0".to_owned(), BoogieSort::Heap));
+    qvars.push(("$h1".to_owned(), BoogieSort::Heap));
+    f0_args.push(h0.clone());
+    f1_args.push(h1.clone());
+    cc0_args.push(h0.clone());
+    cc1_args.push(h1.clone());
+
+    for (tname, tv) in type_tag_vars {
+        qvars.push((tname.clone(), BoogieSort::Int));
+        f0_args.push(tv.clone());
+        f1_args.push(tv.clone());
+        cc0_args.push(tv.clone());
+        cc1_args.push(tv.clone());
+    }
+
+    let mut env = HashMap::new();
+    let mut guards = vec![
+        BoogieExpr::app("$IsGoodHeap", vec![h0.clone()]),
+        BoogieExpr::app("$IsGoodHeap", vec![h1.clone()]),
+        BoogieExpr::app("$IsHeapAnchor", vec![h0.clone()]),
+        BoogieExpr::app("$HeapSucc", vec![h0.clone(), h1.clone()]),
+    ];
+
+    if let Some(tp) = &f.this_param {
+        let pname = format!("v_{}", tp.id.0);
+        let pv = BoogieExpr::var(&pname);
+        qvars.push((pname, ctx.sort_of_ty(&tp.ty)));
+        env.insert(tp.id, pv.clone());
+        f0_args.push(pv.clone());
+        f1_args.push(pv.clone());
+        cc0_args.push(pv.clone());
+        cc1_args.push(pv.clone());
+        if ctx.is_ref_ty(&tp.ty) {
+            guards.push(BoogieExpr::neq(pv.clone(), BoogieExpr::var("null")));
+        }
+        if let Some(tc) = ctx.type_constraint(&pv, &tp.ty) {
+            guards.push(tc);
+        }
+        if let Some(ac) = ctx.alloc_constraint(&pv, &tp.ty, &h0) {
+            guards.push(ac);
+        }
+    }
+    for p in &f.params {
+        let pname = format!("v_{}", p.id.0);
+        let pv = BoogieExpr::var(&pname);
+        qvars.push((pname, ctx.sort_of_ty(&p.ty)));
+        env.insert(p.id, pv.clone());
+        f0_args.push(pv.clone());
+        f1_args.push(pv.clone());
+        cc0_args.push(pv.clone());
+        cc1_args.push(pv.clone());
+        if let Some(tc) = ctx.type_constraint(&pv, &p.ty) {
+            guards.push(tc);
+        }
+        if let Some(ac) = ctx.alloc_constraint(&pv, &p.ty, &h0) {
+            guards.push(ac);
+        }
+    }
+
+    let o = BoogieExpr::var("$o");
+    let o_alloc_h0 = BoogieExpr::app(
+        "Unbox_Bool",
+        vec![BoogieExpr::app(
+            "read",
+            vec![h0.clone(), o.clone(), BoogieExpr::var("alloc")],
+        )],
+    );
+    let mut o_guard = BoogieExpr::and(
+        BoogieExpr::neq(o.clone(), BoogieExpr::var("null")),
+        o_alloc_h0,
+    );
+    if !f.reads_star {
+        let prev_this = ctx.cur_this.clone();
+        if let Some(tp) = &f.this_param {
+            ctx.cur_this = Some(BoogieExpr::var(format!("v_{}", tp.id.0)));
+        }
+        let ly_ref = f.is_recursive.then_some(&ly_var);
+        let in_reads_h0 =
+            super::stmt::obj_in_frame_expr(ctx, &o, &f.reads, &env, h0.clone(), ly_ref);
+        ctx.cur_this = prev_this;
+        o_guard = BoogieExpr::and(o_guard, in_reads_h0);
+    }
+    let h0_o = BoogieExpr::Select(Box::new(h0.clone()), Box::new(o.clone()));
+    let h1_o = BoogieExpr::Select(Box::new(h1.clone()), Box::new(o));
+    let frame_cond = BoogieExpr::forall(
+        vec![("$o".to_owned(), BoogieSort::Ref)],
+        vec![vec![h0_o.clone()], vec![h1_o.clone()]],
+        None,
+        BoogieExpr::implies(o_guard, BoogieExpr::eq(h0_o, h1_o)),
+    );
+    guards.push(frame_cond);
+
+    let f_h0 = BoogieExpr::app(&f.boogie_name, f0_args);
+    let f_h1 = BoogieExpr::app(&f.boogie_name, f1_args);
+    let can_call_name = format!("{}#canCall", f.boogie_name);
+    let cc_h0 = BoogieExpr::app(&can_call_name, cc0_args);
+    let cc_h1 = BoogieExpr::app(&can_call_name, cc1_args);
+    let guard_conj = guards
+        .into_iter()
+        .reduce(BoogieExpr::and)
+        .unwrap_or(BoogieExpr::BoolLit(true));
+
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            qvars,
+            vec![vec![
+                BoogieExpr::app("$IsHeapAnchor", vec![h0.clone()]),
+                BoogieExpr::app("$HeapSucc", vec![h0, h1]),
+                f_h1.clone(),
+            ]],
+            None,
+            BoogieExpr::implies(
+                guard_conj,
+                BoogieExpr::and(BoogieExpr::eq(f_h0, f_h1), BoogieExpr::eq(cc_h0, cc_h1)),
+            ),
+        ),
+        uses: vec![f.boogie_name.clone(), "Heap".to_owned()],
+    });
+}
+
+#[allow(clippy::too_many_lines)]
 fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let funcs: Vec<FunctionHir> = ctx.prog.program.functions.clone();
     for f in funcs {
@@ -4039,6 +4183,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             }
         }
         emit_older_consequence_axiom(ctx, &f, uses_heap, &type_tag_vars);
+        emit_function_frame_axiom(ctx, &f, uses_heap, &type_tag_vars);
         ctx.cur_this = None;
         ctx.cur_this_sort = None;
         ctx.heap_in_scope = prev_heap_in_scope;

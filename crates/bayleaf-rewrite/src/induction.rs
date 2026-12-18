@@ -620,6 +620,9 @@ fn build_multi_param_induction_assumption(
     let mut binders = Vec::with_capacity(m.params.len());
     let mut sub_map = HashMap::new();
     for p in &m.params {
+        if matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. }) && p.id != param.id {
+            continue;
+        }
         let pid = LocalId(*next_id);
         *next_id = next_id.saturating_add(1);
         let pvar = VarDeclHir {
@@ -717,14 +720,13 @@ fn should_use_multi_param_induction(
                     Ty::Datatype { id, .. } if codatatypes.contains(id)
                 )
             })
-            || (m.params.len() <= 4
-                && !m
-                    .params
-                    .iter()
-                    .any(|p| matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. }))
+            || (m.params.len() <= 6
                 && m.params
                     .iter()
-                    .filter(|p| rec_arg_locals.contains(&p.id))
+                    .filter(|p| {
+                        rec_arg_locals.contains(&p.id)
+                            && !matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. })
+                    })
                     .count()
                     > 1))
 }

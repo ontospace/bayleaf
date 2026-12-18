@@ -670,10 +670,34 @@ fn collect_trigger_candidates(
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
         }
-        TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::RealFloor(inner)
-        | TypedExprKind::Old { expr: inner, .. } => {
+        TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::RealFloor(inner) => {
             collect_trigger_candidates(inner, bound, out);
+        }
+        TypedExprKind::Old {
+            expr: inner,
+            at_label,
+        } => {
+            let mut inner_cands = Vec::new();
+            collect_trigger_candidates(inner, bound, &mut inner_cands);
+            for (cand, vars) in inner_cands {
+                if matches!(cand.kind, TypedExprKind::Old { .. }) {
+                    out.push((cand, vars));
+                } else {
+                    let ty = cand.ty.clone();
+                    let span = cand.span;
+                    out.push((
+                        TypedExpr {
+                            kind: TypedExprKind::Old {
+                                expr: Box::new(cand),
+                                at_label: at_label.clone(),
+                            },
+                            ty,
+                            span,
+                        },
+                        vars,
+                    ));
+                }
+            }
         }
         TypedExprKind::Slice {
             receiver,
@@ -827,8 +851,23 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
 }
 
 fn expr_strictly_contains(outer: &TypedExpr, inner: &TypedExpr) -> bool {
-    let inner_key = expr_key(inner);
-    contains_expr_key(outer, &inner_key, true)
+    match (&outer.kind, &inner.kind) {
+        (
+            TypedExprKind::Old {
+                expr: oe,
+                at_label: ol,
+            },
+            TypedExprKind::Old {
+                expr: ie,
+                at_label: il,
+            },
+        ) => ol == il && expr_strictly_contains(oe, ie),
+        (TypedExprKind::Old { .. }, _) | (_, TypedExprKind::Old { .. }) => false,
+        _ => {
+            let inner_key = expr_key(inner);
+            contains_expr_key(outer, &inner_key, true)
+        }
+    }
 }
 
 fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool {
@@ -846,7 +885,6 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
-        | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e) => contains_expr_key(e, needle_key, false),
         TypedExprKind::Binary { left, right, .. } => {

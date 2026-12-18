@@ -3955,18 +3955,12 @@ fn wrap_guard_vars_branch(
     body.insert(
         0,
         TypedStmt {
-            kind: TypedStmtKind::Assume {
-                expr: cond_expr.clone(),
-            },
-            span: cond_span,
-        },
-    );
-    body.insert(
-        0,
-        TypedStmt {
             kind: TypedStmtKind::VarDecl {
                 vars: r_binders.clone(),
-                init: None,
+                init: Some(TypedVarInit::SuchThat {
+                    predicate: cond_expr.clone(),
+                    has_assume: true,
+                }),
             },
             span,
         },

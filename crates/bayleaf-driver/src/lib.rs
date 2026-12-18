@@ -4128,4 +4128,65 @@ lemma OlderPathAlloc(src: Cell, p: PathG, dst: Cell, S: set<Cell>)
             "field read alloc axiom, legacy new C.Init(), MultiSet#Card axioms, nested ground IsLit call, older consequence axiom",
         );
     }
+
+    #[test]
+    fn wave2h_old_triggers_frame_anchor_defass_and_set_extensionality() {
+        assert_verify_ok(
+            &[],
+            r"
+method FlipPrefix(a: array<int>)
+  modifies a
+  ensures forall i :: 0 <= i < a.Length ==> a[i] == old(a[a.Length - 1 - i])
+{
+  var k := 0;
+  while k < a.Length / 2
+    invariant k <= a.Length / 2
+    invariant forall i :: 0 <= i < k ==>
+      a[i] == old(a[a.Length - 1 - i]) && old(a[i]) == a[a.Length - 1 - i]
+    invariant forall i :: k <= i < a.Length - k ==> a[i] == old(a[i])
+  {
+    a[k], a[a.Length - 1 - k] := a[a.Length - 1 - k], a[k];
+    k := k + 1;
+  }
+}
+
+class LinkNode {
+  var next: LinkNode?
+  ghost var Nodes: set<LinkNode>
+  ghost predicate Acyclic()
+    reads *
+    decreases Nodes
+  {
+    this in Nodes &&
+    (next != null ==> next.Nodes <= Nodes && this !in next.Nodes && next.Acyclic())
+  }
+  constructor Prepend(tail: LinkNode?)
+    requires tail == null || tail.Acyclic()
+    ensures Acyclic()
+  {
+    next := tail;
+    Nodes := if tail == null then {this} else {this} + tail.Nodes;
+  }
+}
+
+method ExistentialGuardDefass(lo: int, hi: int) returns (m: int)
+  requires lo < hi
+{
+  if y :| lo < y < hi {
+    m := y;
+  } else {
+    m := lo;
+  }
+}
+
+method SetNeqSkolem(Q: set<int>, x: int) returns (y: int)
+  requires x in Q && Q != {x}
+  ensures y in Q && y != x
+{
+  y :| y in Q - {x};
+}
+",
+            "old() triggers, function frame anchor across fresh alloc, existential guard defass, Set#Equal Skolem witness",
+        );
+    }
 }

@@ -1038,6 +1038,24 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: seq_contains_use.clone(),
     });
+    let c_take_f = BoogieExpr::app("Seq#Take", vec![vs.clone(), cn.clone()]);
+    let take_contains = BoogieExpr::app("Seq#Contains", vec![c_take_f, vx.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("n".to_owned(), BoogieSort::Int),
+                ("x".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![take_contains.clone()]],
+            None,
+            BoogieExpr::implies(
+                take_contains,
+                BoogieExpr::app("Seq#Contains", vec![vs.clone(), vx.clone()]),
+            ),
+        ),
+        uses: seq_contains_use.clone(),
+    });
     let c_drop = BoogieExpr::app("Seq#Drop", vec![vs.clone(), cn.clone()]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -1062,14 +1080,32 @@ fn add_seq_theory(decls: &mut Vec<BoogieDecl>) {
                     body: Box::new(BoogieExpr::and(
                         BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), cn.clone()),
                         BoogieExpr::and(
-                            BoogieExpr::bin(BBinOp::Le, cn, ci.clone()),
+                            BoogieExpr::bin(BBinOp::Le, cn.clone(), ci.clone()),
                             BoogieExpr::and(
                                 BoogieExpr::bin(BBinOp::Lt, ci.clone(), len(vs.clone())),
-                                BoogieExpr::eq(idx(vs.clone(), ci), vx),
+                                BoogieExpr::eq(idx(vs.clone(), ci), vx.clone()),
                             ),
                         ),
                     )),
                 },
+            ),
+        ),
+        uses: seq_contains_use.clone(),
+    });
+    let c_drop_f = BoogieExpr::app("Seq#Drop", vec![vs.clone(), cn]);
+    let drop_contains = BoogieExpr::app("Seq#Contains", vec![c_drop_f, vx.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("n".to_owned(), BoogieSort::Int),
+                ("x".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![drop_contains.clone()]],
+            None,
+            BoogieExpr::implies(
+                drop_contains,
+                BoogieExpr::app("Seq#Contains", vec![vs.clone(), vx]),
             ),
         ),
         uses: seq_contains_use,
@@ -1782,7 +1818,35 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
             ],
             vec![vec![eq.clone()]],
             None,
-            BoogieExpr::bin(BBinOp::Equiv, eq, BoogieExpr::eq(va.clone(), vb.clone())),
+            BoogieExpr::bin(
+                BBinOp::Equiv,
+                eq.clone(),
+                BoogieExpr::forall(
+                    vec![("o".to_owned(), BoogieSort::Box)],
+                    vec![
+                        vec![mem(va.clone(), vo.clone())],
+                        vec![mem(vb.clone(), vo.clone())],
+                    ],
+                    None,
+                    BoogieExpr::bin(
+                        BBinOp::Equiv,
+                        mem(va.clone(), vo.clone()),
+                        mem(vb.clone(), vo.clone()),
+                    ),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::Set),
+                ("b".to_owned(), BoogieSort::Set),
+            ],
+            vec![vec![eq.clone()]],
+            None,
+            BoogieExpr::implies(eq, BoogieExpr::eq(va.clone(), vb.clone())),
         ),
         uses: uses.clone(),
     });
@@ -2824,6 +2888,13 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
             ("h0".to_owned(), BoogieSort::Heap),
             ("h1".to_owned(), BoogieSort::Heap),
         ],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
+        name: "$IsHeapAnchor".to_owned(),
+        params: vec![("h".to_owned(), BoogieSort::Heap)],
         ret: BoogieSort::Bool,
         body: None,
         uses: uses.clone(),

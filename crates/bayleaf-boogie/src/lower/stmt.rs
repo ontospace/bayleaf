@@ -844,11 +844,19 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 "$HeapSucc",
                 vec![BoogieExpr::var("$Heap_old"), BoogieExpr::var("$Heap")],
             )));
+            body.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$IsHeapAnchor",
+                vec![BoogieExpr::var("$Heap")],
+            )));
             ctx.old_heap = BoogieExpr::var("$Heap_old");
         } else {
             params.push(("$Heap".to_owned(), BoogieSort::Heap));
             body.push(BoogieCmd::Assume(BoogieExpr::app(
                 "$IsGoodHeap",
+                vec![BoogieExpr::var("$Heap")],
+            )));
+            body.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$IsHeapAnchor",
                 vec![BoogieExpr::var("$Heap")],
             )));
         }
@@ -2129,6 +2137,10 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 ctx.cur_heap.clone(),
             )]));
         }
+        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+            "$IsHeapAnchor",
+            vec![ctx.cur_heap.clone()],
+        )));
     }
     if let Some(tp) = &m.this_param {
         let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
@@ -2426,7 +2438,7 @@ pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
     }
 }
 
-fn obj_in_frame_expr<S: BuildHasher + Clone>(
+pub(crate) fn obj_in_frame_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     obj: &BoogieExpr,
     frame_exprs: &[TypedExpr],
@@ -2604,6 +2616,10 @@ fn lower_rhs_with_alloc(
                     BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
                 )));
                 out.push(BoogieCmd::Assume(BoogieExpr::app(
+                    "$IsHeapAnchor",
+                    vec![pb.ctx.cur_heap.clone()],
+                )));
+                out.push(BoogieCmd::Assume(BoogieExpr::app(
                     "Unbox_Bool",
                     vec![BoogieExpr::app(
                         "read",
@@ -2659,6 +2675,10 @@ fn lower_rhs_with_alloc(
                 )]));
                 out.push(BoogieCmd::Assume(BoogieExpr::app(
                     "$IsGoodHeap",
+                    vec![pb.ctx.cur_heap.clone()],
+                )));
+                out.push(BoogieCmd::Assume(BoogieExpr::app(
+                    "$IsHeapAnchor",
                     vec![pb.ctx.cur_heap.clone()],
                 )));
             }
@@ -3482,8 +3502,17 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     out.push(BoogieCmd::Havoc(
                         lhs_names.iter().map(|(n, _, _)| n.clone()).collect(),
                     ));
+                    let cur_h = pb.ctx.cur_heap.clone();
+                    let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
                     for (vname, vty, _) in &lhs_names {
-                        assume_var_constraints(pb.ctx, &BoogieExpr::var(vname), vty, out);
+                        assume_var_and_alloc_constraints(
+                            pb.ctx,
+                            uses_heap,
+                            &BoogieExpr::var(vname),
+                            vty,
+                            &cur_h,
+                            out,
+                        );
                     }
                     out.push(BoogieCmd::Assume(lp));
                 }
@@ -4219,6 +4248,10 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
                     BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
                     BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
+                )));
+                out.push(BoogieCmd::Assume(BoogieExpr::app(
+                    "$IsHeapAnchor",
+                    vec![pb.ctx.cur_heap.clone()],
                 )));
                 let skip = if callee.modifies.is_empty() {
                     BoogieExpr::BoolLit(false)
@@ -5243,6 +5276,10 @@ fn lower_while(
         out.push(BoogieCmd::Assume(BoogieExpr::and(
             BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
             BoogieExpr::app("$HeapSucc", vec![lh0_e.clone(), pb.ctx.cur_heap.clone()]),
+        )));
+        out.push(BoogieCmd::Assume(BoogieExpr::app(
+            "$IsHeapAnchor",
+            vec![pb.ctx.cur_heap.clone()],
         )));
         let o = BoogieExpr::var("$o");
         let skip = if modifies.is_empty() {
