@@ -2086,9 +2086,9 @@ fn java_binary_arith(
         BinOp::BitAnd => Ok(format!("({ls}).and({rs})")),
         BinOp::BitOr => Ok(format!("({ls}).or({rs})")),
         BinOp::BitXor => Ok(format!("({ls}).xor({rs})")),
-        BinOp::DecreasesTo | BinOp::NonincreasesTo => Err(
-            "decreases relation operator is not supported in executable Java codegen".to_owned(),
-        ),
+        BinOp::DecreasesTo | BinOp::NonincreasesTo | BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            Err("unsupported binary operator in executable Java codegen".to_owned())
+        }
         _ => Err("internal error in java_binary_arith".to_owned()),
     }
 }

@@ -549,7 +549,12 @@ fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &st
                 .or_else(|| run_targets.iter().position(|t| t.as_deref() == Some("js")))
                 .unwrap_or(0);
             if let Some(sec) = sections.get(chosen) {
-                return sec.trim_start_matches('\n').to_owned();
+                let trimmed = sec.trim_matches('\n');
+                return if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    format!("{trimmed}\n")
+                };
             }
         }
     }

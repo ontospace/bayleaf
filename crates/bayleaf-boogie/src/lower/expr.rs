@@ -2014,6 +2014,8 @@ fn lower_binary<S: BuildHasher + Clone>(
                     | BinOp::BitXor
                     | BinOp::ShiftLeft
                     | BinOp::ShiftRight
+                    | BinOp::BvRotateLeft
+                    | BinOp::BvRotateRight
             )
         {
             return BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]);
@@ -2212,6 +2214,32 @@ fn coerce_bv_shift_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
     }
 }
 
+fn coerce_bv_rotate_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
+    if w <= 1 {
+        return BoogieExpr::BvLit("0".to_owned(), w.max(1));
+    }
+    if let Ty::BitVec(rw) = rhs_ty.unwrap_newtype_and_subset_base() {
+        let m = w.max(*rw).max(2);
+        let lhs_w = coerce_bv_width(expr, rhs_ty, m);
+        let rem = BoogieExpr::bin(BBinOp::BvURem, lhs_w, BoogieExpr::BvLit(w.to_string(), m));
+        return coerce_bv_width(rem, &Ty::BitVec(m), w);
+    }
+    let inner = unwrap_lit_int(expr);
+    if let BoogieExpr::IntLit(s) = &inner
+        && let Ok(n) = s.parse::<u128>()
+    {
+        return BoogieExpr::BvLit((n % u128::from(w)).to_string(), w);
+    }
+    BoogieExpr::IntToBv(
+        w,
+        Box::new(BoogieExpr::bin(
+            BBinOp::Mod,
+            inner,
+            BoogieExpr::int(i64::from(w)),
+        )),
+    )
+}
+
 fn lower_bv_binary(
     op: BinOp,
     w: u32,
@@ -2242,6 +2270,28 @@ fn lower_bv_binary(
             ll,
             coerce_bv_shift_amt(lr, rhs_ty, w),
         )),
+        BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            if w <= 1 {
+                Some(ll)
+            } else {
+                let bw = BoogieExpr::BvLit(w.to_string(), w);
+                let amt = coerce_bv_rotate_amt(lr, rhs_ty, w);
+                let rev = BoogieExpr::bin(BBinOp::BvSub, bw, amt.clone());
+                if op == BinOp::BvRotateLeft {
+                    Some(BoogieExpr::bin(
+                        BBinOp::BvOr,
+                        BoogieExpr::bin(BBinOp::BvShl, ll.clone(), amt),
+                        BoogieExpr::bin(BBinOp::BvLShr, ll, rev),
+                    ))
+                } else {
+                    Some(BoogieExpr::bin(
+                        BBinOp::BvOr,
+                        BoogieExpr::bin(BBinOp::BvLShr, ll.clone(), amt),
+                        BoogieExpr::bin(BBinOp::BvShl, ll, rev),
+                    ))
+                }
+            }
+        }
         _ => None,
     }
 }

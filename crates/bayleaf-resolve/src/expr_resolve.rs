@@ -4554,11 +4554,26 @@ fn resolve_this_ident_call(
     if matches!(base_this_ty, Ty::BitVec(_))
         && matches!(id.name.as_str(), "RotateLeft" | "RotateRight")
     {
-        for a in spec.args {
-            let _ = resolve_expr(ctx, scope, a, Some(&Ty::Nat));
+        if spec.args.len() != 1 {
+            ctx.error(spec.span, format!("`{}` expects 1 argument", id.name));
+            return Some(err_expr(spec.span));
         }
+        let r_arg = resolve_expr(ctx, scope, &spec.args[0], None);
+        let op = if id.name == "RotateLeft" {
+            BinOp::BvRotateLeft
+        } else {
+            BinOp::BvRotateRight
+        };
         return Some(TypedExpr {
-            kind: TypedExprKind::Error,
+            kind: TypedExprKind::Binary {
+                op,
+                left: Box::new(TypedExpr {
+                    kind: TypedExprKind::This,
+                    ty: this_ty.clone(),
+                    span: spec.span,
+                }),
+                right: Box::new(r_arg),
+            },
             ty: base_this_ty,
             span: spec.span,
         });
@@ -4744,6 +4759,7 @@ fn resolve_arrow_or_bv_member_call(
     if let Ty::BitVec(w) = rec_ty.unwrap_newtype_and_subset_base().clone()
         && (member_name == "RotateLeft" || member_name == "RotateRight")
     {
+        let mut r_args = Vec::with_capacity(args.len());
         for a in args {
             let r_a = resolve_expr(ctx, scope, a, None);
             let at = ctx.unifier.resolve(&r_a.ty);
@@ -4756,9 +4772,23 @@ fn resolve_arrow_or_bv_member_call(
                     format!("type mismatch: expected 'nat', got '{at}'"),
                 );
             }
+            r_args.push(r_a);
         }
+        if r_args.len() != 1 {
+            ctx.error(span, format!("`{member_name}` expects 1 argument"));
+            return Some(err_expr(span));
+        }
+        let op = if member_name == "RotateLeft" {
+            BinOp::BvRotateLeft
+        } else {
+            BinOp::BvRotateRight
+        };
         return Some(TypedExpr {
-            kind: TypedExprKind::Error,
+            kind: TypedExprKind::Binary {
+                op,
+                left: Box::new(rec.clone()),
+                right: Box::new(r_args.remove(0)),
+            },
             ty: Ty::BitVec(w),
             span,
         });
@@ -6005,6 +6035,8 @@ fn binary_expected_hint(ctx: &ResolverCtx, op: BinOp, expected: Option<&Ty>) -> 
         | BinOp::Mod
         | BinOp::ShiftLeft
         | BinOp::ShiftRight
+        | BinOp::BvRotateLeft
+        | BinOp::BvRotateRight
         | BinOp::BitAnd
         | BinOp::BitOr
         | BinOp::BitXor => expected.cloned(),
@@ -6029,6 +6061,8 @@ fn resolve_binary_operands(
                 | BinOp::NonincreasesTo
                 | BinOp::ShiftLeft
                 | BinOp::ShiftRight
+                | BinOp::BvRotateLeft
+                | BinOp::BvRotateRight
         )
         && is_numeric_lit_expr(left)
         && !is_numeric_lit_expr(right);
@@ -6079,7 +6113,9 @@ fn resolve_binary_operands(
             | BinOp::DecreasesTo
             | BinOp::NonincreasesTo
             | BinOp::ShiftLeft
-            | BinOp::ShiftRight => None,
+            | BinOp::ShiftRight
+            | BinOp::BvRotateLeft
+            | BinOp::BvRotateRight => None,
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge if is_dt_cmp => None,
             BinOp::Sub
                 if matches!(
@@ -6306,7 +6342,9 @@ fn resolve_binary(
             Ty::Bool
         }
         BinOp::DecreasesTo | BinOp::NonincreasesTo => Ty::Bool,
-        BinOp::ShiftLeft | BinOp::ShiftRight => ctx.unifier.resolve(&r_left.ty),
+        BinOp::ShiftLeft | BinOp::ShiftRight | BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            ctx.unifier.resolve(&r_left.ty)
+        }
         BinOp::Sub
             if matches!(
                 ctx.unifier

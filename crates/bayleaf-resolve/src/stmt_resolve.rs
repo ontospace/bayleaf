@@ -5517,18 +5517,31 @@ fn apply_method_ty_substs(ctx: &ResolverCtx, raw: &Ty, substs: &MethodCallSubsts
     ty
 }
 
+fn freshen_raw_proxies(ctx: &mut ResolverCtx, ty: &Ty, cache: &mut HashMap<u32, Ty>) -> Ty {
+    match ty {
+        Ty::Proxy(pid) => cache
+            .entry(*pid)
+            .or_insert_with(|| ctx.unifier.fresh_proxy())
+            .clone(),
+        Ty::Newtype { .. } | Ty::Subset { .. } => ctx.unifier.resolve(ty),
+        _ => ty.map_children(&mut |child| freshen_raw_proxies(ctx, child, cache)),
+    }
+}
+
 fn method_param_expected(
-    ctx: &ResolverCtx,
+    ctx: &mut ResolverCtx,
     m: &crate::hir::MethodHir,
     substs: &MethodCallSubsts,
     pidx: usize,
+    proxy_cache: &mut HashMap<u32, Ty>,
 ) -> Option<Ty> {
-    substs
+    let raw = substs
         .export_sig
         .as_ref()
         .and_then(|(ep, _)| ep.get(pidx).cloned())
-        .or_else(|| m.params.get(pidx).map(|p| p.ty.clone()))
-        .map(|raw| apply_method_ty_substs(ctx, &raw, substs))
+        .or_else(|| m.params.get(pidx).map(|p| p.ty.clone()))?;
+    let freshened = freshen_raw_proxies(ctx, &raw, proxy_cache);
+    Some(apply_method_ty_substs(ctx, &freshened, substs))
 }
 
 fn resolve_named_method_args(
@@ -5540,6 +5553,7 @@ fn resolve_named_method_args(
     substs: &MethodCallSubsts,
     args: &[Expr],
 ) -> Vec<TypedExpr> {
+    let mut proxy_cache = HashMap::new();
     let mut ordered: Vec<Option<TypedExpr>> = vec![None; m.params.len()];
     for (pos, arg) in args.iter().enumerate() {
         match arg {
@@ -5548,7 +5562,7 @@ fn resolve_named_method_args(
                     if ordered[pidx].is_some() {
                         ctx.error(*span, format!("duplicate binding named '{}'", name.name));
                     }
-                    let exp = method_param_expected(ctx, m, substs, pidx);
+                    let exp = method_param_expected(ctx, m, substs, pidx, &mut proxy_cache);
                     ordered[pidx] = Some(resolve_expr(ctx, scope, value, exp.as_ref()));
                 } else {
                     ctx.error(
@@ -5563,7 +5577,7 @@ fn resolve_named_method_args(
             }
             other => {
                 if pos < m.params.len() {
-                    let exp = method_param_expected(ctx, m, substs, pos);
+                    let exp = method_param_expected(ctx, m, substs, pos, &mut proxy_cache);
                     ordered[pos] = Some(resolve_expr(ctx, scope, other, exp.as_ref()));
                 }
             }
@@ -5609,9 +5623,10 @@ fn resolve_method_call_args(
     let r_args: Vec<TypedExpr> = if has_named {
         resolve_named_method_args(ctx, scope, m, target_mod, clean_receiver, substs, args)
     } else {
+        let mut proxy_cache = HashMap::new();
         let mut pos_args = Vec::with_capacity(args.len().max(m.params.len()));
         for (idx, a) in args.iter().enumerate() {
-            let exp = method_param_expected(ctx, m, substs, idx);
+            let exp = method_param_expected(ctx, m, substs, idx, &mut proxy_cache);
             pos_args.push(resolve_expr(ctx, scope, a, exp.as_ref()));
         }
         if pos_args.len() < m.params.len() {

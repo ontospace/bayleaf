@@ -18,11 +18,11 @@ use crate::common::{
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
-    compiled_tuple_indices, dt_ctor_display_name, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    quantifier_domain_parts, sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args,
-    tail_fn_assign_call, unwrap_single_assign,
+    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier, escape_char_lit,
+    escape_string_lit, expr_has_tail_fn_call, expr_mentions_any_local, extract_binder_domain,
+    func_is_callable, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, quantifier_domain_parts, sanitize_ident,
+    stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 
 const JS_CFG: NamingConfig = NamingConfig {
@@ -54,9 +54,91 @@ struct JsGen<'a> {
 
 const JS_PRELUDE: &str = r#""use strict";
 const _dafny = {
-  char(s) { return { _dafnyChar: s }; },
+  char(s) { return s && s._dafnyChar !== undefined ? s : { _dafnyChar: s }; },
   charVal(c) { return c && c._dafnyChar !== undefined ? c._dafnyChar : String(c); },
   charCode(c) { return BigInt(_dafny.charVal(c).codePointAt(0) || 0); },
+  escapeChar(c) {
+    if (c === "\0") return "\\0";
+    if (c === "\t") return "\\t";
+    if (c === "\n") return "\\n";
+    if (c === "\r") return "\\r";
+    if (c === "\\") return "\\\\";
+    if (c === "\"") return "\\\"";
+    if (c === "'") return "\\'";
+    return c;
+  },
+  escapeStr(s) {
+    const chars = typeof s === "string" ? Array.from(s) : s.map(_dafny.charVal);
+    return "\"" + chars.map(_dafny.escapeChar).join("") + "\"";
+  },
+  strLen(s) {
+    if (typeof s !== "string") return BigInt(s.length);
+    let n = 0;
+    for (const _ of s) n++;
+    return BigInt(n);
+  },
+  strAt(s, i) {
+    if (typeof s === "string") return _dafny.char(Array.from(s)[Number(i)]);
+    return _dafny.char(s[Number(i)]);
+  },
+  seqAt(s, i) {
+    return typeof s === "string" ? _dafny.char(Array.from(s)[Number(i)]) : s[Number(i)];
+  },
+  strSlice(s, lo, hi) {
+    if (typeof s === "string") {
+      const a = Array.from(s);
+      return (hi === undefined ? a.slice(lo) : a.slice(lo, hi)).join("");
+    }
+    return hi === undefined ? s.slice(lo) : s.slice(lo, hi);
+  },
+  real(num, den = 1n) {
+    if (den < 0n) { num = -num; den = -den; }
+    return { _dafnyReal: true, num, den };
+  },
+  realFromStr(s) {
+    s = s.replace(/_/g, "");
+    const neg = s.startsWith("-");
+    if (neg) s = s.slice(1);
+    const [ip, fpRaw = ""] = s.split(".");
+    const fp = fpRaw.replace(/0+$/, "");
+    let num = BigInt((ip || "0") + fp);
+    if (neg && num !== 0n) num = -num;
+    const den = 10n ** BigInt(fp.length);
+    return { _dafnyReal: true, num, den };
+  },
+  realAdd(a, b) {
+    if (a.den === b.den) return _dafny.real(a.num + b.num, a.den);
+    if (b.den % a.den === 0n) return _dafny.real(a.num * (b.den / a.den) + b.num, b.den);
+    if (a.den % b.den === 0n) return _dafny.real(a.num + b.num * (a.den / b.den), a.den);
+    return _dafny.real(a.num * b.den + b.num * a.den, a.den * b.den);
+  },
+  realSub(a, b) { return _dafny.realAdd(a, _dafny.real(-b.num, b.den)); },
+  realMul(a, b) { return _dafny.real(a.num * b.num, a.den * b.den); },
+  realDiv(a, b) { return _dafny.real(a.num * b.den, a.den * b.num); },
+  realNeg(a) { return { _dafnyReal: true, num: -a.num, den: a.den }; },
+  realFloor(a) {
+    const q = a.num / a.den;
+    return a.num < 0n && a.num % a.den !== 0n ? q - 1n : q;
+  },
+  realCmp(a, b) {
+    const x = a.num * b.den, y = b.num * a.den;
+    return x < y ? -1 : x > y ? 1 : 0;
+  },
+  realToString(a) {
+    if (a.num === 0n) return "0.0";
+    if (a.den === 1n) return a.num.toString() + ".0";
+    let d = a.den, p2 = 0n, p5 = 0n;
+    while (d % 2n === 0n) { d /= 2n; p2 += 1n; }
+    while (d % 5n === 0n) { d /= 5n; p5 += 1n; }
+    if (d !== 1n) return "(" + a.num.toString() + ".0 / " + a.den.toString() + ".0)";
+    const k = p2 > p5 ? p2 : p5;
+    let scaled = a.num * (2n ** (k - p2)) * (5n ** (k - p5));
+    const neg = scaled < 0n;
+    if (neg) scaled = -scaled;
+    const digits = scaled.toString().padStart(Number(k) + 1, "0");
+    const cut = digits.length - Number(k);
+    return (neg ? "-" : "") + digits.slice(0, cut) + "." + digits.slice(cut);
+  },
   lazy(fn) { return { _dafnyCo: true, _memo: null, _fn: fn }; },
   force(v) {
     if (v && v._dafnyCo) {
@@ -71,6 +153,7 @@ const _dafny = {
     if (a === b) return true;
     if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
     if (a._isDafnyArray || b._isDafnyArray) return false;
+    if (a._dafnyReal && b._dafnyReal) return a.num * b.den === b.num * a.den;
     if (a._dafnyChar !== undefined && b._dafnyChar !== undefined) return a._dafnyChar === b._dafnyChar;
     if (a._dafnySet && b._dafnySet) {
       return a._dafnySet.length === b._dafnySet.length && a._dafnySet.every((x) => _dafny.setHas(b, x));
@@ -90,28 +173,60 @@ const _dafny = {
     }
     return false;
   },
+  cmpVal(a, b) {
+    a = _dafny.force(a);
+    b = _dafny.force(b);
+    if (a === b && (typeof a === "bigint" || typeof a === "number" || typeof a === "boolean" || typeof a === "string")) return 0;
+    if (typeof a === "bigint" && typeof b === "bigint") return a < b ? -1 : a > b ? 1 : 0;
+    if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
+    if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : (a ? 1 : -1);
+    if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
+    if (a && b && a._dafnyReal && b._dafnyReal) return _dafny.realCmp(a, b);
+    if (a && b && a._dafnyChar !== undefined && b._dafnyChar !== undefined) {
+      const ca = _dafny.charCode(a), cb = _dafny.charCode(b);
+      return ca < cb ? -1 : ca > cb ? 1 : 0;
+    }
+    if (Array.isArray(a) && Array.isArray(b) && !a._isDafnyArray && !b._isDafnyArray) {
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i++) {
+        const d = _dafny.cmpVal(a[i], b[i]);
+        if (d === null) return null;
+        if (d !== 0) return d;
+      }
+      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+    }
+    return null;
+  },
   toString(v) {
     v = _dafny.force(v);
     if (v === null) return "null";
     if (typeof v === "boolean") return v ? "true" : "false";
     if (typeof v === "bigint") return v.toString();
     if (typeof v === "number") return Number.isInteger(v) ? v.toFixed(1) : String(v);
-    if (typeof v === "string") return "[" + Array.from(v, (c) => "'" + c + "'").join(", ") + "]";
-    if (v && v._dafnyChar !== undefined) return "'" + v._dafnyChar + "'";
-    if (v && v._dafnySet) return "{" + v._dafnySet.map(_dafny.toString).join(", ") + "}";
+    if (v && v._dafnyReal) return _dafny.realToString(v);
+    if (typeof v === "string") return "[" + Array.from(v, (c) => "'" + _dafny.escapeChar(c) + "'").join(", ") + "]";
+    if (v && v._dafnyChar !== undefined) return "'" + _dafny.escapeChar(v._dafnyChar) + "'";
+    if (v && v._dafnySet) {
+      const s = v._dafnySet.slice().sort((a, b) => _dafny.cmpVal(a, b) ?? 0);
+      return "{" + s.map(_dafny.toString).join(", ") + "}";
+    }
     if (v && v._dafnyMultiSet) {
+      const ps = v._dafnyMultiSet.slice().sort((a, b) => _dafny.cmpVal(a[0], b[0]) ?? 0);
       const items = [];
-      for (const [k, c] of v._dafnyMultiSet) {
+      for (const [k, c] of ps) {
         for (let i = 0n; i < c; i++) items.push(_dafny.toString(k));
       }
       return "multiset{" + items.join(", ") + "}";
     }
-    if (v && v._dafnyMap) return "map[" + v._dafnyMap.map(([k, val]) => _dafny.toString(k) + " := " + _dafny.toString(val)).join(", ") + "]";
+    if (v && v._dafnyMap) {
+      const es = v._dafnyMap.slice().sort((a, b) => _dafny.cmpVal(a[0], b[0]) ?? 0);
+      return "map[" + es.map(([k, val]) => _dafny.toString(k) + " := " + _dafny.toString(val)).join(", ") + "]";
+    }
     if (v && v._dafnyDt) {
       if (v._unwrapped && v._fields.length === 1) return _dafny.toString(v[v._fields[0]]);
       const label = v._display || (v._dafnyDt + "." + v._tag);
       if (v._isCo || v._fields.length === 0) return label;
-      return label + "(" + v._fields.map((k) => _dafny.toString(v[k])).join(", ") + ")";
+      return label + "(" + v._fields.map((k) => (v._strFields && v._strFields[k] ? _dafny.escapeStr(v[k]) : _dafny.toString(v[k]))).join(", ") + ")";
     }
     if (v && v._dafnyClass) return v._dafnyClass;
     if (Array.isArray(v)) {
@@ -127,6 +242,11 @@ const _dafny = {
   },
   _optimizeWrappers: true,
   toRawString(v) { return typeof v === "string" ? v : _dafny.toString(v); },
+  printStr(v) {
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) return v.map(_dafny.charVal).join("");
+    return _dafny.toRawString(v);
+  },
   print(...args) {
     process.stdout.write(args.map(_dafny.toRawString).join(""));
   },
@@ -142,10 +262,20 @@ const _dafny = {
     return r;
   },
   concat(a, b) {
-    return typeof a === "string" ? a + b : a.concat(b);
+    if (typeof a === "string" || typeof b === "string") {
+      const asStr = (x) =>
+        typeof x === "string"
+          ? x
+          : Array.isArray(x)
+            ? x.map((c) => (c && typeof c === "object" && c._dafnyChar !== undefined ? c._dafnyChar : String(c))).join("")
+            : String(x);
+      return asStr(a) + asStr(b);
+    }
+    return a.concat(b);
   },
   len(v) {
-    if (typeof v === "string" || Array.isArray(v)) return BigInt(v.length);
+    if (typeof v === "string") return _dafny.strLen(v);
+    if (Array.isArray(v)) return BigInt(v.length);
     if (v && v._dafnySet) return BigInt(v._dafnySet.length);
     if (v && v._dafnyMap) return BigInt(v._dafnyMap.length);
     if (v && v._dafnyMultiSet) return v._dafnyMultiSet.reduce((acc, [, c]) => acc + c, 0n);
@@ -227,8 +357,13 @@ const _dafny = {
     return a._dafnyMultiSet.every(([k, c]) => c === 0n || _dafny.msCount(b, k) === 0n);
   },
   msUpdate(m, k, c) {
-    const pairs = m._dafnyMultiSet.filter(([ek]) => !_dafny.eq(ek, k));
-    if (c > 0n) pairs.push([k, c]);
+    const idx = m._dafnyMultiSet.findIndex(([ek]) => _dafny.eq(ek, k));
+    if (c <= 0n) {
+      return { _dafnyMultiSet: m._dafnyMultiSet.filter((_, i) => i !== idx) };
+    }
+    const pairs = m._dafnyMultiSet.slice();
+    if (idx >= 0) pairs[idx] = [k, c];
+    else pairs.push([k, c]);
     return { _dafnyMultiSet: pairs };
   },
   map(entries) {
@@ -359,12 +494,26 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
         let cname = sanitize_ident(&ctor.name, JS_RESERVED);
         let raw_cname = escape_string_lit(&ctor.name, false);
         let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
-        let non_ghost: Vec<String> = ctor
-            .params
+        let non_ghost_params: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
+        let non_ghost: Vec<String> = non_ghost_params
             .iter()
-            .filter(|p| !p.is_ghost)
             .map(|p| sanitize_ident(&p.name, JS_RESERVED))
             .collect();
+        let str_fields: Vec<String> = non_ghost_params
+            .iter()
+            .filter(|p| {
+                matches!(
+                    g.ctx.cp.unwrap_ty(&p.ty),
+                    Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
+                )
+            })
+            .map(|p| format!("{}: true", sanitize_ident(&p.name, JS_RESERVED)))
+            .collect();
+        let str_fields_prop = if str_fields.is_empty() {
+            String::new()
+        } else {
+            format!(", _strFields: {{ {} }}", str_fields.join(", "))
+        };
         let fields_arr: Vec<String> = non_ghost
             .iter()
             .map(|f| format!("\"{}\"", escape_string_lit(f, false)))
@@ -376,7 +525,7 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
             format!(", {params_s}")
         };
         g.ctx.line(&format!(
-            "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create({dt_name}.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}{co_prop}, _fields: [{}]{body_props} }})); }}",
+            "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create({dt_name}.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}{co_prop}{str_fields_prop}, _fields: [{}]{body_props} }})); }}",
             fields_arr.join(", ")
         ));
     }
@@ -995,8 +1144,18 @@ fn emit_stmt_tail(
         TypedStmtKind::Print(args) => {
             let ps: Vec<String> = args
                 .iter()
-                .map(|a| js_expr(g, a))
-                .collect::<Result<_, _>>()?;
+                .map(|a| {
+                    let s = js_expr(g, a)?;
+                    if matches!(
+                        g.ctx.cp.unwrap_ty(&a.ty),
+                        Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
+                    ) {
+                        Ok(format!("_dafny.printStr({s})"))
+                    } else {
+                        Ok(s)
+                    }
+                })
+                .collect::<Result<_, String>>()?;
             g.ctx.line(&format!("_dafny.print({});", ps.join(", ")));
             Ok(())
         }
@@ -1679,7 +1838,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
     match cp.unwrap_ty(ty) {
         Ty::Bool => Ok("false".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("0n".to_owned()),
-        Ty::Real => Ok("0.0".to_owned()),
+        Ty::Real => Ok("_dafny.real(0n, 1n)".to_owned()),
         Ty::Char => Ok("_dafny.char(\"D\")".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -1756,7 +1915,10 @@ fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(format!("{}n", clean_js_int_lit(s))),
-        TypedExprKind::RealLit(s) => Ok(clean_js_real_lit(s)),
+        TypedExprKind::RealLit(s) => Ok(format!(
+            "_dafny.realFromStr(\"{}\")",
+            escape_string_lit(s, false)
+        )),
         TypedExprKind::CharLit(s, raw_unit) => Ok(raw_unit.as_ref().map_or_else(
             || format!("_dafny.char(\"{}\")", escape_char_lit(s, false)),
             |u| format!("_dafny.char(\"\\u{u:04x}\")"),
@@ -1817,18 +1979,13 @@ fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
             let ins = js_expr(g, inner)?;
             Ok(js_is_type_expr(g, &ins, target))
         }
-        TypedExprKind::ArrowRequires { .. }
-        | TypedExprKind::ArrowReads { .. }
-        | TypedExprKind::Old { .. }
-        | TypedExprKind::Fresh { .. }
-        | TypedExprKind::Allocated(_)
-        | TypedExprKind::Unchanged { .. }
-        | TypedExprKind::MemLoc { .. }
-        | TypedExprKind::PrefixEq { .. }
-        | TypedExprKind::Unreachable
-        | TypedExprKind::Error => {
-            Err("ghost or invalid expression encountered in executable JS codegen".to_owned())
-        }
+        TypedExprKind::Error => Err(
+            "ghost or invalid expression (`Error`) encountered in executable JS codegen".to_owned(),
+        ),
+        other => Err(format!(
+            "ghost or invalid expression (`{}`) encountered in executable JS codegen",
+            std::any::type_name_of_val(other)
+        )),
     }
 }
 
@@ -1873,8 +2030,18 @@ fn js_unary_expr(
 ) -> Result<String, String> {
     let ins = js_expr(g, inner)?;
     let res = match op {
-        UnOp::Not => format!("!({ins})"),
-        UnOp::Neg => format!("-({ins})"),
+        UnOp::Not => {
+            if matches!(g.ctx.cp.unwrap_ty(&inner.ty), Ty::BitVec(_)) {
+                return Ok(js_mask_bv(&format!("~({ins})"), &inner.ty, g.ctx.cp));
+            }
+            format!("!({ins})")
+        }
+        UnOp::Neg => {
+            if matches!(g.ctx.cp.unwrap_ty(result_ty), Ty::Real) {
+                return Ok(format!("_dafny.realNeg({ins})"));
+            }
+            format!("-({ins})")
+        }
         UnOp::BitNot => format!("~({ins})"),
     };
     if matches!(op, UnOp::Neg | UnOp::BitNot) {
@@ -1916,7 +2083,7 @@ fn js_collection_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, Str
             let es: Vec<String> = elems
                 .iter()
                 .map(|e| js_expr(g, e))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             if expr.ty.is_string() {
                 Ok(format!(
                     "[{}].map(_dafny.charVal).join(\"\")",
@@ -1944,14 +2111,14 @@ fn js_collection_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, Str
             let es: Vec<String> = elems
                 .iter()
                 .map(|e| js_expr(g, e))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             Ok(format!("_dafny.set([{}])", es.join(", ")))
         }
         TypedExprKind::MultiSetDisplay(elems) => {
             let es: Vec<String> = elems
                 .iter()
                 .map(|e| js_expr(g, e))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             Ok(format!("_dafny.ms([{}])", es.join(", ")))
         }
         TypedExprKind::MultiSetFrom(inner) => {
@@ -2037,13 +2204,17 @@ fn js_cast_expr(g: &mut JsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::Char) => {
             Ok(format!("_dafny.char(String.fromCodePoint(Number({ins})))"))
         }
-        (Ty::Char, Ty::Real) => Ok(format!("Number(_dafny.charCode({ins}))")),
-        (_, Ty::Real) => Ok(format!("Number({ins})")),
+        (Ty::Char, Ty::Real) => Ok(format!("_dafny.real(_dafny.charCode({ins}), 1n)")),
+        (Ty::Real, Ty::Char) => Ok(format!(
+            "_dafny.char(String.fromCodePoint(Number(_dafny.realFloor({ins}))))"
+        )),
+        (Ty::Real, Ty::Real) => Ok(ins),
+        (_, Ty::Real) => Ok(format!("_dafny.real(BigInt({ins}), 1n)")),
         (Ty::Real, Ty::BitVec(_)) => {
-            let v = format!("BigInt(Math.floor({ins}))");
+            let v = format!("_dafny.realFloor({ins})");
             Ok(js_mask_bv(&v, to, g.ctx.cp))
         }
-        (Ty::Real, Ty::Int | Ty::Nat) => Ok(format!("BigInt(Math.floor({ins}))")),
+        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("_dafny.realFloor({ins})")),
         (_, Ty::BitVec(_)) => Ok(js_mask_bv(&ins, to, g.ctx.cp)),
         _ => Ok(ins),
     }
@@ -2068,7 +2239,7 @@ fn js_datatype_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, Strin
             let cargs: Vec<String> = exec_ctor_args(ctor, args)
                 .into_iter()
                 .map(|(_, a)| js_expr(g, a))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             let call = format!("{dt_name}.{cname}({})", cargs.join(", "));
             if dt.is_codatatype {
                 Ok(format!("_dafny.lazy(() => {call})"))
@@ -2179,23 +2350,30 @@ fn js_call_and_heap_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, 
             let as_s: Vec<String> = args
                 .iter()
                 .map(|a| js_expr(g, a))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             Ok(format!("({cs})({})", as_s.join(", ")))
         }
         TypedExprKind::Index { .. }
         | TypedExprKind::IndexUpdate { .. }
         | TypedExprKind::Slice { .. }
         | TypedExprKind::MapMember { .. } => js_index_slice_expr(g, expr),
-        TypedExprKind::RealFloor(inner) => {
-            Ok(format!("BigInt(Math.floor({}))", js_expr(g, inner)?))
-        }
+        TypedExprKind::RealFloor(inner) => Ok(format!("_dafny.realFloor({})", js_expr(g, inner)?)),
         TypedExprKind::FieldRead {
             receiver, field, ..
-        } => Ok(format!(
-            "({}).{}",
-            js_expr(g, receiver)?,
-            sanitize_ident(field, JS_RESERVED)
-        )),
+        } => {
+            let rs = js_expr(g, receiver)?;
+            if matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Ordinal) {
+                match field.as_str() {
+                    "IsNat" => Ok("true".to_owned()),
+                    "IsLimit" => Ok(format!("(({rs}) === 0n)")),
+                    "IsSucc" => Ok(format!("(({rs}) > 0n)")),
+                    "Offset" => Ok(format!("({rs})")),
+                    _ => Err(format!("unknown ORDINAL member `{field}` in JS codegen")),
+                }
+            } else {
+                Ok(format!("({rs}).{}", sanitize_ident(field, JS_RESERVED)))
+            }
+        }
         TypedExprKind::ArrayLength { receiver, dim } => {
             let rs = js_expr(g, receiver)?;
             if *dim == 0 {
@@ -2273,7 +2451,15 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
                 Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapGet({rs}, {i0})")),
                 Ty::MultiSet(_) => Ok(format!("_dafny.msCount({rs}, {i0})")),
                 Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char) => {
-                    Ok(format!("_dafny.char(({rs})[Number({i0})])"))
+                    Ok(format!("_dafny.strAt({rs}, {i0})"))
+                }
+                Ty::Seq(inner)
+                    if matches!(
+                        g.ctx.cp.unwrap_ty(inner),
+                        Ty::TypeParam { .. } | Ty::Proxy(_) | Ty::Error
+                    ) && indices.len() == 1 =>
+                {
+                    Ok(format!("_dafny.seqAt({rs}, {i0})"))
                 }
                 _ => {
                     let chain = js_index_chain(g, indices)?;
@@ -2305,10 +2491,22 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
                 None => "0".to_owned(),
                 Some(s) => format!("Number({})", js_expr(g, s)?),
             };
+            let recv_u = g.ctx.cp.unwrap_ty(&receiver.ty);
             let is_char_arr = matches!(
-                g.ctx.cp.unwrap_ty(&receiver.ty),
+                recv_u,
                 Ty::Array { elem, .. } if matches!(g.ctx.cp.unwrap_ty(elem), Ty::Char)
             );
+            let is_char_seq = matches!(
+                recv_u,
+                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
+            );
+            if is_char_seq {
+                let end_arg = match end.as_ref() {
+                    None => String::new(),
+                    Some(e) => format!(", Number({})", js_expr(g, e)?),
+                };
+                return Ok(format!("_dafny.strSlice({rs}, {ss}{end_arg})"));
+            }
             let slice_call = match end.as_ref() {
                 None => format!("({rs}).slice({ss})"),
                 Some(e) => format!("({rs}).slice({ss}, Number({}))", js_expr(g, e)?),
@@ -2592,6 +2790,7 @@ fn js_binary_parts(
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setUnion({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msUnion({ls}, {rs})")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapUnion({ls}, {rs})")),
+            Ty::Real => Ok(format!("_dafny.realAdd({ls}, {rs})")),
             Ty::BitVec(_) => Ok(js_mask_bv(&format!("(({ls}) + ({rs}))"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) + ({rs}))")),
         },
@@ -2599,6 +2798,7 @@ fn js_binary_parts(
             Ty::Char => Ok(format!(
                 "_dafny.char(String.fromCodePoint(Number(_dafny.charCode({ls}) - _dafny.charCode({rs}))))"
             )),
+            Ty::Real => Ok(format!("_dafny.realSub({ls}, {rs})")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setDiff({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msDiff({ls}, {rs})")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapDiff({ls}, {rs})")),
@@ -2606,13 +2806,14 @@ fn js_binary_parts(
             _ => Ok(format!("(({ls}) - ({rs}))")),
         },
         BinOp::Mul => match lty {
+            Ty::Real => Ok(format!("_dafny.realMul({ls}, {rs})")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setInter({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msInter({ls}, {rs})")),
             Ty::BitVec(_) => Ok(js_mask_bv(&format!("(({ls}) * ({rs}))"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) * ({rs}))")),
         },
         BinOp::Div => match lty {
-            Ty::Real => Ok(format!("(({ls}) / ({rs}))")),
+            Ty::Real => Ok(format!("_dafny.realDiv({ls}, {rs})")),
             _ => Ok(format!("_dafny.div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("_dafny.mod({ls}, {rs})")),
@@ -2625,6 +2826,7 @@ fn js_binary_parts(
             }
         }
         BinOp::ShiftRight => Ok(format!("(({ls}) >> ({rs}))")),
+        BinOp::BvRotateLeft | BinOp::BvRotateRight => Ok(js_bv_rotate(op, lty_raw, ls, rs, cp)),
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
@@ -2634,10 +2836,29 @@ fn js_binary_parts(
     }
 }
 
+fn js_bv_rotate(op: BinOp, ty: &Ty, ls: &str, rs: &str, cp: &CompiledProgram<'_>) -> String {
+    let Ty::BitVec(w) = cp.unwrap_ty(ty) else {
+        return format!("({ls})");
+    };
+    let w = *w;
+    if w == 0 {
+        return "0n".to_owned();
+    }
+    let expr = if op == BinOp::BvRotateLeft {
+        "((_v << _s) | (_v >> (_w - _s))) & _m"
+    } else {
+        "((_v >> _s) | (_v << (_w - _s))) & _m"
+    };
+    format!(
+        "((_v, _k) => {{ const _w = {w}n, _m = (1n << _w) - 1n, _s = ((_k % _w) + _w) % _w; _v &= _m; return _s === 0n ? _v : ({expr}); }})({ls}, BigInt({rs}))"
+    )
+}
+
 fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, String> {
     match op {
         BinOp::Lt => match lty {
             Ty::Char => Ok(format!("(_dafny.charCode({ls}) < _dafny.charCode({rs}))")),
+            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) < 0)")),
             Ty::Seq(_) => Ok(format!("_dafny.seqPrefix({ls}, {rs}, true)")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!(
                 "(_dafny.len({ls}) < _dafny.len({rs}) && _dafny.setSubset({ls}, {rs}))"
@@ -2647,6 +2868,7 @@ fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, Stri
         },
         BinOp::Le => match lty {
             Ty::Char => Ok(format!("(_dafny.charCode({ls}) <= _dafny.charCode({rs}))")),
+            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) <= 0)")),
             Ty::Seq(_) => Ok(format!("_dafny.seqPrefix({ls}, {rs}, false)")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setSubset({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msSubset({ls}, {rs}, false)")),
@@ -2654,6 +2876,7 @@ fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, Stri
         },
         BinOp::Gt => match lty {
             Ty::Char => Ok(format!("(_dafny.charCode({ls}) > _dafny.charCode({rs}))")),
+            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) > 0)")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!(
                 "(_dafny.len({ls}) > _dafny.len({rs}) && _dafny.setSubset({rs}, {ls}))"
             )),
@@ -2662,6 +2885,7 @@ fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, Stri
         },
         BinOp::Ge => match lty {
             Ty::Char => Ok(format!("(_dafny.charCode({ls}) >= _dafny.charCode({rs}))")),
+            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) >= 0)")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setSubset({rs}, {ls})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msSubset({rs}, {ls}, false)")),
             _ => Ok(format!("(({ls}) >= ({rs}))")),
@@ -2719,17 +2943,6 @@ fn clean_js_int_lit(s: &str) -> String {
         "0".to_owned()
     } else {
         trimmed.to_owned()
-    }
-}
-
-fn clean_js_real_lit(s: &str) -> String {
-    let no_us: String = s.chars().filter(|&c| c != '_').collect();
-    if let Some((int_part, frac)) = no_us.split_once('.') {
-        let trimmed = int_part.trim_start_matches('0');
-        let head = if trimmed.is_empty() { "0" } else { trimmed };
-        format!("{head}.{frac}")
-    } else {
-        clean_js_int_lit(&no_us)
     }
 }
 
@@ -2889,7 +3102,7 @@ fn emit_js_tail_fn_expr(
             let new_vals: Vec<String> = exec_call_args(f_hir.map(|f| f.params.as_slice()), args)
                 .into_iter()
                 .map(|a| js_expr(g, a))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             emit_js_tail_continue(g, tt, receiver.as_deref(), &new_vals)
         }
         TypedExprKind::If {
@@ -2981,15 +3194,13 @@ fn js_is_type_expr(g: &JsGen<'_>, val_s: &str, target: &Ty) -> String {
     }
 }
 
-fn emit_js_domain_step(
+fn emit_js_int_domain_step(
     g: &mut JsGen<'_>,
     dom: &BinderDomain<'_>,
     cand_var: &str,
-    bty: &Ty,
     opens: &mut Vec<String>,
 ) -> Result<Option<usize>, String> {
     match dom {
-        BinderDomain::Collection(coll) => emit_js_coll_domain_step(g, coll, cand_var, bty, opens),
         BinderDomain::IntRange {
             lo,
             lo_inc,
@@ -3011,19 +3222,110 @@ fn emit_js_domain_step(
             ));
             Ok(Some(1))
         }
+        BinderDomain::IntFrom { lo, lo_inc } => {
+            let lo_s = js_expr(g, lo)?;
+            let start_s = if *lo_inc {
+                lo_s
+            } else {
+                format!("(({lo_s}) + 1n)")
+            };
+            opens.push(format!(
+                "for (let {cand_var} = {start_s}; ; {cand_var} += 1n) {{"
+            ));
+            Ok(Some(1))
+        }
+        BinderDomain::IntUpTo { hi, hi_inc } => {
+            let hi_s = js_expr(g, hi)?;
+            let end_s = if *hi_inc {
+                hi_s
+            } else {
+                format!("(({hi_s}) - 1n)")
+            };
+            opens.push(format!(
+                "for (let {cand_var} = {end_s}; ; {cand_var} -= 1n) {{"
+            ));
+            Ok(Some(1))
+        }
+        BinderDomain::IntUnbounded => {
+            let step_v = g.ctx.fresh_tmp("_step");
+            opens.push(format!(
+                "for (let {step_v} = 0n, {cand_var} = 0n; ; {step_v} += 1n, {cand_var} = ({step_v} & 1n) === 0n ? -({step_v} >> 1n) : (({step_v} + 1n) >> 1n)) {{"
+            ));
+            Ok(Some(1))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn emit_js_domain_step(
+    g: &mut JsGen<'_>,
+    dom: &BinderDomain<'_>,
+    cand_var: &str,
+    bty: &Ty,
+    opens: &mut Vec<String>,
+) -> Result<Option<usize>, String> {
+    match dom {
+        BinderDomain::Collection(coll) => emit_js_coll_domain_step(g, coll, cand_var, bty, opens),
+        BinderDomain::Subsets { superset, strict } => {
+            let ss = js_expr(g, superset)?;
+            let sup_v = g.ctx.fresh_tmp("_sup");
+            let mask_v = g.ctx.fresh_tmp("_mask");
+            let lim_v = g.ctx.fresh_tmp("_lim");
+            opens.push(format!("const {sup_v} = ({ss})._dafnySet;"));
+            opens.push(format!("const {lim_v} = 1n << BigInt({sup_v}.length);"));
+            opens.push(format!(
+                "for (let {mask_v} = 0n; {mask_v} < {lim_v}; {mask_v} += 1n) {{"
+            ));
+            if *strict {
+                opens.push(format!("if ({mask_v} + 1n === {lim_v}) continue;"));
+            }
+            opens.push(format!(
+                "const {cand_var} = {{ _dafnySet: {sup_v}.filter((_, _bi) => (({mask_v} >> BigInt(_bi)) & 1n) !== 0n) }};"
+            ));
+            Ok(Some(1))
+        }
+        BinderDomain::IntRange { .. }
+        | BinderDomain::IntFrom { .. }
+        | BinderDomain::IntUpTo { .. }
+        | BinderDomain::IntUnbounded => emit_js_int_domain_step(g, dom, cand_var, opens),
         BinderDomain::Bool => {
             opens.push(format!("for (const {cand_var} of [false, true]) {{"));
             Ok(Some(1))
         }
+        BinderDomain::Char => {
+            let rng_v = g.ctx.fresh_tmp("_cr");
+            let cp_v = g.ctx.fresh_tmp("_cp");
+            opens.push(format!(
+                "for (const {rng_v} of [[0, 0xD800], [0xE000, 0x110000]]) {{ for (let {cp_v} = {rng_v}[0]; {cp_v} < {rng_v}[1]; {cp_v}++) {{ const {cand_var} = _dafny.char(String.fromCodePoint({cp_v}));"
+            ));
+            Ok(Some(2))
+        }
+        BinderDomain::BitVec(w) => {
+            opens.push(format!(
+                "for (let {cand_var} = 0n; {cand_var} < (1n << {w}n); {cand_var} += 1n) {{"
+            ));
+            Ok(Some(1))
+        }
         BinderDomain::NullaryDatatype(dt_id) => {
             let dt_name = g.ctx.ty_name(*dt_id);
-            let items: Vec<String> = g.ctx.cp.datatypes.get(dt_id).map_or_default(|dt| {
+            let mut items: Vec<String> = g.ctx.cp.datatypes.get(dt_id).map_or_default(|dt| {
                 dt.ctors
                     .iter()
                     .filter(|c| !c.is_ghost)
                     .map(|c| format!("{dt_name}.{}()", sanitize_ident(&c.name, JS_RESERVED)))
                     .collect()
             });
+            if items.is_empty() {
+                let def = js_default(
+                    g,
+                    &Ty::Datatype {
+                        id: *dt_id,
+                        name: dt_name,
+                        args: Vec::new(),
+                    },
+                )?;
+                items.push(def);
+            }
             opens.push(format!(
                 "for (const {cand_var} of [{}]) {{",
                 items.join(", ")
@@ -3109,11 +3411,13 @@ fn emit_js_domain_loops(
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
-        let Some((dom, next_rem)) = extract_binder_domain(&rem, *bid, bty, &unbound, g.ctx.cp)
+        let Some((dom, next_rem)) =
+            extract_binder_domain(&rem, *bid, bty, &unbound, g.ctx.cp, assign_existing)
         else {
             return Ok(None);
         };
-        rem = next_rem;
+        let later_unbound: HashSet<LocalId> =
+            binders[idx + 1..].iter().map(|(id, _, _)| *id).collect();
         let cand_var = if assign_existing {
             g.ctx.fresh_tmp("_cand")
         } else {
@@ -3126,6 +3430,23 @@ fn emit_js_domain_loops(
         if assign_existing {
             opens.push(format!("{bname} = {cand_var};"));
         }
+        let mut early = Vec::new();
+        let mut later = Vec::new();
+        for c in next_rem {
+            if expr_mentions_any_local(c, &later_unbound) {
+                later.push(c);
+            } else {
+                early.push(c);
+            }
+        }
+        if !early.is_empty() && idx + 1 < binders.len() {
+            for e in early {
+                opens.push(format!("if (!({})) continue;", js_expr(g, e)?));
+            }
+        } else {
+            later.extend(early);
+        }
+        rem = later;
     }
 
     let guard_parts: Vec<String> = rem
@@ -3209,6 +3530,9 @@ fn js_quantifier(
         .collect();
     if exec_binders.is_empty() {
         return js_expr(g, body);
+    }
+    if let Some(coll) = empty_collection_quantifier(kind, binders, range, body) {
+        return Ok(format!("(_dafny.len({}) === 0n)", js_expr(g, coll)?));
     }
     let fallback = match kind {
         QuantKind::Forall => "true",

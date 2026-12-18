@@ -1828,9 +1828,11 @@ fn go_binary_parts(
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
-        BinOp::Disjoint | BinOp::DecreasesTo | BinOp::NonincreasesTo => {
-            Err("unsupported binary operator in Go codegen".to_owned())
-        }
+        BinOp::Disjoint
+        | BinOp::DecreasesTo
+        | BinOp::NonincreasesTo
+        | BinOp::BvRotateLeft
+        | BinOp::BvRotateRight => Err("unsupported binary operator in Go codegen".to_owned()),
     }
 }
 

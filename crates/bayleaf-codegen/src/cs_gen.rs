@@ -1890,8 +1890,8 @@ fn cs_binary_parts(
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
-        BinOp::DecreasesTo | BinOp::NonincreasesTo => {
-            Err("decreases relation operator is not supported in executable C# codegen".to_owned())
+        BinOp::DecreasesTo | BinOp::NonincreasesTo | BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            Err("unsupported binary operator in executable C# codegen".to_owned())
         }
     }
 }

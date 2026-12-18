@@ -7,7 +7,7 @@ use bayleaf_resolve::hir::{
     TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::{BinOp, QuantKind};
+use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -672,13 +672,28 @@ pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
 
 pub enum BinderDomain<'a> {
     Collection(&'a TypedExpr),
+    Subsets {
+        superset: &'a TypedExpr,
+        strict: bool,
+    },
     IntRange {
         lo: &'a TypedExpr,
         lo_inc: bool,
         hi: &'a TypedExpr,
         hi_inc: bool,
     },
+    IntFrom {
+        lo: &'a TypedExpr,
+        lo_inc: bool,
+    },
+    IntUpTo {
+        hi: &'a TypedExpr,
+        hi_inc: bool,
+    },
+    IntUnbounded,
     Bool,
+    Char,
+    BitVec(u32),
     NullaryDatatype(DefId),
 }
 
@@ -704,12 +719,14 @@ fn is_binder_local(mut expr: &TypedExpr, bid: LocalId) -> bool {
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     conjuncts: &[&'a TypedExpr],
     var_id: LocalId,
     var_ty: &Ty,
     unbound: &HashSet<LocalId, S>,
     cp: &CompiledProgram<'_>,
+    allow_unbounded: bool,
 ) -> Option<(BinderDomain<'a>, Vec<&'a TypedExpr>)> {
     fn collect_atoms<'a>(e: &'a TypedExpr, out: &mut Vec<(BinOp, &'a TypedExpr, &'a TypedExpr)>) {
         match &e.kind {
@@ -759,17 +776,49 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     }
 
     let unwrapped = cp.unwrap_ty(var_ty);
+    if matches!(unwrapped, Ty::Set(_) | Ty::ISet(_)) {
+        for (op, lhs, rhs) in &atoms {
+            let candidate = match op {
+                BinOp::Le | BinOp::Lt
+                    if is_binder_local(lhs, var_id) && !expr_mentions_any_local(rhs, unbound) =>
+                {
+                    Some((*rhs, *op == BinOp::Lt))
+                }
+                BinOp::Ge | BinOp::Gt
+                    if is_binder_local(rhs, var_id) && !expr_mentions_any_local(lhs, unbound) =>
+                {
+                    Some((*lhs, *op == BinOp::Gt))
+                }
+                _ => None,
+            };
+            if let Some((superset, strict)) = candidate
+                && matches!(cp.unwrap_ty(&superset.ty), Ty::Set(_) | Ty::ISet(_))
+            {
+                return Some((
+                    BinderDomain::Subsets { superset, strict },
+                    conjuncts.to_vec(),
+                ));
+            }
+        }
+    }
     if matches!(unwrapped, Ty::Bool) {
         return Some((BinderDomain::Bool, conjuncts.to_vec()));
     }
+    if matches!(unwrapped, Ty::Char) {
+        return Some((BinderDomain::Char, conjuncts.to_vec()));
+    }
+    if let Ty::BitVec(w) = unwrapped
+        && *w <= 20
+    {
+        return Some((BinderDomain::BitVec(*w), conjuncts.to_vec()));
+    }
     if let Ty::Datatype { id, .. } = unwrapped
         && let Some(dt) = cp.datatypes.get(id)
-        && !dt.is_codatatype
         && !dt.ctors.is_empty()
         && dt
             .ctors
             .iter()
-            .all(|c| !c.is_ghost && c.params.iter().all(|p| p.is_ghost))
+            .all(|c| c.is_ghost || c.params.iter().all(|p| p.is_ghost))
     {
         return Some((BinderDomain::NullaryDatatype(*id), conjuncts.to_vec()));
     }
@@ -786,16 +835,40 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
         }
         let lo = find_bound(&edges, var_id, unbound, true);
         let hi = find_bound(&edges, var_id, unbound, false);
-        if let (Some((lo_e, lo_strict)), Some((hi_e, hi_strict))) = (lo, hi) {
-            return Some((
-                BinderDomain::IntRange {
-                    lo: lo_e,
-                    lo_inc: !lo_strict,
-                    hi: hi_e,
-                    hi_inc: !hi_strict,
-                },
-                conjuncts.to_vec(),
-            ));
+        match (lo, hi) {
+            (Some((lo_e, lo_strict)), Some((hi_e, hi_strict))) => {
+                return Some((
+                    BinderDomain::IntRange {
+                        lo: lo_e,
+                        lo_inc: !lo_strict,
+                        hi: hi_e,
+                        hi_inc: !hi_strict,
+                    },
+                    conjuncts.to_vec(),
+                ));
+            }
+            (Some((lo_e, lo_strict)), None) if allow_unbounded => {
+                return Some((
+                    BinderDomain::IntFrom {
+                        lo: lo_e,
+                        lo_inc: !lo_strict,
+                    },
+                    conjuncts.to_vec(),
+                ));
+            }
+            (None, Some((hi_e, hi_strict))) if allow_unbounded => {
+                return Some((
+                    BinderDomain::IntUpTo {
+                        hi: hi_e,
+                        hi_inc: !hi_strict,
+                    },
+                    conjuncts.to_vec(),
+                ));
+            }
+            (None, None) if allow_unbounded => {
+                return Some((BinderDomain::IntUnbounded, conjuncts.to_vec()));
+            }
+            _ => {}
         }
     }
     None
@@ -964,6 +1037,37 @@ pub fn quantifier_domain_parts<'a>(
             (c, Some(body))
         },
     )
+}
+
+/// Returns `Some(coll)` when `forall x :: !(x in coll)` or `forall x :: x !in coll`
+/// reduces directly to testing emptiness of `coll`.
+#[must_use]
+pub fn empty_collection_quantifier<'a>(
+    kind: QuantKind,
+    binders: &[VarDeclHir],
+    range: Option<&'a TypedExpr>,
+    body: &'a TypedExpr,
+) -> Option<&'a TypedExpr> {
+    if kind != QuantKind::Forall || range.is_some() || binders.len() != 1 {
+        return None;
+    }
+    let bid = binders[0].id;
+    let (mem, expected_op) = match &body.kind {
+        TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr,
+        } => (&expr.kind, BinOp::In),
+        other => (other, BinOp::NotIn),
+    };
+    if let TypedExprKind::Binary { op, left, right } = mem
+        && *op == expected_op
+        && matches!(&left.kind, TypedExprKind::Local(id, _) if *id == bid)
+        && !expr_mentions_any_local(right, &HashSet::from([bid]))
+    {
+        Some(right.as_ref())
+    } else {
+        None
+    }
 }
 
 fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
@@ -1826,6 +1930,198 @@ fn expr_is_runtime_constraint(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> boo
     }
 }
 
+fn subst_ty_params(ty: &Ty, map: &HashMap<u32, Ty>) -> Ty {
+    if map.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Ty::TypeParam { id, .. } => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Ghost(i) => Ty::Ghost(Box::new(subst_ty_params(i, map))),
+        Ty::Seq(i) => Ty::Seq(Box::new(subst_ty_params(i, map))),
+        Ty::Set(i) => Ty::Set(Box::new(subst_ty_params(i, map))),
+        Ty::ISet(i) => Ty::ISet(Box::new(subst_ty_params(i, map))),
+        Ty::MultiSet(i) => Ty::MultiSet(Box::new(subst_ty_params(i, map))),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(subst_ty_params(k, map)),
+            Box::new(subst_ty_params(v, map)),
+        ),
+        Ty::IMap(k, v) => Ty::IMap(
+            Box::new(subst_ty_params(k, map)),
+            Box::new(subst_ty_params(v, map)),
+        ),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty_params(t, map)).collect()),
+        Ty::Array {
+            dims,
+            elem,
+            nullable,
+        } => Ty::Array {
+            dims: *dims,
+            elem: Box::new(subst_ty_params(elem, map)),
+            nullable: *nullable,
+        },
+        Ty::Datatype { id, name, args } => Ty::Datatype {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ty_params(a, map)).collect(),
+        },
+        Ty::Class {
+            id,
+            name,
+            args,
+            nullable,
+        } => Ty::Class {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ty_params(a, map)).collect(),
+            nullable: *nullable,
+        },
+        Ty::Trait {
+            id,
+            name,
+            args,
+            nullable,
+        } => Ty::Trait {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ty_params(a, map)).collect(),
+            nullable: *nullable,
+        },
+        Ty::Subset {
+            id,
+            name,
+            args,
+            base,
+        } => Ty::Subset {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ty_params(a, map)).collect(),
+            base: Box::new(subst_ty_params(base, map)),
+        },
+        Ty::Newtype { id, name, base } => Ty::Newtype {
+            id: *id,
+            name: name.clone(),
+            base: Box::new(subst_ty_params(base, map)),
+        },
+        Ty::Arrow { kind, params, ret } => Ty::Arrow {
+            kind: *kind,
+            params: params.iter().map(|p| subst_ty_params(p, map)).collect(),
+            ret: Box::new(subst_ty_params(ret, map)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn subst_expr_member_ty_params(expr: &TypedExpr, map: &HashMap<u32, Ty>) -> TypedExprKind {
+    let rec = |e: &TypedExpr| subst_expr_ty_params(e, map);
+    match &expr.kind {
+        TypedExprKind::Index { receiver, indices } => TypedExprKind::Index {
+            receiver: Box::new(rec(receiver)),
+            indices: indices.iter().map(rec).collect(),
+        },
+        TypedExprKind::Cardinality(i) => TypedExprKind::Cardinality(Box::new(rec(i))),
+        TypedExprKind::RealFloor(i) => TypedExprKind::RealFloor(Box::new(rec(i))),
+        TypedExprKind::FieldRead {
+            receiver,
+            owner,
+            field,
+        } => TypedExprKind::FieldRead {
+            receiver: Box::new(rec(receiver)),
+            owner: *owner,
+            field: field.clone(),
+        },
+        TypedExprKind::TupleIndex { receiver, index } => TypedExprKind::TupleIndex {
+            receiver: Box::new(rec(receiver)),
+            index: *index,
+        },
+        TypedExprKind::DatatypeDiscriminator {
+            receiver,
+            datatype,
+            ctor_idx,
+        } => TypedExprKind::DatatypeDiscriminator {
+            receiver: Box::new(rec(receiver)),
+            datatype: *datatype,
+            ctor_idx: *ctor_idx,
+        },
+        TypedExprKind::DatatypeDestructor {
+            receiver,
+            datatype,
+            field_name,
+        } => TypedExprKind::DatatypeDestructor {
+            receiver: Box::new(rec(receiver)),
+            datatype: *datatype,
+            field_name: field_name.clone(),
+        },
+        TypedExprKind::ConstRef(id, name, receiver) => TypedExprKind::ConstRef(
+            *id,
+            name.clone(),
+            receiver.as_deref().map(|r| Box::new(rec(r))),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn subst_expr_ty_params(expr: &TypedExpr, map: &HashMap<u32, Ty>) -> TypedExpr {
+    if map.is_empty() {
+        return expr.clone();
+    }
+    let rec = |e: &TypedExpr| subst_expr_ty_params(e, map);
+    let kind = match &expr.kind {
+        TypedExprKind::Unary { op, expr: i } => TypedExprKind::Unary {
+            op: *op,
+            expr: Box::new(rec(i)),
+        },
+        TypedExprKind::Binary { op, left, right } => TypedExprKind::Binary {
+            op: *op,
+            left: Box::new(rec(left)),
+            right: Box::new(rec(right)),
+        },
+        TypedExprKind::ChainedRel { first, ops } => TypedExprKind::ChainedRel {
+            first: Box::new(rec(first)),
+            ops: ops.iter().map(|(op, r)| (*op, rec(r))).collect(),
+        },
+        TypedExprKind::Cast { expr: i, to } => TypedExprKind::Cast {
+            expr: Box::new(rec(i)),
+            to: subst_ty_params(to, map),
+        },
+        TypedExprKind::IsType { expr: i, target } => TypedExprKind::IsType {
+            expr: Box::new(rec(i)),
+            target: subst_ty_params(target, map),
+        },
+        TypedExprKind::FunctionCall {
+            func,
+            type_args,
+            receiver,
+            args,
+            prefix_k,
+        } => TypedExprKind::FunctionCall {
+            func: *func,
+            type_args: type_args.iter().map(|t| subst_ty_params(t, map)).collect(),
+            receiver: receiver.as_deref().map(|r| Box::new(rec(r))),
+            args: args.iter().map(rec).collect(),
+            prefix_k: prefix_k.as_deref().map(|e| Box::new(rec(e))),
+        },
+        TypedExprKind::Apply { callee, args } => TypedExprKind::Apply {
+            callee: Box::new(rec(callee)),
+            args: args.iter().map(rec).collect(),
+        },
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => TypedExprKind::If {
+            cond: Box::new(rec(cond)),
+            then_branch: Box::new(rec(then_branch)),
+            else_branch: Box::new(rec(else_branch)),
+        },
+        _ => subst_expr_member_ty_params(expr, map),
+    };
+    TypedExpr {
+        kind,
+        ty: subst_ty_params(&expr.ty, map),
+        span: expr.span,
+    }
+}
+
 /// Extracts compiled refinement constraints for a binder's newtype or subset type.
 #[must_use]
 pub fn binder_type_constraints(
@@ -1834,23 +2130,72 @@ pub fn binder_type_constraints(
     bname: &str,
     bty: &Ty,
 ) -> Vec<TypedExpr> {
-    let pair = match bty {
-        Ty::Newtype { id, .. } => cp
-            .newtypes
-            .get(id)
-            .and_then(|nt| nt.binder.as_ref().zip(nt.constraint.as_ref())),
-        Ty::Subset { id, .. } => cp.subsets.get(id).map(|sub| (&sub.binder, &sub.constraint)),
-        _ => None,
-    };
-    let Some((bv, constraint)) = pair else {
-        return Vec::new();
-    };
-    let mut conjs = Vec::new();
-    collect_conjuncts(constraint, &mut conjs);
-    conjs
-        .into_iter()
-        .filter(|c| !matches!(c.kind, TypedExprKind::BoolLit(true)))
-        .filter(|c| expr_is_runtime_constraint(cp, c))
-        .map(|c| subst_expr_local(c, bv.id, bid, bname))
-        .collect()
+    let mut out = Vec::new();
+    let mut cur: Option<Ty> = Some(bty.clone());
+    let mut depth = 0_usize;
+    while let Some(ty) = cur
+        && depth < 16
+    {
+        depth += 1;
+        match &ty {
+            Ty::Newtype { id, base, .. } => {
+                if let Some(nt) = cp.newtypes.get(id).copied()
+                    && let Some((bv, constraint)) = nt.binder.as_ref().zip(nt.constraint.as_ref())
+                {
+                    let mut conjs = Vec::new();
+                    collect_conjuncts(constraint, &mut conjs);
+                    for c in conjs {
+                        if !matches!(c.kind, TypedExprKind::BoolLit(true))
+                            && expr_is_runtime_constraint(cp, c)
+                        {
+                            out.push(subst_expr_local(c, bv.id, bid, bname));
+                        }
+                    }
+                }
+                cur = Some(base.as_ref().clone());
+            }
+            Ty::Subset { id, args, base, .. } => {
+                let mut tp_map = HashMap::new();
+                if let Some(sub) = cp.subsets.get(id).copied() {
+                    for (tp, arg) in sub.type_params.iter().zip(args.iter()) {
+                        tp_map.insert(tp.id, arg.clone());
+                    }
+                    let mut conjs = Vec::new();
+                    collect_conjuncts(&sub.constraint, &mut conjs);
+                    for c in conjs {
+                        if !matches!(c.kind, TypedExprKind::BoolLit(true))
+                            && expr_is_runtime_constraint(cp, c)
+                        {
+                            let s1 = subst_expr_local(c, sub.binder.id, bid, bname);
+                            out.push(subst_expr_ty_params(&s1, &tp_map));
+                        }
+                    }
+                }
+                cur = Some(subst_ty_params(base.as_ref(), &tp_map));
+            }
+            Ty::Nat | Ty::Ordinal => {
+                let sp = bayleaf_core::Span::dummy();
+                out.push(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: BinOp::Le,
+                        left: Box::new(TypedExpr {
+                            kind: TypedExprKind::IntLit("0".to_owned()),
+                            ty: Ty::Int,
+                            span: sp,
+                        }),
+                        right: Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(bid, bname.to_owned()),
+                            ty: ty.clone(),
+                            span: sp,
+                        }),
+                    },
+                    ty: Ty::Bool,
+                    span: sp,
+                });
+                cur = None;
+            }
+            _ => cur = None,
+        }
+    }
+    out
 }

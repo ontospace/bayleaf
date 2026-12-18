@@ -692,6 +692,8 @@ pub enum BinOp {
     Disjoint,
     ShiftLeft,
     ShiftRight,
+    BvRotateLeft,
+    BvRotateRight,
     Add,
     Sub,
     Mul,

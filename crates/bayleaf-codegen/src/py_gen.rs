@@ -1599,6 +1599,9 @@ fn py_binary_parts(
         BinOp::Mod => Ok(format!("_dafny_mod({ls}, {rs})")),
         BinOp::ShiftLeft => Ok(format!("(({ls}) << ({rs}))")),
         BinOp::ShiftRight => Ok(format!("(({ls}) >> ({rs}))")),
+        BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            Err("bitvector rotate is not supported in executable Python codegen".to_owned())
+        }
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),

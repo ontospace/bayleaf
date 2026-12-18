@@ -11,11 +11,9 @@ readme.workspace = true
 description = "Target-neutral DAST lowering and multi-target code generation (rs, js, py, go, cs, java) for bayleaf."
 
 [dependencies]
+bayleaf-core.workspace = true
 bayleaf-resolve.workspace = true
 bayleaf-syntax.workspace = true
-
-[dev-dependencies]
-bayleaf-core.workspace = true
 
 [lints]
 workspace = true

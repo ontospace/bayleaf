@@ -744,7 +744,7 @@ fn unsupported_constructs_return_explicit_errors() {
         "method Main() { var b := forall x: int | 0 <= x < 3 :: x >= 0; print b; }";
     let set_comp_src = "method Main() { var s := set x: int | 0 <= x < 3; print |s|; }";
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
-    for src in [quantifier_src, set_comp_src] {
+    for src in [quantifier_src, set_comp_src, assign_st_src] {
         for target in [Target::Rs, Target::Js] {
             assert!(
                 compile_src(src, target).is_ok(),
@@ -757,12 +757,6 @@ fn unsupported_constructs_return_explicit_errors() {
                 "expected Err for {target:?} on:\n{src}"
             );
         }
-    }
-    for target in all_targets() {
-        assert!(
-            compile_src(assign_st_src, target).is_err(),
-            "expected Err for {target:?} on:\n{assign_st_src}"
-        );
     }
 }
 
