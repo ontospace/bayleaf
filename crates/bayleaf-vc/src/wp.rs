@@ -12,6 +12,33 @@ pub struct VcPlan {
     pub time_limit: Option<u64>,
 }
 
+fn expr_contains_quant(e: &BoogieExpr) -> bool {
+    match e {
+        BoogieExpr::Quant { .. } => true,
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(..)
+        | BoogieExpr::Var(_) => false,
+        BoogieExpr::BvZeroExtend(_, inner)
+        | BoogieExpr::BvExtract(_, _, inner)
+        | BoogieExpr::BvToInt(inner)
+        | BoogieExpr::IntToBv(_, inner)
+        | BoogieExpr::Unary(_, inner)
+        | BoogieExpr::ConstArray(_, inner) => expr_contains_quant(inner),
+        BoogieExpr::Binary(_, lhs, rhs) | BoogieExpr::Select(lhs, rhs) => {
+            expr_contains_quant(lhs) || expr_contains_quant(rhs)
+        }
+        BoogieExpr::Ite(a, b, c) | BoogieExpr::Store(a, b, c) => {
+            expr_contains_quant(a) || expr_contains_quant(b) || expr_contains_quant(c)
+        }
+        BoogieExpr::App(_, args) => args.iter().any(expr_contains_quant),
+        BoogieExpr::Let(bindings, body) => {
+            bindings.iter().any(|(_, v)| expr_contains_quant(v)) || expr_contains_quant(body)
+        }
+    }
+}
+
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPlan> {
@@ -71,13 +98,15 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                         BoogieExpr::and(BoogieExpr::var(&cur_reach), BoogieExpr::not(e.clone())),
                     ));
                     assertions.push((meta.clone(), fail_flag));
-                    let next_r = format!("step_{step_counter}");
-                    step_counter += 1;
-                    bool_defs.push((
-                        next_r.clone(),
-                        BoogieExpr::and(BoogieExpr::var(&cur_reach), e.clone()),
-                    ));
-                    cur_reach = next_r;
+                    if !(meta.kind == "well-formedness" && expr_contains_quant(e)) {
+                        let next_r = format!("step_{step_counter}");
+                        step_counter += 1;
+                        bool_defs.push((
+                            next_r.clone(),
+                            BoogieExpr::and(BoogieExpr::var(&cur_reach), e.clone()),
+                        ));
+                        cur_reach = next_r;
+                    }
                 }
             }
         }

@@ -3061,7 +3061,7 @@ fn check_stmt_sem(
                 }
             }
         }
-        TypedStmtKind::Assume { expr, .. } => {
+        TypedStmtKind::Assume { expr, .. } | TypedStmtKind::AssumeWf { expr } => {
             let g_sc = SemCtx {
                 in_ghost: true,
                 in_ghost_block: true,
@@ -3365,6 +3365,7 @@ fn stmt_is_ghost_only_with_locals(
     match &stmt.kind {
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Reveal { .. }

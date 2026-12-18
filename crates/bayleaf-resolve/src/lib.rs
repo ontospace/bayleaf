@@ -662,7 +662,9 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
                 finalize_assign_lhs_types(unifier, o);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => {
             finalize_expr_types(unifier, e);
         }
         TypedStmtKind::If {

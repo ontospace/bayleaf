@@ -4795,4 +4795,291 @@ lemma Ping(j: nat, n: nat)
             "calc <== assumes premise WF like upstream Dafny so Dijkstra Ping verifies cleanly",
         );
     }
+
+    #[test]
+    fn wave2o_codatatype_wrapped_dt_and_subset_type_tag() {
+        assert_verify_ok(
+            &[],
+            r"
+codatatype Stream<T> = Nil | Cons(head: T, tail: Stream<T>)
+datatype Tree = Node(children: Stream<Tree>)
+ghost function SkinnyTree(): Tree {
+  Node(Cons(SkinnyTree(), Nil))
+}
+greatest predicate NeverEnds<S>(s: Stream<S>) {
+  match s case Nil => false case Cons(_, tail) => NeverEnds(tail)
+}
+ghost function MakeNatStream(n: nat): Stream<nat> {
+  Cons(n, MakeNatStream(n + 1))
+}
+ghost function NatHeadIntTail(n: nat, tail: Stream<int>): Stream<int> {
+  Cons(n, tail)
+}
+greatest lemma CheckCoHelper(n: nat)
+  ensures NeverEnds(MakeNatStream(n))
+{
+  CheckCoHelper(n + 1);
+}
+lemma CheckCoAndSubset(n: nat)
+  ensures NeverEnds(MakeNatStream(n))
+{
+  CheckCoHelper(n);
+}
+lemma CalcEqAssumeWf(s: seq<int>, n: int)
+  requires 0 <= n < |s|
+{
+  calc {
+    s[n] == s[n];
+    true;
+  }
+}
+",
+            "datatype wrapping codatatype ctor allows corecursive SkinnyTree and subset type tags match base type",
+        );
+    }
+
+    #[test]
+    fn wave2o_induction3_forall_and_lambda_subset_canon() {
+        assert_verify_ok(
+            &["--induction=3"],
+            r"
+datatype List<A> = Nil | Cons(head: A, tail: List<A>)
+ghost function F32(b: int, a: int): int { 3 * b + 2 * a }
+function FoldL<A, B>(f: (B, A) -> B, b: B, xs: List<A>): B {
+  match xs case Nil => b case Cons(h, t) => FoldL(f, f(b, h), t)
+}
+lemma FoldLAssertForall(xs: List<int>) {
+  assert forall ys: List<int>, b: int :: b % 2 == 0 ==> FoldL(F32, b, ys) % 2 == 0;
+}
+lemma FoldLEnsuresForall()
+  ensures forall ys: List<int>, b: int :: b % 2 == 0 ==> FoldL(F32, b, ys) % 2 == 0
+{
+}
+lemma FoldLLambdaSubsetCanon(xs: List<int>)
+{
+  var incInt: (int, int) -> int := (b, _) => b + 1;
+  var incNat: (nat, int) -> nat := (b, _) => b + 1;
+  assert forall ys: List<int>, b: nat :: FoldL(incInt, b, ys) == FoldL(incNat, b, ys) by {
+  }
+}
+",
+            "--induction=3 quantifies non-inductive accumulators in assert/ensures forall and erases subset types in lambda canon",
+        );
+    }
+
+    #[test]
+    fn wave2o_field_read_trigger_and_set_lex_decreases() {
+        assert_verify_ok(
+            &[],
+            r"
+class Node {
+  var visited: nat
+  var children: seq<Node?>
+}
+method WalkSet(S: set<Node>, root: Node)
+  requires root in S
+  requires forall n :: n in S ==> n.visited <= |n.children|
+  modifies S
+{
+  var rem := S;
+  while rem != {}
+    invariant rem <= S
+    invariant forall n :: n in S ==> n.visited <= |n.children|
+    decreases rem, 0
+  {
+    var x :| x in rem;
+    rem := rem - {x};
+  }
+}
+",
+            "FieldRead triggers instantiate class field quantifiers and set eq_expr works in lex decreases",
+        );
+    }
+
+    #[test]
+    fn wave2o_multistage_skeleton_refinement() {
+        assert_verify_ok(
+            &[],
+            r"
+abstract module M0 {
+  method CountDown(n: int) returns (r: int)
+    requires n >= 0
+    ensures r == 0
+    decreases *
+  {
+    var x := n;
+    while x > 0
+      invariant x >= 0
+      decreases *
+    {
+      if x > 1 {
+        x := x - 1;
+      } else {
+        x := x - 1;
+      }
+      assume x >= 0;
+    }
+    assume x == 0;
+    r := x;
+  }
+}
+
+abstract module M1 refines M0 {
+  method CountDown...
+  {
+    ...;
+    while ...
+    {
+      if ... {
+      } else {
+      }
+      assert ...;
+    }
+    assume ...;
+    ...;
+  }
+}
+
+module M2 refines M1 {
+  method CountDown...
+    decreases true
+  {
+    ...;
+    while ...
+      decreases x
+    {
+      if ... {
+      } else {
+      }
+      assert ...;
+    }
+    assert ...;
+    ...;
+  }
+}
+",
+            "multi-stage skeleton refinement preserves empty if-else branches, assume/assert refinement, and concrete decreases over decreases *",
+        );
+    }
+
+    #[test]
+    fn wave2o_zero_arg_arrow_function_call() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost function ConstZero(): int -> int { n => 0 }
+
+ghost function ApplyFn(f: int -> int, x: int): int { f(x) }
+
+lemma TestConstZero()
+  ensures ConstZero()(42) == 0
+  ensures ApplyFn(ConstZero(), 5) == 0
+{
+}
+",
+            "zero-arg arrow-returning function call emits direct call rather than first-class function handle",
+        );
+    }
+
+    #[test]
+    fn wave2o_refined_class_field_shared_with_parent_predicate() {
+        assert_verify_ok(
+            &[],
+            r"
+abstract module M0 {
+  class Node {
+    var x: int
+  }
+
+  ghost predicate Pos(n: Node)
+    reads n
+  {
+    n.x > 0
+  }
+}
+
+module M1 refines M0 {
+  class Node ... {
+    ghost var tag: int
+  }
+
+  method Check(n: Node)
+    modifies n
+  {
+    n.x := 1;
+    assert Pos(n);
+  }
+}
+",
+            "refined class shares inherited field Boogie name with parent module predicate",
+        );
+    }
+
+    #[test]
+    fn wave2o_member_fn_self_postcondition_soundness() {
+        assert_verify_err(
+            &[],
+            r"
+class C {
+  ghost predicate Q(x: int)
+    ensures Q(x) ==> x < 60
+  {
+    true
+  }
+}
+",
+            "member predicate postcondition referencing implicit `this` must not prove itself circularly",
+        );
+    }
+
+    #[test]
+    fn wave2o_distinct_subset_type_tags() {
+        assert_verify_err(
+            &[],
+            r"
+ghost function f<X(0)>(): X
+{
+  var x: X :| true;
+  x
+}
+type low_int = t | 0 <= t < 256
+type high_int = t | 1000 <= t < 2000 witness 1000
+method TestDistinct()
+{
+  var x: int := f();
+  var y: low_int := f<low_int>();
+  assert x == y;
+}
+",
+            "distinct subset type arguments keep distinct Boogie type tags",
+        );
+    }
+
+    #[test]
+    fn wave2o_seq_index_no_matching_loop_field_trigger() {
+        assert_verify_ok(
+            &[],
+            r"
+class Node {
+  var children: seq<Node>
+  var childrenVisited: int
+}
+
+method CheckStack(s: seq<Node>)
+  modifies set n | n in s
+  requires forall k :: 0 <= k < |s| ==> 0 <= s[k].childrenVisited < |s[k].children|
+  requires forall k {:matchinglooprewrite false} :: 0 < k < |s| ==>
+    s[k].children[s[k].childrenVisited] == s[k - 1]
+{
+  if |s| > 1 {
+    assert s[1].children[s[1].childrenVisited] == s[0];
+    assume forall k {:matchinglooprewrite false} :: 0 <= k < |s| - 1 ==>
+      old(s[k].children)[s[k].childrenVisited] == s[k + 1];
+    assert old(s[0].children)[s[0].childrenVisited] == s[1];
+  }
+}
+",
+            "quantifier with {:matchinglooprewrite false} avoids Seq#Index matching loop via field trigger",
+        );
+    }
 }

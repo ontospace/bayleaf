@@ -1503,9 +1503,7 @@ fn apply_refinement(
                 {
                     merge_skeleton_block(child_blk, orig_blk);
                 }
-                let mut merged_specs = orig.specs.clone();
-                merged_specs.extend(pm.decl.specs.clone());
-                pm.decl.specs = merged_specs;
+                pm.decl.specs = merge_refined_specs(&orig.specs, &pm.decl.specs);
             }
         }
     }
@@ -2316,6 +2314,31 @@ fn clone_inherited_module_methods(
     }
 }
 
+fn merge_refined_specs(
+    parent_specs: &[bayleaf_syntax::SpecClause],
+    child_specs: &[bayleaf_syntax::SpecClause],
+) -> Vec<bayleaf_syntax::SpecClause> {
+    let child_has_decreases = child_specs
+        .iter()
+        .any(|s| matches!(s, bayleaf_syntax::SpecClause::Decreases { .. }));
+    let mut merged: Vec<bayleaf_syntax::SpecClause> = parent_specs
+        .iter()
+        .filter(|s| {
+            !(child_has_decreases
+                && matches!(
+                    s,
+                    bayleaf_syntax::SpecClause::Decreases { items, .. }
+                        if items
+                            .iter()
+                            .any(|item| matches!(item, bayleaf_syntax::DecreasesItem::Star(_)))
+                ))
+        })
+        .cloned()
+        .collect();
+    merged.extend(child_specs.iter().cloned());
+    merged
+}
+
 fn is_assert_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
     matches!(
         stmt,
@@ -2326,19 +2349,32 @@ fn is_assert_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
     )
 }
 
+fn is_assume_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
+    matches!(
+        stmt,
+        bayleaf_syntax::Stmt::Assume {
+            expr: bayleaf_syntax::Expr::Wildcard(_),
+            ..
+        }
+    )
+}
+
 fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
-    if is_assert_skeleton(stmt) {
+    if is_assert_skeleton(stmt) || is_assume_skeleton(stmt) {
         return true;
     }
     match stmt {
         bayleaf_syntax::Stmt::Skeleton(_) | bayleaf_syntax::Stmt::New(_) => true,
         bayleaf_syntax::Stmt::Block(b) => block_has_skeleton(b),
         bayleaf_syntax::Stmt::If {
+            cond,
             then_branch,
             else_branch,
             ..
         } => {
-            block_has_skeleton(then_branch) || else_branch.as_deref().is_some_and(stmt_has_skeleton)
+            matches!(cond, Some(bayleaf_syntax::Expr::Wildcard(_)))
+                || block_has_skeleton(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_has_skeleton)
         }
         bayleaf_syntax::Stmt::IfCase { cases, .. } => cases
             .iter()
@@ -2373,7 +2409,7 @@ fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax
                 ..
             },
         ) => {
-            if cc.is_none() {
+            if cc.is_none() || matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
                 cc.clone_from(pc);
             }
             merge_skeleton_block(ct, pt);
@@ -2397,12 +2433,10 @@ fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax
                 ..
             },
         ) => {
-            if cc.is_none() {
+            if cc.is_none() || matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
                 cc.clone_from(pc);
             }
-            let mut merged_specs = ps.clone();
-            merged_specs.extend(cs.clone());
-            *cs = merged_specs;
+            *cs = merge_refined_specs(ps, cs);
             if let (Some(cb_blk), Some(pb_blk)) = (cb.as_mut(), pb.as_ref()) {
                 merge_skeleton_block(cb_blk, pb_blk);
             } else if cb.is_none() {
@@ -2507,6 +2541,21 @@ fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_
     child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts);
 }
 
+fn copy_parent_stmts_until(
+    parent_stmts: &[bayleaf_syntax::Stmt],
+    p_idx: &mut usize,
+    end: usize,
+    out: &mut Vec<bayleaf_syntax::Stmt>,
+) {
+    while *p_idx < end {
+        let ps = &parent_stmts[*p_idx];
+        if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
+            out.push(ps.clone());
+        }
+        *p_idx += 1;
+    }
+}
+
 fn merge_skeleton_stmts(
     child_stmts: &[bayleaf_syntax::Stmt],
     parent_stmts: &[bayleaf_syntax::Stmt],
@@ -2522,6 +2571,14 @@ fn merge_skeleton_stmts(
             });
             let stop_at = next_non_skel.and_then(|next| {
                 if is_assert_skeleton(next) {
+                    (p_idx..p_len).find(|&j| {
+                        matches!(
+                            parent_stmts[j],
+                            bayleaf_syntax::Stmt::Assume { .. }
+                                | bayleaf_syntax::Stmt::Assert { .. }
+                        )
+                    })
+                } else if is_assume_skeleton(next) {
                     (p_idx..p_len)
                         .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
                 } else if stmt_has_skeleton(next) {
@@ -2530,14 +2587,7 @@ fn merge_skeleton_stmts(
                     None
                 }
             });
-            let end = stop_at.unwrap_or(p_len);
-            while p_idx < end {
-                let ps = &parent_stmts[p_idx];
-                if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
-                    out.push(ps.clone());
-                }
-                p_idx += 1;
-            }
+            copy_parent_stmts_until(parent_stmts, &mut p_idx, stop_at.unwrap_or(p_len), &mut out);
             continue;
         }
         if let bayleaf_syntax::Stmt::Assert {
@@ -2548,22 +2598,47 @@ fn merge_skeleton_stmts(
             span,
         } = &stmt
         {
-            if let Some(pos) = (p_idx..p_len)
-                .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
-            {
-                while p_idx < pos {
-                    let ps = &parent_stmts[p_idx];
-                    if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
-                        out.push(ps.clone());
-                    }
-                    p_idx += 1;
-                }
-                if let bayleaf_syntax::Stmt::Assume { expr: p_expr, .. } = &parent_stmts[pos] {
+            if let Some(pos) = (p_idx..p_len).find(|&j| {
+                matches!(
+                    parent_stmts[j],
+                    bayleaf_syntax::Stmt::Assume { .. } | bayleaf_syntax::Stmt::Assert { .. }
+                )
+            }) {
+                copy_parent_stmts_until(parent_stmts, &mut p_idx, pos, &mut out);
+                let p_expr = match &parent_stmts[pos] {
+                    bayleaf_syntax::Stmt::Assume { expr: p_expr, .. }
+                    | bayleaf_syntax::Stmt::Assert { expr: p_expr, .. } => Some(p_expr),
+                    _ => None,
+                };
+                if let Some(p_expr) = p_expr {
                     out.push(bayleaf_syntax::Stmt::Assert {
                         attrs: attrs.clone(),
                         label: label.clone(),
                         expr: p_expr.clone(),
                         by_block: by_block.clone(),
+                        span: *span,
+                    });
+                    p_idx = pos + 1;
+                    continue;
+                }
+            }
+            out.push(stmt);
+            continue;
+        }
+        if let bayleaf_syntax::Stmt::Assume {
+            attrs,
+            expr: bayleaf_syntax::Expr::Wildcard(_),
+            span,
+        } = &stmt
+        {
+            if let Some(pos) = (p_idx..p_len)
+                .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
+            {
+                copy_parent_stmts_until(parent_stmts, &mut p_idx, pos, &mut out);
+                if let bayleaf_syntax::Stmt::Assume { expr: p_expr, .. } = &parent_stmts[pos] {
+                    out.push(bayleaf_syntax::Stmt::Assume {
+                        attrs: attrs.clone(),
+                        expr: p_expr.clone(),
                         span: *span,
                     });
                     p_idx = pos + 1;
@@ -2581,6 +2656,7 @@ fn merge_skeleton_stmts(
         }
         out.push(stmt);
     }
+    copy_parent_stmts_until(parent_stmts, &mut p_idx, p_len, &mut out);
     out
 }
 
@@ -6512,7 +6588,9 @@ fn collect_method_calls_and_funcs(
                 collect_func_calls(a, funcs);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => {
             collect_func_calls(e, funcs);
         }
         TypedStmtKind::If {

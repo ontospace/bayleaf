@@ -988,7 +988,11 @@ pub fn build_lex_decreases(
         let o_ty = old_tys.get(idx).unwrap_or(&Ty::Int);
         let lt = lower_decreases_pair_typed(ctx, &new_decs[idx], n_ty, &old_decs[idx], o_ty);
         let eq = if ctx.sort_of_ty(n_ty) == ctx.sort_of_ty(o_ty) {
-            BoogieExpr::eq(new_decs[idx].clone(), old_decs[idx].clone())
+            ctx.eq_expr(
+                new_decs[idx].clone(),
+                old_decs[idx].clone(),
+                n_ty.unwrap_subset_base(),
+            )
         } else {
             BoogieExpr::BoolLit(false)
         };
@@ -1268,7 +1272,13 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         for ens in &f.ensures {
             ctx.in_ghost_wf = true;
             let mut replaced = ens.expr.clone();
-            replace_exact_self_calls(&mut replaced, f.id, &expected_param_ids, self_var_id);
+            replace_exact_self_calls(
+                &mut replaced,
+                f.id,
+                &expected_param_ids,
+                f.this_param.is_some(),
+                self_var_id,
+            );
             let mut e_obs = Vec::new();
             wf_expr(ctx, &replaced, &ens_env, ls_lz.as_ref(), &mut e_obs);
             emit_wf_cmds(ctx, e_obs, &mut body);
@@ -1557,6 +1567,7 @@ fn replace_exact_self_calls(
     expr: &mut TypedExpr,
     fn_id: bayleaf_resolve::DefId,
     param_ids: &[LocalId],
+    has_this_param: bool,
     rep_id: LocalId,
 ) {
     match &mut expr.kind {
@@ -1569,18 +1580,28 @@ fn replace_exact_self_calls(
             let all_args: Vec<&TypedExpr> =
                 receiver.as_deref().into_iter().chain(args.iter()).collect();
             if all_args.len() == param_ids.len()
-                && all_args.iter().zip(param_ids.iter()).all(|(a, pid)| {
-                    matches!(&a.kind, bayleaf_resolve::TypedExprKind::Local(id, _) if *id == *pid)
-                })
+                && all_args
+                    .iter()
+                    .zip(param_ids.iter())
+                    .enumerate()
+                    .all(|(idx, (a, pid))| {
+                        (idx == 0
+                            && has_this_param
+                            && matches!(&a.kind, bayleaf_resolve::TypedExprKind::This))
+                            || matches!(
+                                &a.kind,
+                                bayleaf_resolve::TypedExprKind::Local(id, _) if *id == *pid
+                            )
+                    })
             {
                 expr.kind = bayleaf_resolve::TypedExprKind::Local(rep_id, "$res".to_owned());
                 return;
             }
             if let Some(r) = receiver {
-                replace_exact_self_calls(r, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(r, fn_id, param_ids, has_this_param, rep_id);
             }
             for a in args {
-                replace_exact_self_calls(a, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(a, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::Unary { expr: e, .. }
@@ -1596,16 +1617,16 @@ fn replace_exact_self_calls(
         | bayleaf_resolve::TypedExprKind::Old { expr: e, .. }
         | bayleaf_resolve::TypedExprKind::Fresh { expr: e, .. }
         | bayleaf_resolve::TypedExprKind::Allocated(e) => {
-            replace_exact_self_calls(e, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(e, fn_id, param_ids, has_this_param, rep_id);
         }
         bayleaf_resolve::TypedExprKind::Binary { left, right, .. } => {
-            replace_exact_self_calls(left, fn_id, param_ids, rep_id);
-            replace_exact_self_calls(right, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(left, fn_id, param_ids, has_this_param, rep_id);
+            replace_exact_self_calls(right, fn_id, param_ids, has_this_param, rep_id);
         }
         bayleaf_resolve::TypedExprKind::Index { receiver, indices } => {
-            replace_exact_self_calls(receiver, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(receiver, fn_id, param_ids, has_this_param, rep_id);
             for i in indices {
-                replace_exact_self_calls(i, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(i, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::Slice {
@@ -1613,36 +1634,36 @@ fn replace_exact_self_calls(
             start,
             end,
         } => {
-            replace_exact_self_calls(receiver, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(receiver, fn_id, param_ids, has_this_param, rep_id);
             if let Some(s) = start {
-                replace_exact_self_calls(s, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(s, fn_id, param_ids, has_this_param, rep_id);
             }
             if let Some(e) = end {
-                replace_exact_self_calls(e, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(e, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
-            replace_exact_self_calls(receiver, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(receiver, fn_id, param_ids, has_this_param, rep_id);
             for (_, v) in updates {
-                replace_exact_self_calls(v, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(v, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::FunctionCall { receiver, args, .. } => {
             if let Some(r) = receiver {
-                replace_exact_self_calls(r, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(r, fn_id, param_ids, has_this_param, rep_id);
             }
             for a in args {
-                replace_exact_self_calls(a, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(a, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::Apply { callee, args }
         | bayleaf_resolve::TypedExprKind::ArrowRequires { callee, args }
         | bayleaf_resolve::TypedExprKind::ArrowReads { callee, args } => {
-            replace_exact_self_calls(callee, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(callee, fn_id, param_ids, has_this_param, rep_id);
             for a in args {
-                replace_exact_self_calls(a, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(a, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::Tuple(xs)
@@ -1651,7 +1672,7 @@ fn replace_exact_self_calls(
         | bayleaf_resolve::TypedExprKind::MultiSetDisplay(xs)
         | bayleaf_resolve::TypedExprKind::DatatypeCtor { args: xs, .. } => {
             for x in xs {
-                replace_exact_self_calls(x, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(x, fn_id, param_ids, has_this_param, rep_id);
             }
         }
         bayleaf_resolve::TypedExprKind::If {
@@ -1659,21 +1680,21 @@ fn replace_exact_self_calls(
             then_branch,
             else_branch,
         } => {
-            replace_exact_self_calls(cond, fn_id, param_ids, rep_id);
-            replace_exact_self_calls(then_branch, fn_id, param_ids, rep_id);
-            replace_exact_self_calls(else_branch, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(cond, fn_id, param_ids, has_this_param, rep_id);
+            replace_exact_self_calls(then_branch, fn_id, param_ids, has_this_param, rep_id);
+            replace_exact_self_calls(else_branch, fn_id, param_ids, has_this_param, rep_id);
         }
         bayleaf_resolve::TypedExprKind::Let { rhs, body, .. } => {
             for r in rhs {
-                replace_exact_self_calls(r, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(r, fn_id, param_ids, has_this_param, rep_id);
             }
-            replace_exact_self_calls(body, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(body, fn_id, param_ids, has_this_param, rep_id);
         }
         bayleaf_resolve::TypedExprKind::Quantifier { range, body, .. } => {
             if let Some(r) = range {
-                replace_exact_self_calls(r, fn_id, param_ids, rep_id);
+                replace_exact_self_calls(r, fn_id, param_ids, has_this_param, rep_id);
             }
-            replace_exact_self_calls(body, fn_id, param_ids, rep_id);
+            replace_exact_self_calls(body, fn_id, param_ids, has_this_param, rep_id);
         }
         _ => {}
     }
@@ -1685,7 +1706,7 @@ struct ProcBuilder<'a, 'b> {
     local_tys: HashMap<LocalId, Ty>,
     env: HashMap<LocalId, BoogieExpr>,
     method: &'a MethodHir,
-    ensures_list: Vec<(Span, BoogieExpr)>,
+    ensures_list: Vec<(Span, BoogieExpr, Option<TypedExpr>)>,
     return_vars: Vec<(String, Ty)>,
     tracked_defass: BTreeMap<LocalId, (String, String)>,
     ctor_defass_fields: BTreeMap<String, String>,
@@ -1733,14 +1754,45 @@ impl ProcBuilder<'_, '_> {
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
         }
-        for (ens_span, cond) in &self.ensures_list {
+        let ensures_items = self.ensures_list.clone();
+        for (ens_span, cond, ind_quant) in ensures_items {
+            if let Some(q_expr) = ind_quant
+                && let bayleaf_resolve::TypedExprKind::Quantifier {
+                    binders,
+                    range,
+                    body,
+                    ..
+                } = &q_expr.kind
+                && let Some(ind_idx) = binders.iter().position(|b| is_quant_inductive_ty(&b.ty))
+            {
+                let ind_fuel = default_fuel();
+                lower_assert_forall_induction(
+                    self,
+                    QuantInductionTarget {
+                        full_expr: &q_expr,
+                        binders,
+                        range: range.as_deref(),
+                        body,
+                        ind_idx,
+                        sp: return_span,
+                        related: Some(ens_span),
+                        msg: "a postcondition could not be proved on this return path",
+                        kind: "postcondition violation",
+                        emit_wf: false,
+                        assume_after: false,
+                        fuel: Some(&ind_fuel),
+                    },
+                    out,
+                );
+                continue;
+            }
             let meta = self.ctx.alloc_assert(
                 return_span,
-                Some(*ens_span),
+                Some(ens_span),
                 "a postcondition could not be proved on this return path",
                 "postcondition violation",
             );
-            out.push(BoogieCmd::Assert(meta, cond.clone()));
+            out.push(BoogieCmd::Assert(meta, cond));
         }
         for (rname, rty) in &self.return_vars {
             if let Some(tc) = self.ctx.type_constraint(&BoogieExpr::var(rname), rty) {
@@ -2517,7 +2569,22 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 ens.expr.clone()
             };
             let lowered = lower_assert_expr(ctx, &eff_ens, &env, fuel.clone());
-            ensures_list.push((ens.span, lowered));
+            let ind_quant = match &eff_ens.kind {
+                bayleaf_resolve::TypedExprKind::Quantifier {
+                    kind: bayleaf_syntax::QuantKind::Forall,
+                    binders,
+                    has_induction,
+                    induction_disabled,
+                    ..
+                } if (*has_induction
+                    || (ctx.induction_mode == Some(3) && !*induction_disabled))
+                    && binders.iter().any(|b| is_quant_inductive_ty(&b.ty)) =>
+                {
+                    Some(eff_ens)
+                }
+                _ => None,
+            };
+            ensures_list.push((ens.span, lowered, ind_quant));
         }
     }
 
@@ -4740,20 +4807,29 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     binders,
                     range,
                     body,
-                    has_induction: true,
+                    has_induction,
+                    induction_disabled,
                     ..
                 } = &expr.kind
+                && (*has_induction || (pb.ctx.induction_mode == Some(3) && !*induction_disabled))
                 && let Some(ind_idx) = binders.iter().position(|b| is_quant_inductive_ty(&b.ty))
             {
                 lower_assert_forall_induction(
                     pb,
-                    expr,
-                    binders,
-                    range.as_deref(),
-                    body,
-                    ind_idx,
-                    sp,
-                    fuel.as_ref(),
+                    QuantInductionTarget {
+                        full_expr: expr,
+                        binders,
+                        range: range.as_deref(),
+                        body,
+                        ind_idx,
+                        sp,
+                        related: None,
+                        msg: "assertion might not hold",
+                        kind: "assertion violation",
+                        emit_wf: true,
+                        assume_after: true,
+                        fuel: fuel.as_ref(),
+                    },
                     out,
                 );
                 pb.ctx.in_ghost_wf = prev_ghost;
@@ -4807,6 +4883,12 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             let le = lower_expr(pb.ctx, expr, &pb.env, eff_fuel);
             pb.ctx.in_ghost_wf = prev_ghost;
             out.push(BoogieCmd::Assume(le));
+        }
+        TypedStmtKind::AssumeWf { expr } => {
+            let prev_ghost = pb.ctx.in_ghost_wf;
+            pb.ctx.in_ghost_wf = true;
+            pb.emit_wf_assumed(expr, out);
+            pb.ctx.in_ghost_wf = prev_ghost;
         }
         TypedStmtKind::Expect { expr, msg } => {
             let empty = HashSet::new();
@@ -5144,19 +5226,45 @@ fn build_multi_assert_forall_ih(
     })
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn lower_assert_forall_induction(
-    pb: &mut ProcBuilder<'_, '_>,
-    full_expr: &TypedExpr,
-    binders: &[bayleaf_resolve::VarDeclHir],
-    range: Option<&TypedExpr>,
-    body: &TypedExpr,
+#[derive(Clone, Copy)]
+struct QuantInductionTarget<'a> {
+    full_expr: &'a TypedExpr,
+    binders: &'a [VarDeclHir],
+    range: Option<&'a TypedExpr>,
+    body: &'a TypedExpr,
     ind_idx: usize,
     sp: Span,
-    fuel: Option<&BoogieExpr>,
+    related: Option<Span>,
+    msg: &'static str,
+    kind: &'static str,
+    emit_wf: bool,
+    assume_after: bool,
+    fuel: Option<&'a BoogieExpr>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_assert_forall_induction(
+    pb: &mut ProcBuilder<'_, '_>,
+    target: QuantInductionTarget<'_>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    pb.emit_wf(full_expr, out);
+    let QuantInductionTarget {
+        full_expr,
+        binders,
+        range,
+        body,
+        ind_idx,
+        sp,
+        related,
+        msg,
+        kind,
+        emit_wf,
+        assume_after,
+        fuel,
+    } = target;
+    if emit_wf {
+        pb.emit_wf(full_expr, out);
+    }
     let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
     let mut then_cmds = Vec::new();
     let mut sk_env = pb.env.clone();
@@ -5197,7 +5305,7 @@ fn lower_assert_forall_induction(
         filtered
     };
     let eff_ind_idx = ind_indices.first().copied().unwrap_or(ind_idx);
-    let multi_ih = if (2..=3).contains(&ind_indices.len()) {
+    let multi_ih = if (1..=4).contains(&ind_indices.len()) {
         build_multi_assert_forall_ih(pb, binders, &ind_indices, range, body, &sk_vars, &sk_env)
     } else {
         None
@@ -5246,9 +5354,7 @@ fn lower_assert_forall_induction(
     }
 
     let sk_goal = lower_expr(pb.ctx, body, &sk_env, fuel.cloned());
-    let meta = pb
-        .ctx
-        .alloc_assert(sp, None, "assertion might not hold", "assertion violation");
+    let meta = pb.ctx.alloc_assert(sp, related, msg, kind);
     then_cmds.push(BoogieCmd::Assert(meta, sk_goal));
     then_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
 
@@ -5257,12 +5363,14 @@ fn lower_assert_forall_induction(
         then_cmds,
         else_cmds: Vec::new(),
     });
-    out.push(BoogieCmd::Assume(lower_expr(
-        pb.ctx,
-        full_expr,
-        &pb.env,
-        fuel.cloned(),
-    )));
+    if assume_after {
+        out.push(BoogieCmd::Assume(lower_expr(
+            pb.ctx,
+            full_expr,
+            &pb.env,
+            fuel.cloned(),
+        )));
+    }
 }
 
 fn unwrap_single_assign_stmt(mut stmts: &[TypedStmt]) -> Option<&TypedStmt> {
@@ -5772,18 +5880,12 @@ fn lower_while(
     // 3. Assume all invariants (and bounded initial-decreases invariant) at loop head.
     let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
     for inv in invariants {
-        out.push(BoogieCmd::Assume(lower_expr(
-            pb.ctx,
-            &inv.expr,
-            &pb.env,
-            fuel.clone(),
-        )));
-        out.push(BoogieCmd::Assume(lower_expr(
-            pb.ctx,
-            &inv.expr,
-            &pb.env,
-            one_step_fuel.clone(),
-        )));
+        let high = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        let low = lower_expr(pb.ctx, &inv.expr, &pb.env, one_step_fuel.clone());
+        out.push(BoogieCmd::Assume(high.clone()));
+        if low != high {
+            out.push(BoogieCmd::Assume(low));
+        }
     }
     for (de, init_v) in &decr_inits {
         let cur = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
@@ -5835,6 +5937,17 @@ fn lower_while(
         ));
     }
 
+    for inv in invariants {
+        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        let meta = pb.ctx.alloc_assert(
+            inv.span,
+            None,
+            "this invariant could not be proved to be maintained by the loop",
+            "invariant violation",
+        );
+        iter_cmds.push(BoogieCmd::Assert(meta, li));
+    }
+
     if !dec_entry_vars.is_empty() {
         let new_decs: Vec<BoogieExpr> = dec_entry_vars
             .iter()
@@ -5849,17 +5962,6 @@ fn lower_while(
             "termination violation",
         );
         iter_cmds.push(BoogieCmd::Assert(meta, term));
-    }
-
-    for inv in invariants {
-        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        let meta = pb.ctx.alloc_assert(
-            inv.span,
-            None,
-            "this invariant could not be proved to be maintained by the loop",
-            "invariant violation",
-        );
-        iter_cmds.push(BoogieCmd::Assert(meta, li));
     }
     iter_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
 

@@ -710,6 +710,7 @@ fn emit_stmt(ctx: &mut JavaCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) 
         | TypedStmtKind::AssignSuchThat { .. }
         | TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Forall { .. }

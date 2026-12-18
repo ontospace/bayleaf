@@ -658,7 +658,9 @@ impl<'a> ReachBuilder<'a> {
                     self.visit_assign_lhs(o);
                 }
             }
-            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+            TypedStmtKind::ExprStmt(e)
+            | TypedStmtKind::Assume { expr: e, .. }
+            | TypedStmtKind::AssumeWf { expr: e } => {
                 self.visit_expr(e);
             }
             TypedStmtKind::Assert { expr, by_block, .. } => {
@@ -1410,9 +1412,9 @@ fn stmt_uses_heap(
                     .iter()
                     .any(|o| assign_lhs_uses_heap(o, heap_funcs, heap_methods))
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
-            expr_uses_heap(e, heap_funcs, heap_methods)
-        }
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => expr_uses_heap(e, heap_funcs, heap_methods),
         TypedStmtKind::Assert { expr, by_block, .. } => {
             expr_uses_heap(expr, heap_funcs, heap_methods)
                 || by_block.as_ref().is_some_and(|b| {
@@ -1627,13 +1629,18 @@ fn collect_trait_ancestors(
 
 fn emit_field_decls(
     ctx: &mut LowerCtx<'_>,
+    owner_def_id: Option<DefId>,
     owner_bname: &str,
     fields: &[FieldHir],
     owner_ids: Option<&[DefId]>,
     seen: &mut HashSet<String>,
 ) {
     for fld in fields {
-        let fname = format!("{owner_bname}.{}", fld.name);
+        let fname = if owner_def_id.is_some() {
+            ctx.resolve_field_boogie_name(owner_def_id, &bayleaf_resolve::Ty::Int, &fld.name)
+        } else {
+            format!("{owner_bname}.{}", fld.name)
+        };
         if !seen.insert(fname.clone()) {
             continue;
         }
@@ -1725,15 +1732,33 @@ fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let impls = trait_implementors
                 .get(&tr.id)
                 .map_or(&[][..], Vec::as_slice);
-            emit_field_decls(ctx, &tr.boogie_name, &tr.fields, Some(impls), &mut seen);
+            emit_field_decls(
+                ctx,
+                Some(tr.id),
+                &tr.boogie_name,
+                &tr.fields,
+                Some(impls),
+                &mut seen,
+            );
         }
     }
     for cls in &classes {
         if reachable.classes.contains(&cls.id) {
             let cid = [cls.id];
-            emit_field_decls(ctx, &cls.boogie_name, &cls.fields, Some(&cid), &mut seen);
+            emit_field_decls(
+                ctx,
+                Some(cls.id),
+                &cls.boogie_name,
+                &cls.fields,
+                Some(&cid),
+                &mut seen,
+            );
             for short_name in &cls.immutable_fields {
-                let fname = format!("{}.{short_name}", cls.boogie_name);
+                let fname = ctx.resolve_field_boogie_name(
+                    Some(cls.id),
+                    &bayleaf_resolve::Ty::Int,
+                    short_name,
+                );
                 if !seen.contains(&fname) {
                     continue;
                 }
@@ -4617,7 +4642,9 @@ fn collect_can_calls_walk(
             args,
             prefix_k,
         } => {
-            if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+            if ctx.functions_by_id.get(func).copied().is_some_and(|f| {
+                crate::lower::expr::is_function_value_ref(f, type_args, &expr.ty, args)
+            }) {
                 if let Some(r) = receiver {
                     collect_can_calls_walk(
                         ctx, r, env, fuel, self_id, self_scc, bound, guards, out,

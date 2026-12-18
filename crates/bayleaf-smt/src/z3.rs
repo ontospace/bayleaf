@@ -338,13 +338,24 @@ impl Z3Worker {
                     .and_then(|n| n.trim().parse::<u64>().ok())
             })
             .unwrap_or(5000);
+        let split_budget_ms = if flag_names.len() > 64 {
+            per_vc_ms.saturating_mul(3).clamp(15_000, 20_000)
+        } else {
+            per_vc_ms.saturating_mul(2).clamp(10_000, 20_000)
+        };
         let budget = (
             std::time::Instant::now(),
-            std::time::Duration::from_millis(per_vc_ms.saturating_mul(2).max(10_000)),
+            std::time::Duration::from_millis(split_budget_ms),
             per_vc_ms,
         );
         let mut failing = Vec::new();
-        let chunk_size = if flag_names.len() > 16 { 8 } else { 4 };
+        let chunk_size = if flag_names.len() > 64 {
+            16
+        } else if flag_names.len() > 16 {
+            8
+        } else {
+            4
+        };
         let mut start = 0_usize;
         while start < flag_names.len() {
             let end = (start + chunk_size).min(flag_names.len());
@@ -386,10 +397,11 @@ impl Z3Worker {
             format!("(or {})", parts.join(" "))
         };
         let rem_ms = split_rem_ms(split_start, split_budget, per_vc_ms);
+        let large_vc = flag_names.len() > 64;
         let q_ms = if slice.len() > 1 {
-            rem_ms.min(1000)
+            rem_ms.min(if large_vc { 350 } else { 1000 })
         } else {
-            rem_ms.min(1500)
+            rem_ms.min(if large_vc { 400 } else { 1500 })
         };
         let query = format!(
             "(set-option :timeout {q_ms})\n(push 1)\n(assert {cond})\n(check-sat)\n(echo \"__BAYLEAF_SUB__\")\n"
@@ -412,6 +424,9 @@ impl Z3Worker {
             Z3Status::Unsat => Ok(Vec::new()),
             Z3Status::Sat if slice.len() == 1 => Ok(vec![start]),
             _ if slice.len() > 1 => {
+                if large_vc && !matches!(sub_status, Z3Status::Sat) {
+                    *base_loaded = false;
+                }
                 let mid = start + slice.len() / 2;
                 let mut left =
                     self.eval_flag_range(base_smt2, flag_names, start, mid, base_loaded, budget)?;
@@ -427,7 +442,10 @@ impl Z3Worker {
                 *base_loaded = false;
                 let fresh_ms = split_rem_ms(split_start, split_budget, per_vc_ms);
                 let use_push = base_smt2.len() > 65_536 || flag_names.len() > 32;
-                self.eval_single_flag_fresh(base_smt2, &cond, start, fresh_ms, use_push, other)
+                let (found, base_ready) = self
+                    .eval_single_flag_fresh(base_smt2, &cond, start, fresh_ms, use_push, other)?;
+                *base_loaded = base_ready;
+                Ok(found)
             }
         }
     }
@@ -449,7 +467,7 @@ impl Z3Worker {
         fresh_ms: u64,
         use_push: bool,
         prior: Z3Status,
-    ) -> Result<Vec<usize>, Z3Status> {
+    ) -> Result<(Vec<usize>, bool), Z3Status> {
         if !self.load_base(base_smt2) {
             return Err(prior);
         }
@@ -467,12 +485,22 @@ impl Z3Worker {
         }
         let flines = self.read_until("__BAYLEAF_FRESH__");
         match parse_check_sat_status(&flines) {
-            Z3Status::Unsat => Ok(Vec::new()),
-            Z3Status::Sat => Ok(vec![start]),
+            Z3Status::Unsat => {
+                let base_ready = use_push
+                    && self
+                        .write_and_flush("(pop 1)\n", "(echo \"__BAYLEAF_POP__\")\n")
+                        .is_ok()
+                    && {
+                        let _ = self.read_until("__BAYLEAF_POP__");
+                        true
+                    };
+                Ok((Vec::new(), base_ready))
+            }
+            Z3Status::Sat => Ok((vec![start], false)),
             Z3Status::Unknown => {
                 if let Some(joined) = self.query_reason_unknown() {
                     if joined.contains("incomplete") {
-                        return Ok(vec![start]);
+                        return Ok((vec![start], false));
                     }
                     if joined.contains("timeout") || joined.contains("canceled") {
                         return Err(Z3Status::TimedOut);

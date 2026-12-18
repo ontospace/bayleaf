@@ -5696,6 +5696,9 @@ fn resolve_quantifier(
     let has_induction = attrs.iter().any(|attr| {
         attr.name == "induction" && !matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
     });
+    let induction_disabled = attrs.iter().any(|attr| {
+        attr.name == "induction" && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
+    });
     let no_split = attrs.iter().any(|attr| {
         attr.name == "split" && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
     });
@@ -5715,6 +5718,7 @@ fn resolve_quantifier(
             body: Box::new(r_body),
             triggers: r_triggers,
             has_induction,
+            induction_disabled,
             no_split,
             allow_matching_loop,
             no_matching_loop_rewrite,

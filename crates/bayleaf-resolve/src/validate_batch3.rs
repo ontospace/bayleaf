@@ -351,7 +351,9 @@ fn pre_finalize_check_stmt(
                 pre_finalize_check_expr(unifier, a, param_proxies, diags);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => {
             pre_finalize_check_expr(unifier, e, param_proxies, diags);
         }
         TypedStmtKind::Assert { expr, by_block, .. } => {
@@ -1617,7 +1619,9 @@ fn collect_fn_calls_stmt(
                 collect_fn_calls_expr(a, calls, naked);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => {
             collect_fn_calls_expr(e, calls, naked);
         }
         TypedStmtKind::Assert { expr, by_block, .. } => {
@@ -2130,6 +2134,7 @@ fn stmt_is_trivial_ghost(
     match &s.kind {
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,

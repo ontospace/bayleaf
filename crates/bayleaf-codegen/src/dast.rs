@@ -102,6 +102,7 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
     match &stmt.kind {
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Forall { .. }

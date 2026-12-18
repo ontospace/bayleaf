@@ -573,7 +573,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_expr(ctx, a);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => desugar_expr(ctx, e),
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => desugar_expr(ctx, e),
         TypedStmtKind::If {
             cond,
             then_branch,
@@ -954,6 +956,14 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     });
                     lines[idx].expr.clone()
                 } else {
+                    if idx > 0 && lines[idx - 1].op.unwrap_or(*default_op) != BinOp::Explies {
+                        check_branch.push(TypedStmt {
+                            kind: TypedStmtKind::AssumeWf {
+                                expr: lines[idx].expr.clone(),
+                            },
+                            span: lines[idx].expr.span,
+                        });
+                    }
                     calc_step_expr(
                         op,
                         step_k,
@@ -1151,6 +1161,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         body: Box::new(ens.clone()),
                         triggers: Vec::new(),
                         has_induction: false,
+                        induction_disabled: false,
                         no_split: false,
                         allow_matching_loop: false,
                         no_matching_loop_rewrite: false,

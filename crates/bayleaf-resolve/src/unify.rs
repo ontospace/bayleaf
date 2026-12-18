@@ -151,6 +151,31 @@ impl TypeUnifier {
         })
     }
 
+    fn widen_proxy_binding(&mut self, orig: &Ty, other_resolved: &Ty) {
+        if let Ty::Proxy(id) = orig {
+            let mut curr = *id;
+            let mut steps = 0_usize;
+            while steps < self.bindings.len() {
+                steps += 1;
+                match self.bindings.get(curr as usize).and_then(|b| b.as_ref()) {
+                    Some(Ty::Proxy(next)) if *next != curr => curr = *next,
+                    Some(Ty::Nat) if matches!(other_resolved, Ty::Int) => {
+                        self.bindings[curr as usize] = Some(Ty::Int);
+                        return;
+                    }
+                    Some(Ty::Subset { base, .. }) => {
+                        let base_resolved = self.resolve(base);
+                        if base_resolved == *other_resolved {
+                            self.bindings[curr as usize] = Some(other_resolved.clone());
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+        }
+    }
+
     /// Unify two types structurally, allowing Dafny subtyping (`nat <-> int`, subset <-> base).
     #[allow(clippy::too_many_lines)]
     pub fn unify(&mut self, left: &Ty, right: &Ty) -> bool {
@@ -159,6 +184,8 @@ impl TypeUnifier {
         if matches!(lhs, Ty::Error) || matches!(rhs, Ty::Error) {
             return true;
         }
+        self.widen_proxy_binding(left, &rhs);
+        self.widen_proxy_binding(right, &lhs);
         match (lhs, rhs) {
             (Ty::Proxy(id), other) | (other, Ty::Proxy(id)) => self.bind_proxy(id, &other),
             (Ty::Bool, Ty::Bool)

@@ -1127,7 +1127,9 @@ fn validate_stmt(
                 validate_assign_lhs(ctx, meta, bctx, o, diags);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => {
             validate_expr(ctx, meta, bctx, e, diags);
         }
         TypedStmtKind::If {

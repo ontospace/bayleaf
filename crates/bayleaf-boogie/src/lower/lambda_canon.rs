@@ -415,6 +415,7 @@ fn collect_stmt_ordered<S: BuildHasher>(
         }
         TypedStmtKind::Assert { expr, .. }
         | TypedStmtKind::Assume { expr, .. }
+        | TypedStmtKind::AssumeWf { expr }
         | TypedStmtKind::ExprStmt(expr) => {
             collect_expr_ordered(expr, bound, env, seen, out);
         }
@@ -563,14 +564,8 @@ impl CanonEncoder<'_> {
                 self.push_resolved_ty_list(args);
                 self.buf.push(')');
             }
-            Ty::Subset { id, base, args, .. } => {
-                let _ = write!(self.buf, "Sub({},", id.0);
-                self.push_resolved_ty_key(base);
-                self.buf.push(',');
-                self.push_resolved_ty_list(args);
-                self.buf.push(')');
-            }
-            Ty::Newtype { id, base, .. } => self.push_unary_ty_key(&format!("Nt({},", id.0), base),
+            Ty::Nat => self.buf.push('I'),
+            Ty::Subset { base, .. } => self.push_resolved_ty_key(base),
             _ => self.buf.push_str(&canonical_ty_key(ty)),
         }
     }

@@ -2484,7 +2484,9 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
                 }
                 apply_widened_local_tys_lhs(outs, widened);
             }
-            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+            TypedStmtKind::ExprStmt(e)
+            | TypedStmtKind::Assume { expr: e, .. }
+            | TypedStmtKind::AssumeWf { expr: e } => {
                 apply_widened_local_tys_expr(e, widened);
             }
             TypedStmtKind::Expect { expr, msg } => {
@@ -5670,6 +5672,7 @@ fn wrap_guard_vars_branch(
             body: Box::new(cond_expr),
             triggers: Vec::new(),
             has_induction: false,
+            induction_disabled: false,
             no_split: false,
             allow_matching_loop: false,
             no_matching_loop_rewrite: false,

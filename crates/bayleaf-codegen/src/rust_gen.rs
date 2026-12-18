@@ -932,6 +932,7 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
         }
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Forall { .. }

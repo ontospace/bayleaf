@@ -545,7 +545,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             let Some(f) = ctx.functions_by_id.get(func).copied() else {
                 return BoogieExpr::int(0);
             };
-            if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+            if is_function_value_ref(f, type_args, &expr.ty, args) {
                 let lrec = receiver
                     .as_ref()
                     .map(|rec| lower_expr(ctx, rec, env, fuel.clone()));
@@ -2409,6 +2409,45 @@ pub(crate) fn lower_allocated_val(
     }
 }
 
+fn arrow_depth(ty: &Ty) -> usize {
+    match ty.unwrap_subset_base() {
+        Ty::Arrow { ret, .. } => 1 + arrow_depth(ret),
+        _ => 0,
+    }
+}
+
+pub(crate) fn is_function_value_ref(
+    f: &bayleaf_resolve::FunctionHir,
+    type_args: &[Ty],
+    expr_ty: &Ty,
+    args: &[TypedExpr],
+) -> bool {
+    if !args.is_empty() {
+        return false;
+    }
+    let Ty::Arrow { params, .. } = expr_ty.unwrap_subset_base() else {
+        return false;
+    };
+    if params.len() != f.params.len() {
+        return false;
+    }
+    if !f.params.is_empty() {
+        return true;
+    }
+    let subst_ret = if f.type_params.is_empty() || type_args.is_empty() {
+        f.return_ty.clone()
+    } else {
+        let mapping: Vec<(u32, Ty)> = f
+            .type_params
+            .iter()
+            .zip(type_args.iter())
+            .map(|(tp, ta)| (tp.id, ta.clone()))
+            .collect();
+        f.return_ty.substitute_params(&mapping)
+    };
+    arrow_depth(expr_ty) > arrow_depth(&subst_ret)
+}
+
 fn lower_function_handle(
     ctx: &mut LowerCtx<'_>,
     f: &bayleaf_resolve::FunctionHir,
@@ -3573,6 +3612,42 @@ fn returns_codatatype(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
     )
 }
 
+fn ty_contains_codatatype(
+    ctx: &LowerCtx<'_>,
+    ty: &Ty,
+    visited: &mut std::collections::HashSet<bayleaf_resolve::DefId>,
+) -> bool {
+    match ty.unwrap_newtype_and_subset_base() {
+        Ty::Ghost(inner) => ty_contains_codatatype(ctx, inner, visited),
+        Ty::Datatype { id, args, .. } => {
+            let Some(d) = ctx.datatypes_by_id.get(id) else {
+                return false;
+            };
+            if d.is_codatatype {
+                return true;
+            }
+            if args.iter().any(|a| ty_contains_codatatype(ctx, a, visited)) {
+                return true;
+            }
+            if !visited.insert(*id) {
+                return false;
+            }
+            d.ctors.iter().any(|c| {
+                c.params
+                    .iter()
+                    .any(|p| ty_contains_codatatype(ctx, &p.ty, visited))
+            })
+        }
+        Ty::Tuple(es) => es.iter().any(|e| ty_contains_codatatype(ctx, e, visited)),
+        _ => false,
+    }
+}
+
+fn returns_codatatype_or_co_dt(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    ty_contains_codatatype(ctx, ty, &mut visited)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wf_lambda<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -4703,6 +4778,17 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             ));
             out.push(WfItem::Assume(assume_lc));
         }
+        TypedStmtKind::AssumeWf { expr: e } => {
+            let mut obs = Vec::new();
+            wf_expr_inner(ctx, e, env, current_fn, fuel, &mut obs);
+            for item in obs {
+                match item {
+                    WfItem::Assert(_, _, g) | WfItem::Assume(g) => {
+                        out.push(WfItem::Assume(g));
+                    }
+                }
+            }
+        }
         TypedStmtKind::Assume { expr: e, assume_wf } => {
             if *assume_wf {
                 let mut obs = Vec::new();
@@ -5564,7 +5650,8 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
             args,
             prefix_k,
         } => {
-            if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+            let callee = ctx.functions_by_id.get(func).copied();
+            if callee.is_some_and(|f| is_function_value_ref(f, type_args, &expr.ty, args)) {
                 ctx.in_codatatype_ctor = false;
                 if let Some(r) = receiver {
                     wf_expr_inner(ctx, r, env, current_fn, fuel, out);
@@ -5572,7 +5659,6 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
                 return;
             }
             let was_co = ctx.in_codatatype_ctor;
-            let callee = ctx.functions_by_id.get(func).copied();
             let callee_abstemious = callee.is_some_and(|c| c.is_abstemious);
             ctx.in_codatatype_ctor = false;
             if let Some(k) = prefix_k {
@@ -5737,7 +5823,7 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
                 let caller_returns_co = current_fn.is_some_and(|(cur_id, _, _)| {
                     ctx.functions_by_id
                         .get(&cur_id)
-                        .is_some_and(|f| returns_codatatype(ctx, &f.return_ty))
+                        .is_some_and(|f| returns_codatatype_or_co_dt(ctx, &f.return_ty))
                 });
                 let caller_has_explicit_dec = current_fn.is_some_and(|(cur_id, _, _)| {
                     ctx.functions_by_id
@@ -5745,7 +5831,7 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
                         .is_some_and(|f| f.has_explicit_decreases)
                 });
                 let is_co = (was_co
-                    && (returns_codatatype(ctx, &callee.return_ty) || caller_returns_co))
+                    && (returns_codatatype_or_co_dt(ctx, &callee.return_ty) || caller_returns_co))
                     || (prefix_k.is_none()
                         && !callee.has_explicit_decreases
                         && matches!(
@@ -5987,7 +6073,7 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
                 .get(datatype)
                 .is_some_and(|d| d.is_codatatype);
             let prev = ctx.in_codatatype_ctor;
-            ctx.in_codatatype_ctor = is_co_ctor;
+            ctx.in_codatatype_ctor = prev || is_co_ctor;
             for x in xs {
                 wf_expr_inner(ctx, x, env, current_fn, fuel, out);
             }

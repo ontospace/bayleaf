@@ -109,6 +109,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx) {
         | TypedStmtKind::AssignSuchThat { predicate: e, .. }
         | TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e }
         | TypedStmtKind::Assert { expr: e, .. } => rewrite_expr_quantifiers(e, ctx),
         TypedStmtKind::Assign { rhs, .. } => {
             for r in rhs {
@@ -295,6 +296,8 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx) {
                     &candidates,
                     false,
                     &HashSet::new(),
+                    false,
+                    false,
                 ));
             }
         }
@@ -380,6 +383,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx) {
             body,
             triggers,
             has_induction,
+            induction_disabled,
             no_split,
             allow_matching_loop,
             no_matching_loop_rewrite,
@@ -446,6 +450,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx) {
                                 body: Box::new(part_body),
                                 triggers: part_triggers,
                                 has_induction: *has_induction,
+                                induction_disabled: *induction_disabled,
                                 no_split: *no_split,
                                 allow_matching_loop: *allow_matching_loop,
                                 no_matching_loop_rewrite: *no_matching_loop_rewrite,
@@ -644,6 +649,8 @@ fn finalize_quantifier_triggers(
         &cands,
         flags.allow_matching_loop,
         &lifted_vars,
+        has_disjunctive_eq_guard(body, &bound),
+        flags.no_matching_loop_rewrite,
     ));
 }
 
@@ -667,7 +674,7 @@ fn rewrite_matching_loop_arith(
             continue;
         };
         for (other, _) in cands {
-            if !is_looping_pair(cand, other, bound) {
+            if !is_looping_pair(cand, other, bound, false) {
                 continue;
             }
             let Some(other_args) = call_or_apply_args(other) else {
@@ -758,8 +765,15 @@ fn rewrite_matching_loop_arith(
     }
 }
 
+fn strip_old(mut expr: &TypedExpr) -> &TypedExpr {
+    while let TypedExprKind::Old { expr: inner, .. } = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
+
 fn call_or_apply_args(expr: &TypedExpr) -> Option<&[TypedExpr]> {
-    match &expr.kind {
+    match &strip_old(expr).kind {
         TypedExprKind::FunctionCall { args, .. } | TypedExprKind::Apply { args, .. } => Some(args),
         _ => None,
     }
@@ -769,13 +783,21 @@ fn is_looping_candidate(
     cand: &TypedExpr,
     all_cands: &[(TypedExpr, HashSet<LocalId>)],
     bound: &HashSet<LocalId>,
+    check_index_loops: bool,
 ) -> bool {
     all_cands
         .iter()
-        .any(|(other, _)| is_looping_pair(cand, other, bound))
+        .any(|(other, _)| is_looping_pair(cand, other, bound, check_index_loops))
 }
 
-fn is_looping_pair(cand: &TypedExpr, other: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
+fn is_looping_pair(
+    cand: &TypedExpr,
+    other: &TypedExpr,
+    bound: &HashSet<LocalId>,
+    check_index_loops: bool,
+) -> bool {
+    let cand = strip_old(cand);
+    let other = strip_old(other);
     match (&cand.kind, &other.kind) {
         (
             TypedExprKind::FunctionCall {
@@ -811,6 +833,18 @@ fn is_looping_pair(cand: &TypedExpr, other: &TypedExpr, bound: &HashSet<LocalId>
                 && expr_key(callee) == expr_key(o_callee)
                 && expr_key(other) != expr_key(cand)
                 && args_cause_loop(args, o_args, bound)
+        }
+        (
+            TypedExprKind::Index { receiver, indices },
+            TypedExprKind::Index {
+                receiver: o_recv,
+                indices: o_indices,
+            },
+        ) if check_index_loops => {
+            indices.len() == o_indices.len()
+                && expr_key(receiver) == expr_key(o_recv)
+                && expr_key(other) != expr_key(cand)
+                && args_cause_loop(indices, o_indices, bound)
         }
         _ => false,
     }
@@ -1137,6 +1171,7 @@ fn max_local_id_stmt(stmt: &TypedStmt) -> u32 {
         TypedStmtKind::AssignSuchThat { predicate: e, .. }
         | TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e }
         | TypedStmtKind::Assert { expr: e, .. } => max_id = max_id.max(max_local_id_expr(e)),
         TypedStmtKind::Assign { rhs, .. } => {
             for r in rhs {
@@ -1425,6 +1460,14 @@ fn collect_trigger_candidates(
                 collect_trigger_candidates(i, bound, out);
             }
         }
+        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
+            let mut vars = HashSet::new();
+            collect_free_locals(expr, bound, &mut vars);
+            if !vars.is_empty() {
+                out.push((expr.clone(), vars));
+            }
+            collect_trigger_candidates(receiver, bound, out);
+        }
         TypedExprKind::FunctionCall {
             receiver,
             args,
@@ -1632,7 +1675,9 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
-        | TypedExprKind::Old { expr: e, .. } => collect_free_locals(e, target, out),
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => collect_free_locals(e, target, out),
         TypedExprKind::Binary { left, right, .. } => {
             collect_free_locals(left, target, out);
             collect_free_locals(right, target, out);
@@ -1769,7 +1814,9 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => contains_expr_key(e, needle_key, false),
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => contains_expr_key(e, needle_key, false),
         TypedExprKind::Binary { left, right, .. } => {
             contains_expr_key(left, needle_key, false)
                 || contains_expr_key(right, needle_key, false)
@@ -1907,7 +1954,9 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
-        | TypedExprKind::Old { expr: e, .. } => uses_arith_on_bound(e, bound),
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => uses_arith_on_bound(e, bound),
         TypedExprKind::Binary { left, right, .. } => {
             uses_arith_on_bound(left, bound) || uses_arith_on_bound(right, bound)
         }
@@ -1974,19 +2023,86 @@ fn expr_key(expr: &TypedExpr) -> String {
     format!("{:?}", expr.kind)
 }
 
+fn has_disjunctive_eq_guard_in_lhs(
+    expr: &TypedExpr,
+    bound: &HashSet<LocalId>,
+    under_or: bool,
+) -> bool {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => {
+            has_disjunctive_eq_guard_in_lhs(left, bound, true)
+                || has_disjunctive_eq_guard_in_lhs(right, bound, true)
+        }
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            has_disjunctive_eq_guard_in_lhs(left, bound, under_or)
+                || has_disjunctive_eq_guard_in_lhs(right, bound, under_or)
+        }
+        TypedExprKind::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+        } if under_or => {
+            matches!(&left.kind, TypedExprKind::Local(id, _) if bound.contains(id))
+                || matches!(&right.kind, TypedExprKind::Local(id, _) if bound.contains(id))
+        }
+        _ => false,
+    }
+}
+
+fn has_disjunctive_eq_guard(body: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
+    let TypedExprKind::Binary {
+        op: BinOp::Implies,
+        left,
+        ..
+    } = &body.kind
+    else {
+        return false;
+    };
+    has_disjunctive_eq_guard_in_lhs(left, bound, false)
+}
+
+fn is_field_trigger(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::FieldRead { .. } | TypedExprKind::ArrayLength { .. } => true,
+        TypedExprKind::Old { expr, .. } => is_field_trigger(expr),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn select_trigger_groups(
     bound: &HashSet<LocalId>,
     candidates: &[(TypedExpr, HashSet<LocalId>)],
     allow_matching_loop: bool,
     lifted_vars: &HashSet<LocalId>,
+    keep_field_triggers: bool,
+    check_index_loops: bool,
 ) -> Vec<Vec<TypedExpr>> {
     if bound.is_empty() || candidates.is_empty() {
         return Vec::new();
     }
+    let effective_index_loops = check_index_loops
+        && !allow_matching_loop
+        && candidates.iter().any(|(c, vars)| {
+            bound.iter().all(|b| vars.contains(b))
+                && !uses_arith_on_bound(c, bound)
+                && !is_looping_candidate(c, candidates, bound, true)
+        });
+    let prefer_field_triggers = keep_field_triggers || effective_index_loops;
     let looping: Vec<bool> = candidates
         .iter()
-        .map(|(c, _)| !allow_matching_loop && is_looping_candidate(c, candidates, bound))
+        .map(|(c, _)| {
+            !allow_matching_loop
+                && is_looping_candidate(c, candidates, bound, effective_index_loops)
+        })
         .collect();
     let indexed: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> =
         candidates.iter().enumerate().collect();
@@ -2000,6 +2116,7 @@ fn select_trigger_groups(
             let mut sub_cov = HashSet::new();
             for (j, (sub, sv)) in &indexed {
                 if (looping[*i] || !looping[*j])
+                    && (prefer_field_triggers || is_field_trigger(t) || !is_field_trigger(sub))
                     && expr_strictly_contains(t, sub)
                     && !uses_arith_on_bound(sub, bound)
                 {
@@ -2027,25 +2144,40 @@ fn select_trigger_groups(
     let pool = if non_card.is_empty() { full } else { non_card };
 
     if !pool.is_empty() {
-        let minimal: Vec<&TypedExpr> = pool
-            .iter()
-            .map(|(_, (t, _))| t)
-            .filter(|t| {
-                !pool
-                    .iter()
-                    .any(|(_, (other, _))| expr_strictly_contains(t, other))
-            })
-            .collect();
-        let no_arith: Vec<&TypedExpr> = minimal
+        let all_terms: Vec<&TypedExpr> = pool.iter().map(|(_, (t, _))| t).collect();
+        let no_arith: Vec<&TypedExpr> = all_terms
             .iter()
             .copied()
             .filter(|t| !uses_arith_on_bound(t, bound))
             .collect();
-        let chosen = if no_arith.is_empty() {
-            minimal
+        let no_arith = if no_arith.is_empty() {
+            all_terms
         } else {
             no_arith
         };
+        let filtered = if prefer_field_triggers {
+            no_arith
+        } else {
+            let non_field: Vec<&TypedExpr> = no_arith
+                .iter()
+                .copied()
+                .filter(|t| !is_field_trigger(t))
+                .collect();
+            if non_field.is_empty() {
+                no_arith
+            } else {
+                non_field
+            }
+        };
+        let chosen: Vec<&TypedExpr> = filtered
+            .iter()
+            .copied()
+            .filter(|t| {
+                !filtered
+                    .iter()
+                    .any(|other| expr_strictly_contains(t, other))
+            })
+            .collect();
 
         let mut seen = HashSet::new();
         let mut groups = Vec::new();

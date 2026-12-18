@@ -443,6 +443,7 @@ pub enum TypedExprKind {
         body: Box<TypedExpr>,
         triggers: Vec<Vec<TypedExpr>>,
         has_induction: bool,
+        induction_disabled: bool,
         no_split: bool,
         allow_matching_loop: bool,
         no_matching_loop_rewrite: bool,
@@ -642,6 +643,9 @@ pub enum TypedStmtKind {
     Assume {
         expr: TypedExpr,
         assume_wf: bool,
+    },
+    AssumeWf {
+        expr: TypedExpr,
     },
     Expect {
         expr: TypedExpr,

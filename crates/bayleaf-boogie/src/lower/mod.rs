@@ -70,6 +70,7 @@ pub struct LowerCtx<'a> {
     pub no_ref_opaques: HashSet<DefId>,
     pub auto_init_type_params: HashSet<u32>,
     pub auto_init_opaques: HashSet<DefId>,
+    pub induction_mode: Option<u8>,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -177,6 +178,7 @@ impl<'a> LowerCtx<'a> {
             no_ref_opaques,
             auto_init_type_params,
             auto_init_opaques,
+            induction_mode: opts.induction_mode,
             next_assert_id: 0,
             next_tmp_id: 0,
         }
@@ -244,30 +246,56 @@ impl<'a> LowerCtx<'a> {
         None
     }
 
-    pub fn field_boogie_name(&mut self, owner: Option<DefId>, rec_ty: &Ty, field: &str) -> String {
-        let target_oid = owner.or_else(|| match rec_ty.unwrap_newtype_and_subset_base() {
+    fn find_declaring_refined_class_field(&self, cid: DefId, field: &str) -> Option<String> {
+        let mut cur = cid;
+        let mut best = None;
+        let mut visited = HashSet::new();
+        visited.insert(cur);
+        while let Some(&parent_id) = self.prog.program.refined_type_parents.get(&cur) {
+            if !visited.insert(parent_id) {
+                break;
+            }
+            if let Some(pcls) = self.classes_by_id.get(&parent_id)
+                && pcls.fields.iter().any(|f| f.name == field)
+            {
+                best = Some(pcls.boogie_name.clone());
+            }
+            cur = parent_id;
+        }
+        best
+    }
+
+    #[must_use]
+    pub fn resolve_field_boogie_name(
+        &self,
+        owner: Option<DefId>,
+        rec_ty: &Ty,
+        field: &str,
+    ) -> String {
+        let Some(oid) = owner.or_else(|| match rec_ty.unwrap_newtype_and_subset_base() {
             Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
             _ => None,
-        });
-        let name = if let Some(oid) = target_oid {
-            if let Some(c) = self.classes_by_id.get(&oid) {
-                self.find_declaring_trait_field(&c.extends, field, &mut HashSet::new())
-                    .map_or_else(
-                        || format!("{}.{field}", c.boogie_name),
-                        |tname| format!("{tname}.{field}"),
-                    )
-            } else if let Some(t) = self.traits_by_id.get(&oid) {
-                self.find_declaring_trait_field(&t.extends, field, &mut HashSet::new())
-                    .map_or_else(
-                        || format!("{}.{field}", t.boogie_name),
-                        |tname| format!("{tname}.{field}"),
-                    )
-            } else {
-                format!("_Field.{field}")
-            }
-        } else {
-            format!("_Field.{field}")
+        }) else {
+            return format!("_Field.{field}");
         };
+        if let Some(c) = self.classes_by_id.get(&oid) {
+            let owner_bname = self
+                .find_declaring_trait_field(&c.extends, field, &mut HashSet::new())
+                .or_else(|| self.find_declaring_refined_class_field(oid, field))
+                .unwrap_or_else(|| c.boogie_name.clone());
+            return format!("{owner_bname}.{field}");
+        }
+        if let Some(t) = self.traits_by_id.get(&oid) {
+            let owner_bname = self
+                .find_declaring_trait_field(&t.extends, field, &mut HashSet::new())
+                .unwrap_or_else(|| t.boogie_name.clone());
+            return format!("{owner_bname}.{field}");
+        }
+        format!("_Field.{field}")
+    }
+
+    pub fn field_boogie_name(&mut self, owner: Option<DefId>, rec_ty: &Ty, field: &str) -> String {
+        let name = self.resolve_field_boogie_name(owner, rec_ty, field);
         self.extra_fields.insert(name.clone());
         name
     }
@@ -356,6 +384,9 @@ impl<'a> LowerCtx<'a> {
             && let Some(e) = self.active_type_param_tags.get(id)
         {
             return e.clone();
+        }
+        if matches!(eff_ty, Ty::Nat) {
+            return self.type_tag_expr(&Ty::Int);
         }
         if let Some(ctor_tag) = self.try_compound_type_tag(eff_ty) {
             return ctor_tag;
