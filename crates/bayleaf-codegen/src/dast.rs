@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
-    SubsetTypeHir, TraitHir, TypedAssignLhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
-    VarDeclHir,
+    SubsetTypeHir, TraitHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt,
+    TypedStmtKind, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind};
@@ -107,8 +107,10 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
-        | TypedStmtKind::Forall { .. }
         | TypedStmtKind::Opaque { .. } => true,
+        TypedStmtKind::Forall { body, .. } => body
+            .as_deref()
+            .is_none_or(|b| b.is_empty() || b.iter().all(is_ghost_stmt)),
         TypedStmtKind::VarDecl { vars, .. } => !vars.is_empty() && vars.iter().all(|v| v.is_ghost),
         TypedStmtKind::Block(stmts) => !stmts.is_empty() && stmts.iter().all(is_ghost_stmt),
         _ => false,
@@ -550,7 +552,7 @@ pub fn is_compiled_noop<S: std::hash::BuildHasher>(
                     .as_deref()
                     .is_none_or(|e| is_compiled_noop(cp, ghost_locals, e))
         }
-        TypedStmtKind::While { body, .. } => body
+        TypedStmtKind::While { body, .. } | TypedStmtKind::Forall { body, .. } => body
             .as_deref()
             .is_none_or(|b| b.iter().all(|s| is_compiled_noop(cp, ghost_locals, s))),
         TypedStmtKind::Label { stmt: inner, .. } => is_compiled_noop(cp, ghost_locals, inner),
@@ -1099,4 +1101,60 @@ pub fn order_top_consts<'a>(cp: &CompiledProgram<'a>) -> Vec<&'a ConstHir> {
         visit(c, &by_id, &mut visited, &mut ordered);
     }
     ordered
+}
+
+#[must_use]
+pub fn collect_class_traits<'a>(cp: &CompiledProgram<'a>, cls: &ClassHir) -> Vec<&'a TraitHir> {
+    fn visit<'a>(
+        cp: &CompiledProgram<'a>,
+        tid: DefId,
+        visited: &mut HashSet<DefId>,
+        out: &mut Vec<&'a TraitHir>,
+    ) {
+        if !visited.insert(tid) {
+            return;
+        }
+        let Some(tr) = cp.traits.get(&tid).copied() else {
+            return;
+        };
+        for ext in &tr.extends {
+            if let Ty::Trait { id, .. } = cp.unwrap_ty(ext) {
+                visit(cp, *id, visited, out);
+            }
+        }
+        out.push(tr);
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    for ext in &cls.extends {
+        if let Ty::Trait { id, .. } = cp.unwrap_ty(ext) {
+            visit(cp, *id, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
+/// Counts outer `Ty::Arrow` wrappers after unwrapping subsets/newtypes/ghost.
+#[must_use]
+pub fn arrow_depth(cp: &CompiledProgram<'_>, mut ty: &Ty) -> usize {
+    let mut depth = 0_usize;
+    while let Ty::Arrow { ret, .. } = cp.unwrap_ty(ty) {
+        depth += 1;
+        ty = ret.as_ref();
+    }
+    depth
+}
+
+/// Unwraps trivial single-statement blocks to expose a single `Assign` statement.
+#[must_use]
+pub fn unwrap_single_assign(stmts: &[TypedStmt]) -> Option<(&[TypedAssignLhs], &[TypedAssignRhs])> {
+    if stmts.len() != 1 {
+        return None;
+    }
+    match &stmts[0].kind {
+        TypedStmtKind::Assign { lhs, rhs } => Some((lhs.as_slice(), rhs.as_slice())),
+        TypedStmtKind::Block(inner) => unwrap_single_assign(inner),
+        _ => None,
+    }
 }
