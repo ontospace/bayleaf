@@ -19,6 +19,7 @@ pub struct TypeParamHir {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VarDeclHir {
     pub id: LocalId,
     pub name: String,
@@ -26,6 +27,7 @@ pub struct VarDeclHir {
     pub is_ghost: bool,
     pub is_assumption: bool,
     pub is_new: bool,
+    pub is_older: bool,
     pub default: Option<Box<TypedExpr>>,
     pub span: Span,
 }

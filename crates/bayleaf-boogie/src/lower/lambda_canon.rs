@@ -76,7 +76,7 @@ pub(crate) fn make_lambda_canon_key(
     enc.push_ty_key(ret_ty);
     for (_, (_, cty)) in captured {
         enc.push_str(" :");
-        enc.push_ty_key(cty);
+        enc.push_ty_key(normalize_cap_ty(cty));
     }
     enc.push_str(" | ");
     for p in params {
@@ -456,6 +456,10 @@ fn collect_pattern_ids(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
     }
 }
 
+fn normalize_cap_ty(ty: &Ty) -> &Ty {
+    if matches!(ty, Ty::Nat) { &Ty::Int } else { ty }
+}
+
 struct CanonEncoder<'a> {
     ctx: &'a LowerCtx<'a>,
     cap_slots: HashMap<LocalId, usize>,
@@ -483,13 +487,101 @@ impl CanonEncoder<'_> {
             eff_ty = ty.substitute_params(&mapping);
             &eff_ty
         };
-        if let Ty::TypeParam { id, .. } = resolved
-            && let Some(tag_expr) = self.ctx.active_type_param_tags.get(id)
-        {
-            let _ = write!(self.buf, "Ttag({tag_expr:?})");
-            return;
+        self.push_resolved_ty_key(resolved);
+    }
+
+    fn push_unary_ty_key(&mut self, prefix: &str, inner: &Ty) {
+        self.buf.push_str(prefix);
+        self.push_resolved_ty_key(inner);
+        self.buf.push(')');
+    }
+
+    fn push_binary_ty_key(&mut self, prefix: &str, first: &Ty, second: &Ty) {
+        self.buf.push_str(prefix);
+        self.push_resolved_ty_key(first);
+        self.buf.push(',');
+        self.push_resolved_ty_key(second);
+        self.buf.push(')');
+    }
+
+    fn push_resolved_ty_key(&mut self, ty: &Ty) {
+        match ty {
+            Ty::TypeParam { id, .. } => {
+                if let Some(tag_expr) = self.ctx.active_type_param_tags.get(id)
+                    && !matches!(tag_expr, BoogieExpr::IntLit(_))
+                {
+                    let _ = write!(self.buf, "Ttag({tag_expr:?})");
+                } else {
+                    self.buf.push_str(&canonical_ty_key(ty));
+                }
+            }
+            Ty::Seq(inner) => self.push_unary_ty_key("Seq(", inner),
+            Ty::Set(inner) => self.push_unary_ty_key("Set(", inner),
+            Ty::ISet(inner) => self.push_unary_ty_key("ISet(", inner),
+            Ty::MultiSet(inner) => self.push_unary_ty_key("MSet(", inner),
+            Ty::Ghost(inner) => self.push_unary_ty_key("Ghost(", inner),
+            Ty::Map(k, v) => self.push_binary_ty_key("Map(", k, v),
+            Ty::IMap(k, v) => self.push_binary_ty_key("IMap(", k, v),
+            Ty::Array {
+                dims,
+                elem,
+                nullable,
+            } => self.push_unary_ty_key(&format!("Arr({dims},{nullable},"), elem),
+            Ty::Tuple(es) => {
+                self.buf.push_str("Tup(");
+                self.push_resolved_ty_list(es);
+                self.buf.push(')');
+            }
+            Ty::Arrow { params, ret, .. } => {
+                self.buf.push_str("Arrow(");
+                self.push_resolved_ty_list(params);
+                self.buf.push_str("->");
+                self.push_resolved_ty_key(ret);
+                self.buf.push(')');
+            }
+            Ty::Datatype { id, args, .. } => {
+                let _ = write!(self.buf, "Dt({},", id.0);
+                self.push_resolved_ty_list(args);
+                self.buf.push(')');
+            }
+            Ty::Opaque { id, args, .. } => {
+                let _ = write!(self.buf, "Op({},", id.0);
+                self.push_resolved_ty_list(args);
+                self.buf.push(')');
+            }
+            Ty::Class {
+                id, args, nullable, ..
+            } => {
+                let _ = write!(self.buf, "Cls({},{nullable},", id.0);
+                self.push_resolved_ty_list(args);
+                self.buf.push(')');
+            }
+            Ty::Trait {
+                id, args, nullable, ..
+            } => {
+                let _ = write!(self.buf, "Tr({},{nullable},", id.0);
+                self.push_resolved_ty_list(args);
+                self.buf.push(')');
+            }
+            Ty::Subset { id, base, args, .. } => {
+                let _ = write!(self.buf, "Sub({},", id.0);
+                self.push_resolved_ty_key(base);
+                self.buf.push(',');
+                self.push_resolved_ty_list(args);
+                self.buf.push(')');
+            }
+            Ty::Newtype { id, base, .. } => self.push_unary_ty_key(&format!("Nt({},", id.0), base),
+            _ => self.buf.push_str(&canonical_ty_key(ty)),
         }
-        self.buf.push_str(&canonical_ty_key(resolved));
+    }
+
+    fn push_resolved_ty_list(&mut self, tys: &[Ty]) {
+        for (i, t) in tys.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(',');
+            }
+            self.push_resolved_ty_key(t);
+        }
     }
 
     fn push_binder(&mut self, id: LocalId, ty: &Ty) -> Option<usize> {
@@ -511,7 +603,16 @@ impl CanonEncoder<'_> {
 
     fn encode_expr(&mut self, expr: &TypedExpr) {
         self.buf.push('(');
-        self.push_ty_key(&expr.ty);
+        let enc_ty = if matches!(
+            &expr.kind,
+            TypedExprKind::Local(id, _)
+                if !self.binders.contains_key(id) && self.cap_slots.contains_key(id)
+        ) {
+            normalize_cap_ty(&expr.ty)
+        } else {
+            &expr.ty
+        };
+        self.push_ty_key(enc_ty);
         self.buf.push(':');
         match &expr.kind {
             TypedExprKind::BoolLit(b) => {

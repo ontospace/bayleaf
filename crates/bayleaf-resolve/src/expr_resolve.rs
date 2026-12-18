@@ -1669,6 +1669,7 @@ fn resolve_expr_inner(
                     is_ghost: eff_ghost,
                     is_assumption: false,
                     is_new: false,
+                    is_older: false,
                     default: None,
                     span: bv.span,
                 });
@@ -1697,6 +1698,7 @@ fn resolve_expr_inner(
                         is_ghost: *is_ghost,
                         is_assumption: false,
                         is_new: false,
+                        is_older: false,
                         default: None,
                         span: rhs_e.span,
                     };
@@ -1910,6 +1912,7 @@ fn resolve_expr_inner(
                     is_ghost: false,
                     is_assumption: false,
                     is_new: false,
+                    is_older: false,
                     default: None,
                     span: p.span,
                 });
@@ -4408,6 +4411,7 @@ fn resolve_call_target(
                     is_ghost: false,
                     is_assumption: false,
                     is_new: false,
+                    is_older: false,
                     default: p.default.clone(),
                     span: p.span,
                 })
@@ -5866,6 +5870,7 @@ pub fn resolve_bound_vars_with_domains(
             is_ghost: true,
             is_assumption: false,
             is_new: false,
+            is_older: false,
             default: None,
             span: bv.span,
         });
@@ -6108,6 +6113,7 @@ pub fn resolve_pattern(
                 is_ghost: pat_is_ghost,
                 is_assumption: false,
                 is_new: false,
+                is_older: false,
                 default: None,
                 span: ident.span,
             })

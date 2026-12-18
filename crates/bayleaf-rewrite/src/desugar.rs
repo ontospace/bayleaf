@@ -35,6 +35,7 @@ impl DesugarCtx<'_> {
             is_ghost: true,
             is_assumption: false,
             is_new: false,
+            is_older: false,
             default: None,
             span,
         }

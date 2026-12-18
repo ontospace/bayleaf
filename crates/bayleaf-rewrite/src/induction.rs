@@ -69,8 +69,10 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
             continue;
         }
         let mut rec_arg_locals = HashSet::new();
+        let mut prefix_k_locals = HashSet::new();
         let mut has_rec_call = m.is_recursive;
         for req in &m.requires {
+            collect_prefix_k_locals(&req.expr, &mut prefix_k_locals);
             has_rec_call |= collect_rec_call_locals(
                 &req.expr,
                 &recursive_fns,
@@ -79,6 +81,7 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
             );
         }
         for ens in &m.ensures {
+            collect_prefix_k_locals(&ens.expr, &mut prefix_k_locals);
             has_rec_call |= collect_rec_call_locals(
                 &ens.expr,
                 &recursive_fns,
@@ -93,6 +96,7 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
             m,
             &recursive_fns,
             &codatatypes,
+            &prefix_k_locals,
             &rec_arg_locals,
             &mut next_id,
         ) && let Some(body) = &mut m.body
@@ -440,6 +444,7 @@ enum InductionMetric {
 
 fn select_induction_param_and_lt(
     m: &MethodHir,
+    prefix_k_locals: &HashSet<LocalId>,
     rec_arg_locals: &HashSet<LocalId>,
 ) -> Option<(usize, InductionMetric)> {
     if m.has_explicit_decreases {
@@ -491,6 +496,11 @@ fn select_induction_param_and_lt(
             m.params
                 .iter()
                 .position(|p| p.id == *id && is_inductive_ty(&p.ty))
+        })
+        .or_else(|| {
+            m.params
+                .iter()
+                .position(|p| is_inductive_ty(&p.ty) && prefix_k_locals.contains(&p.id))
         })
         .or_else(|| {
             m.params
@@ -619,6 +629,7 @@ fn build_multi_param_induction_assumption(
             is_ghost: true,
             is_assumption: false,
             is_new: false,
+            is_older: false,
             default: None,
             span: sp,
         };
@@ -686,7 +697,11 @@ fn build_multi_param_induction_assumption(
     })
 }
 
-fn is_multi_param_prefix_induction(m: &MethodHir, codatatypes: &HashSet<DefId>) -> bool {
+fn should_use_multi_param_induction(
+    m: &MethodHir,
+    codatatypes: &HashSet<DefId>,
+    rec_arg_locals: &HashSet<LocalId>,
+) -> bool {
     m.induction_vars.is_empty()
         && m.params.len() > 1
         && (m
@@ -701,20 +716,94 @@ fn is_multi_param_prefix_induction(m: &MethodHir, codatatypes: &HashSet<DefId>) 
                     p.ty.unwrap_subset_base(),
                     Ty::Datatype { id, .. } if codatatypes.contains(id)
                 )
-            }))
+            })
+            || (m.params.len() <= 4
+                && !m
+                    .params
+                    .iter()
+                    .any(|p| matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. }))
+                && m.params
+                    .iter()
+                    .filter(|p| rec_arg_locals.contains(&p.id))
+                    .count()
+                    > 1
+                && m.body.as_ref().is_some_and(Vec::is_empty)))
+}
+
+fn collect_prefix_k_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
+    match &expr.kind {
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            if let TypedExprKind::Local(pid, _) = &k.kind {
+                out.insert(*pid);
+            }
+            collect_prefix_k_locals(k, out);
+            collect_prefix_k_locals(left, out);
+            collect_prefix_k_locals(right, out);
+        }
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                if let TypedExprKind::Local(pid, _) = &k.kind {
+                    out.insert(*pid);
+                }
+                collect_prefix_k_locals(k, out);
+            }
+            if let Some(r) = receiver {
+                collect_prefix_k_locals(r, out);
+            }
+            for a in args {
+                collect_prefix_k_locals(a, out);
+            }
+        }
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::Old { expr: e, .. } => collect_prefix_k_locals(e, out),
+        TypedExprKind::Binary { left, right, .. } => {
+            collect_prefix_k_locals(left, out);
+            collect_prefix_k_locals(right, out);
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_prefix_k_locals(cond, out);
+            collect_prefix_k_locals(then_branch, out);
+            collect_prefix_k_locals(else_branch, out);
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            for r in rhs {
+                collect_prefix_k_locals(r, out);
+            }
+            collect_prefix_k_locals(body, out);
+        }
+        TypedExprKind::Quantifier { range, body, .. } => {
+            if let Some(r) = range {
+                collect_prefix_k_locals(r, out);
+            }
+            collect_prefix_k_locals(body, out);
+        }
+        _ => {}
+    }
 }
 
 fn build_induction_assumption(
     m: &MethodHir,
     rec_fns: &HashSet<DefId>,
     codatatypes: &HashSet<DefId>,
+    prefix_k_locals: &HashSet<LocalId>,
     rec_arg_locals: &HashSet<LocalId>,
     next_id: &mut u32,
 ) -> Option<TypedStmt> {
     let sp = m.span;
-    let (idx, metric) = select_induction_param_and_lt(m, rec_arg_locals)?;
+    let (idx, metric) = select_induction_param_and_lt(m, prefix_k_locals, rec_arg_locals)?;
     let param = &m.params[idx];
-    if is_multi_param_prefix_induction(m, codatatypes) {
+    if should_use_multi_param_induction(m, codatatypes, rec_arg_locals) {
         return build_multi_param_induction_assumption(m, param, &metric, next_id);
     }
 
@@ -727,6 +816,7 @@ fn build_induction_assumption(
         is_ghost: true,
         is_assumption: false,
         is_new: false,
+        is_older: false,
         default: None,
         span: sp,
     };

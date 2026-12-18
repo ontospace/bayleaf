@@ -1015,6 +1015,22 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     emit_tuples(ctx);
     emit_bv_box_decls(ctx);
     emit_extra_fields(ctx);
+    emit_type_ctor_decls(ctx);
+}
+
+fn emit_type_ctor_decls(ctx: &mut LowerCtx<'_>) {
+    for (name, arity) in ctx.type_ctor_decls.clone() {
+        let params = (0..arity)
+            .map(|i| (format!("$a{i}"), BoogieSort::Int))
+            .collect();
+        ctx.decls.push(BoogieDecl::Function {
+            name: name.clone(),
+            params,
+            ret: BoogieSort::Int,
+            body: None,
+            uses: vec![name],
+        });
+    }
 }
 
 fn emit_bv_box_decls(ctx: &mut LowerCtx<'_>) {

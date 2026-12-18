@@ -3940,4 +3940,136 @@ method RejectHavocNonAutoInit() returns (r: A) {
             "rejects definite-assignment bypass via havoc on non-auto-init datatype",
         );
     }
+
+    #[test]
+    fn wave2f_type_tags_quant_fuel_induction_older_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+datatype BoxVal<A> = BV(v: A)
+function IdVal<A>(b: BoxVal<A>): BoxVal<A> { b }
+function ApplyGeneric<A, B>(b: BoxVal<A>, f: BoxVal<A> -> BoxVal<B>): BoxVal<B> { f(b) }
+lemma GenericHandleReuse<A>(b: BoxVal<A>)
+  ensures ApplyGeneric(b, IdVal) == b
+{}
+
+ghost predicate RecP(x: int) { x <= 0 || RecP(x - 1) }
+lemma QuantFuel(k: nat)
+  requires forall i :: 0 <= i < k ==> RecP(i)
+  ensures k == 0 || RecP(k - 1)
+{}
+
+ghost function SumN(n: nat, f: int -> int): int {
+  if n == 0 then 0 else f(n - 1) + SumN(n - 1, f)
+}
+lemma LambdaCapNatVsInt(n: nat, n': nat, g: (int, int) -> int)
+  requires n == n'
+  ensures SumN(n, x => SumN(n', y => g(x, y))) == SumN(n, x => SumN(n, y => g(x, y)))
+{}
+
+codatatype Str<T> = Cons(hd: T, tl: Str<T>)
+ghost function UpS(n: int): Str<int> { Cons(n, UpS(n + 1)) }
+ghost function IncS(s: Str<int>): Str<int> { Cons(s.hd + 1, IncS(s.tl)) }
+lemma AutoPrefixK(k: nat, n: int, nn: int)
+  ensures nn == n + 1 ==> IncS(UpS(n)) ==#[k] UpS(nn)
+{}
+
+ghost predicate Bit(k: nat, n: nat) {
+  if k == 0 then n % 2 == 1 else Bit(k - 1, n / 2)
+}
+lemma BitSizeEmpty(i: nat, n: nat)
+  requires Bit(i, n)
+  ensures i < n
+{}
+
+type Elem
+ghost function PredE(a: Elem): bool
+method Pick(s: seq<Elem>) returns (r: seq<Elem>)
+  ensures forall e: Elem :: PredE(e) ==> multiset(s)[e] == multiset(r)[e]
+  ensures forall e: Elem :: !PredE(e) ==> 0 == multiset(r)[e]
+method CheckMultisetSeqOpaque(s: seq<Elem>) {
+  var r1 := Pick(s);
+  var r2 := Pick(s);
+  assert multiset(r1) == multiset(r2);
+}
+
+ghost predicate GoodOlder<X>(older x: X, s: set<X>) { x in s }
+",
+            "structural type tags, quantifier fuel, nat/int lambda captures, prefix_k/empty multi-param induction, opaque seq multiset extensionality, valid older param",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+ghost predicate BadOlder<X>(older x: X, s: set<X>) { true }
+",
+            "rejects unguarded older type parameter not proved allocated in older state",
+        );
+    }
+
+    #[test]
+    fn wave2f_refinement_arrow_canon_pos_assert_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+abstract module RefBase {
+  function F(x: int): int
+  lemma Prop(x: int)
+    ensures F(x) >= 0
+}
+module RefImpl refines RefBase {
+  function F(x: int): int { if x >= 0 then x else -x }
+  lemma Prop(x: int) {}
+  lemma CheckRefImpl(x: int) ensures F(x) >= 0 { Prop(x); }
+}
+
+ghost function SumK(n: nat, f: int -> int): int {
+  if n == 0 then 0 else f(n - 1) + SumK(n - 1, f)
+}
+lemma DistK(n: nat, f: int -> int, g: int -> int)
+  ensures SumK(n, x => f(x) + g(x)) == SumK(n, f) + SumK(n, g)
+{}
+lemma ArrowKindCanon(n: nat, g: (int, int) -> int) {
+  var A := w => g(w, n);
+  var B := w => SumK(n, y => g(w, y));
+  DistK(n, A, B);
+  assert SumK(n, x => A(x) + B(x)) == SumK(n, A) + SumK(n, B);
+}
+
+predicate IncSeq(s: seq<int>, n: nat)
+  requires n <= |s|
+{
+  n < 2 || (s[n - 2] < s[n - 1] && IncSeq(s, n - 1))
+}
+method ExtendIncSeq(s: seq<int>, n: nat) returns (n': nat)
+  requires n < |s|
+  requires forall i :: 0 <= i < n ==> IncSeq(s, i)
+  ensures n <= n' <= |s|
+  ensures forall j :: 0 <= j < n' ==> IncSeq(s, j)
+{
+  if 2 <= n && s[n - 2] < s[n - 1] {
+    n' := n + 1;
+  } else {
+    n' := n;
+  }
+}
+
+datatype BagList = BLNil | BLCons(hd: int, tl: BagList)
+ghost function BagCnt(z: int, l: BagList): nat {
+  match l
+  case BLNil => 0
+  case BLCons(h, t) => (if z == h then 1 else 0) + BagCnt(z, t)
+}
+ghost predicate SameBag(a: BagList, b: BagList) {
+  forall z :: BagCnt(z, a) == BagCnt(z, b)
+}
+lemma SameBagCons(x: int, a: BagList, b: BagList)
+  requires SameBag(a, b)
+{
+  assert SameBag(BLCons(x, a), BLCons(x, b));
+}
+",
+            "refinement specs without ellipsis, arrow-kind canonicalization, positive assertion lowering",
+        );
+    }
 }

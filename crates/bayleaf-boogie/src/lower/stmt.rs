@@ -10,8 +10,9 @@ use bayleaf_resolve::{
 use crate::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    array_dim_length_fn, array_index_field, emit_wf_cmds, lower_decreases_pair_typed, lower_expr,
-    obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
+    array_dim_length_fn, array_index_field, emit_wf_cmds, lower_assert_expr,
+    lower_decreases_pair_typed, lower_expr, obj_in_lowered_frames, wf_expr,
+    wf_expr_with_callee_decreases,
 };
 
 fn assume_var_constraints(
@@ -852,6 +853,20 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             )));
         }
     }
+    let has_older = f.body.is_some() && f.params.iter().any(|p| p.is_older);
+    if has_older {
+        params.push(("$OlderHeap".to_owned(), BoogieSort::Heap));
+        body.push(BoogieCmd::Assume(BoogieExpr::app(
+            "$IsGoodHeap",
+            vec![BoogieExpr::var("$OlderHeap")],
+        )));
+        if uses_heap {
+            body.push(BoogieCmd::Assume(BoogieExpr::app(
+                "$HeapSucc",
+                vec![BoogieExpr::var("$OlderHeap"), ctx.cur_heap.clone()],
+            )));
+        }
+    }
     for (i, tp) in f.type_params.iter().enumerate() {
         let tname = format!("$ty_{i}");
         params.push((tname.clone(), BoogieSort::Int));
@@ -917,6 +932,23 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 let cur_h = ctx.cur_heap.clone();
                 let alloc_cur = crate::lower::expr::lower_allocated_val(ctx, pvar, &p.ty, &cur_h);
                 body.push(BoogieCmd::Assume(alloc_cur));
+            }
+        }
+    }
+    if has_older {
+        let older_h = BoogieExpr::var("$OlderHeap");
+        if let Some(tp) = &f.this_param
+            && !ctx.is_no_references_ty(&tp.ty)
+        {
+            let tv = BoogieExpr::var(format!("v_{}", tp.id.0));
+            let alloc_old = crate::lower::expr::lower_allocated_val(ctx, tv, &tp.ty, &older_h);
+            body.push(BoogieCmd::Assume(alloc_old));
+        }
+        for p in &f.params {
+            if !p.is_older && !ctx.is_no_references_ty(&p.ty) {
+                let pv = BoogieExpr::var(format!("v_{}", p.id.0));
+                let alloc_old = crate::lower::expr::lower_allocated_val(ctx, pv, &p.ty, &older_h);
+                body.push(BoogieCmd::Assume(alloc_old));
             }
         }
     }
@@ -997,6 +1029,27 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         ctx.def_rec_scc = None;
         body.push(BoogieCmd::Assign(vec![(ret_var.clone(), lowered_body)]));
 
+        if has_older && matches!(f.return_ty.unwrap_subset_base(), Ty::Bool) {
+            let older_h = BoogieExpr::var("$OlderHeap");
+            for p in &f.params {
+                if p.is_older && !ctx.is_no_references_ty(&p.ty) {
+                    let pv = BoogieExpr::var(format!("v_{}", p.id.0));
+                    let alloc_old =
+                        crate::lower::expr::lower_allocated_val(ctx, pv, &p.ty, &older_h);
+                    let meta = ctx.alloc_assert(
+                        p.span,
+                        None,
+                        "predicate's 'older' parameter might not be allocated in an older state",
+                        "well-formedness",
+                    );
+                    body.push(BoogieCmd::Assert(
+                        meta,
+                        BoogieExpr::implies(BoogieExpr::var(&ret_var), alloc_old),
+                    ));
+                }
+            }
+        }
+
         if let Some(tc) = ctx.type_constraint(&BoogieExpr::var(&ret_var), &f.return_ty) {
             let meta = ctx.alloc_assert(
                 fbody.span,
@@ -1029,15 +1082,16 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             let mut e_obs = Vec::new();
             wf_expr(ctx, &replaced, &ens_env, ls_lz.as_ref(), &mut e_obs);
             emit_wf_cmds(ctx, e_obs, &mut body);
-            let e_cond = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
+            let e_assert = lower_assert_expr(ctx, &replaced, &ens_env, ls_lz.clone());
+            let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
             let meta = ctx.alloc_assert(
                 ens.span,
                 Some(f.span),
                 "a postcondition could not be proved on this return path",
                 "postcondition violation",
             );
-            body.push(BoogieCmd::Assert(meta, e_cond.clone()));
-            body.push(BoogieCmd::Assume(e_cond));
+            body.push(BoogieCmd::Assert(meta, e_assert));
+            body.push(BoogieCmd::Assume(e_assume));
         }
     }
 
@@ -2251,7 +2305,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             } else {
                 ens.expr.clone()
             };
-            let lowered = lower_expr(ctx, &eff_ens, &env, fuel.clone());
+            let lowered = lower_assert_expr(ctx, &eff_ens, &env, fuel.clone());
             ensures_list.push((ens.span, lowered));
         }
     }
@@ -3713,6 +3767,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     is_ghost: true,
                     is_assumption: false,
                     is_new: false,
+                    is_older: false,
                     default: None,
                     span: *lspan,
                 };
@@ -4218,9 +4273,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 out_vars.iter().map(|(n, _)| n.clone()).collect(),
             ));
             for (n, ty) in out_vars {
-                if let Some(tc) = pb.ctx.type_constraint(&BoogieExpr::var(&n), &ty) {
-                    out.push(BoogieCmd::Assume(tc));
-                }
+                assume_var_constraints(pb.ctx, &BoogieExpr::var(&n), &ty, out);
             }
             for ens in &callee.ensures {
                 let eff_ens = if callee.kind == bayleaf_syntax::MethodKind::GreatestLemma
@@ -4436,7 +4489,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 return;
             }
             pb.emit_wf(expr, out);
-            let le = lower_expr(pb.ctx, expr, &pb.env, fuel);
+            let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel);
             pb.ctx.in_ghost_wf = prev_ghost;
             let meta = pb.ctx.alloc_assert_full(
                 sp,
@@ -5042,7 +5095,7 @@ fn lower_while(
     pb.ctx.in_ghost_wf = true;
     for inv in invariants {
         pb.emit_wf(&inv.expr, out);
-        let li = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         let meta = pb.ctx.alloc_assert(
             inv.span,
             None,
@@ -5315,7 +5368,7 @@ fn lower_while(
     }
 
     for inv in invariants {
-        let li = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         let meta = pb.ctx.alloc_assert(
             inv.span,
             None,

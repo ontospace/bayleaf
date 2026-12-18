@@ -2059,10 +2059,17 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             ],
             vec![vec![mult(from_seq.clone(), vx.clone())]],
             None,
-            BoogieExpr::bin(
-                BBinOp::Equiv,
-                BoogieExpr::app("Seq#Contains", vec![vs, vx.clone()]),
-                BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), mult(from_seq, vx)),
+            BoogieExpr::and(
+                BoogieExpr::bin(
+                    BBinOp::Le,
+                    BoogieExpr::int(0),
+                    mult(from_seq.clone(), vx.clone()),
+                ),
+                BoogieExpr::bin(
+                    BBinOp::Equiv,
+                    BoogieExpr::app("Seq#Contains", vec![vs, vx.clone()]),
+                    BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), mult(from_seq, vx)),
+                ),
             ),
         ),
         uses: uses.clone(),

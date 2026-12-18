@@ -4,7 +4,7 @@ pub mod expr;
 pub mod lambda_canon;
 pub mod stmt;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::{
@@ -61,6 +61,7 @@ pub struct LowerCtx<'a> {
     pub in_ghost_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: HashMap<String, i64>,
+    pub type_ctor_decls: BTreeMap<String, usize>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
     pub no_ref_type_params: HashSet<u32>,
@@ -165,6 +166,7 @@ impl<'a> LowerCtx<'a> {
             in_ghost_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: HashMap::new(),
+            type_ctor_decls: BTreeMap::new(),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
             no_ref_type_params,
@@ -272,6 +274,67 @@ impl<'a> LowerCtx<'a> {
         format!("{prefix}_{id}")
     }
 
+    fn intern_type_ctor(&mut self, name: String, args: Vec<BoogieExpr>) -> BoogieExpr {
+        self.type_ctor_decls
+            .entry(name.clone())
+            .or_insert(args.len());
+        BoogieExpr::app(name, args)
+    }
+
+    fn try_compound_type_tag(&mut self, eff_ty: &Ty) -> Option<BoogieExpr> {
+        let (ctor, tag_tys): (String, Vec<&Ty>) = match eff_ty {
+            Ty::Seq(inner) => ("$T_Seq".to_owned(), vec![inner]),
+            Ty::Set(inner) => ("$T_Set".to_owned(), vec![inner]),
+            Ty::ISet(inner) => ("$T_ISet".to_owned(), vec![inner]),
+            Ty::MultiSet(inner) => ("$T_MSet".to_owned(), vec![inner]),
+            Ty::Ghost(inner) => ("$T_Ghost".to_owned(), vec![inner]),
+            Ty::Map(k, v) => ("$T_Map".to_owned(), vec![k, v]),
+            Ty::IMap(k, v) => ("$T_IMap".to_owned(), vec![k, v]),
+            Ty::Array {
+                dims,
+                elem,
+                nullable,
+            } => (
+                format!("$T_Arr_{dims}_{}", usize::from(*nullable)),
+                vec![elem],
+            ),
+            Ty::Tuple(es) if !es.is_empty() => {
+                (format!("$T_Tup_{}", es.len()), es.iter().collect())
+            }
+            Ty::Arrow { kind, params, ret } => {
+                let mut tys: Vec<&Ty> = params.iter().collect();
+                tys.push(ret);
+                (format!("$T_ArrFn_{kind:?}_{}", params.len()), tys)
+            }
+            Ty::Datatype { id, args, .. } if !args.is_empty() => {
+                (format!("$T_Dt_{}", id.0), args.iter().collect())
+            }
+            Ty::Class {
+                id, args, nullable, ..
+            } if !args.is_empty() => (
+                format!("$T_Cls_{}_{}", id.0, usize::from(*nullable)),
+                args.iter().collect(),
+            ),
+            Ty::Trait {
+                id, args, nullable, ..
+            } if !args.is_empty() => (
+                format!("$T_Tr_{}_{}", id.0, usize::from(*nullable)),
+                args.iter().collect(),
+            ),
+            Ty::Opaque { id, args, .. } if !args.is_empty() => {
+                (format!("$T_Op_{}", id.0), args.iter().collect())
+            }
+            Ty::Subset { id, base, args, .. } if !args.is_empty() => {
+                let mut tys = vec![base.as_ref()];
+                tys.extend(args.iter());
+                (format!("$T_Sub_{}", id.0), tys)
+            }
+            _ => return None,
+        };
+        let tags: Vec<BoogieExpr> = tag_tys.into_iter().map(|t| self.type_tag_expr(t)).collect();
+        Some(self.intern_type_ctor(ctor, tags))
+    }
+
     pub fn type_tag_expr(&mut self, ty: &Ty) -> BoogieExpr {
         let substituted;
         let eff_ty = if self.active_type_param_tys.is_empty() {
@@ -289,6 +352,9 @@ impl<'a> LowerCtx<'a> {
             && let Some(e) = self.active_type_param_tags.get(id)
         {
             return e.clone();
+        }
+        if let Some(ctor_tag) = self.try_compound_type_tag(eff_ty) {
+            return ctor_tag;
         }
         let key = canonical_ty_key(eff_ty);
         if let Some(&tag) = self.type_tags.get(&key) {
@@ -991,6 +1057,19 @@ impl<'a> LowerCtx<'a> {
                     vec![vec![mem.clone()]],
                     None,
                     BoogieExpr::implies(mem, rt),
+                ))
+            }
+            Ty::Seq(elem)
+                if matches!(elem.unwrap_subset_base(), Ty::Opaque { .. })
+                    && self.sort_of_ty(elem) != BoogieSort::Box =>
+            {
+                let contains = BoogieExpr::app("Seq#Contains", vec![expr.clone(), bx.clone()]);
+                let rt = BoogieExpr::eq(self.box_expr(self.unbox_expr(bx.clone(), elem), elem), bx);
+                Some(BoogieExpr::forall(
+                    qv,
+                    vec![vec![contains.clone()]],
+                    None,
+                    BoogieExpr::implies(contains, rt),
                 ))
             }
             _ => None,

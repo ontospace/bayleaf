@@ -1048,6 +1048,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         is_ghost: *is_ghost,
                         is_assumption: false,
                         is_new: false,
+                        is_older: false,
                         default: None,
                         span: bv.span,
                     });
@@ -1235,6 +1236,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     is_assumption: (idx == 0 && has_attr(attrs, "assumption"))
                         || has_attr(&bv.attrs, "assumption"),
                     is_new: false,
+                    is_older: false,
                     default: None,
                     span: bv.span,
                 });
@@ -1311,6 +1313,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         is_ghost: *is_ghost,
                         is_assumption: false,
                         is_new: false,
+                        is_older: false,
                         default: None,
                         span: e.span,
                     });
@@ -1873,6 +1876,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 is_ghost: false,
                 is_assumption: false,
                 is_new: false,
+                is_older: false,
                 default: None,
                 span: var.span,
             };
@@ -2504,6 +2508,7 @@ fn resolve_is_failure_expr(
                         is_ghost: tmp.is_ghost,
                         is_assumption: false,
                         is_new: false,
+                        is_older: false,
                         default: None,
                         span: tmp.span,
                     }],
@@ -2654,6 +2659,7 @@ fn resolve_extract_into_expr(
                         is_ghost: tmp.is_ghost,
                         is_assumption: false,
                         is_new: false,
+                        is_older: false,
                         default: None,
                         span: tmp.span,
                     }],
@@ -2706,6 +2712,7 @@ fn hoist_expr_to_local(
                 is_ghost,
                 is_assumption: false,
                 is_new: false,
+                is_older: false,
                 default: None,
                 span: sp,
             }],
@@ -2806,6 +2813,7 @@ fn build_bind_or_return_method_stmts(
         is_ghost,
         is_assumption: false,
         is_new: false,
+        is_older: false,
         default: None,
         span,
     };
@@ -2850,6 +2858,7 @@ fn build_bind_or_return_method_stmts(
                         is_ghost,
                         is_assumption: false,
                         is_new: false,
+                        is_older: false,
                         default: None,
                         span,
                     }],
@@ -3019,6 +3028,7 @@ fn build_bind_or_return_vardecl_expr_stmts(
         is_ghost,
         is_assumption: false,
         is_new: false,
+        is_older: false,
         default: None,
         span,
     };
@@ -3104,6 +3114,7 @@ fn build_bind_or_return_assign_expr_stmts(
         is_ghost,
         is_assumption: false,
         is_new: false,
+        is_older: false,
         default: None,
         span,
     };

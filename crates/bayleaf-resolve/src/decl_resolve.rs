@@ -816,6 +816,7 @@ fn register_iterator(
             is_ghost: false,
             is_assumption: false,
             is_new: false,
+            is_older: false,
             default: None,
             span: it.span,
         }],
@@ -945,6 +946,7 @@ fn register_type_decl(
                     is_ghost: false,
                     is_assumption: false,
                     is_new: false,
+                    is_older: false,
                     default: None,
                     span: binder.span,
                 },
@@ -1240,29 +1242,45 @@ fn apply_refinement(
             }
         }
         if pf.mod_idx == item.mod_idx
-            && pf.decl.is_refining
             && let Some(orig) = parent_funcs.get(&(
                 pf.enclosing_datatype
                     .and_then(|id| owner_names.get(&id).cloned()),
                 pf.decl.name.name.clone(),
             ))
         {
-            if pf.decl.params.is_empty() {
-                pf.decl.params.clone_from(&orig.params);
+            let return_name_compatible = pf.decl.return_name.is_none()
+                || orig.return_name.is_none()
+                || pf.decl.return_name.as_ref().map(|i| &i.name)
+                    == orig.return_name.as_ref().map(|i| &i.name);
+            let params_compatible = pf.decl.is_refining
+                || (!item.is_replaces
+                    && pf.enclosing_datatype.is_none()
+                    && return_name_compatible
+                    && (pf.decl.params.is_empty()
+                        || (pf.decl.params.len() == orig.params.len()
+                            && pf.decl.params.iter().zip(&orig.params).all(|(a, b)| {
+                                a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
+                            }))));
+            if params_compatible {
+                if pf.decl.params.is_empty() {
+                    pf.decl.params.clone_from(&orig.params);
+                }
+                if pf.decl.return_type.is_none() {
+                    pf.decl.return_type.clone_from(&orig.return_type);
+                }
+                if pf.decl.return_name.is_none() {
+                    pf.decl.return_name.clone_from(&orig.return_name);
+                }
+                if pf.decl.type_params.is_empty() {
+                    pf.decl.type_params.clone_from(&orig.type_params);
+                }
+                if pf.decl.body.is_none() {
+                    pf.decl.body.clone_from(&orig.body);
+                }
+                let mut merged_specs = orig.specs.clone();
+                merged_specs.extend(pf.decl.specs.clone());
+                pf.decl.specs = merged_specs;
             }
-            if pf.decl.return_type.is_none() {
-                pf.decl.return_type.clone_from(&orig.return_type);
-                pf.decl.return_name.clone_from(&orig.return_name);
-            }
-            if pf.decl.type_params.is_empty() {
-                pf.decl.type_params.clone_from(&orig.type_params);
-            }
-            if pf.decl.body.is_none() {
-                pf.decl.body.clone_from(&orig.body);
-            }
-            let mut merged_specs = orig.specs.clone();
-            merged_specs.extend(pf.decl.specs.clone());
-            pf.decl.specs = merged_specs;
         }
     }
 
@@ -1309,7 +1327,6 @@ fn apply_refinement(
             }
         }
         if pm.mod_idx == item.mod_idx
-            && pm.decl.is_refining
             && let Some(name) = pm.decl.name.as_ref().map(|n| &n.name)
             && let Some(orig) = parent_methods.get(&(
                 pm.enclosing_datatype
@@ -1317,68 +1334,85 @@ fn apply_refinement(
                 name.clone(),
             ))
         {
-            if orig.body.is_some()
-                && let Some(child_blk) = &pm.decl.body
+            let params_match = pm.decl.params.is_empty()
+                || (pm.decl.params.len() == orig.params.len()
+                    && pm.decl.params.iter().zip(&orig.params).all(|(a, b)| {
+                        a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
+                    }));
+            let returns_match = pm.decl.returns.is_empty()
+                || (pm.decl.returns.len() == orig.returns.len()
+                    && pm.decl.returns.iter().zip(&orig.returns).all(|(a, b)| {
+                        a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
+                    }));
+            if pm.decl.is_refining
+                || (!item.is_replaces
+                    && pm.enclosing_datatype.is_none()
+                    && params_match
+                    && returns_match)
             {
-                let mut inherited_var_names = HashSet::new();
-                if block_has_skeleton(child_blk) {
-                    for r in &orig.returns {
-                        if let Some(rn) = &r.name {
-                            inherited_var_names.insert(rn.name.clone());
+                if orig.body.is_some()
+                    && let Some(child_blk) = &pm.decl.body
+                {
+                    let mut inherited_var_names = HashSet::new();
+                    if block_has_skeleton(child_blk) {
+                        for r in &orig.returns {
+                            if let Some(rn) = &r.name {
+                                inherited_var_names.insert(rn.name.clone());
+                            }
+                        }
+                        if let Some(orig_blk) = &orig.body {
+                            collect_ast_var_decl_names(&orig_blk.stmts, &mut inherited_var_names);
                         }
                     }
-                    if let Some(orig_blk) = &orig.body {
-                        collect_ast_var_decl_names(&orig_blk.stmts, &mut inherited_var_names);
-                    }
-                }
-                let mut parent_fields = HashSet::new();
-                if let Some(oname) = pm.enclosing_datatype.and_then(|id| owner_names.get(&id)) {
-                    for pc in &pending.classes {
-                        if ancestor_mods.contains(&pc.mod_idx) && pc.decl.name.name == *oname {
-                            for (fld, _, _) in &pc.fields {
-                                for (fname, _) in &fld.names {
-                                    parent_fields.insert(fname.name.clone());
+                    let mut parent_fields = HashSet::new();
+                    if let Some(oname) = pm.enclosing_datatype.and_then(|id| owner_names.get(&id)) {
+                        for pc in &pending.classes {
+                            if ancestor_mods.contains(&pc.mod_idx) && pc.decl.name.name == *oname {
+                                for (fld, _, _) in &pc.fields {
+                                    for (fname, _) in &fld.names {
+                                        parent_fields.insert(fname.name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        for pt in &pending.traits {
+                            if ancestor_mods.contains(&pt.mod_idx) && pt.decl.name.name == *oname {
+                                for (fld, _, _) in &pt.fields {
+                                    for (fname, _) in &fld.names {
+                                        parent_fields.insert(fname.name.clone());
+                                    }
                                 }
                             }
                         }
                     }
-                    for pt in &pending.traits {
-                        if ancestor_mods.contains(&pt.mod_idx) && pt.decl.name.name == *oname {
-                            for (fld, _, _) in &pt.fields {
-                                for (fname, _) in &fld.names {
-                                    parent_fields.insert(fname.name.clone());
-                                }
-                            }
+                    ctx.refined_method_info.entry(pm.id).or_insert_with(|| {
+                        crate::scope::RefinedMethodInfo {
+                            child_own_body_span: child_blk.span,
+                            parent_vars: inherited_var_names,
+                            parent_fields,
                         }
-                    }
+                    });
                 }
-                ctx.refined_method_info.entry(pm.id).or_insert_with(|| {
-                    crate::scope::RefinedMethodInfo {
-                        child_own_body_span: child_blk.span,
-                        parent_vars: inherited_var_names,
-                        parent_fields,
-                    }
-                });
+                if pm.decl.params.is_empty() {
+                    pm.decl.params.clone_from(&orig.params);
+                }
+                if pm.decl.returns.is_empty() {
+                    pm.decl.returns.clone_from(&orig.returns);
+                }
+                if pm.decl.type_params.is_empty() {
+                    pm.decl.type_params.clone_from(&orig.type_params);
+                }
+                if pm.decl.body.is_none() {
+                    pm.decl.body.clone_from(&orig.body);
+                } else if let (Some(child_blk), Some(orig_blk)) = (&mut pm.decl.body, &orig.body)
+                    && block_has_skeleton(child_blk)
+                {
+                    merge_skeleton_block(child_blk, orig_blk);
+                }
+                let mut merged_specs = orig.specs.clone();
+                merged_specs.extend(pm.decl.specs.clone());
+                pm.decl.specs = merged_specs;
             }
-            if pm.decl.params.is_empty() {
-                pm.decl.params.clone_from(&orig.params);
-            }
-            if pm.decl.returns.is_empty() {
-                pm.decl.returns.clone_from(&orig.returns);
-            }
-            if pm.decl.type_params.is_empty() {
-                pm.decl.type_params.clone_from(&orig.type_params);
-            }
-            if pm.decl.body.is_none() {
-                pm.decl.body.clone_from(&orig.body);
-            } else if let (Some(child_blk), Some(orig_blk)) = (&mut pm.decl.body, &orig.body)
-                && block_has_skeleton(child_blk)
-            {
-                merge_skeleton_block(child_blk, orig_blk);
-            }
-            let mut merged_specs = orig.specs.clone();
-            merged_specs.extend(pm.decl.specs.clone());
-            pm.decl.specs = merged_specs;
         }
     }
 
@@ -1609,6 +1643,7 @@ fn apply_refinement(
                     is_ghost: false,
                     is_assumption: false,
                     is_new: false,
+                    is_older: false,
                     default: None,
                     span: b.span,
                 })
@@ -3549,6 +3584,7 @@ fn register_newtype(
         is_ghost: false,
         is_assumption: false,
         is_new: false,
+        is_older: false,
         default: None,
         span: b.span,
     });
@@ -4010,6 +4046,7 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
         is_ghost: false,
         is_assumption: false,
         is_new: false,
+        is_older: false,
         default: None,
         span,
     })
@@ -4275,6 +4312,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 is_ghost: p.is_ghost,
                 is_assumption: false,
                 is_new: p.is_new,
+                is_older: p.is_older,
                 default: None,
                 span: p.span,
             });
@@ -4302,6 +4340,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             is_ghost: false,
             is_assumption: false,
             is_new: false,
+            is_older: false,
             default: None,
             span: rn.span,
         });
@@ -4353,6 +4392,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 is_ghost: p.is_ghost,
                 is_assumption: false,
                 is_new: p.is_new,
+                is_older: false,
                 default: None,
                 span: p.span,
             });
@@ -4381,6 +4421,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 is_ghost: r.is_ghost,
                 is_assumption: false,
                 is_new: false,
+                is_older: false,
                 default: None,
                 span: r.span,
             });
