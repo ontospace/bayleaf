@@ -10,8 +10,9 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    CompiledProgram, disambiguate_top, escape_char_lit, escape_string_lit, func_is_compiled,
-    is_ghost_stmt, method_is_compiled, qual_type_name, sanitize_ident,
+    CompiledProgram, collect_ghost_locals, compiled_tuple_indices, disambiguate_top,
+    escape_char_lit, escape_string_lit, func_is_compiled, is_ghost_lhs, is_ghost_stmt,
+    method_is_compiled, qual_type_name, sanitize_ident,
 };
 
 const JS_RESERVED: &[&str] = &[
@@ -71,6 +72,7 @@ struct JsCtx<'a> {
     method_names: HashMap<DefId, String>,
     const_names: HashMap<DefId, String>,
     locals: HashMap<LocalId, String>,
+    ghost_locals: HashSet<LocalId>,
     tmp_counter: usize,
     out: String,
     indent: usize,
@@ -135,6 +137,7 @@ impl<'a> JsCtx<'a> {
             method_names,
             const_names,
             locals: HashMap::new(),
+            ghost_locals: HashSet::new(),
             tmp_counter: 0,
             out: String::with_capacity(8192),
             indent: 0,
@@ -220,7 +223,8 @@ const _dafny = {
   toString(v) {
     if (v === null) return "null";
     if (typeof v === "boolean") return v ? "true" : "false";
-    if (typeof v === "bigint" || typeof v === "number") return v.toString();
+    if (typeof v === "bigint") return v.toString();
+    if (typeof v === "number") return Number.isInteger(v) ? v.toFixed(1) : String(v);
     if (typeof v === "string") return v;
     if (v && v._dafnySet) return "{" + v._dafnySet.map(_dafny.toString).join(", ") + "}";
     if (v && v._dafnyMultiSet) {
@@ -236,6 +240,7 @@ const _dafny = {
       if (v._fields.length === 0) return label;
       return label + "(" + v._fields.map((k) => _dafny.toString(v[k])).join(", ") + ")";
     }
+    if (v && v._dafnyClass) return v._dafnyClass;
     if (Array.isArray(v)) {
       if (v._isTuple) return "(" + v.map(_dafny.toString).join(", ") + ")";
       return "[" + v.map(_dafny.toString).join(", ") + "]";
@@ -332,9 +337,7 @@ pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     ctx.out.push('\n');
 
     for dt in &cp.program.datatypes {
-        if !dt.is_codatatype {
-            emit_datatype(&mut ctx, dt);
-        }
+        emit_datatype(&mut ctx, dt);
     }
     for cls in &cp.program.classes {
         emit_class(&mut ctx, cls);
@@ -423,10 +426,17 @@ fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
 
 fn emit_class(ctx: &mut JsCtx<'_>, cls: &ClassHir) {
     let cname = ctx.ty_name(cls.id);
+    let display_cls = if cls.module_path.is_empty() {
+        format!("_module.{}", cls.name)
+    } else {
+        format!("{}.{}", cls.module_path.join("."), cls.name)
+    };
+    let display_esc = escape_string_lit(&display_cls, false);
     ctx.line(&format!("class {cname} {{"));
     ctx.indent += 1;
     ctx.line("constructor() {");
     ctx.indent += 1;
+    ctx.line(&format!("this._dafnyClass = \"{display_esc}\";"));
     for fld in &cls.fields {
         if !fld.is_ghost {
             let fname = sanitize_ident(&fld.name, JS_RESERVED);
@@ -465,6 +475,10 @@ fn emit_const(ctx: &mut JsCtx<'_>, c: &ConstHir) {
 
 fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
     ctx.locals.clear();
+    ctx.ghost_locals = f.by_method.as_deref().map_or_else(HashSet::new, |stmts| {
+        let rets: Vec<VarDeclHir> = f.return_var.iter().cloned().collect();
+        collect_ghost_locals(&f.params, &rets, stmts)
+    });
     let fname = ctx.fn_name(f.id);
     let params: Vec<String> = f
         .params
@@ -505,6 +519,8 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
 
 fn emit_method(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool) {
     ctx.locals.clear();
+    ctx.ghost_locals =
+        collect_ghost_locals(&m.params, &m.returns, m.body.as_deref().unwrap_or(&[]));
     let mname = ctx.method_name(m.id);
     let params: Vec<String> = m
         .params
@@ -577,18 +593,30 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
             }
         }
         TypedStmtKind::Assign { lhs, rhs } => {
-            let mut tmps = Vec::with_capacity(rhs.len());
-            for r in rhs {
+            let pairs: Vec<(&TypedAssignLhs, &TypedAssignRhs)> = lhs
+                .iter()
+                .zip(rhs.iter())
+                .filter(|(l, _)| !is_ghost_lhs(ctx.cp, &ctx.ghost_locals, l))
+                .collect();
+            let mut tmps = Vec::with_capacity(pairs.len());
+            for (l, r) in &pairs {
                 let tmp = format!("_rhs_{}", ctx.tmp_counter);
                 ctx.tmp_counter += 1;
                 let rs = match r {
                     TypedAssignRhs::Expr(e) => js_expr(ctx, e),
-                    TypedAssignRhs::Havoc(_) => "null".to_owned(),
+                    TypedAssignRhs::Havoc(_) => {
+                        let ty = match l {
+                            TypedAssignLhs::Local(_, _, t, _)
+                            | TypedAssignLhs::Field { ty: t, .. }
+                            | TypedAssignLhs::Index { ty: t, .. } => t,
+                        };
+                        js_default(ctx, ty)
+                    }
                 };
                 ctx.line(&format!("const {tmp} = {rs};"));
                 tmps.push(tmp);
             }
-            for (l, t) in lhs.iter().zip(tmps.iter()) {
+            for ((l, _), t) in pairs.into_iter().zip(tmps.iter()) {
                 emit_single_lhs_assign(ctx, l, t);
             }
         }
@@ -618,19 +646,33 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
             } else {
                 format!("{mname}({})", cargs.join(", "))
             };
-            if outs.is_empty() {
+            let total_ret_slots = m_hir.map_or(outs.len(), |m| {
+                m.returns.iter().filter(|r| !r.is_ghost).count()
+            });
+            let mut assigns = Vec::new();
+            let mut slot = 0_usize;
+            for (idx, l) in outs.iter().enumerate() {
+                if m_hir.is_some_and(|m| m.returns.get(idx).is_some_and(|r| r.is_ghost)) {
+                    continue;
+                }
+                if !is_ghost_lhs(ctx.cp, &ctx.ghost_locals, l) {
+                    assigns.push((slot, l));
+                }
+                slot += 1;
+            }
+            if total_ret_slots == 0 || assigns.is_empty() {
                 ctx.line(&format!("{call};"));
-            } else if outs.len() == 1 {
+            } else if total_ret_slots == 1 {
                 let tmp = format!("_call_{}", ctx.tmp_counter);
                 ctx.tmp_counter += 1;
                 ctx.line(&format!("const {tmp} = {call};"));
-                emit_single_lhs_assign(ctx, &outs[0], &tmp);
+                emit_single_lhs_assign(ctx, assigns[0].1, &tmp);
             } else {
                 let tmp = format!("_call_{}", ctx.tmp_counter);
                 ctx.tmp_counter += 1;
                 ctx.line(&format!("const {tmp} = {call};"));
-                for (i, l) in outs.iter().enumerate() {
-                    emit_single_lhs_assign(ctx, l, &format!("{tmp}[{i}]"));
+                for (s_idx, l) in assigns {
+                    emit_single_lhs_assign(ctx, l, &format!("{tmp}[{s_idx}]"));
                 }
             }
         }
@@ -936,11 +978,20 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
         TypedExprKind::This => "this".to_owned(),
         TypedExprKind::Null => "null".to_owned(),
         TypedExprKind::Tuple(elems) => {
-            let es: Vec<String> = elems.iter().map(|e| js_expr(ctx, e)).collect();
+            let es: Vec<String> = if let Some(ids) = compiled_tuple_indices(ctx.cp, &expr.ty) {
+                ids.into_iter()
+                    .filter_map(|i| elems.get(i).map(|e| js_expr(ctx, e)))
+                    .collect()
+            } else {
+                elems.iter().map(|e| js_expr(ctx, e)).collect()
+            };
             format!("_dafny.tuple({})", es.join(", "))
         }
         TypedExprKind::TupleIndex { receiver, index } => {
-            format!("({})[{index}]", js_expr(ctx, receiver))
+            let mapped = compiled_tuple_indices(ctx.cp, &receiver.ty)
+                .and_then(|ids| ids.iter().position(|&i| i == *index))
+                .unwrap_or(*index);
+            format!("({})[{mapped}]", js_expr(ctx, receiver))
         }
         TypedExprKind::SeqDisplay(elems) => {
             let es: Vec<String> = elems.iter().map(|e| js_expr(ctx, e)).collect();

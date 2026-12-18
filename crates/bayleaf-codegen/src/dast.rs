@@ -3,9 +3,9 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
-    SubsetTypeHir, TraitHir, TypedStmt, TypedStmtKind,
+    SubsetTypeHir, TraitHir, TypedAssignLhs, TypedStmt, TypedStmtKind, VarDeclHir,
 };
-use bayleaf_resolve::types::{DefId, Ty};
+use bayleaf_resolve::types::{DefId, LocalId, Ty};
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -228,5 +228,116 @@ pub fn disambiguate_top<S: std::hash::BuildHasher>(
         let renamed = format!("{clean}_{}", id.0);
         used.insert(renamed.clone());
         renamed
+    }
+}
+
+#[must_use]
+pub fn compiled_tuple_indices(cp: &CompiledProgram<'_>, ty: &Ty) -> Option<Vec<usize>> {
+    match cp.unwrap_ty(ty) {
+        Ty::Tuple(ts) => Some(
+            ts.iter()
+                .enumerate()
+                .filter_map(|(i, t)| (!matches!(t, Ty::Ghost(_))).then_some(i))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn collect_ghost_locals(
+    params: &[VarDeclHir],
+    outs: &[VarDeclHir],
+    stmts: &[TypedStmt],
+) -> HashSet<LocalId> {
+    fn visit_stmts(stmts: &[TypedStmt], out: &mut HashSet<LocalId>) {
+        for s in stmts {
+            match &s.kind {
+                TypedStmtKind::Block(inner) | TypedStmtKind::Opaque { body: inner, .. } => {
+                    visit_stmts(inner, out);
+                }
+                TypedStmtKind::VarDecl { vars, .. } => {
+                    for v in vars {
+                        if v.is_ghost {
+                            out.insert(v.id);
+                        }
+                    }
+                }
+                TypedStmtKind::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    visit_stmts(then_branch, out);
+                    if let Some(eb) = else_branch {
+                        visit_stmts(std::slice::from_ref(eb.as_ref()), out);
+                    }
+                }
+                TypedStmtKind::IfCase { cases } => {
+                    for (_, body, _) in cases {
+                        visit_stmts(body, out);
+                    }
+                }
+                TypedStmtKind::While { body, .. } | TypedStmtKind::Forall { body, .. } => {
+                    if let Some(b) = body {
+                        visit_stmts(b, out);
+                    }
+                }
+                TypedStmtKind::For { var, body, .. } => {
+                    if var.is_ghost {
+                        out.insert(var.id);
+                    }
+                    if let Some(b) = body {
+                        visit_stmts(b, out);
+                    }
+                }
+                TypedStmtKind::Match { cases, .. } => {
+                    for c in cases {
+                        visit_stmts(&c.body, out);
+                    }
+                }
+                TypedStmtKind::Label { stmt, .. } => {
+                    visit_stmts(std::slice::from_ref(stmt.as_ref()), out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = HashSet::new();
+    for v in params.iter().chain(outs.iter()) {
+        if v.is_ghost {
+            out.insert(v.id);
+        }
+    }
+    visit_stmts(stmts, &mut out);
+    out
+}
+
+#[must_use]
+pub fn is_ghost_lhs<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    ghost_locals: &HashSet<LocalId, S>,
+    lhs: &TypedAssignLhs,
+) -> bool {
+    match lhs {
+        TypedAssignLhs::Local(id, _, _, _) => ghost_locals.contains(id),
+        TypedAssignLhs::Field {
+            receiver,
+            owner,
+            field,
+            ..
+        } => {
+            let cid = owner.or_else(|| match cp.unwrap_ty(&receiver.ty) {
+                Ty::Class { id, .. } => Some(*id),
+                _ => None,
+            });
+            cid.is_some_and(|id| {
+                cp.classes
+                    .get(&id)
+                    .is_some_and(|cls| cls.fields.iter().any(|f| f.name == *field && f.is_ghost))
+            })
+        }
+        TypedAssignLhs::Index { .. } => false,
     }
 }
