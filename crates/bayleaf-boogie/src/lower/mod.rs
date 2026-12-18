@@ -579,6 +579,23 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
+    pub fn has_lit_wrap(&self, ty: &Ty) -> bool {
+        matches!(
+            self.sort_of_ty(ty),
+            BoogieSort::Bool
+                | BoogieSort::Int
+                | BoogieSort::Char
+                | BoogieSort::Real
+                | BoogieSort::Seq
+                | BoogieSort::Set
+                | BoogieSort::MultiSet
+                | BoogieSort::Map
+                | BoogieSort::Datatype
+                | BoogieSort::Box
+        )
+    }
+
+    #[must_use]
     pub fn eq_expr(&self, left: BoogieExpr, right: BoogieExpr, ty: &Ty) -> BoogieExpr {
         match ty.unwrap_subset_base() {
             Ty::Seq(_) => BoogieExpr::app("Seq#Equal", vec![left, right]),

@@ -3533,45 +3533,12 @@ fn resolve_assign_lhs(
             member,
             span,
             ..
-        } => {
-            let rec = resolve_expr(ctx, scope, receiver, None);
-            let rec_ty = ctx.unifier.resolve(&rec.ty);
-            let owner = crate::expr_resolve::lookup_field_owner_on_ty(ctx, &rec_ty, &member.name);
-            let ty = if matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
-                let res = ctx.unifier.fresh_proxy();
-                if matches!(rec_ty, Ty::Proxy(_)) {
-                    ctx.deferred_members.push(DeferredMemberCheck {
-                        mod_idx: scope.mod_idx,
-                        rec_ty,
-                        member: member.name.clone(),
-                        result_ty: res.clone(),
-                        is_call: false,
-                        span: *span,
-                    });
-                }
-                res
-            } else if let Some(ft) =
-                crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, &member.name)
-            {
-                ft
-            } else {
-                ctx.error(
-                    *span,
-                    format!(
-                        "unresolved assignable field '{}' on '{rec_ty}'",
-                        member.name
-                    ),
-                );
-                return None;
-            };
-            Some(TypedAssignLhs::Field {
-                receiver: Box::new(rec),
-                owner,
-                field: member.name.clone(),
-                ty,
-                span: *span,
-            })
-        }
+        } => resolve_assign_field_lhs(ctx, scope, receiver, &member.name, *span),
+        Expr::TupleIndex {
+            receiver,
+            index,
+            span,
+        } => resolve_assign_field_lhs(ctx, scope, receiver, index, *span),
         Expr::Index {
             receiver,
             indices,
@@ -3618,6 +3585,49 @@ fn resolve_assign_lhs(
         }
         _ => None,
     }
+}
+
+fn resolve_assign_field_lhs(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    receiver: &Expr,
+    field_name: &str,
+    span: Span,
+) -> Option<TypedAssignLhs> {
+    let rec = resolve_expr(ctx, scope, receiver, None);
+    let rec_ty = ctx.unifier.resolve(&rec.ty);
+    let owner = crate::expr_resolve::lookup_field_owner_on_ty(ctx, &rec_ty, field_name);
+    let ty = if matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
+        let res = ctx.unifier.fresh_proxy();
+        if matches!(rec_ty, Ty::Proxy(_)) {
+            ctx.deferred_members.push(DeferredMemberCheck {
+                mod_idx: scope.mod_idx,
+                rec_ty,
+                member: field_name.to_owned(),
+                result_ty: res.clone(),
+                is_call: false,
+                span,
+            });
+        }
+        res
+    } else if let Some(ft) =
+        crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, field_name)
+    {
+        ft
+    } else {
+        ctx.error(
+            span,
+            format!("unresolved assignable field '{field_name}' on '{rec_ty}'"),
+        );
+        return None;
+    };
+    Some(TypedAssignLhs::Field {
+        receiver: Box::new(rec),
+        owner,
+        field: field_name.to_owned(),
+        ty,
+        span,
+    })
 }
 
 fn resolve_assign_rhs(

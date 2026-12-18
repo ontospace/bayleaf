@@ -170,7 +170,7 @@ pub struct PendingFunction {
     pub decl: FunctionDecl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingMethod {
     pub id: DefId,
     pub mod_idx: usize,
@@ -1085,6 +1085,7 @@ fn apply_refinement(
     let child_import_aliases: HashSet<String> =
         child_imports.iter().map(|(a, _, _)| a.clone()).collect();
 
+    let mut overrides_parent_import = false;
     for (dest, _, p_imp) in &pending.imports {
         if *dest != parent_mod {
             continue;
@@ -1096,12 +1097,16 @@ fn apply_refinement(
             .or_else(|| p_imp.target.last().map(|i| i.name.as_str()));
         if let Some(pa) = p_alias
             && let Some((_, c_opened, c_span)) = child_imports.iter().find(|(a, _, _)| a == pa)
-            && *c_opened != p_imp.opened
         {
-            pending.pre_validation_diags.push((
-                *c_span,
-                format!("import '{pa}' in refining module must match parent's 'opened' modifier"),
-            ));
+            overrides_parent_import = true;
+            if *c_opened != p_imp.opened {
+                pending.pre_validation_diags.push((
+                    *c_span,
+                    format!(
+                        "import '{pa}' in refining module must match parent's 'opened' modifier"
+                    ),
+                ));
+            }
         }
     }
 
@@ -1458,6 +1463,10 @@ fn apply_refinement(
                 ),
             ));
         }
+    }
+
+    if overrides_parent_import {
+        clone_inherited_module_members(ctx, pending, item.mod_idx, &ancestor_mods);
     }
 
     // Merge refining `class C ...`, `datatype D ...`, and `newtype N ...` declarations.
@@ -2033,6 +2042,183 @@ fn apply_refinement(
 
     visiting.remove(&item.mod_idx);
     visited.insert(item.mod_idx);
+}
+
+fn clone_inherited_module_members(
+    ctx: &mut ResolverCtx,
+    pending: &mut PendingUnits,
+    child_mod_idx: usize,
+    ancestor_mods: &[usize],
+) {
+    let child_mod_path = ctx.modules[child_mod_idx].path.clone();
+    clone_inherited_module_functions(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
+    clone_inherited_module_methods(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
+}
+
+fn clone_inherited_module_functions(
+    ctx: &mut ResolverCtx,
+    pending: &mut PendingUnits,
+    child_mod_idx: usize,
+    ancestor_mods: &[usize],
+    child_mod_path: &[String],
+) {
+    let existing_fn_names: HashSet<String> = pending
+        .functions
+        .iter()
+        .filter(|pf| pf.mod_idx == child_mod_idx && pf.enclosing_datatype.is_none())
+        .map(|pf| pf.decl.name.name.clone())
+        .collect();
+    let mut anc_fns: HashMap<String, PendingFunction> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for pf in &pending.functions {
+            if pf.mod_idx == anc
+                && pf.enclosing_datatype.is_none()
+                && !existing_fn_names.contains(&pf.decl.name.name)
+            {
+                anc_fns.insert(pf.decl.name.name.clone(), pf.clone());
+            }
+        }
+    }
+    for (_, orig_pf) in anc_fns {
+        let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
+            continue;
+        };
+        let new_id = ctx.alloc_def();
+        let mut cloned_decl = orig_pf.decl;
+        cloned_decl.is_refining = false;
+        let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
+        let boogie_name = make_boogie_name(child_mod_path, None, &orig_f_hir.name);
+        ctx.program.functions.push(FunctionHir {
+            id: new_id,
+            module_path: child_mod_path.to_vec(),
+            name: orig_f_hir.name.clone(),
+            full_name: orig_f_hir.name.clone(),
+            boogie_name,
+            enclosing_datatype: None,
+            is_static: orig_f_hir.is_static,
+            kind: orig_f_hir.kind,
+            is_ghost: orig_f_hir.is_ghost,
+            is_opaque: orig_f_hir.is_opaque,
+            is_abstemious: orig_f_hir.is_abstemious,
+            is_axiom: orig_f_hir.is_axiom,
+            is_concurrent: orig_f_hir.is_concurrent,
+            verify_disabled: orig_f_hir.verify_disabled,
+            is_recursive: false,
+            scc_id: None,
+            fuel: orig_f_hir.fuel,
+            type_params: tp_hirs,
+            k_param: None,
+            this_param: None,
+            params: Vec::new(),
+            return_var: None,
+            return_ty: Ty::Bool,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            reads: Vec::new(),
+            reads_star: false,
+            decreases: Vec::new(),
+            has_explicit_decreases: false,
+            body: None,
+            by_method: None,
+            file_id: orig_f_hir.file_id,
+            is_included: orig_f_hir.is_included,
+            span: orig_f_hir.span,
+        });
+        pending.functions.push(PendingFunction {
+            id: new_id,
+            mod_idx: child_mod_idx,
+            enclosing_datatype: None,
+            type_param_map: tp_map,
+            decl: cloned_decl,
+        });
+        ctx.modules[child_mod_idx]
+            .values
+            .insert(orig_f_hir.name, ValueDef::Function(new_id));
+    }
+}
+
+fn clone_inherited_module_methods(
+    ctx: &mut ResolverCtx,
+    pending: &mut PendingUnits,
+    child_mod_idx: usize,
+    ancestor_mods: &[usize],
+    child_mod_path: &[String],
+) {
+    let existing_m_names: HashSet<String> = pending
+        .methods
+        .iter()
+        .filter(|pm| pm.mod_idx == child_mod_idx && pm.enclosing_datatype.is_none())
+        .filter_map(|pm| pm.decl.name.as_ref().map(|n| n.name.clone()))
+        .collect();
+    let mut anc_methods: HashMap<String, PendingMethod> = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        for pm in &pending.methods {
+            if pm.mod_idx == anc
+                && pm.enclosing_datatype.is_none()
+                && let Some(mname) = pm.decl.name.as_ref().map(|n| &n.name)
+                && !existing_m_names.contains(mname)
+            {
+                anc_methods.insert(mname.clone(), pm.clone());
+            }
+        }
+    }
+    for (_, orig_pm) in anc_methods {
+        let Some(orig_m_hir) = ctx.method(orig_pm.id).cloned() else {
+            continue;
+        };
+        let new_id = ctx.alloc_def();
+        let mut cloned_decl = orig_pm.decl;
+        cloned_decl.is_refining = false;
+        let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
+        let boogie_name = make_boogie_name(child_mod_path, None, &orig_m_hir.name);
+        ctx.program.methods.push(MethodHir {
+            id: new_id,
+            module_path: child_mod_path.to_vec(),
+            name: orig_m_hir.name.clone(),
+            full_name: orig_m_hir.name.clone(),
+            boogie_name,
+            enclosing_datatype: None,
+            is_static: orig_m_hir.is_static,
+            kind: orig_m_hir.kind,
+            is_ghost: orig_m_hir.is_ghost,
+            is_test: orig_m_hir.is_test,
+            is_opaque: orig_m_hir.is_opaque,
+            is_axiom: orig_m_hir.is_axiom,
+            is_concurrent: orig_m_hir.is_concurrent,
+            verify_disabled: orig_m_hir.verify_disabled,
+            is_recursive: false,
+            scc_id: None,
+            induction_disabled: orig_m_hir.induction_disabled,
+            induction_vars: Vec::new(),
+            type_params: tp_hirs,
+            k_param: None,
+            this_param: None,
+            params: Vec::new(),
+            returns: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            reads: Vec::new(),
+            has_explicit_reads: false,
+            reads_star: false,
+            modifies: Vec::new(),
+            decreases: Vec::new(),
+            has_explicit_decreases: false,
+            body: None,
+            file_id: orig_m_hir.file_id,
+            is_included: orig_m_hir.is_included,
+            span: orig_m_hir.span,
+        });
+        pending.methods.push(PendingMethod {
+            id: new_id,
+            mod_idx: child_mod_idx,
+            enclosing_datatype: None,
+            type_param_map: tp_map,
+            decl: cloned_decl,
+        });
+        ctx.modules[child_mod_idx]
+            .values
+            .insert(orig_m_hir.name, ValueDef::Method(new_id));
+    }
 }
 
 fn is_assert_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {

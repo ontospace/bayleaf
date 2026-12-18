@@ -4441,4 +4441,105 @@ lemma AddRecLemma()
             "MethodCall cur_this order for args, non-recursive recursive-wrapper inlining, two-phase constructor & assert ... refinement, widened local propagation, lexicographic assert forall induction",
         );
     }
+
+    #[test]
+    fn wave2l_lit_unroll_ref_multiset_update_refinement_import_stmtexpr_targs_and_such_that() {
+        assert_verify_ok(
+            &[],
+            r"
+class ListNode<T> {
+  ghost var repr: set<object>
+  var val: T
+  var next: ListNode?<T>
+  ghost predicate Valid()
+    reads this, repr
+  {
+    this in repr &&
+    (next != null ==> next in repr && next.repr <= repr && this !in next.repr && next.Valid())
+  }
+  constructor Init(v: T, n: ListNode?<T>)
+    requires n != null ==> n.Valid()
+    ensures Valid() && fresh(repr - (if n == null then {} else n.repr))
+  {
+    val := v;
+    next := n;
+    if n == null { repr := {this}; } else { repr := {this} + n.repr; }
+  }
+}
+abstract module Ord {
+  type T
+  predicate Leq(a: T, b: T)
+  lemma Totality(a: T, b: T)
+    ensures Leq(a, b) || Leq(b, a)
+}
+abstract module S {
+  import O : Ord
+  ghost predicate PairSorted(a: array<O.T>)
+    requires a.Length == 2
+    reads a
+  { O.Leq(a[0], a[1]) }
+  method SwapInt(a: array<int>)
+    requires a.Length == 2
+    modifies a
+    ensures multiset(a[..]) == old(multiset(a[..]))
+  {
+    a[0], a[1] := a[1], a[0];
+  }
+  method Check(a: array<O.T>)
+    requires a.Length == 2
+    modifies a
+    ensures PairSorted(a)
+  {
+    O.Totality(a[0], a[1]);
+    if !O.Leq(a[0], a[1]) { a[0], a[1] := a[1], a[0]; }
+  }
+}
+module ConcreteOrd refines Ord {
+  type T = int
+  predicate Leq ... { a <= b }
+  lemma Totality ... { }
+}
+module Client {
+  module ConcreteS refines S { import O = ConcreteOrd }
+  method MainTest() {
+    var a := new int[2];
+    a[0] := 5;
+    a[1] := 2;
+    ConcreteS.SwapInt(a);
+    ConcreteS.Check(a);
+    assert ConcreteS.O.Leq(a[0], a[1]);
+  }
+}
+ghost predicate IsTrue<T>(x: T)
+lemma ProveTrue<T>(x: T)
+  ensures IsTrue(x)
+{ assume false; }
+ghost function UseStmt<T>(x: T, n: nat): nat
+  decreases n
+{
+  if n == 0 then (ProveTrue(x); assert IsTrue(x); 0)
+  else (ProveTrue(x); assert IsTrue(x); 1 + UseStmt(x, n - 1))
+}
+ghost function FRec(n: nat): nat { if n == 0 then 0 else FRec(n - 1) }
+lemma AssertForallFuel(k: nat)
+  requires k > 0
+  ensures FRec(k) == FRec(k - 1)
+{
+  assert forall x: nat :: 0 < x ==> FRec(x) == FRec(x - 1);
+}
+class DigitField {
+  var 0_1_0: int
+  method Set()
+    modifies this
+  {
+    this.0_1_0 := 007;
+    assert this.0_1_0 == 00_07.0_0 as int;
+    var z: nat :| true;
+    assert 0 <= z;
+  }
+}
+",
+            "Ref literal-unroll loop prevention, MultiSet Seq#Update axiom, refining import module member cloning, StmtExpr type_args & assert forall fuel, numeric field & leading-zero real & trivial nat SuchThat",
+        );
+    }
 }

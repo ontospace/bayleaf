@@ -61,12 +61,17 @@ fn normalize_real_lit(raw: &str) -> String {
         let upos = pos.unsigned_abs();
         if upos >= digits.len() {
             let zeros = "0".repeat(upos - digits.len());
-            format!("{digits}{zeros}.0")
+            let int_part = format!("{digits}{zeros}");
+            let trimmed = int_part.trim_start_matches('0');
+            let int_clean = if trimmed.is_empty() { "0" } else { trimmed };
+            format!("{int_clean}.0")
         } else {
             let hi = digits.get(..upos).unwrap_or("0");
+            let trimmed = hi.trim_start_matches('0');
+            let hi_clean = if trimmed.is_empty() { "0" } else { trimmed };
             let lo = digits.get(upos..).unwrap_or("0");
             let lo_nonempty = if lo.is_empty() { "0" } else { lo };
-            format!("{hi}.{lo_nonempty}")
+            format!("{hi_clean}.{lo_nonempty}")
         }
     };
     format!("{sign}{body}")
@@ -4393,6 +4398,7 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     stmt_span: Span,
     method: DefId,
+    type_args: &[Ty],
     receiver: Option<&TypedExpr>,
     args: &[TypedExpr],
     env: &HashMap<LocalId, BoogieExpr, S>,
@@ -4412,13 +4418,13 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     let prev_this = ctx.cur_this.clone();
     let prev_this_sort = ctx.cur_this_sort.clone();
     let mut c_env = HashMap::new();
+    let mut next_this: Option<(BoogieExpr, BoogieSort)> = None;
     if let Some(r) = receiver {
         let lr = lower_expr(ctx, r, env, None);
         if let Some(tp) = &callee.this_param {
             let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &tp.ty);
             c_env.insert(tp.id, coerced.clone());
-            ctx.cur_this = Some(coerced);
-            ctx.cur_this_sort = Some(ctx.sort_of_ty(&tp.ty));
+            next_this = Some((coerced, ctx.sort_of_ty(&tp.ty)));
         }
     } else if let Some(tp) = &callee.this_param
         && let Some(t_e) = prev_this.clone()
@@ -4428,6 +4434,25 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
+    }
+    if let Some((ct, cts)) = next_this {
+        ctx.cur_this = Some(ct);
+        ctx.cur_this_sort = Some(cts);
+    }
+    let prev_tp_tags = ctx.active_type_param_tags.clone();
+    let prev_tp_tys = ctx.active_type_param_tys.clone();
+    let bound_tp_tags: Vec<(u32, BoogieExpr, Ty)> = callee
+        .type_params
+        .iter()
+        .enumerate()
+        .map(|(i, tp)| {
+            let ta = type_args.get(i).cloned().unwrap_or(Ty::Int);
+            (tp.id, ctx.type_tag_expr(&ta), ta)
+        })
+        .collect();
+    for (tp_id, tag, arg) in bound_tp_tags {
+        ctx.active_type_param_tags.insert(tp_id, tag);
+        ctx.active_type_param_tys.insert(tp_id, arg);
     }
     for req in &callee.requires {
         let cond = lower_expr(ctx, &req.expr, &c_env, fuel.cloned());
@@ -4445,6 +4470,8 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
             fuel.cloned(),
         )));
     }
+    ctx.active_type_param_tags = prev_tp_tags;
+    ctx.active_type_param_tys = prev_tp_tys;
     ctx.cur_this = prev_this;
     ctx.cur_this_sort = prev_this_sort;
 }
@@ -4684,6 +4711,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         }
         TypedStmtKind::MethodCall {
             method,
+            type_args,
             receiver,
             args,
             ..
@@ -4691,6 +4719,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             ctx,
             stmt.span,
             *method,
+            type_args,
             receiver.as_ref(),
             args,
             env,

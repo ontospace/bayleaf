@@ -2218,6 +2218,59 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
+    let upd_idx = BoogieExpr::var("i");
+    let upd_val = BoogieExpr::var("v");
+    let upd_elem = BoogieExpr::var("o");
+    let from_seq_upd = BoogieExpr::app(
+        "MultiSet#FromSeq",
+        vec![BoogieExpr::app(
+            "Seq#Update",
+            vec![vs.clone(), upd_idx.clone(), upd_val.clone()],
+        )],
+    );
+    let from_seq_upd_o = mult(from_seq_upd, upd_elem.clone());
+    let old_elem = BoogieExpr::app("Seq#Index", vec![vs.clone(), upd_idx.clone()]);
+    let inc_new = BoogieExpr::Ite(
+        Box::new(BoogieExpr::eq(upd_elem.clone(), upd_val)),
+        Box::new(BoogieExpr::int(1)),
+        Box::new(BoogieExpr::int(0)),
+    );
+    let dec_old = BoogieExpr::Ite(
+        Box::new(BoogieExpr::eq(upd_elem.clone(), old_elem)),
+        Box::new(BoogieExpr::int(1)),
+        Box::new(BoogieExpr::int(0)),
+    );
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("i".to_owned(), BoogieSort::Int),
+                ("v".to_owned(), BoogieSort::Box),
+                ("o".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![from_seq_upd_o.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), upd_idx.clone()),
+                    BoogieExpr::bin(
+                        BBinOp::Lt,
+                        upd_idx,
+                        BoogieExpr::app("Seq#Length", vec![vs.clone()]),
+                    ),
+                ),
+                BoogieExpr::eq(
+                    from_seq_upd_o,
+                    BoogieExpr::bin(
+                        BBinOp::Sub,
+                        BoogieExpr::bin(BBinOp::Add, mult(from_seq.clone(), upd_elem), inc_new),
+                        dec_old,
+                    ),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![

@@ -4337,10 +4337,21 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         || f.params.iter().any(|p| dec_ids.contains(&p.id)));
                 let mut lit_args = Vec::new();
                 let mut lit_env = HashMap::new();
+                let mut any_wrapped = false;
+                let mut any_unwrapped_ref = false;
                 if let Some(tp) = &f.this_param {
                     let v = BoogieExpr::var(format!("v_{}", tp.id.0));
-                    let arg = if !wrap_subset || dec_ids.contains(&tp.id) {
-                        ctx.lit_wrap(v, &tp.ty)
+                    let should_wrap = !wrap_subset || dec_ids.contains(&tp.id);
+                    let arg = if should_wrap {
+                        if ctx.has_lit_wrap(&tp.ty) {
+                            any_wrapped = true;
+                            ctx.lit_wrap(v, &tp.ty)
+                        } else {
+                            if matches!(ctx.sort_of_ty(&tp.ty), BoogieSort::Ref) {
+                                any_unwrapped_ref = true;
+                            }
+                            v
+                        }
                     } else {
                         v
                     };
@@ -4349,96 +4360,137 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 }
                 for p in &f.params {
                     let v = BoogieExpr::var(format!("v_{}", p.id.0));
-                    let arg = if !wrap_subset || dec_ids.contains(&p.id) {
-                        ctx.lit_wrap(v, &p.ty)
+                    let should_wrap = !wrap_subset || dec_ids.contains(&p.id);
+                    let arg = if should_wrap {
+                        if ctx.has_lit_wrap(&p.ty) {
+                            any_wrapped = true;
+                            ctx.lit_wrap(v, &p.ty)
+                        } else {
+                            if matches!(ctx.sort_of_ty(&p.ty), BoogieSort::Ref) {
+                                any_unwrapped_ref = true;
+                            }
+                            v
+                        }
                     } else {
                         v
                     };
                     lit_env.insert(p.id, arg.clone());
                     lit_args.push(arg);
                 }
-                let lit_lhs = f_call_with_ly(Some(ls_ly.clone()), lit_args.clone());
-                let mut lit_req_args = Vec::new();
-                if is_twostate {
-                    lit_req_args.push(BoogieExpr::var("$Heap_old"));
+                if any_wrapped && !any_unwrapped_ref {
+                    let lit_lhs = f_call_with_ly(Some(ls_ly.clone()), lit_args.clone());
+                    let mut lit_req_args = Vec::new();
+                    if is_twostate {
+                        lit_req_args.push(BoogieExpr::var("$Heap_old"));
+                    }
+                    if uses_heap {
+                        lit_req_args.push(BoogieExpr::var("$Heap"));
+                    }
+                    for (_, tv) in &type_tag_vars {
+                        lit_req_args.push(tv.clone());
+                    }
+                    lit_req_args.extend(lit_args);
+                    let lit_can_call = BoogieExpr::app(&can_call, lit_req_args);
+                    ctx.cur_this = f.this_param.as_ref().map(|tp| {
+                        lit_env
+                            .get(&tp.id)
+                            .cloned()
+                            .unwrap_or_else(|| BoogieExpr::var(format!("v_{}", tp.id.0)))
+                    });
+                    ctx.lit_unroll_scc = Some((f.scc_id, f.id));
+                    let raw_lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
+                    let lit_body =
+                        ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
+                    ctx.lit_unroll_scc = None;
+                    let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
+                    let mut qvars = vec![("$ly".to_owned(), BoogieSort::LayerType)];
+                    qvars.extend(req_params);
+                    ctx.decls.push(BoogieDecl::Axiom {
+                        expr: BoogieExpr::forall(
+                            qvars,
+                            vec![vec![lit_lhs]],
+                            Some(3),
+                            BoogieExpr::implies(
+                                BoogieExpr::and(reveal_guard, lit_can_call),
+                                lit_eq,
+                            ),
+                        ),
+                        uses,
+                    });
                 }
-                if uses_heap {
-                    lit_req_args.push(BoogieExpr::var("$Heap"));
-                }
-                for (_, tv) in &type_tag_vars {
-                    lit_req_args.push(tv.clone());
-                }
-                lit_req_args.extend(lit_args);
-                let lit_can_call = BoogieExpr::app(&can_call, lit_req_args);
-                ctx.cur_this = f.this_param.as_ref().map(|tp| {
-                    lit_env
-                        .get(&tp.id)
-                        .cloned()
-                        .unwrap_or_else(|| BoogieExpr::var(format!("v_{}", tp.id.0)))
-                });
-                ctx.lit_unroll_scc = Some((f.scc_id, f.id));
-                let raw_lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
-                let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
-                ctx.lit_unroll_scc = None;
-                let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
-                let mut qvars = vec![("$ly".to_owned(), BoogieSort::LayerType)];
-                qvars.extend(req_params);
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: BoogieExpr::forall(
-                        qvars,
-                        vec![vec![lit_lhs]],
-                        Some(3),
-                        BoogieExpr::implies(BoogieExpr::and(reveal_guard, lit_can_call), lit_eq),
-                    ),
-                    uses,
-                });
             } else if !f.is_recursive
                 && !value_params.is_empty()
                 && expr_calls_any_recursive(body, ctx)
             {
                 let mut lit_args = Vec::new();
                 let mut lit_env = HashMap::new();
+                let mut any_wrapped = false;
+                let mut any_unwrapped_ref = false;
                 if let Some(tp) = &f.this_param {
-                    let lit = ctx.lit_wrap(BoogieExpr::var(format!("v_{}", tp.id.0)), &tp.ty);
+                    let v = BoogieExpr::var(format!("v_{}", tp.id.0));
+                    let lit = if ctx.has_lit_wrap(&tp.ty) {
+                        any_wrapped = true;
+                        ctx.lit_wrap(v, &tp.ty)
+                    } else {
+                        if matches!(ctx.sort_of_ty(&tp.ty), BoogieSort::Ref) {
+                            any_unwrapped_ref = true;
+                        }
+                        v
+                    };
                     lit_env.insert(tp.id, lit.clone());
                     lit_args.push(lit);
                 }
                 for p in &f.params {
-                    let lit = ctx.lit_wrap(BoogieExpr::var(format!("v_{}", p.id.0)), &p.ty);
+                    let v = BoogieExpr::var(format!("v_{}", p.id.0));
+                    let lit = if ctx.has_lit_wrap(&p.ty) {
+                        any_wrapped = true;
+                        ctx.lit_wrap(v, &p.ty)
+                    } else {
+                        if matches!(ctx.sort_of_ty(&p.ty), BoogieSort::Ref) {
+                            any_unwrapped_ref = true;
+                        }
+                        v
+                    };
                     lit_env.insert(p.id, lit.clone());
                     lit_args.push(lit);
                 }
-                let lit_lhs = f_call_with_ly(None, lit_args.clone());
-                let mut lit_req_args = Vec::new();
-                if is_twostate {
-                    lit_req_args.push(BoogieExpr::var("$Heap_old"));
+                if any_wrapped && !any_unwrapped_ref {
+                    let lit_lhs = f_call_with_ly(None, lit_args.clone());
+                    let mut lit_req_args = Vec::new();
+                    if is_twostate {
+                        lit_req_args.push(BoogieExpr::var("$Heap_old"));
+                    }
+                    if uses_heap {
+                        lit_req_args.push(BoogieExpr::var("$Heap"));
+                    }
+                    for (_, tv) in &type_tag_vars {
+                        lit_req_args.push(tv.clone());
+                    }
+                    lit_req_args.extend(lit_args);
+                    let lit_can_call = BoogieExpr::app(&can_call, lit_req_args);
+                    ctx.cur_this = f
+                        .this_param
+                        .as_ref()
+                        .and_then(|tp| lit_env.get(&tp.id).cloned());
+                    ctx.lit_unroll_all_rec = true;
+                    let raw_lit_body = lower_expr(ctx, body, &lit_env, None);
+                    let lit_body =
+                        ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
+                    ctx.lit_unroll_all_rec = false;
+                    let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
+                    ctx.decls.push(BoogieDecl::Axiom {
+                        expr: BoogieExpr::forall(
+                            req_params,
+                            vec![vec![lit_lhs]],
+                            Some(3),
+                            BoogieExpr::implies(
+                                BoogieExpr::and(reveal_guard, lit_can_call),
+                                lit_eq,
+                            ),
+                        ),
+                        uses,
+                    });
                 }
-                if uses_heap {
-                    lit_req_args.push(BoogieExpr::var("$Heap"));
-                }
-                for (_, tv) in &type_tag_vars {
-                    lit_req_args.push(tv.clone());
-                }
-                lit_req_args.extend(lit_args);
-                let lit_can_call = BoogieExpr::app(&can_call, lit_req_args);
-                ctx.cur_this = f
-                    .this_param
-                    .as_ref()
-                    .map(|tp| ctx.lit_wrap(BoogieExpr::var(format!("v_{}", tp.id.0)), &tp.ty));
-                ctx.lit_unroll_all_rec = true;
-                let raw_lit_body = lower_expr(ctx, body, &lit_env, None);
-                let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
-                ctx.lit_unroll_all_rec = false;
-                let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: BoogieExpr::forall(
-                        req_params,
-                        vec![vec![lit_lhs]],
-                        Some(3),
-                        BoogieExpr::implies(BoogieExpr::and(reveal_guard, lit_can_call), lit_eq),
-                    ),
-                    uses,
-                });
             }
         }
         emit_older_consequence_axiom(ctx, &f, uses_heap, &type_tag_vars);

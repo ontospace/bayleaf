@@ -3473,7 +3473,11 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     let excluded: HashSet<LocalId> = vars.iter().map(|v| v.id).collect();
                     let q_fuel = quantifier_fuel(pb.ctx, fuel.as_ref());
                     let lp = lower_expr(pb.ctx, pred, &pb.env, fuel);
-                    if !*has_assume {
+                    let trivial_auto_init = matches!(pred.kind, TypedExprKind::BoolLit(true))
+                        && lhs_names
+                            .iter()
+                            .all(|(_, ty, _)| pb.ctx.is_auto_init_ty(ty));
+                    if !*has_assume && !trivial_auto_init {
                         check_expr_defass(pb, pred, &excluded, out);
                         let mut lp_ex = lower_expr(pb.ctx, pred, &pb.env, q_fuel);
                         for (n, ty, _) in lhs_names.iter().rev() {
@@ -3787,56 +3791,65 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             let q_fuel = quantifier_fuel(pb.ctx, fuel.as_ref());
             let lp_ex = lower_expr(pb.ctx, predicate, &pb.env, q_fuel.clone());
             let lp = lower_expr(pb.ctx, predicate, &pb.env, fuel);
-            let meta = pb.ctx.alloc_assert(
-                sp,
-                None,
-                "cannot establish the existence of LHS values that satisfy the such-that predicate",
-                "assertion violation",
-            );
-            if lhs.len() == 1
-                && let TypedAssignLhs::Local(id, name, ty, lspan) = &lhs[0]
-            {
-                let v_hir = bayleaf_resolve::hir::VarDeclHir {
-                    id: *id,
-                    name: name.clone(),
-                    ty: ty.clone(),
-                    is_ghost: true,
-                    is_assumption: false,
-                    is_new: false,
-                    is_older: false,
-                    default: None,
-                    span: *lspan,
-                };
-                let vname = &vars[0].0;
-                let qvars = vec![(vname.clone(), pb.ctx.sort_of_ty(ty))];
-                let ex_body = pb
-                    .ctx
-                    .type_constraint(&BoogieExpr::var(vname), ty)
-                    .map_or_else(|| lp_ex.clone(), |tc| BoogieExpr::and(tc, lp_ex.clone()));
-                let ex_assert = crate::lower::expr::build_exists_with_witness_candidates(
-                    pb.ctx,
-                    &[v_hir],
-                    predicate,
-                    &pb.env,
-                    qvars,
-                    ex_body,
-                    q_fuel.as_ref(),
+            let trivial_auto_init = matches!(predicate.kind, TypedExprKind::BoolLit(true))
+                && lhs.iter().all(|l| {
+                    matches!(
+                        l,
+                        TypedAssignLhs::Local(_, _, ty, _) if pb.ctx.is_auto_init_ty(ty)
+                    )
+                });
+            if !trivial_auto_init {
+                let meta = pb.ctx.alloc_assert(
+                    sp,
+                    None,
+                    "cannot establish the existence of LHS values that satisfy the such-that predicate",
+                    "assertion violation",
                 );
-                out.push(BoogieCmd::Assert(meta, ex_assert));
-            } else {
-                out.push(BoogieCmd::Assert(
-                    meta,
-                    BoogieExpr::Quant {
-                        is_forall: false,
-                        vars: vars
-                            .iter()
-                            .map(|(n, s, _)| (n.clone(), s.clone()))
-                            .collect(),
-                        triggers: Vec::new(),
-                        weight: None,
-                        body: Box::new(lp_ex),
-                    },
-                ));
+                if lhs.len() == 1
+                    && let TypedAssignLhs::Local(id, name, ty, lspan) = &lhs[0]
+                {
+                    let v_hir = bayleaf_resolve::hir::VarDeclHir {
+                        id: *id,
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        is_ghost: true,
+                        is_assumption: false,
+                        is_new: false,
+                        is_older: false,
+                        default: None,
+                        span: *lspan,
+                    };
+                    let vname = &vars[0].0;
+                    let qvars = vec![(vname.clone(), pb.ctx.sort_of_ty(ty))];
+                    let ex_body = pb
+                        .ctx
+                        .type_constraint(&BoogieExpr::var(vname), ty)
+                        .map_or_else(|| lp_ex.clone(), |tc| BoogieExpr::and(tc, lp_ex.clone()));
+                    let ex_assert = crate::lower::expr::build_exists_with_witness_candidates(
+                        pb.ctx,
+                        &[v_hir],
+                        predicate,
+                        &pb.env,
+                        qvars,
+                        ex_body,
+                        q_fuel.as_ref(),
+                    );
+                    out.push(BoogieCmd::Assert(meta, ex_assert));
+                } else {
+                    out.push(BoogieCmd::Assert(
+                        meta,
+                        BoogieExpr::Quant {
+                            is_forall: false,
+                            vars: vars
+                                .iter()
+                                .map(|(n, s, _)| (n.clone(), s.clone()))
+                                .collect(),
+                            triggers: Vec::new(),
+                            weight: None,
+                            body: Box::new(lp_ex),
+                        },
+                    ));
+                }
             }
             out.push(BoogieCmd::Havoc(
                 vars.iter().map(|(n, _, _)| n.clone()).collect(),
@@ -4539,7 +4552,6 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             }
             pb.emit_wf(expr, out);
             let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel);
-            pb.ctx.in_ghost_wf = prev_ghost;
             let meta = pb.ctx.alloc_assert_full(
                 sp,
                 None,
@@ -4549,6 +4561,18 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 *is_focus,
             );
             out.push(BoogieCmd::Assert(meta, le));
+            if matches!(
+                expr.kind,
+                bayleaf_resolve::TypedExprKind::Quantifier {
+                    kind: bayleaf_syntax::QuantKind::Forall,
+                    ..
+                }
+            ) {
+                let one_step = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
+                let le_one = lower_expr(pb.ctx, expr, &pb.env, one_step);
+                out.push(BoogieCmd::Assume(le_one));
+            }
+            pb.ctx.in_ghost_wf = prev_ghost;
         }
         TypedStmtKind::Assume { expr } => {
             let prev_ghost = pb.ctx.in_ghost_wf;
