@@ -1491,6 +1491,68 @@ fn resolve_expr_inner(
                     span: *span,
                 };
             }
+            if let Ty::Tuple(elems) = &rec_ty {
+                let mut updates_map = std::collections::HashMap::with_capacity(updates.len());
+                for (field_ident, rhs) in updates {
+                    if let Ok(idx) = field_ident.name.parse::<usize>()
+                        && idx < elems.len()
+                    {
+                        let exp_ty = match &elems[idx] {
+                            Ty::Ghost(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        let r_rhs = resolve_expr(ctx, scope, rhs, Some(exp_ty));
+                        updates_map.insert(idx, r_rhs);
+                    }
+                }
+                let tmp_id = ctx.alloc_local();
+                let tmp_name = "_tup_upd".to_owned();
+                let tmp_var = VarDeclHir {
+                    id: tmp_id,
+                    name: tmp_name.clone(),
+                    ty: rec_ty.clone(),
+                    is_ghost: false,
+                    is_assumption: false,
+                    is_new: false,
+                    is_older: false,
+                    default: None,
+                    span: *span,
+                };
+                let mut new_elems = Vec::with_capacity(elems.len());
+                for (idx, elem_ty) in elems.iter().enumerate() {
+                    if let Some(rhs_expr) = updates_map.remove(&idx) {
+                        new_elems.push(rhs_expr);
+                    } else {
+                        new_elems.push(TypedExpr {
+                            kind: TypedExprKind::TupleIndex {
+                                receiver: Box::new(TypedExpr {
+                                    kind: TypedExprKind::Local(tmp_id, tmp_name.clone()),
+                                    ty: rec_ty.clone(),
+                                    span: *span,
+                                }),
+                                index: idx,
+                            },
+                            ty: elem_ty.clone(),
+                            span: *span,
+                        });
+                    }
+                }
+                return TypedExpr {
+                    kind: TypedExprKind::Let {
+                        is_ghost: false,
+                        vars: vec![tmp_var],
+                        is_such_that: false,
+                        rhs: vec![rec],
+                        body: Box::new(TypedExpr {
+                            kind: TypedExprKind::Tuple(new_elems),
+                            ty: rec_ty.clone(),
+                            span: *span,
+                        }),
+                    },
+                    ty: rec_ty,
+                    span: *span,
+                };
+            }
             err_expr(*span)
         }
         Expr::If {

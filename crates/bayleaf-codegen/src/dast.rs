@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
-    SubsetTypeHir, TraitHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt,
-    TypedStmtKind, VarDeclHir,
+    ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir,
+    ResolvedProgram, SubsetTypeHir, TraitHir, TypedAssignLhs, TypedAssignRhs, TypedExpr,
+    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind};
@@ -457,9 +457,13 @@ pub fn is_erasable_wrapper_dt(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> boo
 #[must_use]
 pub fn is_instance_ref_const<'a>(cp: &CompiledProgram<'a>, id: DefId) -> Option<&'a ConstHir> {
     let c = cp.consts.get(&id).copied()?;
-    if !c.is_static
-        && c.enclosing_type
-            .is_some_and(|eid| cp.classes.contains_key(&eid) || cp.traits.contains_key(&eid))
+    if !c.is_ghost
+        && !c.is_static
+        && c.enclosing_type.is_some_and(|eid| {
+            cp.classes.contains_key(&eid)
+                || cp.traits.contains_key(&eid)
+                || (cp.datatypes.contains_key(&eid) && !should_emit_top_const(cp, c))
+        })
     {
         Some(c)
     } else {
@@ -1214,4 +1218,298 @@ pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
     } else {
         format!("{}.{}.{ctor_name}", dt.module_path.join("."), dt.name)
     }
+}
+
+/// Picks a grounding constructor for default datatype initialization, preferring nullary compiled ctors.
+#[must_use]
+pub fn choose_grounding_ctor<'a>(
+    cp: &CompiledProgram<'_>,
+    dt: &'a DatatypeHir,
+) -> Option<&'a DatatypeCtorHir> {
+    let is_ground = |c: &DatatypeCtorHir| {
+        !c.params
+            .iter()
+            .any(|p| !p.is_ghost && ty_mentions_dt_id(cp, &p.ty, dt.id))
+    };
+    dt.ctors
+        .iter()
+        .find(|c| !c.is_ghost && c.params.iter().all(|p| p.is_ghost))
+        .or_else(|| dt.ctors.iter().find(|c| !c.is_ghost && is_ground(c)))
+        .or_else(|| dt.ctors.iter().find(|c| is_ground(c)))
+}
+
+fn collect_pat_bound_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
+    match pat {
+        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
+        TypedPattern::Var(v) => {
+            out.insert(v.id);
+        }
+        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
+            for a in args {
+                collect_pat_bound_locals(a, out);
+            }
+        }
+        TypedPattern::Or { left, .. } => collect_pat_bound_locals(left, out),
+    }
+}
+
+fn push_free_local(
+    id: LocalId,
+    name: &str,
+    bound: &HashSet<LocalId>,
+    seen: &mut HashSet<LocalId>,
+    out: &mut Vec<(LocalId, String)>,
+) {
+    if !bound.contains(&id) && seen.insert(id) {
+        out.push((id, name.to_owned()));
+    }
+}
+
+fn collect_free_locals_binding<F: FnOnce(&mut HashSet<LocalId>)>(
+    exprs: &[&TypedExpr],
+    bound: &HashSet<LocalId>,
+    add_bindings: F,
+    seen: &mut HashSet<LocalId>,
+    out: &mut Vec<(LocalId, String)>,
+) {
+    let mut inner = bound.clone();
+    add_bindings(&mut inner);
+    for e in exprs {
+        collect_free_locals_rec(e, &inner, seen, out);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_free_locals_rec(
+    expr: &TypedExpr,
+    bound: &HashSet<LocalId>,
+    seen: &mut HashSet<LocalId>,
+    out: &mut Vec<(LocalId, String)>,
+) {
+    match &expr.kind {
+        TypedExprKind::Local(id, name) => push_free_local(*id, name, bound, seen, out),
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. }
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::ConstRef(_, _, Some(e)) => collect_free_locals_rec(e, bound, seen, out),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
+            collect_free_locals_rec(left, bound, seen, out);
+            collect_free_locals_rec(right, bound, seen, out);
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            for e in [receiver.as_ref(), index.as_ref(), value.as_ref()] {
+                collect_free_locals_rec(e, bound, seen, out);
+            }
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            collect_free_locals_rec(receiver, bound, seen, out);
+            for e in start.as_deref().into_iter().chain(end.as_deref()) {
+                collect_free_locals_rec(e, bound, seen, out);
+            }
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            collect_free_locals_rec(first, bound, seen, out);
+            for (_, r) in ops {
+                collect_free_locals_rec(r, bound, seen, out);
+            }
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::Unchanged { exprs: xs, .. }
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. } => {
+            for x in xs {
+                collect_free_locals_rec(x, bound, seen, out);
+            }
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            collect_free_locals_rec(receiver, bound, seen, out);
+            for (_, v) in updates {
+                collect_free_locals_rec(v, bound, seen, out);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                collect_free_locals_rec(d, bound, seen, out);
+            }
+            if let Some(i) = init {
+                collect_free_locals_rec(i, bound, seen, out);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                collect_free_locals_rec(k, bound, seen, out);
+                collect_free_locals_rec(v, bound, seen, out);
+            }
+        }
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            if let Some(r) = receiver {
+                collect_free_locals_rec(r, bound, seen, out);
+            }
+            for a in args {
+                collect_free_locals_rec(a, bound, seen, out);
+            }
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            collect_free_locals_rec(callee, bound, seen, out);
+            for a in args {
+                collect_free_locals_rec(a, bound, seen, out);
+            }
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            collect_free_locals_rec(receiver, bound, seen, out);
+            for i in indices {
+                collect_free_locals_rec(i, bound, seen, out);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            for e in [cond.as_ref(), then_branch.as_ref(), else_branch.as_ref()] {
+                collect_free_locals_rec(e, bound, seen, out);
+            }
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            for e in [k.as_ref(), left.as_ref(), right.as_ref()] {
+                collect_free_locals_rec(e, bound, seen, out);
+            }
+        }
+        TypedExprKind::Let {
+            vars,
+            is_such_that,
+            rhs,
+            body,
+            ..
+        } => {
+            let mut inner = bound.clone();
+            for v in vars {
+                inner.insert(v.id);
+            }
+            let rhs_bound = if *is_such_that { &inner } else { bound };
+            for r in rhs {
+                collect_free_locals_rec(r, rhs_bound, seen, out);
+            }
+            collect_free_locals_rec(body, &inner, seen, out);
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            collect_free_locals_rec(scrutinee, bound, seen, out);
+            for c in cases {
+                let body = c.body.clone();
+                collect_free_locals_binding(
+                    &[&body],
+                    bound,
+                    |b| collect_pat_bound_locals(&c.pattern, b),
+                    seen,
+                    out,
+                );
+            }
+        }
+        TypedExprKind::Lambda { params, body, .. } => {
+            collect_free_locals_binding(
+                &[body.as_ref()],
+                bound,
+                |b| {
+                    for p in params {
+                        b.insert(p.id);
+                    }
+                },
+                seen,
+                out,
+            );
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            ..
+        } => {
+            let mut xs = Vec::new();
+            if let Some(r) = range.as_deref() {
+                xs.push(r);
+            }
+            xs.push(body.as_ref());
+            collect_free_locals_binding(
+                &xs,
+                bound,
+                |b| {
+                    for bv in binders {
+                        b.insert(bv.id);
+                    }
+                },
+                seen,
+                out,
+            );
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            ..
+        } => {
+            let xs: Vec<&TypedExpr> = range
+                .as_deref()
+                .into_iter()
+                .chain(term.as_deref())
+                .chain(map_val.as_deref())
+                .collect();
+            collect_free_locals_binding(
+                &xs,
+                bound,
+                |b| {
+                    for bv in binders {
+                        b.insert(bv.id);
+                    }
+                },
+                seen,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Collects free local variables in deterministic encounter order, excluding `bound`.
+#[must_use]
+pub fn collect_free_locals<S: std::hash::BuildHasher>(
+    expr: &TypedExpr,
+    bound: &HashSet<LocalId, S>,
+) -> Vec<(LocalId, String)> {
+    let init_bound: HashSet<LocalId> = bound.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    collect_free_locals_rec(expr, &init_bound, &mut seen, &mut out);
+    out
 }

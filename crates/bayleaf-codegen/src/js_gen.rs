@@ -11,13 +11,13 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, collect_class_traits, collect_conjuncts,
-    collect_ghost_locals, compiled_tuple_indices, disambiguate_top, dt_ctor_display_name,
-    escape_char_lit, escape_string_lit, expr_has_tail_fn_call, extract_binder_domain,
-    func_is_compiled, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt,
-    is_instance_ref_const, method_is_compiled, order_top_consts, qual_type_name,
-    quantifier_domain_parts, sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args,
-    tail_fn_assign_call, ty_mentions_dt_id, unwrap_single_assign,
+    BinderDomain, CompiledProgram, arrow_depth, choose_grounding_ctor, collect_class_traits,
+    collect_conjuncts, collect_free_locals, collect_ghost_locals, compiled_tuple_indices,
+    disambiguate_top, dt_ctor_display_name, escape_char_lit, escape_string_lit,
+    expr_has_tail_fn_call, extract_binder_domain, func_is_compiled, is_compiled_noop,
+    is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt, is_instance_ref_const, method_is_compiled,
+    order_top_consts, qual_type_name, quantifier_domain_parts, sanitize_ident,
+    stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 
 const JS_RESERVED: &[&str] = &[
@@ -269,6 +269,9 @@ const _dafny = {
       return a._dafnyMap.length === b._dafnyMap.length && a._dafnyMap.every(([k, v]) => _dafny.mapHas(b, k) && _dafny.eq(_dafny.mapGet(b, k), v));
     }
     if (a._dafnyMultiSet && b._dafnyMultiSet) {
+      return _dafny.msetSubset(a, b) && _dafny.msetSubset(b, a);
+    }
+    if (a._dafnyMultiSet && b._dafnyMultiSet) {
       return a._dafnyMultiSet.length === b._dafnyMultiSet.length && a._dafnyMultiSet.every(([k, c]) => _dafny.msCount(b, k) === c);
     }
     if (Array.isArray(a) && Array.isArray(b)) {
@@ -369,6 +372,35 @@ const _dafny = {
   msCount(m, x) {
     const hit = m._dafnyMultiSet.find(([k]) => _dafny.eq(k, x));
     return hit ? hit[1] : 0n;
+  },
+  msetNorm(pairs) {
+    const res = [];
+    for (const [k, c] of pairs) {
+      if (c <= 0n) continue;
+      const hit = res.find(([ek]) => _dafny.eq(ek, k));
+      if (hit) hit[1] += c;
+      else res.push([k, c]);
+    }
+    return { _dafnyMultiSet: res };
+  },
+  msetAdd(a, b) { return _dafny.msetNorm(a._dafnyMultiSet.concat(b._dafnyMultiSet)); },
+  msetSub(a, b) {
+    return _dafny.msetNorm(a._dafnyMultiSet.map(([k, c]) => [k, c - _dafny.msCount(b, k)]));
+  },
+  msetInter(a, b) {
+    return _dafny.msetNorm(a._dafnyMultiSet.map(([k, c]) => {
+      const bc = _dafny.msCount(b, k);
+      return [k, c < bc ? c : bc];
+    }));
+  },
+  msetSubset(a, b) { return a._dafnyMultiSet.every(([k, c]) => c <= _dafny.msCount(b, k)); },
+  msetDisjoint(a, b) {
+    return a._dafnyMultiSet.every(([k, c]) => c === 0n || _dafny.msCount(b, k) === 0n);
+  },
+  msetUpdate(m, k, c) {
+    const pairs = m._dafnyMultiSet.filter(([ek]) => !_dafny.eq(ek, k));
+    if (c > 0n) pairs.push([k, c]);
+    return { _dafnyMultiSet: pairs };
   },
   map(entries) {
     const res = [];
@@ -499,6 +531,21 @@ fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
             "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create({dt_name}.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}{co_prop}, _fields: [{}]{body_props} }})); }}",
             fields_arr.join(", ")
         ));
+    }
+    for c in &ctx.cp.program.consts {
+        if !c.is_ghost
+            && !c.is_static
+            && c.enclosing_type == Some(dt.id)
+            && is_instance_ref_const(ctx.cp, c.id).is_some()
+        {
+            let fname = sanitize_ident(&c.name, JS_RESERVED);
+            let val = if let Some(e) = &c.init {
+                js_expr(ctx, e)
+            } else {
+                js_default(ctx, &c.ty)
+            };
+            ctx.line(&format!("get {fname}() {{ return {val}; }}"));
+        }
     }
     for fid in &dt.functions {
         if let Some(f) = ctx.cp.functions.get(fid).copied()
@@ -1343,11 +1390,8 @@ fn emit_single_lhs_assign(ctx: &mut JsCtx<'_>, lhs: &TypedAssignLhs, val: &str) 
             receiver, indices, ..
         } => {
             let rs = js_expr(ctx, receiver);
-            let i0 = indices.first().map_or_else(
-                || "0".to_owned(),
-                |i| format!("Number({})", js_expr(ctx, i)),
-            );
-            ctx.line(&format!("{rs}[{i0}] = {val};"));
+            let idx_chain = js_index_chain(ctx, indices);
+            ctx.line(&format!("{rs}{idx_chain} = {val};"));
         }
     }
 }
@@ -1388,9 +1432,12 @@ fn js_pattern_cond(
                 scrut.to_owned()
             };
             let mut conds = vec![format!("({sc_s} && {sc_s}._tag === \"{raw_cname}\")")];
-            let non_ghost: Vec<&bayleaf_resolve::hir::DatatypeFieldHir> =
-                ctor.params.iter().filter(|p| !p.is_ghost).collect();
-            for (f, subpat) in non_ghost.iter().zip(args.iter()) {
+            for (f, subpat) in ctor
+                .params
+                .iter()
+                .zip(args.iter())
+                .filter(|(p, _)| !p.is_ghost)
+            {
                 let fname = sanitize_ident(&f.name, JS_RESERVED);
                 let field_access = format!("{sc_s}.{fname}");
                 conds.push(js_pattern_cond(ctx, &field_access, subpat, bindings));
@@ -1475,11 +1522,7 @@ fn js_default_at(ctx: &mut JsCtx<'_>, ty: &Ty, depth: usize) -> String {
             let Some(dt) = cp.datatypes.get(id).copied() else {
                 return "null".to_owned();
             };
-            let Some(ctor) = dt.ctors.iter().find(|c| {
-                !c.params
-                    .iter()
-                    .any(|p| !p.is_ghost && ty_mentions_dt_id(cp, &p.ty, dt.id))
-            }) else {
+            let Some(ctor) = choose_grounding_ctor(cp, dt) else {
                 return "null".to_owned();
             };
             let dt_name = ctx.ty_name(dt.id);
@@ -1820,10 +1863,14 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
                 .map_or_else(|| "0n".to_owned(), |i| js_expr(ctx, i));
             match ctx.cp.unwrap_ty(&receiver.ty) {
                 Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapGet({rs}, {i0})"),
+                Ty::MultiSet(_) => format!("_dafny.msCount({rs}, {i0})"),
                 Ty::Seq(inner) if matches!(ctx.cp.unwrap_ty(inner), Ty::Char) => {
                     format!("_dafny.char(({rs})[Number({i0})])")
                 }
-                _ => format!("({rs})[Number({i0})]"),
+                _ => {
+                    let chain = js_index_chain(ctx, indices);
+                    format!("({rs}){chain}")
+                }
             }
         }
         TypedExprKind::IndexUpdate {
@@ -1836,6 +1883,7 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             let vs = js_expr(ctx, value);
             match ctx.cp.unwrap_ty(&receiver.ty) {
                 Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapUpdate({rs}, {is}, {vs})"),
+                Ty::MultiSet(_) => format!("_dafny.msetUpdate({rs}, {is}, {vs})"),
                 _ => format!("_dafny.seqUpdate({rs}, {is}, {vs})"),
             }
         }
@@ -1917,14 +1965,19 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             js_expr(ctx, receiver),
             sanitize_ident(field, JS_RESERVED)
         ),
-        TypedExprKind::ArrayLength { receiver, .. } => {
-            format!("_dafny.len({})", js_expr(ctx, receiver))
+        TypedExprKind::ArrayLength { receiver, dim } => {
+            let rs = js_expr(ctx, receiver);
+            if *dim == 0 {
+                format!("((_a) => _a._dims ? _a._dims[0] : _dafny.len(_a))({rs})")
+            } else {
+                format!("((_a) => _a._dims ? _a._dims[{dim}] : 0n)({rs})")
+            }
         }
         TypedExprKind::NewObject {
             class_id,
             ctor_id,
+            type_args,
             args,
-            ..
         } => {
             let Some(cid) = class_id else {
                 return "null".to_owned();
@@ -1934,7 +1987,20 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
                 || format!("new {cname}()"),
                 |ctor| {
                     let mname = ctx.method_name(*ctor);
-                    let cargs: Vec<String> = args.iter().map(|a| js_expr(ctx, a)).collect();
+                    let m_hir = ctx.cp.methods.get(ctor).copied();
+                    let mut cargs = js_tp_default_args(
+                        ctx,
+                        m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
+                        type_args,
+                    );
+                    cargs.extend(
+                        args.iter()
+                            .enumerate()
+                            .filter(|(idx, _)| {
+                                m_hir.is_none_or(|m| m.params.get(*idx).is_none_or(|p| !p.is_ghost))
+                            })
+                            .map(|(_, a)| js_expr(ctx, a)),
+                    );
                     format!(
                         "(() => {{ const _o = new {cname}(); _o.{mname}({}); return _o; }})()",
                         cargs.join(", ")
@@ -1947,27 +2013,7 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             dims,
             init,
             ..
-        } => {
-            if dims.is_empty() {
-                init.as_ref().map_or_else(
-                    || "[]".to_owned(),
-                    |e| format!("({}).slice()", js_expr(ctx, e)),
-                )
-            } else {
-                let d0 = dims
-                    .first()
-                    .map_or_else(|| "0n".to_owned(), |d| js_expr(ctx, d));
-                if let Some(e) = init {
-                    let f_s = js_expr(ctx, e);
-                    format!(
-                        "Array.from({{ length: Number({d0}) }}, (_, _i) => ({f_s})(BigInt(_i)))"
-                    )
-                } else {
-                    let val = js_default(ctx, elem_ty);
-                    format!("Array.from({{ length: Number({d0}) }}, () => ({val}))")
-                }
-            }
-        }
+        } => js_new_array_expr(ctx, elem_ty, dims, init.as_deref()),
         TypedExprKind::Quantifier {
             kind,
             binders,
@@ -1976,12 +2022,24 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             ..
         } => js_quantifier(ctx, *kind, binders, range.as_deref(), body),
         TypedExprKind::Lambda { params, body, .. } => {
+            let mut bound: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
+            bound.extend(ctx.ghost_locals.iter().copied());
+            let captures: Vec<String> = collect_free_locals(body, &bound)
+                .into_iter()
+                .filter_map(|(id, _)| ctx.locals.get(&id).cloned())
+                .collect();
             let ps: Vec<String> = params
                 .iter()
                 .filter(|p| !p.is_ghost)
                 .map(|p| ctx.local_name(p))
                 .collect();
-            format!("(({}) => {})", ps.join(", "), js_expr(ctx, body))
+            let arrow = format!("(({}) => {})", ps.join(", "), js_expr(ctx, body));
+            if captures.is_empty() {
+                arrow
+            } else {
+                let cap_list = captures.join(", ");
+                format!("(({cap_list}) => {arrow})({cap_list})")
+            }
         }
         TypedExprKind::SetComprehension {
             kind,
@@ -2037,6 +2095,71 @@ fn js_tp_default_args(
         .collect()
 }
 
+fn js_index_chain(ctx: &mut JsCtx<'_>, indices: &[TypedExpr]) -> String {
+    if indices.is_empty() {
+        return "[0]".to_owned();
+    }
+    let mut out = String::new();
+    for i in indices {
+        let _ = write!(out, "[Number({})]", js_expr(ctx, i));
+    }
+    out
+}
+
+fn js_new_array_expr(
+    ctx: &mut JsCtx<'_>,
+    elem_ty: &Ty,
+    dims: &[TypedExpr],
+    init: Option<&TypedExpr>,
+) -> String {
+    if dims.is_empty() {
+        return init.map_or_else(
+            || "[]".to_owned(),
+            |e| format!("({}).slice()", js_expr(ctx, e)),
+        );
+    }
+    if dims.len() == 1 {
+        let d0 = js_expr(ctx, &dims[0]);
+        return match init {
+            Some(e) if matches!(ctx.cp.unwrap_ty(&e.ty), Ty::Seq(_)) => {
+                format!("({}).slice()", js_expr(ctx, e))
+            }
+            Some(e) if matches!(ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. }) => {
+                let f_s = js_expr(ctx, e);
+                format!("Array.from({{ length: Number({d0}) }}, (_, _i) => ({f_s})(BigInt(_i)))")
+            }
+            _ => {
+                let val = js_default(ctx, elem_ty);
+                format!("Array.from({{ length: Number({d0}) }}, () => ({val}))")
+            }
+        };
+    }
+    let dim_vars: Vec<String> = (0..dims.len()).map(|i| format!("_d_{i}")).collect();
+    let mut decls = String::new();
+    for (dv, de) in dim_vars.iter().zip(dims.iter()) {
+        let ds = js_expr(ctx, de);
+        let _ = write!(decls, "const {dv} = {ds}; ");
+    }
+    let idx_vars: Vec<String> = (0..dims.len()).map(|i| format!("_i{i}")).collect();
+    let mut leaf = if let Some(e) = init
+        && matches!(ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. })
+    {
+        let f_s = js_expr(ctx, e);
+        let _ = write!(decls, "const _fn_init = {f_s}; ");
+        let args_s: Vec<String> = idx_vars.iter().map(|v| format!("BigInt({v})")).collect();
+        format!("_fn_init({})", args_s.join(", "))
+    } else {
+        js_default(ctx, elem_ty)
+    };
+    for (dv, iv) in dim_vars.iter().zip(idx_vars.iter()).rev() {
+        leaf = format!("Array.from({{ length: Number({dv}) }}, (_, {iv}) => ({leaf}))");
+    }
+    format!(
+        "(() => {{ {decls}const _arr = {leaf}; _arr._dims = [{}]; return _arr; }})()",
+        dim_vars.join(", ")
+    )
+}
+
 fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr) -> String {
     let ls = js_expr(ctx, left);
     let rs = js_expr(ctx, right);
@@ -2048,51 +2171,35 @@ fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr
         BinOp::Explies => format!("(({ls}) || !({rs}))"),
         BinOp::And => format!("(({ls}) && ({rs}))"),
         BinOp::Or => format!("(({ls}) || ({rs}))"),
-        BinOp::Lt => match lty {
-            Ty::Char => format!("(_dafny.charCode({ls}) < _dafny.charCode({rs}))"),
-            Ty::Set(_) | Ty::ISet(_) => {
-                format!("(_dafny.len({ls}) < _dafny.len({rs}) && _dafny.setSubset({ls}, {rs}))")
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => js_cmp_binary(op, lty, &ls, &rs),
+        BinOp::Disjoint => {
+            if matches!(lty, Ty::MultiSet(_)) {
+                format!("_dafny.msetDisjoint({ls}, {rs})")
+            } else {
+                format!("(_dafny.len(_dafny.setInter({ls}, {rs})) === 0n)")
             }
-            _ => format!("(({ls}) < ({rs}))"),
-        },
-        BinOp::Le => match lty {
-            Ty::Char => format!("(_dafny.charCode({ls}) <= _dafny.charCode({rs}))"),
-            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({ls}, {rs})"),
-            _ => format!("(({ls}) <= ({rs}))"),
-        },
-        BinOp::Gt => match lty {
-            Ty::Char => format!("(_dafny.charCode({ls}) > _dafny.charCode({rs}))"),
-            Ty::Set(_) | Ty::ISet(_) => {
-                format!("(_dafny.len({ls}) > _dafny.len({rs}) && _dafny.setSubset({rs}, {ls}))")
+        }
+        BinOp::In | BinOp::NotIn => {
+            let neg = if op == BinOp::NotIn { "!" } else { "" };
+            let rty = ctx.cp.unwrap_ty(&right.ty);
+            match rty {
+                Ty::Seq(_) => format!("{neg}_dafny.seqHas({rs}, {ls})"),
+                Ty::Set(_) | Ty::ISet(_) => format!("{neg}_dafny.setHas({rs}, {ls})"),
+                Ty::MultiSet(_) => {
+                    let cmp = if op == BinOp::NotIn { "=== 0n" } else { "> 0n" };
+                    format!("(_dafny.msCount({rs}, {ls}) {cmp})")
+                }
+                Ty::Map(_, _) | Ty::IMap(_, _) => format!("{neg}_dafny.mapHas({rs}, {ls})"),
+                _ => (op == BinOp::NotIn).to_string(),
             }
-            _ => format!("(({ls}) > ({rs}))"),
-        },
-        BinOp::Ge => match lty {
-            Ty::Char => format!("(_dafny.charCode({ls}) >= _dafny.charCode({rs}))"),
-            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({rs}, {ls})"),
-            _ => format!("(({ls}) >= ({rs}))"),
-        },
-        BinOp::Disjoint => format!("(_dafny.len(_dafny.setInter({ls}, {rs})) === 0n)"),
-        BinOp::In => match ctx.cp.unwrap_ty(&right.ty) {
-            Ty::Seq(_) => format!("_dafny.seqHas({rs}, {ls})"),
-            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setHas({rs}, {ls})"),
-            Ty::MultiSet(_) => format!("(_dafny.msCount({rs}, {ls}) > 0n)"),
-            Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapHas({rs}, {ls})"),
-            _ => "false".to_owned(),
-        },
-        BinOp::NotIn => match ctx.cp.unwrap_ty(&right.ty) {
-            Ty::Seq(_) => format!("!_dafny.seqHas({rs}, {ls})"),
-            Ty::Set(_) | Ty::ISet(_) => format!("!_dafny.setHas({rs}, {ls})"),
-            Ty::MultiSet(_) => format!("(_dafny.msCount({rs}, {ls}) === 0n)"),
-            Ty::Map(_, _) | Ty::IMap(_, _) => format!("!_dafny.mapHas({rs}, {ls})"),
-            _ => "true".to_owned(),
-        },
+        }
         BinOp::Add => match lty {
             Ty::Char => format!(
                 "_dafny.char(String.fromCodePoint(Number(_dafny.charCode({ls}) + _dafny.charCode({rs}))))"
             ),
             Ty::Seq(_) => format!("_dafny.concat({ls}, {rs})"),
             Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setUnion({ls}, {rs})"),
+            Ty::MultiSet(_) => format!("_dafny.msetAdd({ls}, {rs})"),
             Ty::BitVec(_) => js_mask_bv(&format!("(({ls}) + ({rs}))"), &left.ty, ctx.cp),
             _ => format!("(({ls}) + ({rs}))"),
         },
@@ -2101,11 +2208,13 @@ fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr
                 "_dafny.char(String.fromCodePoint(Number(_dafny.charCode({ls}) - _dafny.charCode({rs}))))"
             ),
             Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setDiff({ls}, {rs})"),
+            Ty::MultiSet(_) => format!("_dafny.msetSub({ls}, {rs})"),
             Ty::BitVec(_) => js_mask_bv(&format!("(({ls}) - ({rs}))"), &left.ty, ctx.cp),
             _ => format!("(({ls}) - ({rs}))"),
         },
         BinOp::Mul => match lty {
             Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setInter({ls}, {rs})"),
+            Ty::MultiSet(_) => format!("_dafny.msetInter({ls}, {rs})"),
             Ty::BitVec(_) => js_mask_bv(&format!("(({ls}) * ({rs}))"), &left.ty, ctx.cp),
             _ => format!("(({ls}) * ({rs}))"),
         },
@@ -2127,6 +2236,44 @@ fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr
         BinOp::BitOr => format!("(({ls}) | ({rs}))"),
         BinOp::BitXor => format!("(({ls}) ^ ({rs}))"),
         BinOp::DecreasesTo | BinOp::NonincreasesTo => "true".to_owned(),
+    }
+}
+
+fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> String {
+    match op {
+        BinOp::Lt => match lty {
+            Ty::Char => format!("(_dafny.charCode({ls}) < _dafny.charCode({rs}))"),
+            Ty::Set(_) | Ty::ISet(_) => {
+                format!("(_dafny.len({ls}) < _dafny.len({rs}) && _dafny.setSubset({ls}, {rs}))")
+            }
+            Ty::MultiSet(_) => {
+                format!("(_dafny.len({ls}) < _dafny.len({rs}) && _dafny.msetSubset({ls}, {rs}))")
+            }
+            _ => format!("(({ls}) < ({rs}))"),
+        },
+        BinOp::Le => match lty {
+            Ty::Char => format!("(_dafny.charCode({ls}) <= _dafny.charCode({rs}))"),
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({ls}, {rs})"),
+            Ty::MultiSet(_) => format!("_dafny.msetSubset({ls}, {rs})"),
+            _ => format!("(({ls}) <= ({rs}))"),
+        },
+        BinOp::Gt => match lty {
+            Ty::Char => format!("(_dafny.charCode({ls}) > _dafny.charCode({rs}))"),
+            Ty::Set(_) | Ty::ISet(_) => {
+                format!("(_dafny.len({ls}) > _dafny.len({rs}) && _dafny.setSubset({rs}, {ls}))")
+            }
+            Ty::MultiSet(_) => {
+                format!("(_dafny.len({ls}) > _dafny.len({rs}) && _dafny.msetSubset({rs}, {ls}))")
+            }
+            _ => format!("(({ls}) > ({rs}))"),
+        },
+        BinOp::Ge => match lty {
+            Ty::Char => format!("(_dafny.charCode({ls}) >= _dafny.charCode({rs}))"),
+            Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({rs}, {ls})"),
+            Ty::MultiSet(_) => format!("_dafny.msetSubset({rs}, {ls})"),
+            _ => format!("(({ls}) >= ({rs}))"),
+        },
+        _ => "false".to_owned(),
     }
 }
 
@@ -2798,19 +2945,29 @@ fn emit_js_forall(
                 if let Some(loops) =
                     emit_js_domain_loops(ctx, &binder_info, conjs, false, &mut |ctx, rem| {
                         let rs = js_expr(ctx, receiver);
-                        let i0 = indices.first().map_or_else(
-                            || "0".to_owned(),
-                            |i| format!("Number({})", js_expr(ctx, i)),
-                        );
+                        let idxs: Vec<String> = if indices.is_empty() {
+                            vec!["0".to_owned()]
+                        } else {
+                            indices
+                                .iter()
+                                .map(|i| format!("Number({})", js_expr(ctx, i)))
+                                .collect()
+                        };
                         let vs = js_expr(ctx, rhs_e);
-                        let push = format!("{fa}.push([{rs}, {i0}, {vs}]);");
+                        let push = format!("{fa}.push([{rs}, {}, {vs}]);", idxs.join(", "));
                         wrap_js_rem_guard(ctx, rem, &push)
                     })
                 {
+                    let n = indices.len().max(1);
+                    let mut chain = String::new();
+                    for k in 1..=n {
+                        let _ = write!(chain, "[_u[{k}]]");
+                    }
                     ctx.line(&format!("const {fa} = [];"));
                     ctx.line(&loops);
                     ctx.line(&format!(
-                        "for (const _u of {fa}) {{ _u[0][_u[1]] = _u[2]; }}"
+                        "for (const _u of {fa}) {{ _u[0]{chain} = _u[{}]; }}",
+                        n + 1
                     ));
                 }
                 return;
