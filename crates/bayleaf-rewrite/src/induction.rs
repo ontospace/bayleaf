@@ -1,13 +1,25 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_resolve::{
-    DefId, LocalId, MethodHir, ResolvedProgram, Ty, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedStmt, TypedStmtKind, VarDeclHir,
+    DefId, LocalId, MethodHir, ResolvedProgram, Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, MethodKind, QuantKind};
 
+use crate::triggers::{canonical_expr_key, collect_pattern_bound_locals};
+
 /// Inject automatic well-founded induction hypotheses into bodyless lemmas matching Dafny 4.11.0.
 pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
+    let mut next_id = crate::next_local_id_for_program(prog);
+    inject_lemma_induction_with_id(prog, manual_only, &mut next_id);
+    prog.next_local_id = next_id;
+}
+
+pub(crate) fn inject_lemma_induction_with_id(
+    prog: &mut ResolvedProgram,
+    manual_only: bool,
+    next_id: &mut u32,
+) {
     if manual_only {
         return;
     }
@@ -39,7 +51,6 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
     }
     let method_scc: HashMap<DefId, Option<usize>> =
         prog.methods.iter().map(|m| (m.id, m.scc_id)).collect();
-    let mut next_id = 2_000_000_u32;
     for m in &mut prog.methods {
         if m.kind != MethodKind::Lemma
             || m.induction_disabled
@@ -55,7 +66,6 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
         }
         let body_empty = m.body.as_ref().is_some_and(Vec::is_empty);
         if !body_empty
-            && m.induction_vars.is_empty()
             && m.body
                 .as_ref()
                 .is_some_and(|b| stmts_call_self_or_scc(b, m.id, m.scc_id, &method_scc))
@@ -80,15 +90,328 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
                 &mut rec_arg_locals,
             );
         }
-        if !has_rec_call && m.induction_vars.is_empty() {
+        if !has_rec_call {
             continue;
         }
-        if let Some(ih) =
-            build_induction_assumption(m, &recursive_fns, &rec_arg_locals, &mut next_id)
+        if let Some(ih) = build_induction_assumption(m, &recursive_fns, &rec_arg_locals, next_id)
             && let Some(body) = &mut m.body
         {
             body.insert(0, ih);
         }
+    }
+}
+
+fn collect_rec_call_locals_pattern(
+    pat: &TypedPattern,
+    rec_fns: &HashSet<DefId>,
+    rec_fn_dec_indices: &HashMap<DefId, Vec<usize>>,
+    out_locals: &mut HashSet<LocalId>,
+) -> bool {
+    match pat {
+        TypedPattern::Wildcard(..) => false,
+        TypedPattern::Var(v) => v.default.as_ref().is_some_and(|def| {
+            collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals)
+        }),
+        TypedPattern::Lit(e) => collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals),
+        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
+            let mut found = false;
+            for a in args {
+                found |=
+                    collect_rec_call_locals_pattern(a, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedPattern::Or { left, right, .. } => {
+            let l = collect_rec_call_locals_pattern(left, rec_fns, rec_fn_dec_indices, out_locals);
+            let r = collect_rec_call_locals_pattern(right, rec_fns, rec_fn_dec_indices, out_locals);
+            l || r
+        }
+    }
+}
+
+fn collect_rec_call_locals_assign_lhs(
+    lhs: &TypedAssignLhs,
+    rec_fns: &HashSet<DefId>,
+    rec_fn_dec_indices: &HashMap<DefId, Vec<usize>>,
+    out_locals: &mut HashSet<LocalId>,
+) -> bool {
+    match lhs {
+        TypedAssignLhs::Local(..) => false,
+        TypedAssignLhs::Field { receiver, .. } => {
+            collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals)
+        }
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            let mut found =
+                collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals);
+            for i in indices {
+                found |= collect_rec_call_locals(i, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+    }
+}
+
+fn collect_rec_call_locals_stmts(
+    stmts: &[TypedStmt],
+    rec_fns: &HashSet<DefId>,
+    rec_fn_dec_indices: &HashMap<DefId, Vec<usize>>,
+    out_locals: &mut HashSet<LocalId>,
+) -> bool {
+    let mut found = false;
+    for s in stmts {
+        found |= collect_rec_call_locals_stmt(s, rec_fns, rec_fn_dec_indices, out_locals);
+    }
+    found
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_rec_call_locals_stmt(
+    stmt: &TypedStmt,
+    rec_fns: &HashSet<DefId>,
+    rec_fn_dec_indices: &HashMap<DefId, Vec<usize>>,
+    out_locals: &mut HashSet<LocalId>,
+) -> bool {
+    match &stmt.kind {
+        TypedStmtKind::Block(xs) => {
+            collect_rec_call_locals_stmts(xs, rec_fns, rec_fn_dec_indices, out_locals)
+        }
+        TypedStmtKind::VarDecl { vars, init } => {
+            let mut found = false;
+            for v in vars {
+                if let Some(def) = &v.default {
+                    found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            match init {
+                Some(TypedVarInit::Assign(rs)) => {
+                    for r in rs {
+                        if let TypedAssignRhs::Expr(e) = r {
+                            found |=
+                                collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+                        }
+                    }
+                }
+                Some(TypedVarInit::SuchThat { predicate: e, .. }) => {
+                    found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+                None => {}
+            }
+            found
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            let mut found = false;
+            for l in lhs {
+                found |=
+                    collect_rec_call_locals_assign_lhs(l, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for r in rhs {
+                if let TypedAssignRhs::Expr(e) = r {
+                    found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            found
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            let mut found = false;
+            for l in lhs {
+                found |=
+                    collect_rec_call_locals_assign_lhs(l, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found | collect_rec_call_locals(predicate, rec_fns, rec_fn_dec_indices, out_locals)
+        }
+        TypedStmtKind::MethodCall {
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            let mut found = false;
+            if let Some(r) = receiver {
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for a in args {
+                found |= collect_rec_call_locals(a, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for o in outs {
+                found |=
+                    collect_rec_call_locals_assign_lhs(o, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+            collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals)
+        }
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let mut found = false;
+            if let Some(c) = cond {
+                found |= collect_rec_call_locals(c, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found |=
+                collect_rec_call_locals_stmts(then_branch, rec_fns, rec_fn_dec_indices, out_locals);
+            if let Some(el) = else_branch {
+                found |= collect_rec_call_locals_stmt(el, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::IfCase { cases } => {
+            let mut found = false;
+            for (g, b, _) in cases {
+                found |= collect_rec_call_locals(g, rec_fns, rec_fn_dec_indices, out_locals);
+                found |= collect_rec_call_locals_stmts(b, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            modifies,
+            body,
+        } => {
+            let mut found = false;
+            if let Some(c) = cond {
+                found |= collect_rec_call_locals(c, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for i in invariants {
+                found |= collect_rec_call_locals(&i.expr, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            for m in modifies {
+                found |= collect_rec_call_locals(m, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            if let Some(b) = body {
+                found |= collect_rec_call_locals_stmts(b, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::For {
+            var,
+            start,
+            end,
+            invariants,
+            decreases,
+            modifies,
+            body,
+            ..
+        } => {
+            let mut found = false;
+            if let Some(def) = &var.default {
+                found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found |= collect_rec_call_locals(start, rec_fns, rec_fn_dec_indices, out_locals);
+            if let Some(e) = end {
+                found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for i in invariants {
+                found |= collect_rec_call_locals(&i.expr, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            for m in modifies {
+                found |= collect_rec_call_locals(m, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            if let Some(b) = body {
+                found |= collect_rec_call_locals_stmts(b, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            let mut found =
+                collect_rec_call_locals(scrutinee, rec_fns, rec_fn_dec_indices, out_locals);
+            for c in cases {
+                found |= collect_rec_call_locals_pattern(
+                    &c.pattern,
+                    rec_fns,
+                    rec_fn_dec_indices,
+                    out_locals,
+                );
+                found |=
+                    collect_rec_call_locals_stmts(&c.body, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::Assert { expr, by_block, .. } => {
+            let mut found = collect_rec_call_locals(expr, rec_fns, rec_fn_dec_indices, out_locals);
+            if let Some(blk) = by_block {
+                found |=
+                    collect_rec_call_locals_stmts(blk, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            let mut found = collect_rec_call_locals(expr, rec_fns, rec_fn_dec_indices, out_locals);
+            if let Some(m) = msg {
+                found |= collect_rec_call_locals(m, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::Calc { lines, .. } => {
+            let mut found = false;
+            for l in lines {
+                found |= collect_rec_call_locals(&l.expr, rec_fns, rec_fn_dec_indices, out_locals);
+                for h in &l.hints {
+                    found |=
+                        collect_rec_call_locals_stmts(h, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            found
+        }
+        TypedStmtKind::Forall {
+            binders,
+            range,
+            ensures,
+            body,
+        } => {
+            let mut found = false;
+            for b in binders {
+                if let Some(def) = &b.default {
+                    found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            if let Some(r) = range {
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for e in ensures {
+                found |= collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            if let Some(b) = body {
+                found |= collect_rec_call_locals_stmts(b, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            let mut found = false;
+            for v in values {
+                found |= collect_rec_call_locals(v, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => {
+            collect_rec_call_locals_stmt(inner, rec_fns, rec_fn_dec_indices, out_locals)
+        }
+        TypedStmtKind::Opaque { ensures, body } => {
+            let mut found = false;
+            for e in ensures {
+                found |= collect_rec_call_locals(&e.expr, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found | collect_rec_call_locals_stmts(body, rec_fns, rec_fn_dec_indices, out_locals)
+        }
+        TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. } => false,
     }
 }
 
@@ -143,35 +466,75 @@ fn collect_rec_call_locals(
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => {
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => {
             collect_rec_call_locals(e, rec_fns, rec_fn_dec_indices, out_locals)
         }
-        TypedExprKind::Binary { left, right, .. } => {
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
             let l = collect_rec_call_locals(left, rec_fns, rec_fn_dec_indices, out_locals);
             let r = collect_rec_call_locals(right, rec_fns, rec_fn_dec_indices, out_locals);
             l || r
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            let mut found = collect_rec_call_locals(first, rec_fns, rec_fn_dec_indices, out_locals);
+            for (_, r) in ops {
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
         | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. } => {
             let mut found = false;
             for x in xs {
                 found |= collect_rec_call_locals(x, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
-        TypedExprKind::SeqComprehension { len, init } => {
-            let a = collect_rec_call_locals(len, rec_fns, rec_fn_dec_indices, out_locals);
-            let b = collect_rec_call_locals(init, rec_fns, rec_fn_dec_indices, out_locals);
-            a || b
-        }
         TypedExprKind::MapDisplay { entries, .. } => {
             let mut found = false;
             for (k, v) in entries {
                 found |= collect_rec_call_locals(k, rec_fns, rec_fn_dec_indices, out_locals);
                 found |= collect_rec_call_locals(v, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            let mut found = false;
+            for b in binders {
+                if let Some(def) = &b.default {
+                    found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            if let Some(r) = range {
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            if let Some(t) = term {
+                found |= collect_rec_call_locals(t, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            if let Some(v) = map_val {
+                found |= collect_rec_call_locals(v, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for tg in triggers {
+                for t in tg {
+                    found |= collect_rec_call_locals(t, rec_fns, rec_fn_dec_indices, out_locals);
+                }
             }
             found
         }
@@ -187,19 +550,15 @@ fn collect_rec_call_locals(
         }
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
-        | TypedExprKind::ArrowReads { callee, args } => {
+        | TypedExprKind::ArrowReads { callee, args }
+        | TypedExprKind::Index {
+            receiver: callee,
+            indices: args,
+        } => {
             let mut found =
                 collect_rec_call_locals(callee, rec_fns, rec_fn_dec_indices, out_locals);
             for a in args {
                 found |= collect_rec_call_locals(a, rec_fns, rec_fn_dec_indices, out_locals);
-            }
-            found
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            let mut found =
-                collect_rec_call_locals(receiver, rec_fns, rec_fn_dec_indices, out_locals);
-            for i in indices {
-                found |= collect_rec_call_locals(i, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found
         }
@@ -238,27 +597,71 @@ fn collect_rec_call_locals(
             let c = collect_rec_call_locals(else_branch, rec_fns, rec_fn_dec_indices, out_locals);
             a || b || c
         }
-        TypedExprKind::Let { rhs, body, .. } => {
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
             let mut found = false;
+            for v in vars {
+                if let Some(def) = &v.default {
+                    found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
             for r in rhs {
                 found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
             found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
-        TypedExprKind::Quantifier { range, body, .. } => {
+        TypedExprKind::Match { scrutinee, cases } => {
+            let mut found =
+                collect_rec_call_locals(scrutinee, rec_fns, rec_fn_dec_indices, out_locals);
+            for c in cases {
+                found |= collect_rec_call_locals_pattern(
+                    &c.pattern,
+                    rec_fns,
+                    rec_fn_dec_indices,
+                    out_locals,
+                );
+                found |= collect_rec_call_locals(&c.body, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            triggers,
+            ..
+        } => {
             let mut found = false;
+            for b in binders {
+                if let Some(def) = &b.default {
+                    found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
             if let Some(r) = range {
                 found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
-            found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
+            found |= collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals);
+            for tg in triggers {
+                for t in tg {
+                    found |= collect_rec_call_locals(t, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
+            found
         }
         TypedExprKind::Lambda {
+            params,
             requires,
             reads,
             body,
             ..
         } => {
             let mut found = false;
+            for p in params {
+                if let Some(def) = &p.default {
+                    found |= collect_rec_call_locals(def, rec_fns, rec_fn_dec_indices, out_locals);
+                }
+            }
             for r in requires {
                 found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
             }
@@ -267,7 +670,287 @@ fn collect_rec_call_locals(
             }
             found | collect_rec_call_locals(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
-        _ => false,
+        TypedExprKind::StmtExpr { stmt, expr: inner } => {
+            let s = collect_rec_call_locals_stmt(stmt, rec_fns, rec_fn_dec_indices, out_locals);
+            let e = collect_rec_call_locals(inner, rec_fns, rec_fn_dec_indices, out_locals);
+            s || e
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            let mut found = false;
+            if let Some(r) = receiver {
+                found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            for i in indices {
+                found |= collect_rec_call_locals(i, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            let mut found = false;
+            for d in dims {
+                found |= collect_rec_call_locals(d, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            if let Some(i) = init {
+                found |= collect_rec_call_locals(i, rec_fns, rec_fn_dec_indices, out_locals);
+            }
+            found
+        }
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::Local(..)
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Unreachable
+        | TypedExprKind::Error => false,
+    }
+}
+
+fn collect_all_locals_pattern(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
+    match pat {
+        TypedPattern::Wildcard(..) => {}
+        TypedPattern::Var(v) => {
+            if let Some(def) = &v.default {
+                collect_all_locals(def, out);
+            }
+        }
+        TypedPattern::Lit(e) => collect_all_locals(e, out),
+        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
+            for a in args {
+                collect_all_locals_pattern(a, out);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            collect_all_locals_pattern(left, out);
+            collect_all_locals_pattern(right, out);
+        }
+    }
+}
+
+fn collect_all_locals_assign_lhs(lhs: &TypedAssignLhs, out: &mut HashSet<LocalId>) {
+    match lhs {
+        TypedAssignLhs::Local(id, _, _, _) => {
+            out.insert(*id);
+        }
+        TypedAssignLhs::Field { receiver, .. } => collect_all_locals(receiver, out),
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            collect_all_locals(receiver, out);
+            for i in indices {
+                collect_all_locals(i, out);
+            }
+        }
+    }
+}
+
+fn collect_all_locals_stmts(stmts: &[TypedStmt], out: &mut HashSet<LocalId>) {
+    for s in stmts {
+        collect_all_locals_stmt(s, out);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_all_locals_stmt(stmt: &TypedStmt, out: &mut HashSet<LocalId>) {
+    match &stmt.kind {
+        TypedStmtKind::Block(xs) => collect_all_locals_stmts(xs, out),
+        TypedStmtKind::VarDecl { vars, init } => {
+            for v in vars {
+                if let Some(def) = &v.default {
+                    collect_all_locals(def, out);
+                }
+            }
+            match init {
+                Some(TypedVarInit::Assign(rs)) => {
+                    for r in rs {
+                        if let TypedAssignRhs::Expr(e) = r {
+                            collect_all_locals(e, out);
+                        }
+                    }
+                }
+                Some(TypedVarInit::SuchThat { predicate: e, .. }) => collect_all_locals(e, out),
+                None => {}
+            }
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            for l in lhs {
+                collect_all_locals_assign_lhs(l, out);
+            }
+            for r in rhs {
+                if let TypedAssignRhs::Expr(e) = r {
+                    collect_all_locals(e, out);
+                }
+            }
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            for l in lhs {
+                collect_all_locals_assign_lhs(l, out);
+            }
+            collect_all_locals(predicate, out);
+        }
+        TypedStmtKind::MethodCall {
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            if let Some(r) = receiver {
+                collect_all_locals(r, out);
+            }
+            for a in args {
+                collect_all_locals(a, out);
+            }
+            for o in outs {
+                collect_all_locals_assign_lhs(o, out);
+            }
+        }
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+            collect_all_locals(e, out);
+        }
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            if let Some(c) = cond {
+                collect_all_locals(c, out);
+            }
+            collect_all_locals_stmts(then_branch, out);
+            if let Some(el) = else_branch {
+                collect_all_locals_stmt(el, out);
+            }
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (g, b, _) in cases {
+                collect_all_locals(g, out);
+                collect_all_locals_stmts(b, out);
+            }
+        }
+        TypedStmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            modifies,
+            body,
+        } => {
+            if let Some(c) = cond {
+                collect_all_locals(c, out);
+            }
+            for i in invariants {
+                collect_all_locals(&i.expr, out);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    collect_all_locals(e, out);
+                }
+            }
+            for m in modifies {
+                collect_all_locals(m, out);
+            }
+            if let Some(b) = body {
+                collect_all_locals_stmts(b, out);
+            }
+        }
+        TypedStmtKind::For {
+            var,
+            start,
+            end,
+            invariants,
+            decreases,
+            modifies,
+            body,
+            ..
+        } => {
+            if let Some(def) = &var.default {
+                collect_all_locals(def, out);
+            }
+            collect_all_locals(start, out);
+            if let Some(e) = end {
+                collect_all_locals(e, out);
+            }
+            for i in invariants {
+                collect_all_locals(&i.expr, out);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    collect_all_locals(e, out);
+                }
+            }
+            for m in modifies {
+                collect_all_locals(m, out);
+            }
+            if let Some(b) = body {
+                collect_all_locals_stmts(b, out);
+            }
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            collect_all_locals(scrutinee, out);
+            for c in cases {
+                collect_all_locals_pattern(&c.pattern, out);
+                collect_all_locals_stmts(&c.body, out);
+            }
+        }
+        TypedStmtKind::Assert { expr, by_block, .. } => {
+            collect_all_locals(expr, out);
+            if let Some(blk) = by_block {
+                collect_all_locals_stmts(blk, out);
+            }
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            collect_all_locals(expr, out);
+            if let Some(m) = msg {
+                collect_all_locals(m, out);
+            }
+        }
+        TypedStmtKind::Calc { lines, .. } => {
+            for l in lines {
+                collect_all_locals(&l.expr, out);
+                for h in &l.hints {
+                    collect_all_locals_stmts(h, out);
+                }
+            }
+        }
+        TypedStmtKind::Forall {
+            binders,
+            range,
+            ensures,
+            body,
+        } => {
+            for b in binders {
+                if let Some(def) = &b.default {
+                    collect_all_locals(def, out);
+                }
+            }
+            if let Some(r) = range {
+                collect_all_locals(r, out);
+            }
+            for e in ensures {
+                collect_all_locals(e, out);
+            }
+            if let Some(b) = body {
+                collect_all_locals_stmts(b, out);
+            }
+        }
+        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            for v in values {
+                collect_all_locals(v, out);
+            }
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => collect_all_locals_stmt(inner, out),
+        TypedStmtKind::Opaque { ensures, body } => {
+            for e in ensures {
+                collect_all_locals(&e.expr, out);
+            }
+            collect_all_locals_stmts(body, out);
+        }
+        TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. } => {}
     }
 }
 
@@ -289,16 +972,37 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => collect_all_locals(e, out),
-        TypedExprKind::Binary { left, right, .. } => {
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => collect_all_locals(e, out),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
             collect_all_locals(left, out);
             collect_all_locals(right, out);
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            collect_all_locals(first, out);
+            for (_, r) in ops {
+                collect_all_locals(r, out);
+            }
         }
         TypedExprKind::Index { receiver, indices } => {
             collect_all_locals(receiver, out);
             for i in indices {
                 collect_all_locals(i, out);
             }
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            collect_all_locals(receiver, out);
+            collect_all_locals(index, out);
+            collect_all_locals(value, out);
         }
         TypedExprKind::Slice {
             receiver,
@@ -321,13 +1025,70 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
                 collect_all_locals(a, out);
             }
         }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            collect_all_locals(callee, out);
+            for a in args {
+                collect_all_locals(a, out);
+            }
+        }
         TypedExprKind::DatatypeCtor { args, .. }
         | TypedExprKind::Tuple(args)
         | TypedExprKind::SeqDisplay(args)
         | TypedExprKind::SetDisplay { elems: args, .. }
-        | TypedExprKind::MultiSetDisplay(args) => {
+        | TypedExprKind::MultiSetDisplay(args)
+        | TypedExprKind::NewObject { args, .. }
+        | TypedExprKind::Unchanged { exprs: args, .. } => {
             for a in args {
                 collect_all_locals(a, out);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                collect_all_locals(k, out);
+                collect_all_locals(v, out);
+            }
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            for b in binders {
+                if let Some(def) = &b.default {
+                    collect_all_locals(def, out);
+                }
+            }
+            let mut inner = HashSet::new();
+            if let Some(r) = range {
+                collect_all_locals(r, &mut inner);
+            }
+            if let Some(t) = term {
+                collect_all_locals(t, &mut inner);
+            }
+            if let Some(v) = map_val {
+                collect_all_locals(v, &mut inner);
+            }
+            for tg in triggers {
+                for t in tg {
+                    collect_all_locals(t, &mut inner);
+                }
+            }
+            for b in binders {
+                inner.remove(&b.id);
+            }
+            out.extend(inner);
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            collect_all_locals(receiver, out);
+            for (_, v) in updates {
+                collect_all_locals(v, out);
             }
         }
         TypedExprKind::If {
@@ -342,6 +1103,11 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
         TypedExprKind::Let {
             vars, rhs, body, ..
         } => {
+            for v in vars {
+                if let Some(def) = &v.default {
+                    collect_all_locals(def, out);
+                }
+            }
             for r in rhs {
                 collect_all_locals(r, out);
             }
@@ -352,50 +1118,104 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
             }
             out.extend(inner);
         }
+        TypedExprKind::Match { scrutinee, cases } => {
+            collect_all_locals(scrutinee, out);
+            for c in cases {
+                collect_all_locals_pattern(&c.pattern, out);
+                let mut pat_ids = HashSet::new();
+                collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
+                let mut inner = HashSet::new();
+                collect_all_locals(&c.body, &mut inner);
+                for id in pat_ids {
+                    inner.remove(&id);
+                }
+                out.extend(inner);
+            }
+        }
         TypedExprKind::Quantifier {
             binders,
             range,
             body,
+            triggers,
             ..
         } => {
+            for b in binders {
+                if let Some(def) = &b.default {
+                    collect_all_locals(def, out);
+                }
+            }
             let mut inner = HashSet::new();
             if let Some(r) = range {
                 collect_all_locals(r, &mut inner);
             }
             collect_all_locals(body, &mut inner);
+            for tg in triggers {
+                for t in tg {
+                    collect_all_locals(t, &mut inner);
+                }
+            }
             for b in binders {
                 inner.remove(&b.id);
             }
             out.extend(inner);
         }
-        TypedExprKind::Apply { callee, args }
-        | TypedExprKind::ArrowRequires { callee, args }
-        | TypedExprKind::ArrowReads { callee, args } => {
-            collect_all_locals(callee, out);
-            for a in args {
-                collect_all_locals(a, out);
-            }
-        }
-        TypedExprKind::IndexUpdate {
-            receiver,
-            index,
-            value,
+        TypedExprKind::Lambda {
+            params,
+            requires,
+            reads,
+            body,
+            ..
         } => {
-            collect_all_locals(receiver, out);
-            collect_all_locals(index, out);
-            collect_all_locals(value, out);
+            for p in params {
+                if let Some(def) = &p.default {
+                    collect_all_locals(def, out);
+                }
+            }
+            let mut inner = HashSet::new();
+            for r in requires {
+                collect_all_locals(r, &mut inner);
+            }
+            for r in reads {
+                collect_all_locals(r, &mut inner);
+            }
+            collect_all_locals(body, &mut inner);
+            for p in params {
+                inner.remove(&p.id);
+            }
+            out.extend(inner);
         }
-        TypedExprKind::MapDisplay { entries, .. } => {
-            for (k, v) in entries {
-                collect_all_locals(k, out);
-                collect_all_locals(v, out);
+        TypedExprKind::StmtExpr { stmt, expr: inner } => {
+            collect_all_locals_stmt(stmt, out);
+            collect_all_locals(inner, out);
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                collect_all_locals(r, out);
+            }
+            for i in indices {
+                collect_all_locals(i, out);
             }
         }
-        TypedExprKind::SeqComprehension { len, init } => {
-            collect_all_locals(len, out);
-            collect_all_locals(init, out);
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                collect_all_locals(d, out);
+            }
+            if let Some(i) = init {
+                collect_all_locals(i, out);
+            }
         }
-        _ => {}
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Unreachable
+        | TypedExprKind::Error => {}
     }
 }
 
@@ -452,18 +1272,9 @@ fn select_induction_param_and_lt(
         }
     }
     let idx = m
-        .induction_vars
+        .params
         .iter()
-        .find_map(|id| {
-            m.params
-                .iter()
-                .position(|p| p.id == *id && is_inductive_ty(&p.ty))
-        })
-        .or_else(|| {
-            m.params
-                .iter()
-                .position(|p| is_inductive_ty(&p.ty) && rec_arg_locals.contains(&p.id))
-        })
+        .position(|p| is_inductive_ty(&p.ty) && rec_arg_locals.contains(&p.id))
         .or_else(|| m.params.iter().position(|p| is_inductive_ty(&p.ty)))?;
     Some((idx, InductionMetric::Standard))
 }
@@ -523,6 +1334,7 @@ fn build_upper_sub_decreases_lt(
     and_expr(le_up, gt)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_induction_assumption(
     m: &MethodHir,
     rec_fns: &HashSet<DefId>,
@@ -536,7 +1348,7 @@ fn build_induction_assumption(
     *next_id = next_id.saturating_add(1);
     let prime_var = VarDeclHir {
         id: prime_id,
-        name: format!("_ind_{}", param.name),
+        name: format!("$ind_{}", param.name),
         ty: param.ty.clone(),
         is_ghost: true,
         is_assumption: false,
@@ -587,11 +1399,26 @@ fn build_induction_assumption(
             ty: Ty::Nat,
             span: sp,
         };
-        seen_triggers.insert(format!("{:?}", seq_len.kind));
+        seen_triggers.insert(canonical_expr_key(&seq_len));
         triggers.push(vec![seq_len]);
     }
-    collect_rec_call_triggers(&conj, rec_fns, prime_id, &mut seen_triggers, &mut triggers);
-    collect_rec_call_triggers(&goal, rec_fns, prime_id, &mut seen_triggers, &mut triggers);
+    let mut inner_bound = HashSet::new();
+    collect_rec_call_triggers(
+        &conj,
+        rec_fns,
+        prime_id,
+        &mut inner_bound,
+        &mut seen_triggers,
+        &mut triggers,
+    );
+    collect_rec_call_triggers(
+        &goal,
+        rec_fns,
+        prime_id,
+        &mut inner_bound,
+        &mut seen_triggers,
+        &mut triggers,
+    );
 
     let body = TypedExpr {
         kind: TypedExprKind::Binary {
@@ -622,10 +1449,12 @@ fn build_induction_assumption(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_rec_call_triggers(
     expr: &TypedExpr,
     rec_fns: &HashSet<DefId>,
     target: LocalId,
+    inner_bound: &mut HashSet<LocalId>,
     seen: &mut HashSet<String>,
     out: &mut Vec<Vec<TypedExpr>>,
 ) {
@@ -639,17 +1468,17 @@ fn collect_rec_call_triggers(
             args,
             ..
         } => {
-            if rec_fns.contains(func) && mentions_local(expr, target) {
-                let k = format!("{:?}", expr.kind);
+            if rec_fns.contains(func) && mentions_valid_target(expr, target, inner_bound) {
+                let k = canonical_expr_key(expr);
                 if seen.insert(k) {
                     out.push(vec![expr.clone()]);
                 }
             }
             if let Some(r) = receiver {
-                collect_rec_call_triggers(r, rec_fns, target, seen, out);
+                collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
             }
             for a in args {
-                collect_rec_call_triggers(a, rec_fns, target, seen, out);
+                collect_rec_call_triggers(a, rec_fns, target, inner_bound, seen, out);
             }
         }
         TypedExprKind::Unary { expr: e, .. }
@@ -664,30 +1493,82 @@ fn collect_rec_call_triggers(
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => {
-            collect_rec_call_triggers(e, rec_fns, target, seen, out);
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => {
+            collect_rec_call_triggers(e, rec_fns, target, inner_bound, seen, out);
         }
-        TypedExprKind::Binary { left, right, .. } => {
-            collect_rec_call_triggers(left, rec_fns, target, seen, out);
-            collect_rec_call_triggers(right, rec_fns, target, seen, out);
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
+            collect_rec_call_triggers(left, rec_fns, target, inner_bound, seen, out);
+            collect_rec_call_triggers(right, rec_fns, target, inner_bound, seen, out);
         }
-        TypedExprKind::Index { receiver, indices } => {
-            collect_rec_call_triggers(receiver, rec_fns, target, seen, out);
-            for i in indices {
-                collect_rec_call_triggers(i, rec_fns, target, seen, out);
+        TypedExprKind::ChainedRel { first, ops } => {
+            collect_rec_call_triggers(first, rec_fns, target, inner_bound, seen, out);
+            for (_, r) in ops {
+                collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
             }
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. } => {
+            for x in xs {
+                collect_rec_call_triggers(x, rec_fns, target, inner_bound, seen, out);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                collect_rec_call_triggers(k, rec_fns, target, inner_bound, seen, out);
+                collect_rec_call_triggers(v, rec_fns, target, inner_bound, seen, out);
+            }
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            collect_rec_call_triggers(receiver, rec_fns, target, inner_bound, seen, out);
+            for (_, v) in updates {
+                collect_rec_call_triggers(v, rec_fns, target, inner_bound, seen, out);
+            }
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args }
+        | TypedExprKind::Index {
+            receiver: callee,
+            indices: args,
+        } => {
+            collect_rec_call_triggers(callee, rec_fns, target, inner_bound, seen, out);
+            for a in args {
+                collect_rec_call_triggers(a, rec_fns, target, inner_bound, seen, out);
+            }
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            collect_rec_call_triggers(receiver, rec_fns, target, inner_bound, seen, out);
+            collect_rec_call_triggers(index, rec_fns, target, inner_bound, seen, out);
+            collect_rec_call_triggers(value, rec_fns, target, inner_bound, seen, out);
         }
         TypedExprKind::Slice {
             receiver,
             start,
             end,
         } => {
-            collect_rec_call_triggers(receiver, rec_fns, target, seen, out);
+            collect_rec_call_triggers(receiver, rec_fns, target, inner_bound, seen, out);
             if let Some(s) = start {
-                collect_rec_call_triggers(s, rec_fns, target, seen, out);
+                collect_rec_call_triggers(s, rec_fns, target, inner_bound, seen, out);
             }
             if let Some(e) = end {
-                collect_rec_call_triggers(e, rec_fns, target, seen, out);
+                collect_rec_call_triggers(e, rec_fns, target, inner_bound, seen, out);
             }
         }
         TypedExprKind::If {
@@ -695,17 +1576,166 @@ fn collect_rec_call_triggers(
             then_branch,
             else_branch,
         } => {
-            collect_rec_call_triggers(cond, rec_fns, target, seen, out);
-            collect_rec_call_triggers(then_branch, rec_fns, target, seen, out);
-            collect_rec_call_triggers(else_branch, rec_fns, target, seen, out);
+            collect_rec_call_triggers(cond, rec_fns, target, inner_bound, seen, out);
+            collect_rec_call_triggers(then_branch, rec_fns, target, inner_bound, seen, out);
+            collect_rec_call_triggers(else_branch, rec_fns, target, inner_bound, seen, out);
         }
-        TypedExprKind::Let { rhs, body, .. } => {
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
             for r in rhs {
-                collect_rec_call_triggers(r, rec_fns, target, seen, out);
+                collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
             }
-            collect_rec_call_triggers(body, rec_fns, target, seen, out);
+            if vars.iter().all(|v| v.id != target) {
+                let mut added = Vec::new();
+                for v in vars {
+                    if inner_bound.insert(v.id) {
+                        added.push(v.id);
+                    }
+                }
+                collect_rec_call_triggers(body, rec_fns, target, inner_bound, seen, out);
+                for id in added {
+                    inner_bound.remove(&id);
+                }
+            }
         }
-        _ => {}
+        TypedExprKind::Match { scrutinee, cases } => {
+            collect_rec_call_triggers(scrutinee, rec_fns, target, inner_bound, seen, out);
+            for c in cases {
+                let mut pat_ids = HashSet::new();
+                collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
+                if !pat_ids.contains(&target) {
+                    let mut added = Vec::new();
+                    for id in pat_ids {
+                        if inner_bound.insert(id) {
+                            added.push(id);
+                        }
+                    }
+                    collect_rec_call_triggers(&c.body, rec_fns, target, inner_bound, seen, out);
+                    for id in added {
+                        inner_bound.remove(&id);
+                    }
+                }
+            }
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            triggers,
+            ..
+        } => {
+            if binders.iter().all(|b| b.id != target) {
+                let mut added = Vec::new();
+                for b in binders {
+                    if inner_bound.insert(b.id) {
+                        added.push(b.id);
+                    }
+                }
+                if let Some(r) = range {
+                    collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
+                }
+                collect_rec_call_triggers(body, rec_fns, target, inner_bound, seen, out);
+                for tg in triggers {
+                    for t in tg {
+                        collect_rec_call_triggers(t, rec_fns, target, inner_bound, seen, out);
+                    }
+                }
+                for id in added {
+                    inner_bound.remove(&id);
+                }
+            }
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            if binders.iter().all(|b| b.id != target) {
+                let mut added = Vec::new();
+                for b in binders {
+                    if inner_bound.insert(b.id) {
+                        added.push(b.id);
+                    }
+                }
+                if let Some(r) = range {
+                    collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
+                }
+                if let Some(t) = term {
+                    collect_rec_call_triggers(t, rec_fns, target, inner_bound, seen, out);
+                }
+                if let Some(v) = map_val {
+                    collect_rec_call_triggers(v, rec_fns, target, inner_bound, seen, out);
+                }
+                for tg in triggers {
+                    for t in tg {
+                        collect_rec_call_triggers(t, rec_fns, target, inner_bound, seen, out);
+                    }
+                }
+                for id in added {
+                    inner_bound.remove(&id);
+                }
+            }
+        }
+        TypedExprKind::Lambda {
+            params,
+            requires,
+            reads,
+            body,
+            ..
+        } => {
+            if params.iter().all(|p| p.id != target) {
+                let mut added = Vec::new();
+                for p in params {
+                    if inner_bound.insert(p.id) {
+                        added.push(p.id);
+                    }
+                }
+                for r in requires {
+                    collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
+                }
+                for r in reads {
+                    collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
+                }
+                collect_rec_call_triggers(body, rec_fns, target, inner_bound, seen, out);
+                for id in added {
+                    inner_bound.remove(&id);
+                }
+            }
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                collect_rec_call_triggers(r, rec_fns, target, inner_bound, seen, out);
+            }
+            for i in indices {
+                collect_rec_call_triggers(i, rec_fns, target, inner_bound, seen, out);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                collect_rec_call_triggers(d, rec_fns, target, inner_bound, seen, out);
+            }
+            if let Some(i) = init {
+                collect_rec_call_triggers(i, rec_fns, target, inner_bound, seen, out);
+            }
+        }
+        TypedExprKind::StmtExpr { .. }
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::Local(..)
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Unreachable
+        | TypedExprKind::Error => {}
     }
 }
 
@@ -755,6 +1785,16 @@ fn mentions_local(expr: &TypedExpr, target: LocalId) -> bool {
     let mut locals = HashSet::new();
     collect_all_locals(expr, &mut locals);
     locals.contains(&target)
+}
+
+fn mentions_valid_target(
+    expr: &TypedExpr,
+    target: LocalId,
+    inner_bound: &HashSet<LocalId>,
+) -> bool {
+    let mut locals = HashSet::new();
+    collect_all_locals(expr, &mut locals);
+    locals.contains(&target) && inner_bound.is_disjoint(&locals)
 }
 
 fn is_inductive_ty(ty: &Ty) -> bool {
@@ -840,11 +1880,299 @@ fn and_expr(left: TypedExpr, right: TypedExpr) -> TypedExpr {
     }
 }
 
+fn subst_local_var_decl_default(v: &mut VarDeclHir, target: LocalId, rep: &TypedExpr) {
+    if let Some(def) = &mut v.default {
+        **def = subst_local(def, target, rep);
+    }
+}
+
+fn subst_local_pattern(pat: &mut TypedPattern, target: LocalId, rep: &TypedExpr) {
+    match pat {
+        TypedPattern::Wildcard(..) => {}
+        TypedPattern::Var(v) => subst_local_var_decl_default(v, target, rep),
+        TypedPattern::Lit(e) => *e = subst_local(e, target, rep),
+        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
+            for a in args {
+                subst_local_pattern(a, target, rep);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            subst_local_pattern(left, target, rep);
+            subst_local_pattern(right, target, rep);
+        }
+    }
+}
+
+fn subst_local_assign_lhs(lhs: &mut TypedAssignLhs, target: LocalId, rep: &TypedExpr) {
+    match lhs {
+        TypedAssignLhs::Local(id, name, _, _) => {
+            if *id == target
+                && let TypedExprKind::Local(rep_id, rep_name) = &rep.kind
+            {
+                *id = *rep_id;
+                name.clone_from(rep_name);
+            }
+        }
+        TypedAssignLhs::Field { receiver, .. } => {
+            **receiver = subst_local(receiver, target, rep);
+        }
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            **receiver = subst_local(receiver, target, rep);
+            for i in indices {
+                *i = subst_local(i, target, rep);
+            }
+        }
+    }
+}
+
+fn subst_local_stmts(stmts: &mut [TypedStmt], target: LocalId, rep: &TypedExpr) -> bool {
+    let mut shadowed = false;
+    for s in stmts {
+        if shadowed {
+            break;
+        }
+        shadowed = subst_local_stmt(s, target, rep);
+    }
+    shadowed
+}
+
+#[allow(clippy::too_many_lines)]
+fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> bool {
+    match &mut stmt.kind {
+        TypedStmtKind::Block(xs) => {
+            subst_local_stmts(xs, target, rep);
+            false
+        }
+        TypedStmtKind::VarDecl { vars, init } => {
+            for v in vars.iter_mut() {
+                subst_local_var_decl_default(v, target, rep);
+            }
+            let binds_target = vars.iter().any(|v| v.id == target);
+            match init {
+                Some(TypedVarInit::Assign(rs)) => {
+                    for r in rs {
+                        if let TypedAssignRhs::Expr(e) = r {
+                            *e = subst_local(e, target, rep);
+                        }
+                    }
+                }
+                Some(TypedVarInit::SuchThat { predicate: e, .. }) if !binds_target => {
+                    *e = subst_local(e, target, rep);
+                }
+                Some(TypedVarInit::SuchThat { .. }) | None => {}
+            }
+            binds_target
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            for l in lhs {
+                subst_local_assign_lhs(l, target, rep);
+            }
+            for r in rhs {
+                if let TypedAssignRhs::Expr(e) = r {
+                    *e = subst_local(e, target, rep);
+                }
+            }
+            false
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            for l in lhs {
+                subst_local_assign_lhs(l, target, rep);
+            }
+            *predicate = subst_local(predicate, target, rep);
+            false
+        }
+        TypedStmtKind::MethodCall {
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            if let Some(r) = receiver {
+                *r = subst_local(r, target, rep);
+            }
+            for a in args {
+                *a = subst_local(a, target, rep);
+            }
+            for o in outs {
+                subst_local_assign_lhs(o, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+            *e = subst_local(e, target, rep);
+            false
+        }
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            if let Some(c) = cond {
+                *c = subst_local(c, target, rep);
+            }
+            subst_local_stmts(then_branch, target, rep);
+            if let Some(el) = else_branch {
+                subst_local_stmt(el, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (g, b, _) in cases {
+                *g = subst_local(g, target, rep);
+                subst_local_stmts(b, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            modifies,
+            body,
+        } => {
+            if let Some(c) = cond {
+                *c = subst_local(c, target, rep);
+            }
+            for i in invariants {
+                i.expr = subst_local(&i.expr, target, rep);
+            }
+            for d in decreases {
+                if let TypedDecreases::Expr(e) = d {
+                    *e = subst_local(e, target, rep);
+                }
+            }
+            for m in modifies {
+                *m = subst_local(m, target, rep);
+            }
+            if let Some(b) = body {
+                subst_local_stmts(b, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::For {
+            var,
+            start,
+            end,
+            invariants,
+            decreases,
+            modifies,
+            body,
+            ..
+        } => {
+            subst_local_var_decl_default(var, target, rep);
+            *start = subst_local(start, target, rep);
+            if let Some(e) = end {
+                *e = subst_local(e, target, rep);
+            }
+            if var.id != target {
+                for i in invariants {
+                    i.expr = subst_local(&i.expr, target, rep);
+                }
+                for d in decreases {
+                    if let TypedDecreases::Expr(e) = d {
+                        *e = subst_local(e, target, rep);
+                    }
+                }
+                for m in modifies {
+                    *m = subst_local(m, target, rep);
+                }
+                if let Some(b) = body {
+                    subst_local_stmts(b, target, rep);
+                }
+            }
+            false
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            *scrutinee = subst_local(scrutinee, target, rep);
+            for c in cases {
+                subst_local_pattern(&mut c.pattern, target, rep);
+                let mut pat_ids = HashSet::new();
+                collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
+                if !pat_ids.contains(&target) {
+                    subst_local_stmts(&mut c.body, target, rep);
+                }
+            }
+            false
+        }
+        TypedStmtKind::Assert { expr, by_block, .. } => {
+            *expr = subst_local(expr, target, rep);
+            if let Some(blk) = by_block {
+                subst_local_stmts(blk, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            *expr = subst_local(expr, target, rep);
+            if let Some(m) = msg {
+                *m = subst_local(m, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::Calc { lines, .. } => {
+            for l in lines {
+                l.expr = subst_local(&l.expr, target, rep);
+                for h in &mut l.hints {
+                    subst_local_stmts(h, target, rep);
+                }
+            }
+            false
+        }
+        TypedStmtKind::Forall {
+            binders,
+            range,
+            ensures,
+            body,
+        } => {
+            for b in binders.iter_mut() {
+                subst_local_var_decl_default(b, target, rep);
+            }
+            if binders.iter().all(|b| b.id != target) {
+                if let Some(r) = range {
+                    *r = subst_local(r, target, rep);
+                }
+                for e in ensures {
+                    *e = subst_local(e, target, rep);
+                }
+                if let Some(b) = body {
+                    subst_local_stmts(b, target, rep);
+                }
+            }
+            false
+        }
+        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            for v in values {
+                *v = subst_local(v, target, rep);
+            }
+            false
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => {
+            subst_local_stmt(inner, target, rep);
+            false
+        }
+        TypedStmtKind::Opaque { ensures, body } => {
+            for e in ensures {
+                e.expr = subst_local(&e.expr, target, rep);
+            }
+            subst_local_stmts(body, target, rep);
+            false
+        }
+        TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. } => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr {
     let mut out = expr.clone();
     match &mut out.kind {
-        TypedExprKind::Local(id, _) if *id == target => return rep.clone(),
+        TypedExprKind::Local(id, _) => {
+            if *id == target {
+                return rep.clone();
+            }
+        }
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cardinality(e)
         | TypedExprKind::Cast { expr: e, .. }
@@ -857,30 +2185,68 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => {
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => {
             **e = subst_local(e, target, rep);
         }
-        TypedExprKind::Binary { left, right, .. } => {
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
             **left = subst_local(left, target, rep);
             **right = subst_local(right, target, rep);
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            **first = subst_local(first, target, rep);
+            for (_, r) in ops {
+                *r = subst_local(r, target, rep);
+            }
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
         | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. } => {
             for x in xs {
                 *x = subst_local(x, target, rep);
             }
-        }
-        TypedExprKind::SeqComprehension { len, init } => {
-            **len = subst_local(len, target, rep);
-            **init = subst_local(init, target, rep);
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             for (k, v) in entries {
                 *k = subst_local(k, target, rep);
                 *v = subst_local(v, target, rep);
+            }
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            for b in binders.iter_mut() {
+                subst_local_var_decl_default(b, target, rep);
+            }
+            if binders.iter().all(|b| b.id != target) {
+                if let Some(r) = range {
+                    **r = subst_local(r, target, rep);
+                }
+                if let Some(t) = term {
+                    **t = subst_local(t, target, rep);
+                }
+                if let Some(v) = map_val {
+                    **v = subst_local(v, target, rep);
+                }
+                for tg in triggers {
+                    for t in tg {
+                        *t = subst_local(t, target, rep);
+                    }
+                }
             }
         }
         TypedExprKind::DatatypeUpdate {
@@ -901,16 +2267,14 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
         }
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
-        | TypedExprKind::ArrowReads { callee, args } => {
+        | TypedExprKind::ArrowReads { callee, args }
+        | TypedExprKind::Index {
+            receiver: callee,
+            indices: args,
+        } => {
             **callee = subst_local(callee, target, rep);
             for a in args {
                 *a = subst_local(a, target, rep);
-            }
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            **receiver = subst_local(receiver, target, rep);
-            for i in indices {
-                *i = subst_local(i, target, rep);
             }
         }
         TypedExprKind::IndexUpdate {
@@ -945,13 +2309,34 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
             **else_branch = subst_local(else_branch, target, rep);
         }
         TypedExprKind::Let {
-            vars, rhs, body, ..
+            vars,
+            is_such_that,
+            rhs,
+            body,
+            ..
         } => {
-            for r in rhs {
-                *r = subst_local(r, target, rep);
+            for v in vars.iter_mut() {
+                subst_local_var_decl_default(v, target, rep);
             }
-            if vars.iter().all(|v| v.id != target) {
+            let binds_target = vars.iter().any(|v| v.id == target);
+            if !*is_such_that || !binds_target {
+                for r in rhs {
+                    *r = subst_local(r, target, rep);
+                }
+            }
+            if !binds_target {
                 **body = subst_local(body, target, rep);
+            }
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            **scrutinee = subst_local(scrutinee, target, rep);
+            for c in cases {
+                subst_local_pattern(&mut c.pattern, target, rep);
+                let mut pat_ids = HashSet::new();
+                collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
+                if !pat_ids.contains(&target) {
+                    c.body = subst_local(&c.body, target, rep);
+                }
             }
         }
         TypedExprKind::Quantifier {
@@ -960,14 +2345,19 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
             body,
             triggers,
             ..
-        } if binders.iter().all(|b| b.id != target) => {
-            if let Some(r) = range {
-                **r = subst_local(r, target, rep);
+        } => {
+            for b in binders.iter_mut() {
+                subst_local_var_decl_default(b, target, rep);
             }
-            **body = subst_local(body, target, rep);
-            for tg in triggers {
-                for t in tg {
-                    *t = subst_local(t, target, rep);
+            if binders.iter().all(|b| b.id != target) {
+                if let Some(r) = range {
+                    **r = subst_local(r, target, rep);
+                }
+                **body = subst_local(body, target, rep);
+                for tg in triggers {
+                    for t in tg {
+                        *t = subst_local(t, target, rep);
+                    }
                 }
             }
         }
@@ -977,16 +2367,54 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
             reads,
             body,
             ..
-        } if params.iter().all(|p| p.id != target) => {
-            for r in requires {
-                *r = subst_local(r, target, rep);
+        } => {
+            for p in params.iter_mut() {
+                subst_local_var_decl_default(p, target, rep);
             }
-            for r in reads {
-                *r = subst_local(r, target, rep);
+            if params.iter().all(|p| p.id != target) {
+                for r in requires {
+                    *r = subst_local(r, target, rep);
+                }
+                for r in reads {
+                    *r = subst_local(r, target, rep);
+                }
+                **body = subst_local(body, target, rep);
             }
-            **body = subst_local(body, target, rep);
         }
-        _ => {}
+        TypedExprKind::StmtExpr { stmt, expr: inner } => {
+            let shadowed = subst_local_stmt(stmt, target, rep);
+            if !shadowed {
+                **inner = subst_local(inner, target, rep);
+            }
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                **r = subst_local(r, target, rep);
+            }
+            for i in indices {
+                *i = subst_local(i, target, rep);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                *d = subst_local(d, target, rep);
+            }
+            if let Some(i) = init {
+                **i = subst_local(i, target, rep);
+            }
+        }
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Unreachable
+        | TypedExprKind::Error => {}
     }
     out
 }
