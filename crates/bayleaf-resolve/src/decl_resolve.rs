@@ -4136,6 +4136,42 @@ fn resolve_type_synonyms_pass(
             }
         }
     }
+    record_refined_opaque_tys(ctx, pending);
+}
+
+fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    let mut refined: HashMap<DefId, Option<Ty>> = HashMap::new();
+    for &(child_mod, parent_mod) in &pending.resolved_refinements {
+        for po in &pending.opaques {
+            if po.mod_idx != parent_mod {
+                continue;
+            }
+            let Some(TypeDef::Synonym { rhs, .. }) =
+                ctx.modules[child_mod].types.get(&po.decl.name.name)
+            else {
+                continue;
+            };
+            if matches!(rhs, Ty::Opaque { id, .. } if *id == po.id)
+                || matches!(rhs, Ty::Proxy(_) | Ty::Error)
+            {
+                continue;
+            }
+            match refined.get_mut(&po.id) {
+                None => {
+                    refined.insert(po.id, Some(rhs.clone()));
+                }
+                Some(slot) if slot.as_ref() != Some(rhs) => {
+                    *slot = None;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    for (orig_id, concrete) in refined {
+        if let Some(rhs) = concrete {
+            ctx.program.refined_opaque_tys.insert(orig_id, rhs);
+        }
+    }
 }
 
 fn collect_child_own_type_names(pending: &PendingUnits) -> HashSet<(usize, String)> {

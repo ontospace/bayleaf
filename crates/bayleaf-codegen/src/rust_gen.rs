@@ -11,13 +11,13 @@ use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED, exec_call_args, exec_ctor_args,
-    exec_let_bindings, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in,
+    CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED,
+    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
+    exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
+    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
     enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
     expr_mentions_any_local, expr_uses_this, extract_binder_domain, func_is_callable,
@@ -39,7 +39,7 @@ const RUST_CFG: NamingConfig = NamingConfig {
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImplKind {
+pub(crate) enum ImplKind {
     None,
     Class,
     Datatype,
@@ -50,21 +50,27 @@ enum ImplKind {
 struct RustTailTarget {
     id: DefId,
     ret_ids: Vec<LocalId>,
+    ret_ty: Option<Ty>,
     param_names: Vec<String>,
     has_this: bool,
 }
 
-struct RustGen<'a> {
-    ctx: CodegenCtx<'a>,
-    impl_kind: ImplKind,
-    ghost_locals: HashSet<LocalId>,
-    type_param_defaults: HashMap<u32, String>,
-    in_scope_type_params: HashSet<String>,
-    this_override: Option<String>,
+pub(crate) struct RustGen<'a> {
+    pub(crate) ctx: CodegenCtx<'a>,
+    pub(crate) unicode_char: bool,
+    pub(crate) impl_kind: ImplKind,
+    pub(crate) owner_def_id: Option<DefId>,
+    pub(crate) ghost_locals: HashSet<LocalId>,
+    pub(crate) hoisted_locals: HashMap<LocalId, String>,
+    pub(crate) abstract_dead: HashSet<DefId>,
+    pub(crate) type_param_defaults: HashMap<u32, String>,
+    pub(crate) in_scope_type_params: HashSet<String>,
+    pub(crate) this_override: Option<String>,
     tail_target: Option<RustTailTarget>,
 }
 
 const RUST_PRELUDE: &str = r#"#![allow(unused, non_snake_case, non_camel_case_types, dead_code, unreachable_code, clippy::all)]
+use std::any::Any;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -120,6 +126,15 @@ impl DafnyPrint for char {
     }
     fn dafny_is_char() -> bool { true }
     fn dafny_as_char(&self) -> std::option::Option<char> { std::option::Option::Some(*self) }
+}
+fn dafny_default_val<T: Clone + Default + DafnyPrint + 'static>() -> T {
+    if T::dafny_is_char() {
+        let d: &dyn Any = &'D';
+        if let std::option::Option::Some(v) = d.downcast_ref::<T>() {
+            return v.clone();
+        }
+    }
+    T::default()
 }
 struct DafnyEscapedStr<'a>(&'a [char]);
 impl DafnyPrint for DafnyEscapedStr<'_> {
@@ -467,6 +482,11 @@ impl DafnyReal {
         Self { num, den: DafnyBigInt::from_dec(false, &den_s) }
     }
     fn norm(self) -> Self { if self.num.is_zero() { Self::default() } else { self } }
+    fn is_integer(&self) -> bool {
+        if self.num.is_zero() { return true; }
+        let (_, r) = DafnyBigInt::div_rem_pos(&self.num.abs(), &self.den.abs());
+        r.is_zero()
+    }
     fn floor_i128(&self) -> i128 {
         let (q, r) = DafnyBigInt::div_rem_pos(&self.num.abs(), &self.den.abs());
         let neg = self.num.neg != self.den.neg;
@@ -552,9 +572,11 @@ impl DafnyPrint for DafnyReal {
 
 trait DafnyClassName {
     fn dafny_class_name() -> &'static str { "<object>" }
+    fn dafny_type_tags() -> &'static [&'static str] { &[] }
 }
-impl<T> DafnyClassName for Vec<T> {
+impl<T: 'static> DafnyClassName for Vec<T> {
     fn dafny_class_name() -> &'static str { "<array>" }
+    fn dafny_type_tags() -> &'static [&'static str] { &["array"] }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct DafnyMdArray<T> {
@@ -571,13 +593,24 @@ impl<T> DafnyMdArray<T> {
         off
     }
 }
-impl<T> DafnyClassName for DafnyMdArray<T> {
+impl<T: 'static> DafnyClassName for DafnyMdArray<T> {
     fn dafny_class_name() -> &'static str { "<array>" }
+    fn dafny_type_tags() -> &'static [&'static str] { &["array"] }
 }
 impl DafnyClassName for () {}
 
-#[derive(Clone, Debug)]
 struct DafnyRef<T>(std::option::Option<Rc<RefCell<T>>>);
+impl<T> Clone for DafnyRef<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<T> fmt::Debug for DafnyRef<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            std::option::Option::None => f.write_str("DafnyRef(null)"),
+            std::option::Option::Some(r) => write!(f, "DafnyRef({:p})", Rc::as_ptr(r)),
+        }
+    }
+}
 impl<T> Default for DafnyRef<T> {
     fn default() -> Self { Self(std::option::Option::None) }
 }
@@ -615,6 +648,7 @@ struct DafnyFn<F: ?Sized>(std::option::Option<Rc<F>>);
 impl<F: ?Sized> DafnyFn<F> {
     fn new(f: Rc<F>) -> Self { Self(std::option::Option::Some(f)) }
     fn null() -> Self { Self(std::option::Option::None) }
+    fn is_null(&self) -> bool { self.0.is_none() }
     fn ptr_addr(&self) -> usize {
         self.0.as_ref().map_or(0, |r| Rc::as_ptr(r) as *const () as usize)
     }
@@ -708,6 +742,13 @@ impl<T: Ord + Clone> DafnyMultiSet<T> {
     fn is_proper_submultiset(&self, other: &Self) -> bool {
         self.len() < other.len() && self.is_submultiset(other)
     }
+    fn map_keys<U: Ord + Clone>(&self, f: impl Fn(&T) -> U) -> DafnyMultiSet<U> {
+        let mut m = BTreeMap::new();
+        for (k, &cnt) in &self.0 {
+            if cnt > 0 { *m.entry(f(k)).or_insert(0) += cnt; }
+        }
+        DafnyMultiSet(m)
+    }
 }
 impl<T: Ord + Clone + DafnyPrint> DafnyPrint for DafnyMultiSet<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -771,14 +812,19 @@ fn dafny_map_update<K: Ord + Clone, V: Clone>(mut m: BTreeMap<K, V>, k: K, v: V)
 pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String, String> {
     let mut g = RustGen {
         ctx: CodegenCtx::new(cp, RUST_CFG),
+        unicode_char: opts.unicode_char,
         impl_kind: ImplKind::None,
+        owner_def_id: None,
         ghost_locals: HashSet::new(),
+        hoisted_locals: HashMap::new(),
+        abstract_dead: compute_abstract_bodyless_callers(cp),
         type_param_defaults: HashMap::new(),
         in_scope_type_params: HashSet::new(),
         this_override: None,
         tail_target: None,
     };
     g.ctx.writer.push_str(RUST_PRELUDE);
+    g.ctx.writer.push_str(crate::rust_poly::RUST_POLY_PRELUDE);
     g.ctx.blank();
     g.ctx.line(&format!(
         "const DAFNY_OPTIMIZE_WRAPPERS: bool = {};",
@@ -802,15 +848,23 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
         emit_class(&mut g, cls)?;
     }
     for c in order_emitted_top_consts(cp, &g.ctx.reachable) {
-        emit_const(&mut g, c)?;
+        if !g.abstract_dead.contains(&c.id) {
+            emit_const(&mut g, c)?;
+        }
     }
     for f in &cp.program.functions {
-        if f.enclosing_datatype.is_none() && g.ctx.is_fn_emitted(f) {
+        if f.enclosing_datatype.is_none()
+            && g.ctx.is_fn_emitted(f)
+            && !g.abstract_dead.contains(&f.id)
+        {
             emit_function(&mut g, f, ImplKind::None)?;
         }
     }
     for m in &cp.program.methods {
-        if m.enclosing_datatype.is_none() && g.ctx.is_method_emitted(m) {
+        if m.enclosing_datatype.is_none()
+            && g.ctx.is_method_emitted(m)
+            && !g.abstract_dead.contains(&m.id)
+        {
             emit_method(&mut g, m, ImplKind::None)?;
         }
     }
@@ -858,7 +912,27 @@ fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) {
         } else {
             ""
         };
-        g.ctx.line(&format!("{m_ident}({arg});"));
+        if let Some(oid) = main_m.enclosing_datatype {
+            let tname = g.ctx.ty_name(oid);
+            if main_m.is_static {
+                g.ctx.line(&format!("{tname}::{m_ident}({arg});"));
+            } else if g.ctx.cp.datatypes.contains_key(&oid) {
+                g.ctx.line(&format!("let _main_inst = {tname}::default();"));
+                g.ctx.line(&format!("_main_inst.{m_ident}({arg});"));
+            } else if g.ctx.cp.classes.contains_key(&oid) {
+                g.ctx.line(&format!(
+                    "let _main_inst = DafnyRef::new({tname}::default());"
+                ));
+                let call_args = if arg.is_empty() {
+                    "_main_inst".to_owned()
+                } else {
+                    format!("_main_inst, {arg}")
+                };
+                g.ctx.line(&format!("{tname}::{m_ident}({call_args});"));
+            }
+        } else {
+            g.ctx.line(&format!("{m_ident}({arg});"));
+        }
     }
     g.ctx.dedent();
     g.ctx.line("}");
@@ -901,7 +975,7 @@ fn ty_reaches_datatype(
     }
 }
 
-fn is_boxed_field(cp: &CompiledProgram<'_>, dt_id: DefId, ty: &Ty) -> bool {
+pub(crate) fn is_boxed_field(cp: &CompiledProgram<'_>, dt_id: DefId, ty: &Ty) -> bool {
     let mut visited = HashSet::new();
     ty_reaches_datatype(cp, ty, dt_id, &mut visited)
 }
@@ -913,17 +987,12 @@ fn emit_datatype(g: &mut RustGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     } else {
         name.clone()
     };
-    let tp_decl = fmt_type_params_decl(&dt.type_params, "");
-    let enum_tp_decl = if dt.is_codatatype && !dt.type_params.is_empty() {
-        fmt_type_params_decl(&dt.type_params, ": Clone + 'static")
-    } else {
-        tp_decl
-    };
+    let tp_decl = fmt_type_params_decl(&dt.type_params, ": Clone + 'static");
     let tp_use = fmt_type_params_use(&dt.type_params);
     let unused_tp = has_unused_dt_type_param(g.ctx.cp, dt);
     g.ctx
         .line("#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]");
-    g.ctx.line(&format!("enum {enum_name}{enum_tp_decl} {{"));
+    g.ctx.line(&format!("enum {enum_name}{tp_decl} {{"));
     g.ctx.indent();
     for ctor in &dt.ctors {
         let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
@@ -957,7 +1026,7 @@ fn emit_datatype(g: &mut RustGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     emit_datatype_print(g, dt, &enum_name, &tp_use, unused_tp);
     emit_datatype_default(g, dt, &enum_name, &tp_use)?;
     if dt.is_codatatype {
-        emit_codatatype_wrapper(g, dt, &name, &enum_name, &enum_tp_decl, &tp_use);
+        emit_codatatype_wrapper(g, dt, &name, &enum_name, &tp_decl, &tp_use);
     }
     emit_datatype_impl(g, dt, &name, &tp_use)?;
     g.ctx.blank();
@@ -978,7 +1047,8 @@ fn emit_codatatype_wrapper(
     let ord_eq_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + Eq + 'static");
     let pord_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + PartialOrd + 'static");
     let ord_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + Ord + 'static");
-    let def_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + Default + 'static");
+    let def_bounds =
+        fmt_type_params_decl(&dt.type_params, ": Clone + Default + DafnyPrint + 'static");
     let prt_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + DafnyPrint + 'static");
     g.ctx.line("#[derive(Clone)]");
     g.ctx.line(&format!(
@@ -1027,11 +1097,7 @@ fn emit_datatype_print(
     tp_use: &str,
     unused_tp: bool,
 ) {
-    let impl_bounds = if dt.is_codatatype && !dt.type_params.is_empty() {
-        fmt_type_params_decl(&dt.type_params, ": Clone + DafnyPrint + 'static")
-    } else {
-        fmt_type_params_decl(&dt.type_params, ": DafnyPrint")
-    };
+    let impl_bounds = fmt_type_params_decl(&dt.type_params, ": Clone + DafnyPrint + 'static");
     g.ctx.line(&format!(
         "impl{impl_bounds} DafnyPrint for {name}{tp_use} {{"
     ));
@@ -1140,11 +1206,8 @@ fn emit_datatype_default(
     name: &str,
     tp_use: &str,
 ) -> Result<(), String> {
-    let default_bounds = if dt.is_codatatype && !dt.type_params.is_empty() {
-        fmt_type_params_decl(&dt.type_params, ": Clone + Default + 'static")
-    } else {
-        fmt_type_params_decl(&dt.type_params, ": Default")
-    };
+    let default_bounds =
+        fmt_type_params_decl(&dt.type_params, ": Clone + Default + DafnyPrint + 'static");
     g.ctx.line(&format!(
         "impl{default_bounds} Default for {name}{tp_use} {{"
     ));
@@ -1183,12 +1246,72 @@ fn emit_datatype_default(
     Ok(())
 }
 
+type InheritedFns<'a> = Vec<(&'a FunctionHir, HashMap<u32, Ty>)>;
+type InheritedMethods<'a> = Vec<(&'a MethodHir, HashMap<u32, Ty>)>;
+
+fn collect_dt_members<'a>(
+    g: &RustGen<'a>,
+    dt: &DatatypeHir,
+) -> (InheritedFns<'a>, InheritedMethods<'a>) {
+    let traits = collect_transitive_traits(g.ctx.cp, dt.id, &[]);
+    let mut seen_fns = HashSet::new();
+    let mut funcs: Vec<(&FunctionHir, HashMap<u32, Ty>)> = dt
+        .functions
+        .iter()
+        .filter_map(|id| g.ctx.cp.functions.get(id).copied())
+        .filter(|f| g.ctx.is_fn_emitted(f) && !g.abstract_dead.contains(&f.id))
+        .inspect(|f| {
+            seen_fns.insert(f.name.clone());
+        })
+        .map(|f| (f, HashMap::new()))
+        .collect();
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for fid in &tr.functions {
+            if let Some(f) = g.ctx.cp.functions.get(fid).copied()
+                && !f.is_static
+                && g.ctx.is_fn_emitted(f)
+                && !g.abstract_dead.contains(&f.id)
+                && seen_fns.insert(f.name.clone())
+            {
+                funcs.push((f, subst.clone()));
+            }
+        }
+    }
+    let mut seen_ms = HashSet::new();
+    let mut methods: Vec<(&MethodHir, HashMap<u32, Ty>)> = dt
+        .methods
+        .iter()
+        .filter_map(|id| g.ctx.cp.methods.get(id).copied())
+        .filter(|m| g.ctx.is_method_emitted(m) && !g.abstract_dead.contains(&m.id))
+        .inspect(|m| {
+            seen_ms.insert(m.name.clone());
+        })
+        .map(|m| (m, HashMap::new()))
+        .collect();
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for mid in &tr.methods {
+            if let Some(m) = g.ctx.cp.methods.get(mid).copied()
+                && !m.is_static
+                && g.ctx.is_method_emitted(m)
+                && !g.abstract_dead.contains(&m.id)
+                && seen_ms.insert(m.name.clone())
+            {
+                methods.push((m, subst.clone()));
+            }
+        }
+    }
+    (funcs, methods)
+}
+
 fn emit_datatype_impl(
     g: &mut RustGen<'_>,
     dt: &DatatypeHir,
     name: &str,
     tp_use: &str,
 ) -> Result<(), String> {
+    crate::rust_poly::emit_datatype_convert(g, dt, name, tp_use);
     let inst_consts: Vec<&ConstHir> = g
         .ctx
         .cp
@@ -1202,22 +1325,12 @@ fn emit_datatype_impl(
                 && is_instance_ref_const(g.ctx.cp, c.id).is_some()
         })
         .collect();
-    let funcs: Vec<&FunctionHir> = dt
-        .functions
-        .iter()
-        .filter_map(|id| g.ctx.cp.functions.get(id).copied())
-        .filter(|f| g.ctx.is_fn_emitted(f))
-        .collect();
-    let methods: Vec<&MethodHir> = dt
-        .methods
-        .iter()
-        .filter_map(|id| g.ctx.cp.methods.get(id).copied())
-        .filter(|m| g.ctx.is_method_emitted(m))
-        .collect();
+    let (funcs, methods) = collect_dt_members(g, dt);
     if funcs.is_empty() && methods.is_empty() && inst_consts.is_empty() {
         return Ok(());
     }
     let prev_tps = g.in_scope_type_params.clone();
+    let prev_owner = g.owner_def_id.replace(dt.id);
     for tp in &dt.type_params {
         g.in_scope_type_params
             .insert(sanitize_ident(&tp.name, RUST_RESERVED));
@@ -1246,65 +1359,116 @@ fn emit_datatype_impl(
             g.ctx
                 .line(&format!("fn {fname}(&self) -> {cty} {{ {} }}", val?));
         }
-        for f in funcs {
-            emit_function(g, f, ImplKind::Datatype)?;
+        for (f, subst) in funcs {
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+            let r = emit_function(g, f, ImplKind::Datatype);
+            g.ctx.tp_subst = prev_subst;
+            r?;
         }
-        for m in methods {
-            emit_method(g, m, ImplKind::Datatype)?;
+        for (m, subst) in methods {
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+            let r = emit_method(g, m, ImplKind::Datatype);
+            g.ctx.tp_subst = prev_subst;
+            r?;
         }
         Ok(())
     })();
     g.ctx.dedent();
     g.ctx.line("}");
     g.in_scope_type_params = prev_tps;
+    g.owner_def_id = prev_owner;
     res
 }
 
 fn emit_trait(g: &mut RustGen<'_>, tr: &TraitHir) -> Result<(), String> {
-    let name = g.ctx.ty_name(tr.id);
-    emit_static_namespace_struct(g, &name, &tr.functions, &tr.methods, None)
+    crate::rust_poly::emit_trait_wrapper_and_impl(g, tr)
 }
 
 fn emit_newtype(g: &mut RustGen<'_>, nt: &NewtypeHir) -> Result<(), String> {
     let name = g.ctx.ty_name(nt.id);
     let base_ty = rust_ty(g.ctx.cp, &g.ctx, &nt.base);
-    emit_static_namespace_struct(g, &name, &nt.functions, &nt.methods, Some(&base_ty))
-}
-
-fn emit_static_namespace_struct(
-    g: &mut RustGen<'_>,
-    name: &str,
-    function_ids: &[DefId],
-    method_ids: &[DefId],
-    newtype_base_ty: Option<&str>,
-) -> Result<(), String> {
-    g.ctx.line(&format!("struct {name};"));
-    let funcs: Vec<&FunctionHir> = function_ids
+    let traits = collect_transitive_traits(g.ctx.cp, nt.id, &[]);
+    let mut seen_fns = HashSet::new();
+    let mut funcs: Vec<(&FunctionHir, HashMap<u32, Ty>)> = nt
+        .functions
         .iter()
         .filter_map(|id| g.ctx.cp.functions.get(id).copied())
-        .filter(|f| (f.is_static || newtype_base_ty.is_some()) && g.ctx.is_fn_emitted(f))
+        .filter(|f| g.ctx.is_fn_emitted(f) && !g.abstract_dead.contains(&f.id))
+        .inspect(|f| {
+            seen_fns.insert(f.name.clone());
+        })
+        .map(|f| (f, HashMap::new()))
         .collect();
-    let methods: Vec<&MethodHir> = method_ids
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for fid in &tr.functions {
+            if let Some(f) = g.ctx.cp.functions.get(fid).copied()
+                && !f.is_static
+                && g.ctx.is_fn_emitted(f)
+                && !g.abstract_dead.contains(&f.id)
+                && seen_fns.insert(f.name.clone())
+            {
+                funcs.push((f, subst.clone()));
+            }
+        }
+    }
+    let mut seen_ms = HashSet::new();
+    let mut methods: Vec<(&MethodHir, HashMap<u32, Ty>)> = nt
+        .methods
         .iter()
         .filter_map(|id| g.ctx.cp.methods.get(id).copied())
-        .filter(|m| (m.is_static || newtype_base_ty.is_some()) && g.ctx.is_method_emitted(m))
+        .filter(|m| g.ctx.is_method_emitted(m) && !g.abstract_dead.contains(&m.id))
+        .inspect(|m| {
+            seen_ms.insert(m.name.clone());
+        })
+        .map(|m| (m, HashMap::new()))
         .collect();
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for mid in &tr.methods {
+            if let Some(m) = g.ctx.cp.methods.get(mid).copied()
+                && !m.is_static
+                && g.ctx.is_method_emitted(m)
+                && !g.abstract_dead.contains(&m.id)
+                && seen_ms.insert(m.name.clone())
+            {
+                methods.push((m, subst.clone()));
+            }
+        }
+    }
+    g.ctx.line(&format!("struct {name};"));
     if !funcs.is_empty() || !methods.is_empty() {
+        let prev_owner = g.owner_def_id.replace(nt.id);
         g.ctx.line(&format!("impl {name} {{"));
         g.ctx.indent();
         let res = (|| -> Result<(), String> {
-            for f in funcs {
-                let nt_self = if f.is_static { None } else { newtype_base_ty };
-                emit_function_ex(g, f, ImplKind::None, nt_self)?;
+            for (f, subst) in funcs {
+                let nt_self = if f.is_static {
+                    None
+                } else {
+                    Some(base_ty.as_str())
+                };
+                let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+                let r = emit_function_ex(g, f, ImplKind::None, nt_self);
+                g.ctx.tp_subst = prev_subst;
+                r?;
             }
-            for m in methods {
-                let nt_self = if m.is_static { None } else { newtype_base_ty };
-                emit_method_ex(g, m, ImplKind::None, nt_self)?;
+            for (m, subst) in methods {
+                let nt_self = if m.is_static {
+                    None
+                } else {
+                    Some(base_ty.as_str())
+                };
+                let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+                let r = emit_method_ex(g, m, ImplKind::None, nt_self);
+                g.ctx.tp_subst = prev_subst;
+                r?;
             }
             Ok(())
         })();
         g.ctx.dedent();
         g.ctx.line("}");
+        g.owner_def_id = prev_owner;
         res?;
     }
     g.ctx.blank();
@@ -1313,16 +1477,15 @@ fn emit_static_namespace_struct(
 
 fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     let name = g.ctx.ty_name(cls.id);
-    let traits = collect_class_traits(g.ctx.cp, cls);
     let tp_unbounded = fmt_type_params_decl(&cls.type_params, ": Clone + 'static");
     let tp_use = fmt_type_params_use(&cls.type_params);
+    if cls.is_iterator {
+        return crate::rust_poly::emit_rust_iterator_class(g, cls, &name, &tp_unbounded, &tp_use);
+    }
+    let traits = collect_transitive_traits(g.ctx.cp, cls.id, &[]);
     let mut seen_fields = HashSet::new();
     let mut fields: Vec<(String, Ty)> = Vec::new();
-    for fld in cls
-        .fields
-        .iter()
-        .chain(traits.iter().flat_map(|t| t.fields.iter()))
-    {
+    for fld in &cls.fields {
         if !fld.is_ghost {
             let fname = sanitize_ident(&fld.name, RUST_RESERVED);
             if seen_fields.insert(fname.clone()) {
@@ -1330,35 +1493,48 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
             }
         }
     }
-    let owner_ids: Vec<DefId> = std::iter::once(cls.id)
-        .chain(traits.iter().map(|t| t.id))
-        .collect();
-    let mut inst_consts: Vec<&ConstHir> = Vec::new();
-    for oid in owner_ids {
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) {
-                let fname = sanitize_ident(&c.name, RUST_RESERVED);
-                if seen_fields.insert(fname) {
-                    inst_consts.push(c);
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for fld in &tr.fields {
+            if !fld.is_ghost {
+                let fname = sanitize_ident(&fld.name, RUST_RESERVED);
+                if seen_fields.insert(fname.clone()) {
+                    fields.push((fname, crate::dast::subst_ty_params(&fld.ty, &subst)));
                 }
             }
         }
     }
-    let has_const_init = inst_consts.iter().any(|c| c.init.is_some());
-    g.ctx.line(if has_const_init {
-        "#[derive(Clone, Debug)]"
-    } else {
-        "#[derive(Clone, Debug, Default)]"
-    });
+    let mut inst_consts: Vec<(&ConstHir, HashMap<u32, Ty>)> = Vec::new();
+    for c in &g.ctx.cp.program.consts {
+        if !c.is_ghost && !c.is_static && c.init.is_none() && c.enclosing_type == Some(cls.id) {
+            let fname = sanitize_ident(&c.name, RUST_RESERVED);
+            if seen_fields.insert(fname) {
+                inst_consts.push((c, HashMap::new()));
+            }
+        }
+    }
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for c in &g.ctx.cp.program.consts {
+            if !c.is_ghost && !c.is_static && c.init.is_none() && c.enclosing_type == Some(tr.id) {
+                let fname = sanitize_ident(&c.name, RUST_RESERVED);
+                if seen_fields.insert(fname) {
+                    inst_consts.push((c, subst.clone()));
+                }
+            }
+        }
+    }
+    g.ctx.line("#[derive(Clone, Debug)]");
     g.ctx.line(&format!("struct {name}{tp_unbounded} {{"));
     g.ctx.indent();
     for (fname, raw_ty) in &fields {
         let fty = rust_ty(g.ctx.cp, &g.ctx, raw_ty);
         g.ctx.line(&format!("pub {fname}: {fty},"));
     }
-    for c in &inst_consts {
+    for (c, subst) in &inst_consts {
         let fname = sanitize_ident(&c.name, RUST_RESERVED);
-        let fty = rust_ty(g.ctx.cp, &g.ctx, &c.ty);
+        let cty_sub = crate::dast::subst_ty_params(&c.ty, subst);
+        let fty = rust_ty(g.ctx.cp, &g.ctx, &cty_sub);
         g.ctx.line(&format!("pub {fname}: {fty},"));
     }
     if let Some(pt) = phantom_tuple_ty(&cls.type_params) {
@@ -1368,19 +1544,20 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     }
     g.ctx.dedent();
     g.ctx.line("}");
-    if has_const_init {
-        emit_class_default(g, cls, &fields, &inst_consts, &name, &tp_use)?;
-    }
+    emit_class_default(g, cls, &fields, &inst_consts, &name, &tp_use)?;
     let display_cls = if cls.module_path.is_empty() {
         format!("_module.{}", cls.name)
     } else {
         format!("{}.{}", cls.module_path.join("."), cls.name)
     };
+    let tags_lit = crate::rust_poly::format_tags_slice_lit(&crate::rust_poly::type_tags_for_def(
+        g.ctx.cp, cls.id,
+    ));
     let display_esc = escape_string_lit(&display_cls, true);
     g.ctx.line(&format!(
-        "impl{tp_unbounded} DafnyClassName for {name}{tp_use} {{ fn dafny_class_name() -> &'static str {{ \"{display_esc}\" }} }}"
+        "impl{tp_unbounded} DafnyClassName for {name}{tp_use} {{ fn dafny_class_name() -> &'static str {{ \"{display_esc}\" }} fn dafny_type_tags() -> &'static [&'static str] {{ {tags_lit} }} }}"
     ));
-    emit_class_impl(g, cls, &traits, &name, &tp_use)?;
+    emit_class_impl(g, cls, &[], &name, &tp_use)?;
     g.ctx.blank();
     Ok(())
 }
@@ -1389,11 +1566,12 @@ fn emit_class_default(
     g: &mut RustGen<'_>,
     cls: &ClassHir,
     fields: &[(String, Ty)],
-    inst_consts: &[&ConstHir],
+    inst_consts: &[(&ConstHir, HashMap<u32, Ty>)],
     name: &str,
     tp_use: &str,
 ) -> Result<(), String> {
-    let def_bounds = fmt_type_params_decl(&cls.type_params, ": Clone + Default + 'static");
+    let def_bounds =
+        fmt_type_params_decl(&cls.type_params, ": Clone + Default + DafnyPrint + 'static");
     g.ctx
         .line(&format!("impl{def_bounds} Default for {name}{tp_use} {{"));
     g.ctx.indent();
@@ -1406,13 +1584,12 @@ fn emit_class_default(
             let fdef = rust_default(g, fty)?;
             g.ctx.line(&format!("{fname}: {fdef},"));
         }
-        for c in inst_consts {
+        for (c, subst) in inst_consts {
             let fname = sanitize_ident(&c.name, RUST_RESERVED);
-            let val = match &c.init {
-                Some(e) => rust_expr(g, e)?,
-                None => rust_default(g, &c.ty)?,
-            };
-            g.ctx.line(&format!("{fname}: {val},"));
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst.clone());
+            let fdef = rust_default(g, &c.ty);
+            g.ctx.tp_subst = prev_subst;
+            g.ctx.line(&format!("{fname}: {},", fdef?));
         }
         Ok(())
     })();
@@ -1437,59 +1614,126 @@ fn emit_class_default(
     Ok(())
 }
 
+fn collect_class_computed_consts<'a>(
+    g: &RustGen<'a>,
+    cls: &ClassHir,
+    traits: &[(&TraitHir, Vec<Ty>)],
+) -> Vec<(&'a ConstHir, HashMap<u32, Ty>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for c in &g.ctx.cp.program.consts {
+        if !c.is_ghost && !c.is_static && c.init.is_some() && c.enclosing_type == Some(cls.id) {
+            let fname = sanitize_ident(&c.name, RUST_RESERVED);
+            if seen.insert(fname) {
+                out.push((c, HashMap::new()));
+            }
+        }
+    }
+    for (tr, tr_args) in traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
+        for c in &g.ctx.cp.program.consts {
+            if !c.is_ghost && !c.is_static && c.init.is_some() && c.enclosing_type == Some(tr.id) {
+                let fname = sanitize_ident(&c.name, RUST_RESERVED);
+                if seen.insert(fname) {
+                    out.push((c, subst.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn emit_class_computed_const(
+    g: &mut RustGen<'_>,
+    c: &ConstHir,
+    subst: HashMap<u32, Ty>,
+) -> Result<(), String> {
+    let Some(init) = &c.init else {
+        return Ok(());
+    };
+    let fname = sanitize_ident(&c.name, RUST_RESERVED);
+    let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+    let cty = rust_ty(g.ctx.cp, &g.ctx, &c.ty);
+    let prev_impl = g.impl_kind;
+    let prev_this = g.this_override.take();
+    g.impl_kind = ImplKind::Class;
+    g.this_override = Some("_dafny_this.clone()".to_owned());
+    let val = (|| -> Result<String, String> {
+        let raw = rust_expr(g, init)?;
+        crate::rust_poly::rust_coerce(g, &raw, &init.ty, &c.ty)
+    })();
+    g.impl_kind = prev_impl;
+    g.this_override = prev_this;
+    g.ctx.tp_subst = prev_subst;
+    g.ctx.line(&format!(
+        "fn _get_{fname}(_dafny_this: DafnyRef<Self>) -> {cty} {{ {} }}",
+        val?
+    ));
+    Ok(())
+}
+
 fn emit_class_impl(
     g: &mut RustGen<'_>,
     cls: &ClassHir,
-    traits: &[&TraitHir],
+    _traits: &[&TraitHir],
     name: &str,
     tp_use: &str,
 ) -> Result<(), String> {
+    let traits = collect_transitive_traits(g.ctx.cp, cls.id, &[]);
     let mut seen_fns = HashSet::new();
-    let mut funcs: Vec<&FunctionHir> = Vec::new();
+    let mut funcs: Vec<(&FunctionHir, HashMap<u32, Ty>)> = Vec::new();
     for fid in &cls.functions {
         if let Some(f) = g.ctx.cp.functions.get(fid).copied()
             && g.ctx.is_fn_emitted(f)
+            && !g.abstract_dead.contains(&f.id)
         {
-            seen_fns.insert(g.ctx.fn_name(*fid));
-            funcs.push(f);
+            seen_fns.insert(f.name.clone());
+            funcs.push((f, HashMap::new()));
         }
     }
-    for tr in traits {
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
         for fid in &tr.functions {
             if let Some(f) = g.ctx.cp.functions.get(fid).copied()
                 && !f.is_static
                 && g.ctx.is_fn_emitted(f)
-                && seen_fns.insert(g.ctx.fn_name(*fid))
+                && !g.abstract_dead.contains(&f.id)
+                && seen_fns.insert(f.name.clone())
             {
-                funcs.push(f);
+                funcs.push((f, subst.clone()));
             }
         }
     }
     let mut seen_methods = HashSet::new();
-    let mut methods: Vec<&MethodHir> = Vec::new();
+    let mut methods: Vec<(&MethodHir, HashMap<u32, Ty>)> = Vec::new();
     for mid in &cls.methods {
         if let Some(m) = g.ctx.cp.methods.get(mid).copied()
             && g.ctx.is_method_emitted(m)
+            && !g.abstract_dead.contains(&m.id)
         {
-            seen_methods.insert(g.ctx.method_name(*mid));
-            methods.push(m);
+            seen_methods.insert(m.name.clone());
+            methods.push((m, HashMap::new()));
         }
     }
-    for tr in traits {
+    for (tr, tr_args) in &traits {
+        let subst = crate::rust_poly::trait_tp_subst_map(tr, tr_args);
         for mid in &tr.methods {
             if let Some(m) = g.ctx.cp.methods.get(mid).copied()
                 && !m.is_static
                 && g.ctx.is_method_emitted(m)
-                && seen_methods.insert(g.ctx.method_name(*mid))
+                && !g.abstract_dead.contains(&m.id)
+                && seen_methods.insert(m.name.clone())
             {
-                methods.push(m);
+                methods.push((m, subst.clone()));
             }
         }
     }
-    if funcs.is_empty() && methods.is_empty() {
+    let computed_consts = collect_class_computed_consts(g, cls, &traits);
+    if funcs.is_empty() && methods.is_empty() && computed_consts.is_empty() {
         return Ok(());
     }
     let prev_tps = g.in_scope_type_params.clone();
+    let prev_owner = g.owner_def_id.replace(cls.id);
     for tp in &cls.type_params {
         g.in_scope_type_params
             .insert(sanitize_ident(&tp.name, RUST_RESERVED));
@@ -1501,17 +1745,27 @@ fn emit_class_impl(
     g.ctx.line(&format!("impl{impl_bounds} {name}{tp_use} {{"));
     g.ctx.indent();
     let res = (|| -> Result<(), String> {
-        for f in funcs {
-            emit_function(g, f, ImplKind::Class)?;
+        for (c, subst) in computed_consts {
+            emit_class_computed_const(g, c, subst)?;
         }
-        for m in methods {
-            emit_method(g, m, ImplKind::Class)?;
+        for (f, subst) in funcs {
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+            let r = emit_function(g, f, ImplKind::Class);
+            g.ctx.tp_subst = prev_subst;
+            r?;
+        }
+        for (m, subst) in methods {
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+            let r = emit_method(g, m, ImplKind::Class);
+            g.ctx.tp_subst = prev_subst;
+            r?;
         }
         Ok(())
     })();
     g.ctx.dedent();
     g.ctx.line("}");
     g.in_scope_type_params = prev_tps;
+    g.owner_def_id = prev_owner;
     res
 }
 
@@ -1558,8 +1812,13 @@ fn emit_const(g: &mut RustGen<'_>, c: &ConstHir) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_proxy_ids(cp: &CompiledProgram<'_>, ty: &Ty, out: &mut Vec<u32>) {
-    match cp.unwrap_ty(ty) {
+fn collect_proxy_ids(ctx: &CodegenCtx<'_>, ty: &Ty, out: &mut Vec<u32>) {
+    match ctx.cp.unwrap_ty(ty) {
+        Ty::TypeParam { id, .. } => {
+            if let Some(sub) = ctx.tp_subst.get(id) {
+                collect_proxy_ids(ctx, sub, out);
+            }
+        }
         Ty::Proxy(id) => {
             if !out.contains(id) {
                 out.push(*id);
@@ -1570,43 +1829,43 @@ fn collect_proxy_ids(cp: &CompiledProgram<'_>, ty: &Ty, out: &mut Vec<u32>) {
         | Ty::Set(i)
         | Ty::ISet(i)
         | Ty::MultiSet(i)
-        | Ty::Array { elem: i, .. } => collect_proxy_ids(cp, i, out),
+        | Ty::Array { elem: i, .. } => collect_proxy_ids(ctx, i, out),
         Ty::Map(k, v) | Ty::IMap(k, v) => {
-            collect_proxy_ids(cp, k, out);
-            collect_proxy_ids(cp, v, out);
+            collect_proxy_ids(ctx, k, out);
+            collect_proxy_ids(ctx, v, out);
         }
         Ty::Tuple(ts) => {
             for t in ts {
                 if !matches!(t, Ty::Ghost(_)) {
-                    collect_proxy_ids(cp, t, out);
+                    collect_proxy_ids(ctx, t, out);
                 }
             }
         }
         Ty::Datatype { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => {
             for a in args {
-                collect_proxy_ids(cp, a, out);
+                collect_proxy_ids(ctx, a, out);
             }
         }
         Ty::Arrow { params, ret, .. } => {
             for p in params {
                 if !matches!(p, Ty::Ghost(_)) {
-                    collect_proxy_ids(cp, p, out);
+                    collect_proxy_ids(ctx, p, out);
                 }
             }
-            collect_proxy_ids(cp, ret, out);
+            collect_proxy_ids(ctx, ret, out);
         }
         _ => {}
     }
 }
 
-fn setup_proxy_type_params(
+pub(crate) fn setup_proxy_type_params(
     ctx: &mut CodegenCtx<'_>,
     explicit_tps: &[TypeParamHir],
     sig_tys: &[&Ty],
 ) -> (HashMap<u32, String>, String) {
     let mut ids = Vec::new();
     for ty in sig_tys {
-        collect_proxy_ids(ctx.cp, ty, &mut ids);
+        collect_proxy_ids(ctx, ty, &mut ids);
     }
     let mut map = HashMap::new();
     let mut parts: Vec<String> = explicit_tps
@@ -1638,7 +1897,7 @@ fn emit_function(g: &mut RustGen<'_>, f: &FunctionHir, owner_kind: ImplKind) -> 
     emit_function_ex(g, f, owner_kind, None)
 }
 
-fn emit_function_ex(
+pub(crate) fn emit_function_ex(
     g: &mut RustGen<'_>,
     f: &FunctionHir,
     owner_kind: ImplKind,
@@ -1718,6 +1977,7 @@ fn emit_function_ex(
         params.join(", ")
     ));
     g.ctx.indent();
+    crate::rust_poly::emit_inherited_trait_this_binding(g, f.enclosing_datatype, f.is_static);
     let res = emit_function_body(g, f, &param_names, &ret_ty);
     g.ctx.dedent();
     g.ctx.line("}");
@@ -1758,6 +2018,7 @@ fn emit_function_body(
             g.tail_target = Some(RustTailTarget {
                 id: f.id,
                 ret_ids,
+                ret_ty: Some(f.return_ty.clone()),
                 param_names: param_names.to_vec(),
                 has_this: g.impl_kind == ImplKind::Class,
             });
@@ -1789,6 +2050,7 @@ fn emit_function_body(
             let tail = RustTailTarget {
                 id: f.id,
                 ret_ids: Vec::new(),
+                ret_ty: Some(f.return_ty.clone()),
                 param_names: param_names.to_vec(),
                 has_this: g.impl_kind == ImplKind::Class,
             };
@@ -1799,6 +2061,7 @@ fn emit_function_body(
             g.ctx.line("}");
         } else {
             let b = rust_expr(g, body)?;
+            let b = crate::rust_poly::rust_coerce(g, &b, &body.ty, &f.return_ty)?;
             g.ctx.line(&b);
         }
     } else {
@@ -1812,7 +2075,7 @@ fn emit_method(g: &mut RustGen<'_>, m: &MethodHir, owner_kind: ImplKind) -> Resu
     emit_method_ex(g, m, owner_kind, None)
 }
 
-fn emit_method_ex(
+pub(crate) fn emit_method_ex(
     g: &mut RustGen<'_>,
     m: &MethodHir,
     owner_kind: ImplKind,
@@ -1900,6 +2163,7 @@ fn emit_method_ex(
         params.join(", ")
     ));
     g.ctx.indent();
+    crate::rust_poly::emit_inherited_trait_this_binding(g, m.enclosing_datatype, m.is_static);
     let res = emit_method_body(g, m, &param_names, &non_ghost_rets);
     g.ctx.dedent();
     g.ctx.line("}");
@@ -1940,6 +2204,7 @@ fn emit_method_body(
         g.tail_target = Some(RustTailTarget {
             id: m.id,
             ret_ids,
+            ret_ty: None,
             param_names: param_names.to_vec(),
             has_this: g.impl_kind == ImplKind::Class,
         });
@@ -1970,7 +2235,7 @@ fn emit_method_body(
     Ok(())
 }
 
-fn emit_method_stmt_seq(
+pub(crate) fn emit_method_stmt_seq(
     g: &mut RustGen<'_>,
     stmts: &[TypedStmt],
     all_returns: &[VarDeclHir],
@@ -1989,7 +2254,7 @@ fn emit_method_stmt_seq(
     Ok(())
 }
 
-fn emit_method_stmt(
+pub(crate) fn emit_method_stmt(
     g: &mut RustGen<'_>,
     stmt: &TypedStmt,
     all_returns: &[VarDeclHir],
@@ -2121,8 +2386,16 @@ fn emit_stmt_tail(
         TypedStmtKind::Print(args) => {
             for arg in args {
                 let as_s = rust_expr(g, arg)?;
+                let fmt_macro = if matches!(
+                    g.ctx.cp.unwrap_ty(&arg.ty),
+                    Ty::Seq(elem) if matches!(g.ctx.cp.unwrap_ty(elem), Ty::TypeParam { .. })
+                ) {
+                    "DafnyFmt"
+                } else {
+                    "DafnyFmtRaw"
+                };
                 g.ctx
-                    .line(&format!("print!(\"{{}}\", DafnyFmtRaw(&({as_s})));"));
+                    .line(&format!("print!(\"{{}}\", {fmt_macro}(&({as_s})));"));
             }
             Ok(())
         }
@@ -2367,16 +2640,24 @@ fn emit_return_stmt(
         return Ok(());
     }
     let exec_vals = exec_return_values(all_returns, values);
+    let exec_rets: Vec<&VarDeclHir> = all_returns.iter().filter(|r| !r.is_ghost).collect();
     if exec_vals.is_empty() {
         g.ctx.line("return;");
     } else if exec_vals.len() == 1 {
-        let v = rust_expr(g, exec_vals[0])?;
+        let mut v = rust_expr(g, exec_vals[0])?;
+        if let Some(rt) = exec_rets.first() {
+            v = crate::rust_poly::rust_coerce(g, &v, &exec_vals[0].ty, &rt.ty)?;
+        }
         g.ctx.line(&format!("return {v};"));
     } else {
-        let vs: Vec<String> = exec_vals
-            .iter()
-            .map(|v| rust_expr(g, v))
-            .collect::<Result<_, _>>()?;
+        let mut vs = Vec::with_capacity(exec_vals.len());
+        for (idx, v) in exec_vals.iter().enumerate() {
+            let mut expr_s = rust_expr(g, v)?;
+            if let Some(rt) = exec_rets.get(idx) {
+                expr_s = crate::rust_poly::rust_coerce(g, &expr_s, &v.ty, &rt.ty)?;
+            }
+            vs.push(expr_s);
+        }
         g.ctx.line(&format!("return ({});", vs.join(", ")));
     }
     Ok(())
@@ -2664,20 +2945,27 @@ fn emit_var_decl(
         Some(TypedVarInit::Assign(rhss)) => {
             if let Some(pairs) = exec_var_decl_inits(vars, rhss) {
                 for (v, r) in pairs {
-                    let vname = g.ctx.local_name(v);
-                    let vty = rust_ty(g.ctx.cp, &g.ctx, &v.ty);
-                    let r_s = match r {
-                        TypedAssignRhs::Expr(e) => rust_expr(g, e)?,
-                        TypedAssignRhs::Havoc(_) => rust_default(g, &v.ty)?,
-                    };
-                    g.ctx.line(&format!("let mut {vname}: {vty} = {r_s};"));
+                    let r_s = crate::rust_poly::rust_var_init_coerced(g, r, &v.ty)?;
+                    if let Some(hfield) = g.hoisted_locals.get(&v.id).cloned() {
+                        g.ctx
+                            .line(&format!("_dafny_this.borrow_mut().{hfield} = {r_s};"));
+                    } else {
+                        let vname = g.ctx.local_name(v);
+                        let vty = rust_ty(g.ctx.cp, &g.ctx, &v.ty);
+                        g.ctx.line(&format!("let mut {vname}: {vty} = {r_s};"));
+                    }
                 }
             } else {
                 for v in exec_vars {
-                    let vname = g.ctx.local_name(v);
-                    let vty = rust_ty(g.ctx.cp, &g.ctx, &v.ty);
                     let def = rust_default(g, &v.ty)?;
-                    g.ctx.line(&format!("let mut {vname}: {vty} = {def};"));
+                    if let Some(hfield) = g.hoisted_locals.get(&v.id).cloned() {
+                        g.ctx
+                            .line(&format!("_dafny_this.borrow_mut().{hfield} = {def};"));
+                    } else {
+                        let vname = g.ctx.local_name(v);
+                        let vty = rust_ty(g.ctx.cp, &g.ctx, &v.ty);
+                        g.ctx.line(&format!("let mut {vname}: {vty} = {def};"));
+                    }
                 }
             }
         }
@@ -2691,13 +2979,24 @@ fn emit_var_decl(
                 target_vars.push((v.id, vname, v.ty.clone()));
             }
             emit_rust_such_that_multi(g, &target_vars, predicate)?;
+            for (vid, vname, _) in &target_vars {
+                if let Some(hfield) = g.hoisted_locals.get(vid).cloned() {
+                    g.ctx
+                        .line(&format!("_dafny_this.borrow_mut().{hfield} = {vname};"));
+                }
+            }
         }
         None => {
             for v in exec_vars {
-                let vname = g.ctx.local_name(v);
-                let vty = rust_ty(g.ctx.cp, &g.ctx, &v.ty);
                 let def = rust_default(g, &v.ty)?;
-                g.ctx.line(&format!("let mut {vname}: {vty} = {def};"));
+                if let Some(hfield) = g.hoisted_locals.get(&v.id).cloned() {
+                    g.ctx
+                        .line(&format!("_dafny_this.borrow_mut().{hfield} = {def};"));
+                } else {
+                    let vname = g.ctx.local_name(v);
+                    let vty = rust_ty(g.ctx.cp, &g.ctx, &v.ty);
+                    g.ctx.line(&format!("let mut {vname}: {vty} = {def};"));
+                }
             }
         }
     }
@@ -2731,10 +3030,7 @@ fn emit_assign(
     let mut vals = Vec::with_capacity(pairs.len());
     for (idx, (l, r)) in pairs.iter().enumerate() {
         let tmp = g.ctx.fresh_tmp(&format!("_rhs_{idx}"));
-        let rs = match r {
-            TypedAssignRhs::Expr(e) => rust_expr(g, e)?,
-            TypedAssignRhs::Havoc(_) => rust_default(g, l.ty())?,
-        };
+        let rs = crate::rust_poly::rust_assign_rhs_coerced(g, l, r)?;
         g.ctx.line(&format!("let {tmp} = {rs};"));
         vals.push(tmp);
     }
@@ -2754,6 +3050,10 @@ enum PreparedRustLhs {
         recv: String,
         field: String,
     },
+    TraitField {
+        recv: String,
+        field: String,
+    },
     Index {
         arr: String,
         idx: String,
@@ -2767,22 +3067,36 @@ fn prepare_rust_lhs_target(
 ) -> Result<PreparedRustLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
-            Ok(PreparedRustLhs::Local(g.ctx.lookup_local(*id, name)))
+            if let Some(hfield) = g.hoisted_locals.get(id).cloned() {
+                Ok(PreparedRustLhs::Field {
+                    recv: "_dafny_this".to_owned(),
+                    field: hfield,
+                })
+            } else {
+                Ok(PreparedRustLhs::Local(g.ctx.lookup_local(*id, name)))
+            }
         }
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
             let fname = sanitize_ident(field, RUST_RESERVED);
-            let recv =
-                if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
-                    "_dafny_this".to_owned()
-                } else {
-                    let rs = rust_expr(g, receiver)?;
-                    let r_tmp = g.ctx.fresh_tmp("_lhs_r");
-                    g.ctx.line(&format!("let {r_tmp} = {rs};"));
-                    r_tmp
-                };
-            Ok(PreparedRustLhs::Field { recv, field: fname })
+            let is_trait_recv = matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Trait { .. });
+            let recv = if !is_trait_recv
+                && matches!(receiver.kind, TypedExprKind::This)
+                && g.impl_kind == ImplKind::Class
+            {
+                "_dafny_this".to_owned()
+            } else {
+                let rs = rust_expr(g, receiver)?;
+                let r_tmp = g.ctx.fresh_tmp("_lhs_r");
+                g.ctx.line(&format!("let {r_tmp} = {rs};"));
+                r_tmp
+            };
+            if is_trait_recv {
+                Ok(PreparedRustLhs::TraitField { recv, field: fname })
+            } else {
+                Ok(PreparedRustLhs::Field { recv, field: fname })
+            }
         }
         TypedAssignLhs::Index {
             receiver, indices, ..
@@ -2830,14 +3144,21 @@ fn write_rust_lhs_target(g: &mut RustGen<'_>, target: PreparedRustLhs, val: &str
             g.ctx.line(&format!("{lname} = {val};"));
         }
         PreparedRustLhs::Field { recv, field } => {
-            g.ctx.line(&format!("{recv}.borrow_mut().{field} = {val};"));
+            let tmp = g.ctx.fresh_tmp("_lhs_v");
+            g.ctx.line(&format!("let {tmp} = {val};"));
+            g.ctx.line(&format!("{recv}.borrow_mut().{field} = {tmp};"));
+        }
+        PreparedRustLhs::TraitField { recv, field } => {
+            g.ctx.line(&format!("{recv}._set_{field}({val});"));
         }
         PreparedRustLhs::Index { arr, idx, is_md } => {
+            let tmp = g.ctx.fresh_tmp("_lhs_v");
+            g.ctx.line(&format!("let {tmp} = {val};"));
             if is_md {
                 g.ctx
-                    .line(&format!("{arr}.borrow_mut().data[{idx}] = {val};"));
+                    .line(&format!("{arr}.borrow_mut().data[{idx}] = {tmp};"));
             } else {
-                g.ctx.line(&format!("{arr}.borrow_mut()[{idx}] = {val};"));
+                g.ctx.line(&format!("{arr}.borrow_mut()[{idx}] = {tmp};"));
             }
         }
     }
@@ -2850,6 +3171,58 @@ fn emit_single_lhs_assign(
 ) -> Result<(), String> {
     let target = prepare_rust_lhs_target(g, lhs)?;
     write_rust_lhs_target(g, target, val);
+    Ok(())
+}
+
+fn emit_method_call_outs(
+    g: &mut RustGen<'_>,
+    m_hir: Option<&MethodHir>,
+    call_expr: &str,
+    outs: &[TypedAssignLhs],
+    tp_map: &HashMap<u32, Ty>,
+) -> Result<(), String> {
+    let total_ret_slots = m_hir.map_or(outs.len(), |m| {
+        m.returns.iter().filter(|r| !r.is_ghost).count()
+    });
+    let mut assigns = Vec::new();
+    let mut slot = 0_usize;
+    for (idx, l) in outs.iter().enumerate() {
+        if m_hir.is_some_and(|m| m.returns.get(idx).is_some_and(|r| r.is_ghost)) {
+            continue;
+        }
+        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+            assigns.push((slot, l));
+        }
+        slot += 1;
+    }
+    let exec_m_rets: Vec<&VarDeclHir> =
+        m_hir.map_or_default(|m| m.returns.iter().filter(|r| !r.is_ghost).collect());
+    if total_ret_slots == 0 || assigns.is_empty() {
+        g.ctx.line(&format!("{call_expr};"));
+    } else if total_ret_slots == 1 {
+        let tmp = g.ctx.fresh_tmp("_call");
+        g.ctx.line(&format!("let {tmp} = {call_expr};"));
+        let val_s = if let Some(rt) = exec_m_rets.first() {
+            let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
+            crate::rust_poly::rust_coerce(g, &tmp, &from_t, assigns[0].1.ty())?
+        } else {
+            tmp.clone()
+        };
+        emit_single_lhs_assign(g, assigns[0].1, &val_s)?;
+    } else {
+        let tmp = g.ctx.fresh_tmp("_call");
+        g.ctx.line(&format!("let {tmp} = {call_expr};"));
+        for (s_idx, l) in assigns {
+            let elem = format!("{tmp}.{s_idx}");
+            let val_s = if let Some(rt) = exec_m_rets.get(s_idx) {
+                let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
+                crate::rust_poly::rust_coerce(g, &elem, &from_t, l.ty())?
+            } else {
+                elem
+            };
+            emit_single_lhs_assign(g, l, &val_s)?;
+        }
+    }
     Ok(())
 }
 
@@ -2867,6 +3240,39 @@ fn emit_method_call(
     if m_hir.is_some_and(|m| m.is_ghost) {
         return Ok(());
     }
+    let resolved_targs = infer_method_call_type_args(g.ctx.cp, m_hir, type_args, args, outs);
+    let exec_m_params: Vec<&VarDeclHir> =
+        m_hir.map_or_default(|m| m.params.iter().filter(|p| !p.is_ghost).collect());
+    let exec_m_args = exec_call_args(m_hir.map(|m| m.params.as_slice()), args);
+    let exec_m_rets: Vec<&VarDeclHir> =
+        m_hir.map_or_default(|m| m.returns.iter().filter(|r| !r.is_ghost).collect());
+    let mut m_pat_pairs: Vec<(&Ty, &Ty)> = exec_m_rets
+        .iter()
+        .zip(outs.iter())
+        .map(|(r, o)| (&r.ty, o.ty()))
+        .collect();
+    m_pat_pairs.extend(
+        exec_m_params
+            .iter()
+            .zip(exec_m_args.iter())
+            .map(|(p, a)| (&p.ty, &a.ty)),
+    );
+    let tp_map = crate::rust_poly::build_tp_subst_map(
+        g.ctx.cp,
+        m_hir.and_then(|m| m.enclosing_datatype),
+        receiver,
+        m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
+        &resolved_targs,
+        &m_pat_pairs,
+    );
+    let mut val_args = Vec::with_capacity(exec_m_args.len());
+    for (idx, a) in exec_m_args.into_iter().enumerate() {
+        let mut a_s = rust_expr(g, a)?;
+        if let Some(mp) = exec_m_params.get(idx) {
+            a_s = crate::rust_poly::coerce_subst(g, &a_s, &a.ty, &mp.ty, &tp_map)?;
+        }
+        val_args.push(a_s);
+    }
     if in_tail
         && let Some(tt) = g.tail_target.clone()
         && tail_call_rewrite_args(
@@ -2879,22 +3285,15 @@ fn emit_method_call(
             &[],
         )
     {
-        let new_vals: Vec<String> = exec_call_args(m_hir.map(|m| m.params.as_slice()), args)
-            .into_iter()
-            .map(|a| rust_expr(g, a))
-            .collect::<Result<_, _>>()?;
-        emit_rust_tail_continue(g, &tt, receiver, &new_vals)?;
+        emit_rust_tail_continue(g, &tt, receiver, &val_args)?;
         return Ok(());
     }
-    let resolved_targs = infer_method_call_type_args(g.ctx.cp, m_hir, type_args, args, outs);
     let mut compiled_args = rust_tp_default_args(
         g,
         m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
         &resolved_targs,
     )?;
-    for a in exec_call_args(m_hir.map(|m| m.params.as_slice()), args) {
-        compiled_args.push(rust_expr(g, a)?);
-    }
+    compiled_args.extend(val_args);
     let targs = turbofish_suffix(g, m_hir.map_or(0, |m| m.type_params.len()), &resolved_targs);
     let call_expr = format_method_call_expr(
         g,
@@ -2904,40 +3303,12 @@ fn emit_method_call(
         m_hir.and_then(|m| m.enclosing_datatype),
         receiver,
         compiled_args,
+        &m_pat_pairs,
     )?;
-
-    let total_ret_slots = m_hir.map_or(outs.len(), |m| {
-        m.returns.iter().filter(|r| !r.is_ghost).count()
-    });
-    let mut assigns = Vec::new();
-    let mut slot = 0_usize;
-    for (idx, l) in outs.iter().enumerate() {
-        if m_hir.is_some_and(|m| m.returns.get(idx).is_some_and(|r| r.is_ghost)) {
-            continue;
-        }
-        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-            assigns.push((slot, l));
-        }
-        slot += 1;
-    }
-    if total_ret_slots == 0 || assigns.is_empty() {
-        g.ctx.line(&format!("{call_expr};"));
-    } else if total_ret_slots == 1 {
-        let tmp = g.ctx.fresh_tmp("_call");
-        g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        emit_single_lhs_assign(g, assigns[0].1, &tmp)?;
-    } else {
-        let tmp = g.ctx.fresh_tmp("_call");
-        g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        for (s_idx, l) in assigns {
-            let elem = format!("{tmp}.{s_idx}");
-            emit_single_lhs_assign(g, l, &elem)?;
-        }
-    }
-    Ok(())
+    emit_method_call_outs(g, m_hir, &call_expr, outs, &tp_map)
 }
 
-fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
+pub(crate) fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
     match cp.unwrap_ty(ty) {
         Ty::Bool => "bool".to_owned(),
         Ty::Real => "DafnyReal".to_owned(),
@@ -2986,7 +3357,16 @@ fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
                 format!("DafnyRef<DafnyMdArray<{ety}>>")
             }
         }
-        Ty::Object { .. } => "DafnyRef<()>".to_owned(),
+        Ty::Object { .. } => "DafnyObject".to_owned(),
+        Ty::Trait { id, args, .. } => {
+            let base = ctx.ty_name(*id);
+            if args.is_empty() {
+                base
+            } else {
+                let ps: Vec<String> = args.iter().map(|a| rust_ty(cp, ctx, a)).collect();
+                format!("{base}<{}>", ps.join(", "))
+            }
+        }
         Ty::Arrow { params, ret, .. } => {
             let ps: Vec<String> = params
                 .iter()
@@ -2999,7 +3379,10 @@ fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
                 rust_ty(cp, ctx, ret)
             )
         }
-        Ty::TypeParam { name, .. } => sanitize_ident(name, RUST_RESERVED),
+        Ty::TypeParam { id, name } => ctx.tp_subst.get(id).map_or_else(
+            || sanitize_ident(name, RUST_RESERVED),
+            |sub| rust_ty(cp, ctx, sub),
+        ),
         Ty::Proxy(id) => ctx
             .proxy_type_params
             .get(id)
@@ -3009,9 +3392,16 @@ fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
     }
 }
 
-fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
+pub(crate) fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
     let cp = g.ctx.cp;
-    match ty {
+    let ty_sub;
+    let eff_ty: &Ty = if g.ctx.tp_subst.is_empty() {
+        ty
+    } else {
+        ty_sub = crate::dast::subst_ty_params(ty, &g.ctx.tp_subst);
+        &ty_sub
+    };
+    match eff_ty {
         Ty::Subset { id, .. } => {
             if let Some(sub) = cp.subsets.get(id).copied()
                 && let TypedWitness::Expr(w) = &sub.witness
@@ -3029,7 +3419,7 @@ fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
         Ty::Ghost(inner) => return rust_default(g, inner),
         _ => {}
     }
-    match cp.unwrap_ty(ty) {
+    match cp.unwrap_ty(eff_ty) {
         Ty::Bool => Ok("false".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("0_i128".to_owned()),
         Ty::Real => Ok("DafnyReal::default()".to_owned()),
@@ -3038,7 +3428,11 @@ fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
             .type_param_defaults
             .get(id)
             .cloned()
-            .unwrap_or_else(|| "Default::default()".to_owned())),
+            .unwrap_or_else(|| "dafny_default_val()".to_owned())),
+        Ty::Datatype { id, args, .. } => {
+            Ok(rust_default_datatype(g, *id, args)?
+                .unwrap_or_else(|| "Default::default()".to_owned()))
+        }
         Ty::Seq(inner) => Ok(format!("Vec::<{}>::new()", rust_ty(cp, &g.ctx, inner))),
         Ty::Set(inner) | Ty::ISet(inner) => {
             Ok(format!("BTreeSet::<{}>::new()", rust_ty(cp, &g.ctx, inner)))
@@ -3052,7 +3446,12 @@ fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
             rust_ty(cp, &g.ctx, k),
             rust_ty(cp, &g.ctx, v)
         )),
-        Ty::Class { .. } | Ty::Array { .. } => Ok("DafnyRef::null()".to_owned()),
+        Ty::Class { .. } => Ok("DafnyRef::null()".to_owned()),
+        Ty::Array {
+            dims,
+            elem,
+            nullable,
+        } => Ok(rust_default_array(cp, &g.ctx, *dims, elem, *nullable)),
         Ty::Tuple(elems) => {
             let mut ds = Vec::new();
             for e in elems {
@@ -3088,6 +3487,71 @@ fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, String> {
             ))
         }
         _ => Ok("Default::default()".to_owned()),
+    }
+}
+
+fn rust_default_datatype(
+    g: &mut RustGen<'_>,
+    id: DefId,
+    args: &[Ty],
+) -> Result<Option<String>, String> {
+    let cp = g.ctx.cp;
+    let Some(dt) = cp.datatypes.get(&id).copied() else {
+        return Ok(None);
+    };
+    if dt.is_codatatype || args.is_empty() || dt.type_params.is_empty() {
+        return Ok(None);
+    }
+    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+        return Ok(None);
+    };
+    let dt_name = g.ctx.ty_name(id);
+    let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
+    let dt_map: HashMap<u32, Ty> = dt
+        .type_params
+        .iter()
+        .zip(args.iter())
+        .map(|(tp, a)| (tp.id, a.clone()))
+        .collect();
+    let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
+    if non_ghost.is_empty() {
+        return Ok(Some(format!("{dt_name}::{cname}")));
+    }
+    let mut fields = Vec::with_capacity(non_ghost.len());
+    for p in non_ghost {
+        let fname = sanitize_ident(&p.name, RUST_RESERVED);
+        let fty = crate::dast::subst_ty_params(&p.ty, &dt_map);
+        let def = rust_default(g, &fty)?;
+        let val = if is_boxed_field(cp, dt.id, &p.ty) {
+            format!("Box::new({def})")
+        } else {
+            def
+        };
+        fields.push(format!("{fname}: {val}"));
+    }
+    Ok(Some(format!(
+        "{dt_name}::{cname} {{ {} }}",
+        fields.join(", ")
+    )))
+}
+
+fn rust_default_array(
+    cp: &CompiledProgram<'_>,
+    ctx: &CodegenCtx<'_>,
+    dims: usize,
+    elem: &Ty,
+    nullable: bool,
+) -> String {
+    if nullable {
+        return "DafnyRef::null()".to_owned();
+    }
+    let ety = rust_ty(cp, ctx, elem);
+    if dims <= 1 {
+        format!("DafnyRef::new(Vec::<{ety}>::new())")
+    } else {
+        format!(
+            "DafnyRef::new(DafnyMdArray::<{ety}> {{ dims: vec![0; {dims}], data: Vec::new() }})"
+        )
     }
 }
 
@@ -3179,7 +3643,7 @@ fn rust_tuple_expr(g: &mut RustGen<'_>, elems: &[TypedExpr], ty: &Ty) -> Result<
     }
 }
 
-fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
+pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(rust_int_lit(s)),
@@ -3192,7 +3656,13 @@ fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
             "\"{}\".chars().collect::<Vec<char>>()",
             escape_string_lit(s, true)
         )),
-        TypedExprKind::Local(id, name) => Ok(format!("{}.clone()", g.ctx.lookup_local(*id, name))),
+        TypedExprKind::Local(id, name) => {
+            if let Some(hfield) = g.hoisted_locals.get(id) {
+                Ok(format!("_dafny_this.borrow().{hfield}.clone()"))
+            } else {
+                Ok(format!("{}.clone()", g.ctx.lookup_local(*id, name)))
+            }
+        }
         TypedExprKind::ConstRef(id, _, receiver) => {
             rust_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
@@ -3200,16 +3670,12 @@ fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
             .this_override
             .clone()
             .ok_or_else(|| "`this` outside class, datatype, or newtype method".to_owned()),
-        TypedExprKind::Null => {
-            if matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Object { .. } | Ty::Proxy(_) | Ty::Error
-            ) {
-                Ok("DafnyRef::<()>::null()".to_owned())
-            } else {
-                Ok("DafnyRef::null()".to_owned())
-            }
-        }
+        TypedExprKind::Null => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Object { .. } | Ty::Proxy(_) | Ty::Error => Ok("DafnyObject::null()".to_owned()),
+            Ty::Trait { .. } => rust_default(g, &expr.ty),
+            Ty::Arrow { .. } => Ok("DafnyFn::null()".to_owned()),
+            _ => Ok("DafnyRef::null()".to_owned()),
+        },
         TypedExprKind::Tuple(elems) => rust_tuple_expr(g, elems, &expr.ty),
         TypedExprKind::TupleIndex { receiver, index } => {
             let mapped = compiled_tuple_indices(g.ctx.cp, &receiver.ty)
@@ -3232,9 +3698,7 @@ fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
         }
         TypedExprKind::Unary { op, expr: inner } => rust_unary_expr(g, *op, inner, &expr.ty),
         TypedExprKind::Binary { op, left, right } => {
-            let ls = rust_expr(g, left)?;
-            let rs = rust_expr(g, right)?;
-            rust_binary_parts(g.ctx.cp, *op, &ls, &left.ty, &rs, &right.ty)
+            rust_binary_expr(g, *op, left, right, &expr.ty)
         }
         TypedExprKind::ChainedRel { first, ops } => rust_chained_rel(g, first, ops),
         TypedExprKind::Cast { expr: inner, to } => rust_cast_expr(g, inner, to),
@@ -3260,7 +3724,7 @@ fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
         | TypedExprKind::StmtExpr { .. }
         | TypedExprKind::Quantifier { .. }
         | TypedExprKind::SetComprehension { .. } => rust_control_expr(g, expr),
-        _ => rust_unsupported_expr(&expr.kind),
+        _ => rust_unsupported_expr(g, &expr.kind),
     }
 }
 
@@ -3281,13 +3745,48 @@ fn rust_const_ref_expr(
                 Some(rec) => Ok(format!("({}).{fname}()", rust_expr(g, rec)?)),
             }
         } else if let Some(rec) = receiver {
-            if matches!(rec.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
-                Ok(format!("_dafny_this.borrow().{fname}.clone()"))
+            let is_this_cls =
+                matches!(rec.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class;
+            if !is_this_cls && matches!(g.ctx.cp.unwrap_ty(&rec.ty), Ty::Trait { .. }) {
+                let raw = format!("({})._get_{fname}()", rust_expr(g, rec)?);
+                let tp_map = crate::rust_poly::build_tp_subst_map(
+                    g.ctx.cp,
+                    c.enclosing_type,
+                    Some(rec),
+                    &[],
+                    &[],
+                    &[(&c.ty, expr_ty)],
+                );
+                let from_t = crate::dast::subst_ty_params(&c.ty, &tp_map);
+                crate::rust_poly::rust_coerce(g, &raw, &from_t, expr_ty)
+            } else if c.init.is_some() {
+                if is_this_cls {
+                    let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
+                    Ok(format!("Self::_get_{fname}({this_ref})"))
+                } else if let Ty::Class { id: cls_id, .. } = g.ctx.cp.unwrap_ty(&rec.ty) {
+                    let cname = g.ctx.ty_name(*cls_id);
+                    Ok(format!("{cname}::_get_{fname}({})", rust_expr(g, rec)?))
+                } else {
+                    Ok(format!("({}).borrow().{fname}.clone()", rust_expr(g, rec)?))
+                }
+            } else if is_this_cls {
+                let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
+                Ok(format!("({this_ref}).borrow().{fname}.clone()"))
             } else {
                 Ok(format!("({}).borrow().{fname}.clone()", rust_expr(g, rec)?))
             }
         } else if g.impl_kind == ImplKind::Class {
-            Ok(format!("_dafny_this.borrow().{fname}.clone()"))
+            let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
+            if c.init.is_some() {
+                Ok(format!("Self::_get_{fname}({this_ref})"))
+            } else {
+                Ok(format!("({this_ref}).borrow().{fname}.clone()"))
+            }
+        } else if g.impl_kind == ImplKind::Datatype
+            && c.enclosing_type
+                .is_some_and(|eid| g.ctx.cp.traits.contains_key(&eid))
+        {
+            Ok(format!("self._get_{fname}()"))
         } else {
             Err("instance constant reference outside class".to_owned())
         }
@@ -3297,9 +3796,23 @@ fn rust_const_ref_expr(
         && enclosing_takes_tp_args(g.ctx.cp, eid, true)
     {
         let otps = owner_type_params(g.ctx.cp, eid);
-        let enc_args = infer_enclosing_type_args(g.ctx.cp, eid, receiver, &[(&c.ty, expr_ty)]);
+        let enc_args: Vec<Ty> =
+            infer_enclosing_type_args(g.ctx.cp, eid, receiver, &[(&c.ty, expr_ty)])
+                .into_iter()
+                .map(|t| match t {
+                    Ty::Proxy(_) | Ty::Error => Ty::Int,
+                    Ty::TypeParam { ref name, .. }
+                        if !g
+                            .in_scope_type_params
+                            .contains(&sanitize_ident(name, RUST_RESERVED)) =>
+                    {
+                        Ty::Int
+                    }
+                    other => other,
+                })
+                .collect();
         let cargs = rust_tp_default_args(g, otps, &enc_args)?;
-        let targs = turbofish_suffix(g, otps.len(), &enc_args);
+        let targs = turbofish_suffix_force(g, otps.len(), &enc_args);
         Ok(format!(
             "{}{targs}({})",
             g.ctx.const_name(id),
@@ -3339,15 +3852,34 @@ fn rust_unary_expr(
     }
 }
 
-fn rust_unsupported_expr(kind: &TypedExprKind) -> Result<String, String> {
+fn rust_unsupported_expr(g: &mut RustGen<'_>, kind: &TypedExprKind) -> Result<String, String> {
     match kind {
-        TypedExprKind::IsType { .. } => {
-            Err("runtime `is` type test is not supported in Rust codegen".to_owned())
+        TypedExprKind::IsType {
+            expr: inner,
+            target,
+        } => {
+            let ins = rust_expr(g, inner)?;
+            crate::rust_poly::rust_is_type_expr(g, &ins, &inner.ty, target)
         }
         other => Err(format!(
             "ghost or invalid expression encountered in executable Rust codegen: {other:?}"
         )),
     }
+}
+
+fn rust_if_expr(
+    g: &mut RustGen<'_>,
+    cond: &TypedExpr,
+    then_branch: &TypedExpr,
+    else_branch: &TypedExpr,
+    out_ty: &Ty,
+) -> Result<String, String> {
+    let cs = rust_expr(g, cond)?;
+    let ts = rust_expr(g, then_branch)?;
+    let ts = crate::rust_poly::rust_coerce(g, &ts, &then_branch.ty, out_ty)?;
+    let es = rust_expr(g, else_branch)?;
+    let es = crate::rust_poly::rust_coerce(g, &es, &else_branch.ty, out_ty)?;
+    Ok(format!("if {cs} {{ {ts} }} else {{ {es} }}"))
 }
 
 fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
@@ -3356,12 +3888,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             cond,
             then_branch,
             else_branch,
-        } => Ok(format!(
-            "if {} {{ {} }} else {{ {} }}",
-            rust_expr(g, cond)?,
-            rust_expr(g, then_branch)?,
-            rust_expr(g, else_branch)?
-        )),
+        } => rust_if_expr(g, cond, then_branch, else_branch, &expr.ty),
         TypedExprKind::Let {
             is_such_that,
             vars,
@@ -3369,7 +3896,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             body,
             ..
         } => rust_let_expr(g, *is_such_that, vars, rhs, body),
-        TypedExprKind::Match { scrutinee, cases } => rust_match_expr(g, scrutinee, cases),
+        TypedExprKind::Match { scrutinee, cases } => rust_match_expr(g, scrutinee, cases, &expr.ty),
         TypedExprKind::Lambda { params, body, .. } => {
             let non_ghost: Vec<&VarDeclHir> = params.iter().filter(|p| !p.is_ghost).collect();
             let ptys: Vec<String> = non_ghost
@@ -3414,12 +3941,14 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
         }
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
             if is_ghost_stmt_in(g.ctx.cp, stmt) {
-                return rust_expr(g, inner);
+                let s = rust_expr(g, inner)?;
+                return crate::rust_poly::rust_coerce(g, &s, &inner.ty, &expr.ty);
             }
             let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("    ", 256));
             let res = (|| -> Result<String, String> {
                 emit_method_stmt(g, stmt, &[])?;
-                rust_expr(g, inner)
+                let inner_raw = rust_expr(g, inner)?;
+                crate::rust_poly::rust_coerce(g, &inner_raw, &inner.ty, &expr.ty)
             })();
             let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
             let inner_s = res?;
@@ -3476,10 +4005,13 @@ fn rust_set_display(
         };
         Ok(format!("BTreeSet::<{elem_ty}>::new()"))
     } else {
-        let es: Vec<String> = elems
-            .iter()
-            .map(|e| rust_expr(g, e))
-            .collect::<Result<_, _>>()?;
+        let mut es = Vec::with_capacity(elems.len());
+        for e in elems {
+            let raw = rust_expr(g, e)?;
+            es.push(crate::rust_poly::coerce_collection_elem(
+                g, &raw, &e.ty, ty,
+            )?);
+        }
         Ok(format!("BTreeSet::from([{}])", es.join(", ")))
     }
 }
@@ -3494,10 +4026,13 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                 };
                 Ok(format!("Vec::<{elem_ty}>::new()"))
             } else {
-                let es: Vec<String> = elems
-                    .iter()
-                    .map(|e| rust_expr(g, e))
-                    .collect::<Result<_, _>>()?;
+                let mut es = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let raw = rust_expr(g, e)?;
+                    es.push(crate::rust_poly::coerce_collection_elem(
+                        g, &raw, &e.ty, &expr.ty,
+                    )?);
+                }
                 Ok(format!("vec![{}]", es.join(", ")))
             }
         }
@@ -3528,10 +4063,13 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                     Ok(format!("DafnyMultiSet::<{elem_ty}>::new()"))
                 }
             } else {
-                let es: Vec<String> = elems
-                    .iter()
-                    .map(|e| rust_expr(g, e))
-                    .collect::<Result<_, _>>()?;
+                let mut es = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let raw = rust_expr(g, e)?;
+                    es.push(crate::rust_poly::coerce_collection_elem(
+                        g, &raw, &e.ty, &expr.ty,
+                    )?);
+                }
                 Ok(format!("DafnyMultiSet::from_vec(vec![{}])", es.join(", ")))
             }
         }
@@ -3556,10 +4094,22 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                 };
                 Ok(format!("BTreeMap::<{kt}, {vt}>::new()"))
             } else {
-                let es: Vec<String> = entries
-                    .iter()
-                    .map(|(k, v)| Ok(format!("({}, {})", rust_expr(g, k)?, rust_expr(g, v)?)))
-                    .collect::<Result<_, String>>()?;
+                let (kt, vt) = match g.ctx.cp.unwrap_ty(&expr.ty) {
+                    Ty::Map(k, v) | Ty::IMap(k, v) => (Some(k.as_ref()), Some(v.as_ref())),
+                    _ => (None, None),
+                };
+                let mut es = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let mut ks = rust_expr(g, k)?;
+                    let mut vs = rust_expr(g, v)?;
+                    if let Some(target_k) = kt {
+                        ks = crate::rust_poly::rust_coerce(g, &ks, &k.ty, target_k)?;
+                    }
+                    if let Some(target_v) = vt {
+                        vs = crate::rust_poly::rust_coerce(g, &vs, &v.ty, target_v)?;
+                    }
+                    es.push(format!("({ks}, {vs})"));
+                }
                 Ok(format!("BTreeMap::from([{}])", es.join(", ")))
             }
         }
@@ -3578,7 +4128,15 @@ fn rust_chained_rel(
     if ops.len() == 1 {
         let ls = rust_expr(g, first)?;
         let rs = rust_expr(g, &ops[0].1)?;
-        return rust_binary_parts(g.ctx.cp, ops[0].0, &ls, &first.ty, &rs, &ops[0].1.ty);
+        let (ls, lty, rs, rty) = crate::rust_poly::coerce_binary_operands(
+            g,
+            ops[0].0,
+            &ls,
+            &first.ty,
+            &rs,
+            &ops[0].1.ty,
+        )?;
+        return rust_binary_parts(g.ctx.cp, ops[0].0, &ls, &lty, &rs, &rty);
     }
     let mut binds = Vec::with_capacity(ops.len());
     let first_tmp = g.ctx.fresh_tmp("_cr");
@@ -3592,17 +4150,33 @@ fn rust_chained_rel(
             let tmp = g.ctx.fresh_tmp("_cr");
             let rs = rust_expr(g, rhs)?;
             binds.push(format!("let {tmp} = {rs};"));
+            let (ls_c, lty_c, rs_c, rty_c) = crate::rust_poly::coerce_binary_operands(
+                g,
+                *op,
+                &format!("{prev_var}.clone()"),
+                prev_ty,
+                &format!("{tmp}.clone()"),
+                &rhs.ty,
+            )?;
             checks.push(format!(
                 "({})",
-                rust_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty)?
+                rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?
             ));
             prev_var = tmp;
             prev_ty = &rhs.ty;
         } else {
             let rs = rust_expr(g, rhs)?;
+            let (ls_c, lty_c, rs_c, rty_c) = crate::rust_poly::coerce_binary_operands(
+                g,
+                *op,
+                &format!("{prev_var}.clone()"),
+                prev_ty,
+                &rs,
+                &rhs.ty,
+            )?;
             checks.push(format!(
                 "({})",
-                rust_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty)?
+                rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?
             ));
         }
     }
@@ -3611,8 +4185,17 @@ fn rust_chained_rel(
 
 fn rust_cast_expr(g: &mut RustGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
     let ins = rust_expr(g, inner)?;
+    rust_cast_str(g, &ins, &inner.ty, to)
+}
+
+pub(crate) fn rust_cast_str(
+    g: &mut RustGen<'_>,
+    ins: &str,
+    from_ty: &Ty,
+    to: &Ty,
+) -> Result<String, String> {
     let to_u = g.ctx.cp.unwrap_ty(to);
-    match (g.ctx.cp.unwrap_ty(&inner.ty), to_u) {
+    match (g.ctx.cp.unwrap_ty(from_ty), to_u) {
         (Ty::Char, Ty::BitVec(_)) => Ok(rust_mask_bv(
             &format!("({ins} as u32 as i128)"),
             to,
@@ -3623,7 +4206,7 @@ fn rust_cast_expr(g: &mut RustGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<Str
             "char::from_u32(u32::try_from({ins}).unwrap_or(0)).unwrap_or('\\0')"
         )),
         (Ty::Char, Ty::Real) => Ok(format!("DafnyReal::from_i128(({ins}) as u32 as i128)")),
-        (Ty::Real, Ty::Real) => Ok(ins),
+        (Ty::Real, Ty::Real) => Ok(ins.to_owned()),
         (Ty::Real, Ty::Char) => Ok(format!(
             "char::from_u32(u32::try_from(({ins}).floor_i128()).unwrap_or(0)).unwrap_or('\\0')"
         )),
@@ -3632,8 +4215,8 @@ fn rust_cast_expr(g: &mut RustGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<Str
             Ok(rust_mask_bv(&format!("({ins}).floor_i128()"), to, g.ctx.cp))
         }
         (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("({ins}).floor_i128()")),
-        (_, Ty::BitVec(_)) => Ok(rust_mask_bv(&ins, to, g.ctx.cp)),
-        _ => Ok(ins),
+        (_, Ty::BitVec(_)) => Ok(rust_mask_bv(ins, to, g.ctx.cp)),
+        _ => crate::rust_poly::rust_coerce(g, ins, from_ty, to),
     }
 }
 
@@ -3642,6 +4225,7 @@ fn rust_datatype_ctor(
     datatype: DefId,
     ctor_idx: usize,
     args: &[TypedExpr],
+    expr_ty: &Ty,
 ) -> Result<String, String> {
     let dt_name = g.ctx.ty_name(datatype);
     let Some(dt) = g.ctx.cp.datatypes.get(&datatype) else {
@@ -3650,6 +4234,12 @@ fn rust_datatype_ctor(
     let Some(ctor) = dt.ctors.get(ctor_idx) else {
         return Err("missing constructor in datatype".to_owned());
     };
+    let dt_args: &[Ty] = match g.ctx.cp.unwrap_ty(expr_ty) {
+        Ty::Datatype { args, .. } => args,
+        _ => &[],
+    };
+    let tp_map =
+        crate::rust_poly::build_tp_subst_map(g.ctx.cp, None, None, &dt.type_params, dt_args, &[]);
     let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
     let zipped = exec_ctor_args(ctor, args);
     if zipped.is_empty() {
@@ -3663,7 +4253,8 @@ fn rust_datatype_ctor(
         let binds: Vec<String> = zipped
             .into_iter()
             .map(|(p, a)| {
-                let val = rust_expr(g, a)?;
+                let raw = rust_expr(g, a)?;
+                let val = crate::rust_poly::coerce_subst(g, &raw, &a.ty, &p.ty, &tp_map)?;
                 let wrapped = if is_boxed_field(g.ctx.cp, datatype, &p.ty) {
                     format!("Box::new({val})")
                 } else {
@@ -3700,7 +4291,8 @@ fn rust_datatype_ctor(
     let binds_res: Result<Vec<String>, String> = zipped
         .into_iter()
         .map(|(p, a)| {
-            let val = rust_expr(g, a)?;
+            let raw = rust_expr(g, a)?;
+            let val = crate::rust_poly::coerce_subst(g, &raw, &a.ty, &p.ty, &tp_map)?;
             let wrapped = if is_boxed_field(g.ctx.cp, datatype, &p.ty) {
                 format!("Box::new({val})")
             } else {
@@ -3730,7 +4322,7 @@ fn rust_datatype_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, S
             ctor_idx,
             args,
             ..
-        } => rust_datatype_ctor(g, *datatype, *ctor_idx, args),
+        } => rust_datatype_ctor(g, *datatype, *ctor_idx, args, &expr.ty),
         TypedExprKind::DatatypeDiscriminator {
             receiver,
             datatype,
@@ -3826,18 +4418,26 @@ fn rust_datatype_update(
     let Some(dt) = g.ctx.cp.datatypes.get(&datatype) else {
         return Err("missing datatype in update expression".to_owned());
     };
-    let mut non_ghost_upd_names = HashSet::new();
+    let dt_args: &[Ty] = match g.ctx.cp.unwrap_ty(&receiver.ty) {
+        Ty::Datatype { args, .. } => args,
+        _ => &[],
+    };
+    let tp_map =
+        crate::rust_poly::build_tp_subst_map(g.ctx.cp, None, None, &dt.type_params, dt_args, &[]);
+    let mut non_ghost_upd_types: HashMap<&str, &Ty> = HashMap::new();
     for ctor in &dt.ctors {
         for p in &ctor.params {
             if !p.is_ghost {
-                non_ghost_upd_names.insert(p.name.as_str());
+                non_ghost_upd_types.entry(p.name.as_str()).or_insert(&p.ty);
             }
         }
     }
     let mut upd_map: HashMap<String, String> = HashMap::new();
     for (k, v) in updates {
-        if non_ghost_upd_names.contains(k.as_str()) {
-            upd_map.insert(sanitize_ident(k, RUST_RESERVED), rust_expr(g, v)?);
+        if let Some(target_ty) = non_ghost_upd_types.get(k.as_str()) {
+            let raw = rust_expr(g, v)?;
+            let coerced = crate::rust_poly::coerce_subst(g, &raw, &v.ty, target_ty, &tp_map)?;
+            upd_map.insert(sanitize_ident(k, RUST_RESERVED), coerced);
         }
     }
     if upd_map.is_empty() {
@@ -3895,6 +4495,73 @@ fn rust_datatype_update(
     Ok(format!("match ({sc_expr}) {{ {} }}", arms.join(", ")))
 }
 
+fn rust_field_read_expr(
+    g: &mut RustGen<'_>,
+    receiver: &TypedExpr,
+    owner: Option<DefId>,
+    field: &str,
+    expr_ty: &Ty,
+) -> Result<String, String> {
+    if matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Ordinal) {
+        let rs = rust_expr(g, receiver)?;
+        match field {
+            "IsNat" => Ok("true".to_owned()),
+            "IsLimit" => Ok(format!("(({rs}) == 0_i128)")),
+            "IsSucc" => Ok(format!("(({rs}) > 0_i128)")),
+            "Offset" => Ok(format!("({rs})")),
+            _ => Err(format!("unknown ORDINAL member `{field}` in Rust codegen")),
+        }
+    } else if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
+        let fname = sanitize_ident(field, RUST_RESERVED);
+        let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
+        if g.owner_def_id
+            .is_some_and(|oid| crate::rust_poly::cls_has_computed_const(g.ctx.cp, oid, field))
+        {
+            Ok(format!("Self::_get_{fname}({this_ref})"))
+        } else {
+            Ok(format!("({this_ref}).borrow().{fname}.clone()"))
+        }
+    } else if matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Trait { .. }) {
+        let fname = sanitize_ident(field, RUST_RESERVED);
+        let raw = format!("({})._get_{fname}()", rust_expr(g, receiver)?);
+        if let Some(oid) = owner
+            && let Some(tr) = g.ctx.cp.traits.get(&oid).copied()
+            && let Some(fld) = tr.fields.iter().find(|f| f.name == field)
+        {
+            let tp_map = crate::rust_poly::build_tp_subst_map(
+                g.ctx.cp,
+                Some(oid),
+                Some(receiver),
+                &[],
+                &[],
+                &[(&fld.ty, expr_ty)],
+            );
+            let from_t = crate::dast::subst_ty_params(&fld.ty, &tp_map);
+            crate::rust_poly::rust_coerce(g, &raw, &from_t, expr_ty)
+        } else {
+            Ok(raw)
+        }
+    } else {
+        let fname = sanitize_ident(field, RUST_RESERVED);
+        if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
+            Ok(format!("self._get_{fname}()"))
+        } else if let Ty::Class { id: cls_id, .. } = g.ctx.cp.unwrap_ty(&receiver.ty)
+            && crate::rust_poly::cls_has_computed_const(g.ctx.cp, *cls_id, field)
+        {
+            let cname = g.ctx.ty_name(*cls_id);
+            Ok(format!(
+                "{cname}::_get_{fname}({})",
+                rust_expr(g, receiver)?
+            ))
+        } else {
+            Ok(format!(
+                "{}.borrow().{fname}.clone()",
+                rust_expr(g, receiver)?
+            ))
+        }
+    }
+}
+
 fn rust_call_and_heap_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::FunctionCall {
@@ -3906,36 +4573,29 @@ fn rust_call_and_heap_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<Stri
         } => rust_fn_call_expr(g, *func, type_args, receiver.as_deref(), args, &expr.ty),
         TypedExprKind::Apply { callee, args } => {
             let cs = rust_expr(g, callee)?;
-            let args_s: Vec<String> = args
-                .iter()
-                .map(|a| rust_expr(g, a))
-                .collect::<Result<_, _>>()?;
+            let arrow_ps: Vec<&Ty> = match g.ctx.cp.unwrap_ty(&callee.ty) {
+                Ty::Arrow { params, .. } => params
+                    .iter()
+                    .filter(|p| !matches!(p, Ty::Ghost(_)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut args_s = Vec::with_capacity(args.len());
+            for (idx, a) in args.iter().enumerate() {
+                let mut a_s = rust_expr(g, a)?;
+                if let Some(pt) = arrow_ps.get(idx) {
+                    a_s = crate::rust_poly::rust_coerce(g, &a_s, &a.ty, pt)?;
+                }
+                args_s.push(a_s);
+            }
             Ok(format!("({cs})({})", args_s.join(", ")))
         }
         TypedExprKind::FieldRead {
-            receiver, field, ..
-        } => {
-            if matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Ordinal) {
-                let rs = rust_expr(g, receiver)?;
-                match field.as_str() {
-                    "IsNat" => Ok("true".to_owned()),
-                    "IsLimit" => Ok(format!("(({rs}) == 0_i128)")),
-                    "IsSucc" => Ok(format!("(({rs}) > 0_i128)")),
-                    "Offset" => Ok(format!("({rs})")),
-                    _ => Err(format!("unknown ORDINAL member `{field}` in Rust codegen")),
-                }
-            } else {
-                let fname = sanitize_ident(field, RUST_RESERVED);
-                if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
-                    Ok(format!("_dafny_this.borrow().{fname}.clone()"))
-                } else {
-                    Ok(format!(
-                        "{}.borrow().{fname}.clone()",
-                        rust_expr(g, receiver)?
-                    ))
-                }
-            }
-        }
+            receiver,
+            owner,
+            field,
+            ..
+        } => rust_field_read_expr(g, receiver, *owner, field, &expr.ty),
         TypedExprKind::ArrayLength { receiver, dim } => {
             let rs = rust_expr(g, receiver)?;
             if matches!(
@@ -3979,8 +4639,30 @@ fn rust_fn_call_expr(
     {
         return rust_fn_value(g, f, expr_ty, receiver, &resolved_targs, cargs);
     }
-    for a in exec_call_args(f_hir.map(|f| f.params.as_slice()), args) {
-        cargs.push(rust_expr(g, a)?);
+    let exec_f_params: Vec<&VarDeclHir> =
+        f_hir.map_or_default(|f| f.params.iter().filter(|p| !p.is_ghost).collect());
+    let exec_args = exec_call_args(f_hir.map(|f| f.params.as_slice()), args);
+    let mut fn_pat_pairs: Vec<(&Ty, &Ty)> = f_hir.map_or_default(|f| vec![(&f.return_ty, expr_ty)]);
+    fn_pat_pairs.extend(
+        exec_f_params
+            .iter()
+            .zip(exec_args.iter())
+            .map(|(fp, a)| (&fp.ty, &a.ty)),
+    );
+    let tp_map = crate::rust_poly::build_tp_subst_map(
+        g.ctx.cp,
+        f_hir.and_then(|f| f.enclosing_datatype),
+        receiver,
+        f_hir.map_or(&[][..], |f| f.type_params.as_slice()),
+        &resolved_targs,
+        &fn_pat_pairs,
+    );
+    for (idx, a) in exec_args.into_iter().enumerate() {
+        let mut a_s = rust_expr(g, a)?;
+        if let Some(fp) = exec_f_params.get(idx) {
+            a_s = crate::rust_poly::coerce_subst(g, &a_s, &a.ty, &fp.ty, &tp_map)?;
+        }
+        cargs.push(a_s);
     }
     let targs = if cargs.is_empty() && f_hir.is_some_and(|f| !f.type_params.is_empty()) {
         turbofish_suffix_force(g, f_hir.map_or(0, |f| f.type_params.len()), &resolved_targs)
@@ -4018,13 +4700,27 @@ fn rust_fn_call_expr(
             Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
         }
     } else if let Some(oid) = owner_id {
-        Ok(format!(
-            "{}::{fname}{targs}({})",
+        let enc_targs =
+            crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, &fn_pat_pairs);
+        let raw = format!(
+            "{}{enc_targs}::{fname}{targs}({})",
             g.ctx.ty_name(oid),
             cargs.join(", ")
-        ))
+        );
+        if let Some(f) = f_hir {
+            let from_t = crate::dast::subst_ty_params(&f.return_ty, &tp_map);
+            crate::rust_poly::rust_coerce(g, &raw, &from_t, expr_ty)
+        } else {
+            Ok(raw)
+        }
     } else {
-        Ok(format!("{fname}{targs}({})", cargs.join(", ")))
+        let raw = format!("{fname}{targs}({})", cargs.join(", "));
+        if let Some(f) = f_hir {
+            let from_t = crate::dast::subst_ty_params(&f.return_ty, &tp_map);
+            crate::rust_poly::rust_coerce(g, &raw, &from_t, expr_ty)
+        } else {
+            Ok(raw)
+        }
     }
 }
 
@@ -4037,7 +4733,10 @@ fn rust_instance_fn_call(
     cargs: &[String],
 ) -> Result<String, String> {
     let is_dt = owner_id.is_some_and(|oid| g.ctx.cp.datatypes.contains_key(&oid))
-        || matches!(g.ctx.cp.unwrap_ty(&recv.ty), Ty::Datatype { .. });
+        || matches!(
+            g.ctx.cp.unwrap_ty(&recv.ty),
+            Ty::Datatype { .. } | Ty::Trait { .. }
+        );
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
             Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
@@ -4091,13 +4790,20 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             args,
         } => {
             let Some(cid) = class_id else {
-                return Ok("DafnyRef::null()".to_owned());
+                return Ok("DafnyObject::plain()".to_owned());
             };
             let cname = g.ctx.ty_name(*cid);
+            let cls_hir = g.ctx.cp.classes.get(cid).copied();
+            let cls_tps = cls_hir.map_or(0, |c| c.type_params.len());
+            let cls_arg_tys: &[Ty] = match g.ctx.cp.unwrap_ty(&expr.ty) {
+                Ty::Class { args: ca, .. } if !ca.is_empty() => ca,
+                _ => type_args,
+            };
+            let cls_targs = turbofish_suffix(g, cls_tps, cls_arg_tys);
             if let Some(ctor) = ctor_id {
                 let ctor_hir = g.ctx.cp.methods.get(ctor).copied();
                 if ctor_hir.is_some_and(|m| m.is_ghost) {
-                    return Ok(format!("DafnyRef::new({cname}::default())"));
+                    return Ok(format!("DafnyRef::new({cname}{cls_targs}::default())"));
                 }
                 let mname = g.ctx.method_name(*ctor);
                 let mut cargs = rust_tp_default_args(
@@ -4105,8 +4811,32 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                     ctor_hir.map_or(&[][..], |m| m.type_params.as_slice()),
                     type_args,
                 )?;
-                for a in exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args) {
-                    cargs.push(rust_expr(g, a)?);
+                let mut tp_map = crate::rust_poly::build_tp_subst_map(
+                    g.ctx.cp,
+                    Some(*cid),
+                    Some(expr),
+                    ctor_hir.map_or(&[][..], |m| m.type_params.as_slice()),
+                    type_args,
+                    &[],
+                );
+                if let Some(cls) = cls_hir {
+                    for (tp, arg) in cls.type_params.iter().zip(cls_arg_tys.iter()) {
+                        if !matches!(arg, Ty::Proxy(_) | Ty::Error) {
+                            tp_map.entry(tp.id).or_insert_with(|| arg.clone());
+                        }
+                    }
+                }
+                let exec_ps: Vec<&VarDeclHir> =
+                    ctor_hir.map_or_default(|m| m.params.iter().filter(|p| !p.is_ghost).collect());
+                for (idx, a) in exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut a_s = rust_expr(g, a)?;
+                    if let Some(cp) = exec_ps.get(idx) {
+                        a_s = crate::rust_poly::coerce_subst(g, &a_s, &a.ty, &cp.ty, &tp_map)?;
+                    }
+                    cargs.push(a_s);
                 }
                 let targs =
                     turbofish_suffix(g, ctor_hir.map_or(0, |m| m.type_params.len()), type_args);
@@ -4114,11 +4844,11 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 let mut full_args = vec![format!("{obj}.clone()")];
                 full_args.extend(cargs);
                 Ok(format!(
-                    "{{ let {obj} = DafnyRef::new({cname}::default()); {cname}::{mname}{targs}({}); {obj} }}",
+                    "{{ let {obj} = DafnyRef::new({cname}{cls_targs}::default()); {cname}{cls_targs}::{mname}{targs}({}); {obj} }}",
                     full_args.join(", ")
                 ))
             } else {
-                Ok(format!("DafnyRef::new({cname}::default())"))
+                Ok(format!("DafnyRef::new({cname}{cls_targs}::default())"))
             }
         }
         TypedExprKind::NewArray {
@@ -4156,10 +4886,24 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 Some(i) => rust_expr(g, i)?,
             };
             match g.ctx.cp.unwrap_ty(&receiver.ty) {
-                Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!(
-                    "{rs}.get(&({idx0})).expect(\"map key missing\").clone()"
-                )),
-                Ty::MultiSet(_) => Ok(format!("{rs}.count(&({idx0}))")),
+                Ty::Map(k, _) | Ty::IMap(k, _) => {
+                    let k_coerced = if let Some(i) = indices.first() {
+                        crate::rust_poly::rust_coerce(g, &idx0, &i.ty, k)?
+                    } else {
+                        idx0
+                    };
+                    Ok(format!(
+                        "{rs}.get(&({k_coerced})).expect(\"map key missing\").clone()"
+                    ))
+                }
+                Ty::MultiSet(e) => {
+                    let e_coerced = if let Some(i) = indices.first() {
+                        crate::rust_poly::rust_coerce(g, &idx0, &i.ty, e)?
+                    } else {
+                        idx0
+                    };
+                    Ok(format!("{rs}.count(&({e_coerced}))"))
+                }
                 Ty::Array { .. } => {
                     let arr = g.ctx.fresh_tmp("_arr");
                     let idx = g.ctx.fresh_tmp("_idx");
@@ -4176,16 +4920,7 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             receiver,
             index,
             value,
-        } => {
-            let rs = rust_expr(g, receiver)?;
-            let is = rust_expr(g, index)?;
-            let vs = rust_expr(g, value)?;
-            match g.ctx.cp.unwrap_ty(&receiver.ty) {
-                Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("dafny_map_update({rs}, {is}, {vs})")),
-                Ty::MultiSet(_) => Ok(format!("{rs}.update({is}, {vs})")),
-                _ => Ok(format!("dafny_seq_update({rs}, {is}, {vs})")),
-            }
-        }
+        } => rust_index_update_expr(g, receiver, index, value),
         TypedExprKind::Slice {
             receiver,
             start,
@@ -4230,6 +4965,7 @@ fn rust_match_expr(
     g: &mut RustGen<'_>,
     scrutinee: &TypedExpr,
     cases: &[bayleaf_resolve::hir::TypedMatchCaseExpr],
+    expr_ty: &Ty,
 ) -> Result<String, String> {
     let sc = rust_expr(g, scrutinee)?;
     let needs_unbox = cases
@@ -4252,7 +4988,8 @@ fn rust_match_expr(
             }
             g.ctx.register_pattern_aliases(&c.pattern);
             let p = rust_pattern(g, &c.pattern)?;
-            let b = rust_expr(g, &c.body)?;
+            let b_raw = rust_expr(g, &c.body)?;
+            let b = crate::rust_poly::rust_coerce(g, &b_raw, &c.body.ty, expr_ty)?;
             arms.push(format!("{p} => {b}"));
         }
         if !has_wildcard {
@@ -4271,7 +5008,8 @@ fn rust_match_expr(
         for c in cases {
             g.ctx.register_pattern_aliases(&c.pattern);
             emit_rust_pattern_guard(g, &sc_var, &c.pattern, &mut |g_inner| {
-                let b = rust_expr(g_inner, &c.body)?;
+                let b_raw = rust_expr(g_inner, &c.body)?;
+                let b = crate::rust_poly::rust_coerce(g_inner, &b_raw, &c.body.ty, expr_ty)?;
                 g_inner.ctx.line(&format!("break {done_lbl} ({b});"));
                 Ok(())
             })?;
@@ -4284,6 +5022,62 @@ fn rust_match_expr(
     let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
     res?;
     Ok(format!("{{ {} }}", body_writer.finish()))
+}
+
+fn rust_binary_expr(
+    g: &mut RustGen<'_>,
+    op: BinOp,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    expr_ty: &Ty,
+) -> Result<String, String> {
+    let ls = rust_expr(g, left)?;
+    let rs = rust_expr(g, right)?;
+    let (ls, lty, rs, rty) =
+        crate::rust_poly::coerce_binary_operands(g, op, &ls, &left.ty, &rs, &right.ty)?;
+    let raw = rust_binary_parts(g.ctx.cp, op, &ls, &lty, &rs, &rty)?;
+    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+        && matches!(
+            g.ctx.cp.unwrap_ty(&lty),
+            Ty::Seq(_)
+                | Ty::Set(_)
+                | Ty::ISet(_)
+                | Ty::MultiSet(_)
+                | Ty::Map(_, _)
+                | Ty::IMap(_, _)
+        )
+    {
+        crate::rust_poly::rust_coerce(g, &raw, &lty, expr_ty)
+    } else {
+        Ok(raw)
+    }
+}
+
+fn rust_index_update_expr(
+    g: &mut RustGen<'_>,
+    receiver: &TypedExpr,
+    index: &TypedExpr,
+    value: &TypedExpr,
+) -> Result<String, String> {
+    let rs = rust_expr(g, receiver)?;
+    let is = rust_expr(g, index)?;
+    let vs = rust_expr(g, value)?;
+    match g.ctx.cp.unwrap_ty(&receiver.ty) {
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            let is = crate::rust_poly::rust_coerce(g, &is, &index.ty, k)?;
+            let vs = crate::rust_poly::rust_coerce(g, &vs, &value.ty, v)?;
+            Ok(format!("dafny_map_update({rs}, {is}, {vs})"))
+        }
+        Ty::MultiSet(e) => {
+            let is = crate::rust_poly::rust_coerce(g, &is, &index.ty, e)?;
+            Ok(format!("{rs}.update({is}, {vs})"))
+        }
+        Ty::Seq(e) => {
+            let vs = crate::rust_poly::rust_coerce(g, &vs, &value.ty, e)?;
+            Ok(format!("dafny_seq_update({rs}, {is}, {vs})"))
+        }
+        _ => Ok(format!("dafny_seq_update({rs}, {is}, {vs})")),
+    }
 }
 
 fn rust_binary_parts(
@@ -4567,26 +5361,34 @@ fn infer_fn_call_type_args(
         return type_args.to_vec();
     };
     let mut subst: HashMap<u32, Ty> = HashMap::new();
-    match_ty_for_params(cp, &f.return_ty, expr_ty, &mut subst);
-    for (p, a) in f.params.iter().filter(|p| !p.is_ghost).zip(args.iter()) {
-        let concrete = infer_arg_concrete_ty(a);
-        match_ty_for_params(cp, &p.ty, &concrete, &mut subst);
+    if args.is_empty()
+        && arrow_depth(cp, expr_ty) > arrow_depth(cp, &f.return_ty)
+        && let Ty::Arrow {
+            params: ap,
+            ret: ar,
+            ..
+        } = cp.unwrap_ty(expr_ty)
+    {
+        match_ty_for_params(cp, &f.return_ty, ar, &mut subst);
+        for (p, a) in f
+            .params
+            .iter()
+            .filter(|p| !p.is_ghost)
+            .zip(ap.iter().filter(|t| !matches!(t, Ty::Ghost(_))))
+        {
+            match_ty_for_params(cp, &p.ty, a, &mut subst);
+        }
+    } else {
+        match_ty_for_params(cp, &f.return_ty, expr_ty, &mut subst);
+        for (p, a) in f.params.iter().filter(|p| !p.is_ghost).zip(args.iter()) {
+            let concrete = infer_arg_concrete_ty(a);
+            match_ty_for_params(cp, &p.ty, &concrete, &mut subst);
+        }
     }
     f.type_params
         .iter()
         .enumerate()
-        .map(|(idx, tp)| {
-            subst
-                .get(&tp.id)
-                .cloned()
-                .or_else(|| {
-                    type_args
-                        .get(idx)
-                        .filter(|t| !matches!(t, Ty::Proxy(_) | Ty::Error))
-                        .cloned()
-                })
-                .unwrap_or(Ty::Int)
-        })
+        .map(|(idx, tp)| pick_inferred_type_arg(cp, tp, idx, type_args, &subst))
         .collect()
 }
 
@@ -4616,19 +5418,30 @@ fn infer_method_call_type_args(
     m.type_params
         .iter()
         .enumerate()
-        .map(|(idx, tp)| {
-            subst
-                .get(&tp.id)
-                .cloned()
-                .or_else(|| {
-                    type_args
-                        .get(idx)
-                        .filter(|t| !matches!(t, Ty::Proxy(_) | Ty::Error))
-                        .cloned()
-                })
-                .unwrap_or(Ty::Int)
-        })
+        .map(|(idx, tp)| pick_inferred_type_arg(cp, tp, idx, type_args, &subst))
         .collect()
+}
+
+fn pick_inferred_type_arg(
+    cp: &CompiledProgram<'_>,
+    tp: &TypeParamHir,
+    idx: usize,
+    type_args: &[Ty],
+    subst: &HashMap<u32, Ty>,
+) -> Ty {
+    let explicit = type_args
+        .get(idx)
+        .filter(|t| !matches!(t, Ty::Proxy(_) | Ty::Error));
+    if let Some(t) = explicit {
+        if matches!(cp.unwrap_ty(t), Ty::Int)
+            && let Some(s) = subst.get(&tp.id)
+            && crate::rust_poly::is_ref_or_trait_ty(cp, s)
+        {
+            return s.clone();
+        }
+        return t.clone();
+    }
+    subst.get(&tp.id).cloned().unwrap_or(Ty::Int)
 }
 
 fn infer_arg_concrete_ty(arg: &TypedExpr) -> Ty {
@@ -4684,15 +5497,41 @@ fn emit_rust_tail_fn_expr(
     match &expr.kind {
         TypedExprKind::FunctionCall {
             func,
+            type_args,
             receiver,
             args,
             ..
         } if *func == tt.id => {
             let f_hir = g.ctx.cp.functions.get(func).copied();
-            let new_vals: Vec<String> = exec_call_args(f_hir.map(|f| f.params.as_slice()), args)
-                .into_iter()
-                .map(|a| rust_expr(g, a))
-                .collect::<Result<_, _>>()?;
+            let resolved_targs =
+                infer_fn_call_type_args(g.ctx.cp, f_hir, type_args, args, &expr.ty);
+            let exec_f_params: Vec<&VarDeclHir> =
+                f_hir.map_or_default(|f| f.params.iter().filter(|p| !p.is_ghost).collect());
+            let exec_args = exec_call_args(f_hir.map(|f| f.params.as_slice()), args);
+            let mut fn_pat_pairs: Vec<(&Ty, &Ty)> =
+                f_hir.map_or_default(|f| vec![(&f.return_ty, &expr.ty)]);
+            fn_pat_pairs.extend(
+                exec_f_params
+                    .iter()
+                    .zip(exec_args.iter())
+                    .map(|(fp, a)| (&fp.ty, &a.ty)),
+            );
+            let tp_map = crate::rust_poly::build_tp_subst_map(
+                g.ctx.cp,
+                f_hir.and_then(|f| f.enclosing_datatype),
+                receiver.as_deref(),
+                f_hir.map_or(&[][..], |f| f.type_params.as_slice()),
+                &resolved_targs,
+                &fn_pat_pairs,
+            );
+            let mut new_vals = Vec::with_capacity(exec_args.len());
+            for (idx, a) in exec_args.into_iter().enumerate() {
+                let mut a_s = rust_expr(g, a)?;
+                if let Some(fp) = exec_f_params.get(idx) {
+                    a_s = crate::rust_poly::coerce_subst(g, &a_s, &a.ty, &fp.ty, &tp_map)?;
+                }
+                new_vals.push(a_s);
+            }
             emit_rust_tail_continue(g, tt, receiver.as_deref(), &new_vals)?;
             Ok(())
         }
@@ -4723,6 +5562,7 @@ fn emit_rust_tail_fn_expr(
             for (v, r) in exec_let_bindings(vars, rhs) {
                 let vn = g.ctx.local_name(v);
                 let rs = rust_expr(g, r)?;
+                let rs = crate::rust_poly::rust_coerce(g, &rs, &r.ty, &v.ty)?;
                 g.ctx.line(&format!("let {vn} = {rs};"));
             }
             emit_rust_tail_fn_expr(g, body, tt)
@@ -4732,6 +5572,11 @@ fn emit_rust_tail_fn_expr(
         }
         _ => {
             let es = rust_expr(g, expr)?;
+            let es = if let Some(rt) = &tt.ret_ty {
+                crate::rust_poly::rust_coerce(g, &es, &expr.ty, rt)?
+            } else {
+                es
+            };
             g.ctx.line(&format!("return {es};"));
             Ok(())
         }
@@ -4857,6 +5702,51 @@ fn emit_rust_int_domain_step(
     }
 }
 
+fn emit_rust_domain_collection_step(
+    g: &mut RustGen<'_>,
+    coll: &TypedExpr,
+    cand_var: &str,
+    bty: &Ty,
+    opens: &mut Vec<String>,
+) -> Result<Option<usize>, String> {
+    let cs = rust_expr(g, coll)?;
+    let elem_ty = crate::rust_poly::domain_collection_elem_ty(g.ctx.cp, &coll.ty);
+    let needs_filter = elem_ty.as_ref().is_some_and(|et| {
+        crate::rust_poly::domain_needs_guard_or_coerce(g.ctx.cp, &g.ctx, et, bty)
+    });
+    let loop_var = if needs_filter {
+        g.ctx.fresh_tmp("_rcand")
+    } else {
+        cand_var.to_owned()
+    };
+    let added = match g.ctx.cp.unwrap_ty(&coll.ty) {
+        Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) => {
+            opens.push(format!("for {loop_var} in ({cs}) {{"));
+            1
+        }
+        Ty::MultiSet(_) => {
+            let cnt = g.ctx.fresh_tmp("_cnt");
+            opens.push(format!(
+                "for ({loop_var}, {cnt}) in ({cs}).0 {{ if {cnt} > 0 {{"
+            ));
+            2
+        }
+        Ty::Map(_, _) | Ty::IMap(_, _) => {
+            opens.push(format!("for ({loop_var}, _) in ({cs}) {{"));
+            1
+        }
+        _ => return Ok(None),
+    };
+    if needs_filter && let Some(et) = elem_ty {
+        let cond =
+            crate::rust_poly::rust_is_type_expr(g, &format!("{loop_var}.clone()"), &et, bty)?;
+        opens.push(format!("if !({cond}) {{ continue; }}"));
+        let coerced = crate::rust_poly::rust_coerce(g, &loop_var, &et, bty)?;
+        opens.push(format!("let {cand_var} = {coerced};"));
+    }
+    Ok(Some(added))
+}
+
 fn emit_rust_domain_step(
     g: &mut RustGen<'_>,
     dom: &BinderDomain<'_>,
@@ -4866,25 +5756,7 @@ fn emit_rust_domain_step(
 ) -> Result<Option<usize>, String> {
     match dom {
         BinderDomain::Collection(coll) => {
-            let cs = rust_expr(g, coll)?;
-            match g.ctx.cp.unwrap_ty(&coll.ty) {
-                Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) => {
-                    opens.push(format!("for {cand_var} in ({cs}) {{"));
-                    Ok(Some(1))
-                }
-                Ty::MultiSet(_) => {
-                    let cnt = g.ctx.fresh_tmp("_cnt");
-                    opens.push(format!(
-                        "for ({cand_var}, {cnt}) in ({cs}).0 {{ if {cnt} > 0 {{"
-                    ));
-                    Ok(Some(2))
-                }
-                Ty::Map(_, _) | Ty::IMap(_, _) => {
-                    opens.push(format!("for ({cand_var}, _) in ({cs}) {{"));
-                    Ok(Some(1))
-                }
-                _ => Ok(None),
-            }
+            emit_rust_domain_collection_step(g, coll, cand_var, bty, opens)
         }
         BinderDomain::Subsets { superset, strict } => {
             let ss = rust_expr(g, superset)?;
@@ -5038,6 +5910,7 @@ fn rust_let_expr(
         for (v, r) in exec_let_bindings(vars, rhs) {
             let vn = g.ctx.local_name(v);
             let rs = rust_expr(g, r)?;
+            let rs = crate::rust_poly::rust_coerce(g, &rs, &r.ty, &v.ty)?;
             let _ = write!(stmts, "let {vn} = {rs}; ");
         }
         let bs = rust_expr(g, body)?;
@@ -5228,7 +6101,7 @@ fn rust_mask_bv(expr_s: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
     }
 }
 
-fn rust_tp_default_args(
+pub(crate) fn rust_tp_default_args(
     g: &mut RustGen<'_>,
     tps: &[bayleaf_resolve::hir::TypeParamHir],
     type_args: &[Ty],
@@ -5245,7 +6118,10 @@ fn rust_tp_default_args(
         .collect()
 }
 
-fn fmt_type_params_decl(tps: &[bayleaf_resolve::hir::TypeParamHir], bounds: &str) -> String {
+pub(crate) fn fmt_type_params_decl(
+    tps: &[bayleaf_resolve::hir::TypeParamHir],
+    bounds: &str,
+) -> String {
     if tps.is_empty() {
         return String::new();
     }
@@ -5256,7 +6132,7 @@ fn fmt_type_params_decl(tps: &[bayleaf_resolve::hir::TypeParamHir], bounds: &str
     format!("<{}>", ps.join(", "))
 }
 
-fn fmt_type_params_use(tps: &[bayleaf_resolve::hir::TypeParamHir]) -> String {
+pub(crate) fn fmt_type_params_use(tps: &[bayleaf_resolve::hir::TypeParamHir]) -> String {
     if tps.is_empty() {
         return String::new();
     }
@@ -5284,7 +6160,7 @@ fn phantom_tuple_ty(tps: &[bayleaf_resolve::hir::TypeParamHir]) -> Option<String
     }
 }
 
-fn has_unused_dt_type_param(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
+pub(crate) fn has_unused_dt_type_param(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
     fn mentions_tp(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId, name: &str) -> bool {
         match cp.unwrap_ty(ty) {
             Ty::TypeParam { name: tp_name, .. } => tp_name == name,
@@ -5374,7 +6250,7 @@ fn turbofish_suffix_force(g: &RustGen<'_>, expected_arity: usize, type_args: &[T
     format!("::<{}>", ps.join(", "))
 }
 
-fn turbofish_suffix(g: &RustGen<'_>, expected_arity: usize, type_args: &[Ty]) -> String {
+pub(crate) fn turbofish_suffix(g: &RustGen<'_>, expected_arity: usize, type_args: &[Ty]) -> String {
     if expected_arity == 0
         || type_args.len() != expected_arity
         || !type_args
@@ -5503,8 +6379,26 @@ fn rust_fn_value(
             ))
         }
     } else if let Some(oid) = f.enclosing_datatype {
+        let mut fn_pat_pairs: Vec<(&Ty, &Ty)> = Vec::new();
+        if let Ty::Arrow {
+            params: ap,
+            ret: ar,
+            ..
+        } = g.ctx.cp.unwrap_ty(expr_ty)
+        {
+            fn_pat_pairs.push((&f.return_ty, ar));
+            let exec_fps: Vec<&VarDeclHir> = f.params.iter().filter(|p| !p.is_ghost).collect();
+            for (fp, a) in exec_fps
+                .iter()
+                .zip(ap.iter().filter(|t| !matches!(t, Ty::Ghost(_))))
+            {
+                fn_pat_pairs.push((&fp.ty, a));
+            }
+        }
+        let enc_targs =
+            crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, &fn_pat_pairs);
         Ok(format!(
-            "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({})))",
+            "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}{enc_targs}::{fname}{targs}({})))",
             g.ctx.ty_name(oid),
             cargs.join(", ")
         ))
@@ -5530,7 +6424,10 @@ fn rust_fn_value_recv(
     let is_dt = f
         .enclosing_datatype
         .is_some_and(|oid| g.ctx.cp.datatypes.contains_key(&oid))
-        || matches!(g.ctx.cp.unwrap_ty(&recv.ty), Ty::Datatype { .. });
+        || matches!(
+            g.ctx.cp.unwrap_ty(&recv.ty),
+            Ty::Datatype { .. } | Ty::Trait { .. }
+        );
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
             return Ok(format!(
@@ -5548,8 +6445,9 @@ fn rust_fn_value_recv(
     let mut all_args = vec!["_r.clone()".to_owned()];
     all_args.extend(cargs);
     if let Some(cid) = class_owner_id(g.ctx.cp, f.enclosing_datatype, &recv.ty) {
+        let enc_targs = crate::rust_poly::format_enclosing_turbofish(g, cid, Some(recv), &[]);
         Ok(format!(
-            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}::{fname}{targs}({}))) }}",
+            "{{ let _r = ({rs}).clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| {}{enc_targs}::{fname}{targs}({}))) }}",
             g.ctx.ty_name(cid),
             all_args.join(", ")
         ))
@@ -5574,6 +6472,7 @@ fn parse_rust_int_u128(s: &str) -> std::option::Option<u128> {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_method_call_expr(
     g: &mut RustGen<'_>,
     mname: &str,
@@ -5582,6 +6481,7 @@ fn format_method_call_expr(
     owner_id: Option<DefId>,
     receiver: Option<&TypedExpr>,
     compiled_args: Vec<String>,
+    pat_pairs: &[(&Ty, &Ty)],
 ) -> Result<String, String> {
     if let Some(oid) = owner_id
         && !is_static
@@ -5601,7 +6501,10 @@ fn format_method_call_expr(
     }
     if !is_static && let Some(recv) = receiver {
         let is_dt = owner_id.is_some_and(|oid| g.ctx.cp.datatypes.contains_key(&oid))
-            || matches!(g.ctx.cp.unwrap_ty(&recv.ty), Ty::Datatype { .. });
+            || matches!(
+                g.ctx.cp.unwrap_ty(&recv.ty),
+                Ty::Datatype { .. } | Ty::Trait { .. }
+            );
         if is_dt {
             if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
                 return Ok(format!("self.{mname}{targs}({})", compiled_args.join(", ")));
@@ -5647,8 +6550,9 @@ fn format_method_call_expr(
         }
     } else if let Some(oid) = owner_id {
         let oname = g.ctx.ty_name(oid);
+        let enc_targs = crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, pat_pairs);
         Ok(format!(
-            "{oname}::{mname}{targs}({})",
+            "{oname}{enc_targs}::{mname}{targs}({})",
             compiled_args.join(", ")
         ))
     } else {

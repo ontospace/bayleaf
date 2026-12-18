@@ -5,7 +5,7 @@ use bayleaf_resolve::hir::{
     TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
     VarDeclHir,
 };
-use bayleaf_resolve::types::{DefId, LocalId};
+use bayleaf_resolve::types::{DefId, LocalId, Ty};
 
 use crate::dast::{
     CompiledProgram, const_is_compiled, func_is_compiled, method_is_compiled, qual_type_name,
@@ -663,6 +663,7 @@ pub struct CodegenCtx<'a> {
     pub reachable: HashSet<DefId>,
     pub loop_stack: Vec<LoopFrame>,
     pub proxy_type_params: HashMap<u32, String>,
+    pub tp_subst: HashMap<u32, Ty>,
     pub tmp_counter: usize,
     pub writer: CodeWriter,
     fn_prefix: &'static str,
@@ -695,6 +696,7 @@ impl<'a> CodegenCtx<'a> {
             reachable,
             loop_stack: Vec::new(),
             proxy_type_params: HashMap::new(),
+            tp_subst: HashMap::new(),
             tmp_counter: 0,
             writer: CodeWriter::new(cfg.indent_unit, 8192),
             fn_prefix: cfg.fn_prefix,
@@ -1726,4 +1728,98 @@ fn collect_tail_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
         }
         _ => {}
     }
+}
+
+fn collect_exec_stmt_refs(cp: &CompiledProgram<'_>, stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
+    if is_ghost_stmt_in(cp, stmt) {
+        return;
+    }
+    match &stmt.kind {
+        TypedStmtKind::Block(stmts) => {
+            for s in stmts {
+                collect_exec_stmt_refs(cp, s, out);
+            }
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => collect_exec_stmt_refs(cp, inner, out),
+        _ => collect_stmt_refs(stmt, out),
+    }
+}
+
+#[must_use]
+pub fn compute_abstract_bodyless_callers(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
+    let mut dead: HashSet<DefId> = HashSet::new();
+    for f in &cp.program.functions {
+        if !f.is_ghost
+            && !func_is_compiled(f)
+            && !f
+                .enclosing_datatype
+                .is_some_and(|oid| cp.traits.contains_key(&oid))
+        {
+            dead.insert(f.id);
+        }
+    }
+    for m in &cp.program.methods {
+        if !m.is_ghost
+            && !method_is_compiled(m)
+            && !m.enclosing_datatype.is_some_and(|oid| {
+                cp.traits.contains_key(&oid) || cp.classes.get(&oid).is_some_and(|c| c.is_iterator)
+            })
+        {
+            dead.insert(m.id);
+        }
+    }
+    if dead.is_empty() {
+        return dead;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut refs = VecDeque::new();
+        for f in &cp.program.functions {
+            if !func_is_compiled(f) || dead.contains(&f.id) {
+                continue;
+            }
+            refs.clear();
+            if let Some(stmts) = &f.by_method {
+                for s in stmts {
+                    collect_exec_stmt_refs(cp, s, &mut refs);
+                }
+            } else if let Some(body) = &f.body {
+                collect_expr_refs(body, &mut refs);
+            }
+            if refs.iter().any(|id| dead.contains(id)) {
+                dead.insert(f.id);
+                changed = true;
+            }
+        }
+        for m in &cp.program.methods {
+            if !method_is_compiled(m) || dead.contains(&m.id) {
+                continue;
+            }
+            refs.clear();
+            if let Some(stmts) = &m.body {
+                for s in stmts {
+                    collect_exec_stmt_refs(cp, s, &mut refs);
+                }
+            }
+            if refs.iter().any(|id| dead.contains(id)) {
+                dead.insert(m.id);
+                changed = true;
+            }
+        }
+        for c in &cp.program.consts {
+            if !const_is_compiled(c) || dead.contains(&c.id) {
+                continue;
+            }
+            refs.clear();
+            if let Some(init) = &c.init {
+                collect_expr_refs(init, &mut refs);
+            }
+            if refs.iter().any(|id| dead.contains(id)) {
+                dead.insert(c.id);
+                changed = true;
+            }
+        }
+    }
+    dead
 }

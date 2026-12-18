@@ -114,13 +114,23 @@ impl<'a> CompiledProgram<'a> {
     }
 
     #[must_use]
-    pub fn unwrap_ty<'b>(&self, mut ty: &'b Ty) -> &'b Ty {
+    pub fn unwrap_ty<'b>(&self, mut ty: &'b Ty) -> &'b Ty
+    where
+        'a: 'b,
+    {
         let mut depth = 0_usize;
         while depth < 16 {
             depth += 1;
             match ty {
                 Ty::Ghost(inner) => ty = inner.as_ref(),
                 Ty::Subset { base, .. } | Ty::Newtype { base, .. } => ty = base.as_ref(),
+                Ty::Opaque { id, .. } => {
+                    if let Some(concrete) = self.program.refined_opaque_tys.get(id) {
+                        ty = concrete;
+                    } else {
+                        return ty;
+                    }
+                }
                 other => return other,
             }
         }
@@ -1383,7 +1393,10 @@ pub fn collect_class_traits<'a>(cp: &CompiledProgram<'a>, cls: &ClassHir) -> Vec
 
 /// Counts outer `Ty::Arrow` wrappers after unwrapping subsets/newtypes/ghost.
 #[must_use]
-pub fn arrow_depth(cp: &CompiledProgram<'_>, mut ty: &Ty) -> usize {
+pub fn arrow_depth<'a, 'b>(cp: &CompiledProgram<'a>, mut ty: &'b Ty) -> usize
+where
+    'a: 'b,
+{
     let mut depth = 0_usize;
     while let Ty::Arrow { ret, .. } = cp.unwrap_ty(ty) {
         depth += 1;
@@ -1458,6 +1471,44 @@ pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
     )
 }
 
+fn ty_is_finitely_groundable(
+    cp: &CompiledProgram<'_>,
+    ty: &Ty,
+    visiting: &mut HashSet<DefId>,
+) -> bool {
+    match cp.unwrap_ty(ty) {
+        Ty::Datatype { id, args, .. } => {
+            if !args
+                .iter()
+                .all(|a| ty_is_finitely_groundable(cp, a, visiting))
+            {
+                return false;
+            }
+            if !visiting.insert(*id) {
+                return false;
+            }
+            let ok = cp.datatypes.get(id).is_some_and(|dt| {
+                if dt.is_codatatype {
+                    return true;
+                }
+                dt.ctors.iter().any(|c| {
+                    c.params
+                        .iter()
+                        .filter(|p| !p.is_ghost)
+                        .all(|p| ty_is_finitely_groundable(cp, &p.ty, visiting))
+                })
+            });
+            visiting.remove(id);
+            ok
+        }
+        Ty::Tuple(ts) => ts
+            .iter()
+            .filter(|t| !matches!(t, Ty::Ghost(_)))
+            .all(|t| ty_is_finitely_groundable(cp, t, visiting)),
+        _ => true,
+    }
+}
+
 /// Picks a grounding constructor for default datatype initialization, preferring nullary compiled ctors.
 #[must_use]
 pub fn choose_grounding_ctor<'a>(
@@ -1465,9 +1516,11 @@ pub fn choose_grounding_ctor<'a>(
     dt: &'a DatatypeHir,
 ) -> Option<&'a DatatypeCtorHir> {
     let is_ground = |c: &DatatypeCtorHir| {
-        !c.params
+        let mut visiting = HashSet::from([dt.id]);
+        c.params
             .iter()
-            .any(|p| !p.is_ghost && ty_mentions_dt_id(cp, &p.ty, dt.id))
+            .filter(|p| !p.is_ghost)
+            .all(|p| ty_is_finitely_groundable(cp, &p.ty, &mut visiting))
     };
     let ground = dt
         .ctors
@@ -1952,7 +2005,8 @@ fn expr_is_runtime_constraint(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> boo
     }
 }
 
-fn subst_ty_params(ty: &Ty, map: &HashMap<u32, Ty>) -> Ty {
+#[must_use]
+pub fn subst_ty_params<S: std::hash::BuildHasher>(ty: &Ty, map: &HashMap<u32, Ty, S>) -> Ty {
     if map.is_empty() {
         return ty.clone();
     }

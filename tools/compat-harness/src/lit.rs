@@ -506,6 +506,11 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
             let alt_expected = fs::read_to_string(&target_expect_path)
                 .ok()
                 .map(|raw| normalize_comp_expect_for_target(&raw, run_lines, target));
+            let expected = if target == "rs" && alt_expected.is_none() {
+                normalize_rs_func_expect(&expected)
+            } else {
+                expected
+            };
             if comp_case_matches(
                 bayleaf,
                 path,
@@ -580,6 +585,22 @@ fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &st
         }
     }
     normalize_comp_expect(raw)
+}
+
+fn normalize_rs_func_expect(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.strip_suffix('\n').unwrap_or(line);
+        if trimmed.starts_with("System.Func`") {
+            out.push_str("<function>");
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 fn normalize_comp_expect(raw: &str) -> String {

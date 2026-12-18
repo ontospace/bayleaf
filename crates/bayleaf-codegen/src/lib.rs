@@ -6,6 +6,7 @@ pub mod java_gen;
 pub mod js_gen;
 pub mod py_gen;
 pub mod rust_gen;
+mod rust_poly;
 
 use std::path::PathBuf;
 

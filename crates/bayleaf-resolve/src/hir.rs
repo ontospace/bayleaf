@@ -724,6 +724,7 @@ pub struct ResolvedProgram {
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
+    pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
     pub included_files: std::collections::HashSet<FileId>,
     pub next_local_id: u32,
 }
