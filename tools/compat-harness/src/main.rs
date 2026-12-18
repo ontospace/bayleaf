@@ -687,16 +687,21 @@ fn run_bayleaf_with_timeout(
     file: &Path,
     limit: Duration,
 ) -> Result<std::process::Output, ()> {
-    let mut child = Command::new(bayleaf)
-        .arg("verify")
+    let mut cmd = Command::new(bayleaf);
+    cmd.arg("verify")
         .arg("--no-cache")
         .arg("--verification-time-limit:5")
         .args(extra_flags)
-        .arg(file)
+        .arg(file);
+    run_cmd_with_timeout(&mut cmd, limit)
+}
+
+fn run_cmd_with_timeout(cmd: &mut Command, limit: Duration) -> Result<std::process::Output, ()> {
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to execute bayleaf");
+        .expect("failed to execute command");
     let mut out_pipe = child.stdout.take().expect("stdout pipe");
     let mut err_pipe = child.stderr.take().expect("stderr pipe");
     let out_handle = std::thread::spawn(move || {
@@ -957,7 +962,7 @@ fn run_comp_lit(bayleaf: &Path, root: &Path) -> ExitCode {
                 .arg(target);
             cmd.args(flags);
             cmd.arg(path);
-            let res = cmd.output();
+            let res = run_cmd_with_timeout(&mut cmd, Duration::from_secs(15));
             if let Ok(out) = res
                 && out.status.success()
                 && String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n") == *expected

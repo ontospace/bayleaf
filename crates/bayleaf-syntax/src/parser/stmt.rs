@@ -583,10 +583,7 @@ impl Parser<'_> {
                 cases.push((guard_vars, guard, body, c_start.merge(c_end)));
             }
             let end = self.expect(&TokenKind::RBrace, "'}' expected");
-            return Stmt::IfCase {
-                cases,
-                span: start.merge(end),
-            };
+            return desugar_while_cases(Vec::new(), cases, start.merge(end));
         }
         let is_paren_star = self.at(&TokenKind::LParen)
             && matches!(self.peek_kind(1), TokenKind::Star)

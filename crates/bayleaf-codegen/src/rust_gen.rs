@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs,
-    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
+    VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
@@ -11,8 +12,8 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 use crate::CodegenOptions;
 use crate::dast::{
     CompiledProgram, collect_ghost_locals, compiled_tuple_indices, disambiguate_top,
-    escape_char_lit, escape_string_lit, func_is_compiled, is_ghost_lhs, is_ghost_stmt,
-    method_is_compiled, qual_type_name, sanitize_ident,
+    escape_char_lit, escape_string_lit, extract_such_that_domain, func_is_compiled, is_ghost_lhs,
+    is_ghost_stmt, method_is_compiled, qual_type_name, sanitize_ident, ty_mentions_dt_id,
 };
 
 const RUST_RESERVED: &[&str] = &[
@@ -893,7 +894,8 @@ fn emit_function(ctx: &mut RustCtx<'_>, f: &FunctionHir, in_impl: bool) {
         let b = rust_expr(ctx, body);
         ctx.line(&b);
     } else {
-        ctx.line(&rust_default(ctx, &f.return_ty));
+        let def = rust_default(ctx, &f.return_ty);
+        ctx.line(&def);
     }
     ctx.indent -= 1;
     ctx.line("}");
@@ -1066,31 +1068,36 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             let vname = ctx.local_name(var);
             let ss = rust_expr(ctx, start);
             ctx.line(&format!("let mut {vname}: i128 = {ss};"));
+            ctx.loop_labels.push(lbl.clone());
             if let Some(end_e) = end {
                 let es = rust_expr(ctx, end_e);
                 let limit_var = format!("_for_end_{}", ctx.loop_label_counter);
                 ctx.loop_label_counter += 1;
                 ctx.line(&format!("let {limit_var}: i128 = {es};"));
-                ctx.loop_labels.push(lbl.clone());
                 if *dir == ForDir::To {
                     ctx.line(&format!("'{lbl}: while {vname} < {limit_var} {{"));
                 } else {
                     ctx.line(&format!("'{lbl}: while {vname} > {limit_var} {{"));
                     ctx.line(&format!("    {vname} -= 1;"));
                 }
-                ctx.indent += 1;
-                if let Some(b) = body {
-                    for s in b {
-                        emit_method_stmt(ctx, s, ret_vars);
-                    }
+            } else {
+                ctx.line(&format!("'{lbl}: loop {{"));
+                if *dir == ForDir::Downto {
+                    ctx.line(&format!("    {vname} -= 1;"));
                 }
-                if *dir == ForDir::To {
-                    ctx.line(&format!("{vname} += 1;"));
-                }
-                ctx.indent -= 1;
-                ctx.line("}");
-                ctx.loop_labels.pop();
             }
+            ctx.indent += 1;
+            if let Some(b) = body {
+                for s in b {
+                    emit_method_stmt(ctx, s, ret_vars);
+                }
+            }
+            if *dir == ForDir::To {
+                ctx.line(&format!("{vname} += 1;"));
+            }
+            ctx.indent -= 1;
+            ctx.line("}");
+            ctx.loop_labels.pop();
         }
         TypedStmtKind::Match { scrutinee, cases } => {
             let sc = rust_expr(ctx, scrutinee);
@@ -1204,13 +1211,13 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 ctx.line(&format!("print!(\"{{}}\", DafnyFmt(&({as_s})));"));
             }
         }
-        TypedStmtKind::AssignSuchThat { lhs, .. } => {
-            for l in lhs {
-                if let TypedAssignLhs::Local(id, name, ty, _) = l {
-                    let lname = ctx.lookup_local(*id, name);
-                    let def = rust_default(ctx, ty);
-                    ctx.line(&format!("{lname} = {def};"));
-                }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            if lhs.len() == 1
+                && !is_ghost_lhs(ctx.cp, &ctx.ghost_locals, &lhs[0])
+                && let TypedAssignLhs::Local(id, name, ty, _) = &lhs[0]
+            {
+                let lname = ctx.lookup_local(*id, name);
+                emit_rust_such_that(ctx, *id, &lname, ty, predicate);
             }
         }
         TypedStmtKind::Assert { .. }
@@ -1249,7 +1256,19 @@ fn emit_var_decl(ctx: &mut RustCtx<'_>, vars: &[VarDeclHir], init: Option<&Typed
                 }
             }
         }
-        Some(TypedVarInit::SuchThat { .. }) | None => {
+        Some(TypedVarInit::SuchThat { predicate, .. }) => {
+            for v in &exec_vars {
+                let vname = ctx.local_name(v);
+                let vty = rust_ty(ctx, &v.ty);
+                let def = rust_default(ctx, &v.ty);
+                ctx.line(&format!("let mut {vname}: {vty} = {def};"));
+            }
+            if exec_vars.len() == 1 {
+                let vname = ctx.local_name(exec_vars[0]);
+                emit_rust_such_that(ctx, exec_vars[0].id, &vname, &exec_vars[0].ty, predicate);
+            }
+        }
+        None => {
             for v in exec_vars {
                 let vname = ctx.local_name(v);
                 let vty = rust_ty(ctx, &v.ty);
@@ -1335,6 +1354,9 @@ fn emit_method_call(
 ) {
     let mname = ctx.method_name(method);
     let m_hir = ctx.cp.methods.get(&method).copied();
+    if m_hir.is_some_and(|m| m.is_ghost) {
+        return;
+    }
     let compiled_args: Vec<String> = args
         .iter()
         .enumerate()
@@ -1449,8 +1471,27 @@ fn rust_ty(ctx: &RustCtx<'_>, ty: &Ty) -> String {
     }
 }
 
-fn rust_default(ctx: &RustCtx<'_>, ty: &Ty) -> String {
-    match ctx.cp.unwrap_ty(ty) {
+fn rust_default(ctx: &mut RustCtx<'_>, ty: &Ty) -> String {
+    let cp = ctx.cp;
+    match ty {
+        Ty::Subset { id, .. } => {
+            if let Some(sub) = cp.subsets.get(id).copied()
+                && let TypedWitness::Expr(w) = &sub.witness
+            {
+                return rust_expr(ctx, w);
+            }
+        }
+        Ty::Newtype { id, .. } => {
+            if let Some(nt) = cp.newtypes.get(id).copied()
+                && let TypedWitness::Expr(w) = &nt.witness
+            {
+                return rust_expr(ctx, w);
+            }
+        }
+        Ty::Ghost(inner) => return rust_default(ctx, inner),
+        _ => {}
+    }
+    match cp.unwrap_ty(ty) {
         Ty::Bool => "false".to_owned(),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => "0_i128".to_owned(),
         Ty::Real => "DafnyReal(0.0)".to_owned(),
@@ -1461,11 +1502,12 @@ fn rust_default(ctx: &RustCtx<'_>, ty: &Ty) -> String {
         Ty::Map(_, _) | Ty::IMap(_, _) => "BTreeMap::new()".to_owned(),
         Ty::Class { .. } | Ty::Array { .. } => "DafnyRef::null()".to_owned(),
         Ty::Tuple(elems) => {
-            let ds: Vec<String> = elems
-                .iter()
-                .filter(|e| !matches!(e, Ty::Ghost(_)))
-                .map(|e| rust_default(ctx, e))
-                .collect();
+            let mut ds = Vec::new();
+            for e in elems {
+                if !matches!(e, Ty::Ghost(_)) {
+                    ds.push(rust_default(ctx, e));
+                }
+            }
             match ds.len() {
                 0 => "()".to_owned(),
                 1 => format!("({},)", ds[0]),
@@ -1478,11 +1520,8 @@ fn rust_default(ctx: &RustCtx<'_>, ty: &Ty) -> String {
                 .filter(|p| !matches!(p, Ty::Ghost(_)))
                 .map(|p| format!("_: {}", rust_ty(ctx, p)))
                 .collect();
-            format!(
-                "Rc::new(move |{}| {})",
-                ps.join(", "),
-                rust_default(ctx, ret)
-            )
+            let def_ret = rust_default(ctx, ret);
+            format!("Rc::new(move |{}| {def_ret})", ps.join(", "))
         }
         _ => "Default::default()".to_owned(),
     }
@@ -1691,6 +1730,7 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
                 (Ty::Int | Ty::Nat, Ty::Char) => {
                     format!("char::from_u32(u32::try_from({ins}).unwrap_or(0)).unwrap_or('\\0')")
                 }
+                (Ty::Char, Ty::Real) => format!("DafnyReal((({ins}) as u32) as f64)"),
                 (_, Ty::Real) => format!("DafnyReal({ins} as f64)"),
                 (Ty::Real, Ty::Int | Ty::Nat) => format!("({ins}.0.floor() as i128)"),
                 _ => ins,
@@ -1794,6 +1834,9 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
         } => {
             let fname = ctx.fn_name(*func);
             let f_hir = ctx.cp.functions.get(func).copied();
+            if f_hir.is_some_and(|f| !func_is_compiled(f)) {
+                return rust_default(ctx, &expr.ty);
+            }
             let cargs: Vec<String> = args
                 .iter()
                 .enumerate()
@@ -2257,35 +2300,6 @@ fn phantom_tuple_ty(tps: &[bayleaf_resolve::hir::TypeParamHir]) -> Option<String
     }
 }
 
-fn ty_mentions_dt_id(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId) -> bool {
-    match cp.unwrap_ty(ty) {
-        Ty::Datatype { id, args, .. } => {
-            *id == dt_id || args.iter().any(|a| ty_mentions_dt_id(cp, a, dt_id))
-        }
-        Ty::Seq(i) | Ty::Set(i) | Ty::ISet(i) | Ty::MultiSet(i) | Ty::Array { elem: i, .. } => {
-            ty_mentions_dt_id(cp, i, dt_id)
-        }
-        Ty::Map(k, v) | Ty::IMap(k, v) => {
-            ty_mentions_dt_id(cp, k, dt_id) || ty_mentions_dt_id(cp, v, dt_id)
-        }
-        Ty::Tuple(ts) => ts
-            .iter()
-            .filter(|t| !matches!(t, Ty::Ghost(_)))
-            .any(|t| ty_mentions_dt_id(cp, t, dt_id)),
-        Ty::Class { args, .. } | Ty::Trait { args, .. } => {
-            args.iter().any(|a| ty_mentions_dt_id(cp, a, dt_id))
-        }
-        Ty::Arrow { params, ret, .. } => {
-            params
-                .iter()
-                .filter(|p| !matches!(p, Ty::Ghost(_)))
-                .any(|p| ty_mentions_dt_id(cp, p, dt_id))
-                || ty_mentions_dt_id(cp, ret, dt_id)
-        }
-        _ => false,
-    }
-}
-
 fn has_unused_dt_type_param(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
     fn mentions_tp(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId, name: &str) -> bool {
         match cp.unwrap_ty(ty) {
@@ -2513,5 +2527,48 @@ fn rust_pat_extract_stmts(
                 rust_pat_extract_stmts(ctx, &ev, sub_p, out);
             }
         }
+    }
+}
+
+fn emit_rust_such_that(
+    ctx: &mut RustCtx<'_>,
+    var_id: LocalId,
+    var_name: &str,
+    var_ty: &Ty,
+    pred: &TypedExpr,
+) {
+    if let Some((coll, rem)) = extract_such_that_domain(pred, var_id) {
+        let coll_kind = match ctx.cp.unwrap_ty(&coll.ty) {
+            Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) => 0_u8,
+            Ty::MultiSet(_) => 1,
+            Ty::Map(_, _) | Ty::IMap(_, _) => 2,
+            _ => return,
+        };
+        let coll_s = rust_expr(ctx, coll);
+        let cond_s = if rem.is_empty() {
+            "true".to_owned()
+        } else {
+            rem.iter()
+                .map(|e| format!("({})", rust_expr(ctx, e)))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        };
+        match coll_kind {
+            0 => ctx.line(&format!(
+                "for _cand in ({coll_s}) {{ {var_name} = _cand; if {cond_s} {{ break; }} }}"
+            )),
+            1 => ctx.line(&format!(
+                "for (_cand, _cnt) in ({coll_s}).0 {{ if _cnt > 0 {{ {var_name} = _cand; if {cond_s} {{ break; }} }} }}"
+            )),
+            2 => ctx.line(&format!(
+                "for (_cand, _) in ({coll_s}) {{ {var_name} = _cand; if {cond_s} {{ break; }} }}"
+            )),
+            _ => {}
+        }
+    } else if matches!(ctx.cp.unwrap_ty(var_ty), Ty::Bool) {
+        let cond_s = rust_expr(ctx, pred);
+        ctx.line(&format!(
+            "for _cand in [false, true] {{ {var_name} = _cand; if {cond_s} {{ break; }} }}"
+        ));
     }
 }

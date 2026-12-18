@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs,
-    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
+    VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, CompKind, ForDir, UnOp};
@@ -11,8 +12,8 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, UnOp};
 use crate::CodegenOptions;
 use crate::dast::{
     CompiledProgram, collect_ghost_locals, compiled_tuple_indices, disambiguate_top,
-    escape_char_lit, escape_string_lit, func_is_compiled, is_ghost_lhs, is_ghost_stmt,
-    method_is_compiled, qual_type_name, sanitize_ident,
+    escape_char_lit, escape_string_lit, extract_such_that_domain, func_is_compiled, is_ghost_lhs,
+    is_ghost_stmt, method_is_compiled, qual_type_name, sanitize_ident, ty_mentions_dt_id,
 };
 
 const JS_RESERVED: &[&str] = &[
@@ -547,7 +548,8 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
         let b = js_expr(ctx, body);
         ctx.line(&format!("return {b};"));
     } else {
-        ctx.line(&format!("return {};", js_default(ctx, &f.return_ty)));
+        let def = js_default(ctx, &f.return_ty);
+        ctx.line(&format!("return {def};"));
     }
     ctx.indent -= 1;
     ctx.line("}");
@@ -621,10 +623,16 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
                     ctx.line(&format!("let {vn} = {rs};"));
                 }
             } else {
-                for v in exec_vars {
+                for v in &exec_vars {
                     let vn = ctx.local_name(v);
                     let def = js_default(ctx, &v.ty);
                     ctx.line(&format!("let {vn} = {def};"));
+                }
+                if let Some(TypedVarInit::SuchThat { predicate, .. }) = init
+                    && exec_vars.len() == 1
+                {
+                    let vn = ctx.local_name(exec_vars[0]);
+                    emit_js_such_that(ctx, exec_vars[0].id, &vn, &exec_vars[0].ty, predicate);
                 }
             }
         }
@@ -665,6 +673,9 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
         } => {
             let mname = ctx.method_name(*method);
             let m_hir = ctx.cp.methods.get(method).copied();
+            if m_hir.is_some_and(|m| m.is_ghost) {
+                return;
+            }
             let cargs: Vec<String> = args
                 .iter()
                 .enumerate()
@@ -790,28 +801,33 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
             let vn = ctx.local_name(var);
             let ss = js_expr(ctx, start);
             ctx.line(&format!("let {vn} = {ss};"));
+            ctx.loop_labels.push(lbl.clone());
             if let Some(end_e) = end {
                 let es = js_expr(ctx, end_e);
                 let lim = format!("_end_{}", ctx.tmp_counter);
                 ctx.tmp_counter += 1;
                 ctx.line(&format!("const {lim} = {es};"));
-                ctx.loop_labels.push(lbl.clone());
                 if *dir == ForDir::To {
                     ctx.line(&format!("{lbl}: for (; {vn} < {lim}; {vn} += 1n) {{"));
                 } else {
                     ctx.line(&format!("{lbl}: for (; {vn} > {lim}; ) {{"));
                     ctx.line(&format!("  {vn} -= 1n;"));
                 }
-                ctx.indent += 1;
-                if let Some(b) = body {
-                    for s in b {
-                        emit_stmt(ctx, s, ret_vars);
-                    }
-                }
-                ctx.indent -= 1;
-                ctx.line("}");
-                ctx.loop_labels.pop();
+            } else if *dir == ForDir::To {
+                ctx.line(&format!("{lbl}: for (; ; {vn} += 1n) {{"));
+            } else {
+                ctx.line(&format!("{lbl}: for (; ; ) {{"));
+                ctx.line(&format!("  {vn} -= 1n;"));
             }
+            ctx.indent += 1;
+            if let Some(b) = body {
+                for s in b {
+                    emit_stmt(ctx, s, ret_vars);
+                }
+            }
+            ctx.indent -= 1;
+            ctx.line("}");
+            ctx.loop_labels.pop();
         }
         TypedStmtKind::Match { scrutinee, cases } => {
             let sc_tmp = format!("_m_{}", ctx.tmp_counter);
@@ -908,8 +924,16 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
             let ps: Vec<String> = args.iter().map(|a| js_expr(ctx, a)).collect();
             ctx.line(&format!("_dafny.print({});", ps.join(", ")));
         }
-        TypedStmtKind::AssignSuchThat { .. }
-        | TypedStmtKind::Assert { .. }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            if lhs.len() == 1
+                && let TypedAssignLhs::Local(id, name, ty, _) = &lhs[0]
+                && !ctx.ghost_locals.contains(id)
+            {
+                let lname = ctx.lookup_local(*id, name);
+                emit_js_such_that(ctx, *id, &lname, ty, predicate);
+            }
+        }
+        TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
@@ -1008,8 +1032,34 @@ fn js_pattern_cond(
     }
 }
 
-fn js_default(ctx: &JsCtx<'_>, ty: &Ty) -> String {
-    match ctx.cp.unwrap_ty(ty) {
+fn js_default(ctx: &mut JsCtx<'_>, ty: &Ty) -> String {
+    js_default_at(ctx, ty, 0)
+}
+
+fn js_default_at(ctx: &mut JsCtx<'_>, ty: &Ty, depth: usize) -> String {
+    if depth >= 6 {
+        return "null".to_owned();
+    }
+    let cp = ctx.cp;
+    match ty {
+        Ty::Subset { id, .. } => {
+            if let Some(sub) = cp.subsets.get(id).copied()
+                && let TypedWitness::Expr(w) = &sub.witness
+            {
+                return js_expr(ctx, w);
+            }
+        }
+        Ty::Newtype { id, .. } => {
+            if let Some(nt) = cp.newtypes.get(id).copied()
+                && let TypedWitness::Expr(w) = &nt.witness
+            {
+                return js_expr(ctx, w);
+            }
+        }
+        Ty::Ghost(inner) => return js_default_at(ctx, inner, depth),
+        _ => {}
+    }
+    match cp.unwrap_ty(ty) {
         Ty::Bool => "false".to_owned(),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => "0n".to_owned(),
         Ty::Real => "0.0".to_owned(),
@@ -1024,6 +1074,41 @@ fn js_default(ctx: &JsCtx<'_>, ty: &Ty) -> String {
         Ty::Set(_) | Ty::ISet(_) => "_dafny.set([])".to_owned(),
         Ty::MultiSet(_) => "_dafny.ms([])".to_owned(),
         Ty::Map(_, _) | Ty::IMap(_, _) => "_dafny.map([])".to_owned(),
+        Ty::Tuple(elems) => {
+            let mut ds = Vec::new();
+            for e in elems {
+                if !matches!(e, Ty::Ghost(_)) {
+                    ds.push(js_default_at(ctx, e, depth + 1));
+                }
+            }
+            format!("_dafny.tuple({})", ds.join(", "))
+        }
+        Ty::Datatype { id, .. } => {
+            let Some(dt) = cp.datatypes.get(id).copied() else {
+                return "null".to_owned();
+            };
+            let Some(ctor) = dt.ctors.iter().find(|c| {
+                !c.params
+                    .iter()
+                    .any(|p| !p.is_ghost && ty_mentions_dt_id(cp, &p.ty, dt.id))
+            }) else {
+                return "null".to_owned();
+            };
+            let dt_name = ctx.ty_name(dt.id);
+            let cname = sanitize_ident(&ctor.name, JS_RESERVED);
+            let mut args = Vec::new();
+            for p in &ctor.params {
+                if !p.is_ghost {
+                    args.push(js_default_at(ctx, &p.ty, depth + 1));
+                }
+            }
+            let call = format!("{dt_name}.{cname}({})", args.join(", "));
+            if dt.is_codatatype {
+                format!("_dafny.lazy(() => {call})")
+            } else {
+                call
+            }
+        }
         _ => "null".to_owned(),
     }
 }
@@ -1144,6 +1229,7 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             match (ctx.cp.unwrap_ty(&inner.ty), ctx.cp.unwrap_ty(to)) {
                 (Ty::Char, Ty::Int | Ty::Nat) => format!("BigInt(({ins}).codePointAt(0) || 0)"),
                 (Ty::Int | Ty::Nat, Ty::Char) => format!("String.fromCodePoint(Number({ins}))"),
+                (Ty::Char, Ty::Real) => format!("(({ins}).codePointAt(0) || 0)"),
                 (_, Ty::Real) => format!("Number({ins})"),
                 (Ty::Real, Ty::Int | Ty::Nat) => format!("BigInt(Math.floor({ins}))"),
                 _ => ins,
@@ -1236,6 +1322,9 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
         } => {
             let fname = ctx.fn_name(*func);
             let f_hir = ctx.cp.functions.get(func).copied();
+            if f_hir.is_some_and(|f| !func_is_compiled(f)) {
+                return js_default(ctx, &expr.ty);
+            }
             let cargs: Vec<String> = args
                 .iter()
                 .enumerate()
@@ -1535,4 +1624,51 @@ fn clean_js_real_lit(s: &str) -> String {
 
 fn is_codatatype_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> bool {
     matches!(cp.unwrap_ty(ty), Ty::Datatype { id, .. } if cp.datatypes.get(id).is_some_and(|d| d.is_codatatype))
+}
+
+fn emit_js_such_that(
+    ctx: &mut JsCtx<'_>,
+    var_id: LocalId,
+    var_name: &str,
+    var_ty: &Ty,
+    pred: &TypedExpr,
+) {
+    if let Some((coll, rem)) = extract_such_that_domain(pred, var_id) {
+        let coll_kind = match ctx.cp.unwrap_ty(&coll.ty) {
+            Ty::Set(_) | Ty::ISet(_) => 0_u8,
+            Ty::Seq(_) => 1,
+            Ty::MultiSet(_) => 2,
+            Ty::Map(_, _) | Ty::IMap(_, _) => 3,
+            _ => return,
+        };
+        let coll_s = js_expr(ctx, coll);
+        let cond_s = if rem.is_empty() {
+            "true".to_owned()
+        } else {
+            rem.iter()
+                .map(|e| format!("({})", js_expr(ctx, e)))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        };
+        match coll_kind {
+            0 => ctx.line(&format!(
+                "for (const _cand of ({coll_s})._dafnySet) {{ {var_name} = _cand; if ({cond_s}) break; }}"
+            )),
+            1 => ctx.line(&format!(
+                "for (const _cand of ({coll_s})) {{ {var_name} = _cand; if ({cond_s}) break; }}"
+            )),
+            2 => ctx.line(&format!(
+                "for (const [_cand, _cnt] of ({coll_s})._dafnyMultiSet) {{ if (_cnt > 0n) {{ {var_name} = _cand; if ({cond_s}) break; }} }}"
+            )),
+            3 => ctx.line(&format!(
+                "for (const [_cand] of ({coll_s})._dafnyMap) {{ {var_name} = _cand; if ({cond_s}) break; }}"
+            )),
+            _ => {}
+        }
+    } else if matches!(ctx.cp.unwrap_ty(var_ty), Ty::Bool) {
+        let cond_s = js_expr(ctx, pred);
+        ctx.line(&format!(
+            "for (const _cand of [false, true]) {{ {var_name} = _cand; if ({cond_s}) break; }}"
+        ));
+    }
 }

@@ -3,9 +3,11 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
-    SubsetTypeHir, TraitHir, TypedAssignLhs, TypedStmt, TypedStmtKind, VarDeclHir,
+    SubsetTypeHir, TraitHir, TypedAssignLhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
+    VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
+use bayleaf_syntax::BinOp;
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -232,6 +234,36 @@ pub fn disambiguate_top<S: std::hash::BuildHasher>(
 }
 
 #[must_use]
+pub fn ty_mentions_dt_id(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId) -> bool {
+    match cp.unwrap_ty(ty) {
+        Ty::Datatype { id, args, .. } => {
+            *id == dt_id || args.iter().any(|a| ty_mentions_dt_id(cp, a, dt_id))
+        }
+        Ty::Seq(i) | Ty::Set(i) | Ty::ISet(i) | Ty::MultiSet(i) | Ty::Array { elem: i, .. } => {
+            ty_mentions_dt_id(cp, i, dt_id)
+        }
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            ty_mentions_dt_id(cp, k, dt_id) || ty_mentions_dt_id(cp, v, dt_id)
+        }
+        Ty::Tuple(ts) => ts
+            .iter()
+            .filter(|t| !matches!(t, Ty::Ghost(_)))
+            .any(|t| ty_mentions_dt_id(cp, t, dt_id)),
+        Ty::Class { args, .. } | Ty::Trait { args, .. } => {
+            args.iter().any(|a| ty_mentions_dt_id(cp, a, dt_id))
+        }
+        Ty::Arrow { params, ret, .. } => {
+            params
+                .iter()
+                .filter(|p| !matches!(p, Ty::Ghost(_)))
+                .any(|p| ty_mentions_dt_id(cp, p, dt_id))
+                || ty_mentions_dt_id(cp, ret, dt_id)
+        }
+        _ => false,
+    }
+}
+
+#[must_use]
 pub fn compiled_tuple_indices(cp: &CompiledProgram<'_>, ty: &Ty) -> Option<Vec<usize>> {
     match cp.unwrap_ty(ty) {
         Ty::Tuple(ts) => Some(
@@ -340,4 +372,57 @@ pub fn is_ghost_lhs<S: std::hash::BuildHasher>(
         }
         TypedAssignLhs::Index { .. } => false,
     }
+}
+
+/// Extract a membership domain (`x in coll`) for `local_id` from a `SuchThat` predicate,
+/// returning `(coll_expr, remaining_conjuncts)`.
+#[must_use]
+pub fn extract_such_that_domain(
+    pred: &TypedExpr,
+    local_id: LocalId,
+) -> Option<(&TypedExpr, Vec<&TypedExpr>)> {
+    fn collect_conjuncts<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
+        if let TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } = &expr.kind
+        {
+            collect_conjuncts(left, out);
+            collect_conjuncts(right, out);
+        } else {
+            out.push(expr);
+        }
+    }
+
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(pred, &mut conjuncts);
+    for (idx, c) in conjuncts.iter().enumerate() {
+        let domain = match &c.kind {
+            TypedExprKind::Binary {
+                op: BinOp::In,
+                left,
+                right,
+            } if matches!(left.kind, TypedExprKind::Local(id, _) if id == local_id) => {
+                Some(right.as_ref())
+            }
+            TypedExprKind::ChainedRel { first, ops }
+                if ops.len() == 1
+                    && ops[0].0 == BinOp::In
+                    && matches!(first.kind, TypedExprKind::Local(id, _) if id == local_id) =>
+            {
+                Some(&ops[0].1)
+            }
+            _ => None,
+        };
+        if let Some(dom) = domain {
+            let rem = conjuncts
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, e)| (i != idx).then_some(e))
+                .collect();
+            return Some((dom, rem));
+        }
+    }
+    None
 }
