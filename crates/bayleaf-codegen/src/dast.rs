@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
-    SubsetTypeHir, TraitHir, TypedStmt, TypedStmtKind,
+    ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, ResolvedProgram, TypedStmt,
+    TypedStmtKind,
 };
 use bayleaf_resolve::types::{DefId, Ty};
 
@@ -12,12 +12,8 @@ pub struct CompiledProgram<'a> {
     pub program: &'a ResolvedProgram,
     pub datatypes: HashMap<DefId, &'a DatatypeHir>,
     pub classes: HashMap<DefId, &'a ClassHir>,
-    pub traits: HashMap<DefId, &'a TraitHir>,
-    pub consts: HashMap<DefId, &'a ConstHir>,
     pub functions: HashMap<DefId, &'a FunctionHir>,
     pub methods: HashMap<DefId, &'a MethodHir>,
-    pub newtypes: HashMap<DefId, &'a NewtypeHir>,
-    pub subsets: HashMap<DefId, &'a SubsetTypeHir>,
     pub main_method: Option<&'a MethodHir>,
     pub test_methods: Vec<&'a MethodHir>,
 }
@@ -29,36 +25,34 @@ impl<'a> CompiledProgram<'a> {
             program.datatypes.iter().map(|d| (d.id, d)).collect();
         let classes: HashMap<DefId, &'a ClassHir> =
             program.classes.iter().map(|c| (c.id, c)).collect();
-        let traits: HashMap<DefId, &'a TraitHir> =
-            program.traits.iter().map(|t| (t.id, t)).collect();
-        let consts: HashMap<DefId, &'a ConstHir> =
-            program.consts.iter().map(|c| (c.id, c)).collect();
         let functions: HashMap<DefId, &'a FunctionHir> =
             program.functions.iter().map(|f| (f.id, f)).collect();
         let methods: HashMap<DefId, &'a MethodHir> =
             program.methods.iter().map(|m| (m.id, m)).collect();
-        let newtypes: HashMap<DefId, &'a NewtypeHir> =
-            program.newtypes.iter().map(|n| (n.id, n)).collect();
-        let subsets: HashMap<DefId, &'a SubsetTypeHir> =
-            program.subsets.iter().map(|s| (s.id, s)).collect();
 
         let main_method = program
             .methods
             .iter()
             .find(|m| {
-                !m.is_ghost && !m.is_included && m.name == "Main" && m.enclosing_datatype.is_none()
+                !m.is_ghost
+                    && !m.is_included
+                    && m.body.is_some()
+                    && m.name == "Main"
+                    && m.enclosing_datatype.is_none()
             })
             .or_else(|| {
-                program
-                    .methods
-                    .iter()
-                    .find(|m| !m.is_ghost && m.name == "Main" && m.enclosing_datatype.is_none())
+                program.methods.iter().find(|m| {
+                    !m.is_ghost
+                        && m.body.is_some()
+                        && m.name == "Main"
+                        && m.enclosing_datatype.is_none()
+                })
             });
 
         let test_methods = program
             .methods
             .iter()
-            .filter(|m| !m.is_ghost && !m.is_included && m.is_test)
+            .filter(|m| !m.is_ghost && !m.is_included && m.body.is_some() && m.is_test)
             .filter(|m| {
                 test_filters.is_empty()
                     || test_filters
@@ -71,12 +65,8 @@ impl<'a> CompiledProgram<'a> {
             program,
             datatypes,
             classes,
-            traits,
-            consts,
             functions,
             methods,
-            newtypes,
-            subsets,
             main_method,
             test_methods,
         }
@@ -106,8 +96,9 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Forall { .. }
         | TypedStmtKind::Opaque { .. } => true,
-        TypedStmtKind::VarDecl { vars, .. } => !vars.is_empty() && vars.iter().all(|v| v.is_ghost),
-        TypedStmtKind::Block(stmts) => !stmts.is_empty() && stmts.iter().all(is_ghost_stmt),
+        TypedStmtKind::VarDecl { vars, .. } => vars.iter().all(|v| v.is_ghost),
+        TypedStmtKind::Block(stmts) => stmts.iter().all(is_ghost_stmt),
+        TypedStmtKind::Label { stmt, .. } => is_ghost_stmt(stmt),
         _ => false,
     }
 }
@@ -195,16 +186,30 @@ pub fn escape_char_lit(s: &str, rust_braces: bool) -> String {
     }
 }
 
+/// Escape a Go rune literal (double quote `"` must NOT be backslash-escaped in Go rune literals).
+#[must_use]
+pub fn escape_go_rune_lit(s: &str) -> String {
+    let ch = s.chars().next().unwrap_or('\0');
+    if ch == '"' {
+        "\"".to_owned()
+    } else {
+        escape_char_lit(s, false)
+    }
+}
+
+#[must_use]
+pub fn const_is_compiled(c: &ConstHir) -> bool {
+    !c.is_ghost && c.init.is_some()
+}
+
 #[must_use]
 pub fn method_is_compiled(m: &MethodHir) -> bool {
-    !m.is_ghost && !m.is_included && (m.body.is_some() || !m.requires.is_empty() || m.is_test)
+    !m.is_ghost && m.body.is_some()
 }
 
 #[must_use]
 pub fn func_is_compiled(f: &FunctionHir) -> bool {
-    !f.is_included
-        && (!f.is_ghost || f.by_method.is_some())
-        && (f.body.is_some() || f.by_method.is_some())
+    (!f.is_ghost || f.by_method.is_some()) && (f.body.is_some() || f.by_method.is_some())
 }
 
 #[must_use]

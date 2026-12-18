@@ -1,3 +1,4 @@
+pub mod common;
 pub mod cs_gen;
 pub mod dast;
 pub mod go_gen;
@@ -50,12 +51,6 @@ impl Target {
             Self::Java => "java",
         }
     }
-
-    /// Canonical Dafny target flag name.
-    #[must_use]
-    pub const fn canonical_name(self) -> &'static str {
-        self.extension()
-    }
 }
 
 /// Code generation configuration.
@@ -84,8 +79,8 @@ pub fn compile_program(
     opts: &CodegenOptions,
 ) -> Result<GeneratedCode, String> {
     let compiled = CompiledProgram::build(program, &opts.test_filters);
-    let safe_stem = sanitize_ident(&opts.stem, &[]);
     let file_stem = if opts.target == Target::Java {
+        let safe_stem = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
         format!(
             "{}{}",
             safe_stem

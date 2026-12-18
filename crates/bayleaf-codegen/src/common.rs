@@ -1,0 +1,1675 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use bayleaf_resolve::hir::{
+    ConstHir, DatatypeCtorHir, DatatypeFieldHir, FunctionHir, MethodHir, TypedAssignLhs,
+    TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    VarDeclHir,
+};
+use bayleaf_resolve::types::{DefId, LocalId};
+
+use crate::dast::{
+    CompiledProgram, const_is_compiled, func_is_compiled, method_is_compiled, qual_type_name,
+    sanitize_ident,
+};
+
+pub const RUST_RESERVED: &[&str] = &[
+    "as",
+    "async",
+    "await",
+    "become",
+    "box",
+    "break",
+    "const",
+    "continue",
+    "crate",
+    "do",
+    "dyn",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "final",
+    "fn",
+    "for",
+    "gen",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "macro",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "override",
+    "priv",
+    "pub",
+    "ref",
+    "return",
+    "self",
+    "Self",
+    "static",
+    "struct",
+    "super",
+    "trait",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "unsafe",
+    "unsized",
+    "use",
+    "virtual",
+    "where",
+    "while",
+    "yield",
+    "abstract",
+    "bool",
+    "char",
+    "i128",
+    "u128",
+    "f64",
+    "usize",
+    "Box",
+    "Option",
+    "Some",
+    "None",
+    "Result",
+    "Ok",
+    "Err",
+    "Vec",
+    "String",
+    "Rc",
+    "RefCell",
+    "BTreeMap",
+    "BTreeSet",
+    "Ordering",
+    "Default",
+    "Clone",
+    "Copy",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "main",
+    "DafnyPrint",
+    "DafnyFmt",
+    "DafnyRef",
+    "DafnyReal",
+    "DafnyMultiSet",
+    "dafny_div",
+    "dafny_mod",
+    "dafny_seq_concat",
+    "dafny_seq_slice",
+    "dafny_seq_update",
+    "dafny_set_union",
+    "dafny_set_inter",
+    "dafny_set_diff",
+    "dafny_map_union",
+    "dafny_map_diff",
+    "dafny_map_update",
+    "dafny_Main",
+];
+
+pub const GO_RESERVED: &[&str] = &[
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+    "true",
+    "false",
+    "nil",
+    "iota",
+    "any",
+    "bool",
+    "byte",
+    "comparable",
+    "complex64",
+    "complex128",
+    "error",
+    "float32",
+    "float64",
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "rune",
+    "string",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
+    "append",
+    "cap",
+    "clear",
+    "close",
+    "complex",
+    "copy",
+    "delete",
+    "imag",
+    "len",
+    "make",
+    "max",
+    "min",
+    "new",
+    "panic",
+    "print",
+    "println",
+    "real",
+    "recover",
+    "fmt",
+    "math",
+    "os",
+    "reflect",
+    "main",
+    "DafnyTuple",
+    "dafnyDiv",
+    "dafnyMod",
+    "dafnyPrint",
+    "dafnyExpect",
+    "dafnyEq",
+    "dafnySeqPrefix",
+    "DafnyMain",
+];
+
+pub const JAVA_RESERVED: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+    "var",
+    "record",
+    "sealed",
+    "permits",
+    "yield",
+    "_",
+    "Object",
+    "String",
+    "Boolean",
+    "Character",
+    "Double",
+    "BigInteger",
+    "List",
+    "ArrayList",
+    "Set",
+    "LinkedHashSet",
+    "Map",
+    "LinkedHashMap",
+    "Arrays",
+    "Objects",
+    "System",
+    "Throwable",
+    "AssertionError",
+    "Math",
+    "DafnyTuple",
+    "DafnyMultiSet",
+    "main",
+    "_dafnyStr",
+    "_dafnyPrint",
+    "_dafnyDiv",
+    "_dafnyMod",
+    "_dafnyExpect",
+    "_dafnySeqPrefix",
+    "_dafnySeqConcat",
+    "_dafnySeqSlice",
+    "_dafnySeqUpdate",
+    "_dafnySetUnion",
+    "_dafnySetInter",
+    "_dafnySetDiff",
+    "_dafnyMapUnion",
+    "_dafnyMapDiff",
+    "_dafnyMapUpdate",
+    "dafnyMain",
+];
+
+pub const CS_RESERVED: &[&str] = &[
+    "abstract",
+    "as",
+    "base",
+    "bool",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "checked",
+    "class",
+    "const",
+    "continue",
+    "decimal",
+    "default",
+    "delegate",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "event",
+    "explicit",
+    "extern",
+    "false",
+    "finally",
+    "fixed",
+    "float",
+    "for",
+    "foreach",
+    "goto",
+    "if",
+    "implicit",
+    "in",
+    "int",
+    "interface",
+    "internal",
+    "is",
+    "lock",
+    "long",
+    "namespace",
+    "new",
+    "null",
+    "object",
+    "operator",
+    "out",
+    "override",
+    "params",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "ref",
+    "return",
+    "sbyte",
+    "sealed",
+    "short",
+    "sizeof",
+    "stackalloc",
+    "static",
+    "string",
+    "struct",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "uint",
+    "ulong",
+    "unchecked",
+    "unsafe",
+    "ushort",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "var",
+    "record",
+    "dynamic",
+    "nint",
+    "nuint",
+    "async",
+    "await",
+    "yield",
+    "nameof",
+    "when",
+    "where",
+    "with",
+    "BigInteger",
+    "List",
+    "HashSet",
+    "Dictionary",
+    "Console",
+    "Exception",
+    "Math",
+    "DafnyProgram",
+    "DafnyTuple",
+    "DafnyMultiSet",
+    "DafnyStr",
+    "DafnyPrint",
+    "DafnyDiv",
+    "DafnyMod",
+    "DafnyExpect",
+    "DafnyEq",
+    "DafnySeqPrefix",
+    "DafnyMain",
+    "Main",
+];
+
+pub const JS_RESERVED: &[&str] = &[
+    "abstract",
+    "arguments",
+    "await",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "function",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "int",
+    "interface",
+    "let",
+    "long",
+    "native",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "true",
+    "try",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "volatile",
+    "while",
+    "with",
+    "yield",
+    "_dafny",
+    "Array",
+    "BigInt",
+    "Error",
+    "Math",
+    "Number",
+    "Object",
+    "String",
+    "console",
+    "process",
+    "dafny_Main",
+];
+
+pub const PY_RESERVED: &[&str] = &[
+    "False",
+    "None",
+    "True",
+    "and",
+    "as",
+    "assert",
+    "async",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "def",
+    "del",
+    "elif",
+    "else",
+    "except",
+    "finally",
+    "for",
+    "from",
+    "global",
+    "if",
+    "import",
+    "in",
+    "is",
+    "lambda",
+    "nonlocal",
+    "not",
+    "or",
+    "pass",
+    "raise",
+    "return",
+    "try",
+    "while",
+    "with",
+    "yield",
+    "match",
+    "case",
+    "object",
+    "int",
+    "float",
+    "bool",
+    "str",
+    "list",
+    "tuple",
+    "frozenset",
+    "dict",
+    "len",
+    "range",
+    "ord",
+    "chr",
+    "isinstance",
+    "abs",
+    "sorted",
+    "print",
+    "max",
+    "min",
+    "sum",
+    "sys",
+    "math",
+    "dataclass",
+    "replace",
+    "_DafnyArray",
+    "_DafnyMultiSet",
+    "_dafny_str",
+    "_dafny_print",
+    "_dafny_div",
+    "_dafny_mod",
+    "_dafny_expect",
+    "_dafny_seq_update",
+    "_dafny_seq_prefix",
+    "_dafny_map_update",
+    "dafny_Main",
+];
+
+/// Buffered indentation-aware source code writer.
+pub struct CodeWriter {
+    out: String,
+    indent: usize,
+    indent_unit: &'static str,
+}
+
+impl CodeWriter {
+    #[must_use]
+    pub fn new(indent_unit: &'static str, capacity: usize) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            indent: 0,
+            indent_unit,
+        }
+    }
+
+    pub fn line(&mut self, s: &str) {
+        for _ in 0..self.indent {
+            self.out.push_str(self.indent_unit);
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        self.out.push_str(s);
+    }
+
+    pub fn blank(&mut self) {
+        self.out.push('\n');
+    }
+
+    pub fn indent(&mut self) {
+        self.indent += 1;
+    }
+
+    pub fn dedent(&mut self) {
+        self.indent = self.indent.saturating_sub(1);
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    #[must_use]
+    pub fn finish(self) -> String {
+        self.out
+    }
+}
+
+/// Language-specific naming and formatting configuration for [`CodegenCtx`].
+#[derive(Debug, Clone, Copy)]
+pub struct NamingConfig {
+    pub reserved: &'static [&'static str],
+    pub main_name: &'static str,
+    pub indent_unit: &'static str,
+    pub fn_prefix: &'static str,
+    pub method_prefix: &'static str,
+    pub const_prefix: &'static str,
+    pub top_level_static_members: bool,
+    pub top_level_datatype_members: bool,
+}
+
+/// Active loop/label frame used for `break` / `continue` lowering.
+#[derive(Debug, Clone)]
+pub struct LoopFrame {
+    pub dafny_label: Option<String>,
+    pub break_label: String,
+    pub continue_label: String,
+    pub is_loop: bool,
+    pub is_rust_for_step: bool,
+}
+
+/// Shared code generation context across all 6 target backends.
+pub struct CodegenCtx<'a> {
+    pub cp: &'a CompiledProgram<'a>,
+    pub reserved: &'static [&'static str],
+    pub type_names: HashMap<DefId, String>,
+    pub fn_names: HashMap<DefId, String>,
+    pub method_names: HashMap<DefId, String>,
+    pub const_names: HashMap<DefId, String>,
+    pub locals: HashMap<LocalId, String>,
+    pub local_aliases: HashMap<LocalId, LocalId>,
+    pub reachable: HashSet<DefId>,
+    pub loop_stack: Vec<LoopFrame>,
+    pub tmp_counter: usize,
+    pub writer: CodeWriter,
+    fn_prefix: &'static str,
+    method_prefix: &'static str,
+    const_prefix: &'static str,
+}
+
+impl<'a> CodegenCtx<'a> {
+    #[must_use]
+    pub fn new(cp: &'a CompiledProgram<'a>, cfg: NamingConfig) -> Self {
+        let mut top_used = HashSet::new();
+        let mut member_used: HashMap<DefId, HashSet<String>> = HashMap::new();
+
+        let type_names = collect_type_names(cp, cfg.reserved, &mut top_used);
+        let const_names = collect_const_names(cp, &type_names, cfg.reserved, &mut top_used);
+        let fn_names = collect_fn_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
+        let method_names =
+            collect_method_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
+        let reachable = compute_reachable_included(cp);
+
+        Self {
+            cp,
+            reserved: cfg.reserved,
+            type_names,
+            fn_names,
+            method_names,
+            const_names,
+            locals: HashMap::new(),
+            local_aliases: HashMap::new(),
+            reachable,
+            loop_stack: Vec::new(),
+            tmp_counter: 0,
+            writer: CodeWriter::new(cfg.indent_unit, 8192),
+            fn_prefix: cfg.fn_prefix,
+            method_prefix: cfg.method_prefix,
+            const_prefix: cfg.const_prefix,
+        }
+    }
+
+    pub fn line(&mut self, s: &str) {
+        self.writer.line(s);
+    }
+
+    pub fn indent(&mut self) {
+        self.writer.indent();
+    }
+
+    pub fn dedent(&mut self) {
+        self.writer.dedent();
+    }
+
+    pub fn blank(&mut self) {
+        self.writer.blank();
+    }
+
+    pub fn fresh_tmp(&mut self, prefix: &str) -> String {
+        let n = self.tmp_counter;
+        self.tmp_counter += 1;
+        format!("{prefix}_{n}")
+    }
+
+    #[must_use]
+    pub fn resolve_local_id(&self, mut id: LocalId) -> LocalId {
+        let mut depth = 0_usize;
+        while depth < 16 {
+            depth += 1;
+            if let Some(&next) = self.local_aliases.get(&id) {
+                id = next;
+            } else {
+                break;
+            }
+        }
+        id
+    }
+
+    pub fn local_name(&mut self, var: &VarDeclHir) -> String {
+        let id = self.resolve_local_id(var.id);
+        if let Some(existing) = self.locals.get(&id) {
+            return existing.clone();
+        }
+        let clean = format!("{}_{}", sanitize_ident(&var.name, self.reserved), id.0);
+        self.locals.insert(id, clean.clone());
+        clean
+    }
+
+    #[must_use]
+    pub fn lookup_local(&self, id: LocalId, fallback: &str) -> String {
+        let resolved = self.resolve_local_id(id);
+        self.locals.get(&resolved).cloned().unwrap_or_else(|| {
+            format!("{}_{}", sanitize_ident(fallback, self.reserved), resolved.0)
+        })
+    }
+
+    #[must_use]
+    pub fn ty_name(&self, id: DefId) -> String {
+        self.type_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("DafnyType_{}", id.0))
+    }
+
+    #[must_use]
+    pub fn fn_name(&self, id: DefId) -> String {
+        self.fn_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("{}{}", self.fn_prefix, id.0))
+    }
+
+    #[must_use]
+    pub fn method_name(&self, id: DefId) -> String {
+        self.method_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("{}{}", self.method_prefix, id.0))
+    }
+
+    #[must_use]
+    pub fn const_name(&self, id: DefId) -> String {
+        self.const_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("{}{}", self.const_prefix, id.0))
+    }
+
+    #[must_use]
+    pub fn is_const_emitted(&self, c: &ConstHir) -> bool {
+        const_is_compiled(c) && (!c.is_included || self.reachable.contains(&c.id))
+    }
+
+    #[must_use]
+    pub fn is_fn_emitted(&self, f: &FunctionHir) -> bool {
+        func_is_compiled(f) && (!f.is_included || self.reachable.contains(&f.id))
+    }
+
+    #[must_use]
+    pub fn is_method_emitted(&self, m: &MethodHir) -> bool {
+        method_is_compiled(m) && (!m.is_included || self.reachable.contains(&m.id))
+    }
+
+    pub fn register_pattern_aliases(&mut self, pat: &TypedPattern) {
+        collect_or_aliases(pat, &mut self.local_aliases);
+    }
+
+    #[must_use]
+    pub fn resolve_break_target(&self, label: Option<&str>, count: usize) -> Option<&LoopFrame> {
+        if let Some(lbl) = label {
+            self.loop_stack
+                .iter()
+                .rev()
+                .find(|frame| frame.dafny_label.as_deref() == Some(lbl))
+        } else {
+            let steps = count.max(1);
+            let idx = self.loop_stack.len().checked_sub(steps)?;
+            self.loop_stack.get(idx)
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_continue_target(&self, label: Option<&str>) -> Option<&LoopFrame> {
+        label.map_or_else(
+            || self.loop_stack.iter().rev().find(|frame| frame.is_loop),
+            |lbl| {
+                self.loop_stack
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.is_loop && frame.dafny_label.as_deref() == Some(lbl))
+            },
+        )
+    }
+}
+
+/// Produce a collision-free identifier in `used`, keeping `sanitize_ident(raw, reserved)` when free.
+pub fn unique_name<S: std::hash::BuildHasher>(
+    used: &mut HashSet<String, S>,
+    raw: &str,
+    id: DefId,
+    reserved: &[&str],
+) -> String {
+    let base = sanitize_ident(raw, reserved);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut candidate = format!("{base}_{}", id.0);
+    let mut extra = 0_usize;
+    while !used.insert(candidate.clone()) {
+        extra += 1;
+        candidate = format!("{base}_{}_{extra}", id.0);
+    }
+    candidate
+}
+
+fn unique_raw_ident(used: &mut HashSet<String>, exact: &str, id: DefId) -> String {
+    if used.insert(exact.to_owned()) {
+        return exact.to_owned();
+    }
+    let mut candidate = format!("{exact}_{}", id.0);
+    let mut extra = 0_usize;
+    while !used.insert(candidate.clone()) {
+        extra += 1;
+        candidate = format!("{exact}_{}_{extra}", id.0);
+    }
+    candidate
+}
+
+fn collect_type_names(
+    cp: &CompiledProgram<'_>,
+    reserved: &[&str],
+    top_used: &mut HashSet<String>,
+) -> HashMap<DefId, String> {
+    let mut type_names = HashMap::new();
+    for d in &cp.program.datatypes {
+        let full = qual_type_name(&d.module_path, &d.name);
+        type_names.insert(d.id, unique_name(top_used, &full, d.id, reserved));
+    }
+    for c in &cp.program.classes {
+        let full = qual_type_name(&c.module_path, &c.name);
+        type_names.insert(c.id, unique_name(top_used, &full, c.id, reserved));
+    }
+    type_names
+}
+
+fn collect_const_names(
+    cp: &CompiledProgram<'_>,
+    type_names: &HashMap<DefId, String>,
+    reserved: &[&str],
+    top_used: &mut HashSet<String>,
+) -> HashMap<DefId, String> {
+    let mut const_names = HashMap::new();
+    for pass_included in [false, true] {
+        for c in &cp.program.consts {
+            if c.is_included != pass_included {
+                continue;
+            }
+            let base = c.enclosing_type.map_or_else(
+                || qual_type_name(&c.module_path, &c.name),
+                |owner| {
+                    type_names.get(&owner).map_or_else(
+                        || qual_type_name(&c.module_path, &c.name),
+                        |oname| format!("{oname}.{}", c.name),
+                    )
+                },
+            );
+            const_names.insert(c.id, unique_name(top_used, &base, c.id, reserved));
+        }
+    }
+    const_names
+}
+
+fn collect_fn_names(
+    cp: &CompiledProgram<'_>,
+    type_names: &HashMap<DefId, String>,
+    cfg: NamingConfig,
+    top_used: &mut HashSet<String>,
+    member_used: &mut HashMap<DefId, HashSet<String>>,
+) -> HashMap<DefId, String> {
+    let mut fn_names = HashMap::new();
+    for pass_included in [false, true] {
+        for f in &cp.program.functions {
+            if f.is_included != pass_included {
+                continue;
+            }
+            let name = match f.enclosing_datatype {
+                Some(owner) => {
+                    let is_dt = cp.datatypes.contains_key(&owner);
+                    let hoist = (is_dt && cfg.top_level_datatype_members)
+                        || (f.is_static && cfg.top_level_static_members);
+                    if hoist {
+                        let oname = type_names.get(&owner).map_or("Owner", String::as_str);
+                        let qual = format!("{oname}_{}", f.name);
+                        unique_name(top_used, &qual, f.id, cfg.reserved)
+                    } else {
+                        let used = member_used.entry(owner).or_default();
+                        unique_name(used, &f.name, f.id, cfg.reserved)
+                    }
+                }
+                None => unique_name(top_used, &f.full_name, f.id, cfg.reserved),
+            };
+            fn_names.insert(f.id, name);
+        }
+    }
+    fn_names
+}
+
+fn collect_method_names(
+    cp: &CompiledProgram<'_>,
+    type_names: &HashMap<DefId, String>,
+    cfg: NamingConfig,
+    top_used: &mut HashSet<String>,
+    member_used: &mut HashMap<DefId, HashSet<String>>,
+) -> HashMap<DefId, String> {
+    let mut method_names = HashMap::new();
+    if let Some(main_m) = cp.main_method {
+        method_names.insert(
+            main_m.id,
+            unique_raw_ident(top_used, cfg.main_name, main_m.id),
+        );
+    }
+    for pass_included in [false, true] {
+        for m in &cp.program.methods {
+            if m.is_included != pass_included || method_names.contains_key(&m.id) {
+                continue;
+            }
+            let name = match m.enclosing_datatype {
+                Some(owner) => {
+                    let is_dt = cp.datatypes.contains_key(&owner);
+                    let hoist = (is_dt && cfg.top_level_datatype_members)
+                        || (m.is_static && cfg.top_level_static_members);
+                    if hoist {
+                        let oname = type_names.get(&owner).map_or("Owner", String::as_str);
+                        let qual = format!("{oname}_{}", m.name);
+                        unique_name(top_used, &qual, m.id, cfg.reserved)
+                    } else {
+                        let used = member_used.entry(owner).or_default();
+                        unique_name(used, &m.name, m.id, cfg.reserved)
+                    }
+                }
+                None => {
+                    if m.full_name == "Main" {
+                        unique_raw_ident(top_used, cfg.main_name, m.id)
+                    } else {
+                        unique_name(top_used, &m.full_name, m.id, cfg.reserved)
+                    }
+                }
+            };
+            method_names.insert(m.id, name);
+        }
+    }
+    method_names
+}
+
+/// Ghost check that also treats calls to ghost methods and labeled ghost statements as ghost.
+#[must_use]
+pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
+    match &stmt.kind {
+        TypedStmtKind::Assert { .. }
+        | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Calc { .. }
+        | TypedStmtKind::Forall { .. }
+        | TypedStmtKind::Opaque { .. } => true,
+        TypedStmtKind::MethodCall { method, .. } => {
+            cp.methods.get(method).is_some_and(|m| m.is_ghost)
+        }
+        TypedStmtKind::VarDecl { vars, .. } => vars.iter().all(|v| v.is_ghost),
+        TypedStmtKind::Block(stmts) => stmts.iter().all(|s| is_ghost_stmt_in(cp, s)),
+        TypedStmtKind::Label { stmt: inner, .. } => is_ghost_stmt_in(cp, inner),
+        _ => false,
+    }
+}
+
+/// Zip datatype constructor parameters with argument expressions, then filter out ghost parameters.
+#[must_use]
+pub fn exec_ctor_args<'a>(
+    ctor: &'a DatatypeCtorHir,
+    args: &'a [TypedExpr],
+) -> Vec<(&'a DatatypeFieldHir, &'a TypedExpr)> {
+    if ctor.params.len() == args.len() {
+        ctor.params
+            .iter()
+            .zip(args.iter())
+            .filter(|(p, _)| !p.is_ghost)
+            .collect()
+    } else {
+        ctor.params
+            .iter()
+            .filter(|p| !p.is_ghost)
+            .zip(args.iter())
+            .collect()
+    }
+}
+
+/// Zip datatype constructor parameters with pattern arguments, then filter out ghost parameters.
+#[must_use]
+pub fn exec_pattern_ctor_args<'a>(
+    ctor: &'a DatatypeCtorHir,
+    args: &'a [TypedPattern],
+) -> Vec<(&'a DatatypeFieldHir, &'a TypedPattern)> {
+    if ctor.params.len() == args.len() {
+        ctor.params
+            .iter()
+            .zip(args.iter())
+            .filter(|(p, _)| !p.is_ghost)
+            .collect()
+    } else {
+        ctor.params
+            .iter()
+            .filter(|p| !p.is_ghost)
+            .zip(args.iter())
+            .collect()
+    }
+}
+
+/// Zip variable declarations with RHS assignees, then filter out ghost variables.
+#[must_use]
+pub fn exec_var_decl_inits<'a>(
+    vars: &'a [VarDeclHir],
+    rhss: &'a [TypedAssignRhs],
+) -> Option<Vec<(&'a VarDeclHir, &'a TypedAssignRhs)>> {
+    if vars.len() == rhss.len() {
+        Some(
+            vars.iter()
+                .zip(rhss.iter())
+                .filter(|(v, _)| !v.is_ghost)
+                .collect(),
+        )
+    } else {
+        let non_ghost: Vec<&VarDeclHir> = vars.iter().filter(|v| !v.is_ghost).collect();
+        if non_ghost.len() == rhss.len() {
+            Some(non_ghost.into_iter().zip(rhss.iter()).collect())
+        } else {
+            None
+        }
+    }
+}
+
+/// Filter call arguments using parameter ghost flags (for functions, methods, and constructors).
+#[must_use]
+pub fn exec_call_args<'a>(
+    params: Option<&'a [VarDeclHir]>,
+    args: &'a [TypedExpr],
+) -> Vec<&'a TypedExpr> {
+    args.iter()
+        .enumerate()
+        .filter(|(idx, _)| params.is_none_or(|ps| ps.get(*idx).is_none_or(|p| !p.is_ghost)))
+        .map(|(_, a)| a)
+        .collect()
+}
+
+/// Filter method call output LHS slots using return parameter ghost flags.
+#[must_use]
+pub fn exec_method_outs<'a>(
+    returns: Option<&'a [VarDeclHir]>,
+    outs: &'a [TypedAssignLhs],
+) -> Vec<&'a TypedAssignLhs> {
+    outs.iter()
+        .enumerate()
+        .filter(|(idx, _)| returns.is_none_or(|rs| rs.get(*idx).is_none_or(|r| !r.is_ghost)))
+        .map(|(_, l)| l)
+        .collect()
+}
+
+/// Filter explicit `return` values using full method return declarations.
+#[must_use]
+pub fn exec_return_values<'a>(
+    all_returns: &[VarDeclHir],
+    values: &'a [TypedExpr],
+) -> Vec<&'a TypedExpr> {
+    if all_returns.len() == values.len() {
+        values
+            .iter()
+            .zip(all_returns.iter())
+            .filter(|(_, r)| !r.is_ghost)
+            .map(|(v, _)| v)
+            .collect()
+    } else {
+        values.iter().collect()
+    }
+}
+
+/// Filter `let` expression bindings using variable ghost flags.
+#[must_use]
+pub fn exec_let_bindings<'a>(
+    vars: &'a [VarDeclHir],
+    rhs: &'a [TypedExpr],
+) -> Vec<(&'a VarDeclHir, &'a TypedExpr)> {
+    if vars.len() == rhs.len() {
+        vars.iter()
+            .zip(rhs.iter())
+            .filter(|(v, _)| !v.is_ghost)
+            .collect()
+    } else {
+        vars.iter()
+            .filter(|v| !v.is_ghost)
+            .zip(rhs.iter())
+            .collect()
+    }
+}
+
+/// Collect variable bindings inside a pattern (excluding ghost bindings).
+pub fn collect_pattern_vars<'a>(pat: &'a TypedPattern, out: &mut Vec<&'a VarDeclHir>) {
+    match pat {
+        TypedPattern::Wildcard(_, _) | TypedPattern::Lit(_) => {}
+        TypedPattern::Var(v) => {
+            if !v.is_ghost {
+                out.push(v);
+            }
+        }
+        TypedPattern::Ctor { args, .. } => {
+            for a in args {
+                collect_pattern_vars(a, out);
+            }
+        }
+        TypedPattern::Tuple { elems, .. } => {
+            for e in elems {
+                collect_pattern_vars(e, out);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            collect_pattern_vars(left, out);
+            collect_pattern_vars(right, out);
+        }
+    }
+}
+
+fn collect_or_aliases(pat: &TypedPattern, aliases: &mut HashMap<LocalId, LocalId>) {
+    match pat {
+        TypedPattern::Wildcard(_, _) | TypedPattern::Var(_) | TypedPattern::Lit(_) => {}
+        TypedPattern::Ctor { args, .. } => {
+            for a in args {
+                collect_or_aliases(a, aliases);
+            }
+        }
+        TypedPattern::Tuple { elems, .. } => {
+            for e in elems {
+                collect_or_aliases(e, aliases);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            collect_or_aliases(left, aliases);
+            collect_or_aliases(right, aliases);
+            let mut left_vars = Vec::new();
+            let mut right_vars = Vec::new();
+            collect_pattern_vars(left, &mut left_vars);
+            collect_pattern_vars(right, &mut right_vars);
+            let right_by_name: HashMap<&str, LocalId> =
+                right_vars.iter().map(|v| (v.name.as_str(), v.id)).collect();
+            for lv in left_vars {
+                if let Some(&rid) = right_by_name.get(lv.name.as_str())
+                    && lv.id != rid
+                {
+                    aliases.insert(lv.id, rid);
+                }
+            }
+        }
+    }
+}
+
+/// Merge bindings produced by left and right arms of an `Or` pattern into guarded expressions.
+#[must_use]
+pub fn merge_or_bindings<F>(
+    left_cond: &str,
+    left_binds: &[(String, String)],
+    right_binds: &[(String, String)],
+    mut make_ternary: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(&str, &str, &str) -> String,
+{
+    let left_map: HashMap<&str, &str> = left_binds
+        .iter()
+        .map(|(n, e)| (n.as_str(), e.as_str()))
+        .collect();
+    let mut merged = Vec::with_capacity(right_binds.len());
+    for (name, r_expr) in right_binds {
+        if let Some(&l_expr) = left_map.get(name.as_str()) {
+            if l_expr == r_expr {
+                merged.push((name.clone(), r_expr.clone()));
+            } else {
+                merged.push((name.clone(), make_ternary(left_cond, l_expr, r_expr)));
+            }
+        } else {
+            merged.push((name.clone(), r_expr.clone()));
+        }
+    }
+    merged
+}
+
+/// Compute all `DefId`s reachable from non-included compiled declarations so referenced
+/// `is_included` items are included in single-file emission while unreferenced library items
+/// are skipped.
+#[must_use]
+pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
+    let const_map: HashMap<DefId, &ConstHir> =
+        cp.program.consts.iter().map(|c| (c.id, c)).collect();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    for c in &cp.program.consts {
+        if !c.is_included && const_is_compiled(c) {
+            queue.push_back(c.id);
+        }
+    }
+    for f in &cp.program.functions {
+        if !f.is_included && func_is_compiled(f) {
+            queue.push_back(f.id);
+        }
+    }
+    for m in &cp.program.methods {
+        if !m.is_included && method_is_compiled(m) {
+            queue.push_back(m.id);
+        }
+    }
+    if let Some(main_m) = cp.main_method {
+        queue.push_back(main_m.id);
+    }
+    for tm in &cp.test_methods {
+        queue.push_back(tm.id);
+    }
+
+    while let Some(id) = queue.pop_front() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(c) = const_map.get(&id)
+            && let Some(init) = &c.init
+        {
+            collect_expr_refs(init, &mut queue);
+        }
+        if let Some(f) = cp.functions.get(&id) {
+            if let Some(body) = &f.body {
+                collect_expr_refs(body, &mut queue);
+            }
+            if let Some(stmts) = &f.by_method {
+                for s in stmts {
+                    collect_stmt_refs(s, &mut queue);
+                }
+            }
+        }
+        if let Some(m) = cp.methods.get(&id)
+            && let Some(body) = &m.body
+        {
+            for s in body {
+                collect_stmt_refs(s, &mut queue);
+            }
+        }
+    }
+
+    visited
+}
+
+fn collect_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
+    match &stmt.kind {
+        TypedStmtKind::Block(stmts) => collect_stmt_slice_refs(stmts, out),
+        TypedStmtKind::VarDecl { init, .. } => collect_var_init_refs(init.as_ref(), out),
+        TypedStmtKind::Assign { lhs, rhs } => {
+            for l in lhs {
+                collect_lhs_refs(l, out);
+            }
+            for r in rhs {
+                if let TypedAssignRhs::Expr(e) = r {
+                    collect_expr_refs(e, out);
+                }
+            }
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            for l in lhs {
+                collect_lhs_refs(l, out);
+            }
+            collect_expr_refs(predicate, out);
+        }
+        TypedStmtKind::MethodCall {
+            method,
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            out.push_back(*method);
+            if let Some(r) = receiver {
+                collect_expr_refs(r, out);
+            }
+            collect_expr_slice_refs(args, out);
+            for l in outs {
+                collect_lhs_refs(l, out);
+            }
+        }
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+            collect_expr_refs(e, out);
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            collect_expr_refs(expr, out);
+            if let Some(m) = msg {
+                collect_expr_refs(m, out);
+            }
+        }
+        TypedStmtKind::If { .. }
+        | TypedStmtKind::IfCase { .. }
+        | TypedStmtKind::While { .. }
+        | TypedStmtKind::For { .. }
+        | TypedStmtKind::Match { .. } => collect_control_stmt_refs(stmt, out),
+        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            collect_expr_slice_refs(values, out);
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => collect_stmt_refs(inner, out),
+        TypedStmtKind::Assert { .. }
+        | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Calc { .. }
+        | TypedStmtKind::Forall { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. }
+        | TypedStmtKind::Opaque { .. } => {}
+    }
+}
+
+fn collect_stmt_slice_refs(stmts: &[TypedStmt], out: &mut VecDeque<DefId>) {
+    for s in stmts {
+        collect_stmt_refs(s, out);
+    }
+}
+
+fn collect_expr_slice_refs(exprs: &[TypedExpr], out: &mut VecDeque<DefId>) {
+    for e in exprs {
+        collect_expr_refs(e, out);
+    }
+}
+
+fn collect_var_init_refs(init: Option<&TypedVarInit>, out: &mut VecDeque<DefId>) {
+    if let Some(TypedVarInit::Assign(rhss)) = init {
+        for r in rhss {
+            if let TypedAssignRhs::Expr(e) = r {
+                collect_expr_refs(e, out);
+            }
+        }
+    } else if let Some(TypedVarInit::SuchThat {
+        predicate: pred, ..
+    }) = init
+    {
+        collect_expr_refs(pred, out);
+    }
+}
+
+fn collect_control_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
+    match &stmt.kind {
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            if let Some(c) = cond {
+                collect_expr_refs(c, out);
+            }
+            collect_stmt_slice_refs(then_branch, out);
+            if let Some(el) = else_branch {
+                collect_stmt_refs(el, out);
+            }
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (g, body, _) in cases {
+                collect_expr_refs(g, out);
+                collect_stmt_slice_refs(body, out);
+            }
+        }
+        TypedStmtKind::While { cond, body, .. } => {
+            if let Some(c) = cond {
+                collect_expr_refs(c, out);
+            }
+            if let Some(b) = body {
+                collect_stmt_slice_refs(b, out);
+            }
+        }
+        TypedStmtKind::For {
+            start, end, body, ..
+        } => {
+            collect_expr_refs(start, out);
+            if let Some(e) = end {
+                collect_expr_refs(e, out);
+            }
+            if let Some(b) = body {
+                collect_stmt_slice_refs(b, out);
+            }
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            collect_expr_refs(scrutinee, out);
+            for c in cases {
+                collect_pattern_refs(&c.pattern, out);
+                collect_stmt_slice_refs(&c.body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_lhs_refs(lhs: &TypedAssignLhs, out: &mut VecDeque<DefId>) {
+    match lhs {
+        TypedAssignLhs::Local(..) => {}
+        TypedAssignLhs::Field { receiver, .. } => collect_expr_refs(receiver, out),
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            collect_expr_refs(receiver, out);
+            collect_expr_slice_refs(indices, out);
+        }
+    }
+}
+
+fn collect_pattern_refs(pat: &TypedPattern, out: &mut VecDeque<DefId>) {
+    match pat {
+        TypedPattern::Wildcard(_, _) | TypedPattern::Var(_) => {}
+        TypedPattern::Lit(e) => collect_expr_refs(e, out),
+        TypedPattern::Ctor { args, .. } => {
+            for a in args {
+                collect_pattern_refs(a, out);
+            }
+        }
+        TypedPattern::Tuple { elems, .. } => {
+            for e in elems {
+                collect_pattern_refs(e, out);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            collect_pattern_refs(left, out);
+            collect_pattern_refs(right, out);
+        }
+    }
+}
+
+fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
+    match &expr.kind {
+        TypedExprKind::ConstRef(id, _) => out.push_back(*id),
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } => {
+            out.push_back(*func);
+            if let Some(r) = receiver {
+                collect_expr_refs(r, out);
+            }
+            collect_expr_slice_refs(args, out);
+        }
+        TypedExprKind::NewObject { ctor_id, args, .. } => {
+            if let Some(cid) = ctor_id {
+                out.push_back(*cid);
+            }
+            collect_expr_slice_refs(args, out);
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. } => collect_expr_slice_refs(xs, out),
+        TypedExprKind::TupleIndex { receiver: x, .. }
+        | TypedExprKind::MultiSetFrom(x)
+        | TypedExprKind::Cardinality(x)
+        | TypedExprKind::Unary { expr: x, .. }
+        | TypedExprKind::Cast { expr: x, .. }
+        | TypedExprKind::IsType { expr: x, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: x, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: x, .. }
+        | TypedExprKind::MapMember { receiver: x, .. }
+        | TypedExprKind::RealFloor(x)
+        | TypedExprKind::FieldRead { receiver: x, .. }
+        | TypedExprKind::ArrayLength { receiver: x, .. }
+        | TypedExprKind::Old { expr: x, .. }
+        | TypedExprKind::Fresh { expr: x, .. }
+        | TypedExprKind::Allocated(x) => collect_expr_refs(x, out),
+        TypedExprKind::SeqComprehension { len: a, init: b }
+        | TypedExprKind::Binary {
+            left: a, right: b, ..
+        } => {
+            collect_expr_refs(a, out);
+            collect_expr_refs(b, out);
+        }
+        TypedExprKind::MapDisplay { .. }
+        | TypedExprKind::ChainedRel { .. }
+        | TypedExprKind::DatatypeUpdate { .. }
+        | TypedExprKind::Apply { .. }
+        | TypedExprKind::ArrowRequires { .. }
+        | TypedExprKind::ArrowReads { .. }
+        | TypedExprKind::Index { .. }
+        | TypedExprKind::IndexUpdate { .. }
+        | TypedExprKind::Slice { .. }
+        | TypedExprKind::If { .. }
+        | TypedExprKind::Let { .. }
+        | TypedExprKind::Match { .. }
+        | TypedExprKind::Lambda { .. }
+        | TypedExprKind::StmtExpr { .. }
+        | TypedExprKind::NewArray { .. }
+        | TypedExprKind::SetComprehension { .. }
+        | TypedExprKind::Quantifier { .. }
+        | TypedExprKind::MemLoc { .. } => collect_misc_expr_refs(expr, out),
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(_, _)
+        | TypedExprKind::StringLit(_, _)
+        | TypedExprKind::Local(_, _)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Unreachable
+        | TypedExprKind::Error => {}
+    }
+}
+
+fn collect_misc_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
+    match &expr.kind {
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                collect_expr_refs(k, out);
+                collect_expr_refs(v, out);
+            }
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            collect_expr_refs(first, out);
+            for (_, rhs) in ops {
+                collect_expr_refs(rhs, out);
+            }
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            collect_expr_refs(receiver, out);
+            for (_, v) in updates {
+                collect_expr_refs(v, out);
+            }
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            collect_expr_refs(callee, out);
+            collect_expr_slice_refs(args, out);
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            collect_expr_refs(receiver, out);
+            collect_expr_slice_refs(indices, out);
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            collect_expr_refs(receiver, out);
+            collect_expr_refs(index, out);
+            collect_expr_refs(value, out);
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            collect_expr_refs(receiver, out);
+            if let Some(s) = start {
+                collect_expr_refs(s, out);
+            }
+            if let Some(e) = end {
+                collect_expr_refs(e, out);
+            }
+        }
+        TypedExprKind::If { .. }
+        | TypedExprKind::Let { .. }
+        | TypedExprKind::Match { .. }
+        | TypedExprKind::Lambda { .. }
+        | TypedExprKind::StmtExpr { .. }
+        | TypedExprKind::NewArray { .. }
+        | TypedExprKind::SetComprehension { .. }
+        | TypedExprKind::Quantifier { .. }
+        | TypedExprKind::MemLoc { .. } => collect_tail_expr_refs(expr, out),
+        _ => {}
+    }
+}
+
+fn collect_tail_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
+    match &expr.kind {
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_refs(cond, out);
+            collect_expr_refs(then_branch, out);
+            collect_expr_refs(else_branch, out);
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            collect_expr_slice_refs(rhs, out);
+            collect_expr_refs(body, out);
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            collect_expr_refs(scrutinee, out);
+            for c in cases {
+                collect_pattern_refs(&c.pattern, out);
+                collect_expr_refs(&c.body, out);
+            }
+        }
+        TypedExprKind::Lambda { body, .. } => collect_expr_refs(body, out),
+        TypedExprKind::StmtExpr { stmt, expr } => {
+            collect_stmt_refs(stmt, out);
+            collect_expr_refs(expr, out);
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            collect_expr_slice_refs(dims, out);
+            if let Some(i) = init {
+                collect_expr_refs(i, out);
+            }
+        }
+        TypedExprKind::SetComprehension {
+            range,
+            term,
+            map_val,
+            ..
+        } => {
+            if let Some(r) = range {
+                collect_expr_refs(r, out);
+            }
+            if let Some(t) = term {
+                collect_expr_refs(t, out);
+            }
+            if let Some(m) = map_val {
+                collect_expr_refs(m, out);
+            }
+        }
+        TypedExprKind::Quantifier { range, body, .. } => {
+            if let Some(r) = range {
+                collect_expr_refs(r, out);
+            }
+            collect_expr_refs(body, out);
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                collect_expr_refs(r, out);
+            }
+            collect_expr_slice_refs(indices, out);
+        }
+        _ => {}
+    }
+}
