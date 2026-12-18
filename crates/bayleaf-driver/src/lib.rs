@@ -5165,4 +5165,225 @@ lemma CalcNonlinearMod(x: int, a1: int, base: int)
             "nonlinear mul/mod lowering via Mul/Mod helpers solves modular calc fast",
         );
     }
+
+    #[test]
+    fn wave2q_manual_triggers_synth_lemma_ih() {
+        assert_verify_ok(
+            &["--manual-triggers"],
+            r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+
+ghost function multiset_of<T>(xs: List<T>): multiset<T> {
+  match xs
+  case Nil => multiset{}
+  case Cons(a, ys) => multiset{a} + multiset_of(ys)
+}
+
+ghost function append<T>(xs: List<T>, ys: List<T>): List<T> {
+  match xs
+  case Nil => ys
+  case Cons(a, xs') => Cons(a, append(xs', ys))
+}
+
+function merge(xs: List<int>, ys: List<int>): List<int> {
+  match xs
+  case Nil => ys
+  case Cons(a, xs') =>
+    match ys
+    case Nil => xs
+    case Cons(b, ys') =>
+      if a <= b then Cons(a, merge(xs', ys)) else Cons(b, merge(xs, ys'))
+}
+
+ghost predicate sorted(xs: List<int>) {
+  match xs
+  case Nil => true
+  case Cons(a, ys) =>
+    (forall y :: y in multiset_of(ys) ==> a <= y) && sorted(ys)
+}
+
+ghost function filter(g: int, xs: List<int>): List<int> {
+  match xs
+  case Nil => Nil
+  case Cons(b, ys) => if g == b then Cons(b, filter(g, ys)) else filter(g, ys)
+}
+
+lemma append_Nil(xs: List<int>)
+  ensures append(xs, Nil) == xs
+{
+}
+
+lemma sorted_merge(xs: List<int>, ys: List<int>)
+  requires sorted(xs) && sorted(ys)
+  ensures sorted(merge(xs, ys))
+{
+}
+
+lemma filter_append_notBelow(g: int, b: int, xs: List<int>, ys: List<int>)
+  requires sorted(xs)
+  requires xs.Cons? ==> !(xs.head <= b)
+  ensures filter(g, Cons(b, append(xs, ys))) == filter(g, append(xs, Cons(b, ys)))
+{
+}
+
+lemma stable_merge(g: int, xs: List<int>, ys: List<int>)
+  requires sorted(xs)
+  ensures filter(g, merge(xs, ys)) == filter(g, append(xs, ys))
+{
+  match xs {
+    case Nil =>
+    case Cons(a, xs') =>
+      match ys {
+        case Nil =>
+          append_Nil(xs);
+        case Cons(b, ys') =>
+          if a <= b {
+          } else {
+            stable_merge(g, xs, ys');
+            filter_append_notBelow(g, b, xs, ys');
+          }
+      }
+  }
+}
+",
+            "manual-triggers synthesizes triggers for compiler IHs, MultiSet#Union membership, and empty-if branching lemmas",
+        );
+    }
+
+    #[test]
+    fn wave2q_explicit_decreases_expr_lemma_induction() {
+        assert_verify_ok(
+            &["--manual-triggers"],
+            r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+
+ghost function length<T>(xs: List<T>): nat {
+  match xs
+  case Nil => 0
+  case Cons(_, ys) => 1 + length(ys)
+}
+
+function reduce(xs: List<int>): int {
+  match xs
+  case Nil => 0
+  case Cons(h, t) => h + reduce(t)
+}
+
+function step(xs: List<int>): List<int>
+  requires xs.Cons? && xs.tail.Cons?
+  ensures length(step(xs)) < length(xs)
+  ensures step(xs).Cons?
+  ensures reduce(step(xs)) == reduce(xs)
+{
+  Cons(xs.head + xs.tail.head, xs.tail.tail)
+}
+
+function fold_steps(xs: List<int>): int
+  requires xs.Cons?
+  decreases length(xs)
+{
+  if xs.tail == Nil then xs.head else fold_steps(step(xs))
+}
+
+lemma fold_steps_sum(xs: List<int>)
+  requires xs.Cons?
+  ensures fold_steps(xs) == reduce(xs)
+  decreases length(xs)
+{
+  if xs.tail != Nil {
+    assert length(step(xs)) < length(xs);
+  }
+}
+",
+            "lemma with explicit decreases expr like decreases length(xs) synthesizes well-founded IH",
+        );
+    }
+
+    #[test]
+    fn wave2q_ordinal_limit_and_least_predicate_lemma() {
+        assert_verify_ok(
+            &["--manual-triggers"],
+            r"
+datatype com = Skip | Seq(com, com)
+
+least predicate reaches(c: com, s: int, t: int) {
+  match c
+  case Skip => s == t
+  case Seq(c0, c1) => exists m :: reaches(c0, s, m) && reaches(c1, m, t)
+}
+
+lemma LimitWitness(k: ORDINAL, c: com, s: int, t: int)
+  requires k.IsLimit && 0 < k && reaches#[k](c, s, t)
+  ensures exists m :: m < k && reaches#[m](c, s, t)
+{
+}
+
+lemma NotLimitOffsetPos(k: ORDINAL)
+  requires !k.IsLimit
+  ensures k.Offset > 0
+{
+}
+
+least lemma ReachesIdentity(c: com, s: int, t: int)
+  requires reaches(c, s, t)
+  ensures c == Skip ==> s == t
+{
+}
+
+lemma ReachesDetAux(k: ORDINAL, k': ORDINAL, c: com, s: int, t: int, t': int)
+  requires reaches#[k](c, s, t) && reaches#[k'](c, s, t')
+  ensures t == t'
+{
+}
+",
+            "ORD#IsLimit equivalence, limit-ordinal least predicate witness, least lemma IH, and ORDINAL auto-induction",
+        );
+    }
+
+    #[test]
+    fn wave2q_existential_map_semi_associativity() {
+        assert_verify_ok(
+            &["--manual-triggers"],
+            r"
+datatype com = Skip | Seq(com, com)
+type state = map<string, int>
+
+least predicate big_step(c: com, s: state, t: state) {
+  match c
+  case Skip => s == t
+  case Seq(c0, c1) => exists s' :: big_step(c0, s, s') && big_step(c1, s', t)
+}
+
+lemma SemiAssociativity(c0: com, c1: com, c2: com, s: state, t: state)
+  ensures big_step(Seq(Seq(c0, c1), c2), s, t) == big_step(Seq(c0, Seq(c1, c2)), s, t)
+{
+}
+",
+            "$IsMap existential quantifier binder guard enables E-matching for Seq semi-associativity over maps",
+        );
+    }
+
+    #[test]
+    fn wave2q_map_comprehension_quantifier_guard() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost function M1(f: map<int, bool>, i: int): bool
+
+ghost function M2(f: map<int, bool>, i: int): bool
+{
+  M1(map j | j in f :: f[j], i)
+}
+
+lemma L(f: map<int, bool>, i: int)
+  requires i in f
+  requires M2(f, i)
+  requires forall j: int, f: map<int, bool> :: M1(f, j) == (j in f && f[j])
+{
+  assert f[i];
+}
+",
+            "map comprehension establishes $IsMap closure so quantified map axioms still instantiate",
+        );
+    }
 }

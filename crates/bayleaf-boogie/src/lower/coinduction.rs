@@ -454,7 +454,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     let is_greatest = f.kind == FunctionKind::GreatestPredicate;
     let is_twostate = is_twostate_fn(f);
     let prefix_name = format!("{}#", f.boogie_name);
-    let mut uses = vec![f.boogie_name.clone(), prefix_name.clone()];
+    let mut uses = vec![f.boogie_name.clone(), prefix_name.clone(), "ORD".to_owned()];
     if uses_heap {
         uses.push("Heap".to_owned());
     }
@@ -558,7 +558,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             &mut ctx.def_rec_scc,
             f.is_recursive.then_some((f.scc_id, f.id)),
         );
-        let raw_body = lower_expr(ctx, body, env, Some(ly_var));
+        let raw_body = lower_expr(ctx, body, env, Some(ly_var.clone()));
         let step_body = ctx.coerce_to_expected_sort(raw_body, &body.ty, &f.return_ty);
         ctx.def_rec_scc = prev_def_rec;
         ctx.prefix_pred_ctx = prev_prefix_ctx;
@@ -568,11 +568,52 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
         } else {
             BoogieExpr::BoolLit(true)
         };
+        let k_pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), k_var.clone());
+        let k_is_lim = BoogieExpr::app("ORD#IsLimit", vec![k_var.clone()]);
         let guard = BoogieExpr::and(
             BoogieExpr::and(
-                reveal_guard,
-                BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), k_var.clone()),
+                reveal_guard.clone(),
+                BoogieExpr::and(k_pos.clone(), BoogieExpr::not(k_is_lim.clone())),
             ),
+            can_call_app.clone(),
+        );
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                params.clone(),
+                vec![vec![p_step.clone()]],
+                None,
+                BoogieExpr::implies(
+                    guard,
+                    BoogieExpr::bin(BBinOp::Equiv, p_step.clone(), step_body),
+                ),
+            ),
+            uses: uses.clone(),
+        });
+
+        let m_var = BoogieExpr::var("$m");
+        let p_m = p_prefix_call(ly_var, m_var.clone());
+        let m_bounds = BoogieExpr::and(
+            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), m_var.clone()),
+            BoogieExpr::bin(BBinOp::Lt, m_var, k_var.clone()),
+        );
+        let limit_rhs = if is_greatest {
+            BoogieExpr::forall(
+                vec![("$m".to_owned(), BoogieSort::Int)],
+                vec![vec![p_m.clone()]],
+                None,
+                BoogieExpr::implies(m_bounds, p_m),
+            )
+        } else {
+            BoogieExpr::Quant {
+                is_forall: false,
+                vars: vec![("$m".to_owned(), BoogieSort::Int)],
+                triggers: vec![vec![p_m.clone()]],
+                weight: None,
+                body: Box::new(BoogieExpr::and(m_bounds, p_m)),
+            }
+        };
+        let limit_guard = BoogieExpr::and(
+            BoogieExpr::and(reveal_guard, BoogieExpr::and(k_pos, k_is_lim)),
             can_call_app,
         );
         ctx.decls.push(BoogieDecl::Axiom {
@@ -580,7 +621,10 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
                 params.clone(),
                 vec![vec![p_step.clone()]],
                 None,
-                BoogieExpr::implies(guard, BoogieExpr::bin(BBinOp::Equiv, p_step, step_body)),
+                BoogieExpr::implies(
+                    limit_guard,
+                    BoogieExpr::bin(BBinOp::Equiv, p_step, limit_rhs),
+                ),
             ),
             uses: uses.clone(),
         });
@@ -1023,6 +1067,9 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
         if let Some(tc) = ctx.type_constraint(&qv, &tp.ty) {
             type_guards.push(tc);
         }
+        if let Some(ag) = ctx.assumption_only_type_guard(&qv, &tp.ty) {
+            type_guards.push(ag);
+        }
         if uses_heap && let Some(ac) = ctx.alloc_constraint(&qv, &tp.ty, &ctx.cur_heap) {
             type_guards.push(ac);
         }
@@ -1036,6 +1083,9 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
         let qv = BoogieExpr::var(&qn);
         if let Some(tc) = ctx.type_constraint(&qv, &p.ty) {
             type_guards.push(tc);
+        }
+        if let Some(ag) = ctx.assumption_only_type_guard(&qv, &p.ty) {
+            type_guards.push(ag);
         }
         if uses_heap && let Some(ac) = ctx.alloc_constraint(&qv, &p.ty, &ctx.cur_heap) {
             type_guards.push(ac);
@@ -1053,6 +1103,9 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
         ctx.cur_this = Some(qt);
     }
 
+    let mut primary_qvars = qvars.clone();
+    let mut primary_bound = bound_names.clone();
+    let mut primary_triggers = None;
     let ih_formula = if is_greatest {
         let req_terms: Vec<BoogieExpr> = m
             .requires
@@ -1079,11 +1132,27 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
             .unwrap_or(BoogieExpr::BoolLit(true));
         BoogieExpr::implies(lhs, rhs)
     } else {
+        let coind_k_id = LocalId(9_650_000 + m.id.0);
+        let coind_k_name = "$coind_k".to_owned();
+        let coind_k_var = BoogieExpr::var(&coind_k_name);
+        let coind_k_typed = TypedExpr {
+            kind: TypedExprKind::Local(coind_k_id, coind_k_name.clone()),
+            ty: k_ref.ty.clone(),
+            span: m.span,
+        };
+        primary_qvars.insert(0, (coind_k_name.clone(), BoogieSort::Int));
+        primary_bound.insert(coind_k_name);
+        ih_env.insert(coind_k_id, coind_k_var.clone());
+        let outer_k = lower_expr(ctx, k_ref, base_env, Some(ls_lz.clone()));
+        let k_guard = BoogieExpr::and(
+            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), coind_k_var.clone()),
+            BoogieExpr::bin(BBinOp::Lt, coind_k_var, outer_k),
+        );
         let req_terms: Vec<BoogieExpr> = m
             .requires
             .iter()
             .map(|r| {
-                let rw = rewrite_least_focal(ctx, &r.expr, &k_minus_1);
+                let rw = rewrite_least_focal(ctx, &r.expr, &coind_k_typed);
                 lower_expr(ctx, &rw, &ih_env, Some(ls_lz.clone()))
             })
             .collect();
@@ -1093,6 +1162,7 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
             .map(|e| lower_expr(ctx, &e.expr, &ih_env, Some(ls_lz.clone())))
             .collect();
         let mut ant = type_guards.clone();
+        ant.push(k_guard);
         ant.extend(req_terms);
         let lhs = ant
             .into_iter()
@@ -1102,15 +1172,22 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
             .into_iter()
             .reduce(BoogieExpr::and)
             .unwrap_or(BoogieExpr::BoolLit(true));
-        BoogieExpr::implies(lhs, rhs)
+        let formula = BoogieExpr::implies(lhs.clone(), rhs);
+        let mut tr = synthesize_boogie_triggers(&lhs, &primary_bound);
+        if tr.is_empty() {
+            tr = synthesize_boogie_triggers(&formula, &primary_bound);
+        }
+        primary_triggers = Some(tr);
+        formula
     };
 
-    if qvars.is_empty() {
+    if primary_qvars.is_empty() {
         out.push(crate::ast::BoogieCmd::Assume(ih_formula));
     } else {
-        let triggers = synthesize_boogie_triggers(&ih_formula, &bound_names);
+        let triggers = primary_triggers
+            .unwrap_or_else(|| synthesize_boogie_triggers(&ih_formula, &primary_bound));
         out.push(crate::ast::BoogieCmd::Assume(BoogieExpr::forall(
-            qvars.clone(),
+            primary_qvars,
             triggers,
             None,
             ih_formula,
@@ -1237,7 +1314,8 @@ fn is_trigger_wrapper(name: &str) -> bool {
         || name == "$LS"
         || name == "$LZ"
         || name == "AsFuelBottom"
-        || name.starts_with("$Is_")
+        || name.starts_with("$Is")
+        || name == "ORD#IsNat"
         || name.starts_with("$Alloc#")
         || name == "$IsGoodHeap"
         || name == "read"

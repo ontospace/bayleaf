@@ -105,7 +105,7 @@ fn mark_symbol_tags(sym: &str, syms: &mut HashSet<String>, tags: &mut HashSet<St
         tags.insert("Set".to_owned());
     } else if sym.starts_with("MultiSet#") {
         tags.insert("MultiSet".to_owned());
-    } else if sym.starts_with("Map#") {
+    } else if sym.starts_with("Map#") || sym == "$IsMap" || sym == "Box_Map" || sym == "Unbox_Map" {
         tags.insert("Map".to_owned());
     } else if sym.starts_with("char#") {
         tags.insert("char".to_owned());

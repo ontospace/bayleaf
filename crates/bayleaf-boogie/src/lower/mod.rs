@@ -71,6 +71,7 @@ pub struct LowerCtx<'a> {
     pub auto_init_type_params: HashSet<u32>,
     pub auto_init_opaques: HashSet<DefId>,
     pub induction_mode: Option<u8>,
+    pub has_extreme_predicates: bool,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -83,6 +84,33 @@ pub(super) fn const_boogie_name(c: &bayleaf_resolve::hir::ConstHir) -> String {
     }
 }
 
+fn collect_type_param_flags(
+    prog: &bayleaf_resolve::ResolvedProgram,
+) -> (HashSet<u32>, HashSet<u32>) {
+    let mut no_ref = HashSet::new();
+    let mut auto_init = HashSet::new();
+    for tp in prog
+        .datatypes
+        .iter()
+        .flat_map(|d| &d.type_params)
+        .chain(prog.subsets.iter().flat_map(|s| &s.type_params))
+        .chain(prog.newtypes.iter().flat_map(|n| &n.type_params))
+        .chain(prog.opaques.iter().flat_map(|o| &o.type_params))
+        .chain(prog.classes.iter().flat_map(|c| &c.type_params))
+        .chain(prog.traits.iter().flat_map(|t| &t.type_params))
+        .chain(prog.functions.iter().flat_map(|f| &f.type_params))
+        .chain(prog.methods.iter().flat_map(|m| &m.type_params))
+    {
+        if tp.is_no_ref {
+            no_ref.insert(tp.id);
+        }
+        if tp.is_auto_init {
+            auto_init.insert(tp.id);
+        }
+    }
+    (no_ref, auto_init)
+}
+
 impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
@@ -93,28 +121,7 @@ impl<'a> LowerCtx<'a> {
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
-        let mut no_ref_type_params = HashSet::new();
-        let mut auto_init_type_params = HashSet::new();
-        for tp in prog
-            .program
-            .datatypes
-            .iter()
-            .flat_map(|d| &d.type_params)
-            .chain(prog.program.subsets.iter().flat_map(|s| &s.type_params))
-            .chain(prog.program.newtypes.iter().flat_map(|n| &n.type_params))
-            .chain(prog.program.opaques.iter().flat_map(|o| &o.type_params))
-            .chain(prog.program.classes.iter().flat_map(|c| &c.type_params))
-            .chain(prog.program.traits.iter().flat_map(|t| &t.type_params))
-            .chain(prog.program.functions.iter().flat_map(|f| &f.type_params))
-            .chain(prog.program.methods.iter().flat_map(|m| &m.type_params))
-        {
-            if tp.is_no_ref {
-                no_ref_type_params.insert(tp.id);
-            }
-            if tp.is_auto_init {
-                auto_init_type_params.insert(tp.id);
-            }
-        }
+        let (no_ref_type_params, auto_init_type_params) = collect_type_param_flags(&prog.program);
         let no_ref_opaques = prog
             .program
             .opaques
@@ -129,6 +136,14 @@ impl<'a> LowerCtx<'a> {
             .filter(|o| o.is_auto_init)
             .map(|o| o.id)
             .collect();
+
+        let has_extreme_predicates = prog.program.functions.iter().any(|f| {
+            matches!(
+                f.kind,
+                bayleaf_syntax::FunctionKind::GreatestPredicate
+                    | bayleaf_syntax::FunctionKind::LeastPredicate
+            )
+        });
 
         Self {
             prog,
@@ -179,6 +194,7 @@ impl<'a> LowerCtx<'a> {
             auto_init_type_params,
             auto_init_opaques,
             induction_mode: opts.induction_mode,
+            has_extreme_predicates,
             next_assert_id: 0,
             next_tmp_id: 0,
         }
@@ -667,6 +683,31 @@ impl<'a> LowerCtx<'a> {
             self.unbox_expr(expr, expected_ty)
         } else {
             expr
+        }
+    }
+
+    #[must_use]
+    pub fn quant_binder_type_guard(expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        match ty {
+            Ty::Map(_, _) | Ty::IMap(_, _) => Some(BoogieExpr::app("$IsMap", vec![expr.clone()])),
+            Ty::Subset { base, .. } | Ty::Ghost(base) => Self::quant_binder_type_guard(expr, base),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn assumption_only_type_guard(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        if let Some(guard) = Self::quant_binder_type_guard(expr, ty) {
+            return Some(guard);
+        }
+        match ty {
+            Ty::Nat if self.has_extreme_predicates => {
+                Some(BoogieExpr::app("ORD#IsNat", vec![expr.clone()]))
+            }
+            Ty::Subset { base, .. } | Ty::Ghost(base) => {
+                self.assumption_only_type_guard(expr, base)
+            }
+            _ => None,
         }
     }
 

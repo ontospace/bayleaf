@@ -621,7 +621,8 @@ fn finalize_quantifier_triggers(
     flags: QuantTriggerFlags,
     span: Span,
 ) {
-    if ctx.manual_triggers || !triggers.is_empty() || binders.is_empty() {
+    let is_synth_induction = binders.iter().any(|b| b.id.0 >= 2_000_000);
+    if (ctx.manual_triggers && !is_synth_induction) || !triggers.is_empty() || binders.is_empty() {
         return;
     }
     let mut bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
@@ -698,7 +699,8 @@ fn rewrite_matching_loop_arith(
                         let ty = match &arith.ty {
                             Ty::Real => Ty::Real,
                             Ty::BitVec(w) => Ty::BitVec(*w),
-                            _ => Ty::Int,
+                            Ty::Int | Ty::Nat | Ty::Ordinal => Ty::Int,
+                            _ => arith.ty.clone(),
                         };
                         binders.push(VarDeclHir {
                             id,
@@ -876,14 +878,22 @@ fn args_cause_loop(
     has_expanded_bare
 }
 
-fn is_arith_root(expr: &TypedExpr) -> bool {
+fn is_numeric_arith_ty(ty: &Ty) -> bool {
     matches!(
-        &expr.kind,
-        TypedExprKind::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
-            ..
-        } | TypedExprKind::Unary { op: UnOp::Neg, .. }
+        ty.unwrap_newtype_and_subset_base(),
+        Ty::Int | Ty::Nat | Ty::Real | Ty::Ordinal | Ty::BitVec(_)
     )
+}
+
+fn is_arith_root(expr: &TypedExpr) -> bool {
+    is_numeric_arith_ty(&expr.ty)
+        && matches!(
+            &expr.kind,
+            TypedExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                ..
+            } | TypedExprKind::Unary { op: UnOp::Neg, .. }
+        )
 }
 
 fn collect_arith_roots(expr: &TypedExpr, bound: &HashSet<LocalId>, out: &mut Vec<TypedExpr>) {
@@ -1928,7 +1938,7 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
             left,
             right,
-        } => {
+        } if is_numeric_arith_ty(&expr.ty) => {
             let mut vars = HashSet::new();
             collect_free_locals(left, bound, &mut vars);
             collect_free_locals(right, bound, &mut vars);

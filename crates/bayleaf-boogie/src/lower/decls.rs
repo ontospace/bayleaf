@@ -2476,7 +2476,14 @@ fn emit_datatype_exhaustiveness_axioms(
                 format!("{}.{}", dt.boogie_name, field.name),
                 vec![dvar.clone()],
             );
-            if let Some(fc) = ctx.type_constraint(&f_expr, &field.ty) {
+            let fc = [
+                ctx.type_constraint(&f_expr, &field.ty),
+                LowerCtx::quant_binder_type_guard(&f_expr, &field.ty),
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(BoogieExpr::and);
+            if let Some(fc) = fc {
                 ctx.decls.push(BoogieDecl::Axiom {
                     expr: BoogieExpr::forall(
                         vec![("d".to_owned(), BoogieSort::Datatype)],
@@ -3384,6 +3391,62 @@ fn const_owner_ty(ctx: &LowerCtx<'_>, owner: DefId) -> Option<Ty> {
         })
 }
 
+fn emit_const_wellformedness(
+    ctx: &mut LowerCtx<'_>,
+    c: &bayleaf_resolve::ConstHir,
+    init: &TypedExpr,
+    rhs: &BoogieExpr,
+    owner_ty: Option<&Ty>,
+    env: &HashMap<bayleaf_resolve::LocalId, BoogieExpr>,
+) {
+    let const_uses_heap = expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods);
+    ctx.heap_in_scope = const_uses_heap;
+    let mut wf_params = Vec::new();
+    let mut cmds = Vec::new();
+    if const_uses_heap {
+        wf_params.push(("$Heap".to_owned(), BoogieSort::Heap));
+        cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+            "$IsGoodHeap",
+            vec![BoogieExpr::var("$Heap")],
+        )));
+    }
+    if let Some(oty) = owner_ty {
+        let this_sort = ctx.sort_of_ty(oty);
+        wf_params.push(("this".to_owned(), this_sort));
+        if let Some(tc) = ctx.type_constraint(&BoogieExpr::var("this"), oty) {
+            cmds.push(BoogieCmd::Assume(tc));
+        }
+    }
+    let mut wf_guards = Vec::new();
+    wf_expr(ctx, init, env, None, &mut wf_guards);
+    emit_wf_cmds(ctx, wf_guards, &mut cmds);
+    if let Some(tc) = ctx.type_constraint(rhs, &c.ty) {
+        let meta = ctx.alloc_assert(
+            init.span,
+            None,
+            format!("constant initializer must satisfy type '{}'", c.ty),
+            "well-formedness",
+        );
+        cmds.push(BoogieCmd::Assert(meta, tc));
+    }
+    if cmds.iter().any(super::stmt::cmd_has_assert) {
+        ctx.procs.push(BoogieProc {
+            name: format!("CheckWellformed$${}", c.boogie_name),
+            verbose_name: format!("{} (well-formedness)", c.name),
+            member_name: c.name.clone(),
+            kind: "well-formedness",
+            file_id: c.file_id,
+            is_included: c.is_included,
+            resource_limit: None,
+            time_limit: None,
+            span: c.span,
+            params: wf_params,
+            locals: Vec::new(),
+            body: cmds,
+        });
+    }
+}
+
 fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let consts = ctx.prog.program.consts.clone();
     for c in consts {
@@ -3417,11 +3480,19 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             && c.enclosing_type.is_some_and(|eid| {
                 ctx.classes_by_id.contains_key(&eid) || ctx.traits_by_id.contains_key(&eid)
             });
-        if !is_ref_instance_const && let Some(tc) = ctx.type_constraint(&c_var, &c.ty) {
-            ctx.decls.push(BoogieDecl::Axiom {
-                expr: tc,
-                uses: uses.clone(),
-            });
+        if !is_ref_instance_const {
+            for expr in [
+                ctx.type_constraint(&c_var, &c.ty),
+                LowerCtx::quant_binder_type_guard(&c_var, &c.ty),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                ctx.decls.push(BoogieDecl::Axiom {
+                    expr,
+                    uses: uses.clone(),
+                });
+            }
         }
         if let Some(init) = &c.init {
             let env = HashMap::new();
@@ -3434,52 +3505,7 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 ctx.decls.push(BoogieDecl::Axiom { expr: eq, uses });
             }
             if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
-                let const_uses_heap = expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods);
-                ctx.heap_in_scope = const_uses_heap;
-                let mut wf_params = Vec::new();
-                let mut cmds = Vec::new();
-                if const_uses_heap {
-                    wf_params.push(("$Heap".to_owned(), BoogieSort::Heap));
-                    cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-                        "$IsGoodHeap",
-                        vec![BoogieExpr::var("$Heap")],
-                    )));
-                }
-                if let Some(ref oty) = owner_ty {
-                    let this_sort = ctx.sort_of_ty(oty);
-                    wf_params.push(("this".to_owned(), this_sort));
-                    if let Some(tc) = ctx.type_constraint(&BoogieExpr::var("this"), oty) {
-                        cmds.push(BoogieCmd::Assume(tc));
-                    }
-                }
-                let mut wf_guards = Vec::new();
-                wf_expr(ctx, init, &env, None, &mut wf_guards);
-                emit_wf_cmds(ctx, wf_guards, &mut cmds);
-                if let Some(tc) = ctx.type_constraint(&rhs, &c.ty) {
-                    let meta = ctx.alloc_assert(
-                        init.span,
-                        None,
-                        format!("constant initializer must satisfy type '{}'", c.ty),
-                        "well-formedness",
-                    );
-                    cmds.push(BoogieCmd::Assert(meta, tc));
-                }
-                if cmds.iter().any(super::stmt::cmd_has_assert) {
-                    ctx.procs.push(BoogieProc {
-                        name: format!("CheckWellformed$${}", c.boogie_name),
-                        verbose_name: format!("{} (well-formedness)", c.name),
-                        member_name: c.name,
-                        kind: "well-formedness",
-                        file_id: c.file_id,
-                        is_included: c.is_included,
-                        resource_limit: None,
-                        time_limit: None,
-                        span: c.span,
-                        params: wf_params,
-                        locals: Vec::new(),
-                        body: cmds,
-                    });
-                }
+                emit_const_wellformedness(ctx, &c, init, &rhs, owner_ty.as_ref(), &env);
             }
         }
         ctx.cur_this = prev_this;
@@ -4320,6 +4346,13 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         let mut conseq = ctx
             .type_constraint(&f_conseq_call, &f.return_ty)
             .unwrap_or(BoogieExpr::BoolLit(true));
+        if let Some(ag) = LowerCtx::quant_binder_type_guard(&f_conseq_call, &f.return_ty) {
+            conseq = if matches!(conseq, BoogieExpr::BoolLit(true)) {
+                ag
+            } else {
+                BoogieExpr::and(conseq, ag)
+            };
+        }
         let rec_fuel = f.is_recursive.then(|| ly_var.clone());
         ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
         for ens in &f.ensures {

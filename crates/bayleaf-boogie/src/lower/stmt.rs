@@ -222,6 +222,9 @@ fn assume_var_constraints(
     if let Some(tc) = ctx.type_constraint(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(tc));
     }
+    if let Some(ag) = ctx.assumption_only_type_guard(var_expr, ty) {
+        cmds.push(BoogieCmd::Assume(ag));
+    }
     if let Some(rt) = ctx.box_roundtrip_assumption(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(rt));
     }
@@ -2353,6 +2356,10 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             BoogieExpr::int(0),
             BoogieExpr::var(&kv),
         )));
+        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+            "ORD#IsNat",
+            vec![BoogieExpr::var(&kv)],
+        )));
         let k_ref = TypedExpr {
             kind: TypedExprKind::Local(k_id, "_k".to_owned()),
             ty: Ty::Nat,
@@ -2869,7 +2876,7 @@ fn lower_rhs_with_alloc(
                 let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
                 let prev_focal_preds = pb.ctx.focal_body_preds.take();
                 for req in &callee.requires {
-                    let cond = lower_expr(pb.ctx, &req.expr, &c_env, fuel.clone());
+                    let cond = lower_assert_expr(pb.ctx, &req.expr, &c_env, Some(default_fuel()));
                     let meta = pb.ctx.alloc_assert(
                         rhs_expr.span,
                         Some(req.span),
@@ -4377,7 +4384,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 } else {
                     req.expr.clone()
                 };
-                let cond = lower_expr(pb.ctx, &eff_req, &c_env, fuel.clone());
+                let cond = lower_assert_expr(pb.ctx, &eff_req, &c_env, Some(default_fuel()));
                 let meta = pb.ctx.alloc_assert(
                     sp,
                     Some(req.span),

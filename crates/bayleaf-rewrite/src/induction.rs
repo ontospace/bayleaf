@@ -48,9 +48,10 @@ pub fn inject_lemma_induction(
         let body_empty = m.body.as_ref().is_some_and(Vec::is_empty);
         if !body_empty
             && m.induction_vars.is_empty()
-            && m.body
-                .as_ref()
-                .is_some_and(|b| stmts_call_self_or_scc(b, m.id, m.scc_id, &method_scc))
+            && m.body.as_ref().is_some_and(|b| {
+                stmts_call_self_or_scc(b, m.id, m.scc_id, &method_scc)
+                    && !stmts_has_empty_if_branch(b)
+            })
         {
             continue;
         }
@@ -625,6 +626,7 @@ enum InductionMetric {
     Standard,
     NegatedInt,
     UpperMinusInt(TypedExpr),
+    Expr(TypedExpr),
 }
 
 fn select_induction_param_and_lt(
@@ -668,6 +670,22 @@ fn select_induction_param_and_lt(
                         p.id == *pid && matches!(p.ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
                     })?;
                     return Some((idx, InductionMetric::UpperMinusInt((**left).clone())));
+                }
+                return None;
+            }
+            _ if is_inductive_ty(&de.ty) => {
+                let mut de_locals = HashSet::new();
+                collect_all_locals(de, &mut de_locals);
+                let mut matched = m
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| de_locals.contains(&p.id))
+                    .map(|(i, _)| i);
+                if let Some(idx) = matched.next()
+                    && matched.next().is_none()
+                {
+                    return Some((idx, InductionMetric::Expr(de.clone())));
                 }
                 return None;
             }
@@ -836,6 +854,26 @@ fn build_lex_decreases_lt(
     disj
 }
 
+fn build_metric_decreases_lt(
+    metric: &InductionMetric,
+    prime_ref: &TypedExpr,
+    orig_ref: &TypedExpr,
+    param: &VarDeclHir,
+    sub_map: &HashMap<LocalId, TypedExpr>,
+) -> Option<TypedExpr> {
+    match metric {
+        InductionMetric::Standard => build_decreases_lt(prime_ref, orig_ref, &param.ty),
+        InductionMetric::NegatedInt => Some(build_neg_decreases_lt(prime_ref, orig_ref)),
+        InductionMetric::UpperMinusInt(upper) => {
+            Some(build_upper_sub_decreases_lt(upper, prime_ref, orig_ref))
+        }
+        InductionMetric::Expr(de) => {
+            let prime_de = subst_locals_with_this(de, sub_map, None);
+            build_decreases_lt(&prime_de, de, &de.ty)
+        }
+    }
+}
+
 fn build_multi_param_induction_assumption(
     m: &MethodHir,
     param: &VarDeclHir,
@@ -887,13 +925,7 @@ fn build_multi_param_induction_assumption(
     } else {
         None
     }
-    .or_else(|| match metric {
-        InductionMetric::Standard => build_decreases_lt(&prime_ref, &orig_ref, &param.ty),
-        InductionMetric::NegatedInt => Some(build_neg_decreases_lt(&prime_ref, &orig_ref)),
-        InductionMetric::UpperMinusInt(upper) => {
-            Some(build_upper_sub_decreases_lt(upper, &prime_ref, &orig_ref))
-        }
-    })?;
+    .or_else(|| build_metric_decreases_lt(metric, &prime_ref, &orig_ref, param, &sub_map))?;
     let mut conj = dec_lt;
     for req in &m.requires {
         let inst_req = subst_locals_with_this(&req.expr, &sub_map, None);
@@ -1046,16 +1078,24 @@ fn lex_induction_indices(
     prefix_k_locals: &HashSet<LocalId>,
     rec_arg_locals: &HashSet<LocalId>,
 ) -> Vec<usize> {
-    if m.has_explicit_decreases || !m.induction_vars.is_empty() || !prefix_k_locals.is_empty() {
+    if m.has_explicit_decreases || !m.induction_vars.is_empty() {
         return Vec::new();
     }
-    m.params
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            (is_inductive_ty(&p.ty) && rec_arg_locals.contains(&p.id)).then_some(i)
-        })
-        .collect()
+    let mut indices = Vec::new();
+    for (i, p) in m.params.iter().enumerate() {
+        if is_inductive_ty(&p.ty) && prefix_k_locals.contains(&p.id) {
+            indices.push(i);
+        }
+    }
+    for (i, p) in m.params.iter().enumerate() {
+        if is_inductive_ty(&p.ty) && rec_arg_locals.contains(&p.id) && !indices.contains(&i) {
+            indices.push(i);
+        }
+    }
+    if !prefix_k_locals.is_empty() && indices.len() > 3 {
+        indices.truncate(3);
+    }
+    indices
 }
 
 fn build_induction_assumption(
@@ -1099,13 +1139,8 @@ fn build_induction_assumption(
         span: sp,
     };
 
-    let dec_lt = match &metric {
-        InductionMetric::Standard => build_decreases_lt(&prime_ref, &orig_ref, &param.ty)?,
-        InductionMetric::NegatedInt => build_neg_decreases_lt(&prime_ref, &orig_ref),
-        InductionMetric::UpperMinusInt(upper) => {
-            build_upper_sub_decreases_lt(upper, &prime_ref, &orig_ref)
-        }
-    };
+    let sub_map = HashMap::from([(param.id, prime_ref.clone())]);
+    let dec_lt = build_metric_decreases_lt(&metric, &prime_ref, &orig_ref, param, &sub_map)?;
 
     let mut conj = dec_lt;
     for req in &m.requires {
@@ -1311,6 +1346,44 @@ fn stmts_call_self_or_scc(
     })
 }
 
+fn stmts_has_empty_if_branch(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch.is_empty()
+                || matches!(
+                    else_branch.as_deref().map(|e| &e.kind),
+                    Some(TypedStmtKind::Block(b)) if b.is_empty()
+                )
+                || stmts_has_empty_if_branch(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| stmts_has_empty_if_branch(std::slice::from_ref(e)))
+        }
+        TypedStmtKind::Block(inner) | TypedStmtKind::Opaque { body: inner, .. } => {
+            stmts_has_empty_if_branch(inner)
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => {
+            stmts_has_empty_if_branch(std::slice::from_ref(inner))
+        }
+        TypedStmtKind::IfCase { cases } => {
+            cases.iter().any(|(_, b, _)| stmts_has_empty_if_branch(b))
+        }
+        TypedStmtKind::While { body, .. }
+        | TypedStmtKind::For { body, .. }
+        | TypedStmtKind::Forall { body, .. } => {
+            body.as_deref().is_some_and(stmts_has_empty_if_branch)
+        }
+        TypedStmtKind::Match { cases, .. } => {
+            cases.iter().any(|c| stmts_has_empty_if_branch(&c.body))
+        }
+        _ => false,
+    })
+}
+
 fn mentions_local(expr: &TypedExpr, target: LocalId) -> bool {
     let mut locals = HashSet::new();
     collect_all_locals(expr, &mut locals);
@@ -1320,7 +1393,7 @@ fn mentions_local(expr: &TypedExpr, target: LocalId) -> bool {
 fn is_inductive_ty(ty: &Ty) -> bool {
     matches!(
         ty.unwrap_subset_base(),
-        Ty::Nat | Ty::Int | Ty::Seq(_) | Ty::Datatype { .. }
+        Ty::Nat | Ty::Int | Ty::Ordinal | Ty::Seq(_) | Ty::Datatype { .. }
     )
 }
 
@@ -1332,7 +1405,7 @@ fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Optio
         span: sp,
     };
     match ty.unwrap_subset_base() {
-        Ty::Nat | Ty::Int => {
+        Ty::Nat | Ty::Int | Ty::Ordinal => {
             let non_neg = TypedExpr {
                 kind: TypedExprKind::Binary {
                     op: BinOp::Le,

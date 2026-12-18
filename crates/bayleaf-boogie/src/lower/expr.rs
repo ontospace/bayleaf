@@ -906,6 +906,9 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 if let Some(tc) = ctx.type_constraint(&bv, &b.ty) {
                     binder_constraints.push(tc);
                 }
+                if let Some(ag) = LowerCtx::quant_binder_type_guard(&bv, &b.ty) {
+                    binder_constraints.push(ag);
+                }
                 if ctx.heap_in_scope
                     && let Some(ac) = ctx.binder_alloc_constraint(&bv, &b.ty, &ctx.cur_heap)
                 {
@@ -1153,7 +1156,8 @@ pub(crate) fn lower_assert_expr<S: BuildHasher + Clone>(
             vec![BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])],
         )
     });
-    lower_assert_expr_inner(ctx, expr, env, &assert_fuel, true)
+    let mut inlined = Vec::new();
+    lower_assert_expr_inner(ctx, expr, env, &assert_fuel, Some(&mut inlined))
 }
 
 fn expr_contains_quantifier(expr: &TypedExpr) -> bool {
@@ -1181,7 +1185,6 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
     triggers: &[Vec<TypedExpr>],
     env: &HashMap<LocalId, BoogieExpr, S>,
     assert_fuel: &BoogieExpr,
-    allow_pred_inline: bool,
 ) -> BoogieExpr {
     let mut q_env = env.clone();
     let mut qvars = Vec::with_capacity(binders.len());
@@ -1193,6 +1196,9 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
         if let Some(tc) = ctx.type_constraint(&bv, &b.ty) {
             binder_constraints.push(tc);
         }
+        if let Some(ag) = LowerCtx::quant_binder_type_guard(&bv, &b.ty) {
+            binder_constraints.push(ag);
+        }
         if ctx.heap_in_scope
             && let Some(ac) = ctx.binder_alloc_constraint(&bv, &b.ty, &ctx.cur_heap)
         {
@@ -1201,7 +1207,7 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
         q_env.insert(b.id, bv);
         qvars.push((bname, bsort));
     }
-    let mut full_body = lower_assert_expr_inner(ctx, body, &q_env, assert_fuel, allow_pred_inline);
+    let mut full_body = lower_assert_expr_inner(ctx, body, &q_env, assert_fuel, None);
     if let Some(r) = range {
         let range_fuel = if ctx.def_rec_scc.is_none() {
             Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
@@ -1284,7 +1290,7 @@ fn lower_assert_let<S: BuildHasher + Clone>(
     body: &TypedExpr,
     env: &HashMap<LocalId, BoogieExpr, S>,
     assert_fuel: &BoogieExpr,
-    allow_pred_inline: bool,
+    inlined: Option<&mut Vec<DefId>>,
 ) -> BoogieExpr {
     if vars.len() >= 2
         && rhs.len() == 1
@@ -1306,7 +1312,7 @@ fn lower_assert_let<S: BuildHasher + Clone>(
             elem_binds.push((vname.clone(), unboxed));
             inner_env.insert(v.id, BoogieExpr::var(vname));
         }
-        let lbody = lower_assert_expr_inner(ctx, body, &inner_env, assert_fuel, allow_pred_inline);
+        let lbody = lower_assert_expr_inner(ctx, body, &inner_env, assert_fuel, inlined);
         return BoogieExpr::Let(
             vec![(tup_name, lr)],
             Box::new(BoogieExpr::Let(elem_binds, Box::new(lbody))),
@@ -1323,7 +1329,7 @@ fn lower_assert_let<S: BuildHasher + Clone>(
         }
         inner_env.insert(v.id, BoogieExpr::var(vname));
     }
-    let lbody = lower_assert_expr_inner(ctx, body, &inner_env, assert_fuel, allow_pred_inline);
+    let lbody = lower_assert_expr_inner(ctx, body, &inner_env, assert_fuel, inlined);
     if binds.is_empty() {
         lbody
     } else {
@@ -1336,7 +1342,7 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     expr: &TypedExpr,
     env: &HashMap<LocalId, BoogieExpr, S>,
     assert_fuel: &BoogieExpr,
-    allow_pred_inline: bool,
+    mut inlined: Option<&mut Vec<DefId>>,
 ) -> BoogieExpr {
     match &expr.kind {
         TypedExprKind::Binary {
@@ -1344,8 +1350,8 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             left,
             right,
         } => {
-            let l = lower_assert_expr_inner(ctx, left, env, assert_fuel, allow_pred_inline);
-            let r = lower_assert_expr_inner(ctx, right, env, assert_fuel, allow_pred_inline);
+            let l = lower_assert_expr_inner(ctx, left, env, assert_fuel, inlined.as_deref_mut());
+            let r = lower_assert_expr_inner(ctx, right, env, assert_fuel, inlined);
             BoogieExpr::and(l, r)
         }
         TypedExprKind::Binary {
@@ -1354,7 +1360,7 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             right,
         } => {
             let l = lower_expr(ctx, left, env, Some(assert_fuel.clone()));
-            let r = lower_assert_expr_inner(ctx, right, env, assert_fuel, allow_pred_inline);
+            let r = lower_assert_expr_inner(ctx, right, env, assert_fuel, inlined);
             BoogieExpr::implies(l, r)
         }
         TypedExprKind::Binary {
@@ -1363,8 +1369,19 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             right,
         } => {
             let r = lower_expr(ctx, right, env, Some(assert_fuel.clone()));
-            let l = lower_assert_expr_inner(ctx, left, env, assert_fuel, allow_pred_inline);
+            let l = lower_assert_expr_inner(ctx, left, env, assert_fuel, inlined);
             BoogieExpr::implies(r, l)
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } if matches!(expr.ty.unwrap_subset_base(), Ty::Bool) => {
+            let lc = lower_expr(ctx, cond, env, Some(assert_fuel.clone()));
+            let lt =
+                lower_assert_expr_inner(ctx, then_branch, env, assert_fuel, inlined.as_deref_mut());
+            let le = lower_assert_expr_inner(ctx, else_branch, env, assert_fuel, inlined);
+            BoogieExpr::Ite(Box::new(lc), Box::new(lt), Box::new(le))
         }
         TypedExprKind::Quantifier {
             kind: QuantKind::Forall,
@@ -1381,7 +1398,6 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             triggers,
             env,
             assert_fuel,
-            allow_pred_inline,
         ),
         TypedExprKind::Let {
             vars,
@@ -1389,23 +1405,33 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             rhs,
             body,
             ..
-        } => lower_assert_let(ctx, vars, rhs, body, env, assert_fuel, allow_pred_inline),
+        } => lower_assert_let(ctx, vars, rhs, body, env, assert_fuel, inlined),
         TypedExprKind::FunctionCall {
             func,
             type_args,
             receiver,
             args,
             prefix_k: None,
-        } if allow_pred_inline && ctx.def_rec_scc.is_none() => try_inline_quant_pred_assert(
-            ctx,
-            expr,
-            env,
-            assert_fuel,
-            *func,
-            type_args,
-            receiver.as_deref(),
-            args,
-        ),
+        } if ctx.def_rec_scc.is_none() => {
+            if let Some(inlined_list) = inlined
+                && inlined_list.len() < 2
+                && !inlined_list.contains(func)
+            {
+                try_inline_quant_pred_assert(
+                    ctx,
+                    expr,
+                    env,
+                    assert_fuel,
+                    *func,
+                    type_args,
+                    receiver.as_deref(),
+                    args,
+                    inlined_list,
+                )
+            } else {
+                lower_expr(ctx, expr, env, Some(assert_fuel.clone()))
+            }
+        }
         _ => lower_expr(ctx, expr, env, Some(assert_fuel.clone())),
     }
 }
@@ -1420,13 +1446,13 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     type_args: &[Ty],
     receiver: Option<&TypedExpr>,
     args: &[TypedExpr],
+    inlined: &mut Vec<DefId>,
 ) -> BoogieExpr {
     let orig = lower_expr(ctx, expr, env, Some(assert_fuel.clone()));
     let Some(f) = ctx.functions_by_id.get(&func).copied().cloned() else {
         return orig;
     };
-    if f.is_recursive
-        || f.is_opaque
+    if f.is_opaque
         || !matches!(f.return_ty, Ty::Bool)
         || matches!(
             f.kind,
@@ -1443,7 +1469,8 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     let Some(f_body) = &f.body else {
         return orig;
     };
-    if !expr_contains_quantifier(f_body) && !expr_calls_recursive_fn(ctx, f_body) {
+    if !f.is_recursive && !expr_contains_quantifier(f_body) && !expr_calls_recursive_fn(ctx, f_body)
+    {
         return orig;
     }
 
@@ -1499,7 +1526,9 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     }
 
     let can_call = BoogieExpr::app(format!("{}#canCall", f.boogie_name), can_call_args);
-    let expanded = lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, false);
+    inlined.push(func);
+    let expanded = lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, Some(inlined));
+    inlined.pop();
 
     ctx.active_type_param_tags = prev_tp_tags;
     ctx.active_type_param_tys = prev_tp_tys;
@@ -3236,6 +3265,26 @@ fn lower_set_or_map_comprehension<S: BuildHasher + Clone>(
             qvars.iter().map(|(n, _)| BoogieExpr::var(n)).collect(),
         )
     };
+
+    if matches!(kind, CompKind::Map | CompKind::Imap) {
+        let mut is_map_uses = base_uses.clone();
+        is_map_uses.push("Map".to_owned());
+        let is_map_expr = BoogieExpr::app("$IsMap", vec![coll_expr.clone()]);
+        let ax_expr = if qvars.is_empty() {
+            is_map_expr
+        } else {
+            BoogieExpr::forall(
+                qvars.clone(),
+                vec![vec![coll_expr.clone()]],
+                None,
+                is_map_expr,
+            )
+        };
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: ax_expr,
+            uses: is_map_uses,
+        });
+    }
 
     if matches!(kind, CompKind::Set | CompKind::Iset) && binders.len() == 1 {
         let b = &binders[0];
