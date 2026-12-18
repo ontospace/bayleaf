@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bayleaf_boogie::{BoogieDecl, BoogieExpr, BoogieSort};
 
@@ -9,83 +9,255 @@ pub struct PrunedDecls<'a> {
     pub decls: Vec<&'a BoogieDecl>,
 }
 
+struct PruneState<'a> {
+    seen_keys: HashSet<String>,
+    worklist: VecDeque<String>,
+    bound: Vec<&'a str>,
+}
+
+impl<'a> PruneState<'a> {
+    fn new() -> Self {
+        Self {
+            seen_keys: HashSet::new(),
+            worklist: VecDeque::new(),
+            bound: Vec::new(),
+        }
+    }
+
+    fn push_key(&mut self, key: String) {
+        if self.seen_keys.insert(key.clone()) {
+            self.worklist.push_back(key);
+        }
+    }
+
+    fn push_tag(&mut self, tag: &str) {
+        if !self.seen_keys.contains(tag) {
+            self.push_key(tag.to_owned());
+        }
+    }
+
+    fn mark_symbol_tags(&mut self, sym: &str) {
+        if !self.seen_keys.contains(sym) {
+            self.push_key(sym.to_owned());
+        }
+        if sym == "Seq#FromArray" {
+            self.push_tag("Seq");
+            self.push_tag("Heap");
+        } else if sym.starts_with("Seq#") {
+            self.push_tag("Seq");
+        } else if sym.starts_with("Set#") {
+            self.push_tag("Set");
+        } else if sym.starts_with("MultiSet#") {
+            self.push_tag("MultiSet");
+        } else if sym.starts_with("Map#") {
+            self.push_tag("Map");
+        } else if sym.starts_with("char#") {
+            self.push_tag("char");
+        } else if sym.starts_with("ORD#") {
+            self.push_tag("ORD");
+        } else if matches!(
+            sym,
+            "null"
+                | "alloc"
+                | "read"
+                | "update"
+                | "$HeapSucc"
+                | "$IsGoodHeap"
+                | "IndexField"
+                | "IndexField_Inverse"
+                | "Box_Ref"
+                | "Unbox_Ref"
+        ) || sym.starts_with("_System.array")
+        {
+            self.push_tag("Heap");
+        } else if sym == "$LZ" || sym == "$LS" || sym == "AsFuelBottom" {
+            self.push_tag("LayerType");
+        } else if sym == "$Alloc#SetRef" {
+            self.push_tag("Heap");
+            self.push_tag("Set");
+        } else if sym == "$Alloc#SeqRef" {
+            self.push_tag("Heap");
+            self.push_tag("Seq");
+        } else if let Some(dt_name) = sym.strip_prefix("$Alloc#") {
+            self.push_tag(dt_name);
+            self.push_tag("Heap");
+        } else if let Some(dt_name) = sym.strip_prefix("is#") {
+            self.push_tag(dt_name);
+        }
+    }
+
+    fn collect_sort(&mut self, sort: &'a BoogieSort) {
+        match sort {
+            BoogieSort::Seq => self.push_tag("Seq"),
+            BoogieSort::Set => self.push_tag("Set"),
+            BoogieSort::MultiSet => self.push_tag("MultiSet"),
+            BoogieSort::Map => self.push_tag("Map"),
+            BoogieSort::LayerType => self.push_tag("LayerType"),
+            BoogieSort::Char => self.push_tag("char"),
+            BoogieSort::Heap | BoogieSort::Field | BoogieSort::Ref => self.push_tag("Heap"),
+            BoogieSort::Named(s) if !self.seen_keys.contains(s) => {
+                self.push_key(s.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_expr(&mut self, expr: &'a BoogieExpr) {
+        match expr {
+            BoogieExpr::Var(name) => {
+                if !self.bound.iter().any(|&b| b == name) {
+                    self.mark_symbol_tags(name);
+                }
+            }
+            BoogieExpr::App(name, args) => {
+                self.mark_symbol_tags(name);
+                for a in args {
+                    self.collect_expr(a);
+                }
+            }
+            BoogieExpr::Unary(_, e)
+            | BoogieExpr::BvZeroExtend(_, e)
+            | BoogieExpr::BvExtract(_, _, e)
+            | BoogieExpr::BvToInt(e)
+            | BoogieExpr::IntToBv(_, e) => self.collect_expr(e),
+            BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+                self.collect_expr(l);
+                self.collect_expr(r);
+            }
+            BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+                self.collect_expr(c);
+                self.collect_expr(t);
+                self.collect_expr(e);
+            }
+            BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
+                self.collect_sort(idx_sort);
+                self.collect_sort(val_sort);
+                self.collect_expr(val);
+            }
+            BoogieExpr::Let(binds, body) => {
+                for (_, v) in binds {
+                    self.collect_expr(v);
+                }
+                let prev = self.bound.len();
+                for (n, _) in binds {
+                    self.bound.push(n.as_str());
+                }
+                self.collect_expr(body);
+                self.bound.truncate(prev);
+            }
+            BoogieExpr::Quant {
+                vars,
+                triggers,
+                body,
+                ..
+            } => {
+                let prev = self.bound.len();
+                for (n, s) in vars {
+                    self.collect_sort(s);
+                    self.bound.push(n.as_str());
+                }
+                for tg in triggers {
+                    for t in tg {
+                        self.collect_expr(t);
+                    }
+                }
+                self.collect_expr(body);
+                self.bound.truncate(prev);
+            }
+            BoogieExpr::BoolLit(_)
+            | BoogieExpr::IntLit(_)
+            | BoogieExpr::RealLit(_)
+            | BoogieExpr::BvLit(_, _) => {}
+        }
+    }
+}
+
 #[must_use]
 pub fn prune_decls<'a>(all_decls: &'a [BoogieDecl], plan: &VcPlan) -> PrunedDecls<'a> {
-    let mut syms: HashSet<String> = HashSet::new();
-    let mut tags: HashSet<String> = HashSet::new();
-
-    for (_, sort) in &plan.dsa_vars {
-        collect_sort(sort, &mut syms, &mut tags);
-    }
-    for (_, def_expr) in &plan.bool_defs {
-        collect_expr(def_expr, &mut syms, &mut tags);
-    }
-    collect_expr(&plan.goal_formula, &mut syms, &mut tags);
-
-    let mut included = vec![false; all_decls.len()];
-    loop {
-        let mut changed = false;
-        for (idx, decl) in all_decls.iter().enumerate() {
-            if included[idx] {
-                continue;
+    let mut trigger_index: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    for (idx, decl) in all_decls.iter().enumerate() {
+        match decl {
+            BoogieDecl::Sort(name) => {
+                trigger_index.entry(name.as_str()).or_default().push(idx);
             }
-            let pull = match decl {
-                BoogieDecl::Sort(name) => syms.contains(name) || tags.contains(name),
-                BoogieDecl::Const { name, uses, .. } | BoogieDecl::Function { name, uses, .. } => {
-                    syms.contains(name)
-                        || tags.contains(name)
-                        || uses.iter().any(|u| syms.contains(u) || tags.contains(u))
+            BoogieDecl::Const { name, uses, .. } | BoogieDecl::Function { name, uses, .. } => {
+                trigger_index.entry(name.as_str()).or_default().push(idx);
+                for u in uses {
+                    trigger_index.entry(u.as_str()).or_default().push(idx);
                 }
-                BoogieDecl::Axiom { uses, .. } => {
-                    uses.iter().any(|u| syms.contains(u) || tags.contains(u))
-                }
-            };
-            if pull {
-                included[idx] = true;
-                changed = true;
-                match decl {
-                    BoogieDecl::Sort(name) => {
-                        syms.insert(name.clone());
-                    }
-                    BoogieDecl::Const {
-                        name, sort, uses, ..
-                    } => {
-                        syms.insert(name.clone());
-                        for u in uses {
-                            tags.insert(u.clone());
-                        }
-                        collect_sort(sort, &mut syms, &mut tags);
-                    }
-                    BoogieDecl::Function {
-                        name,
-                        params,
-                        ret,
-                        body,
-                        uses,
-                    } => {
-                        syms.insert(name.clone());
-                        for u in uses {
-                            tags.insert(u.clone());
-                        }
-                        for (_, s) in params {
-                            collect_sort(s, &mut syms, &mut tags);
-                        }
-                        collect_sort(ret, &mut syms, &mut tags);
-                        if let Some(b) = body {
-                            collect_expr(b, &mut syms, &mut tags);
-                        }
-                    }
-                    BoogieDecl::Axiom { expr, uses } => {
-                        for u in uses {
-                            tags.insert(u.clone());
-                        }
-                        collect_expr(expr, &mut syms, &mut tags);
-                    }
+            }
+            BoogieDecl::Axiom { uses, .. } => {
+                for u in uses {
+                    trigger_index.entry(u.as_str()).or_default().push(idx);
                 }
             }
         }
-        if !changed {
-            break;
+    }
+
+    let mut state = PruneState::new();
+    for (_, sort) in &plan.dsa_vars {
+        state.collect_sort(sort);
+    }
+    for (_, def_expr) in &plan.bool_defs {
+        state.collect_expr(def_expr);
+    }
+    state.collect_expr(&plan.goal_formula);
+
+    let mut included = vec![false; all_decls.len()];
+    while let Some(key) = state.worklist.pop_front() {
+        let Some(indices) = trigger_index.get(key.as_str()) else {
+            continue;
+        };
+        for &idx in indices {
+            if included[idx] {
+                continue;
+            }
+            included[idx] = true;
+            match &all_decls[idx] {
+                BoogieDecl::Sort(name) => {
+                    if !state.seen_keys.contains(name) {
+                        state.push_key(name.clone());
+                    }
+                }
+                BoogieDecl::Const {
+                    name, sort, uses, ..
+                } => {
+                    if !state.seen_keys.contains(name) {
+                        state.push_key(name.clone());
+                    }
+                    for u in uses {
+                        state.push_tag(u);
+                    }
+                    state.collect_sort(sort);
+                }
+                BoogieDecl::Function {
+                    name,
+                    params,
+                    ret,
+                    body,
+                    uses,
+                } => {
+                    if !state.seen_keys.contains(name) {
+                        state.push_key(name.clone());
+                    }
+                    for u in uses {
+                        state.push_tag(u);
+                    }
+                    for (_, s) in params {
+                        state.collect_sort(s);
+                    }
+                    state.collect_sort(ret);
+                    if let Some(b) = body {
+                        state.collect_expr(b);
+                    }
+                }
+                BoogieDecl::Axiom { expr, uses } => {
+                    for u in uses {
+                        state.push_tag(u);
+                    }
+                    state.collect_expr(expr);
+                }
+            }
         }
     }
 
@@ -95,145 +267,4 @@ pub fn prune_decls<'a>(all_decls: &'a [BoogieDecl], plan: &VcPlan) -> PrunedDecl
         .filter_map(|(i, d)| included[i].then_some(d))
         .collect();
     PrunedDecls { decls }
-}
-
-fn mark_symbol_tags(sym: &str, syms: &mut HashSet<String>, tags: &mut HashSet<String>) {
-    syms.insert(sym.to_owned());
-    if sym.starts_with("Seq#") {
-        tags.insert("Seq".to_owned());
-    } else if sym.starts_with("Set#") {
-        tags.insert("Set".to_owned());
-    } else if sym.starts_with("MultiSet#") {
-        tags.insert("MultiSet".to_owned());
-    } else if sym.starts_with("Map#") {
-        tags.insert("Map".to_owned());
-    } else if sym.starts_with("char#") {
-        tags.insert("char".to_owned());
-    } else if sym.starts_with("ORD#") {
-        tags.insert("ORD".to_owned());
-    } else if matches!(
-        sym,
-        "null"
-            | "alloc"
-            | "read"
-            | "update"
-            | "$HeapSucc"
-            | "$IsGoodHeap"
-            | "IndexField"
-            | "IndexField_Inverse"
-            | "Seq#FromArray"
-            | "Box_Ref"
-            | "Unbox_Ref"
-    ) || sym.starts_with("_System.array")
-    {
-        tags.insert("Heap".to_owned());
-    } else if sym == "$LZ" || sym == "$LS" || sym == "AsFuelBottom" {
-        tags.insert("LayerType".to_owned());
-    } else if sym == "$Alloc#SetRef" {
-        tags.insert("Heap".to_owned());
-        tags.insert("Set".to_owned());
-    } else if sym == "$Alloc#SeqRef" {
-        tags.insert("Heap".to_owned());
-        tags.insert("Seq".to_owned());
-    } else if let Some(dt_name) = sym.strip_prefix("$Alloc#") {
-        tags.insert(dt_name.to_owned());
-        tags.insert("Heap".to_owned());
-    } else if sym.starts_with("is#") {
-        tags.insert(sym.strip_prefix("is#").unwrap_or(sym).to_owned());
-    }
-}
-
-fn collect_sort(sort: &BoogieSort, syms: &mut HashSet<String>, tags: &mut HashSet<String>) {
-    match sort {
-        BoogieSort::Seq => {
-            tags.insert("Seq".to_owned());
-        }
-        BoogieSort::Set => {
-            tags.insert("Set".to_owned());
-        }
-        BoogieSort::MultiSet => {
-            tags.insert("MultiSet".to_owned());
-        }
-        BoogieSort::Map => {
-            tags.insert("Map".to_owned());
-        }
-        BoogieSort::LayerType => {
-            tags.insert("LayerType".to_owned());
-        }
-        BoogieSort::Char => {
-            tags.insert("char".to_owned());
-        }
-        BoogieSort::Heap | BoogieSort::Field | BoogieSort::Ref => {
-            tags.insert("Heap".to_owned());
-        }
-        BoogieSort::Named(s) => {
-            syms.insert(s.clone());
-        }
-        _ => {}
-    }
-}
-
-fn collect_expr(expr: &BoogieExpr, syms: &mut HashSet<String>, tags: &mut HashSet<String>) {
-    match expr {
-        BoogieExpr::Var(name) => mark_symbol_tags(name, syms, tags),
-        BoogieExpr::App(name, args) => {
-            mark_symbol_tags(name, syms, tags);
-            for a in args {
-                collect_expr(a, syms, tags);
-            }
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e) => collect_expr(e, syms, tags),
-        BoogieExpr::Binary(_, l, r) => {
-            collect_expr(l, syms, tags);
-            collect_expr(r, syms, tags);
-        }
-        BoogieExpr::Ite(c, t, e) => {
-            collect_expr(c, syms, tags);
-            collect_expr(t, syms, tags);
-            collect_expr(e, syms, tags);
-        }
-        BoogieExpr::Select(a, i) => {
-            collect_expr(a, syms, tags);
-            collect_expr(i, syms, tags);
-        }
-        BoogieExpr::Store(a, i, v) => {
-            collect_expr(a, syms, tags);
-            collect_expr(i, syms, tags);
-            collect_expr(v, syms, tags);
-        }
-        BoogieExpr::ConstArray(sort, val) => {
-            collect_sort(sort, syms, tags);
-            collect_expr(val, syms, tags);
-        }
-        BoogieExpr::Let(binds, body) => {
-            for (_, v) in binds {
-                collect_expr(v, syms, tags);
-            }
-            collect_expr(body, syms, tags);
-        }
-        BoogieExpr::Quant {
-            vars,
-            triggers,
-            body,
-            ..
-        } => {
-            for (_, s) in vars {
-                collect_sort(s, syms, tags);
-            }
-            for tg in triggers {
-                for t in tg {
-                    collect_expr(t, syms, tags);
-                }
-            }
-            collect_expr(body, syms, tags);
-        }
-        BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _) => {}
-    }
 }
