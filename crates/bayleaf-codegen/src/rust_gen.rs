@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
@@ -10,8 +10,8 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    CompiledProgram, escape_char_lit, escape_string_lit, func_is_compiled, is_ghost_stmt,
-    method_is_compiled, qual_type_name, sanitize_ident,
+    CompiledProgram, disambiguate_top, escape_char_lit, escape_string_lit, func_is_compiled,
+    is_ghost_stmt, method_is_compiled, qual_type_name, sanitize_ident,
 };
 
 const RUST_RESERVED: &[&str] = &[
@@ -98,6 +98,7 @@ impl<'a> RustCtx<'a> {
             type_names.insert(c.id, unique_name(&full, c.id, RUST_RESERVED));
         }
 
+        let mut used_top = HashSet::new();
         let mut fn_names = HashMap::new();
         for f in &cp.program.functions {
             let base = if f.enclosing_datatype.is_some() {
@@ -105,7 +106,11 @@ impl<'a> RustCtx<'a> {
             } else {
                 f.full_name.clone()
             };
-            fn_names.insert(f.id, sanitize_ident(&base, RUST_RESERVED));
+            let mut clean = sanitize_ident(&base, RUST_RESERVED);
+            if f.enclosing_datatype.is_none() && func_is_compiled(f) {
+                clean = disambiguate_top(&mut used_top, clean, f.id);
+            }
+            fn_names.insert(f.id, clean);
         }
 
         let mut method_names = HashMap::new();
@@ -115,17 +120,24 @@ impl<'a> RustCtx<'a> {
             } else {
                 m.full_name.clone()
             };
-            let clean = if base == "Main" {
+            let mut clean = if base == "Main" {
                 "dafny_Main".to_owned()
             } else {
                 sanitize_ident(&base, RUST_RESERVED)
             };
+            if m.enclosing_datatype.is_none() && method_is_compiled(m) {
+                clean = disambiguate_top(&mut used_top, clean, m.id);
+            }
             method_names.insert(m.id, clean);
         }
 
         let mut const_names = HashMap::new();
         for c in &cp.program.consts {
-            const_names.insert(c.id, unique_name(&c.name, c.id, RUST_RESERVED));
+            let mut clean = unique_name(&c.name, c.id, RUST_RESERVED);
+            if !c.is_ghost && !c.is_included && c.enclosing_type.is_none() {
+                clean = disambiguate_top(&mut used_top, clean, c.id);
+            }
+            const_names.insert(c.id, clean);
         }
 
         Self {
@@ -396,14 +408,11 @@ impl<T: Ord + Clone + DafnyPrint> DafnyPrint for DafnyMultiSet<T> {
 }
 
 fn dafny_div(a: i128, b: i128) -> i128 {
-    let d = a / b;
-    let r = a % b;
-    if r != 0 && ((r < 0) != (b < 0)) { d - 1 } else { d }
+    a.div_euclid(b)
 }
 
 fn dafny_mod(a: i128, b: i128) -> i128 {
-    let r = a % b;
-    if r != 0 && ((r < 0) != (b < 0)) { r + b.abs() } else { r }
+    a.rem_euclid(b)
 }
 
 fn dafny_seq_concat<T: Clone>(mut a: Vec<T>, b: Vec<T>) -> Vec<T> {
@@ -566,7 +575,7 @@ fn emit_datatype(ctx: &mut RustCtx<'_>, dt: &DatatypeHir) {
             .filter(|p| !p.is_ghost)
             .map(|p| sanitize_ident(&p.name, RUST_RESERVED))
             .collect();
-        let raw_cname = escape_string_lit(&ctor.name, true);
+        let raw_cname = escape_string_lit(&format!("{}.{}", dt.name, ctor.name), true);
         if non_ghost.is_empty() {
             ctx.line(&format!("Self::{cname} => write!(f, \"{raw_cname}\"),"));
         } else {
@@ -761,13 +770,9 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
     }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
-            ctx.line("{");
-            ctx.indent += 1;
             for s in stmts {
                 emit_method_stmt(ctx, s, ret_vars);
             }
-            ctx.indent -= 1;
-            ctx.line("}");
         }
         TypedStmtKind::VarDecl { vars, init } => emit_var_decl(ctx, vars, init.as_ref()),
         TypedStmtKind::Assign { lhs, rhs } => emit_assign(ctx, lhs, rhs),

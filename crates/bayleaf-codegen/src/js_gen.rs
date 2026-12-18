@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
@@ -10,8 +10,8 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    CompiledProgram, escape_char_lit, escape_string_lit, func_is_compiled, is_ghost_stmt,
-    method_is_compiled, qual_type_name, sanitize_ident,
+    CompiledProgram, disambiguate_top, escape_char_lit, escape_string_lit, func_is_compiled,
+    is_ghost_stmt, method_is_compiled, qual_type_name, sanitize_ident,
 };
 
 const JS_RESERVED: &[&str] = &[
@@ -87,6 +87,7 @@ impl<'a> JsCtx<'a> {
             let full = qual_type_name(&c.module_path, &c.name);
             type_names.insert(c.id, sanitize_ident(&full, JS_RESERVED));
         }
+        let mut used_top = HashSet::new();
         let mut fn_names = HashMap::new();
         for f in &cp.program.functions {
             let base = if f.enclosing_datatype.is_some() {
@@ -94,7 +95,11 @@ impl<'a> JsCtx<'a> {
             } else {
                 f.full_name.clone()
             };
-            fn_names.insert(f.id, sanitize_ident(&base, JS_RESERVED));
+            let mut clean = sanitize_ident(&base, JS_RESERVED);
+            if f.enclosing_datatype.is_none() && func_is_compiled(f) {
+                clean = disambiguate_top(&mut used_top, clean, f.id);
+            }
+            fn_names.insert(f.id, clean);
         }
         let mut method_names = HashMap::new();
         for m in &cp.program.methods {
@@ -103,16 +108,25 @@ impl<'a> JsCtx<'a> {
             } else {
                 m.full_name.clone()
             };
-            let clean = if base == "Main" {
+            let mut clean = if base == "Main" {
                 "dafny_Main".to_owned()
+            } else if base == "constructor" {
+                "__ctor".to_owned()
             } else {
                 sanitize_ident(&base, JS_RESERVED)
             };
+            if m.enclosing_datatype.is_none() && method_is_compiled(m) {
+                clean = disambiguate_top(&mut used_top, clean, m.id);
+            }
             method_names.insert(m.id, clean);
         }
         let mut const_names = HashMap::new();
         for c in &cp.program.consts {
-            const_names.insert(c.id, sanitize_ident(&c.name, JS_RESERVED));
+            let mut clean = sanitize_ident(&c.name, JS_RESERVED);
+            if !c.is_ghost && !c.is_included && c.enclosing_type.is_none() {
+                clean = disambiguate_top(&mut used_top, clean, c.id);
+            }
+            const_names.insert(c.id, clean);
         }
         Self {
             cp,
@@ -218,8 +232,9 @@ const _dafny = {
     }
     if (v && v._dafnyMap) return "map[" + v._dafnyMap.map(([k, val]) => _dafny.toString(k) + " := " + _dafny.toString(val)).join(", ") + "]";
     if (v && v._dafnyDt) {
-      if (v._fields.length === 0) return v._tag;
-      return v._tag + "(" + v._fields.map((k) => _dafny.toString(v[k])).join(", ") + ")";
+      const label = v._display || (v._dafnyDt + "." + v._tag);
+      if (v._fields.length === 0) return label;
+      return label + "(" + v._fields.map((k) => _dafny.toString(v[k])).join(", ") + ")";
     }
     if (Array.isArray(v)) {
       if (v._isTuple) return "(" + v.map(_dafny.toString).join(", ") + ")";
@@ -233,12 +248,11 @@ const _dafny = {
   div(a, b) {
     const q = a / b;
     const r = a % b;
-    return r !== 0n && ((r < 0n) !== (b < 0n)) ? q - 1n : q;
+    return r < 0n ? (b > 0n ? q - 1n : q + 1n) : q;
   },
   mod(a, b) {
     const r = a % b;
-    const absB = b < 0n ? -b : b;
-    return r !== 0n && ((r < 0n) !== (b < 0n)) ? r + absB : r;
+    return r < 0n ? r + (b < 0n ? -b : b) : r;
   },
   concat(a, b) {
     return typeof a === "string" ? a + b : a.concat(b);
@@ -380,6 +394,7 @@ fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
     for ctor in &dt.ctors {
         let cname = sanitize_ident(&ctor.name, JS_RESERVED);
         let raw_cname = escape_string_lit(&ctor.name, false);
+        let display_name = escape_string_lit(&format!("{}.{}", dt.name, ctor.name), false);
         let non_ghost: Vec<String> = ctor
             .params
             .iter()
@@ -398,7 +413,7 @@ fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
             format!(", {}", props.join(", "))
         };
         ctx.line(&format!(
-            "{cname}({params_s}) {{ return Object.freeze({{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _fields: [{}]{body_props} }}); }},",
+            "{cname}({params_s}) {{ return Object.freeze({{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\", _fields: [{}]{body_props} }}); }},",
             fields_arr.join(", ")
         ));
     }
@@ -533,13 +548,9 @@ fn emit_stmt(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
     }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
-            ctx.line("{");
-            ctx.indent += 1;
             for s in stmts {
                 emit_stmt(ctx, s, ret_vars);
             }
-            ctx.indent -= 1;
-            ctx.line("}");
         }
         TypedStmtKind::VarDecl { vars, init } => {
             let exec_vars: Vec<&VarDeclHir> = vars.iter().filter(|v| !v.is_ghost).collect();

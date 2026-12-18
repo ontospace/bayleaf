@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
@@ -214,5 +214,19 @@ pub fn qual_type_name(module_path: &[String], name: &str) -> String {
         name.to_owned()
     } else {
         format!("{}.{name}", module_path.join("."))
+    }
+}
+
+pub fn disambiguate_top<S: std::hash::BuildHasher>(
+    used: &mut HashSet<String, S>,
+    clean: String,
+    id: DefId,
+) -> String {
+    if clean == "dafny_Main" || used.insert(clean.clone()) {
+        clean
+    } else {
+        let renamed = format!("{clean}_{}", id.0);
+        used.insert(renamed.clone());
+        renamed
     }
 }
