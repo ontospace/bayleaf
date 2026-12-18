@@ -27,9 +27,368 @@ pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: 
     resolve_subset_constraints(ctx, pending);
     resolve_const_inits(ctx, pending);
     resolve_param_defaults(ctx, pending);
+    resolve_iterator_specs(ctx, pending);
     let autocontracts = collect_autocontracts_owners(pending);
     resolve_function_bodies(ctx, pending, &autocontracts);
     resolve_method_bodies(ctx, pending, &autocontracts);
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    for it in &pending.iterators {
+        let Some(cls) = ctx.class_decl(it.class_id).cloned() else {
+            continue;
+        };
+        let Some(ctor_m) = ctx.method(it.ctor_id).cloned() else {
+            continue;
+        };
+        let Some(mn_m) = ctx.method(it.move_next_id).cloned() else {
+            continue;
+        };
+        let Some(more_var) = mn_m.returns.first().cloned() else {
+            continue;
+        };
+        let sp = it.decl.span;
+        let tp_tys: Vec<Ty> = cls
+            .type_params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        let this_ty = Ty::Class {
+            id: it.class_id,
+            name: cls.name.clone(),
+            args: tp_tys,
+            nullable: false,
+        };
+        let this_expr = TypedExpr {
+            kind: TypedExprKind::This,
+            ty: this_ty,
+            span: sp,
+        };
+        let field_ty = |name: &str| {
+            cls.fields
+                .iter()
+                .find(|f| f.name == name)
+                .map_or(Ty::Error, |f| f.ty.clone())
+        };
+        let mk_field = |name: &str, ty: Ty| TypedExpr {
+            kind: TypedExprKind::FieldRead {
+                receiver: Box::new(this_expr.clone()),
+                owner: Some(it.class_id),
+                field: name.to_owned(),
+            },
+            ty,
+            span: sp,
+        };
+        let mk_bin = |op: BinOp, left: TypedExpr, right: TypedExpr| TypedExpr {
+            kind: TypedExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            ty: Ty::Bool,
+            span: sp,
+        };
+        let valid_call = TypedExpr {
+            kind: TypedExprKind::FunctionCall {
+                func: it.valid_fn_id,
+                type_args: Vec::new(),
+                receiver: Some(Box::new(this_expr.clone())),
+                prefix_k: None,
+                args: Vec::new(),
+            },
+            ty: Ty::Bool,
+            span: sp,
+        };
+
+        // 1. Constructor requires + ensures
+        let mut ctor_scope = make_local_scope_for_callable(
+            ctx,
+            it.mod_idx,
+            it.file_id,
+            it.is_included,
+            &[],
+            None,
+            &ctor_m.params,
+            &[],
+            Some(it.class_id),
+        );
+        ctor_scope.in_ghost_or_spec = true;
+        ctor_scope.in_method = true;
+        ctor_scope.current_method_id = Some(it.ctor_id);
+
+        let mut ctor_requires = Vec::new();
+        for spec in &it.decl.specs {
+            if let SpecClause::Requires {
+                is_free,
+                is_yield: false,
+                label,
+                expr,
+                span,
+                ..
+            } = spec
+            {
+                ctor_scope.in_requires = true;
+                let re = resolve_expr(ctx, &mut ctor_scope, expr, Some(&Ty::Bool));
+                ctor_scope.in_requires = false;
+                ctor_requires.push(SpecClauseHir {
+                    kind: SpecKind::Requires,
+                    is_free: *is_free,
+                    label: label.as_ref().map(|i| i.name.clone()),
+                    expr: re,
+                    span: *span,
+                });
+            }
+        }
+        let mut ctor_ensures = vec![SpecClauseHir {
+            kind: SpecKind::Ensures,
+            is_free: false,
+            label: None,
+            expr: valid_call.clone(),
+            span: sp,
+        }];
+        for p in &ctor_m.params {
+            let f_expr = mk_field(&p.name, p.ty.clone());
+            let p_expr = TypedExpr {
+                kind: TypedExprKind::Local(p.id, p.name.clone()),
+                ty: p.ty.clone(),
+                span: p.span,
+            };
+            ctor_ensures.push(SpecClauseHir {
+                kind: SpecKind::Ensures,
+                is_free: false,
+                label: None,
+                expr: mk_bin(BinOp::Eq, f_expr, p_expr),
+                span: sp,
+            });
+        }
+        for y in &it.decl.yields {
+            if let Some(yn) = &y.name {
+                let hist = format!("{}s", yn.name);
+                let h_ty = field_ty(&hist);
+                let h_expr = mk_field(&hist, h_ty.clone());
+                let empty_seq = TypedExpr {
+                    kind: TypedExprKind::SeqDisplay(Vec::new()),
+                    ty: h_ty,
+                    span: sp,
+                };
+                ctor_ensures.push(SpecClauseHir {
+                    kind: SpecKind::Ensures,
+                    is_free: false,
+                    label: None,
+                    expr: mk_bin(BinOp::Eq, h_expr, empty_seq),
+                    span: sp,
+                });
+            }
+        }
+        let new_ty = Ty::Set(Box::new(Ty::Object { nullable: true }));
+        let new_field = mk_field("_new", new_ty.clone());
+        let empty_set = TypedExpr {
+            kind: TypedExprKind::SetDisplay {
+                is_iset: false,
+                elems: Vec::new(),
+            },
+            ty: new_ty.clone(),
+            span: sp,
+        };
+        ctor_ensures.push(SpecClauseHir {
+            kind: SpecKind::Ensures,
+            is_free: false,
+            label: None,
+            expr: mk_bin(BinOp::Eq, new_field.clone(), empty_set),
+            span: sp,
+        });
+        if let Some(cm) = ctx.method_mut(it.ctor_id) {
+            cm.requires = ctor_requires;
+            cm.ensures = ctor_ensures;
+        }
+
+        // 2. MoveNext() requires + modifies + ensures
+        let ret_slice = [more_var.clone()];
+        let mut mn_scope = make_local_scope_for_callable(
+            ctx,
+            it.mod_idx,
+            it.file_id,
+            it.is_included,
+            &[],
+            mn_m.this_param.as_ref(),
+            &[],
+            &ret_slice,
+            Some(it.class_id),
+        );
+        mn_scope.in_ghost_or_spec = true;
+        mn_scope.in_method = true;
+        mn_scope.current_method_id = Some(it.move_next_id);
+
+        let mut mn_requires = vec![SpecClauseHir {
+            kind: SpecKind::Requires,
+            is_free: false,
+            label: None,
+            expr: valid_call.clone(),
+            span: sp,
+        }];
+        let more_expr = TypedExpr {
+            kind: TypedExprKind::Local(more_var.id, more_var.name),
+            ty: Ty::Bool,
+            span: sp,
+        };
+        let not_more = TypedExpr {
+            kind: TypedExprKind::Unary {
+                op: bayleaf_syntax::UnOp::Not,
+                expr: Box::new(more_expr.clone()),
+            },
+            ty: Ty::Bool,
+            span: sp,
+        };
+        let mut mn_ensures = vec![SpecClauseHir {
+            kind: SpecKind::Ensures,
+            is_free: false,
+            label: None,
+            expr: mk_bin(BinOp::Implies, more_expr.clone(), valid_call),
+            span: sp,
+        }];
+        for y in &it.decl.yields {
+            if let Some(yn) = &y.name {
+                let hist = format!("{}s", yn.name);
+                let y_ty = field_ty(&yn.name);
+                let h_ty = field_ty(&hist);
+                let cur_h = mk_field(&hist, h_ty.clone());
+                let old_h = TypedExpr {
+                    kind: TypedExprKind::Old {
+                        at_label: None,
+                        expr: Box::new(cur_h.clone()),
+                    },
+                    ty: h_ty.clone(),
+                    span: sp,
+                };
+                let cur_y = mk_field(&yn.name, y_ty);
+                let singleton = TypedExpr {
+                    kind: TypedExprKind::SeqDisplay(vec![cur_y]),
+                    ty: h_ty.clone(),
+                    span: sp,
+                };
+                let appended = TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: BinOp::Add,
+                        left: Box::new(old_h.clone()),
+                        right: Box::new(singleton),
+                    },
+                    ty: h_ty,
+                    span: sp,
+                };
+                mn_ensures.push(SpecClauseHir {
+                    kind: SpecKind::Ensures,
+                    is_free: false,
+                    label: None,
+                    expr: mk_bin(
+                        BinOp::Implies,
+                        more_expr.clone(),
+                        mk_bin(BinOp::Eq, cur_h.clone(), appended),
+                    ),
+                    span: sp,
+                });
+                mn_ensures.push(SpecClauseHir {
+                    kind: SpecKind::Ensures,
+                    is_free: false,
+                    label: None,
+                    expr: mk_bin(
+                        BinOp::Implies,
+                        not_more.clone(),
+                        mk_bin(BinOp::Eq, cur_h, old_h),
+                    ),
+                    span: sp,
+                });
+            }
+        }
+        let old_new = TypedExpr {
+            kind: TypedExprKind::Old {
+                at_label: None,
+                expr: Box::new(new_field.clone()),
+            },
+            ty: new_ty.clone(),
+            span: sp,
+        };
+        let new_diff = TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: BinOp::Sub,
+                left: Box::new(new_field),
+                right: Box::new(old_new),
+            },
+            ty: new_ty,
+            span: sp,
+        };
+        let fresh_new = TypedExpr {
+            kind: TypedExprKind::Fresh {
+                at_label: None,
+                expr: Box::new(new_diff),
+            },
+            ty: Ty::Bool,
+            span: sp,
+        };
+        mn_ensures.push(SpecClauseHir {
+            kind: SpecKind::Ensures,
+            is_free: false,
+            label: None,
+            expr: fresh_new,
+            span: sp,
+        });
+
+        for spec in &it.decl.specs {
+            match spec {
+                SpecClause::Requires {
+                    is_free,
+                    is_yield: true,
+                    label,
+                    expr,
+                    span,
+                    ..
+                } => {
+                    mn_scope.in_requires = true;
+                    let re = resolve_expr(ctx, &mut mn_scope, expr, Some(&Ty::Bool));
+                    mn_scope.in_requires = false;
+                    mn_requires.push(SpecClauseHir {
+                        kind: SpecKind::Requires,
+                        is_free: *is_free,
+                        label: label.as_ref().map(|i| i.name.clone()),
+                        expr: re,
+                        span: *span,
+                    });
+                }
+                SpecClause::Ensures {
+                    is_free,
+                    is_yield,
+                    expr,
+                    span,
+                    ..
+                } => {
+                    let re = resolve_expr(ctx, &mut mn_scope, expr, Some(&Ty::Bool));
+                    let guard = if *is_yield {
+                        more_expr.clone()
+                    } else {
+                        not_more.clone()
+                    };
+                    mn_ensures.push(SpecClauseHir {
+                        kind: SpecKind::Ensures,
+                        is_free: *is_free,
+                        label: None,
+                        expr: mk_bin(BinOp::Implies, guard, re),
+                        span: *span,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut mn_modifies = vec![this_expr];
+        mn_modifies.extend(resolve_modifies_clauses(ctx, &mut mn_scope, &it.decl.specs));
+        if let Some(mm) = ctx.method_mut(it.move_next_id) {
+            mm.requires = mn_requires;
+            mm.ensures = mn_ensures;
+            mm.modifies = mn_modifies;
+        }
+    }
 }
 
 fn collect_autocontracts_owners(pending: &PendingUnits) -> HashSet<DefId> {
@@ -2125,7 +2484,7 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
                 }
                 apply_widened_local_tys_lhs(outs, widened);
             }
-            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
                 apply_widened_local_tys_expr(e, widened);
             }
             TypedStmtKind::Expect { expr, msg } => {
@@ -3291,7 +3650,10 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
             scope.in_ghost_or_spec = prev_ghost;
             TypedStmt {
-                kind: TypedStmtKind::Assume { expr: re },
+                kind: TypedStmtKind::Assume {
+                    expr: re,
+                    assume_wf: false,
+                },
                 span: *span,
             }
         }
@@ -3904,7 +4266,10 @@ fn append_bind_check_stmts(
                 is_split_here: false,
                 is_focus: false,
             },
-            bayleaf_syntax::ExpectKind::Assume => TypedStmtKind::Assume { expr: ok_expr },
+            bayleaf_syntax::ExpectKind::Assume => TypedStmtKind::Assume {
+                expr: ok_expr,
+                assume_wf: false,
+            },
         };
         stmts.push(TypedStmt {
             kind: stmt_kind,
@@ -5305,6 +5670,9 @@ fn wrap_guard_vars_branch(
             body: Box::new(cond_expr),
             triggers: Vec::new(),
             has_induction: false,
+            no_split: false,
+            allow_matching_loop: false,
+            no_matching_loop_rewrite: false,
         },
         ty: Ty::Bool,
         span: cond_span,

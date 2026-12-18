@@ -573,7 +573,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_expr(ctx, a);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => desugar_expr(ctx, e),
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => desugar_expr(ctx, e),
         TypedStmtKind::If {
             cond,
             then_branch,
@@ -877,6 +877,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                             ty: Ty::Bool,
                             span: sp,
                         },
+                        assume_wf: false,
                     },
                     span: sp,
                 });
@@ -893,6 +894,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         TypedStmt {
                             kind: TypedStmtKind::Assume {
                                 expr: inner.clone(),
+                                assume_wf: false,
                             },
                             span: sp,
                         },
@@ -937,6 +939,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     check_branch.push(TypedStmt {
                         kind: TypedStmtKind::Assume {
                             expr: lines[idx].expr.clone(),
+                            assume_wf: true,
                         },
                         span: lines[idx].expr.span,
                     });
@@ -945,6 +948,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     check_branch.push(TypedStmt {
                         kind: TypedStmtKind::Assume {
                             expr: lines[idx + 1].expr.clone(),
+                            assume_wf: true,
                         },
                         span: lines[idx + 1].expr.span,
                     });
@@ -976,6 +980,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                             ty: Ty::Bool,
                             span: sp,
                         },
+                        assume_wf: false,
                     },
                     span: sp,
                 });
@@ -1001,7 +1006,10 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     sp,
                 );
                 stmts.push(TypedStmt {
-                    kind: TypedStmtKind::Assume { expr: goal },
+                    kind: TypedStmtKind::Assume {
+                        expr: goal,
+                        assume_wf: false,
+                    },
                     span: sp,
                 });
             }
@@ -1092,7 +1100,10 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 }
                 if let Some(r) = range {
                     check_branch.push(TypedStmt {
-                        kind: TypedStmtKind::Assume { expr: r.clone() },
+                        kind: TypedStmtKind::Assume {
+                            expr: r.clone(),
+                            assume_wf: false,
+                        },
                         span: r.span,
                     });
                 }
@@ -1118,6 +1129,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                             ty: Ty::Bool,
                             span: sp,
                         },
+                        assume_wf: false,
                     },
                     span: sp,
                 });
@@ -1139,12 +1151,18 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         body: Box::new(ens.clone()),
                         triggers: Vec::new(),
                         has_induction: false,
+                        no_split: false,
+                        allow_matching_loop: false,
+                        no_matching_loop_rewrite: false,
                     },
                     ty: Ty::Bool,
                     span: ens.span,
                 };
                 out.push(TypedStmt {
-                    kind: TypedStmtKind::Assume { expr: quant },
+                    kind: TypedStmtKind::Assume {
+                        expr: quant,
+                        assume_wf: false,
+                    },
                     span: ens.span,
                 });
             }

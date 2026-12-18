@@ -414,7 +414,7 @@ fn collect_stmt_ordered<S: BuildHasher>(
             }
         }
         TypedStmtKind::Assert { expr, .. }
-        | TypedStmtKind::Assume { expr }
+        | TypedStmtKind::Assume { expr, .. }
         | TypedStmtKind::ExprStmt(expr) => {
             collect_expr_ordered(expr, bound, env, seen, out);
         }
@@ -783,6 +783,7 @@ impl CanonEncoder<'_> {
                 body,
                 triggers,
                 has_induction,
+                ..
             } => {
                 let _ = write!(self.buf, "q:{kind:?}:{has_induction}");
                 let prev: Vec<(LocalId, Option<usize>)> = binders

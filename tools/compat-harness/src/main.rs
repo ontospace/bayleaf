@@ -1137,8 +1137,10 @@ fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<St
     let mut unicode_false = path_str.contains("unicodecharsFalse");
 
     let mut uses_standard_cli = false;
+    let mut uses_legacy_dafny = false;
     let mut uses_foreach_resolver = false;
     let mut has_explicit_refresh = false;
+    let mut has_explicit_defass = false;
     for trimmed in run_lines {
         if trimmed.contains("%verify")
             || trimmed.contains("%run")
@@ -1147,12 +1149,19 @@ fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<St
             || trimmed.contains("%audit")
         {
             uses_standard_cli = true;
+        } else if trimmed.contains("%dafny") {
+            uses_legacy_dafny = true;
         }
         if trimmed.contains("%testDafnyForEachResolver") {
             uses_foreach_resolver = true;
         }
         if trimmed.contains("--type-system-refresh") || trimmed.contains("/typeSystemRefresh") {
             has_explicit_refresh = true;
+        }
+        if trimmed.contains("--relax-definite-assignment")
+            || trimmed.contains("/definiteAssignment")
+        {
+            has_explicit_defass = true;
         }
         if trimmed.contains("--unicode-char:false")
             || trimmed.contains("--unicode-char=false")
@@ -1166,6 +1175,9 @@ fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<St
 
     if uses_standard_cli && !uses_foreach_resolver && !has_explicit_refresh {
         flags.push("--type-system-refresh:true".to_owned());
+    }
+    if uses_legacy_dafny && !uses_standard_cli && !uses_foreach_resolver && !has_explicit_defass {
+        flags.push("--relax-definite-assignment".to_owned());
     }
     if unicode_false {
         flags.push("--unicode-char:false".to_owned());
@@ -1198,6 +1210,12 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
         flags.push("--manual-triggers".to_owned());
     } else if trimmed.contains("/autoTriggers:1") {
         flags.push("--manual-triggers:false".to_owned());
+    }
+    if trimmed.contains("/definiteAssignment:1") || trimmed.contains("/definiteAssignment:2") {
+        flags.push("--relax-definite-assignment".to_owned());
+    } else if trimmed.contains("/definiteAssignment:3") || trimmed.contains("/definiteAssignment:4")
+    {
+        flags.push("--relax-definite-assignment:false".to_owned());
     }
     for tok in trimmed.split_whitespace() {
         let t = tok.trim_matches('"');

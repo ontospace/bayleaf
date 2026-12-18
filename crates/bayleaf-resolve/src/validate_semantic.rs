@@ -3061,7 +3061,7 @@ fn check_stmt_sem(
                 }
             }
         }
-        TypedStmtKind::Assume { expr } => {
+        TypedStmtKind::Assume { expr, .. } => {
             let g_sc = SemCtx {
                 in_ghost: true,
                 in_ghost_block: true,

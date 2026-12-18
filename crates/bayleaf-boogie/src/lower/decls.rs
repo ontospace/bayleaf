@@ -658,7 +658,9 @@ impl<'a> ReachBuilder<'a> {
                     self.visit_assign_lhs(o);
                 }
             }
-            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => self.visit_expr(e),
+            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
+                self.visit_expr(e);
+            }
             TypedStmtKind::Assert { expr, by_block, .. } => {
                 self.visit_expr(expr);
                 if let Some(b) = by_block {
@@ -1408,7 +1410,7 @@ fn stmt_uses_heap(
                     .iter()
                     .any(|o| assign_lhs_uses_heap(o, heap_funcs, heap_methods))
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
             expr_uses_heap(e, heap_funcs, heap_methods)
         }
         TypedStmtKind::Assert { expr, by_block, .. } => {
@@ -1730,6 +1732,43 @@ fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if reachable.classes.contains(&cls.id) {
             let cid = [cls.id];
             emit_field_decls(ctx, &cls.boogie_name, &cls.fields, Some(&cid), &mut seen);
+            for short_name in &cls.immutable_fields {
+                let fname = format!("{}.{short_name}", cls.boogie_name);
+                if !seen.contains(&fname) {
+                    continue;
+                }
+                let h0 = BoogieExpr::var("h0");
+                let h1 = BoogieExpr::var("h1");
+                let o = BoogieExpr::var("o");
+                let heap_succ = BoogieExpr::app("$HeapSucc", vec![h0.clone(), h1.clone()]);
+                let read1 = BoogieExpr::app("read", vec![h1, o.clone(), BoogieExpr::var(&fname)]);
+                let read0 =
+                    BoogieExpr::app("read", vec![h0.clone(), o.clone(), BoogieExpr::var(&fname)]);
+                let o_alloc = BoogieExpr::app(
+                    "Unbox_Bool",
+                    vec![BoogieExpr::app(
+                        "read",
+                        vec![h0, o.clone(), BoogieExpr::var("alloc")],
+                    )],
+                );
+                let guard = BoogieExpr::and(
+                    heap_succ.clone(),
+                    BoogieExpr::and(BoogieExpr::neq(o, BoogieExpr::var("null")), o_alloc),
+                );
+                ctx.decls.push(BoogieDecl::Axiom {
+                    expr: BoogieExpr::forall(
+                        vec![
+                            ("h0".to_owned(), BoogieSort::Heap),
+                            ("h1".to_owned(), BoogieSort::Heap),
+                            ("o".to_owned(), BoogieSort::Ref),
+                        ],
+                        vec![vec![heap_succ, read1.clone()]],
+                        None,
+                        BoogieExpr::implies(guard, BoogieExpr::eq(read1, read0)),
+                    ),
+                    uses: vec!["Heap".to_owned(), fname],
+                });
+            }
         }
     }
 }

@@ -424,7 +424,7 @@ fn scan_dead_stmts(stmts: &[TypedStmt], out: &mut Vec<(Span, String)>) -> bool {
             | TypedStmtKind::Continue { .. } => {
                 terminated = true;
             }
-            TypedStmtKind::Assert { expr, .. } | TypedStmtKind::Assume { expr }
+            TypedStmtKind::Assert { expr, .. } | TypedStmtKind::Assume { expr, .. }
                 if matches!(expr.kind, TypedExprKind::BoolLit(false)) =>
             {
                 terminated = true;

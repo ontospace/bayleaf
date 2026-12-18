@@ -10,7 +10,7 @@ use bayleaf_resolve::{
 use crate::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    array_dim_length_fn, array_index_field, emit_wf_cmds, lower_assert_expr,
+    WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, lower_assert_expr,
     lower_decreases_pair_typed, lower_expr, obj_in_lowered_frames, wf_expr,
     wf_expr_with_callee_decreases,
 };
@@ -20,6 +20,196 @@ fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<Boog
         Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
     } else {
         fuel.cloned()
+    }
+}
+
+fn emit_tautology_assert_seeds(
+    pb: &mut ProcBuilder<'_, '_>,
+    expr: &TypedExpr,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let seed_root = match &expr.kind {
+        TypedExprKind::Binary {
+            op: bayleaf_syntax::BinOp::Or,
+            left,
+            right,
+        } => {
+            if let TypedExprKind::Unary {
+                op: bayleaf_syntax::UnOp::Not,
+                expr: r,
+            } = &right.kind
+                && lower_expr(pb.ctx, left, &pb.env, fuel.cloned())
+                    == lower_expr(pb.ctx, r, &pb.env, fuel.cloned())
+            {
+                Some(left.as_ref())
+            } else if let TypedExprKind::Unary {
+                op: bayleaf_syntax::UnOp::Not,
+                expr: l,
+            } = &left.kind
+                && lower_expr(pb.ctx, l, &pb.env, fuel.cloned())
+                    == lower_expr(pb.ctx, right, &pb.env, fuel.cloned())
+            {
+                Some(right.as_ref())
+            } else if matches!(right.kind, TypedExprKind::BoolLit(true)) {
+                Some(left.as_ref())
+            } else {
+                None
+            }
+        }
+        TypedExprKind::Binary {
+            op:
+                bayleaf_syntax::BinOp::Eq
+                | bayleaf_syntax::BinOp::Equiv
+                | bayleaf_syntax::BinOp::Implies,
+            left,
+            right,
+        } if lower_expr(pb.ctx, left, &pb.env, fuel.cloned())
+            == lower_expr(pb.ctx, right, &pb.env, fuel.cloned()) =>
+        {
+            Some(left.as_ref())
+        }
+        _ => None,
+    };
+    if let Some(root) = seed_root {
+        seed_assert_terms(pb, root, fuel, out);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn seed_assert_terms(
+    pb: &mut ProcBuilder<'_, '_>,
+    expr: &TypedExpr,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    match &expr.kind {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            let val = lower_expr(pb.ctx, expr, &pb.env, fuel.cloned());
+            let sort = pb.ctx.sort_of_ty(&expr.ty);
+            let seed_var = pb.ctx.fresh_var("assert_seed");
+            pb.locals.push((seed_var.clone(), sort));
+            out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                BoogieExpr::var(&seed_var),
+                val,
+            )));
+            if let Some(k) = prefix_k {
+                seed_assert_terms(pb, k, fuel, out);
+            }
+            if let Some(r) = receiver {
+                seed_assert_terms(pb, r, fuel, out);
+            }
+            for a in args {
+                seed_assert_terms(pb, a, fuel, out);
+            }
+        }
+        TypedExprKind::Apply { callee, args } => {
+            let val = lower_expr(pb.ctx, expr, &pb.env, fuel.cloned());
+            let sort = pb.ctx.sort_of_ty(&expr.ty);
+            let seed_var = pb.ctx.fresh_var("assert_seed");
+            pb.locals.push((seed_var.clone(), sort));
+            out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                BoogieExpr::var(&seed_var),
+                val,
+            )));
+            seed_assert_terms(pb, callee, fuel, out);
+            for a in args {
+                seed_assert_terms(pb, a, fuel, out);
+            }
+        }
+        TypedExprKind::Binary {
+            op:
+                bayleaf_syntax::BinOp::And | bayleaf_syntax::BinOp::Or | bayleaf_syntax::BinOp::Implies,
+            left,
+            ..
+        } => seed_assert_terms(pb, left, fuel, out),
+        TypedExprKind::Binary {
+            op: bayleaf_syntax::BinOp::Explies,
+            right,
+            ..
+        } => seed_assert_terms(pb, right, fuel, out),
+        TypedExprKind::Binary { left, right, .. } => {
+            seed_assert_terms(pb, left, fuel, out);
+            seed_assert_terms(pb, right, fuel, out);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            seed_assert_terms(pb, k, fuel, out);
+            seed_assert_terms(pb, left, fuel, out);
+            seed_assert_terms(pb, right, fuel, out);
+        }
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => seed_assert_terms(pb, e, fuel, out),
+        TypedExprKind::If { cond, .. } => seed_assert_terms(pb, cond, fuel, out),
+        TypedExprKind::Index { receiver, indices } => {
+            seed_assert_terms(pb, receiver, fuel, out);
+            for i in indices {
+                seed_assert_terms(pb, i, fuel, out);
+            }
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            seed_assert_terms(pb, receiver, fuel, out);
+            seed_assert_terms(pb, index, fuel, out);
+            seed_assert_terms(pb, value, fuel, out);
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            seed_assert_terms(pb, receiver, fuel, out);
+            if let Some(s) = start {
+                seed_assert_terms(pb, s, fuel, out);
+            }
+            if let Some(e) = end {
+                seed_assert_terms(pb, e, fuel, out);
+            }
+        }
+        TypedExprKind::DatatypeCtor { args, .. }
+        | TypedExprKind::Tuple(args)
+        | TypedExprKind::SeqDisplay(args)
+        | TypedExprKind::SetDisplay { elems: args, .. }
+        | TypedExprKind::MultiSetDisplay(args)
+        | TypedExprKind::NewObject { args, .. } => {
+            for a in args {
+                seed_assert_terms(pb, a, fuel, out);
+            }
+        }
+        TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            seed_assert_terms(pb, callee, fuel, out);
+            for a in args {
+                seed_assert_terms(pb, a, fuel, out);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                seed_assert_terms(pb, k, fuel, out);
+                seed_assert_terms(pb, v, fuel, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1520,6 +1710,17 @@ impl ProcBuilder<'_, '_> {
         let mut obs = Vec::new();
         wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
         emit_wf_cmds(self.ctx, obs, out);
+    }
+
+    fn emit_wf_assumed(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
+        let fuel = default_fuel();
+        let mut obs = Vec::new();
+        wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
+        for item in obs {
+            match item {
+                WfItem::Assert(_, _, g) | WfItem::Assume(g) => out.push(BoogieCmd::Assume(g)),
+            }
+        }
     }
 
     fn emit_postconditions(&mut self, return_span: Span, out: &mut Vec<BoogieCmd>) {
@@ -4559,7 +4760,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 return;
             }
             pb.emit_wf(expr, out);
-            let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel);
+            let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel.clone());
             let meta = pb.ctx.alloc_assert_full(
                 sp,
                 None,
@@ -4569,6 +4770,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 *is_focus,
             );
             out.push(BoogieCmd::Assert(meta, le));
+            emit_tautology_assert_seeds(pb, expr, fuel.as_ref(), out);
             if matches!(
                 expr.kind,
                 bayleaf_resolve::TypedExprKind::Quantifier {
@@ -4582,7 +4784,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             }
             pb.ctx.in_ghost_wf = prev_ghost;
         }
-        TypedStmtKind::Assume { expr } => {
+        TypedStmtKind::Assume { expr, assume_wf } => {
             let prev_ghost = pb.ctx.in_ghost_wf;
             pb.ctx.in_ghost_wf = true;
             let is_synth_induction = matches!(
@@ -4590,7 +4792,9 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 bayleaf_resolve::TypedExprKind::Quantifier { binders, .. }
                     if binders.iter().any(|b| b.id.0 >= 2_000_000)
             );
-            if !is_synth_induction {
+            if *assume_wf {
+                pb.emit_wf_assumed(expr, out);
+            } else if !is_synth_induction {
                 pb.emit_wf(expr, out);
             }
             let eff_fuel = if is_synth_induction {
@@ -5545,6 +5749,25 @@ fn lower_while(
             BoogieExpr::bin(op, var_e, src_e),
         )));
     }
+    for lid in mono_info.nonneg_countdown {
+        if let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned() {
+            let init_slot = if let Some((slot, _)) = mono_slot_by_id.get(&lid) {
+                slot.clone()
+            } else {
+                let slot = pb.ctx.fresh_var("mono_init");
+                pb.locals.push((slot.clone(), BoogieSort::Int));
+                out.push(BoogieCmd::Assign(vec![(
+                    slot.clone(),
+                    BoogieExpr::var(&vname),
+                )]));
+                slot
+            };
+            out.push(BoogieCmd::Assume(BoogieExpr::implies(
+                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), BoogieExpr::var(init_slot)),
+                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), BoogieExpr::var(vname)),
+            )));
+        }
+    }
 
     // 3. Assume all invariants (and bounded initial-decreases invariant) at loop head.
     let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
@@ -5891,16 +6114,97 @@ fn classify_local_update(target: LocalId, rhs: &TypedExpr) -> MonoKind {
     MonoKind::NonMono
 }
 
-fn scan_mono_stmts(stmts: &[TypedStmt], state: &mut HashMap<LocalId, Option<MonoKind>>) {
-    for stmt in stmts {
-        scan_mono_stmt(stmt, state);
+fn is_unit_countdown_expr(target: LocalId, rhs: &TypedExpr) -> bool {
+    let is_target = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == target);
+    let is_one = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::IntLit(n) if n == "1");
+    let is_neg_one = |e: &TypedExpr| match &e.kind {
+        TypedExprKind::IntLit(n) => n == "-1",
+        TypedExprKind::Unary {
+            op: bayleaf_syntax::UnOp::Neg,
+            expr: inner,
+        } => is_one(inner),
+        _ => false,
+    };
+    match &rhs.kind {
+        TypedExprKind::Binary {
+            op: bayleaf_syntax::BinOp::Sub,
+            left,
+            right,
+        } => is_target(left) && is_one(right),
+        TypedExprKind::Binary {
+            op: bayleaf_syntax::BinOp::Add,
+            left,
+            right,
+        } => (is_target(left) && is_neg_one(right)) || (is_target(right) && is_neg_one(left)),
+        _ => false,
     }
 }
 
-fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind>>) {
+fn collect_strict_pos_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
+    let is_zero = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::IntLit(n) if n == "0");
+    let is_one = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::IntLit(n) if n == "1");
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: bayleaf_syntax::BinOp::And,
+            left,
+            right,
+        } => {
+            collect_strict_pos_locals(left, out);
+            collect_strict_pos_locals(right, out);
+        }
+        TypedExprKind::Binary { op, left, right } => match op {
+            bayleaf_syntax::BinOp::Lt if is_zero(left) => {
+                if let TypedExprKind::Local(id, _) = &right.kind {
+                    out.insert(*id);
+                }
+            }
+            bayleaf_syntax::BinOp::Gt if is_zero(right) => {
+                if let TypedExprKind::Local(id, _) = &left.kind {
+                    out.insert(*id);
+                }
+            }
+            bayleaf_syntax::BinOp::Le if is_one(left) => {
+                if let TypedExprKind::Local(id, _) = &right.kind {
+                    out.insert(*id);
+                }
+            }
+            bayleaf_syntax::BinOp::Ge if is_one(right) => {
+                if let TypedExprKind::Local(id, _) = &left.kind {
+                    out.insert(*id);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn scan_mono_stmts(
+    stmts: &[TypedStmt],
+    state: &mut HashMap<LocalId, Option<MonoKind>>,
+    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
+    pos_guards: &HashSet<LocalId>,
+) {
+    for stmt in stmts {
+        scan_mono_stmt(stmt, state, countdown_ok, pos_guards);
+    }
+}
+
+fn mark_non_countdown(countdown_ok: &mut HashMap<LocalId, Option<bool>>, id: LocalId) {
+    if let Some(entry) = countdown_ok.get_mut(&id) {
+        *entry = Some(false);
+    }
+}
+
+fn scan_mono_stmt(
+    stmt: &TypedStmt,
+    state: &mut HashMap<LocalId, Option<MonoKind>>,
+    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
+    pos_guards: &HashSet<LocalId>,
+) {
     match &stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
-            scan_mono_stmts(xs, state);
+            scan_mono_stmts(xs, state, countdown_ok, pos_guards);
         }
         TypedStmtKind::Assign { lhs, rhs } => {
             if lhs.len() == rhs.len() {
@@ -5913,6 +6217,14 @@ fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind
                             TypedAssignRhs::Havoc(_) => MonoKind::NonMono,
                         };
                         *entry = Some(combine_mono(*entry, next));
+                        let step_ok = matches!(
+                            r,
+                            TypedAssignRhs::Expr(e)
+                                if pos_guards.contains(id) && is_unit_countdown_expr(*id, e)
+                        );
+                        if let Some(cd) = countdown_ok.get_mut(id) {
+                            *cd = Some(cd.unwrap_or(true) && step_ok);
+                        }
                     }
                 }
             } else {
@@ -5921,6 +6233,7 @@ fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind
                         && let Some(entry) = state.get_mut(id)
                     {
                         *entry = Some(MonoKind::NonMono);
+                        mark_non_countdown(countdown_ok, *id);
                     }
                 }
             }
@@ -5931,6 +6244,7 @@ fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind
                     && let Some(entry) = state.get_mut(id)
                 {
                     *entry = Some(MonoKind::NonMono);
+                    mark_non_countdown(countdown_ok, *id);
                 }
             }
         }
@@ -5940,26 +6254,37 @@ fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind
                     && let Some(entry) = state.get_mut(id)
                 {
                     *entry = Some(MonoKind::NonMono);
+                    mark_non_countdown(countdown_ok, *id);
                 }
             }
         }
         TypedStmtKind::If {
+            cond,
             then_branch,
             else_branch,
-            ..
         } => {
-            scan_mono_stmts(then_branch, state);
+            let mut then_pos = pos_guards.clone();
+            if let Some(c) = cond {
+                collect_strict_pos_locals(c, &mut then_pos);
+            }
+            scan_mono_stmts(then_branch, state, countdown_ok, &then_pos);
             if let Some(el) = else_branch {
-                scan_mono_stmt(el, state);
+                scan_mono_stmt(el, state, countdown_ok, pos_guards);
             }
         }
         TypedStmtKind::IfCase { cases } => {
-            for (_, b, _) in cases {
-                scan_mono_stmts(b, state);
+            for (g, b, _) in cases {
+                let mut case_pos = pos_guards.clone();
+                collect_strict_pos_locals(g, &mut case_pos);
+                scan_mono_stmts(b, state, countdown_ok, &case_pos);
             }
         }
-        TypedStmtKind::While { body: Some(b), .. } => scan_mono_stmts(b, state),
-        TypedStmtKind::Label { stmt: inner, .. } => scan_mono_stmt(inner, state),
+        TypedStmtKind::While { body: Some(b), .. } => {
+            scan_mono_stmts(b, state, countdown_ok, pos_guards);
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => {
+            scan_mono_stmt(inner, state, countdown_ok, pos_guards);
+        }
         _ => {}
     }
 }
@@ -5968,6 +6293,7 @@ fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind
 struct LoopMonotonicInfo {
     monotonic: Vec<(LocalId, bool)>,
     copy_from: Vec<(LocalId, LocalId, Option<bool>)>,
+    nonneg_countdown: Vec<LocalId>,
 }
 
 fn collect_loop_monotonic_vars(
@@ -5988,9 +6314,13 @@ fn collect_loop_monotonic_vars(
     if state.is_empty() {
         return LoopMonotonicInfo::default();
     }
-    scan_mono_stmts(stmts, &mut state);
+    let mut countdown_ok: HashMap<LocalId, Option<bool>> =
+        state.keys().copied().map(|id| (id, None)).collect();
+    let pos_guards = HashSet::new();
+    scan_mono_stmts(stmts, &mut state, &mut countdown_ok, &pos_guards);
     let mut monotonic = Vec::new();
     let mut copy_from = Vec::new();
+    let mut nonneg_countdown = Vec::new();
     for id in modified {
         match state.get(id).copied().flatten() {
             Some(MonoKind::Inc) => monotonic.push((*id, true)),
@@ -6000,9 +6330,13 @@ fn collect_loop_monotonic_vars(
             Some(MonoKind::DecOrCopy(src)) => copy_from.push((*id, src, Some(false))),
             _ => {}
         }
+        if countdown_ok.get(id).copied().flatten() == Some(true) {
+            nonneg_countdown.push(*id);
+        }
     }
     LoopMonotonicInfo {
         monotonic,
         copy_from,
+        nonneg_countdown,
     }
 }

@@ -5696,6 +5696,16 @@ fn resolve_quantifier(
     let has_induction = attrs.iter().any(|attr| {
         attr.name == "induction" && !matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
     });
+    let no_split = attrs.iter().any(|attr| {
+        attr.name == "split" && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
+    });
+    let allow_matching_loop = attrs.iter().any(|attr| {
+        attr.name == "matchingloop" && !matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
+    });
+    let no_matching_loop_rewrite = attrs.iter().any(|attr| {
+        attr.name == "matchinglooprewrite"
+            && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
+    });
 
     TypedExpr {
         kind: TypedExprKind::Quantifier {
@@ -5705,6 +5715,9 @@ fn resolve_quantifier(
             body: Box::new(r_body),
             triggers: r_triggers,
             has_induction,
+            no_split,
+            allow_matching_loop,
+            no_matching_loop_rewrite,
         },
         ty: Ty::Bool,
         span,

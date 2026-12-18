@@ -52,6 +52,7 @@ pub struct ClassHir {
     pub consts: Vec<DefId>,
     pub functions: Vec<DefId>,
     pub methods: Vec<DefId>,
+    pub immutable_fields: Vec<String>,
     pub is_iterator: bool,
     pub span: Span,
 }
@@ -442,6 +443,9 @@ pub enum TypedExprKind {
         body: Box<TypedExpr>,
         triggers: Vec<Vec<TypedExpr>>,
         has_induction: bool,
+        no_split: bool,
+        allow_matching_loop: bool,
+        no_matching_loop_rewrite: bool,
     },
     Lambda {
         params: Vec<VarDeclHir>,
@@ -637,6 +641,7 @@ pub enum TypedStmtKind {
     },
     Assume {
         expr: TypedExpr,
+        assume_wf: bool,
     },
     Expect {
         expr: TypedExpr,

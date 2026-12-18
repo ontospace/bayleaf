@@ -925,12 +925,18 @@ fn build_multi_param_induction_assumption(
             body: Box::new(body),
             triggers: Vec::new(),
             has_induction: false,
+            no_split: false,
+            allow_matching_loop: false,
+            no_matching_loop_rewrite: false,
         },
         ty: Ty::Bool,
         span: sp,
     };
     Some(TypedStmt {
-        kind: TypedStmtKind::Assume { expr: quant },
+        kind: TypedStmtKind::Assume {
+            expr: quant,
+            assume_wf: false,
+        },
         span: sp,
     })
 }
@@ -1148,13 +1154,19 @@ fn build_induction_assumption(
             body: Box::new(body),
             triggers,
             has_induction: false,
+            no_split: false,
+            allow_matching_loop: false,
+            no_matching_loop_rewrite: false,
         },
         ty: Ty::Bool,
         span: sp,
     };
 
     Some(TypedStmt {
-        kind: TypedStmtKind::Assume { expr: quant },
+        kind: TypedStmtKind::Assume {
+            expr: quant,
+            assume_wf: false,
+        },
         span: sp,
     })
 }

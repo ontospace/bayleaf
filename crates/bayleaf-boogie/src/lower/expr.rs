@@ -4703,8 +4703,20 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             ));
             out.push(WfItem::Assume(assume_lc));
         }
-        TypedStmtKind::Assume { expr: e } => {
-            wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+        TypedStmtKind::Assume { expr: e, assume_wf } => {
+            if *assume_wf {
+                let mut obs = Vec::new();
+                wf_expr_inner(ctx, e, env, current_fn, fuel, &mut obs);
+                for item in obs {
+                    match item {
+                        WfItem::Assert(_, _, g) | WfItem::Assume(g) => {
+                            out.push(WfItem::Assume(g));
+                        }
+                    }
+                }
+            } else {
+                wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            }
             out.push(WfItem::Assume(lower_expr(ctx, e, env, fuel.cloned())));
         }
         TypedStmtKind::Block(stmts) | TypedStmtKind::Opaque { body: stmts, .. } => {

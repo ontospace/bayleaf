@@ -4653,4 +4653,146 @@ lemma TheoremTree(e: ExprTree, v: int)
             "non-literal DatatypeCtor/SeqDisplay Lit* gating avoids infinite unrolling on SubstExpr/SubstSeq",
         );
     }
+
+    #[test]
+    fn wave2n_alt_loop_nonneg_countdown() {
+        assert_verify_ok(
+            &[],
+            r"
+method Countdown(a: nat, b: nat) returns (r: int)
+{
+  var n := a;
+  var m := b;
+  while
+    invariant 0 <= n && 0 <= m
+    decreases n, m
+  {
+    case 0 < n => n := n - 1;
+    case n == 0 && 0 < m => m := m - 1;
+  }
+  r := n + m;
+  assert r == 0;
+}
+",
+            "AltLoop non-negative countdown preserves 0 <= var invariant",
+        );
+    }
+
+    #[test]
+    fn wave2n_generic_iterator_movenext_copy() {
+        assert_verify_ok(
+            &[],
+            r"
+iterator Iter<T(0)>(s: seq<T>) yields (x: T)
+  yield ensures |xs| <= |s| && x == s[|xs| - 1] && xs == s[..|xs|]
+  ensures xs == s
+{
+  var i := 0;
+  while i < |s|
+    invariant 0 <= i <= |s|
+    invariant xs == s[..i]
+  {
+    x := s[i];
+    yield;
+    assert xs == s[..i + 1];
+    i := i + 1;
+  }
+}
+method CopySeq<T(0)>(s: seq<T>) returns (res: seq<T>)
+  ensures res == s
+{
+  var it := new Iter(s);
+  res := [];
+  while true
+    invariant it.Valid()
+    invariant |it.xs| <= |s|
+    invariant it.xs == s[..|it.xs|]
+    invariant res == it.xs
+    decreases |s| - |it.xs|
+  {
+    var more := it.MoveNext();
+    if !more { break; }
+    res := res + [it.x];
+  }
+}
+",
+            "generic iterator constructor and MoveNext contract preserve immutable params and history",
+        );
+    }
+
+    #[test]
+    fn wave2n_dijkstra_arith_lift_and_no_split_trigger_rejection() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost function f(n: nat): nat
+lemma DijkstraStep(a: nat)
+  requires forall m: nat :: f(f(m)) < f(m + 1)
+  ensures f(a) <= f(f(a)) || f(f(a)) < f(a + 1)
+{
+}
+",
+            "matching-loop arith lifting lifts m + 1 so Dijkstra-style quantifier verifies quickly",
+        );
+        assert_verify_err(
+            &[],
+            r"
+ghost predicate P(x: int)
+ghost predicate R(x: int)
+ghost function g(x: int): int
+lemma NoSplitRejectsLoop(a: int)
+  requires P(a)
+  requires forall x {:split false} :: P(x) ==> P(g(x)) && R(x)
+  ensures exists y :: R(y)
+{
+}
+",
+            "{:split false} + matching-loop rejection avoids unsoundly picking looping {P(x)}",
+        );
+    }
+
+    #[test]
+    fn wave2n_tautology_assert_seed_and_calc_explies_wf() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost predicate P(i: int)
+ghost predicate Q(i: int)
+lemma ExistsSeed()
+  requires P(0)
+  ensures exists i {:split false} {:matchinglooprewrite false} :: P(i) || (Q(i) ==> P(i + 1))
+{
+  assert Q(0) || !Q(0);
+}
+",
+            "tautological assert Q(0) || !Q(0) seeds E-graph ground term so {Q(i)} triggers",
+        );
+        assert_verify_ok(
+            &[],
+            r"
+ghost function f(n: nat): nat
+lemma Ping(j: nat, n: nat)
+  requires forall m: nat :: f(f(m)) < f(m + 1)
+  ensures j <= n ==> j <= f(n)
+{
+  if 0 < j {
+    calc {
+      j <= f(n);
+    ==
+      j - 1 < f(n);
+    <==
+      j - 1 <= f(f(n - 1)) && 1 <= n;
+    <== { Ping(j - 1, f(n - 1)); }
+      j - 1 <= f(n - 1) && 1 <= n;
+    <== { Ping(j - 1, n - 1); }
+      j - 1 <= n - 1 && 1 <= n;
+    ==
+      j <= n;
+    }
+  }
+}
+",
+            "calc <== assumes premise WF like upstream Dafny so Dijkstra Ping verifies cleanly",
+        );
+    }
 }

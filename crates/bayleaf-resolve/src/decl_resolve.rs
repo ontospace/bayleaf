@@ -129,6 +129,7 @@ pub struct PendingOpaque {
 #[derive(Debug)]
 pub struct PendingIterator {
     pub class_id: DefId,
+    pub ctor_id: DefId,
     pub valid_fn_id: DefId,
     pub move_next_id: DefId,
     pub mod_idx: usize,
@@ -593,6 +594,7 @@ fn register_class(
         consts: Vec::new(),
         functions: Vec::new(),
         methods: Vec::new(),
+        immutable_fields: Vec::new(),
         is_iterator: false,
         span: c.span,
     });
@@ -760,6 +762,7 @@ fn register_iterator(
     pending: &mut PendingUnits,
 ) {
     let class_id = ctx.alloc_def();
+    let ctor_id = ctx.alloc_def();
     let valid_fn_id = ctx.alloc_def();
     let move_next_id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
@@ -778,12 +781,13 @@ fn register_iterator(
         module_path: mod_path.clone(),
         name: it.name.name.clone(),
         boogie_name,
-        type_params: tp_hirs.clone(),
+        type_params: tp_hirs,
         extends: Vec::new(),
         fields: Vec::new(),
         consts: Vec::new(),
         functions: vec![valid_fn_id],
-        methods: vec![move_next_id],
+        methods: vec![ctor_id, move_next_id],
+        immutable_fields: Vec::new(),
         is_iterator: true,
         span: it.span,
     });
@@ -808,7 +812,7 @@ fn register_iterator(
         fuel: None,
         resource_limit: None,
         time_limit: None,
-        type_params: tp_hirs.clone(),
+        type_params: Vec::new(),
         k_param: None,
         this_param: None,
         params: Vec::new(),
@@ -817,11 +821,51 @@ fn register_iterator(
         requires: Vec::new(),
         ensures: Vec::new(),
         reads: Vec::new(),
-        reads_star: false,
+        reads_star: true,
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
         by_method: None,
+        file_id,
+        is_included: true,
+        span: it.span,
+    });
+
+    ctx.program.methods.push(MethodHir {
+        id: ctor_id,
+        module_path: mod_path.clone(),
+        name: "constructor".to_owned(),
+        full_name: format!("{}.constructor", it.name.name),
+        boogie_name: make_boogie_name(&mod_path, Some(&it.name.name), "constructor"),
+        enclosing_datatype: Some(class_id),
+        is_static: false,
+        kind: MethodKind::Constructor,
+        is_ghost: false,
+        is_test: false,
+        is_opaque: false,
+        is_axiom: false,
+        is_concurrent: false,
+        verify_disabled: true,
+        is_recursive: false,
+        scc_id: None,
+        induction_disabled: false,
+        induction_vars: Vec::new(),
+        resource_limit: None,
+        time_limit: None,
+        type_params: Vec::new(),
+        k_param: None,
+        this_param: None,
+        params: Vec::new(),
+        returns: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        reads: Vec::new(),
+        has_explicit_reads: false,
+        reads_star: false,
+        modifies: Vec::new(),
+        decreases: Vec::new(),
+        has_explicit_decreases: false,
+        body: None,
         file_id,
         is_included: true,
         span: it.span,
@@ -849,7 +893,7 @@ fn register_iterator(
         induction_vars: Vec::new(),
         resource_limit: None,
         time_limit: None,
-        type_params: tp_hirs,
+        type_params: Vec::new(),
         k_param: None,
         this_param: None,
         params: Vec::new(),
@@ -880,6 +924,7 @@ fn register_iterator(
 
     pending.iterators.push(PendingIterator {
         class_id,
+        ctor_id,
         valid_fn_id,
         move_next_id,
         mod_idx,
@@ -4607,12 +4652,15 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
 
     for it in &pending.iterators {
         let mut fields = Vec::new();
+        let mut immutable_fields = Vec::new();
+        let mut ctor_params = Vec::new();
         for p in &it.decl.params {
             if let Some(n) = &p.name {
                 let ty = match &p.ty {
                     Some(t) => resolve_type_expr(ctx, it.mod_idx, &it.type_param_map, t),
                     None => ctx.unifier.fresh_proxy(),
                 };
+                immutable_fields.push(n.name.clone());
                 fields.push(FieldHir {
                     name: n.name.clone(),
                     ty: ty.clone(),
@@ -4623,11 +4671,22 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 if !fields.iter().any(|f| f.name == hist_name) {
                     fields.push(FieldHir {
                         name: hist_name,
-                        ty: Ty::Seq(Box::new(ty)),
+                        ty: Ty::Seq(Box::new(ty.clone())),
                         is_ghost: true,
                         span: n.span,
                     });
                 }
+                ctor_params.push(VarDeclHir {
+                    id: ctx.alloc_local(),
+                    name: n.name.clone(),
+                    ty,
+                    is_ghost: p.is_ghost,
+                    is_assumption: false,
+                    is_new: p.is_new,
+                    is_older: false,
+                    default: None,
+                    span: n.span,
+                });
             }
         }
         for y in &it.decl.yields {
@@ -4671,6 +4730,20 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         }
         if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
             ch.fields = fields;
+            ch.immutable_fields = immutable_fields;
+        }
+        let valid_this = build_this_param(ctx, it.class_id, it.decl.span);
+        let ctor_this = build_this_param(ctx, it.class_id, it.decl.span);
+        let mn_this = build_this_param(ctx, it.class_id, it.decl.span);
+        if let Some(vf) = ctx.function_mut(it.valid_fn_id) {
+            vf.this_param = valid_this;
+        }
+        if let Some(ctor_m) = ctx.method_mut(it.ctor_id) {
+            ctor_m.params = ctor_params;
+            ctor_m.this_param = ctor_this;
+        }
+        if let Some(mn_m) = ctx.method_mut(it.move_next_id) {
+            mn_m.this_param = mn_this;
         }
     }
 
@@ -6439,7 +6512,7 @@ fn collect_method_calls_and_funcs(
                 collect_func_calls(a, funcs);
             }
         }
-        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+        TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e, .. } => {
             collect_func_calls(e, funcs);
         }
         TypedStmtKind::If {
