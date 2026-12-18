@@ -120,6 +120,38 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
         });
     }
 
+    for (fname, bop) in [
+        ("Mul", BBinOp::Mul),
+        ("Div", BBinOp::Div),
+        ("Mod", BBinOp::Mod),
+    ] {
+        d.push(BoogieDecl::Function {
+            name: fname.to_owned(),
+            params: vec![
+                ("x".to_owned(), BoogieSort::Int),
+                ("y".to_owned(), BoogieSort::Int),
+            ],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: vec![fname.to_owned()],
+        });
+        let x = BoogieExpr::var("x");
+        let y = BoogieExpr::var("y");
+        let app = BoogieExpr::app(fname, vec![x.clone(), y.clone()]);
+        d.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![
+                    ("x".to_owned(), BoogieSort::Int),
+                    ("y".to_owned(), BoogieSort::Int),
+                ],
+                vec![vec![app.clone()]],
+                None,
+                BoogieExpr::eq(app, BoogieExpr::bin(bop, x, y)),
+            ),
+            uses: vec![fname.to_owned()],
+        });
+    }
+
     // Character bounds
     let n = BoogieExpr::var("n");
     let char_pred = if unicode_char {

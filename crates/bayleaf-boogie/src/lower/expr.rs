@@ -1624,19 +1624,27 @@ fn lower_binary<S: BuildHasher + Clone>(
             Ty::Char => BoogieExpr::app("char#Minus", vec![ll, lr]),
             _ => BoogieExpr::bin(BBinOp::Sub, unwrap_lit_int(ll), unwrap_lit_int(lr)),
         },
-        BinOp::Mul => match lty {
-            Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Intersection", vec![ll, lr]),
-            Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Intersection", vec![ll, lr]),
-            _ => BoogieExpr::bin(BBinOp::Mul, unwrap_lit_int(ll), unwrap_lit_int(lr)),
-        },
-        BinOp::Div => {
-            if matches!(lty, Ty::Real) {
-                BoogieExpr::bin(BBinOp::RealDiv, ll, lr)
-            } else {
-                BoogieExpr::bin(BBinOp::Div, unwrap_lit_int(ll), unwrap_lit_int(lr))
+        BinOp::Mul => {
+            let in_lit_unroll = ctx.lit_unroll_scc.is_some() || ctx.lit_unroll_all_rec;
+            match lty {
+                Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Intersection", vec![ll, lr]),
+                Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Intersection", vec![ll, lr]),
+                _ if matches!(base_lty, Ty::Real) => BoogieExpr::bin(BBinOp::Mul, ll, lr),
+                _ => lower_int_mul(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll),
             }
         }
-        BinOp::Mod => BoogieExpr::bin(BBinOp::Mod, unwrap_lit_int(ll), unwrap_lit_int(lr)),
+        BinOp::Div => {
+            if matches!(base_lty, Ty::Real) {
+                BoogieExpr::bin(BBinOp::RealDiv, ll, lr)
+            } else {
+                let in_lit_unroll = ctx.lit_unroll_scc.is_some() || ctx.lit_unroll_all_rec;
+                lower_int_div(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll)
+            }
+        }
+        BinOp::Mod => {
+            let in_lit_unroll = ctx.lit_unroll_scc.is_some() || ctx.lit_unroll_all_rec;
+            lower_int_mod(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll)
+        }
         BinOp::Lt => match lty {
             Ty::Seq(_) => BoogieExpr::and(
                 BoogieExpr::bin(
@@ -4322,6 +4330,38 @@ fn collect_pat_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
             collect_pat_locals(right, out);
         }
         _ => {}
+    }
+}
+
+fn is_int_lit_expr(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::IntLit(_) => true,
+        BoogieExpr::Unary(BUnOp::Neg, inner) => matches!(inner.as_ref(), BoogieExpr::IntLit(_)),
+        _ => false,
+    }
+}
+
+fn lower_int_mul(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> BoogieExpr {
+    if in_lit_unroll || is_int_lit_expr(&lhs) || is_int_lit_expr(&rhs) {
+        BoogieExpr::bin(BBinOp::Mul, lhs, rhs)
+    } else {
+        BoogieExpr::app("Mul", vec![lhs, rhs])
+    }
+}
+
+fn lower_int_div(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> BoogieExpr {
+    if in_lit_unroll || is_int_lit_expr(&rhs) {
+        BoogieExpr::bin(BBinOp::Div, lhs, rhs)
+    } else {
+        BoogieExpr::app("Div", vec![lhs, rhs])
+    }
+}
+
+fn lower_int_mod(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> BoogieExpr {
+    if in_lit_unroll || is_int_lit_expr(&rhs) {
+        BoogieExpr::bin(BBinOp::Mod, lhs, rhs)
+    } else {
+        BoogieExpr::app("Mod", vec![lhs, rhs])
     }
 }
 

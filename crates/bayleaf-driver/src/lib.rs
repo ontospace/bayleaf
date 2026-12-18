@@ -5082,4 +5082,87 @@ method CheckStack(s: seq<Node>)
             "quantifier with {:matchinglooprewrite false} avoids Seq#Index matching loop via field trigger",
         );
     }
+
+    #[test]
+    fn wave2p_calc_eq_then_neq_contradiction() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost function f(s: seq<int>): seq<int> { [] }
+lemma CalcNeq(a: seq<int>)
+  requires |a| == 1 && a == f(a)
+  ensures a == []
+{
+  calc {
+    a;
+  ==
+    f(a);
+  ==
+    [];
+  !=
+    a;
+  }
+}
+",
+            "calc chain with == steps ending in != concludes LHS != RHS",
+        );
+    }
+
+    #[test]
+    fn wave2p_induction3_comm_add_dual_fuel() {
+        assert_verify_ok(
+            &["--induction=3"],
+            r"
+datatype Nat = Zero | Suc(Nat)
+
+function add(x: Nat, y: Nat): Nat {
+  match x
+  case Zero => y
+  case Suc(x') => Suc(add(x', y))
+}
+
+function add_alt(x: Nat, y: Nat): Nat {
+  match y
+  case Zero => x
+  case Suc(y') => Suc(add_alt(x, y'))
+}
+
+lemma CommAdd()
+  ensures forall m, n :: add(m, n) == add(n, m)
+{
+  assert forall m, n :: add(m, n) == add(n, m);
+}
+",
+            "assert forall induction=3 proves commutativity via dual-fuel lexicographic IH",
+        );
+    }
+
+    #[test]
+    fn wave2p_nonlinear_mul_mod_congruence() {
+        assert_verify_ok(
+            &[],
+            r"
+lemma ModProp(n: int, k: int, base: int)
+  requires 2 <= base
+  ensures (n + base * k) % base == n % base
+
+lemma CalcNonlinearMod(x: int, a1: int, base: int)
+  requires 2 <= base && -base < x < 0
+  ensures (x + base * a1) % base == x + base
+{
+  var a1m := a1 - 1;
+  calc {
+    (x + base * a1) % base;
+  == { assert base * a1 == base + base * a1m; }
+    ((x + base) + base * a1m) % base;
+  == { ModProp(x + base, a1m, base); }
+    (x + base) % base;
+  ==
+    x + base;
+  }
+}
+",
+            "nonlinear mul/mod lowering via Mul/Mod helpers solves modular calc fast",
+        );
+    }
 }

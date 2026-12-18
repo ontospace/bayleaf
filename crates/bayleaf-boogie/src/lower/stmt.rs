@@ -5207,11 +5207,18 @@ fn build_multi_assert_forall_ih(
         });
     }
     ih_guards.push(disj?);
-    let ih_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
+    let base_fuel = Some(BoogieExpr::var("$LZ"));
+    let step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
     if let Some(r) = range {
-        ih_guards.push(lower_expr(pb.ctx, r, &q_env, ih_fuel.clone()));
+        ih_guards.push(lower_expr(pb.ctx, r, &q_env, step_fuel.clone()));
     }
-    let ih_goal = lower_expr(pb.ctx, body, &q_env, ih_fuel);
+    let base_goal = lower_expr(pb.ctx, body, &q_env, base_fuel);
+    let step_goal = lower_expr(pb.ctx, body, &q_env, step_fuel);
+    let ih_goal = if base_goal == step_goal {
+        step_goal
+    } else {
+        BoogieExpr::and(base_goal, step_goal)
+    };
     let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
         BoogieExpr::implies(g, ih_goal)
     } else {

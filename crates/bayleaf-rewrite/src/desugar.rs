@@ -1411,6 +1411,11 @@ fn combine_calc_op(default_op: BinOp, lines: &[bayleaf_resolve::TypedCalcLine]) 
     if ops.iter().all(|o| *o == BinOp::Eq) {
         return BinOp::Eq;
     }
+    if ops.iter().filter(|o| **o == BinOp::Neq).count() == 1
+        && ops.iter().all(|o| matches!(o, BinOp::Eq | BinOp::Neq))
+    {
+        return BinOp::Neq;
+    }
     if ops.contains(&BinOp::Lt)
         && ops
             .iter()
@@ -1437,6 +1442,16 @@ fn combine_calc_op(default_op: BinOp, lines: &[bayleaf_resolve::TypedCalcLine]) 
     {
         return if ops.contains(&BinOp::Implies) {
             BinOp::Implies
+        } else {
+            BinOp::Equiv
+        };
+    }
+    if ops
+        .iter()
+        .all(|o| matches!(o, BinOp::Explies | BinOp::Equiv | BinOp::Eq))
+    {
+        return if ops.contains(&BinOp::Explies) {
+            BinOp::Explies
         } else {
             BinOp::Equiv
         };
