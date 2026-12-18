@@ -7,7 +7,7 @@ use bayleaf_syntax::{
 };
 
 use crate::decl_resolve::{
-    PendingUnits, has_attr, make_local_scope_for_callable, resolve_type_expr,
+    PendingUnits, attr_bool, has_attr, make_local_scope_for_callable, resolve_type_expr,
 };
 use crate::expr_resolve::{
     conjoin_binder_ranges, fill_default_arg_slots, resolve_bound_vars,
@@ -86,6 +86,413 @@ fn synthesized_autocontract_frame(
         span,
     };
     Some(vec![this_expr, repr_expr])
+}
+
+fn has_autocontracts_false(attrs: &[bayleaf_syntax::Attribute]) -> bool {
+    attr_bool(attrs, "autocontracts") == Some(false)
+}
+
+fn find_owner_valid_fn(ctx: &ResolverCtx, owner: DefId) -> Option<DefId> {
+    let fns = ctx
+        .class_decl(owner)
+        .map(|c| &c.functions)
+        .or_else(|| ctx.trait_decl(owner).map(|t| &t.functions))?;
+    fns.iter().copied().find(|&fid| {
+        ctx.function(fid)
+            .is_some_and(|f| !f.is_static && f.name == "Valid" && f.params.is_empty())
+    })
+}
+
+fn owner_fields(ctx: &ResolverCtx, owner: DefId) -> Vec<crate::hir::FieldHir> {
+    ctx.class_decl(owner)
+        .map(|c| c.fields.clone())
+        .or_else(|| ctx.trait_decl(owner).map(|t| t.fields.clone()))
+        .unwrap_or_default()
+}
+
+fn resolve_trait_is_ref(ctx: &ResolverCtx, id: DefId) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(tr) = ctx.trait_decl(cur) {
+            for ext in &tr.extends {
+                match ext.unwrap_newtype_and_subset_base() {
+                    Ty::Object { .. } => return true,
+                    Ty::Trait { id: pid, .. } => stack.push(*pid),
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn autocontracts_ref_owner(
+    ty: &Ty,
+    ctx: &ResolverCtx,
+    autocontracts: &HashSet<DefId>,
+) -> Option<(DefId, bool)> {
+    match ty.unwrap_subset_base() {
+        Ty::Class { id, nullable, .. } | Ty::Trait { id, nullable, .. }
+            if autocontracts.contains(id) && find_owner_valid_fn(ctx, *id).is_some() =>
+        {
+            Some((*id, *nullable))
+        }
+        _ => None,
+    }
+}
+
+fn is_other_ref_ty(ty: &Ty, ctx: &ResolverCtx) -> Option<bool> {
+    match ty.unwrap_subset_base() {
+        Ty::Class { nullable, .. } | Ty::Array { nullable, .. } | Ty::Object { nullable } => {
+            Some(*nullable)
+        }
+        Ty::Trait { id, nullable, .. } if resolve_trait_is_ref(ctx, *id) => Some(*nullable),
+        _ => None,
+    }
+}
+
+fn make_this_and_repr(
+    ctx: &ResolverCtx,
+    this_ty: &Ty,
+    owner: DefId,
+    span: Span,
+) -> (TypedExpr, TypedExpr) {
+    let repr_ty = owner_fields(ctx, owner)
+        .into_iter()
+        .find(|f| f.name == "Repr")
+        .map_or_else(
+            || Ty::Set(Box::new(Ty::Object { nullable: true })),
+            |f| f.ty,
+        );
+    let this_expr = TypedExpr {
+        kind: TypedExprKind::This,
+        ty: this_ty.clone(),
+        span,
+    };
+    let repr_expr = TypedExpr {
+        kind: TypedExprKind::FieldRead {
+            receiver: Box::new(this_expr.clone()),
+            owner: Some(owner),
+            field: "Repr".to_owned(),
+        },
+        ty: repr_ty,
+        span,
+    };
+    (this_expr, repr_expr)
+}
+
+fn make_bin_bool(op: BinOp, left: TypedExpr, right: TypedExpr, span: Span) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        ty: Ty::Bool,
+        span,
+    }
+}
+
+fn make_valid_call_expr(valid_id: DefId, receiver: TypedExpr, span: Span) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::FunctionCall {
+            func: valid_id,
+            type_args: Vec::new(),
+            receiver: Some(Box::new(receiver)),
+            prefix_k: None,
+            args: Vec::new(),
+        },
+        ty: Ty::Bool,
+        span,
+    }
+}
+
+fn build_valid_field_conjunct(
+    ctx: &ResolverCtx,
+    autocontracts: &HashSet<DefId>,
+    owner: DefId,
+    this_expr: &TypedExpr,
+    this_repr: &TypedExpr,
+    fld: &crate::hir::FieldHir,
+    span: Span,
+) -> Option<TypedExpr> {
+    let f_expr = TypedExpr {
+        kind: TypedExprKind::FieldRead {
+            receiver: Box::new(this_expr.clone()),
+            owner: Some(owner),
+            field: fld.name.clone(),
+        },
+        ty: fld.ty.clone(),
+        span,
+    };
+    let (inner, nullable) =
+        if let Some((fc_id, nullable)) = autocontracts_ref_owner(&fld.ty, ctx, autocontracts) {
+            let fc_valid_id = find_owner_valid_fn(ctx, fc_id);
+            let (_, f_repr) = make_this_and_repr(ctx, &fld.ty, fc_id, span);
+            let f_repr_expr = match f_repr.kind {
+                TypedExprKind::FieldRead { owner, field, .. } => TypedExpr {
+                    kind: TypedExprKind::FieldRead {
+                        receiver: Box::new(f_expr.clone()),
+                        owner,
+                        field,
+                    },
+                    ty: f_repr.ty,
+                    span,
+                },
+                _ => f_repr,
+            };
+            let f_in_repr = make_bin_bool(BinOp::In, f_expr.clone(), this_repr.clone(), span);
+            let frepr_sub = make_bin_bool(BinOp::Le, f_repr_expr.clone(), this_repr.clone(), span);
+            let this_in_frepr = make_bin_bool(BinOp::In, this_expr.clone(), f_repr_expr, span);
+            let this_not_in_frepr = TypedExpr {
+                kind: TypedExprKind::Unary {
+                    op: UnOp::Not,
+                    expr: Box::new(this_in_frepr),
+                },
+                ty: Ty::Bool,
+                span,
+            };
+            let mut inner = make_bin_bool(
+                BinOp::And,
+                make_bin_bool(BinOp::And, f_in_repr, frepr_sub, span),
+                this_not_in_frepr,
+                span,
+            );
+            if let Some(vid) = fc_valid_id {
+                inner = make_bin_bool(
+                    BinOp::And,
+                    inner,
+                    make_valid_call_expr(vid, f_expr.clone(), span),
+                    span,
+                );
+            }
+            (inner, nullable)
+        } else {
+            let nullable = is_other_ref_ty(&fld.ty, ctx)?;
+            (
+                make_bin_bool(BinOp::In, f_expr.clone(), this_repr.clone(), span),
+                nullable,
+            )
+        };
+
+    if nullable {
+        let neq_null = make_bin_bool(
+            BinOp::Neq,
+            f_expr,
+            TypedExpr {
+                kind: TypedExprKind::Null,
+                ty: fld.ty.clone(),
+                span,
+            },
+            span,
+        );
+        Some(make_bin_bool(BinOp::Implies, neq_null, inner, span))
+    } else {
+        Some(inner)
+    }
+}
+
+fn build_autocontracts_valid_prefix(
+    ctx: &ResolverCtx,
+    autocontracts: &HashSet<DefId>,
+    owner: DefId,
+    this_ty: &Ty,
+    span: Span,
+) -> TypedExpr {
+    let (this_expr, this_repr) = make_this_and_repr(ctx, this_ty, owner, span);
+    let mut conjs = Vec::new();
+    conjs.push(make_bin_bool(
+        BinOp::In,
+        this_expr.clone(),
+        this_repr.clone(),
+        span,
+    ));
+    let null_in_repr = make_bin_bool(
+        BinOp::In,
+        TypedExpr {
+            kind: TypedExprKind::Null,
+            ty: Ty::Object { nullable: true },
+            span,
+        },
+        this_repr.clone(),
+        span,
+    );
+    conjs.push(TypedExpr {
+        kind: TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr: Box::new(null_in_repr),
+        },
+        ty: Ty::Bool,
+        span,
+    });
+
+    for fld in owner_fields(ctx, owner) {
+        if fld.name != "Repr"
+            && let Some(conj) = build_valid_field_conjunct(
+                ctx,
+                autocontracts,
+                owner,
+                &this_expr,
+                &this_repr,
+                &fld,
+                span,
+            )
+        {
+            conjs.push(conj);
+        }
+    }
+
+    conjs
+        .into_iter()
+        .reduce(|a, b| make_bin_bool(BinOp::And, a, b, span))
+        .expect("non-empty prefix")
+}
+
+fn wrap_nullable_guard(
+    nullable: bool,
+    f_expr: TypedExpr,
+    cond: TypedExpr,
+    span: Span,
+) -> TypedExpr {
+    if nullable {
+        let f_ty = f_expr.ty.clone();
+        let neq_null = make_bin_bool(
+            BinOp::Neq,
+            f_expr,
+            TypedExpr {
+                kind: TypedExprKind::Null,
+                ty: f_ty,
+                span,
+            },
+            span,
+        );
+        make_bin_bool(BinOp::And, neq_null, cond, span)
+    } else {
+        cond
+    }
+}
+
+fn make_guarded_repr_add(
+    field_lhs: &TypedAssignLhs,
+    cond: TypedExpr,
+    new_repr: TypedExpr,
+    span: Span,
+) -> TypedStmt {
+    let assign = TypedStmt {
+        kind: TypedStmtKind::Assign {
+            lhs: vec![field_lhs.clone()],
+            rhs: vec![TypedAssignRhs::Expr(new_repr)],
+        },
+        span,
+    };
+    TypedStmt {
+        kind: TypedStmtKind::If {
+            cond: Some(cond),
+            then_branch: vec![assign],
+            else_branch: None,
+        },
+        span,
+    }
+}
+
+fn build_autocontracts_repr_maintenance(
+    ctx: &ResolverCtx,
+    autocontracts: &HashSet<DefId>,
+    owner: DefId,
+    this_ty: &Ty,
+    span: Span,
+) -> Vec<TypedStmt> {
+    let (this_expr, this_repr) = make_this_and_repr(ctx, this_ty, owner, span);
+    let repr_ty = this_repr.ty.clone();
+    let field_lhs = TypedAssignLhs::Field {
+        receiver: Box::new(this_expr.clone()),
+        owner: Some(owner),
+        field: "Repr".to_owned(),
+        ty: repr_ty.clone(),
+        span,
+    };
+    let mut out = Vec::new();
+    for fld in owner_fields(ctx, owner) {
+        if fld.name == "Repr" {
+            continue;
+        }
+        let f_expr = TypedExpr {
+            kind: TypedExprKind::FieldRead {
+                receiver: Box::new(this_expr.clone()),
+                owner: Some(owner),
+                field: fld.name,
+            },
+            ty: fld.ty.clone(),
+            span,
+        };
+        let f_singleton = TypedExpr {
+            kind: TypedExprKind::SetDisplay {
+                is_iset: false,
+                elems: vec![f_expr.clone()],
+            },
+            ty: repr_ty.clone(),
+            span,
+        };
+        let f_in_repr = make_bin_bool(BinOp::In, f_expr.clone(), this_repr.clone(), span);
+        let f_not_in_repr = TypedExpr {
+            kind: TypedExprKind::Unary {
+                op: UnOp::Not,
+                expr: Box::new(f_in_repr),
+            },
+            ty: Ty::Bool,
+            span,
+        };
+        let plus_f = TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: BinOp::Add,
+                left: Box::new(this_repr.clone()),
+                right: Box::new(f_singleton),
+            },
+            ty: repr_ty.clone(),
+            span,
+        };
+
+        if let Some((fc_id, nullable)) = autocontracts_ref_owner(&fld.ty, ctx, autocontracts) {
+            let f_repr = TypedExpr {
+                kind: TypedExprKind::FieldRead {
+                    receiver: Box::new(f_expr.clone()),
+                    owner: Some(fc_id),
+                    field: "Repr".to_owned(),
+                },
+                ty: repr_ty.clone(),
+                span,
+            };
+            let frepr_sub = make_bin_bool(BinOp::Le, f_repr.clone(), this_repr.clone(), span);
+            let frepr_not_sub = TypedExpr {
+                kind: TypedExprKind::Unary {
+                    op: UnOp::Not,
+                    expr: Box::new(frepr_sub),
+                },
+                ty: Ty::Bool,
+                span,
+            };
+            let need_add = make_bin_bool(BinOp::Or, f_not_in_repr, frepr_not_sub, span);
+            let cond = wrap_nullable_guard(nullable, f_expr, need_add, span);
+            let new_repr = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(plus_f),
+                    right: Box::new(f_repr),
+                },
+                ty: repr_ty.clone(),
+                span,
+            };
+            out.push(make_guarded_repr_add(&field_lhs, cond, new_repr, span));
+        } else if let Some(nullable) = is_other_ref_ty(&fld.ty, ctx) {
+            let cond = wrap_nullable_guard(nullable, f_expr, f_not_in_repr, span);
+            out.push(make_guarded_repr_add(&field_lhs, cond, plus_f, span));
+        }
+    }
+    out
 }
 
 fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
@@ -544,24 +951,28 @@ fn resolve_function_bodies(
 
         let prev_ghost = scope.in_ghost_or_spec;
         scope.in_ghost_or_spec = true;
-        let (requires, ensures, decreases, has_explicit_decreases) =
+        let (mut requires, ensures, mut decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pf.decl.specs, Some(&f.return_ty));
         let (mut reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
-        if !f.is_static
-            && !reads_star
-            && reads.is_empty()
-            && let Some(owner) = pf.enclosing_datatype
-            && autocontracts.contains(&owner)
-            && let Some(frames) = synthesized_autocontract_frame(ctx, &scope, owner, pf.decl.span)
-        {
-            reads = frames;
-        }
-
-        let body = pf
+        let mut body = pf
             .decl
             .body
             .as_ref()
             .map(|b| resolve_expr(ctx, &mut scope, b, Some(&f.return_ty)));
+        apply_autocontracts_to_fn(
+            ctx,
+            &scope,
+            autocontracts,
+            pf,
+            &f.name,
+            f.is_static,
+            reads_star,
+            has_explicit_decreases,
+            &mut requires,
+            &mut reads,
+            &mut decreases,
+            &mut body,
+        );
         scope.in_ghost_or_spec = prev_ghost;
 
         let by_method = pf.decl.by_method.as_ref().map(|blk| {
@@ -739,17 +1150,7 @@ fn resolve_method_bodies(
             .iter()
             .any(|sp| matches!(sp, SpecClause::Reads { .. }));
         let (reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
-        let mut modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
-        if !m.is_static
-            && m.kind == MethodKind::Method
-            && !pm.decl.is_ghost
-            && modifies.is_empty()
-            && let Some(owner) = pm.enclosing_datatype
-            && autocontracts.contains(&owner)
-            && let Some(frames) = synthesized_autocontract_frame(ctx, &scope, owner, pm.decl.span)
-        {
-            modifies = frames;
-        }
+        let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
 
         let body = pm
             .decl
@@ -769,6 +1170,493 @@ fn resolve_method_bodies(
             target.decreases = decreases;
             target.has_explicit_decreases = has_explicit_decreases;
             target.body = body;
+        }
+    }
+    apply_autocontracts_to_methods(ctx, pending, autocontracts);
+}
+
+fn expr_contains_alloc(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::NewObject { .. } | TypedExprKind::NewArray { .. } => true,
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => expr_contains_alloc(e),
+        TypedExprKind::Binary { left, right, .. } => {
+            expr_contains_alloc(left) || expr_contains_alloc(right)
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            expr_contains_alloc(first) || ops.iter().any(|(_, r)| expr_contains_alloc(r))
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => xs.iter().any(expr_contains_alloc),
+        TypedExprKind::SeqComprehension { len, init } => {
+            expr_contains_alloc(len) || expr_contains_alloc(init)
+        }
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_contains_alloc(k) || expr_contains_alloc(v)),
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            receiver.as_deref().is_some_and(expr_contains_alloc)
+                || args.iter().any(expr_contains_alloc)
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            expr_contains_alloc(callee) || args.iter().any(expr_contains_alloc)
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            expr_contains_alloc(receiver) || indices.iter().any(expr_contains_alloc)
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            expr_contains_alloc(receiver)
+                || start.as_deref().is_some_and(expr_contains_alloc)
+                || end.as_deref().is_some_and(expr_contains_alloc)
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_alloc(cond)
+                || expr_contains_alloc(then_branch)
+                || expr_contains_alloc(else_branch)
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            rhs.iter().any(expr_contains_alloc) || expr_contains_alloc(body)
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            expr_contains_alloc(scrutinee) || cases.iter().any(|c| expr_contains_alloc(&c.body))
+        }
+        TypedExprKind::StmtExpr { stmt, expr } => {
+            stmt_is_mutating(stmt, &HashSet::new()) || expr_contains_alloc(expr)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_is_mutating(stmt: &TypedStmt, read_only: &HashSet<DefId>) -> bool {
+    match &stmt.kind {
+        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
+            xs.iter().any(|s| stmt_is_mutating(s, read_only))
+        }
+        TypedStmtKind::VarDecl {
+            init: Some(TypedVarInit::Assign(rhs)),
+            ..
+        } => rhs
+            .iter()
+            .any(|r| matches!(r, TypedAssignRhs::Expr(e) if expr_contains_alloc(e))),
+        TypedStmtKind::VarDecl {
+            init: Some(TypedVarInit::SuchThat { predicate, .. }),
+            ..
+        } => expr_contains_alloc(predicate),
+        TypedStmtKind::Assign { lhs, rhs } => {
+            lhs.iter().any(|l| {
+                matches!(
+                    l,
+                    TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. }
+                )
+            }) || rhs
+                .iter()
+                .any(|r| matches!(r, TypedAssignRhs::Expr(e) if expr_contains_alloc(e)))
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            lhs.iter().any(|l| {
+                matches!(
+                    l,
+                    TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. }
+                )
+            }) || expr_contains_alloc(predicate)
+        }
+        TypedStmtKind::MethodCall {
+            method,
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            !read_only.contains(method)
+                || outs.iter().any(|l| {
+                    matches!(
+                        l,
+                        TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. }
+                    )
+                })
+                || receiver.as_ref().is_some_and(expr_contains_alloc)
+                || args.iter().any(expr_contains_alloc)
+        }
+        TypedStmtKind::ExprStmt(e) => expr_contains_alloc(e),
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            cond.as_ref().is_some_and(expr_contains_alloc)
+                || then_branch.iter().any(|s| stmt_is_mutating(s, read_only))
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|s| stmt_is_mutating(s, read_only))
+        }
+        TypedStmtKind::IfCase { cases } => cases.iter().any(|(c, body, _)| {
+            expr_contains_alloc(c) || body.iter().any(|s| stmt_is_mutating(s, read_only))
+        }),
+        TypedStmtKind::While { body, .. } | TypedStmtKind::For { body, .. } => body
+            .as_ref()
+            .is_some_and(|xs| xs.iter().any(|s| stmt_is_mutating(s, read_only))),
+        TypedStmtKind::Match { cases, .. } => cases
+            .iter()
+            .any(|c| c.body.iter().any(|s| stmt_is_mutating(s, read_only))),
+        TypedStmtKind::Label { stmt: inner, .. } => stmt_is_mutating(inner, read_only),
+        TypedStmtKind::Forall { body, .. } => body
+            .as_ref()
+            .is_some_and(|xs| xs.iter().any(|s| stmt_is_mutating(s, read_only))),
+        _ => false,
+    }
+}
+
+fn insert_repr_maintenance_in_block(stmts: &mut Vec<TypedStmt>, maintenance: &[TypedStmt]) {
+    if maintenance.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut st in std::mem::take(stmts) {
+        match &mut st.kind {
+            TypedStmtKind::Return { .. } => {
+                out.extend(maintenance.iter().cloned());
+                out.push(st);
+            }
+            TypedStmtKind::Block(xs)
+            | TypedStmtKind::Opaque { body: xs, .. }
+            | TypedStmtKind::While { body: Some(xs), .. }
+            | TypedStmtKind::For { body: Some(xs), .. } => {
+                insert_repr_maintenance_in_block(xs, maintenance);
+                out.push(st);
+            }
+            TypedStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                insert_repr_maintenance_in_block(then_branch, maintenance);
+                if let Some(eb) = else_branch {
+                    if matches!(eb.kind, TypedStmtKind::Return { .. }) {
+                        let ret_stmt = (**eb).clone();
+                        let mut blk = maintenance.to_vec();
+                        blk.push(ret_stmt.clone());
+                        **eb = TypedStmt {
+                            kind: TypedStmtKind::Block(blk),
+                            span: ret_stmt.span,
+                        };
+                    } else {
+                        let mut tmp = vec![(**eb).clone()];
+                        insert_repr_maintenance_in_block(&mut tmp, maintenance);
+                        if tmp.len() == 1 {
+                            **eb = tmp.into_iter().next().expect("len 1");
+                        } else {
+                            let span = eb.span;
+                            **eb = TypedStmt {
+                                kind: TypedStmtKind::Block(tmp),
+                                span,
+                            };
+                        }
+                    }
+                }
+                out.push(st);
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (_, body, _) in cases {
+                    insert_repr_maintenance_in_block(body, maintenance);
+                }
+                out.push(st);
+            }
+            TypedStmtKind::Match { cases, .. } => {
+                for c in cases {
+                    insert_repr_maintenance_in_block(&mut c.body, maintenance);
+                }
+                out.push(st);
+            }
+            TypedStmtKind::Label { stmt: inner, .. } => {
+                let mut tmp = vec![(**inner).clone()];
+                insert_repr_maintenance_in_block(&mut tmp, maintenance);
+                if tmp.len() == 1 {
+                    **inner = tmp.into_iter().next().expect("len 1");
+                } else {
+                    let span = inner.span;
+                    **inner = TypedStmt {
+                        kind: TypedStmtKind::Block(tmp),
+                        span,
+                    };
+                }
+                out.push(st);
+            }
+            _ => out.push(st),
+        }
+    }
+    *stmts = out;
+}
+
+fn apply_autocontracts_to_methods(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    autocontracts: &HashSet<DefId>,
+) {
+    let mut read_only: HashSet<DefId> = pending
+        .methods
+        .iter()
+        .filter_map(|pm| {
+            let m = ctx.method(pm.id)?;
+            (!m.is_static
+                && m.kind == MethodKind::Method
+                && m.body.is_some()
+                && m.modifies.is_empty()
+                && matches!(
+                    pm.enclosing_datatype,
+                    Some(owner) if autocontracts.contains(&owner)
+                ))
+            .then_some(pm.id)
+        })
+        .collect();
+    loop {
+        let mut to_remove = Vec::new();
+        for &mid in &read_only {
+            let Some(m) = ctx.method(mid) else {
+                continue;
+            };
+            if let Some(body) = &m.body
+                && body.iter().any(|s| stmt_is_mutating(s, &read_only))
+            {
+                to_remove.push(mid);
+            }
+        }
+        if to_remove.is_empty() {
+            break;
+        }
+        for mid in to_remove {
+            read_only.remove(&mid);
+        }
+    }
+
+    for pm in &pending.methods {
+        apply_autocontracts_to_one_method(ctx, autocontracts, &read_only, pm);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_autocontracts_to_fn(
+    ctx: &ResolverCtx,
+    scope: &LocalScope,
+    autocontracts: &HashSet<DefId>,
+    pf: &crate::decl_resolve::PendingFunction,
+    fn_name: &str,
+    is_static: bool,
+    reads_star: bool,
+    has_explicit_decreases: bool,
+    requires: &mut Vec<SpecClauseHir>,
+    reads: &mut Vec<TypedExpr>,
+    decreases: &mut Vec<TypedDecreases>,
+    body: &mut Option<TypedExpr>,
+) {
+    if is_static || has_autocontracts_false(&pf.decl.attrs) {
+        return;
+    }
+    let Some(owner) = pf.enclosing_datatype else {
+        return;
+    };
+    if !autocontracts.contains(&owner) {
+        return;
+    }
+    let span = pf.decl.span;
+    if !reads_star
+        && reads.is_empty()
+        && let Some(frames) = synthesized_autocontract_frame(ctx, scope, owner, span)
+    {
+        *reads = frames;
+    }
+    let Some((this_ty, _)) = scope.this_binding.as_ref() else {
+        return;
+    };
+    if fn_name == "Valid" {
+        if !has_explicit_decreases && decreases.is_empty() {
+            let (_, this_repr) = make_this_and_repr(ctx, this_ty, owner, span);
+            *decreases = vec![TypedDecreases::Expr(this_repr)];
+        }
+        if let Some(user_body) = body.take() {
+            let prefix = build_autocontracts_valid_prefix(ctx, autocontracts, owner, this_ty, span);
+            *body = Some(make_bin_bool(BinOp::And, prefix, user_body, span));
+        }
+    } else if fn_name != "Valid'"
+        && let Some(valid_id) = find_owner_valid_fn(ctx, owner)
+    {
+        let (this_expr, _) = make_this_and_repr(ctx, this_ty, owner, span);
+        requires.insert(
+            0,
+            SpecClauseHir {
+                kind: SpecKind::Requires,
+                label: None,
+                is_free: false,
+                expr: make_valid_call_expr(valid_id, this_expr, span),
+                span,
+            },
+        );
+    }
+}
+
+fn append_repr_maintenance_to_body(stmts: &mut Vec<TypedStmt>, maintenance: &[TypedStmt]) {
+    insert_repr_maintenance_in_block(stmts, maintenance);
+    if !matches!(
+        stmts.last().map(|s| &s.kind),
+        Some(TypedStmtKind::Return { .. })
+    ) {
+        stmts.extend(maintenance.iter().cloned());
+    }
+}
+
+fn make_fresh_clause(expr: TypedExpr, span: Span) -> SpecClauseHir {
+    SpecClauseHir {
+        kind: SpecKind::Ensures,
+        label: None,
+        is_free: false,
+        expr: TypedExpr {
+            kind: TypedExprKind::Fresh {
+                at_label: None,
+                expr: Box::new(expr),
+            },
+            ty: Ty::Bool,
+            span,
+        },
+        span,
+    }
+}
+
+fn make_valid_spec(
+    kind: SpecKind,
+    valid_id: DefId,
+    this_expr: TypedExpr,
+    span: Span,
+) -> SpecClauseHir {
+    SpecClauseHir {
+        kind,
+        label: None,
+        is_free: false,
+        expr: make_valid_call_expr(valid_id, this_expr, span),
+        span,
+    }
+}
+
+fn apply_autocontracts_to_one_method(
+    ctx: &mut ResolverCtx,
+    autocontracts: &HashSet<DefId>,
+    read_only: &HashSet<DefId>,
+    pm: &crate::decl_resolve::PendingMethod,
+) {
+    if pm.decl.is_ghost || has_autocontracts_false(&pm.decl.attrs) {
+        return;
+    }
+    let Some(owner) = pm.enclosing_datatype else {
+        return;
+    };
+    if !autocontracts.contains(&owner) {
+        return;
+    }
+    let Some(m) = ctx.method(pm.id).cloned() else {
+        return;
+    };
+    if m.is_static
+        || !matches!(m.kind, MethodKind::Method | MethodKind::Constructor)
+        || m.name == "Valid"
+    {
+        return;
+    }
+    let Some(this_tp) = &m.this_param else {
+        return;
+    };
+    let Some(valid_id) = find_owner_valid_fn(ctx, owner) else {
+        return;
+    };
+    let span = pm.decl.span;
+    let (this_expr, this_repr) = make_this_and_repr(ctx, &this_tp.ty, owner, span);
+    let valid_req_clause = make_valid_spec(SpecKind::Requires, valid_id, this_expr.clone(), span);
+    let valid_ens_clause = make_valid_spec(SpecKind::Ensures, valid_id, this_expr.clone(), span);
+    let maintenance =
+        build_autocontracts_repr_maintenance(ctx, autocontracts, owner, &this_tp.ty, span);
+
+    if m.kind == MethodKind::Constructor {
+        let fresh_repr = make_fresh_clause(this_repr.clone(), span);
+        let init_repr = TypedStmt {
+            kind: TypedStmtKind::Assign {
+                lhs: vec![TypedAssignLhs::Field {
+                    receiver: Box::new(this_expr.clone()),
+                    owner: Some(owner),
+                    field: "Repr".to_owned(),
+                    ty: this_repr.ty.clone(),
+                    span,
+                }],
+                rhs: vec![TypedAssignRhs::Expr(TypedExpr {
+                    kind: TypedExprKind::SetDisplay {
+                        is_iset: false,
+                        elems: vec![this_expr],
+                    },
+                    ty: this_repr.ty,
+                    span,
+                })],
+            },
+            span,
+        };
+        if let Some(target) = ctx.method_mut(pm.id) {
+            target.ensures.push(valid_ens_clause);
+            target.ensures.push(fresh_repr);
+            if let Some(stmts) = &mut target.body {
+                append_repr_maintenance_to_body(stmts, &maintenance);
+                stmts.insert(0, init_repr);
+            }
+        }
+    } else {
+        let old_repr = TypedExpr {
+            kind: TypedExprKind::Old {
+                at_label: None,
+                expr: Box::new(this_repr.clone()),
+            },
+            ty: this_repr.ty.clone(),
+            span,
+        };
+        let repr_diff = TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: BinOp::Sub,
+                left: Box::new(this_repr.clone()),
+                right: Box::new(old_repr),
+            },
+            ty: this_repr.ty.clone(),
+            span,
+        };
+        let fresh_new_repr = make_fresh_clause(repr_diff, span);
+        if let Some(target) = ctx.method_mut(pm.id) {
+            target.requires.insert(0, valid_req_clause);
+            if !read_only.contains(&pm.id) {
+                if target.modifies.is_empty() {
+                    target.modifies = vec![this_repr];
+                }
+                target.ensures.push(valid_ens_clause);
+                target.ensures.push(fresh_new_repr);
+                if let Some(stmts) = &mut target.body {
+                    append_repr_maintenance_to_body(stmts, &maintenance);
+                }
+            }
         }
     }
 }

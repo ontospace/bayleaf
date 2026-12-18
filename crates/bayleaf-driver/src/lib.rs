@@ -4241,4 +4241,95 @@ method MonotonicCopyFromBound(n: int) returns (b: int)
             "generic dt specialized consequence, Set#Difference left membership, monotonic copy-from loop bound",
         );
     }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn wave2j_fdim_such_that_induction_autocontracts_and_refinement() {
+        assert_verify_ok(
+            &[],
+            r"
+class HeapBox {
+  var n: int
+  var a: array<int>
+  constructor()
+    ensures a.Length == 4 && n == 2
+  {
+    n := 2;
+    a := new int[4];
+  }
+  method WriteAt(v: int)
+    requires n == 2 && a.Length == 4
+    modifies a
+    ensures n == 2 && a[2] == v
+  {
+    a[n] := v;
+  }
+}
+
+function Count<T(==)>(a: seq<T>, s: int, t: int, x: T): int
+  requires 0 <= s <= t <= |a|
+{
+  if s == t then 0 else Count(a, s, t - 1, x) + if a[t - 1] == x then 1 else 0
+}
+
+lemma LemmaSplit<T>(a: seq<T>, s: int, t: int, u: int, x: T)
+  requires 0 <= s <= t <= u <= |a|
+  ensures Count(a, s, t, x) + Count(a, t, u, x) == Count(a, s, u, x)
+{}
+
+method PickFromExists<T(==)>(a: seq<T>)
+{
+  ghost var b := exists c :: Count(a, 0, |a|, c) > 0;
+  ghost var w :| b ==> Count(a, 0, |a|, w) > 0;
+}
+
+class {:autocontracts} AutoBuf {
+  var arr: array<int>
+  var size: nat
+  ghost predicate Valid() {
+    size <= arr.Length
+  }
+  constructor()
+    ensures size == 0
+  {
+    arr := new int[4](_ => 0);
+    size := 0;
+  }
+  method Get(i: nat) returns (v: int)
+    requires i < size
+    ensures v == arr[i]
+  {
+    v := arr[i];
+  }
+  method Set(i: nat, v: int)
+    requires i < size
+    ensures arr[i] == v
+  {
+    arr[i] := v;
+  }
+}
+
+module M0 {
+  class Cell {
+    var x: int
+    ghost predicate Core() reads this { x >= 0 }
+    ghost predicate Valid'() requires Core() reads this
+    ghost predicate Valid() reads this { Core() && Valid'() }
+    constructor() ensures Valid() { x := 0; new; assume Valid'(); }
+  }
+}
+
+module M1 refines M0 {
+  class Cell ... {
+    var y: int
+    ghost predicate Valid'... { y >= 0 }
+    method Check() requires Valid() ensures x + y >= 0 {
+      assert x >= 0 && y >= 0;
+    }
+  }
+}
+",
+            "FDim field/array disjointness, AssignSuchThat quantifier fuel, Count Split lemma induction, autocontracts read/mut synthesis, refined class function cloning",
+        );
+    }
 }

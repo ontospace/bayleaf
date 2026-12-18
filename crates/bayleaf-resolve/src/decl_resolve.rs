@@ -161,7 +161,7 @@ pub struct PendingConst {
     pub decl: ConstDecl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingFunction {
     pub id: DefId,
     pub mod_idx: usize,
@@ -1346,7 +1346,7 @@ fn apply_refinement(
                     }));
             if pm.decl.is_refining
                 || (!item.is_replaces
-                    && pm.enclosing_datatype.is_none()
+                    && (pm.enclosing_datatype.is_none() || orig.body.is_none())
                     && params_match
                     && returns_match)
             {
@@ -1509,23 +1509,112 @@ fn apply_refinement(
             if pc.decl.extends.is_empty() {
                 pc.decl.extends = orig.decl.extends.clone();
             }
-            if let (Some(orig_hir), Some(child_hir)) = (
-                ctx.class_decl(orig.id).cloned(),
-                ctx.program.classes.iter_mut().find(|c| c.id == pc.id),
-            ) {
-                for cid in orig_hir.consts {
-                    if !child_hir.consts.contains(&cid) {
-                        child_hir.consts.push(cid);
+            let existing_fn_names: HashSet<String> = pending
+                .functions
+                .iter()
+                .filter(|pf| pf.enclosing_datatype == Some(pc.id))
+                .map(|pf| pf.decl.name.name.clone())
+                .collect();
+            let orig_pfs: Vec<PendingFunction> = pending
+                .functions
+                .iter()
+                .filter(|pf| {
+                    pf.enclosing_datatype == Some(orig.id)
+                        && !existing_fn_names.contains(&pf.decl.name.name)
+                })
+                .cloned()
+                .collect();
+            let child_mod_path = ctx.modules[item.mod_idx].path.clone();
+            for orig_pf in orig_pfs {
+                let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
+                    continue;
+                };
+                let new_id = ctx.alloc_def();
+                let mut cloned_decl = orig_pf.decl;
+                cloned_decl.is_refining = false;
+                let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
+                let boogie_name = make_boogie_name(
+                    &child_mod_path,
+                    Some(&pc.decl.name.name),
+                    &cloned_decl.name.name,
+                );
+                let full_name = format!("{}.{}", pc.decl.name.name, cloned_decl.name.name);
+                push_function_to_owner(ctx, pc.id, new_id);
+                ctx.program.functions.push(FunctionHir {
+                    id: new_id,
+                    module_path: child_mod_path.clone(),
+                    name: orig_f_hir.name,
+                    full_name,
+                    boogie_name,
+                    enclosing_datatype: Some(pc.id),
+                    is_static: orig_f_hir.is_static,
+                    kind: orig_f_hir.kind,
+                    is_ghost: orig_f_hir.is_ghost,
+                    is_opaque: orig_f_hir.is_opaque,
+                    is_abstemious: orig_f_hir.is_abstemious,
+                    is_axiom: orig_f_hir.is_axiom,
+                    is_concurrent: orig_f_hir.is_concurrent,
+                    verify_disabled: orig_f_hir.verify_disabled,
+                    is_recursive: false,
+                    scc_id: None,
+                    fuel: orig_f_hir.fuel,
+                    type_params: tp_hirs,
+                    k_param: None,
+                    this_param: None,
+                    params: Vec::new(),
+                    return_var: None,
+                    return_ty: Ty::Bool,
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    reads: Vec::new(),
+                    reads_star: false,
+                    decreases: Vec::new(),
+                    has_explicit_decreases: false,
+                    body: None,
+                    by_method: None,
+                    file_id: orig_f_hir.file_id,
+                    is_included: orig_f_hir.is_included,
+                    span: orig_f_hir.span,
+                });
+                pending.functions.push(PendingFunction {
+                    id: new_id,
+                    mod_idx: item.mod_idx,
+                    enclosing_datatype: Some(pc.id),
+                    type_param_map: tp_map,
+                    decl: cloned_decl,
+                });
+            }
+            let existing_child_fn_names: HashSet<String> =
+                ctx.class_decl(pc.id).map_or_else(HashSet::new, |c| {
+                    c.functions
+                        .iter()
+                        .filter_map(|fid| ctx.function(*fid).map(|f| f.name.clone()))
+                        .collect()
+                });
+            if let Some(orig_hir) = ctx.class_decl(orig.id).cloned() {
+                let extra_fids: Vec<DefId> = orig_hir
+                    .functions
+                    .into_iter()
+                    .filter(|&fid| {
+                        ctx.function(fid)
+                            .is_none_or(|f| !existing_child_fn_names.contains(&f.name))
+                    })
+                    .collect();
+                if let Some(child_hir) = ctx.program.classes.iter_mut().find(|c| c.id == pc.id) {
+                    for cid in orig_hir.consts {
+                        if !child_hir.consts.contains(&cid) {
+                            child_hir.consts.push(cid);
+                        }
                     }
-                }
-                for fid in orig_hir.functions {
-                    if !child_hir.functions.contains(&fid) {
-                        child_hir.functions.push(fid);
+                    for fid in extra_fids {
+                        if !child_hir.functions.contains(&fid) {
+                            child_hir.functions.push(fid);
+                        }
                     }
-                }
-                for mid in orig_hir.methods {
-                    if !child_hir.methods.contains(&mid) {
-                        child_hir.methods.push(mid);
+                    for mid in orig_hir.methods {
+                        if !child_hir.methods.contains(&mid) {
+                            child_hir.methods.push(mid);
+                        }
                     }
                 }
             }

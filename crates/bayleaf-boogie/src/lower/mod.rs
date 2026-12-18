@@ -883,6 +883,27 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
+    pub fn dtype_assumption(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        let (tag, nullable) = match ty.unwrap_subset_base() {
+            Ty::Class { id, nullable, .. } => (i64::from(id.0), *nullable),
+            Ty::Array { dims, nullable, .. } => (-i64::try_from(*dims).unwrap_or(1), *nullable),
+            _ => return None,
+        };
+        let eq = BoogieExpr::eq(
+            BoogieExpr::app("dtype", vec![expr.clone()]),
+            BoogieExpr::int(tag),
+        );
+        if nullable {
+            Some(BoogieExpr::implies(
+                BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
+                eq,
+            ))
+        } else {
+            Some(eq)
+        }
+    }
+
+    #[must_use]
     pub fn alloc_constraint(
         &self,
         expr: &BoogieExpr,

@@ -1642,6 +1642,13 @@ fn emit_field_decls(
             unique: true,
             uses: uses.clone(),
         });
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::eq(
+                BoogieExpr::app("FDim", vec![BoogieExpr::var(&fname)]),
+                BoogieExpr::int(0),
+            ),
+            uses: uses.clone(),
+        });
 
         if owner_ids.is_none_or(<[DefId]>::is_empty) {
             continue;
@@ -1652,6 +1659,12 @@ fn emit_field_decls(
         let sel = BoogieExpr::app("read", vec![h.clone(), o.clone(), BoogieExpr::var(&fname)]);
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
         let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
+        if let Some(da) = ctx.dtype_assumption(&unboxed, &fld.ty) {
+            prop = Some(match prop {
+                None => da,
+                Some(prev) => BoogieExpr::and(prev, da),
+            });
+        }
         let o_alloc = BoogieExpr::app(
             "Unbox_Bool",
             vec![BoogieExpr::app(

@@ -2847,6 +2847,20 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: uses.clone(),
     });
     d.push(BoogieDecl::Function {
+        name: "FDim".to_owned(),
+        params: vec![("f".to_owned(), BoogieSort::Field)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::eq(
+            BoogieExpr::app("FDim", vec![BoogieExpr::var("alloc")]),
+            BoogieExpr::int(0),
+        ),
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
         name: "dtype".to_owned(),
         params: vec![("r".to_owned(), BoogieSort::Ref)],
         ret: BoogieSort::Int,
@@ -3034,6 +3048,18 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
             vec![vec![idx_f.clone()]],
             None,
             BoogieExpr::eq(
+                BoogieExpr::app("FDim", vec![idx_f.clone()]),
+                BoogieExpr::int(1),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("i".to_owned(), BoogieSort::Int)],
+            vec![vec![idx_f.clone()]],
+            None,
+            BoogieExpr::eq(
                 BoogieExpr::app("IndexField_Inverse", vec![idx_f]),
                 vi.clone(),
             ),
@@ -3073,6 +3099,25 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
     });
     let vf = BoogieExpr::var("f");
     let midx_f = BoogieExpr::app("MultiIndexField", vec![vf.clone(), vi.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("f".to_owned(), BoogieSort::Field),
+                ("i".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![midx_f.clone()]],
+            None,
+            BoogieExpr::eq(
+                BoogieExpr::app("FDim", vec![midx_f.clone()]),
+                BoogieExpr::bin(
+                    BBinOp::Add,
+                    BoogieExpr::app("FDim", vec![vf.clone()]),
+                    BoogieExpr::int(1),
+                ),
+            ),
+        ),
+        uses: vec!["MultiIndexField".to_owned()],
+    });
     d.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![

@@ -15,6 +15,14 @@ use crate::lower::expr::{
     wf_expr_with_callee_decreases,
 };
 
+fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
+    if ctx.def_rec_scc.is_none() && fuel.is_some() {
+        Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
+    } else {
+        fuel.cloned()
+    }
+}
+
 fn assume_var_constraints(
     ctx: &LowerCtx<'_>,
     var_expr: &BoogieExpr,
@@ -28,25 +36,9 @@ fn assume_var_constraints(
         cmds.push(BoogieCmd::Assume(rt));
     }
     if ctx.heap_in_scope
-        && let Ty::Class { id, nullable, .. } = ty.unwrap_newtype_and_subset_base()
-        && ctx
-            .classes_by_id
-            .get(id)
-            .is_some_and(|c| !c.extends.is_empty())
+        && let Some(da) = ctx.dtype_assumption(var_expr, ty)
     {
-        let eq = BoogieExpr::eq(
-            BoogieExpr::app("dtype", vec![var_expr.clone()]),
-            BoogieExpr::int(i64::from(id.0)),
-        );
-        let cond = if *nullable {
-            BoogieExpr::implies(
-                BoogieExpr::neq(var_expr.clone(), BoogieExpr::var("null")),
-                eq,
-            )
-        } else {
-            eq
-        };
-        cmds.push(BoogieCmd::Assume(cond));
+        cmds.push(BoogieCmd::Assume(da));
     }
 }
 
@@ -2743,6 +2735,10 @@ fn lower_rhs_with_alloc(
                     )],
                 )),
             )));
+            out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                BoogieExpr::app("dtype", vec![nw_e.clone()]),
+                BoogieExpr::int(-i64::try_from(dim_exprs.len()).unwrap_or(1)),
+            )));
             if dim_exprs.len() == 1 {
                 out.push(BoogieCmd::Assume(BoogieExpr::eq(
                     BoogieExpr::app("_System.array.Length", vec![nw_e.clone()]),
@@ -3475,9 +3471,16 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     has_assume,
                 }) => {
                     let excluded: HashSet<LocalId> = vars.iter().map(|v| v.id).collect();
+                    let q_fuel = quantifier_fuel(pb.ctx, fuel.as_ref());
                     let lp = lower_expr(pb.ctx, pred, &pb.env, fuel);
                     if !*has_assume {
                         check_expr_defass(pb, pred, &excluded, out);
+                        let mut lp_ex = lower_expr(pb.ctx, pred, &pb.env, q_fuel);
+                        for (n, ty, _) in lhs_names.iter().rev() {
+                            if let Some(tc) = pb.ctx.type_constraint(&BoogieExpr::var(n), ty) {
+                                lp_ex = BoogieExpr::and(tc, lp_ex);
+                            }
+                        }
                         let bvars: Vec<(String, BoogieSort)> = lhs_names
                             .iter()
                             .map(|(n, ty, _)| (n.clone(), pb.ctx.sort_of_ty(ty)))
@@ -3495,7 +3498,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                                 vars: bvars,
                                 triggers: Vec::new(),
                                 weight: None,
-                                body: Box::new(lp.clone()),
+                                body: Box::new(lp_ex),
                             },
                         ));
                     }
@@ -3781,7 +3784,9 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. } => None,
                 })
                 .collect();
-            let lp = lower_expr(pb.ctx, predicate, &pb.env, fuel.clone());
+            let q_fuel = quantifier_fuel(pb.ctx, fuel.as_ref());
+            let lp_ex = lower_expr(pb.ctx, predicate, &pb.env, q_fuel.clone());
+            let lp = lower_expr(pb.ctx, predicate, &pb.env, fuel);
             let meta = pb.ctx.alloc_assert(
                 sp,
                 None,
@@ -3807,7 +3812,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 let ex_body = pb
                     .ctx
                     .type_constraint(&BoogieExpr::var(vname), ty)
-                    .map_or_else(|| lp.clone(), |tc| BoogieExpr::and(tc, lp.clone()));
+                    .map_or_else(|| lp_ex.clone(), |tc| BoogieExpr::and(tc, lp_ex.clone()));
                 let ex_assert = crate::lower::expr::build_exists_with_witness_candidates(
                     pb.ctx,
                     &[v_hir],
@@ -3815,7 +3820,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     &pb.env,
                     qvars,
                     ex_body,
-                    fuel.as_ref(),
+                    q_fuel.as_ref(),
                 );
                 out.push(BoogieCmd::Assert(meta, ex_assert));
             } else {
@@ -3829,7 +3834,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                             .collect(),
                         triggers: Vec::new(),
                         weight: None,
-                        body: Box::new(lp.clone()),
+                        body: Box::new(lp_ex),
                     },
                 ));
             }
