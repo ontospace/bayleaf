@@ -11,12 +11,12 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, choose_grounding_ctor, collect_class_traits,
-    collect_conjuncts, collect_free_locals, collect_ghost_locals, compiled_tuple_indices,
-    disambiguate_top, dt_ctor_display_name, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, extract_binder_domain, func_is_compiled, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt, is_instance_ref_const, method_is_compiled,
-    order_top_consts, qual_type_name, quantifier_domain_parts, sanitize_ident,
+    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
+    collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
+    compiled_tuple_indices, disambiguate_top, dt_ctor_display_name, escape_char_lit,
+    escape_string_lit, expr_has_tail_fn_call, extract_binder_domain, func_is_compiled,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt, is_instance_ref_const,
+    method_is_compiled, order_top_consts, qual_type_name, quantifier_domain_parts, sanitize_ident,
     stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 
@@ -418,6 +418,10 @@ const _dafny = {
     return hit[1];
   },
   mapUpdate(m, k, v) { return _dafny.map(m._dafnyMap.concat([[k, v]])); },
+  mapUnion(a, b) { return _dafny.map(a._dafnyMap.concat(b._dafnyMap)); },
+  mapDiff(a, keys) {
+    return { _dafnyMap: a._dafnyMap.filter(([k]) => !_dafny.setHas(keys, k)) };
+  },
   expect(cond, msg) {
     if (!cond) throw new Error(msg === undefined ? "expectation violation" : _dafny.toString(msg));
   },
@@ -1444,11 +1448,20 @@ fn js_pattern_cond(
             }
             conds.join(" && ")
         }
-        TypedPattern::Tuple { elems, .. } => {
+        TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("Array.isArray({scrut})")];
-            for (idx, subpat) in elems.iter().enumerate() {
-                let elem_access = format!("{scrut}[{idx}]");
-                conds.push(js_pattern_cond(ctx, &elem_access, subpat, bindings));
+            if let Some(ids) = compiled_tuple_indices(ctx.cp, ty) {
+                for (c_idx, orig_idx) in ids.into_iter().enumerate() {
+                    if let Some(subpat) = elems.get(orig_idx) {
+                        let elem_access = format!("{scrut}[{c_idx}]");
+                        conds.push(js_pattern_cond(ctx, &elem_access, subpat, bindings));
+                    }
+                }
+            } else {
+                for (idx, subpat) in elems.iter().enumerate() {
+                    let elem_access = format!("{scrut}[{idx}]");
+                    conds.push(js_pattern_cond(ctx, &elem_access, subpat, bindings));
+                }
             }
             conds.join(" && ")
         }
@@ -1801,10 +1814,22 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             updates,
         } => {
             let r_s = js_expr(ctx, receiver);
+            let dt = ctx.cp.datatypes.get(datatype);
             let upd_pairs: Vec<String> = updates
                 .iter()
+                .filter(|(k, _)| {
+                    dt.is_none_or(|d| {
+                        d.ctors
+                            .iter()
+                            .flat_map(|c| c.params.iter())
+                            .any(|p| !p.is_ghost && p.name == *k)
+                    })
+                })
                 .map(|(k, v)| format!("{}: {}", sanitize_ident(k, JS_RESERVED), js_expr(ctx, v)))
                 .collect();
+            if upd_pairs.is_empty() {
+                return r_s;
+            }
             format!(
                 "Object.freeze(Object.assign(Object.create({}.prototype), ({r_s}), {{ {} }}))",
                 ctx.ty_name(*datatype),
@@ -1968,9 +1993,9 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
         TypedExprKind::ArrayLength { receiver, dim } => {
             let rs = js_expr(ctx, receiver);
             if *dim == 0 {
-                format!("((_a) => _a._dims ? _a._dims[0] : _dafny.len(_a))({rs})")
+                format!("((_a) => _a && _a._dims ? _a._dims[0] : _dafny.len(_a))({rs})")
             } else {
-                format!("((_a) => _a._dims ? _a._dims[{dim}] : 0n)({rs})")
+                format!("((_a) => _a && _a._dims ? _a._dims[{dim}] : 0n)({rs})")
             }
         }
         TypedExprKind::NewObject {
@@ -1986,8 +2011,11 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
             ctor_id.as_ref().map_or_else(
                 || format!("new {cname}()"),
                 |ctor| {
-                    let mname = ctx.method_name(*ctor);
                     let m_hir = ctx.cp.methods.get(ctor).copied();
+                    if m_hir.is_some_and(|m| m.is_ghost) {
+                        return "null".to_owned();
+                    }
+                    let mname = ctx.method_name(*ctor);
                     let mut cargs = js_tp_default_args(
                         ctx,
                         m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
@@ -2200,6 +2228,7 @@ fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr
             Ty::Seq(_) => format!("_dafny.concat({ls}, {rs})"),
             Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setUnion({ls}, {rs})"),
             Ty::MultiSet(_) => format!("_dafny.msetAdd({ls}, {rs})"),
+            Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapUnion({ls}, {rs})"),
             Ty::BitVec(_) => js_mask_bv(&format!("(({ls}) + ({rs}))"), &left.ty, ctx.cp),
             _ => format!("(({ls}) + ({rs}))"),
         },
@@ -2209,6 +2238,7 @@ fn js_binary(ctx: &mut JsCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr
             ),
             Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setDiff({ls}, {rs})"),
             Ty::MultiSet(_) => format!("_dafny.msetSub({ls}, {rs})"),
+            Ty::Map(_, _) | Ty::IMap(_, _) => format!("_dafny.mapDiff({ls}, {rs})"),
             Ty::BitVec(_) => js_mask_bv(&format!("(({ls}) - ({rs}))"), &left.ty, ctx.cp),
             _ => format!("(({ls}) - ({rs}))"),
         },
@@ -2650,14 +2680,19 @@ fn emit_js_domain_step(
     }
 }
 
-fn emit_js_domain_loops<'a>(
+fn emit_js_domain_loops(
     ctx: &mut JsCtx<'_>,
     binders: &[(LocalId, String, Ty)],
-    init_conjuncts: Vec<&'a TypedExpr>,
+    init_conjuncts: Vec<&TypedExpr>,
     assign_existing: bool,
-    inner_body: &mut dyn FnMut(&mut JsCtx<'_>, &[&'a TypedExpr]) -> String,
+    inner_body: &mut dyn FnMut(&mut JsCtx<'_>, &[String]) -> String,
 ) -> Option<String> {
+    let extra: Vec<TypedExpr> = binders
+        .iter()
+        .flat_map(|(id, name, ty)| binder_type_constraints(ctx.cp, *id, name, ty))
+        .collect();
     let mut rem = init_conjuncts;
+    rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
     let mut closes: usize = 0;
 
@@ -2678,7 +2713,11 @@ fn emit_js_domain_loops<'a>(
         }
     }
 
-    let inner = inner_body(ctx, &rem);
+    let guard_parts: Vec<String> = rem
+        .iter()
+        .map(|e| format!("({})", js_expr(ctx, e)))
+        .collect();
+    let inner = inner_body(ctx, &guard_parts);
     let close_str = "} ".repeat(closes);
     Some(format!("{} {inner} {close_str}", opens.join(" ")))
 }
@@ -2721,16 +2760,11 @@ fn js_let_expr(
         collect_conjuncts(pred, &mut conjs);
         let lbl = format!("_st_{}", ctx.tmp_counter);
         ctx.tmp_counter += 1;
-        emit_js_domain_loops(ctx, &exec_vars, conjs, true, &mut |ctx, rem| {
+        emit_js_domain_loops(ctx, &exec_vars, conjs, true, &mut |_ctx, rem| {
             if rem.is_empty() {
                 format!("break {lbl};")
             } else {
-                let cond = rem
-                    .iter()
-                    .map(|e| format!("({})", js_expr(ctx, e)))
-                    .collect::<Vec<_>>()
-                    .join(" && ");
-                format!("if ({cond}) break {lbl};")
+                format!("if ({}) break {lbl};", rem.join(" && "))
             }
         })
         .map_or_else(String::new, |loops| format!("{lbl}: {{ {loops} }} "))
@@ -2762,10 +2796,7 @@ fn js_quantifier(
     let (conjs, check_expr) = quantifier_domain_parts(kind, range, body);
 
     emit_js_domain_loops(ctx, &exec_binders, conjs, false, &mut |ctx, rem| {
-        let mut parts: Vec<String> = rem
-            .iter()
-            .map(|e| format!("({})", js_expr(ctx, e)))
-            .collect();
+        let mut parts = rem.to_vec();
         match (kind, check_expr) {
             (QuantKind::Forall, Some(b)) => {
                 let bs = js_expr(ctx, b);
@@ -2836,16 +2867,7 @@ fn js_comprehension(
             let elem = term.map_or_else(binder_key, |t| js_expr(ctx, t));
             format!("_acc.push({elem});")
         };
-        if rem.is_empty() {
-            item_push
-        } else {
-            let cond = rem
-                .iter()
-                .map(|e| format!("({})", js_expr(ctx, e)))
-                .collect::<Vec<_>>()
-                .join(" && ");
-            format!("if ({cond}) {{ {item_push} }}")
-        }
+        wrap_js_rem_guard(rem, &item_push)
     })
     .map_or_else(
         || empty.to_owned(),
@@ -2865,32 +2887,22 @@ fn emit_js_such_that_multi(ctx: &mut JsCtx<'_>, vars: &[(LocalId, String, Ty)], 
     collect_conjuncts(pred, &mut conjs);
     let lbl = format!("_st_{}", ctx.tmp_counter);
     ctx.tmp_counter += 1;
-    if let Some(loops) = emit_js_domain_loops(ctx, vars, conjs, true, &mut |ctx, rem| {
+    if let Some(loops) = emit_js_domain_loops(ctx, vars, conjs, true, &mut |_ctx, rem| {
         if rem.is_empty() {
             format!("break {lbl};")
         } else {
-            let cond = rem
-                .iter()
-                .map(|e| format!("({})", js_expr(ctx, e)))
-                .collect::<Vec<_>>()
-                .join(" && ");
-            format!("if ({cond}) break {lbl};")
+            format!("if ({}) break {lbl};", rem.join(" && "))
         }
     }) {
         ctx.line(&format!("{lbl}: {{ {loops} }}"));
     }
 }
 
-fn wrap_js_rem_guard(ctx: &mut JsCtx<'_>, rem: &[&TypedExpr], stmt_s: &str) -> String {
+fn wrap_js_rem_guard(rem: &[String], stmt_s: &str) -> String {
     if rem.is_empty() {
         stmt_s.to_owned()
     } else {
-        let cond = rem
-            .iter()
-            .map(|e| format!("({})", js_expr(ctx, e)))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        format!("if ({cond}) {{ {stmt_s} }}")
+        format!("if ({}) {{ {stmt_s} }}", rem.join(" && "))
     }
 }
 
@@ -2925,7 +2937,7 @@ fn emit_js_forall(
                         let rs = js_expr(ctx, receiver);
                         let vs = js_expr(ctx, rhs_e);
                         let push = format!("{fa}.push([{rs}, {vs}]);");
-                        wrap_js_rem_guard(ctx, rem, &push)
+                        wrap_js_rem_guard(rem, &push)
                     })
                 {
                     let f_ident = sanitize_ident(field, JS_RESERVED);
@@ -2955,7 +2967,7 @@ fn emit_js_forall(
                         };
                         let vs = js_expr(ctx, rhs_e);
                         let push = format!("{fa}.push([{rs}, {}, {vs}]);", idxs.join(", "));
-                        wrap_js_rem_guard(ctx, rem, &push)
+                        wrap_js_rem_guard(rem, &push)
                     })
                 {
                     let n = indices.len().max(1);
@@ -2979,7 +2991,7 @@ fn emit_js_forall(
         let saved = std::mem::take(&mut ctx.out);
         emit_stmt_seq(ctx, body, ret_vars, false);
         let body_s = std::mem::replace(&mut ctx.out, saved);
-        wrap_js_rem_guard(ctx, rem, body_s.trim())
+        wrap_js_rem_guard(rem, body_s.trim())
     }) {
         ctx.line(&loops);
     }

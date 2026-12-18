@@ -11,13 +11,13 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, choose_grounding_ctor, collect_class_traits,
-    collect_conjuncts, collect_ghost_locals, compiled_tuple_indices, disambiguate_top,
-    dt_ctor_display_name, escape_char_lit, escape_string_lit, extract_binder_domain,
-    func_is_compiled, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt,
-    is_instance_ref_const, method_is_compiled, qual_type_name, quantifier_domain_parts,
-    sanitize_ident, should_emit_top_const, stmts_have_tail_self_call, tail_call_rewrite_args,
-    tail_fn_assign_call, unwrap_single_assign,
+    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
+    collect_class_traits, collect_conjuncts, collect_ghost_locals, compiled_tuple_indices,
+    disambiguate_top, dt_ctor_display_name, escape_char_lit, escape_string_lit,
+    extract_binder_domain, func_is_compiled, is_compiled_noop, is_erasable_wrapper_dt,
+    is_ghost_lhs, is_ghost_stmt, is_instance_ref_const, method_is_compiled, qual_type_name,
+    quantifier_domain_parts, sanitize_ident, should_emit_top_const, stmts_have_tail_self_call,
+    tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 
 const RUST_RESERVED: &[&str] = &[
@@ -2138,11 +2138,18 @@ fn rust_pattern_arm(
                 format!("{dt_name}::{cname} {{ {} }}", binds.join(", "))
             }
         }
-        TypedPattern::Tuple { elems, .. } => {
-            let ps: Vec<String> = elems
-                .iter()
-                .map(|e| rust_pattern_arm(ctx, e, boxed_vars, guards, extracts))
-                .collect();
+        TypedPattern::Tuple { elems, ty, .. } => {
+            let ps: Vec<String> = if let Some(ids) = compiled_tuple_indices(ctx.cp, ty) {
+                ids.into_iter()
+                    .filter_map(|i| elems.get(i))
+                    .map(|e| rust_pattern_arm(ctx, e, boxed_vars, guards, extracts))
+                    .collect()
+            } else {
+                elems
+                    .iter()
+                    .map(|e| rust_pattern_arm(ctx, e, boxed_vars, guards, extracts))
+                    .collect()
+            };
             match ps.len() {
                 0 => "()".to_owned(),
                 1 => format!("({},)", ps[0]),
@@ -2649,8 +2656,11 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
             ctor_id.as_ref().map_or_else(
                 || format!("DafnyRef::new({cname}::default())"),
                 |ctor| {
-                    let mname = ctx.method_name(*ctor);
                     let m_hir = ctx.cp.methods.get(ctor).copied();
+                    if m_hir.is_some_and(|m| m.is_ghost) {
+                        return "DafnyRef::null()".to_owned();
+                    }
+                    let mname = ctx.method_name(*ctor);
                     let mut cargs = rust_tp_default_args(
                         ctx,
                         m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
@@ -2959,14 +2969,19 @@ fn emit_rust_tail_fn_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr, tt: &RustTail
     }
 }
 
-fn emit_rust_domain_loops<'a>(
+fn emit_rust_domain_loops(
     ctx: &mut RustCtx<'_>,
     binders: &[(LocalId, String, Ty)],
-    init_conjuncts: Vec<&'a TypedExpr>,
+    init_conjuncts: Vec<&TypedExpr>,
     assign_existing: bool,
-    inner_body: &mut dyn FnMut(&mut RustCtx<'_>, &[&'a TypedExpr]) -> String,
+    inner_body: &mut dyn FnMut(&mut RustCtx<'_>, &[String]) -> String,
 ) -> Option<String> {
+    let extra: Vec<TypedExpr> = binders
+        .iter()
+        .flat_map(|(id, name, ty)| binder_type_constraints(ctx.cp, *id, name, ty))
+        .collect();
     let mut rem = init_conjuncts;
+    rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
     let mut closes: usize = 0;
 
@@ -3048,7 +3063,11 @@ fn emit_rust_domain_loops<'a>(
         }
     }
 
-    let inner = inner_body(ctx, &rem);
+    let guard_parts: Vec<String> = rem
+        .iter()
+        .map(|e| format!("({})", rust_expr(ctx, e)))
+        .collect();
+    let inner = inner_body(ctx, &guard_parts);
     let close_str = "} ".repeat(closes);
     Some(format!("{} {inner} {close_str}", opens.join(" ")))
 }
@@ -3092,16 +3111,11 @@ fn rust_let_expr(
         let lbl = format!("_st_{}", ctx.loop_label_counter);
         ctx.loop_label_counter += 1;
         if let Some(loops) =
-            emit_rust_domain_loops(ctx, &exec_vars, conjs, true, &mut |ctx, rem| {
+            emit_rust_domain_loops(ctx, &exec_vars, conjs, true, &mut |_ctx, rem| {
                 if rem.is_empty() {
                     format!("break '{lbl};")
                 } else {
-                    let cond = rem
-                        .iter()
-                        .map(|e| format!("({})", rust_expr(ctx, e)))
-                        .collect::<Vec<_>>()
-                        .join(" && ");
-                    format!("if {cond} {{ break '{lbl}; }}")
+                    format!("if {} {{ break '{lbl}; }}", rem.join(" && "))
                 }
             })
         {
@@ -3158,16 +3172,7 @@ fn rust_comprehension(
             let elem = term.map_or_else(binder_key, |t| rust_expr(ctx, t));
             format!("_acc.insert({elem});")
         };
-        if rem.is_empty() {
-            item_push
-        } else {
-            let cond = rem
-                .iter()
-                .map(|e| format!("({})", rust_expr(ctx, e)))
-                .collect::<Vec<_>>()
-                .join(" && ");
-            format!("if {cond} {{ {item_push} }}")
-        }
+        wrap_rust_rem_guard(rem, &item_push)
     })
     .map_or_else(
         || empty.to_owned(),
@@ -3200,10 +3205,7 @@ fn rust_quantifier(
     let res_var = format!("_qr_{}", ctx.loop_label_counter);
     ctx.loop_label_counter += 1;
     emit_rust_domain_loops(ctx, &exec_binders, conjs, false, &mut |ctx, rem| {
-        let mut parts: Vec<String> = rem
-            .iter()
-            .map(|e| format!("({})", rust_expr(ctx, e)))
-            .collect();
+        let mut parts = rem.to_vec();
         match (kind, check_expr) {
             (QuantKind::Forall, Some(b)) => {
                 let bs = rust_expr(ctx, b);
@@ -3518,13 +3520,26 @@ fn rust_pat_cond(ctx: &mut RustCtx<'_>, ref_expr: &str, pat: &TypedPattern) -> S
             rust_pat_cond(ctx, ref_expr, left),
             rust_pat_cond(ctx, ref_expr, right)
         ),
-        TypedPattern::Tuple { elems, .. } => {
-            let cs: Vec<String> = elems
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !matches!(e, TypedPattern::Wildcard(_, _) | TypedPattern::Var(_)))
-                .map(|(i, e)| rust_pat_cond(ctx, &format!("(&({ref_expr}).{i})"), e))
-                .collect();
+        TypedPattern::Tuple { elems, ty, .. } => {
+            let cs: Vec<String> = if let Some(ids) = compiled_tuple_indices(ctx.cp, ty) {
+                ids.into_iter()
+                    .enumerate()
+                    .filter_map(|(ci, oi)| elems.get(oi).map(|e| (ci, e)))
+                    .filter(|(_, e)| {
+                        !matches!(e, TypedPattern::Wildcard(_, _) | TypedPattern::Var(_))
+                    })
+                    .map(|(ci, e)| rust_pat_cond(ctx, &format!("(&({ref_expr}).{ci})"), e))
+                    .collect()
+            } else {
+                elems
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        !matches!(e, TypedPattern::Wildcard(_, _) | TypedPattern::Var(_))
+                    })
+                    .map(|(i, e)| rust_pat_cond(ctx, &format!("(&({ref_expr}).{i})"), e))
+                    .collect()
+            };
             if cs.is_empty() {
                 "true".to_owned()
             } else {
@@ -3585,9 +3600,17 @@ fn rust_pat_extract_stmts(
     match pat {
         TypedPattern::Wildcard(_, _) | TypedPattern::Lit(_) => {}
         TypedPattern::Var(v) => out.push(format!("let {} = {val_expr};", ctx.local_name(v))),
-        TypedPattern::Tuple { elems, .. } => {
-            for (i, e) in elems.iter().enumerate() {
-                rust_pat_extract_stmts(ctx, &format!("({val_expr}).{i}"), e, out);
+        TypedPattern::Tuple { elems, ty, .. } => {
+            if let Some(ids) = compiled_tuple_indices(ctx.cp, ty) {
+                for (ci, oi) in ids.into_iter().enumerate() {
+                    if let Some(e) = elems.get(oi) {
+                        rust_pat_extract_stmts(ctx, &format!("({val_expr}).{ci}"), e, out);
+                    }
+                }
+            } else {
+                for (i, e) in elems.iter().enumerate() {
+                    rust_pat_extract_stmts(ctx, &format!("({val_expr}).{i}"), e, out);
+                }
             }
         }
         TypedPattern::Or { left, .. } => rust_pat_extract_stmts(ctx, val_expr, left, out),
@@ -3665,16 +3688,11 @@ fn emit_rust_such_that_multi(
     collect_conjuncts(pred, &mut conjs);
     let lbl = format!("_st_{}", ctx.loop_label_counter);
     ctx.loop_label_counter += 1;
-    if let Some(loops) = emit_rust_domain_loops(ctx, vars, conjs, true, &mut |ctx, rem| {
+    if let Some(loops) = emit_rust_domain_loops(ctx, vars, conjs, true, &mut |_ctx, rem| {
         if rem.is_empty() {
             format!("break '{lbl};")
         } else {
-            let cond = rem
-                .iter()
-                .map(|e| format!("({})", rust_expr(ctx, e)))
-                .collect::<Vec<_>>()
-                .join(" && ");
-            format!("if {cond} {{ break '{lbl}; }}")
+            format!("if {} {{ break '{lbl}; }}", rem.join(" && "))
         }
     }) {
         ctx.line(&format!("'{lbl}: {{ {loops} }}"));
@@ -3870,16 +3888,11 @@ fn rust_int_lit(s: &str) -> String {
     format!("{s}_i128")
 }
 
-fn wrap_rust_rem_guard(ctx: &mut RustCtx<'_>, rem: &[&TypedExpr], stmt_s: &str) -> String {
+fn wrap_rust_rem_guard(rem: &[String], stmt_s: &str) -> String {
     if rem.is_empty() {
         stmt_s.to_owned()
     } else {
-        let cond = rem
-            .iter()
-            .map(|e| format!("({})", rust_expr(ctx, e)))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        format!("if {cond} {{ {stmt_s} }}")
+        format!("if {} {{ {stmt_s} }}", rem.join(" && "))
     }
 }
 
@@ -3914,7 +3927,7 @@ fn emit_rust_forall(
                         let rs = rust_expr(ctx, receiver);
                         let vs = rust_expr(ctx, rhs_e);
                         let push = format!("{fa}.push((({rs}).clone(), {vs}));");
-                        wrap_rust_rem_guard(ctx, rem, &push)
+                        wrap_rust_rem_guard(rem, &push)
                     })
                 {
                     let f_ident = sanitize_ident(field, RUST_RESERVED);
@@ -3945,7 +3958,7 @@ fn emit_rust_forall(
                         );
                         let vs = rust_expr(ctx, rhs_e);
                         let push = format!("{fa}.push((({rs}).clone(), {i0}, {vs}));");
-                        wrap_rust_rem_guard(ctx, rem, &push)
+                        wrap_rust_rem_guard(rem, &push)
                     })
                 {
                     ctx.line(&format!("let mut {fa} = Vec::new();"));
@@ -3963,7 +3976,7 @@ fn emit_rust_forall(
         let saved = std::mem::take(&mut ctx.out);
         emit_method_stmt_seq(ctx, body, ret_vars, false);
         let body_s = std::mem::replace(&mut ctx.out, saved);
-        wrap_rust_rem_guard(ctx, rem, body_s.trim())
+        wrap_rust_rem_guard(rem, body_s.trim())
     }) {
         ctx.line(&loops);
     }

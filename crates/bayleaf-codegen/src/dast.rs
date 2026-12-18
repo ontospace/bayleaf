@@ -709,6 +709,13 @@ pub fn collect_conjuncts<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) 
     }
 }
 
+fn is_binder_local(mut expr: &TypedExpr, bid: LocalId) -> bool {
+    while let TypedExprKind::Cast { expr: inner, .. } = &expr.kind {
+        expr = inner;
+    }
+    matches!(expr.kind, TypedExprKind::Local(id, _) if id == bid)
+}
+
 #[must_use]
 pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     conjuncts: &[&'a TypedExpr],
@@ -745,7 +752,7 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     }
     for (op, lhs, rhs) in &atoms {
         if *op == BinOp::In
-            && matches!(lhs.kind, TypedExprKind::Local(id, _) if id == var_id)
+            && is_binder_local(lhs, var_id)
             && !expr_mentions_any_local(rhs, unbound)
         {
             let rem = conjuncts
@@ -756,7 +763,7 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
                         op: BinOp::In,
                         left,
                         ..
-                    } => !matches!(left.kind, TypedExprKind::Local(id, _) if id == var_id),
+                    } => !is_binder_local(left, var_id),
                     _ => true,
                 })
                 .collect();
@@ -816,14 +823,10 @@ fn find_bound<'a, S: std::hash::BuildHasher>(
     // Prefer a direct 1-hop bound, falling back to <= 4 hops across other locals.
     for &(l, strict, r) in edges {
         if find_lower {
-            if matches!(r.kind, TypedExprKind::Local(id, _) if id == var_id)
-                && !expr_mentions_any_local(l, unbound)
-            {
+            if is_binder_local(r, var_id) && !expr_mentions_any_local(l, unbound) {
                 return Some((l, strict));
             }
-        } else if matches!(l.kind, TypedExprKind::Local(id, _) if id == var_id)
-            && !expr_mentions_any_local(r, unbound)
-        {
+        } else if is_binder_local(l, var_id) && !expr_mentions_any_local(r, unbound) {
             return Some((r, strict));
         }
     }
@@ -1512,4 +1515,200 @@ pub fn collect_free_locals<S: std::hash::BuildHasher>(
     let mut out = Vec::new();
     collect_free_locals_rec(expr, &init_bound, &mut seen, &mut out);
     out
+}
+
+fn subst_expr_local(
+    expr: &TypedExpr,
+    from_id: LocalId,
+    to_id: LocalId,
+    to_name: &str,
+) -> TypedExpr {
+    let rec = |e: &TypedExpr| subst_expr_local(e, from_id, to_id, to_name);
+    let kind = match &expr.kind {
+        TypedExprKind::Local(id, _) if *id == from_id => {
+            TypedExprKind::Local(to_id, to_name.to_owned())
+        }
+        TypedExprKind::Unary { op, expr: inner } => TypedExprKind::Unary {
+            op: *op,
+            expr: Box::new(rec(inner)),
+        },
+        TypedExprKind::Binary { op, left, right } => TypedExprKind::Binary {
+            op: *op,
+            left: Box::new(rec(left)),
+            right: Box::new(rec(right)),
+        },
+        TypedExprKind::ChainedRel { first, ops } => TypedExprKind::ChainedRel {
+            first: Box::new(rec(first)),
+            ops: ops.iter().map(|(op, r)| (*op, rec(r))).collect(),
+        },
+        TypedExprKind::Cast { expr: inner, to } => TypedExprKind::Cast {
+            expr: Box::new(rec(inner)),
+            to: to.clone(),
+        },
+        TypedExprKind::IsType {
+            expr: inner,
+            target,
+        } => TypedExprKind::IsType {
+            expr: Box::new(rec(inner)),
+            target: target.clone(),
+        },
+        TypedExprKind::FunctionCall {
+            func,
+            type_args,
+            receiver,
+            prefix_k,
+            args,
+        } => TypedExprKind::FunctionCall {
+            func: *func,
+            type_args: type_args.clone(),
+            receiver: receiver.as_deref().map(|r| Box::new(rec(r))),
+            prefix_k: prefix_k.as_deref().map(|k| Box::new(rec(k))),
+            args: args.iter().map(&rec).collect(),
+        },
+        TypedExprKind::Apply { callee, args } => TypedExprKind::Apply {
+            callee: Box::new(rec(callee)),
+            args: args.iter().map(&rec).collect(),
+        },
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => TypedExprKind::If {
+            cond: Box::new(rec(cond)),
+            then_branch: Box::new(rec(then_branch)),
+            else_branch: Box::new(rec(else_branch)),
+        },
+        TypedExprKind::Cardinality(e) => TypedExprKind::Cardinality(Box::new(rec(e))),
+        TypedExprKind::Index { receiver, indices } => TypedExprKind::Index {
+            receiver: Box::new(rec(receiver)),
+            indices: indices.iter().map(&rec).collect(),
+        },
+        TypedExprKind::FieldRead {
+            receiver,
+            owner,
+            field,
+        } => TypedExprKind::FieldRead {
+            receiver: Box::new(rec(receiver)),
+            owner: *owner,
+            field: field.clone(),
+        },
+        TypedExprKind::TupleIndex { receiver, index } => TypedExprKind::TupleIndex {
+            receiver: Box::new(rec(receiver)),
+            index: *index,
+        },
+        TypedExprKind::DatatypeDiscriminator {
+            receiver,
+            datatype,
+            ctor_idx,
+        } => TypedExprKind::DatatypeDiscriminator {
+            receiver: Box::new(rec(receiver)),
+            datatype: *datatype,
+            ctor_idx: *ctor_idx,
+        },
+        TypedExprKind::DatatypeDestructor {
+            receiver,
+            datatype,
+            field_name,
+        } => TypedExprKind::DatatypeDestructor {
+            receiver: Box::new(rec(receiver)),
+            datatype: *datatype,
+            field_name: field_name.clone(),
+        },
+        other => other.clone(),
+    };
+    TypedExpr {
+        kind,
+        ty: expr.ty.clone(),
+        span: expr.span,
+    }
+}
+
+fn expr_is_runtime_constraint(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. } => {
+            expr_is_runtime_constraint(cp, e)
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            expr_is_runtime_constraint(cp, left) && expr_is_runtime_constraint(cp, right)
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            expr_is_runtime_constraint(cp, first)
+                && ops.iter().all(|(_, r)| expr_is_runtime_constraint(cp, r))
+        }
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } => {
+            cp.functions.get(func).is_none_or(|f| func_is_compiled(f))
+                && receiver
+                    .as_deref()
+                    .is_none_or(|r| expr_is_runtime_constraint(cp, r))
+                && args.iter().all(|a| expr_is_runtime_constraint(cp, a))
+        }
+        TypedExprKind::Apply { callee, args } => {
+            expr_is_runtime_constraint(cp, callee)
+                && args.iter().all(|a| expr_is_runtime_constraint(cp, a))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_is_runtime_constraint(cp, cond)
+                && expr_is_runtime_constraint(cp, then_branch)
+                && expr_is_runtime_constraint(cp, else_branch)
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            expr_is_runtime_constraint(cp, receiver)
+                && indices.iter().all(|i| expr_is_runtime_constraint(cp, i))
+        }
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::Local(..)
+        | TypedExprKind::Null
+        | TypedExprKind::ConstRef(_, _, None) => true,
+        TypedExprKind::ConstRef(_, _, Some(r)) => expr_is_runtime_constraint(cp, r),
+        _ => false,
+    }
+}
+
+/// Extracts compiled refinement constraints for a binder's newtype or subset type.
+#[must_use]
+pub fn binder_type_constraints(
+    cp: &CompiledProgram<'_>,
+    bid: LocalId,
+    bname: &str,
+    bty: &Ty,
+) -> Vec<TypedExpr> {
+    let pair = match bty {
+        Ty::Newtype { id, .. } => cp
+            .newtypes
+            .get(id)
+            .and_then(|nt| nt.binder.as_ref().zip(nt.constraint.as_ref())),
+        Ty::Subset { id, .. } => cp.subsets.get(id).map(|sub| (&sub.binder, &sub.constraint)),
+        _ => None,
+    };
+    let Some((bv, constraint)) = pair else {
+        return Vec::new();
+    };
+    let mut conjs = Vec::new();
+    collect_conjuncts(constraint, &mut conjs);
+    conjs
+        .into_iter()
+        .filter(|c| !matches!(c.kind, TypedExprKind::BoolLit(true)))
+        .filter(|c| expr_is_runtime_constraint(cp, c))
+        .map(|c| subst_expr_local(c, bv.id, bid, bname))
+        .collect()
 }
