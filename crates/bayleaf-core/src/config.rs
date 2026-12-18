@@ -96,6 +96,8 @@ pub struct DafnyOptions {
     pub fast_smt: bool,
     pub disable_nonlinear_arithmetic: bool,
     pub manual_lemma_induction: bool,
+    pub manual_triggers: bool,
+    pub induction_mode: Option<u8>,
     pub extract_counterexample: bool,
     pub reads_clauses_on_methods: bool,
     pub enforce_determinism: bool,
@@ -161,6 +163,8 @@ impl Default for DafnyOptions {
             fast_smt: false,
             disable_nonlinear_arithmetic: false,
             manual_lemma_induction: false,
+            manual_triggers: false,
+            induction_mode: None,
             extract_counterexample: false,
             reads_clauses_on_methods: false,
             enforce_determinism: false,
@@ -391,7 +395,9 @@ where
                 }
                 "solver-option" => {
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.solver_options.push(v);
+                    let stripped = v.trim_matches('"');
+                    let clean = stripped.strip_prefix("O:").unwrap_or(stripped).to_owned();
+                    opts.solver_options.push(clean);
                 }
                 "boogie" => {
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
@@ -538,11 +544,37 @@ where
                     })?;
                     opts.max_resource_count = Some(parsed);
                 }
+                "manual-triggers" => {
+                    opts.manual_triggers = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "auto-triggers" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    match v.as_str() {
+                        "0" | "false" => opts.manual_triggers = true,
+                        "1" | "true" => opts.manual_triggers = false,
+                        _ => {
+                            return Err(CliError {
+                                exit: ExitValue::DafnyError,
+                                message: format!("Invalid boolean/int for --{name}: {v}\n"),
+                            });
+                        }
+                    }
+                }
+                "induction" => {
+                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let parsed = v.parse::<u8>().map_err(|_| CliError {
+                        exit: ExitValue::DafnyError,
+                        message: format!("Invalid integer for --{name}: {v}\n"),
+                    })?;
+                    opts.induction_mode = Some(parsed);
+                    if parsed == 0 {
+                        opts.manual_lemma_induction = true;
+                    }
+                }
                 "show-hints"
                 | "analyze-proofs"
                 | "suggest-proof-refactoring"
                 | "legacy-module-names"
-                | "manual-triggers"
                 | "find-project"
                 | "include-runtime"
                 | "optimize-erasable-datatype-wrapper"
@@ -572,7 +604,6 @@ where
                 | "rewrite-focal-predicates"
                 | "compile"
                 | "error-limit"
-                | "induction"
                 | "vcs-max-keep-going-splits"
                 | "vcs-max-splits"
                 | "vcs-load"
@@ -661,10 +692,7 @@ fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
         rest
     };
 
-    if let Some((key, val)) = stripped.split_once(':') {
-        return Some((normalize_flag_name(key), Some(val.to_owned())));
-    }
-    if let Some((key, val)) = stripped.split_once('=') {
+    if let Some((key, val)) = stripped.split_once([':', '=']) {
         return Some((normalize_flag_name(key), Some(val.to_owned())));
     }
     Some((normalize_flag_name(stripped), None))
@@ -696,6 +724,8 @@ fn normalize_flag_name(raw: &str) -> String {
         "showSnippets" => "show-snippets".to_owned(),
         "disableNonlinearArithmetic" => "disable-nonlinear-arithmetic".to_owned(),
         "manualLemmaInduction" => "manual-lemma-induction".to_owned(),
+        "manualTriggers" => "manual-triggers".to_owned(),
+        "autoTriggers" => "auto-triggers".to_owned(),
         "extractCounterexample" => "extract-counterexample".to_owned(),
         "readsClausesOnMethods" => "reads-clauses-on-methods".to_owned(),
         "enforceDeterminism" => "enforce-determinism".to_owned(),
@@ -932,5 +962,23 @@ mod tests {
         assert_eq!(fmt_opts.command, Command::Format);
         assert!(fmt_opts.format_check);
         assert!(fmt_opts.format_print);
+
+        let wave2i_opts = parse_cli_args([
+            "verify",
+            "--manual-triggers",
+            "--solver-option=\"O:smt.arith.solver=6\"",
+            "/induction:3",
+            "a.dfy",
+        ])
+        .expect("wave2i flags must parse");
+        assert!(wave2i_opts.manual_triggers);
+        assert_eq!(wave2i_opts.solver_options, vec!["smt.arith.solver=6"]);
+        assert_eq!(wave2i_opts.induction_mode, Some(3));
+
+        let auto0 = parse_cli_args(["/autoTriggers:0", "/induction:0", "a.dfy"])
+            .expect("autoTriggers:0 must parse");
+        assert!(auto0.manual_triggers);
+        assert_eq!(auto0.induction_mode, Some(0));
+        assert!(auto0.manual_lemma_induction);
     }
 }

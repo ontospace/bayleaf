@@ -7,74 +7,74 @@ use bayleaf_resolve::{
 use bayleaf_syntax::{BinOp, QuantKind};
 
 /// Split quantified conjunctions and synthesize SMT-LIB2 triggers where explicit ones are absent.
-pub fn rewrite_quantifiers_and_triggers(prog: &mut ResolvedProgram) {
+pub fn rewrite_quantifiers_and_triggers(prog: &mut ResolvedProgram, manual_triggers: bool) {
     for sub in &mut prog.subsets {
-        rewrite_expr_quantifiers(&mut sub.constraint);
+        rewrite_expr_quantifiers(&mut sub.constraint, manual_triggers);
         if let bayleaf_resolve::TypedWitness::Expr(w) = &mut sub.witness {
-            rewrite_expr_quantifiers(w);
+            rewrite_expr_quantifiers(w, manual_triggers);
         }
     }
     for nt in &mut prog.newtypes {
         if let Some(constraint) = &mut nt.constraint {
-            rewrite_expr_quantifiers(constraint);
+            rewrite_expr_quantifiers(constraint, manual_triggers);
         }
         if let bayleaf_resolve::TypedWitness::Expr(w) = &mut nt.witness {
-            rewrite_expr_quantifiers(w);
+            rewrite_expr_quantifiers(w, manual_triggers);
         }
     }
     for c in &mut prog.consts {
         if let Some(init) = &mut c.init {
-            rewrite_expr_quantifiers(init);
+            rewrite_expr_quantifiers(init, manual_triggers);
         }
     }
     for f in &mut prog.functions {
         for req in &mut f.requires {
-            rewrite_expr_quantifiers(&mut req.expr);
+            rewrite_expr_quantifiers(&mut req.expr, manual_triggers);
         }
         for ens in &mut f.ensures {
-            rewrite_expr_quantifiers(&mut ens.expr);
+            rewrite_expr_quantifiers(&mut ens.expr, manual_triggers);
         }
         for d in &mut f.decreases {
             if let TypedDecreases::Expr(e) = d {
-                rewrite_expr_quantifiers(e);
+                rewrite_expr_quantifiers(e, manual_triggers);
             }
         }
         if let Some(body) = &mut f.body {
-            rewrite_expr_quantifiers(body);
+            rewrite_expr_quantifiers(body, manual_triggers);
         }
         if let Some(stmts) = &mut f.by_method {
-            rewrite_stmt_list(stmts);
+            rewrite_stmt_list(stmts, manual_triggers);
         }
     }
     for m in &mut prog.methods {
         for req in &mut m.requires {
-            rewrite_expr_quantifiers(&mut req.expr);
+            rewrite_expr_quantifiers(&mut req.expr, manual_triggers);
         }
         for ens in &mut m.ensures {
-            rewrite_expr_quantifiers(&mut ens.expr);
+            rewrite_expr_quantifiers(&mut ens.expr, manual_triggers);
         }
         for d in &mut m.decreases {
             if let TypedDecreases::Expr(e) = d {
-                rewrite_expr_quantifiers(e);
+                rewrite_expr_quantifiers(e, manual_triggers);
             }
         }
         if let Some(body) = &mut m.body {
-            rewrite_stmt_list(body);
+            rewrite_stmt_list(body, manual_triggers);
         }
     }
 }
 
-fn rewrite_stmt_list(stmts: &mut [TypedStmt]) {
+fn rewrite_stmt_list(stmts: &mut [TypedStmt], manual_triggers: bool) {
     for s in stmts {
-        rewrite_stmt(s);
+        rewrite_stmt(s, manual_triggers);
     }
 }
 
 #[allow(clippy::too_many_lines)]
-fn rewrite_stmt(stmt: &mut TypedStmt) {
+fn rewrite_stmt(stmt: &mut TypedStmt, manual_triggers: bool) {
     match &mut stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
-            rewrite_stmt_list(xs);
+            rewrite_stmt_list(xs, manual_triggers);
         }
         TypedStmtKind::VarDecl {
             init: Some(TypedVarInit::Assign(rs)),
@@ -82,7 +82,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
         } => {
             for r in rs {
                 if let bayleaf_resolve::TypedAssignRhs::Expr(e) = r {
-                    rewrite_expr_quantifiers(e);
+                    rewrite_expr_quantifiers(e, manual_triggers);
                 }
             }
         }
@@ -93,11 +93,11 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
         | TypedStmtKind::AssignSuchThat { predicate: e, .. }
         | TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e }
-        | TypedStmtKind::Assert { expr: e, .. } => rewrite_expr_quantifiers(e),
+        | TypedStmtKind::Assert { expr: e, .. } => rewrite_expr_quantifiers(e, manual_triggers),
         TypedStmtKind::Assign { rhs, .. } => {
             for r in rhs {
                 if let bayleaf_resolve::TypedAssignRhs::Expr(e) = r {
-                    rewrite_expr_quantifiers(e);
+                    rewrite_expr_quantifiers(e, manual_triggers);
                 }
             }
         }
@@ -108,13 +108,13 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             ..
         } => {
             if let Some(k) = prefix_k {
-                rewrite_expr_quantifiers(k);
+                rewrite_expr_quantifiers(k, manual_triggers);
             }
             if let Some(r) = receiver {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
             for a in args {
-                rewrite_expr_quantifiers(a);
+                rewrite_expr_quantifiers(a, manual_triggers);
             }
         }
         TypedStmtKind::If {
@@ -123,17 +123,17 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             else_branch,
         } => {
             if let Some(c) = cond {
-                rewrite_expr_quantifiers(c);
+                rewrite_expr_quantifiers(c, manual_triggers);
             }
-            rewrite_stmt_list(then_branch);
+            rewrite_stmt_list(then_branch, manual_triggers);
             if let Some(el) = else_branch {
-                rewrite_stmt(el);
+                rewrite_stmt(el, manual_triggers);
             }
         }
         TypedStmtKind::IfCase { cases } => {
             for (g, b, _) in cases {
-                rewrite_expr_quantifiers(g);
-                rewrite_stmt_list(b);
+                rewrite_expr_quantifiers(g, manual_triggers);
+                rewrite_stmt_list(b, manual_triggers);
             }
         }
         TypedStmtKind::While {
@@ -144,38 +144,38 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             body,
         } => {
             if let Some(c) = cond {
-                rewrite_expr_quantifiers(c);
+                rewrite_expr_quantifiers(c, manual_triggers);
             }
             for i in invariants {
-                rewrite_expr_quantifiers(&mut i.expr);
+                rewrite_expr_quantifiers(&mut i.expr, manual_triggers);
             }
             for d in decreases {
                 if let TypedDecreases::Expr(e) = d {
-                    rewrite_expr_quantifiers(e);
+                    rewrite_expr_quantifiers(e, manual_triggers);
                 }
             }
             for m in modifies {
-                rewrite_expr_quantifiers(m);
+                rewrite_expr_quantifiers(m, manual_triggers);
             }
             if let Some(b) = body {
-                rewrite_stmt_list(b);
+                rewrite_stmt_list(b, manual_triggers);
             }
         }
         TypedStmtKind::Expect { expr, msg } => {
-            rewrite_expr_quantifiers(expr);
+            rewrite_expr_quantifiers(expr, manual_triggers);
             if let Some(m) = msg {
-                rewrite_expr_quantifiers(m);
+                rewrite_expr_quantifiers(m, manual_triggers);
             }
         }
         TypedStmtKind::Return { values } => {
             for v in values {
-                rewrite_expr_quantifiers(v);
+                rewrite_expr_quantifiers(v, manual_triggers);
             }
         }
-        TypedStmtKind::Label { stmt: inner, .. } => rewrite_stmt(inner),
+        TypedStmtKind::Label { stmt: inner, .. } => rewrite_stmt(inner, manual_triggers),
         TypedStmtKind::Print(args) => {
             for a in args {
-                rewrite_expr_quantifiers(a);
+                rewrite_expr_quantifiers(a, manual_triggers);
             }
         }
         TypedStmtKind::Forall {
@@ -185,13 +185,13 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
             ..
         } => {
             if let Some(r) = range {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
             for e in ensures {
-                rewrite_expr_quantifiers(e);
+                rewrite_expr_quantifiers(e, manual_triggers);
             }
             if let Some(b) = body {
-                rewrite_stmt_list(b);
+                rewrite_stmt_list(b, manual_triggers);
             }
         }
         TypedStmtKind::VarDecl { init: None, .. }
@@ -205,7 +205,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
+fn rewrite_expr_quantifiers(expr: &mut TypedExpr, manual_triggers: bool) {
     match &mut expr.kind {
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cardinality(e)
@@ -219,15 +219,15 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => rewrite_expr_quantifiers(e),
+        | TypedExprKind::Allocated(e) => rewrite_expr_quantifiers(e, manual_triggers),
         TypedExprKind::Binary { left, right, .. } => {
-            rewrite_expr_quantifiers(left);
-            rewrite_expr_quantifiers(right);
+            rewrite_expr_quantifiers(left, manual_triggers);
+            rewrite_expr_quantifiers(right, manual_triggers);
         }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
-            rewrite_expr_quantifiers(k);
-            rewrite_expr_quantifiers(left);
-            rewrite_expr_quantifiers(right);
+            rewrite_expr_quantifiers(k, manual_triggers);
+            rewrite_expr_quantifiers(left, manual_triggers);
+            rewrite_expr_quantifiers(right, manual_triggers);
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
@@ -235,17 +235,17 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         | TypedExprKind::MultiSetDisplay(xs)
         | TypedExprKind::DatatypeCtor { args: xs, .. } => {
             for x in xs {
-                rewrite_expr_quantifiers(x);
+                rewrite_expr_quantifiers(x, manual_triggers);
             }
         }
         TypedExprKind::SeqComprehension { len, init } => {
-            rewrite_expr_quantifiers(len);
-            rewrite_expr_quantifiers(init);
+            rewrite_expr_quantifiers(len, manual_triggers);
+            rewrite_expr_quantifiers(init, manual_triggers);
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             for (k, v) in entries {
-                rewrite_expr_quantifiers(k);
-                rewrite_expr_quantifiers(v);
+                rewrite_expr_quantifiers(k, manual_triggers);
+                rewrite_expr_quantifiers(v, manual_triggers);
             }
         }
         TypedExprKind::SetComprehension {
@@ -257,13 +257,13 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             ..
         } => {
             if let Some(r) = range {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
             if let Some(t) = term {
-                rewrite_expr_quantifiers(t);
+                rewrite_expr_quantifiers(t, manual_triggers);
             }
             if let Some(v) = map_val {
-                rewrite_expr_quantifiers(v);
+                rewrite_expr_quantifiers(v, manual_triggers);
             }
             if triggers.is_empty() {
                 let bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
@@ -280,9 +280,9 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
-            rewrite_expr_quantifiers(receiver);
+            rewrite_expr_quantifiers(receiver, manual_triggers);
             for (_, v) in updates {
-                rewrite_expr_quantifiers(v);
+                rewrite_expr_quantifiers(v, manual_triggers);
             }
         }
         TypedExprKind::FunctionCall {
@@ -292,27 +292,27 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             ..
         } => {
             if let Some(k) = prefix_k {
-                rewrite_expr_quantifiers(k);
+                rewrite_expr_quantifiers(k, manual_triggers);
             }
             if let Some(r) = receiver {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
             for a in args {
-                rewrite_expr_quantifiers(a);
+                rewrite_expr_quantifiers(a, manual_triggers);
             }
         }
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            rewrite_expr_quantifiers(callee);
+            rewrite_expr_quantifiers(callee, manual_triggers);
             for a in args {
-                rewrite_expr_quantifiers(a);
+                rewrite_expr_quantifiers(a, manual_triggers);
             }
         }
         TypedExprKind::Index { receiver, indices } => {
-            rewrite_expr_quantifiers(receiver);
+            rewrite_expr_quantifiers(receiver, manual_triggers);
             for i in indices {
-                rewrite_expr_quantifiers(i);
+                rewrite_expr_quantifiers(i, manual_triggers);
             }
         }
         TypedExprKind::IndexUpdate {
@@ -320,21 +320,21 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             index,
             value,
         } => {
-            rewrite_expr_quantifiers(receiver);
-            rewrite_expr_quantifiers(index);
-            rewrite_expr_quantifiers(value);
+            rewrite_expr_quantifiers(receiver, manual_triggers);
+            rewrite_expr_quantifiers(index, manual_triggers);
+            rewrite_expr_quantifiers(value, manual_triggers);
         }
         TypedExprKind::Slice {
             receiver,
             start,
             end,
         } => {
-            rewrite_expr_quantifiers(receiver);
+            rewrite_expr_quantifiers(receiver, manual_triggers);
             if let Some(s) = start {
-                rewrite_expr_quantifiers(s);
+                rewrite_expr_quantifiers(s, manual_triggers);
             }
             if let Some(e) = end {
-                rewrite_expr_quantifiers(e);
+                rewrite_expr_quantifiers(e, manual_triggers);
             }
         }
         TypedExprKind::If {
@@ -342,15 +342,15 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             then_branch,
             else_branch,
         } => {
-            rewrite_expr_quantifiers(cond);
-            rewrite_expr_quantifiers(then_branch);
-            rewrite_expr_quantifiers(else_branch);
+            rewrite_expr_quantifiers(cond, manual_triggers);
+            rewrite_expr_quantifiers(then_branch, manual_triggers);
+            rewrite_expr_quantifiers(else_branch, manual_triggers);
         }
         TypedExprKind::Let { rhs, body, .. } => {
             for r in rhs {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
-            rewrite_expr_quantifiers(body);
+            rewrite_expr_quantifiers(body, manual_triggers);
         }
         TypedExprKind::Quantifier {
             kind,
@@ -361,9 +361,9 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             has_induction,
         } => {
             if let Some(r) = range {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
-            rewrite_expr_quantifiers(body);
+            rewrite_expr_quantifiers(body, manual_triggers);
 
             // Normalize range into body: `forall x | R :: B` -> `forall x :: R ==> B`,
             // `exists x | R :: B` -> `exists x :: R && B`.
@@ -390,11 +390,13 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
                 if conjuncts.len() > 1 {
                     let mut parts = Vec::with_capacity(conjuncts.len());
                     for conj in conjuncts {
-                        let bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
                         let mut auto_t = Vec::new();
-                        let mut cands = Vec::new();
-                        collect_trigger_candidates(&conj, &bound, &mut cands);
-                        auto_t.extend(select_trigger_groups(&bound, &cands));
+                        if !manual_triggers {
+                            let bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
+                            let mut cands = Vec::new();
+                            collect_trigger_candidates(&conj, &bound, &mut cands);
+                            auto_t.extend(select_trigger_groups(&bound, &cands));
+                        }
                         parts.push(TypedExpr {
                             kind: TypedExprKind::Quantifier {
                                 kind: QuantKind::Forall,
@@ -424,7 +426,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
                 }
             }
 
-            if triggers.is_empty() && !binders.is_empty() {
+            if !manual_triggers && triggers.is_empty() && !binders.is_empty() {
                 let bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
                 let mut cands = Vec::new();
                 collect_trigger_candidates(body, &bound, &mut cands);
@@ -438,36 +440,36 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             ..
         } => {
             for r in requires {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
             for r in reads {
-                rewrite_expr_quantifiers(r);
+                rewrite_expr_quantifiers(r, manual_triggers);
             }
-            rewrite_expr_quantifiers(body);
+            rewrite_expr_quantifiers(body, manual_triggers);
         }
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
-            rewrite_stmt(stmt);
-            rewrite_expr_quantifiers(inner);
+            rewrite_stmt(stmt, manual_triggers);
+            rewrite_expr_quantifiers(inner, manual_triggers);
         }
         TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
-            rewrite_expr_quantifiers(receiver);
+            rewrite_expr_quantifiers(receiver, manual_triggers);
         }
         TypedExprKind::NewObject { args, .. } => {
             for a in args {
-                rewrite_expr_quantifiers(a);
+                rewrite_expr_quantifiers(a, manual_triggers);
             }
         }
         TypedExprKind::NewArray { dims, init, .. } => {
             for d in dims {
-                rewrite_expr_quantifiers(d);
+                rewrite_expr_quantifiers(d, manual_triggers);
             }
             if let Some(i) = init {
-                rewrite_expr_quantifiers(i);
+                rewrite_expr_quantifiers(i, manual_triggers);
             }
         }
         TypedExprKind::Unchanged { exprs, .. } => {
             for e in exprs {
-                rewrite_expr_quantifiers(e);
+                rewrite_expr_quantifiers(e, manual_triggers);
             }
         }
         TypedExprKind::ChainedRel { .. }

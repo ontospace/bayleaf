@@ -7,10 +7,15 @@ use bayleaf_resolve::{
 use bayleaf_syntax::{BinOp, MethodKind, QuantKind};
 
 /// Inject automatic well-founded induction hypotheses into bodyless lemmas matching Dafny 4.11.0.
-pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
-    if manual_only {
+pub fn inject_lemma_induction(
+    prog: &mut ResolvedProgram,
+    manual_only: bool,
+    induction_mode: Option<u8>,
+) {
+    if manual_only || induction_mode == Some(0) {
         return;
     }
+    let force_all = induction_mode == Some(3);
     let recursive_fns: HashSet<DefId> = prog
         .functions
         .iter()
@@ -89,7 +94,7 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
                 &mut rec_arg_locals,
             );
         }
-        if !has_rec_call && m.induction_vars.is_empty() {
+        if !force_all && !has_rec_call && m.induction_vars.is_empty() {
             continue;
         }
         if let Some(ih) = build_induction_assumption(
@@ -98,6 +103,7 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
             &codatatypes,
             &prefix_k_locals,
             &rec_arg_locals,
+            force_all,
             &mut next_id,
         ) && let Some(body) = &mut m.body
         {
@@ -704,6 +710,7 @@ fn should_use_multi_param_induction(
     m: &MethodHir,
     codatatypes: &HashSet<DefId>,
     rec_arg_locals: &HashSet<LocalId>,
+    force_all: bool,
 ) -> bool {
     m.induction_vars.is_empty()
         && m.params.len() > 1
@@ -721,14 +728,19 @@ fn should_use_multi_param_induction(
                 )
             })
             || (m.params.len() <= 6
-                && m.params
-                    .iter()
-                    .filter(|p| {
-                        rec_arg_locals.contains(&p.id)
+                && ((force_all
+                    && m.params.iter().any(|p| {
+                        is_inductive_ty(&p.ty)
                             && !matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. })
-                    })
-                    .count()
-                    > 1))
+                    }))
+                    || m.params
+                        .iter()
+                        .filter(|p| {
+                            rec_arg_locals.contains(&p.id)
+                                && !matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. })
+                        })
+                        .count()
+                        > 1)))
 }
 
 fn collect_prefix_k_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
@@ -799,12 +811,13 @@ fn build_induction_assumption(
     codatatypes: &HashSet<DefId>,
     prefix_k_locals: &HashSet<LocalId>,
     rec_arg_locals: &HashSet<LocalId>,
+    force_all: bool,
     next_id: &mut u32,
 ) -> Option<TypedStmt> {
     let sp = m.span;
     let (idx, metric) = select_induction_param_and_lt(m, prefix_k_locals, rec_arg_locals)?;
     let param = &m.params[idx];
-    if should_use_multi_param_induction(m, codatatypes, rec_arg_locals) {
+    if should_use_multi_param_induction(m, codatatypes, rec_arg_locals, force_all) {
         return build_multi_param_induction_assumption(m, param, &metric, next_id);
     }
 

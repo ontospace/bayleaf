@@ -26,8 +26,8 @@ pub fn rewrite_program(
 ) -> Result<RewrittenProgram, Vec<Diagnostic>> {
     let mut prog = resolved.clone();
     desugar_program(&mut prog);
-    inject_lemma_induction(&mut prog, opts.manual_lemma_induction);
-    rewrite_quantifiers_and_triggers(&mut prog);
+    inject_lemma_induction(&mut prog, opts.manual_lemma_induction, opts.induction_mode);
+    rewrite_quantifiers_and_triggers(&mut prog, opts.manual_triggers);
     Ok(RewrittenProgram { program: prog })
 }
 

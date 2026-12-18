@@ -1779,7 +1779,26 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
             None,
             BoogieExpr::implies(
                 mem(vb.clone(), vy.clone()),
-                BoogieExpr::not(mem(diff.clone(), vy)),
+                BoogieExpr::not(mem(diff.clone(), vy.clone())),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::Set),
+                ("b".to_owned(), BoogieSort::Set),
+                ("y".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![diff.clone(), mem(va.clone(), vy.clone())]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    mem(va.clone(), vy.clone()),
+                    BoogieExpr::not(mem(vb.clone(), vy.clone())),
+                ),
+                mem(diff.clone(), vy),
             ),
         ),
         uses: uses.clone(),

@@ -1158,67 +1158,7 @@ fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<St
         {
             unicode_false = true;
         }
-        if trimmed.contains("/functionSyntax:3") {
-            flags.push("--function-syntax:3".to_owned());
-        }
-        if trimmed.contains("/typeSystemRefresh:1") {
-            flags.push("--type-system-refresh:true".to_owned());
-        } else if trimmed.contains("/typeSystemRefresh:0") {
-            flags.push("--type-system-refresh:false".to_owned());
-        }
-        if trimmed.contains("/generalNewtypes:1") {
-            flags.push("--general-newtypes:true".to_owned());
-        } else if trimmed.contains("/generalNewtypes:0") {
-            flags.push("--general-newtypes:false".to_owned());
-        }
-        if trimmed.contains("/readsClausesOnMethods:1") {
-            flags.push("--reads-clauses-on-methods".to_owned());
-        }
-        if trimmed.contains("/referrers:1") {
-            flags.push("--referrers".to_owned());
-        }
-        let toks: Vec<&str> = trimmed.split_whitespace().collect();
-        let mut idx = 0_usize;
-        while idx < toks.len() {
-            let tok = toks[idx].trim_matches('"');
-            if matches!(
-                tok,
-                "--function-syntax"
-                    | "--quantifier-syntax"
-                    | "--general-traits"
-                    | "--type-system-refresh"
-                    | "--general-newtypes"
-                    | "--standard-libraries"
-            ) {
-                if let Some(next_raw) = toks.get(idx + 1) {
-                    let val = next_raw.trim_matches('"');
-                    if !val.starts_with('-') && !val.starts_with('%') && !val.starts_with('>') {
-                        flags.push(format!("{tok}:{val}"));
-                        idx += 2;
-                        continue;
-                    }
-                }
-                flags.push(tok.to_owned());
-            } else if tok.starts_with("--function-syntax")
-                || tok.starts_with("--quantifier-syntax")
-                || tok.starts_with("--general-traits")
-                || tok.starts_with("--general-newtypes")
-                || tok.starts_with("--type-system-refresh")
-                || tok.starts_with("--reads-clauses-on-methods")
-                || tok.starts_with("--relax-definite-assignment")
-                || tok.starts_with("--standard-libraries")
-                || tok.starts_with("--allow-warnings")
-                || tok.starts_with("--allow-deprecation")
-                || tok.starts_with("--allow-axioms")
-                || tok.starts_with("--isolate-assertions")
-                || tok.starts_with("--referrers")
-                || tok.starts_with("--enforce-determinism")
-                || tok.starts_with("--track-print-effects")
-            {
-                flags.push(tok.to_owned());
-            }
-            idx += 1;
-        }
+        push_run_line_flags(trimmed, &mut flags);
     }
 
     if uses_standard_cli && !uses_foreach_resolver && !has_explicit_refresh {
@@ -1229,6 +1169,99 @@ fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<St
         flags.push("--allow-deprecation".to_owned());
     }
     flags
+}
+
+fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
+    if trimmed.contains("/functionSyntax:3") {
+        flags.push("--function-syntax:3".to_owned());
+    }
+    if trimmed.contains("/typeSystemRefresh:1") {
+        flags.push("--type-system-refresh:true".to_owned());
+    } else if trimmed.contains("/typeSystemRefresh:0") {
+        flags.push("--type-system-refresh:false".to_owned());
+    }
+    if trimmed.contains("/generalNewtypes:1") {
+        flags.push("--general-newtypes:true".to_owned());
+    } else if trimmed.contains("/generalNewtypes:0") {
+        flags.push("--general-newtypes:false".to_owned());
+    }
+    if trimmed.contains("/readsClausesOnMethods:1") {
+        flags.push("--reads-clauses-on-methods".to_owned());
+    }
+    if trimmed.contains("/referrers:1") {
+        flags.push("--referrers".to_owned());
+    }
+    if trimmed.contains("/autoTriggers:0") {
+        flags.push("--manual-triggers".to_owned());
+    } else if trimmed.contains("/autoTriggers:1") {
+        flags.push("--manual-triggers:false".to_owned());
+    }
+    for tok in trimmed.split_whitespace() {
+        let t = tok.trim_matches('"');
+        if let Some(val) = t.strip_prefix("/induction:") {
+            flags.push(format!("--induction:{val}"));
+        }
+    }
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut idx = 0_usize;
+    while idx < toks.len() {
+        let tok = toks[idx].trim_matches('"');
+        if matches!(
+            tok,
+            "--function-syntax"
+                | "--quantifier-syntax"
+                | "--general-traits"
+                | "--type-system-refresh"
+                | "--general-newtypes"
+                | "--standard-libraries"
+                | "--induction"
+        ) {
+            if let Some(next_raw) = toks.get(idx + 1) {
+                let val = next_raw.trim_matches('"');
+                if !val.starts_with('-') && !val.starts_with('%') && !val.starts_with('>') {
+                    flags.push(format!("{tok}:{val}"));
+                    idx += 2;
+                    continue;
+                }
+            }
+            flags.push(tok.to_owned());
+        } else if tok == "--solver-option" {
+            if let Some(next_raw) = toks.get(idx + 1) {
+                let val = next_raw.trim_matches('"');
+                if !val.is_empty() && !val.starts_with('%') && !val.starts_with('>') {
+                    flags.push(format!("--solver-option={val}"));
+                    idx += 2;
+                    continue;
+                }
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("--solver-option=")
+            .or_else(|| tok.strip_prefix("--solver-option:"))
+        {
+            let val = rest.trim_matches('"');
+            flags.push(format!("--solver-option={val}"));
+        } else if tok.starts_with("--function-syntax")
+            || tok.starts_with("--quantifier-syntax")
+            || tok.starts_with("--general-traits")
+            || tok.starts_with("--general-newtypes")
+            || tok.starts_with("--type-system-refresh")
+            || tok.starts_with("--reads-clauses-on-methods")
+            || tok.starts_with("--relax-definite-assignment")
+            || tok.starts_with("--standard-libraries")
+            || tok.starts_with("--allow-warnings")
+            || tok.starts_with("--allow-deprecation")
+            || tok.starts_with("--allow-axioms")
+            || tok.starts_with("--isolate-assertions")
+            || tok.starts_with("--referrers")
+            || tok.starts_with("--enforce-determinism")
+            || tok.starts_with("--track-print-effects")
+            || tok.starts_with("--manual-triggers")
+            || tok.starts_with("--induction")
+        {
+            flags.push(tok.to_owned());
+        }
+        idx += 1;
+    }
 }
 
 fn find_bayleaf_bin() -> PathBuf {

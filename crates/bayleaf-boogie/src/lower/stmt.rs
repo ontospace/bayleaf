@@ -5188,11 +5188,12 @@ fn lower_while(
 
     // 2. Collect all variables modified along paths that can continue/loop back to the loop header.
     let modified_ids = body.map_or_else(BTreeSet::new, collect_loop_carried_modified);
-    let mono_vars = body.map_or_else(Vec::new, |stmts| {
+    let mono_info = body.map_or_else(LoopMonotonicInfo::default, |stmts| {
         collect_loop_monotonic_vars(stmts, &modified_ids, &pb.local_tys)
     });
     let mut mono_inits = Vec::new();
-    for (lid, is_inc) in mono_vars {
+    let mut mono_slot_by_id: HashMap<LocalId, (String, bool)> = HashMap::new();
+    for (lid, is_inc) in mono_info.monotonic {
         if let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned() {
             let init_slot = pb.ctx.fresh_var("mono_init");
             pb.locals.push((init_slot.clone(), BoogieSort::Int));
@@ -5200,7 +5201,28 @@ fn lower_while(
                 init_slot.clone(),
                 BoogieExpr::var(&vname),
             )]));
+            mono_slot_by_id.insert(lid, (init_slot.clone(), is_inc));
             mono_inits.push((BoogieExpr::var(vname), BoogieExpr::var(init_slot), is_inc));
+        }
+    }
+    let mut mono_copy_inits = Vec::new();
+    for (lid, src_id, kind_filter) in mono_info.copy_from {
+        if let Some((src_slot, src_is_inc)) = mono_slot_by_id.get(&src_id).cloned()
+            && kind_filter.is_none_or(|want_inc| want_inc == src_is_inc)
+            && let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned()
+        {
+            let init_slot = pb.ctx.fresh_var("mono_init");
+            pb.locals.push((init_slot.clone(), BoogieSort::Int));
+            out.push(BoogieCmd::Assign(vec![(
+                init_slot.clone(),
+                BoogieExpr::var(&vname),
+            )]));
+            mono_copy_inits.push((
+                BoogieExpr::var(vname),
+                BoogieExpr::var(init_slot),
+                BoogieExpr::var(src_slot),
+                src_is_inc,
+            ));
         }
     }
     let caller_uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
@@ -5327,6 +5349,13 @@ fn lower_while(
     for (var_e, init_e, is_inc) in mono_inits {
         let op = if is_inc { BBinOp::Ge } else { BBinOp::Le };
         out.push(BoogieCmd::Assume(BoogieExpr::bin(op, var_e, init_e)));
+    }
+    for (var_e, init_e, src_e, is_inc) in mono_copy_inits {
+        let op = if is_inc { BBinOp::Ge } else { BBinOp::Le };
+        out.push(BoogieCmd::Assume(BoogieExpr::or(
+            BoogieExpr::bin(op, var_e.clone(), init_e),
+            BoogieExpr::bin(op, var_e, src_e),
+        )));
     }
 
     // 3. Assume all invariants (and bounded initial-decreases invariant) at loop head.
@@ -5599,6 +5628,9 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
 enum MonoKind {
     Inc,
     Dec,
+    CopyOnly(LocalId),
+    IncOrCopy(LocalId),
+    DecOrCopy(LocalId),
     NonMono,
 }
 
@@ -5607,6 +5639,26 @@ fn combine_mono(cur: Option<MonoKind>, next: MonoKind) -> MonoKind {
         (None, n) => n,
         (Some(MonoKind::NonMono), _) | (_, MonoKind::NonMono) => MonoKind::NonMono,
         (Some(a), b) if a == b => a,
+        (Some(MonoKind::Inc), MonoKind::CopyOnly(u) | MonoKind::IncOrCopy(u))
+        | (Some(MonoKind::CopyOnly(u) | MonoKind::IncOrCopy(u)), MonoKind::Inc) => {
+            MonoKind::IncOrCopy(u)
+        }
+        (Some(MonoKind::Dec), MonoKind::CopyOnly(u) | MonoKind::DecOrCopy(u))
+        | (Some(MonoKind::CopyOnly(u) | MonoKind::DecOrCopy(u)), MonoKind::Dec) => {
+            MonoKind::DecOrCopy(u)
+        }
+        (Some(MonoKind::CopyOnly(u1)), MonoKind::IncOrCopy(u2))
+        | (Some(MonoKind::IncOrCopy(u1)), MonoKind::CopyOnly(u2))
+            if u1 == u2 =>
+        {
+            MonoKind::IncOrCopy(u1)
+        }
+        (Some(MonoKind::CopyOnly(u1)), MonoKind::DecOrCopy(u2))
+        | (Some(MonoKind::DecOrCopy(u1)), MonoKind::CopyOnly(u2))
+            if u1 == u2 =>
+        {
+            MonoKind::DecOrCopy(u1)
+        }
         _ => MonoKind::NonMono,
     }
 }
@@ -5627,10 +5679,10 @@ fn is_nonneg_int_expr(expr: &TypedExpr) -> bool {
 fn classify_local_update(target: LocalId, rhs: &TypedExpr) -> MonoKind {
     let is_target = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == target);
     if is_target(rhs) {
-        // Self-assignment `x := x` preserves both monotonicity directions cleanly; treat as NonMono
-        // only when combined inconsistently? Better: wait — no self-assign changes value, so ignore if
-        // paired, or only accept explicit `+ k` / `- k`? Let's treat `+ 0` via Binary below.
         return MonoKind::NonMono;
+    }
+    if let TypedExprKind::Local(src, _) = &rhs.kind {
+        return MonoKind::CopyOnly(*src);
     }
     if let TypedExprKind::Binary { op, left, right } = &rhs.kind {
         match op {
@@ -5724,11 +5776,17 @@ fn scan_mono_stmt(stmt: &TypedStmt, state: &mut HashMap<LocalId, Option<MonoKind
     }
 }
 
+#[derive(Default)]
+struct LoopMonotonicInfo {
+    monotonic: Vec<(LocalId, bool)>,
+    copy_from: Vec<(LocalId, LocalId, Option<bool>)>,
+}
+
 fn collect_loop_monotonic_vars(
     stmts: &[TypedStmt],
     modified: &BTreeSet<LocalId>,
     local_tys: &HashMap<LocalId, Ty>,
-) -> Vec<(LocalId, bool)> {
+) -> LoopMonotonicInfo {
     let mut state: HashMap<LocalId, Option<MonoKind>> = modified
         .iter()
         .copied()
@@ -5740,16 +5798,23 @@ fn collect_loop_monotonic_vars(
         .map(|id| (id, None))
         .collect();
     if state.is_empty() {
-        return Vec::new();
+        return LoopMonotonicInfo::default();
     }
     scan_mono_stmts(stmts, &mut state);
-    let mut res = Vec::new();
+    let mut monotonic = Vec::new();
+    let mut copy_from = Vec::new();
     for id in modified {
         match state.get(id).copied().flatten() {
-            Some(MonoKind::Inc) => res.push((*id, true)),
-            Some(MonoKind::Dec) => res.push((*id, false)),
+            Some(MonoKind::Inc) => monotonic.push((*id, true)),
+            Some(MonoKind::Dec) => monotonic.push((*id, false)),
+            Some(MonoKind::CopyOnly(src)) => copy_from.push((*id, src, None)),
+            Some(MonoKind::IncOrCopy(src)) => copy_from.push((*id, src, Some(true))),
+            Some(MonoKind::DecOrCopy(src)) => copy_from.push((*id, src, Some(false))),
             _ => {}
         }
     }
-    res
+    LoopMonotonicInfo {
+        monotonic,
+        copy_from,
+    }
 }

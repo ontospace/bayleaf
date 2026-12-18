@@ -4189,4 +4189,56 @@ method SetNeqSkolem(Q: set<int>, x: int) returns (y: int)
             "old() triggers, function frame anchor across fresh alloc, existential guard defass, Set#Equal Skolem witness",
         );
     }
+
+    #[test]
+    fn wave2i_generic_dt_consequence_set_diff_and_copy_mono() {
+        assert_verify_ok(
+            &[],
+            r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+datatype Instr = Push(int) | Add
+function Append<T>(xs: List<T>, ys: List<T>): List<T> {
+  match xs
+  case Nil => ys
+  case Cons(x, rest) => Cons(x, Append(rest, ys))
+}
+function Exec(ii: List<Instr>, acc: int): int {
+  match ii
+  case Nil => acc
+  case Cons(Push(k), rest) => Exec(rest, acc + k)
+  case Cons(Add, rest) => Exec(rest, acc)
+}
+lemma ExecAppendLemma(xs: List<Instr>, ys: List<Instr>, acc: int)
+  ensures Exec(Append(xs, ys), acc) == Exec(ys, Exec(xs, acc))
+{}
+
+method SetDiffLeftWitness(Q: set<int>, x: int) returns (y: int)
+  requires x in Q && Q != {x}
+{
+  assert |Q - {x}| + 1 == |Q|;
+  y :| y in Q - {x};
+}
+
+method MonotonicCopyFromBound(n: int) returns (b: int)
+  requires n > 0
+  ensures 0 <= b < n
+{
+  var a := 1;
+  b := 0;
+  while a < n
+    invariant a <= n && b < a
+    invariant b == 0 || a > 1
+  {
+    if a % 2 == 0 {
+      a := a + 1;
+    } else {
+      b := a;
+      a := a + 1;
+    }
+  }
+}
+",
+            "generic dt specialized consequence, Set#Difference left membership, monotonic copy-from loop bound",
+        );
+    }
 }

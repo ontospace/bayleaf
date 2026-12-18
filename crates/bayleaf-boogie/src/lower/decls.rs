@@ -2092,6 +2092,7 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             emit_datatype_alloc_axioms(ctx, &dt, &ctor_names, &disc_names, &all_fields);
         }
     }
+    ctx.instantiated_dt_specs.clone_from(&instantiated_specs);
     emit_instantiated_datatype_predicates(ctx, &instantiated_specs);
 }
 
@@ -3591,6 +3592,250 @@ fn emit_older_consequence_axiom(
     });
 }
 
+fn emit_specialized_generic_dt_consequences(
+    ctx: &mut LowerCtx<'_>,
+    f: &FunctionHir,
+    uses_heap: bool,
+    is_twostate: bool,
+    base_uses: &[String],
+) {
+    if f.type_params.is_empty() {
+        return;
+    }
+    let Ty::Datatype {
+        id: ret_dt_id,
+        args: ret_targs,
+        ..
+    } = f.return_ty.unwrap_subset_base()
+    else {
+        return;
+    };
+    if ret_targs.is_empty() {
+        return;
+    }
+    let matching: Vec<(Vec<Ty>, String)> = ctx
+        .instantiated_dt_specs
+        .iter()
+        .filter(|(dt_id, args, _)| *dt_id == *ret_dt_id && args.len() == ret_targs.len())
+        .map(|(_, args, name)| (args.clone(), name.clone()))
+        .collect();
+    for (concrete_args, inst_is_name) in matching {
+        emit_specialized_generic_dt_instance(
+            ctx,
+            f,
+            ret_targs,
+            &concrete_args,
+            inst_is_name,
+            uses_heap,
+            is_twostate,
+            base_uses,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_specialized_generic_dt_instance(
+    ctx: &mut LowerCtx<'_>,
+    f: &FunctionHir,
+    ret_targs: &[Ty],
+    concrete_args: &[Ty],
+    inst_is_name: String,
+    uses_heap: bool,
+    is_twostate: bool,
+    base_uses: &[String],
+) {
+    let mut tmap: HashMap<u32, Ty> = HashMap::new();
+    for (pat, conc) in ret_targs.iter().zip(concrete_args) {
+        if !unify_type_params(pat, conc, &mut tmap) {
+            return;
+        }
+    }
+    if !f
+        .type_params
+        .iter()
+        .all(|tp| tmap.get(&tp.id).is_some_and(|t| !ty_contains_type_param(t)))
+    {
+        return;
+    }
+    let mapping: Vec<(u32, Ty)> = f
+        .type_params
+        .iter()
+        .map(|tp| (tp.id, tmap[&tp.id].clone()))
+        .collect();
+    let concrete_tags: Vec<BoogieExpr> = f
+        .type_params
+        .iter()
+        .map(|tp| ctx.type_tag_expr(&tmap[&tp.id]))
+        .collect();
+
+    let mut qvars = Vec::new();
+    let mut f_args = Vec::new();
+    let mut cc_args = Vec::new();
+    if f.is_recursive {
+        qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
+        f_args.push(BoogieExpr::var("$ly"));
+    }
+    if is_twostate {
+        qvars.push(("$Heap_old".to_owned(), BoogieSort::Heap));
+        f_args.push(BoogieExpr::var("$Heap_old"));
+        cc_args.push(BoogieExpr::var("$Heap_old"));
+    }
+    if uses_heap {
+        qvars.push(("$Heap".to_owned(), BoogieSort::Heap));
+        f_args.push(BoogieExpr::var("$Heap"));
+        cc_args.push(BoogieExpr::var("$Heap"));
+    }
+    for tag in concrete_tags {
+        f_args.push(tag.clone());
+        cc_args.push(tag);
+    }
+
+    let prev_tags = std::mem::take(&mut ctx.active_type_param_tags);
+    let mut prem = BoogieExpr::BoolLit(true);
+    let mut push_param = |p: &bayleaf_resolve::hir::VarDeclHir| {
+        let pname = format!("v_{}", p.id.0);
+        let pv = BoogieExpr::var(&pname);
+        qvars.push((pname, ctx.sort_of_ty(&p.ty)));
+        f_args.push(pv.clone());
+        cc_args.push(pv.clone());
+        let inst_ty = p.ty.substitute_params(&mapping);
+        if let Some(tc) = ctx.type_constraint(&pv, &inst_ty) {
+            prem = BoogieExpr::and(prem.clone(), tc);
+        }
+    };
+    if let Some(tp) = &f.this_param {
+        push_param(tp);
+    }
+    for p in &f.params {
+        push_param(p);
+    }
+    ctx.active_type_param_tags = prev_tags;
+
+    let f_spec_call = BoogieExpr::app(&f.boogie_name, f_args);
+    let cc_spec = BoogieExpr::app(format!("{}#canCall", f.boogie_name), cc_args);
+    let full_prem = BoogieExpr::and(cc_spec, prem);
+    let conclusion = BoogieExpr::app(&inst_is_name, vec![f_spec_call.clone()]);
+    let mut uses = base_uses.to_vec();
+    uses.push(inst_is_name);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            qvars,
+            vec![vec![f_spec_call]],
+            None,
+            BoogieExpr::implies(full_prem, conclusion),
+        ),
+        uses,
+    });
+}
+
+fn unify_type_params(pat: &Ty, concrete: &Ty, map: &mut HashMap<u32, Ty>) -> bool {
+    match (pat, concrete) {
+        (Ty::TypeParam { id, .. }, _) => {
+            let conc_key = super::canonical_ty_key(concrete);
+            let prev = map.entry(*id).or_insert_with(|| concrete.clone());
+            super::canonical_ty_key(prev) == conc_key
+        }
+        (
+            Ty::Datatype {
+                id: id1, args: a1, ..
+            },
+            Ty::Datatype {
+                id: id2, args: a2, ..
+            },
+        )
+        | (
+            Ty::Opaque {
+                id: id1, args: a1, ..
+            },
+            Ty::Opaque {
+                id: id2, args: a2, ..
+            },
+        )
+        | (
+            Ty::Class {
+                id: id1, args: a1, ..
+            },
+            Ty::Class {
+                id: id2, args: a2, ..
+            },
+        )
+        | (
+            Ty::Trait {
+                id: id1, args: a1, ..
+            },
+            Ty::Trait {
+                id: id2, args: a2, ..
+            },
+        ) => {
+            id1 == id2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| unify_type_params(x, y, map))
+        }
+        (Ty::Seq(x), Ty::Seq(y))
+        | (Ty::Set(x), Ty::Set(y))
+        | (Ty::ISet(x), Ty::ISet(y))
+        | (Ty::MultiSet(x), Ty::MultiSet(y))
+        | (Ty::Ghost(x), Ty::Ghost(y)) => unify_type_params(x, y, map),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) | (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => {
+            unify_type_params(k1, k2, map) && unify_type_params(v1, v2, map)
+        }
+        (Ty::Tuple(a1), Ty::Tuple(a2)) => {
+            a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| unify_type_params(x, y, map))
+        }
+        (
+            Ty::Array {
+                dims: d1, elem: e1, ..
+            },
+            Ty::Array {
+                dims: d2, elem: e2, ..
+            },
+        ) => d1 == d2 && unify_type_params(e1, e2, map),
+        (
+            Ty::Arrow {
+                params: p1,
+                ret: r1,
+                ..
+            },
+            Ty::Arrow {
+                params: p2,
+                ret: r2,
+                ..
+            },
+        ) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2).all(|(x, y)| unify_type_params(x, y, map))
+                && unify_type_params(r1, r2, map)
+        }
+        _ => super::canonical_ty_key(pat) == super::canonical_ty_key(concrete),
+    }
+}
+
+fn ty_contains_type_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam { .. } => true,
+        Ty::Seq(inner)
+        | Ty::Set(inner)
+        | Ty::ISet(inner)
+        | Ty::MultiSet(inner)
+        | Ty::Ghost(inner)
+        | Ty::Array { elem: inner, .. }
+        | Ty::Newtype { base: inner, .. } => ty_contains_type_param(inner),
+        Ty::Map(k, v) | Ty::IMap(k, v) => ty_contains_type_param(k) || ty_contains_type_param(v),
+        Ty::Tuple(xs)
+        | Ty::Datatype { args: xs, .. }
+        | Ty::Opaque { args: xs, .. }
+        | Ty::Class { args: xs, .. }
+        | Ty::Trait { args: xs, .. } => xs.iter().any(ty_contains_type_param),
+        Ty::Subset { base, args, .. } => {
+            ty_contains_type_param(base) || args.iter().any(ty_contains_type_param)
+        }
+        Ty::Arrow { params, ret, .. } => {
+            params.iter().any(ty_contains_type_param) || ty_contains_type_param(ret)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn emit_function_frame_axiom(
     ctx: &mut LowerCtx<'_>,
@@ -4011,6 +4256,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 uses: uses.clone(),
             });
         }
+        emit_specialized_generic_dt_consequences(ctx, &f, uses_heap, is_twostate, &uses);
 
         // Definition axiom (for functions with a body)
         if let Some(body) = &f.body {
