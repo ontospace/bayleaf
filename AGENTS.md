@@ -1,6 +1,6 @@
 # bayleaf Developer Guide
 
-`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0` targeting Boogie `3.5.5` semantics and external Z3 execution over pipes. See [docs/roadmap.md](docs/roadmap.md) for the full phased plan through LemmaScript fork validation and upstream PR.
+`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0` targeting Boogie `3.5.5` semantics and external Z3 execution over pipes. See [docs/roadmap.md](docs/roadmap.md) for the full phased plan through LemmaScript fork validation and upstream PR, and [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` updates.
 
 ## Compatibility Baseline
 

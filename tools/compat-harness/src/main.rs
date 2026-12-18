@@ -67,6 +67,8 @@ fn find_stdlib_doo() -> Option<PathBuf> {
         }
     }
     for candidate in [
+        "/opt/homebrew/opt/dafny/libexec/DafnyStandardLibraries.doo",
+        "/usr/local/opt/dafny/libexec/DafnyStandardLibraries.doo",
         "/opt/homebrew/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
         "/usr/local/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
     ] {

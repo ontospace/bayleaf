@@ -1,0 +1,94 @@
+name: Watch Upstream Dafny
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      target_version:
+        description: Optional upstream Dafny tag or branch to diff against (defaults to latest release)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch-upstream:
+    name: Check dafny-lang/dafny Releases
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check upstream release against .dafny-version
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TARGET: ${{ inputs.target_version }}
+        run: |
+          set -euo pipefail
+          pinned="$(tr -d '[:space:]' < .dafny-version)"
+          if [ -n "$INPUT_TARGET" ]; then
+            target="$INPUT_TARGET"
+          else
+            set +e
+            ./scripts/sync_upstream_dafny.sh --check --fail-on-update > /tmp/check.out
+            rc=$?
+            set -e
+            cat /tmp/check.out
+            if [ "$rc" -eq 0 ]; then
+              echo "has_update=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [ "$rc" -ne 2 ]; then
+              exit "$rc"
+            fi
+            target="$(awk '/Latest upstream Dafny:/ { print $4 }' /tmp/check.out)"
+          fi
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "has_update=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate crate-mapped upstream diff report
+        if: steps.check.outputs.has_update == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          target="${{ steps.check.outputs.target }}"
+          ./scripts/sync_upstream_dafny.sh --diff "$target" --out /tmp/upstream-diff.md
+          python3 - "$target" <<'PY'
+          import pathlib, sys
+          target = sys.argv[1]
+          diff_body = pathlib.Path("/tmp/upstream-diff.md").read_text(errors="replace")
+          header = (
+              f"A new upstream Dafny target (`{target}`) is available.\n\n"
+              f"Run locally to pull `.dafny-tests/`, `DafnyPrelude.bpl`, stdlib `.doo` archives, and version constants:\n\n"
+              f"```bash\n"
+              f"just sync-dafny {target} --run-parity\n"
+              f"```\n\n"
+          )
+          body = header + diff_body
+          max_len = 60000
+          if len(body) > max_len:
+              body = body[:max_len] + "\n\n... (report truncated to fit GitHub issue body limit; run `just upstream-diff " + target + "` locally for full output)"
+          pathlib.Path("/tmp/issue-body.md").write_text(body)
+          PY
+
+      - name: Open or update upstream sync issue
+        if: steps.check.outputs.has_update == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          target="${{ steps.check.outputs.target }}"
+          title="Upstream Dafny ${target} parity sync"
+          existing="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title --jq "map(select(.title == \"${title}\")) | .[0].number // \"\"" )"
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file /tmp/issue-body.md
+            echo "Updated issue #$existing"
+          else
+            gh issue create --title "$title" --body-file /tmp/issue-body.md
+          fi

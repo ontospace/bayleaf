@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, QuantifierSyntax};
 
+/// Bundled upstream Dafny manifest version (`major.minor.patch.0`).
+pub const BUNDLED_DAFNY_VERSION: &str = "4.11.0.0";
+
 /// Embedded Dafny `4.11.0` standard libraries archive (`MIT` license).
 pub const BUNDLED_STDLIB_DOO: &[u8] = include_bytes!("../assets/DafnyStandardLibraries.doo");
 
@@ -1019,7 +1022,7 @@ mod tests {
     fn bundled_stdlib_doo_decompresses_and_parses() {
         let doo = load_doo_bytes("DafnyStandardLibraries.doo", BUNDLED_STDLIB_DOO)
             .expect("bundled stdlib must load");
-        assert_eq!(doo.manifest.dafny_version, "4.11.0.0");
+        assert_eq!(doo.manifest.dafny_version, BUNDLED_DAFNY_VERSION);
         assert_eq!(
             doo.manifest.options.get("unicode-char").map(String::as_str),
             Some("true")

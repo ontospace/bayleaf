@@ -55,6 +55,8 @@ pub fn find_z3_binary(opts: &DafnyOptions) -> Option<PathBuf> {
         "/opt/homebrew/bin/z3",
         "/usr/local/bin/z3",
         "/usr/bin/z3",
+        "/opt/homebrew/opt/dafny/libexec/z3/bin/z3",
+        "/usr/local/opt/dafny/libexec/z3/bin/z3",
         "/opt/homebrew/Cellar/dafny/4.11.0/libexec/z3/bin/z3",
     ] {
         let p = PathBuf::from(candidate);
