@@ -1293,6 +1293,7 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         modifies: Vec::new(),
         decreases: f.decreases.clone(),
         has_explicit_decreases: f.has_explicit_decreases,
+        k_param: None,
         body: Some(stmts.clone()),
         file_id: f.file_id,
         is_included: f.is_included,
@@ -1438,6 +1439,7 @@ struct ProcBuilder<'a, 'b> {
     return_vars: Vec<(String, Ty)>,
     tracked_defass: BTreeMap<LocalId, (String, String)>,
     ctor_defass_fields: BTreeMap<String, String>,
+    k_param_ref: Option<(LocalId, String, TypedExpr)>,
 }
 
 impl ProcBuilder<'_, '_> {
@@ -2023,7 +2025,30 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
 
     let fuel = Some(default_fuel());
     let is_twostate = matches!(m.kind, bayleaf_syntax::MethodKind::TwostateLemma);
+    let is_greatest_lemma = matches!(m.kind, bayleaf_syntax::MethodKind::GreatestLemma);
+    let is_least_lemma = matches!(m.kind, bayleaf_syntax::MethodKind::LeastLemma);
+    let is_prefix_lemma = is_greatest_lemma || is_least_lemma;
     let mut pre_cmds = Vec::new();
+    let k_param_ref = if is_prefix_lemma {
+        let k_id = m.k_param.unwrap_or(LocalId(9_500_000 + m.id.0));
+        let kv = format!("v_{}", k_id.0);
+        params.push((kv.clone(), BoogieSort::Int));
+        local_tys.insert(k_id, Ty::Nat);
+        env.insert(k_id, BoogieExpr::var(&kv));
+        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::bin(
+            BBinOp::Le,
+            BoogieExpr::int(0),
+            BoogieExpr::var(&kv),
+        )));
+        let k_ref = TypedExpr {
+            kind: TypedExprKind::Local(k_id, "_k".to_owned()),
+            ty: Ty::Nat,
+            span: m.span,
+        };
+        Some((k_id, kv, k_ref))
+    } else {
+        None
+    };
     if uses_heap {
         if is_twostate {
             pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
@@ -2058,7 +2083,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             assume_var_constraints(ctx, &t_var, &tp.ty, &mut pre_cmds);
             pre_cmds.push(BoogieCmd::Assume(BoogieExpr::and(
                 BoogieExpr::neq(t_var.clone(), BoogieExpr::var("null")),
-                BoogieExpr::app(
+                BoogieExpr::not(BoogieExpr::app(
                     "Unbox_Bool",
                     vec![BoogieExpr::app(
                         "read",
@@ -2068,7 +2093,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                             BoogieExpr::var("alloc"),
                         ],
                     )],
-                ),
+                )),
             )));
         } else {
             assume_var_and_alloc_constraints(
@@ -2135,10 +2160,15 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     }
     let mut seen_reveal_lbls = HashSet::new();
     for req in &m.requires {
+        let eff_req = if is_least_lemma && let Some((_, _, k_ref)) = &k_param_ref {
+            crate::lower::coinduction::rewrite_least_focal(ctx, &req.expr, k_ref)
+        } else {
+            req.expr.clone()
+        };
         let mut req_obs = Vec::new();
-        wf_expr(ctx, &req.expr, &env, fuel.as_ref(), &mut req_obs);
+        wf_expr(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
         emit_wf_cmds(ctx, req_obs, &mut pre_cmds);
-        let req_expr = lower_expr(ctx, &req.expr, &env, fuel.clone());
+        let req_expr = lower_expr(ctx, &eff_req, &env, fuel.clone());
         if let Some(lbl) = &req.label {
             let rev_var = format!("$reveal_lbl_{lbl}");
             if seen_reveal_lbls.insert(lbl.clone()) {
@@ -2151,6 +2181,29 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         } else {
             pre_cmds.push(BoogieCmd::Assume(req_expr));
         }
+    }
+    if uses_heap
+        && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
+        && let Some(tp) = &m.this_param
+        && ctx.is_ref_ty(&tp.ty)
+    {
+        let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
+        pre_cmds.push(BoogieCmd::Assign(vec![(
+            "$Heap".to_owned(),
+            BoogieExpr::app(
+                "update",
+                vec![
+                    ctx.cur_heap.clone(),
+                    t_var,
+                    BoogieExpr::var("alloc"),
+                    BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
+                ],
+            ),
+        )]));
+        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+            "$IsGoodHeap",
+            vec![ctx.cur_heap.clone()],
+        )));
     }
     check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     check_concurrent_method(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
@@ -2169,12 +2222,17 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             );
         }
         for ens in &m.ensures {
+            let eff_ens = if is_greatest_lemma && let Some((_, _, k_ref)) = &k_param_ref {
+                crate::lower::coinduction::rewrite_greatest_focal(ctx, &ens.expr, k_ref, true)
+            } else {
+                ens.expr.clone()
+            };
             let mut ens_obs = Vec::new();
-            wf_expr(ctx, &ens.expr, &env, fuel.as_ref(), &mut ens_obs);
+            wf_expr(ctx, &eff_ens, &env, fuel.as_ref(), &mut ens_obs);
             emit_wf_cmds(ctx, ens_obs, &mut wf_branch);
             wf_branch.push(BoogieCmd::Assume(lower_expr(
                 ctx,
-                &ens.expr,
+                &eff_ens,
                 &env,
                 fuel.clone(),
             )));
@@ -2188,11 +2246,23 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             });
         }
         for ens in &m.ensures {
-            let lowered = lower_expr(ctx, &ens.expr, &env, fuel.clone());
+            let eff_ens = if is_greatest_lemma && let Some((_, _, k_ref)) = &k_param_ref {
+                crate::lower::coinduction::rewrite_greatest_focal(ctx, &ens.expr, k_ref, true)
+            } else {
+                ens.expr.clone()
+            };
+            let lowered = lower_expr(ctx, &eff_ens, &env, fuel.clone());
             ensures_list.push((ens.span, lowered));
         }
     }
 
+    let focal_preds = if is_greatest_lemma {
+        crate::lower::coinduction::collect_focal_preds(ctx, &m.ensures, true)
+    } else if is_least_lemma {
+        crate::lower::coinduction::collect_focal_preds(ctx, &m.requires, false)
+    } else {
+        HashSet::new()
+    };
     let ctor_defass_fields = init_ctor_defass_fields(ctx, m, &mut locals, &mut pre_cmds);
     let mut pb = ProcBuilder {
         ctx,
@@ -2204,6 +2274,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         return_vars,
         tracked_defass: BTreeMap::new(),
         ctor_defass_fields,
+        k_param_ref,
     };
 
     pb.ctx.in_ghost_wf = m.is_ghost
@@ -2215,8 +2286,39 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 | bayleaf_syntax::MethodKind::GreatestLemma
         );
     if let Some(stmts) = &m.body {
-        for s in stmts {
-            lower_stmt(&mut pb, s, &mut pre_cmds);
+        if is_prefix_lemma && let Some((_, kv, k_ref)) = pb.k_param_ref.clone() {
+            let mut step_cmds = Vec::new();
+            crate::lower::coinduction::emit_coinduction_ih(
+                pb.ctx,
+                m,
+                &k_ref,
+                uses_heap,
+                &pb.env,
+                &mut step_cmds,
+            );
+            let prev_focal = if focal_preds.is_empty() {
+                None
+            } else {
+                let km1 = BoogieExpr::bin(BBinOp::Sub, BoogieExpr::var(&kv), BoogieExpr::int(1));
+                pb.ctx.focal_body_preds.replace((focal_preds, km1))
+            };
+            for s in stmts {
+                lower_stmt(&mut pb, s, &mut step_cmds);
+            }
+            pb.ctx.focal_body_preds = prev_focal;
+            pre_cmds.push(BoogieCmd::If {
+                cond: Some(BoogieExpr::bin(
+                    BBinOp::Lt,
+                    BoogieExpr::int(0),
+                    BoogieExpr::var(kv),
+                )),
+                then_cmds: step_cmds,
+                else_cmds: Vec::new(),
+            });
+        } else {
+            for s in stmts {
+                lower_stmt(&mut pb, s, &mut pre_cmds);
+            }
         }
         if !m.ensures.is_empty() || !m.returns.is_empty() || !pb.ctor_defass_fields.is_empty() {
             pb.emit_postconditions(m.span, &mut pre_cmds);
@@ -2385,22 +2487,6 @@ fn lower_rhs_with_alloc(
                     )],
                 )),
             )));
-            out.push(BoogieCmd::Assign(vec![(
-                "$Heap".to_owned(),
-                BoogieExpr::app(
-                    "update",
-                    vec![
-                        pb.ctx.cur_heap.clone(),
-                        nw_e.clone(),
-                        BoogieExpr::var("alloc"),
-                        BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
-                    ],
-                ),
-            )]));
-            out.push(BoogieCmd::Assume(BoogieExpr::app(
-                "$IsGoodHeap",
-                vec![pb.ctx.cur_heap.clone()],
-            )));
             if let Some(cid) = class_id {
                 out.push(BoogieCmd::Assume(BoogieExpr::eq(
                     BoogieExpr::app("dtype", vec![nw_e.clone()]),
@@ -2411,6 +2497,10 @@ fn lower_rhs_with_alloc(
             if let Some(cid) = ctor_id
                 && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied().cloned()
             {
+                let pre_h = pb.ctx.fresh_var("ctor_h");
+                pb.locals.push((pre_h.clone(), BoogieSort::Heap));
+                let pre_h_e = BoogieExpr::var(&pre_h);
+                out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
                 for a in args {
                     pb.emit_wf(a, out);
                 }
@@ -2441,6 +2531,7 @@ fn lower_rhs_with_alloc(
                 }
                 let prev_this = pb.ctx.cur_this.replace(nw_e.clone());
                 let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
+                let prev_focal_preds = pb.ctx.focal_body_preds.take();
                 for req in &callee.requires {
                     let cond = lower_expr(pb.ctx, &req.expr, &c_env, fuel.clone());
                     let meta = pb.ctx.alloc_assert(
@@ -2451,15 +2542,28 @@ fn lower_rhs_with_alloc(
                     );
                     out.push(BoogieCmd::Assert(meta, cond));
                 }
-                let pre_h = pb.ctx.fresh_var("ctor_h");
-                pb.locals.push((pre_h.clone(), BoogieSort::Heap));
-                let pre_h_e = BoogieExpr::var(&pre_h);
-                out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
                 out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
                     BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
                     BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
                 )));
+                out.push(BoogieCmd::Assume(BoogieExpr::app(
+                    "Unbox_Bool",
+                    vec![BoogieExpr::app(
+                        "read",
+                        vec![
+                            pb.ctx.cur_heap.clone(),
+                            nw_e.clone(),
+                            BoogieExpr::var("alloc"),
+                        ],
+                    )],
+                )));
+                if let Some(cl_id) = class_id {
+                    out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                        BoogieExpr::app("dtype", vec![nw_e.clone()]),
+                        BoogieExpr::int(i64::from(cl_id.0)),
+                    )));
+                }
                 let o = BoogieExpr::var("$o");
                 let mut skip = BoogieExpr::eq(o.clone(), nw_e.clone());
                 if !callee.modifies.is_empty() {
@@ -2483,6 +2587,24 @@ fn lower_rhs_with_alloc(
                 pb.ctx.old_heap = prev_old;
                 pb.ctx.cur_this = prev_this;
                 pb.ctx.cur_this_sort = prev_this_sort;
+                pb.ctx.focal_body_preds = prev_focal_preds;
+            } else {
+                out.push(BoogieCmd::Assign(vec![(
+                    "$Heap".to_owned(),
+                    BoogieExpr::app(
+                        "update",
+                        vec![
+                            pb.ctx.cur_heap.clone(),
+                            nw_e.clone(),
+                            BoogieExpr::var("alloc"),
+                            BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
+                        ],
+                    ),
+                )]));
+                out.push(BoogieCmd::Assume(BoogieExpr::app(
+                    "$IsGoodHeap",
+                    vec![pb.ctx.cur_heap.clone()],
+                )));
             }
             nw_e
         }
@@ -3247,6 +3369,22 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                                             vty,
                                             out,
                                         );
+                                        if let Some(v) = vars.get(idx)
+                                            && !pb.ctx.in_ghost_wf
+                                            && !v.is_ghost
+                                            && !v.is_assumption
+                                            && !v.name.starts_with('$')
+                                            && (pb.ctx.opts.enforce_determinism
+                                                || !pb.ctx.is_auto_init_ty(vty))
+                                        {
+                                            let dvar = format!("$defass_{}", v.id.0);
+                                            pb.locals.push((dvar.clone(), BoogieSort::Bool));
+                                            out.push(BoogieCmd::Assign(vec![(
+                                                dvar.clone(),
+                                                BoogieExpr::BoolLit(false),
+                                            )]));
+                                            pb.tracked_defass.insert(v.id, (dvar, v.name.clone()));
+                                        }
                                     }
                                 }
                             }
@@ -3294,9 +3432,8 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     out.push(BoogieCmd::Assume(lp));
                 }
                 None => {
-                    let track_uninit = (!pb.ctx.opts.relax_definite_assignment
-                        || pb.ctx.opts.enforce_determinism)
-                        && !pb.ctx.in_ghost_wf;
+                    let cur_h = pb.ctx.cur_heap.clone();
+                    let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
                     for ((vname, vty, _), v) in lhs_names.iter().zip(vars.iter()) {
                         if v.is_assumption && matches!(v.ty.unwrap_subset_base(), Ty::Bool) {
                             out.push(BoogieCmd::Assign(vec![(
@@ -3304,11 +3441,21 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                                 BoogieExpr::BoolLit(true),
                             )]));
                         } else {
-                            assume_var_constraints(pb.ctx, &BoogieExpr::var(vname), vty, out);
-                            if track_uninit
+                            assume_var_and_alloc_constraints(
+                                pb.ctx,
+                                uses_heap,
+                                &BoogieExpr::var(vname),
+                                vty,
+                                &cur_h,
+                                out,
+                            );
+                            if !pb.ctx.in_ghost_wf
                                 && !v.is_ghost
                                 && !v.is_assumption
                                 && !v.name.starts_with('$')
+                                && (pb.ctx.opts.enforce_determinism
+                                    || !pb.ctx.opts.relax_definite_assignment
+                                    || !pb.ctx.is_auto_init_ty(vty))
                             {
                                 let dvar = format!("$defass_{}", v.id.0);
                                 pb.locals.push((dvar.clone(), BoogieSort::Bool));
@@ -3617,10 +3764,74 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             receiver,
             args,
             outs,
+            prefix_k,
         } => {
             let Some(callee) = pb.ctx.methods_by_id.get(method).copied().cloned() else {
                 return;
             };
+            let callee_is_prefix = matches!(
+                callee.kind,
+                bayleaf_syntax::MethodKind::GreatestLemma | bayleaf_syntax::MethodKind::LeastLemma
+            );
+            let is_scc_call = callee.id == pb.method.id
+                || (callee.is_recursive
+                    && callee.scc_id.is_some()
+                    && callee.scc_id == pb.method.scc_id);
+            let explicit_k = prefix_k.clone();
+            let eff_prefix_k: Option<TypedExpr> = if let Some(ke) = explicit_k.clone() {
+                pb.emit_wf(&ke, out);
+                Some(*ke)
+            } else if is_scc_call
+                && callee_is_prefix
+                && let Some((_, _, caller_k_ref)) = &pb.k_param_ref
+            {
+                Some(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: bayleaf_syntax::BinOp::Sub,
+                        left: Box::new(caller_k_ref.clone()),
+                        right: Box::new(TypedExpr {
+                            kind: TypedExprKind::IntLit("1".to_owned()),
+                            ty: Ty::Int,
+                            span: sp,
+                        }),
+                    },
+                    ty: Ty::Nat,
+                    span: sp,
+                })
+            } else {
+                None
+            };
+            let call_k_callee_expr: Option<(TypedExpr, BoogieExpr)> =
+                if let Some(ke) = &eff_prefix_k {
+                    let lk = lower_expr(pb.ctx, ke, &pb.env, fuel.clone());
+                    let k_tmp = pb.ctx.fresh_var("call_k");
+                    pb.locals.push((k_tmp.clone(), BoogieSort::Int));
+                    out.push(BoogieCmd::Assign(vec![(k_tmp.clone(), lk)]));
+                    let k_bv = BoogieExpr::var(&k_tmp);
+                    if !matches!(ke.ty.unwrap_subset_base(), Ty::Nat | Ty::Ordinal)
+                        || (explicit_k.is_some() && !matches!(ke.ty.unwrap_subset_base(), Ty::Nat))
+                    {
+                        let meta = pb.ctx.alloc_assert(
+                            ke.span,
+                            None,
+                            "prefix depth might be negative",
+                            "well-formedness",
+                        );
+                        out.push(BoogieCmd::Assert(
+                            meta,
+                            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), k_bv.clone()),
+                        ));
+                    }
+                    let synth_k_id = LocalId(9_600_000 + callee.id.0);
+                    let synth_k_expr = TypedExpr {
+                        kind: TypedExprKind::Local(synth_k_id, "_k".to_owned()),
+                        ty: Ty::Nat,
+                        span: sp,
+                    };
+                    Some((synth_k_expr, k_bv))
+                } else {
+                    None
+                };
             let callee_is_ghost = callee.is_ghost
                 || matches!(
                     callee.kind,
@@ -3757,6 +3968,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             }
             let prev_tp_tags = pb.ctx.active_type_param_tags.clone();
             let prev_tp_tys = pb.ctx.active_type_param_tys.clone();
+            let prev_focal_preds = pb.ctx.focal_body_preds.take();
             let bound_tp_tags: Vec<(u32, BoogieExpr, Ty)> = callee
                 .type_params
                 .iter()
@@ -3770,8 +3982,19 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 pb.ctx.active_type_param_tags.insert(tp_id, tag);
                 pb.ctx.active_type_param_tys.insert(tp_id, arg);
             }
+            if let Some((_, k_bv)) = &call_k_callee_expr {
+                let synth_k_id = LocalId(9_600_000 + callee.id.0);
+                c_env.insert(synth_k_id, k_bv.clone());
+            }
             for req in &callee.requires {
-                let cond = lower_expr(pb.ctx, &req.expr, &c_env, fuel.clone());
+                let eff_req = if callee.kind == bayleaf_syntax::MethodKind::LeastLemma
+                    && let Some((sk_expr, _)) = &call_k_callee_expr
+                {
+                    crate::lower::coinduction::rewrite_least_focal(pb.ctx, &req.expr, sk_expr)
+                } else {
+                    req.expr.clone()
+                };
+                let cond = lower_expr(pb.ctx, &eff_req, &c_env, fuel.clone());
                 let meta = pb.ctx.alloc_assert(
                     sp,
                     Some(req.span),
@@ -3781,26 +4004,18 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 out.push(BoogieCmd::Assert(meta, cond));
             }
             // If recursive call to self or mutual SCC, check termination!
-            if (callee.id == pb.method.id
-                || (callee.is_recursive
-                    && callee.scc_id.is_some()
-                    && callee.scc_id == pb.method.scc_id))
+            if is_scc_call
                 && !pb
                     .method
                     .decreases
                     .iter()
                     .any(|d| matches!(d, TypedDecreases::Star(_)))
-                && !(matches!(
-                    callee.kind,
-                    bayleaf_syntax::MethodKind::GreatestLemma
-                        | bayleaf_syntax::MethodKind::LeastLemma
-                ) && callee.decreases.is_empty())
             {
                 let callee_this = pb.ctx.cur_this.clone();
                 let callee_this_sort = pb.ctx.cur_this_sort.clone();
                 pb.ctx.cur_this.clone_from(&prev_this);
                 pb.ctx.cur_this_sort.clone_from(&prev_this_sort);
-                let (old_decs, dec_tys) = if pb.method.decreases.is_empty() {
+                let (mut old_decs, mut dec_tys) = if pb.method.decreases.is_empty() {
                     default_decreases_for_member(
                         pb.ctx,
                         &[],
@@ -3822,7 +4037,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 };
                 pb.ctx.cur_this = callee_this;
                 pb.ctx.cur_this_sort = callee_this_sort;
-                let (new_decs, new_tys) = if callee.decreases.is_empty() {
+                let (mut new_decs, mut new_tys) = if callee.decreases.is_empty() {
                     default_decreases_for_member(
                         pb.ctx,
                         &[],
@@ -3842,14 +4057,26 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     }
                     (es, ts)
                 };
-                let meta = pb.ctx.alloc_assert(
-                    sp,
-                    None,
-                    "cannot prove termination; try supplying a decreases clause",
-                    "termination violation",
-                );
-                let term = build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
-                out.push(BoogieCmd::Assert(meta, term));
+                if callee_is_prefix
+                    && let Some((_, caller_kv, _)) = &pb.k_param_ref
+                    && let Some((_, k_bv)) = &call_k_callee_expr
+                {
+                    old_decs.insert(0, BoogieExpr::var(caller_kv));
+                    dec_tys.insert(0, Ty::Nat);
+                    new_decs.insert(0, k_bv.clone());
+                    new_tys.insert(0, Ty::Nat);
+                }
+                if !callee_is_prefix || call_k_callee_expr.is_some() {
+                    let meta = pb.ctx.alloc_assert(
+                        sp,
+                        None,
+                        "cannot prove termination; try supplying a decreases clause",
+                        "termination violation",
+                    );
+                    let term =
+                        build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
+                    out.push(BoogieCmd::Assert(meta, term));
+                }
             }
             let this_uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
             let target_uses_heap = pb.ctx.heap_methods.contains(&callee.id);
@@ -3996,9 +4223,18 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 }
             }
             for ens in &callee.ensures {
+                let eff_ens = if callee.kind == bayleaf_syntax::MethodKind::GreatestLemma
+                    && let Some((sk_expr, _)) = &call_k_callee_expr
+                {
+                    crate::lower::coinduction::rewrite_greatest_focal(
+                        pb.ctx, &ens.expr, sk_expr, true,
+                    )
+                } else {
+                    ens.expr.clone()
+                };
                 out.push(BoogieCmd::Assume(lower_expr(
                     pb.ctx,
-                    &ens.expr,
+                    &eff_ens,
                     &c_env,
                     fuel.clone(),
                 )));
@@ -4010,6 +4246,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             pb.ctx.cur_this_sort = prev_this_sort;
             pb.ctx.active_type_param_tags = prev_tp_tags;
             pb.ctx.active_type_param_tys = prev_tp_tys;
+            pb.ctx.focal_body_preds = prev_focal_preds;
             for (tmp, oty, out_lhs) in heap_out_writes {
                 let lv = BoogieExpr::var(&tmp);
                 match out_lhs {

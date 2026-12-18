@@ -560,6 +560,7 @@ fn function_precondition_is_vacuous(
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
+        k_param: None,
         body: Some(Vec::new()),
         file_id: f.file_id,
         is_included: false,

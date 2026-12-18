@@ -815,16 +815,22 @@ impl Parser<'_> {
     pub(crate) fn parse_calc_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // calc
         let _attrs = self.parse_attributes();
-        let op = self.try_parse_calc_op();
+        let (op, op_k) = match self.try_parse_calc_op() {
+            Some((o, k)) => (Some(o), k),
+            None => (None, None),
+        };
         self.expect(&TokenKind::LBrace, "'{' expected in calc");
         let mut lines = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let expr = self.parse_expr();
             self.expect(&TokenKind::Semi, "';' expected after calc expression");
-            let line_op = if self.at(&TokenKind::RBrace) {
-                None
+            let (line_op, line_op_k) = if self.at(&TokenKind::RBrace) {
+                (None, None)
             } else {
-                self.try_parse_calc_op()
+                match self.try_parse_calc_op() {
+                    Some((o, k)) => (Some(o), k),
+                    None => (None, None),
+                }
             };
             let mut hints = Vec::new();
             while self.at(&TokenKind::LBrace) || self.at(&TokenKind::KwCalc) {
@@ -842,18 +848,20 @@ impl Parser<'_> {
             lines.push(CalcLine {
                 expr,
                 op: line_op,
+                op_k: line_op_k,
                 hints,
             });
         }
         let end = self.expect(&TokenKind::RBrace, "'}' expected in calc");
         Stmt::Calc {
             op,
+            op_k,
             lines,
             span: start.merge(end),
         }
     }
 
-    fn try_parse_calc_op(&mut self) -> Option<String> {
+    fn try_parse_calc_op(&mut self) -> Option<(String, Option<Expr>)> {
         let op = match self.peek_kind(0) {
             TokenKind::EqEq => Some("=="),
             TokenKind::Neq => Some("!="),
@@ -867,14 +875,15 @@ impl Parser<'_> {
             _ => None,
         }?;
         self.advance();
+        let mut op_k = None;
         if (op == "==" || op == "!=") && self.eat(&TokenKind::Hash) {
             self.expect(&TokenKind::LBracket, "'[' expected after '#' in calc op");
-            let _k = self.parse_expr();
+            op_k = Some(self.parse_expr());
             self.expect(&TokenKind::RBracket, "']' expected after calc prefix bound");
         } else if op == "<" && self.at(&TokenKind::Le) {
             self.advance();
         }
-        Some(op.to_owned())
+        Some((op.to_owned(), op_k))
     }
 
     fn parse_forall_stmt(&mut self) -> Stmt {

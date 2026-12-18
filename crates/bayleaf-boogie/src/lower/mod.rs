@@ -1,5 +1,7 @@
+pub mod coinduction;
 pub mod decls;
 pub mod expr;
+pub mod lambda_canon;
 pub mod stmt;
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +18,7 @@ use crate::ast::{
 };
 use crate::prelude::{build_core_theory, preprocess_prelude};
 
-pub type LambdaCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
+pub type LambdaCaptureKey = lambda_canon::LambdaCanonKey;
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>);
 
 #[allow(clippy::struct_excessive_bools)]
@@ -50,6 +52,8 @@ pub struct LowerCtx<'a> {
     pub is_alloc_box_emitted: bool,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
+    pub prefix_pred_ctx: Option<(Option<usize>, DefId, BoogieExpr)>,
+    pub focal_body_preds: Option<(HashSet<DefId>, BoogieExpr)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_all_rec: bool,
     pub in_codatatype_ctor: bool,
@@ -61,6 +65,8 @@ pub struct LowerCtx<'a> {
     pub active_type_param_tys: HashMap<u32, Ty>,
     pub no_ref_type_params: HashSet<u32>,
     pub no_ref_opaques: HashSet<DefId>,
+    pub auto_init_type_params: HashSet<u32>,
+    pub auto_init_opaques: HashSet<DefId>,
     next_assert_id: usize,
     next_tmp_id: usize,
 }
@@ -84,6 +90,7 @@ impl<'a> LowerCtx<'a> {
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
         let mut no_ref_type_params = HashSet::new();
+        let mut auto_init_type_params = HashSet::new();
         for tp in prog
             .program
             .datatypes
@@ -100,12 +107,22 @@ impl<'a> LowerCtx<'a> {
             if tp.is_no_ref {
                 no_ref_type_params.insert(tp.id);
             }
+            if tp.is_auto_init {
+                auto_init_type_params.insert(tp.id);
+            }
         }
         let no_ref_opaques = prog
             .program
             .opaques
             .iter()
             .filter(|o| o.is_no_ref)
+            .map(|o| o.id)
+            .collect();
+        let auto_init_opaques = prog
+            .program
+            .opaques
+            .iter()
+            .filter(|o| o.is_auto_init)
             .map(|o| o.id)
             .collect();
 
@@ -139,6 +156,8 @@ impl<'a> LowerCtx<'a> {
             is_alloc_box_emitted: false,
             instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
+            prefix_pred_ctx: None,
+            focal_body_preds: None,
             lit_unroll_scc: None,
             lit_unroll_all_rec: false,
             in_codatatype_ctor: false,
@@ -150,6 +169,8 @@ impl<'a> LowerCtx<'a> {
             active_type_param_tys: HashMap::new(),
             no_ref_type_params,
             no_ref_opaques,
+            auto_init_type_params,
+            auto_init_opaques,
             next_assert_id: 0,
             next_tmp_id: 0,
         }
@@ -301,6 +322,82 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
+    pub fn is_auto_init_ty(&self, ty: &Ty) -> bool {
+        let mut visited = HashSet::new();
+        self.is_auto_init_ty_rec(ty, &mut visited)
+    }
+
+    fn is_auto_init_ty_rec(&self, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+        match ty {
+            Ty::Bool
+            | Ty::Int
+            | Ty::Nat
+            | Ty::Real
+            | Ty::Char
+            | Ty::BitVec(_)
+            | Ty::Ordinal
+            | Ty::Set(_)
+            | Ty::ISet(_)
+            | Ty::MultiSet(_)
+            | Ty::Seq(_)
+            | Ty::Map(_, _)
+            | Ty::IMap(_, _)
+            | Ty::Ghost(_)
+            | Ty::Error => true,
+            Ty::Tuple(es) => es.iter().all(|e| self.is_auto_init_ty_rec(e, visited)),
+            Ty::Arrow { kind, ret, .. } => match kind {
+                bayleaf_syntax::ArrowKind::Pure => self.is_auto_init_ty_rec(ret, visited),
+                bayleaf_syntax::ArrowKind::Partial | bayleaf_syntax::ArrowKind::Total => true,
+            },
+            Ty::Class { nullable, .. }
+            | Ty::Array { nullable, .. }
+            | Ty::Trait { nullable, .. }
+            | Ty::Object { nullable } => *nullable,
+            Ty::TypeParam { id, .. } => self.auto_init_type_params.contains(id),
+            Ty::Opaque { id, .. } => self.auto_init_opaques.contains(id),
+            Ty::Newtype { id, base, .. } => {
+                if let Some(nt) = self.newtypes_by_id.get(id) {
+                    !matches!(nt.witness, bayleaf_resolve::TypedWitness::Star)
+                        && (matches!(nt.witness, bayleaf_resolve::TypedWitness::Expr(_))
+                            || self.is_auto_init_ty_rec(&nt.base, visited))
+                } else {
+                    self.is_auto_init_ty_rec(base, visited)
+                }
+            }
+            Ty::Subset { id, base, .. } => {
+                let _ = (id, base);
+                false
+            }
+            Ty::Datatype { id, args, .. } => {
+                if !visited.insert(*id) {
+                    return false;
+                }
+                let ok = self.datatypes_by_id.get(id).is_some_and(|dt| {
+                    let mapping: Vec<(u32, Ty)> = dt
+                        .type_params
+                        .iter()
+                        .map(|tp| tp.id)
+                        .zip(args.iter().cloned())
+                        .collect();
+                    dt.ctors.iter().any(|c| {
+                        c.params.iter().all(|p| {
+                            let fty = if mapping.is_empty() {
+                                p.ty.clone()
+                            } else {
+                                p.ty.substitute_params(&mapping)
+                            };
+                            self.is_auto_init_ty_rec(&fty, visited)
+                        })
+                    })
+                });
+                visited.remove(id);
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    #[must_use]
     pub fn is_ref_ty(&self, ty: &Ty) -> bool {
         match ty.unwrap_newtype_and_subset_base() {
             Ty::Class { .. } | Ty::Array { .. } | Ty::Object { .. } => true,
@@ -418,6 +515,15 @@ impl<'a> LowerCtx<'a> {
             Ty::Set(_) => BoogieExpr::app("Set#Equal", vec![left, right]),
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Equal", vec![left, right]),
             Ty::Map(_, _) => BoogieExpr::app("Map#Equal", vec![left, right]),
+            Ty::Datatype { id, .. }
+                if self
+                    .datatypes_by_id
+                    .get(id)
+                    .is_some_and(|d| d.is_codatatype) =>
+            {
+                let bname = &self.datatypes_by_id[id].boogie_name;
+                BoogieExpr::app(format!("{bname}#Equal"), vec![left, right])
+            }
             _ => BoogieExpr::eq(left, right),
         }
     }

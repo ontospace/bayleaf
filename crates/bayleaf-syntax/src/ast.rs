@@ -477,6 +477,7 @@ pub enum Stmt {
     },
     Calc {
         op: Option<String>,
+        op_k: Option<Expr>,
         lines: Vec<CalcLine>,
         span: Span,
     },
@@ -587,6 +588,7 @@ pub struct MatchCaseStmt {
 pub struct CalcLine {
     pub expr: Expr,
     pub op: Option<String>,
+    pub op_k: Option<Expr>,
     pub hints: Vec<BlockStmt>,
 }
 

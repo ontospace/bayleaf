@@ -385,10 +385,14 @@ impl<'a> ReachBuilder<'a> {
                 type_args,
                 receiver,
                 args,
+                prefix_k,
             } => {
                 self.enqueue_def(*func);
                 for ta in type_args {
                     self.visit_ty(ta);
+                }
+                if let Some(k) = prefix_k {
+                    self.visit_expr(k);
                 }
                 if let Some(r) = receiver {
                     self.visit_expr(r);
@@ -1163,9 +1167,13 @@ fn expr_uses_heap(
             func,
             receiver,
             args,
+            prefix_k,
             ..
         } => {
             heap_funcs.contains(func)
+                || prefix_k
+                    .as_ref()
+                    .is_some_and(|k| expr_uses_heap(k, heap_funcs, heap_methods))
                 || receiver
                     .as_ref()
                     .is_some_and(|r| expr_uses_heap(r, heap_funcs, heap_methods))
@@ -1222,6 +1230,11 @@ fn expr_uses_heap(
         }
         TypedExprKind::Binary { left, right, .. } => {
             expr_uses_heap(left, heap_funcs, heap_methods)
+                || expr_uses_heap(right, heap_funcs, heap_methods)
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            expr_uses_heap(k, heap_funcs, heap_methods)
+                || expr_uses_heap(left, heap_funcs, heap_methods)
                 || expr_uses_heap(right, heap_funcs, heap_methods)
         }
         TypedExprKind::ChainedRel { first, ops } => {
@@ -1865,6 +1878,23 @@ fn emit_container_rank_axioms(
             uses.push("Set".to_owned());
             push_container_rank_axiom(ctx, qv, ctor_term, elem.clone(), elem, ev, uses);
         }
+        Ty::Seq(inner) if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) => {
+            let mut qv_i = arg_vars.to_vec();
+            qv_i.push(("$i".to_owned(), BoogieSort::Int));
+            let iv = BoogieExpr::var("$i");
+            let in_bounds = BoogieExpr::and(
+                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), iv.clone()),
+                BoogieExpr::bin(
+                    BBinOp::Lt,
+                    iv.clone(),
+                    BoogieExpr::app("Seq#Length", vec![field_arg.clone()]),
+                ),
+            );
+            let idx = BoogieExpr::app("Seq#Index", vec![field_arg.clone(), iv]);
+            let mut uses = dt_uses.to_vec();
+            uses.push("Seq".to_owned());
+            push_container_rank_axiom(ctx, qv_i, ctor_term, idx.clone(), in_bounds, idx, uses);
+        }
         Ty::MultiSet(inner) if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) => {
             let sel = BoogieExpr::Select(Box::new(field_arg.clone()), Box::new(ev.clone()));
             let pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), sel.clone());
@@ -2057,6 +2087,7 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             );
         }
         emit_datatype_exhaustiveness_axioms(ctx, &dt, &is_name, &dt_uses, &ctor_names, &disc_names);
+        super::coinduction::emit_codatatype_eq_decls(ctx, &dt, &dt_uses);
         if ctx.alloc_datatypes.contains(&dt.id) {
             emit_datatype_alloc_axioms(ctx, &dt, &ctor_names, &disc_names, &all_fields);
         }
@@ -3600,6 +3631,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             BoogieExpr::app(&f.boogie_name, full)
         };
 
+        let mut can_call_req = req_conj.clone();
         // #requires axiom + #requires ==> #canCall
         if req_params.is_empty() {
             ctx.decls.push(BoogieDecl::Axiom {
@@ -3650,6 +3682,17 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 uses: uses.clone(),
             });
         }
+        super::coinduction::emit_extreme_predicate_prefix(
+            ctx,
+            &f,
+            uses_heap,
+            &type_tag_vars,
+            &req_params,
+            &val_args,
+            &std::mem::replace(&mut can_call_req, BoogieExpr::BoolLit(true)),
+            &can_call,
+            &env,
+        );
 
         // Layer / fuel synonym axioms for recursive functions
         if f.is_recursive {
@@ -3957,6 +4000,7 @@ fn collect_can_calls_walk(
             type_args,
             receiver,
             args,
+            prefix_k,
         } => {
             if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
                 if let Some(r) = receiver {
@@ -3965,6 +4009,9 @@ fn collect_can_calls_walk(
                     );
                 }
                 return;
+            }
+            if let Some(k) = prefix_k {
+                collect_can_calls_walk(ctx, k, env, fuel, self_id, self_scc, bound, guards, out);
             }
             if let Some(r) = receiver {
                 collect_can_calls_walk(ctx, r, env, fuel, self_id, self_scc, bound, guards, out);
@@ -4209,6 +4256,11 @@ fn expr_uses_any_local(
         TypedExprKind::Binary { left, right, .. } => {
             expr_uses_any_local(left, set) || expr_uses_any_local(right, set)
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            expr_uses_any_local(k, set)
+                || expr_uses_any_local(left, set)
+                || expr_uses_any_local(right, set)
+        }
         TypedExprKind::If {
             cond,
             then_branch,
@@ -4222,10 +4274,18 @@ fn expr_uses_any_local(
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
         | TypedExprKind::MultiSetDisplay(xs) => xs.iter().any(|x| expr_uses_any_local(x, set)),
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
-            receiver
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            prefix_k
                 .as_deref()
-                .is_some_and(|r| expr_uses_any_local(r, set))
+                .is_some_and(|k| expr_uses_any_local(k, set))
+                || receiver
+                    .as_deref()
+                    .is_some_and(|r| expr_uses_any_local(r, set))
                 || args.iter().any(|a| expr_uses_any_local(a, set))
         }
         TypedExprKind::DatatypeCtor { args, .. } | TypedExprKind::Apply { args, .. } => {

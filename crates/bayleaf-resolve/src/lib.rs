@@ -312,6 +312,11 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
             finalize_expr_types(unifier, left);
             finalize_expr_types(unifier, right);
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            finalize_expr_types(unifier, k);
+            finalize_expr_types(unifier, left);
+            finalize_expr_types(unifier, right);
+        }
         TypedExprKind::ChainedRel { first, ops } => {
             finalize_expr_types(unifier, first);
             for (_, r) in ops {
@@ -359,6 +364,7 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         TypedExprKind::FunctionCall {
             type_args,
             receiver,
+            prefix_k,
             args,
             ..
         } => {
@@ -367,6 +373,9 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
             }
             if let Some(r) = receiver {
                 finalize_expr_types(unifier, r);
+            }
+            if let Some(k) = prefix_k {
+                finalize_expr_types(unifier, k);
             }
             for a in args {
                 finalize_expr_types(unifier, a);
@@ -632,6 +641,7 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
         TypedStmtKind::MethodCall {
             type_args,
             receiver,
+            prefix_k,
             args,
             outs,
             ..
@@ -641,6 +651,9 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
             }
             if let Some(r) = receiver {
                 finalize_expr_types(unifier, r);
+            }
+            if let Some(k) = prefix_k {
+                finalize_expr_types(unifier, k);
             }
             for a in args {
                 finalize_expr_types(unifier, a);
@@ -757,9 +770,19 @@ fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt
                 finalize_expr_types(unifier, m);
             }
         }
-        TypedStmtKind::Calc { lines, .. } => {
+        TypedStmtKind::Calc {
+            default_op_k,
+            lines,
+            ..
+        } => {
+            if let Some(k) = default_op_k {
+                finalize_expr_types(unifier, k);
+            }
             for l in lines {
                 finalize_expr_types(unifier, &mut l.expr);
+                if let Some(k) = &mut l.op_k {
+                    finalize_expr_types(unifier, k);
+                }
                 for h in &mut l.hints {
                     for s in h {
                         finalize_stmt_types(unifier, s);

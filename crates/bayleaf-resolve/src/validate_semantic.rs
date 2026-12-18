@@ -973,6 +973,7 @@ fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
         TypedExprKind::FunctionCall {
             func,
             receiver,
+            prefix_k,
             args,
             type_args,
         } => {
@@ -982,6 +983,9 @@ fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
             }
             if let Some(r) = receiver {
                 collect_expr_decl_refs(r, out);
+            }
+            if let Some(k) = prefix_k {
+                collect_expr_decl_refs(k, out);
             }
             for a in args {
                 collect_expr_decl_refs(a, out);
@@ -998,6 +1002,11 @@ fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
             }
         }
         TypedExprKind::Binary { left, right, .. } => {
+            collect_expr_decl_refs(left, out);
+            collect_expr_decl_refs(right, out);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            collect_expr_decl_refs(k, out);
             collect_expr_decl_refs(left, out);
             collect_expr_decl_refs(right, out);
         }
@@ -2039,6 +2048,7 @@ fn check_expr_sem(
             func,
             type_args,
             receiver,
+            prefix_k,
             args,
         } => {
             if let Some(f) = ctx.function(*func) {
@@ -2067,6 +2077,13 @@ fn check_expr_sem(
                             format!("a function with ghost parameters ('{}') can be used as a value only in specification contexts", f.name),
                         ));
                     }
+                }
+                if let Some(k) = prefix_k {
+                    let k_sc = SemCtx {
+                        in_ghost: true,
+                        ..sc
+                    };
+                    check_expr_sem(ctx, meta, k_sc, ghosts, k, diags);
                 }
                 if let Some(rec) = receiver {
                     let rec_sc = if f_is_ghost {
@@ -2169,6 +2186,15 @@ fn check_expr_sem(
                     format!("== can only be applied to expressions of types that support equality (got '{}')", left.ty),
                 ));
             }
+            check_expr_sem(ctx, meta, sc, ghosts, left, diags);
+            check_expr_sem(ctx, meta, sc, ghosts, right, diags);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            let g_sc = SemCtx {
+                in_ghost: true,
+                ..sc
+            };
+            check_expr_sem(ctx, meta, g_sc, ghosts, k, diags);
             check_expr_sem(ctx, meta, sc, ghosts, left, diags);
             check_expr_sem(ctx, meta, sc, ghosts, right, diags);
         }
@@ -2793,6 +2819,7 @@ fn check_stmt_sem(
             method,
             type_args,
             receiver,
+            prefix_k,
             args,
             outs,
         } => {
@@ -2808,6 +2835,13 @@ fn check_stmt_sem(
                     diags,
                 );
                 let m_ghost = is_method_ghost(meta, m);
+                if let Some(k) = prefix_k {
+                    let k_sc = SemCtx {
+                        in_ghost: true,
+                        ..sc
+                    };
+                    check_expr_sem(ctx, meta, k_sc, ghosts, k, diags);
+                }
                 if let Some(rec) = receiver {
                     let rec_sc = if m_ghost {
                         SemCtx {
@@ -3048,14 +3082,24 @@ fn check_stmt_sem(
                 check_stmt_sem(ctx, meta, sc, ret_meta, ghosts, s, diags);
             }
         }
-        TypedStmtKind::Calc { lines, .. } => {
+        TypedStmtKind::Calc {
+            default_op_k,
+            lines,
+            ..
+        } => {
             let g_sc = SemCtx {
                 in_ghost: true,
                 in_ghost_block: true,
                 ..sc
             };
+            if let Some(k) = default_op_k {
+                check_expr_sem(ctx, meta, g_sc, ghosts, k, diags);
+            }
             for l in lines {
                 check_expr_sem(ctx, meta, g_sc, ghosts, &l.expr, diags);
+                if let Some(k) = &l.op_k {
+                    check_expr_sem(ctx, meta, g_sc, ghosts, k, diags);
+                }
                 for h in &l.hints {
                     for s in h {
                         check_stmt_sem(ctx, meta, g_sc, ret_meta, ghosts, s, diags);
@@ -3528,6 +3572,11 @@ fn expr_references_ghost(
         }
         TypedExprKind::Binary { op, left, right } => {
             matches!(op, BinOp::DecreasesTo | BinOp::NonincreasesTo)
+                || expr_references_ghost(ctx, meta, ghosts, left)
+                || expr_references_ghost(ctx, meta, ghosts, right)
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            expr_references_ghost(ctx, meta, ghosts, k)
                 || expr_references_ghost(ctx, meta, ghosts, left)
                 || expr_references_ghost(ctx, meta, ghosts, right)
         }

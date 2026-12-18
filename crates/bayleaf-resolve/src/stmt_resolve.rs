@@ -520,6 +520,7 @@ fn resolve_function_bodies(
             &ret_slice,
             pf.enclosing_datatype,
         );
+        let mut fn_k_param = None;
         if matches!(
             f.kind,
             bayleaf_syntax::FunctionKind::LeastPredicate
@@ -529,6 +530,7 @@ fn resolve_function_bodies(
                 resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, kt)
             });
             let k_id = ctx.alloc_local();
+            fn_k_param = Some(k_id);
             scope.insert(
                 "_k".to_owned(),
                 LocalBinding {
@@ -576,6 +578,7 @@ fn resolve_function_bodies(
         });
 
         if let Some(target) = ctx.function_mut(pf.id) {
+            target.k_param = fn_k_param;
             target.requires = requires;
             target.ensures = ensures;
             target.reads = reads;
@@ -657,6 +660,7 @@ fn generalize_fn_signature_proxies(ctx: &mut ResolverCtx, fid: DefId) {
                 id: tp_id,
                 name,
                 is_no_ref: false,
+                is_auto_init: false,
             });
         }
     }
@@ -710,11 +714,13 @@ fn resolve_method_bodies(
         ) {
             scope.in_ghost_or_spec = true;
         }
+        let mut m_k_param = None;
         if matches!(m.kind, MethodKind::LeastLemma | MethodKind::GreatestLemma) {
             let k_ty = pm.decl.k_type.as_ref().map_or(Ty::Ordinal, |kt| {
                 resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, kt)
             });
             let k_id = ctx.alloc_local();
+            m_k_param = Some(k_id);
             scope.insert(
                 "_k".to_owned(),
                 LocalBinding {
@@ -753,6 +759,7 @@ fn resolve_method_bodies(
         scope.in_ghost_or_spec = prev_ghost;
 
         if let Some(target) = ctx.method_mut(pm.id) {
+            target.k_param = m_k_param;
             target.requires = requires;
             target.ensures = ensures;
             target.reads = reads;
@@ -971,9 +978,14 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     }
                     AssignRhs::Havoc(_) | AssignRhs::New { .. } => None,
                 }
-                && let Some((m_id, targs, rec, r_args, m_returns)) =
-                    try_resolve_method_call(ctx, scope, call_expr)
+                && let Some(call) = try_resolve_method_call(ctx, scope, call_expr)
             {
+                let m_id = call.method;
+                let targs = call.type_args;
+                let rec = call.receiver;
+                let prefix_k = call.prefix_k.map(Box::new);
+                let r_args = call.args;
+                let m_returns = call.returns;
                 if matches!(rhs_list[0], AssignRhs::BindOrReturn(_))
                     && let Some(rhs0_ty) = m_returns.first()
                 {
@@ -1078,6 +1090,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                                 method: m_id,
                                 type_args: targs,
                                 receiver: rec,
+                                prefix_k,
                                 args: r_args,
                                 outs,
                             },
@@ -1401,9 +1414,14 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     | AssignRhs::Expect { expr: e, .. } => Some(e),
                     AssignRhs::Havoc(_) | AssignRhs::New { .. } => None,
                 }
-                && let Some((m_id, targs, rec, r_args, m_returns)) =
-                    try_resolve_method_call(ctx, scope, call_expr)
+                && let Some(call) = try_resolve_method_call(ctx, scope, call_expr)
             {
+                let m_id = call.method;
+                let targs = call.type_args;
+                let rec = call.receiver;
+                let prefix_k = call.prefix_k.map(Box::new);
+                let r_args = call.args;
+                let m_returns = call.returns;
                 if matches!(rhs[0], AssignRhs::BindOrReturn(_))
                     && let Some(rhs0_ty) = m_returns.first()
                 {
@@ -1490,6 +1508,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         method: m_id,
                         type_args: targs,
                         receiver: rec,
+                        prefix_k,
                         args: r_args,
                         outs,
                     },
@@ -1668,14 +1687,15 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             by_block,
             span,
         } => {
-            if let Some((m_id, targs, rec, r_args, _)) = try_resolve_method_call(ctx, scope, expr) {
+            if let Some(call) = try_resolve_method_call(ctx, scope, expr) {
                 let _ = by_block;
                 return TypedStmt {
                     kind: TypedStmtKind::MethodCall {
-                        method: m_id,
-                        type_args: targs,
-                        receiver: rec,
-                        args: r_args,
+                        method: call.method,
+                        type_args: call.type_args,
+                        receiver: call.receiver,
+                        prefix_k: call.prefix_k.map(Box::new),
+                        args: call.args,
                         outs: Vec::new(),
                     },
                     span: *span,
@@ -1987,8 +2007,16 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 span: *span,
             }
         }
-        Stmt::Calc { op, lines, span } => {
+        Stmt::Calc {
+            op,
+            op_k,
+            lines,
+            span,
+        } => {
             let default_op = parse_calc_op(op.as_deref().unwrap_or("=="));
+            let default_op_k = op_k
+                .as_ref()
+                .map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
             let mut r_lines = Vec::with_capacity(lines.len());
             let mut prev_ty = None;
             for line in lines {
@@ -1997,6 +2025,10 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     prev_ty = Some(re.ty.clone());
                 }
                 let line_op = line.op.as_deref().map(parse_calc_op);
+                let line_op_k = line
+                    .op_k
+                    .as_ref()
+                    .map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
                 let r_hints = line
                     .hints
                     .iter()
@@ -2005,12 +2037,14 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 r_lines.push(TypedCalcLine {
                     expr: re,
                     op: line_op,
+                    op_k: line_op_k,
                     hints: r_hints,
                 });
             }
             TypedStmt {
                 kind: TypedStmtKind::Calc {
                     default_op,
+                    default_op_k,
                     lines: r_lines,
                 },
                 span: *span,
@@ -2420,9 +2454,9 @@ fn resolve_tmp_member(
     };
     let mut visited = HashSet::new();
     if lookup_method_on_ty(ctx, tmp_ty.unwrap_subset_base(), member, &mut visited).is_some()
-        && let Some((mid, targs, rec, args, _)) = try_resolve_method_call(ctx, scope, &call_ast)
+        && let Some(call) = try_resolve_method_call(ctx, scope, &call_ast)
     {
-        return TmpMemberResolved::Method(mid, targs, rec, args);
+        return TmpMemberResolved::Method(call.method, call.type_args, call.receiver, call.args);
     }
     if matches!(
         crate::pretype::lookup_member_type_on_ty(&ctx.program, tmp_ty.unwrap_subset_base(), member),
@@ -2482,6 +2516,7 @@ fn resolve_is_failure_expr(
                     method: mid,
                     type_args: targs,
                     receiver: rec,
+                    prefix_k: None,
                     args,
                     outs: vec![TypedAssignLhs::Local(
                         fid,
@@ -2573,6 +2608,7 @@ fn append_bind_check_stmts(
                     method: mid,
                     type_args: targs,
                     receiver: rec,
+                    prefix_k: None,
                     args,
                     outs: vec![ret0_lhs],
                 },
@@ -2630,6 +2666,7 @@ fn resolve_extract_into_expr(
                     method: mid,
                     type_args: targs,
                     receiver: rec,
+                    prefix_k: None,
                     args,
                     outs: vec![TypedAssignLhs::Local(
                         eid,
@@ -2832,6 +2869,7 @@ fn build_bind_or_return_method_stmts(
             method: call.0,
             type_args: call.1,
             receiver: call.2,
+            prefix_k: None,
             args: call.3,
             outs: mc_outs,
         },
@@ -2941,6 +2979,7 @@ fn build_bind_or_return_method_stmts(
                     method: mid,
                     type_args: targs,
                     receiver: rec,
+                    prefix_k: None,
                     args,
                     outs: vec![lhs0],
                 },
@@ -3275,7 +3314,14 @@ fn lookup_method_in_owner(
     })
 }
 
-type ResolvedMethodCall = (DefId, Vec<Ty>, Option<TypedExpr>, Vec<TypedExpr>, Vec<Ty>);
+struct ResolvedMethodCall {
+    method: DefId,
+    type_args: Vec<Ty>,
+    receiver: Option<TypedExpr>,
+    prefix_k: Option<TypedExpr>,
+    args: Vec<TypedExpr>,
+    returns: Vec<Ty>,
+}
 
 #[allow(clippy::too_many_lines)]
 fn try_resolve_method_call(
@@ -3283,13 +3329,13 @@ fn try_resolve_method_call(
     scope: &mut LocalScope,
     expr: &Expr,
 ) -> Option<ResolvedMethodCall> {
-    let (callee, type_args, args) = match expr {
+    let (callee, type_args, prefix_k, args) = match expr {
         Expr::Call {
             callee,
             type_args,
             args,
             ..
-        } => (callee.as_ref(), type_args.as_slice(), args.as_slice()),
+        } => (callee.as_ref(), type_args.as_slice(), None, args.as_slice()),
         Expr::PrefixCall {
             callee,
             type_args,
@@ -3297,10 +3343,15 @@ fn try_resolve_method_call(
             args,
             ..
         } => {
-            let _rk = resolve_expr(ctx, scope, k, Some(&Ty::Ordinal));
-            (callee.as_ref(), type_args.as_slice(), args.as_slice())
+            let rk = resolve_expr(ctx, scope, k, Some(&Ty::Ordinal));
+            (
+                callee.as_ref(),
+                type_args.as_slice(),
+                Some(rk),
+                args.as_slice(),
+            )
         }
-        Expr::Apply { callee, args, .. } => (callee.as_ref(), &[][..], args.as_slice()),
+        Expr::Apply { callee, args, .. } => (callee.as_ref(), &[][..], None, args.as_slice()),
         _ => return None,
     };
 
@@ -3546,13 +3597,14 @@ fn try_resolve_method_call(
             ctx.unifier.resolve(&ty)
         })
         .collect();
-    Some((
-        m_id,
-        targs.into_iter().map(|t| ctx.unifier.resolve(&t)).collect(),
-        clean_receiver,
-        r_args,
-        sub_returns,
-    ))
+    Some(ResolvedMethodCall {
+        method: m_id,
+        type_args: targs.into_iter().map(|t| ctx.unifier.resolve(&t)).collect(),
+        receiver: clean_receiver,
+        prefix_k,
+        args: r_args,
+        returns: sub_returns,
+    })
 }
 
 fn extract_method_def(val: ValueDef) -> Option<DefId> {

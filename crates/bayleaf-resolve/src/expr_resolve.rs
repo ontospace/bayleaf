@@ -2039,17 +2039,22 @@ fn resolve_expr_inner(
             }
         }
         Expr::PrefixEq {
+            is_neq,
             k,
             left,
             right,
             span,
-            ..
         } => {
-            let _rk = resolve_expr(ctx, scope, k, Some(&Ty::Ordinal));
+            let rk = resolve_expr(ctx, scope, k, Some(&Ty::Ordinal));
             let rl = resolve_expr(ctx, scope, left, None);
-            let _rr = resolve_expr(ctx, scope, right, Some(&rl.ty));
+            let rr = resolve_expr(ctx, scope, right, Some(&rl.ty));
             TypedExpr {
-                kind: TypedExprKind::BoolLit(true),
+                kind: TypedExprKind::PrefixEq {
+                    k: Box::new(rk),
+                    left: Box::new(rl),
+                    right: Box::new(rr),
+                    is_neq: *is_neq,
+                },
                 ty: Ty::Bool,
                 span: *span,
             }
@@ -2061,8 +2066,15 @@ fn resolve_expr_inner(
             args,
             span,
         } => {
-            let _rk = resolve_expr(ctx, scope, k, Some(&Ty::Ordinal));
-            resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected)
+            let rk = resolve_expr(ctx, scope, k, Some(&Ty::Ordinal));
+            let mut res = resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected);
+            if let TypedExprKind::FunctionCall {
+                ref mut prefix_k, ..
+            } = res.kind
+            {
+                *prefix_k = Some(Box::new(rk));
+            }
+            res
         }
         Expr::New {
             ty,
@@ -2402,6 +2414,7 @@ fn resolve_ident_expr(
                     func: fid,
                     type_args: Vec::new(),
                     receiver: Some(Box::new(this_expr)),
+                    prefix_k: None,
                     args: Vec::new(),
                 },
                 ty: arrow,
@@ -2634,6 +2647,7 @@ fn resolve_value_def_in_mod(
                     func: *fid,
                     type_args: targs,
                     receiver: None,
+                    prefix_k: None,
                     args: Vec::new(),
                 },
                 ty: arrow,
@@ -3177,6 +3191,7 @@ fn resolve_member_expr(
                     func: fid,
                     type_args: Vec::new(),
                     receiver: Some(Box::new(rec)),
+                    prefix_k: None,
                     args: Vec::new(),
                 },
                 ty: arrow,
@@ -4284,6 +4299,7 @@ fn resolve_fn_call_target_in_mod(
             func: fid,
             type_args: final_targs,
             receiver: receiver.map(Box::new),
+            prefix_k: None,
             args: r_args,
         },
         ty: final_ret,
@@ -4565,6 +4581,7 @@ fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
             func,
             type_args,
             receiver,
+            prefix_k,
             args,
         } => {
             if let Some(tm) = inst.target_mod
@@ -4583,6 +4600,9 @@ fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
             }
             if let Some(r) = receiver {
                 **r = rw(r);
+            }
+            if let Some(k) = prefix_k {
+                **k = rw(k);
             }
             for a in args {
                 *a = rw(a);
@@ -4639,6 +4659,11 @@ fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
                 .substitute_params(inst.mapping);
         }
         TypedExprKind::Binary { left, right, .. } => {
+            **left = rw(left);
+            **right = rw(right);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            **k = rw(k);
             **left = rw(left);
             **right = rw(right);
         }

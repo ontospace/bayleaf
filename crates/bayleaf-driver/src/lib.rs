@@ -3757,4 +3757,187 @@ method BadVarPat() {
             "rejects unsafe constructor pattern in var destructuring",
         );
     }
+
+    #[test]
+    fn wave2e_coinduction_and_prefix_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+codatatype Stream<T> = Cons(hd: T, tl: Stream<T>)
+ghost function Up(n: int): Stream<int> { Cons(n, Up(n + 1)) }
+ghost function Inc(s: Stream<int>): Stream<int> { Cons(s.hd + 1, Inc(s.tl)) }
+greatest predicate Pos(s: Stream<int>) { s.hd > 0 && Pos(s.tl) }
+least predicate Natural(x: int) { x == 0 || Natural(x - 1) }
+
+lemma {:induction false} UpK(k: nat, n: int)
+  ensures Inc(Up(n)) ==#[k] Up(n + 1)
+{
+  if k != 0 { UpK(k - 1, n + 1); }
+}
+
+greatest lemma CoUp(n: int)
+  ensures Inc(Up(n)) == Up(n + 1)
+{
+  CoUp(n + 1);
+}
+
+greatest lemma UpPos(n: int)
+  requires n > 0
+  ensures Pos(Up(n))
+{}
+
+least lemma NaturalIsNat(x: int)
+  requires Natural(x)
+  ensures 0 <= x
+{}
+
+least predicate OddA(x: int) { x == 1 || OddB(x + 1) }
+least predicate OddB(x: int) { x == 2 || OddA(x + 1) }
+least lemma MutualLeastA(x: int)
+  requires OddA(x)
+{
+  if OddB(x + 1) {
+    MutualLeastB(x + 1);
+  }
+}
+least lemma MutualLeastB(x: int)
+  requires OddB(x)
+{
+  if OddA(x + 1) {
+    MutualLeastA(x + 1);
+  }
+}
+
+greatest predicate CoA(x: int) { CoB(x + 1) }
+greatest predicate CoB(x: int) { CoA(x + 1) }
+greatest lemma MutualCoA(x: int)
+  ensures CoA(x)
+{
+  MutualCoB(x + 1);
+  assert CoB(x + 1);
+}
+greatest lemma MutualCoB(x: int)
+  ensures CoB(x)
+{
+  MutualCoA(x + 1);
+  assert CoA(x + 1);
+}
+
+datatype WrapTree = Node(children: Stream<WrapTree>)
+ghost function BigTree(): WrapTree { Node(BigTrees()) }
+ghost function BigTrees(): Stream<WrapTree>
+  decreases 0
+{
+  Cons(BigTree(), BigTrees())
+}
+",
+            "codatatype prefix equality, SCC focal greatest/least predicates, and guarded co-recursive constructors",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+codatatype Stream<T> = Cons(head: T, tail: Stream<T>)
+ghost function VoraciousAdd(a: Stream<int>, b: Stream<int>): Stream<int> {
+  Cons(a.head + b.head, VoraciousAdd(a.tail, b.tail))
+}
+ghost function BadFib(): Stream<int> {
+  Cons(0, Cons(1, VoraciousAdd(BadFib(), BadFib())))
+}
+",
+            "rejects unguarded corecursion through non-abstemious function",
+        );
+    }
+
+    #[test]
+    fn wave2e_lambda_canon_ctor_fresh_and_rank_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+datatype M<A> = Wrap(val: A)
+function ApplyFn<A, B>(m: M<A>, f: A -> M<B>): M<B> {
+  match m case Wrap(v) => f(v)
+}
+lemma AlphaEqGeneric<A, B>(m: M<A>, g: A -> M<B>)
+  ensures ApplyFn(m, x => g(x)) == ApplyFn(m, y => g(y))
+{
+  assert ApplyFn(m, z => g(z)) == ApplyFn(m, w => g(w));
+}
+
+class Node {
+  var Repr: set<Node>
+  var nxt: Node?
+  constructor Init()
+    ensures fresh(this) && fresh(Repr) && this in Repr && nxt == null
+  {
+    nxt := null;
+    Repr := {this};
+  }
+}
+method AllocNode() returns (n: Node)
+  ensures fresh(n)
+{
+  var region: set<Node>;
+  n := new Node.Init();
+  assert n !in region;
+}
+
+datatype Expr = Lit(n: int) | Sum(args: seq<Expr>)
+function Eval(e: Expr): int
+  decreases e
+{
+  match e
+  case Lit(n) => n
+  case Sum(xs) => EvalSeq(xs)
+}
+function EvalSeq(xs: seq<Expr>): int
+  decreases xs
+{
+  if |xs| == 0 then 0 else Eval(xs[0]) + EvalSeq(xs[1..])
+}
+
+",
+            "alpha-canonical lambda handles, constructor fresh(this)/VarDecl alloc, and Ty::Seq rank",
+        );
+
+        assert_verify_ok(
+            &["--relax-definite-assignment"],
+            r"
+newtype PosNat = x | 0 <= x
+method AutoInitZero<G(0)>() returns (r: G, fn1: nat -> bool, fn2: PosNat -> PosNat) {
+  var g: G;
+  var f1: nat -> bool;
+  var f2: PosNat -> PosNat;
+  r := g;
+  fn1 := f1;
+  fn2 := f2;
+}
+",
+            "auto-init G(0), arrows, and witness-default newtype arrows under --relax-definite-assignment",
+        );
+
+        assert_verify_err(
+            &["--relax-definite-assignment"],
+            r"
+method BadNonAutoInit<G>() returns (r: G) {
+  var g: G;
+  r := g;
+}
+",
+            "non-auto-init G requires definite assignment even under --relax-definite-assignment",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+trait Tr {}
+datatype A = A(t: Tr)
+method RejectHavocNonAutoInit() returns (r: A) {
+  var a: A := *;
+  r := a;
+}
+",
+            "rejects definite-assignment bypass via havoc on non-auto-init datatype",
+        );
+    }
 }

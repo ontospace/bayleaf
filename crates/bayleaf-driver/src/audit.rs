@@ -590,9 +590,15 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
                 audit_block(b, sym, out);
             }
         }
-        Stmt::Calc { lines, .. } => {
+        Stmt::Calc { op_k, lines, .. } => {
+            if let Some(k) = op_k {
+                audit_expr(k, sym, out);
+            }
             for line in lines {
                 audit_expr(&line.expr, sym, out);
+                if let Some(k) = &line.op_k {
+                    audit_expr(k, sym, out);
+                }
                 for hint in &line.hints {
                     audit_block(hint, sym, out);
                 }

@@ -39,6 +39,12 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
     }
     let method_scc: HashMap<DefId, Option<usize>> =
         prog.methods.iter().map(|m| (m.id, m.scc_id)).collect();
+    let codatatypes: HashSet<DefId> = prog
+        .datatypes
+        .iter()
+        .filter(|d| d.is_codatatype)
+        .map(|d| d.id)
+        .collect();
     let mut next_id = 2_000_000_u32;
     for m in &mut prog.methods {
         if m.kind != MethodKind::Lemma
@@ -83,9 +89,13 @@ pub fn inject_lemma_induction(prog: &mut ResolvedProgram, manual_only: bool) {
         if !has_rec_call && m.induction_vars.is_empty() {
             continue;
         }
-        if let Some(ih) =
-            build_induction_assumption(m, &recursive_fns, &rec_arg_locals, &mut next_id)
-            && let Some(body) = &mut m.body
+        if let Some(ih) = build_induction_assumption(
+            m,
+            &recursive_fns,
+            &codatatypes,
+            &rec_arg_locals,
+            &mut next_id,
+        ) && let Some(body) = &mut m.body
         {
             body.insert(0, ih);
         }
@@ -104,6 +114,7 @@ fn collect_rec_call_locals(
             func,
             receiver,
             args,
+            prefix_k,
             ..
         } => {
             let mut found = rec_fns.contains(func);
@@ -122,6 +133,9 @@ fn collect_rec_call_locals(
                         collect_all_locals(a, out_locals);
                     }
                 }
+            }
+            if let Some(k) = prefix_k {
+                found |= collect_rec_call_locals(k, rec_fns, rec_fn_dec_indices, out_locals);
             }
             if let Some(r) = receiver {
                 found |= collect_rec_call_locals(r, rec_fns, rec_fn_dec_indices, out_locals);
@@ -150,6 +164,12 @@ fn collect_rec_call_locals(
             let l = collect_rec_call_locals(left, rec_fns, rec_fn_dec_indices, out_locals);
             let r = collect_rec_call_locals(right, rec_fns, rec_fn_dec_indices, out_locals);
             l || r
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            let kv = collect_rec_call_locals(k, rec_fns, rec_fn_dec_indices, out_locals);
+            let l = collect_rec_call_locals(left, rec_fns, rec_fn_dec_indices, out_locals);
+            let r = collect_rec_call_locals(right, rec_fns, rec_fn_dec_indices, out_locals);
+            kv || l || r
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
@@ -294,6 +314,11 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
             collect_all_locals(left, out);
             collect_all_locals(right, out);
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            collect_all_locals(k, out);
+            collect_all_locals(left, out);
+            collect_all_locals(right, out);
+        }
         TypedExprKind::Index { receiver, indices } => {
             collect_all_locals(receiver, out);
             for i in indices {
@@ -313,7 +338,15 @@ fn collect_all_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
                 collect_all_locals(e, out);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                collect_all_locals(k, out);
+            }
             if let Some(r) = receiver {
                 collect_all_locals(r, out);
             }
@@ -523,15 +556,168 @@ fn build_upper_sub_decreases_lt(
     and_expr(le_up, gt)
 }
 
+fn expr_uses_prefix_or_codatatype(expr: &TypedExpr, codatatypes: &HashSet<DefId>) -> bool {
+    if matches!(
+        expr.ty.unwrap_subset_base(),
+        Ty::Datatype { id, .. } if codatatypes.contains(id)
+    ) {
+        return true;
+    }
+    match &expr.kind {
+        TypedExprKind::PrefixEq { .. } => true,
+        TypedExprKind::FunctionCall {
+            prefix_k,
+            receiver,
+            args,
+            ..
+        } => {
+            prefix_k.is_some()
+                || receiver
+                    .as_deref()
+                    .is_some_and(|r| expr_uses_prefix_or_codatatype(r, codatatypes))
+                || args
+                    .iter()
+                    .any(|a| expr_uses_prefix_or_codatatype(a, codatatypes))
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            expr_uses_prefix_or_codatatype(left, codatatypes)
+                || expr_uses_prefix_or_codatatype(right, codatatypes)
+        }
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. } => {
+            expr_uses_prefix_or_codatatype(e, codatatypes)
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_uses_prefix_or_codatatype(cond, codatatypes)
+                || expr_uses_prefix_or_codatatype(then_branch, codatatypes)
+                || expr_uses_prefix_or_codatatype(else_branch, codatatypes)
+        }
+        _ => false,
+    }
+}
+
+fn build_multi_param_induction_assumption(
+    m: &MethodHir,
+    param: &VarDeclHir,
+    metric: &InductionMetric,
+    next_id: &mut u32,
+) -> Option<TypedStmt> {
+    let sp = m.span;
+    let mut binders = Vec::with_capacity(m.params.len());
+    let mut sub_map = HashMap::new();
+    for p in &m.params {
+        let pid = LocalId(*next_id);
+        *next_id = next_id.saturating_add(1);
+        let pvar = VarDeclHir {
+            id: pid,
+            name: format!("_ind_{}", p.name),
+            ty: p.ty.clone(),
+            is_ghost: true,
+            is_assumption: false,
+            is_new: false,
+            default: None,
+            span: sp,
+        };
+        sub_map.insert(
+            p.id,
+            TypedExpr {
+                kind: TypedExprKind::Local(pid, pvar.name.clone()),
+                ty: p.ty.clone(),
+                span: sp,
+            },
+        );
+        binders.push(pvar);
+    }
+    let orig_ref = TypedExpr {
+        kind: TypedExprKind::Local(param.id, param.name.clone()),
+        ty: param.ty.clone(),
+        span: sp,
+    };
+    let prime_ref = sub_map[&param.id].clone();
+    let dec_lt = match metric {
+        InductionMetric::Standard => build_decreases_lt(&prime_ref, &orig_ref, &param.ty)?,
+        InductionMetric::NegatedInt => build_neg_decreases_lt(&prime_ref, &orig_ref),
+        InductionMetric::UpperMinusInt(upper) => {
+            build_upper_sub_decreases_lt(upper, &prime_ref, &orig_ref)
+        }
+    };
+    let mut conj = dec_lt;
+    for req in &m.requires {
+        let inst_req = subst_locals_with_this(&req.expr, &sub_map, None);
+        conj = and_expr(conj, inst_req);
+    }
+    let mut ens_conj = None;
+    for ens in &m.ensures {
+        let inst_ens = subst_locals_with_this(&ens.expr, &sub_map, None);
+        ens_conj = Some(match ens_conj {
+            None => inst_ens,
+            Some(prev) => and_expr(prev, inst_ens),
+        });
+    }
+    let goal = ens_conj?;
+    let body = TypedExpr {
+        kind: TypedExprKind::Binary {
+            op: BinOp::Implies,
+            left: Box::new(conj),
+            right: Box::new(goal),
+        },
+        ty: Ty::Bool,
+        span: sp,
+    };
+    let quant = TypedExpr {
+        kind: TypedExprKind::Quantifier {
+            kind: QuantKind::Forall,
+            binders,
+            range: None,
+            body: Box::new(body),
+            triggers: Vec::new(),
+            has_induction: false,
+        },
+        ty: Ty::Bool,
+        span: sp,
+    };
+    Some(TypedStmt {
+        kind: TypedStmtKind::Assume { expr: quant },
+        span: sp,
+    })
+}
+
+fn is_multi_param_prefix_induction(m: &MethodHir, codatatypes: &HashSet<DefId>) -> bool {
+    m.induction_vars.is_empty()
+        && m.params.len() > 1
+        && (m
+            .requires
+            .iter()
+            .any(|r| expr_uses_prefix_or_codatatype(&r.expr, codatatypes))
+            || m.ensures
+                .iter()
+                .any(|e| expr_uses_prefix_or_codatatype(&e.expr, codatatypes))
+            || m.params.iter().any(|p| {
+                matches!(
+                    p.ty.unwrap_subset_base(),
+                    Ty::Datatype { id, .. } if codatatypes.contains(id)
+                )
+            }))
+}
+
 fn build_induction_assumption(
     m: &MethodHir,
     rec_fns: &HashSet<DefId>,
+    codatatypes: &HashSet<DefId>,
     rec_arg_locals: &HashSet<LocalId>,
     next_id: &mut u32,
 ) -> Option<TypedStmt> {
     let sp = m.span;
     let (idx, metric) = select_induction_param_and_lt(m, rec_arg_locals)?;
     let param = &m.params[idx];
+    if is_multi_param_prefix_induction(m, codatatypes) {
+        return build_multi_param_induction_assumption(m, param, &metric, next_id);
+    }
+
     let prime_id = LocalId(*next_id);
     *next_id = next_id.saturating_add(1);
     let prime_var = VarDeclHir {
@@ -637,6 +823,7 @@ fn collect_rec_call_triggers(
             func,
             receiver,
             args,
+            prefix_k,
             ..
         } => {
             if rec_fns.contains(func) && mentions_local(expr, target) {
@@ -644,6 +831,9 @@ fn collect_rec_call_triggers(
                 if seen.insert(k) {
                     out.push(vec![expr.clone()]);
                 }
+            }
+            if let Some(k) = prefix_k {
+                collect_rec_call_triggers(k, rec_fns, target, seen, out);
             }
             if let Some(r) = receiver {
                 collect_rec_call_triggers(r, rec_fns, target, seen, out);
@@ -668,6 +858,11 @@ fn collect_rec_call_triggers(
             collect_rec_call_triggers(e, rec_fns, target, seen, out);
         }
         TypedExprKind::Binary { left, right, .. } => {
+            collect_rec_call_triggers(left, rec_fns, target, seen, out);
+            collect_rec_call_triggers(right, rec_fns, target, seen, out);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            collect_rec_call_triggers(k, rec_fns, target, seen, out);
             collect_rec_call_triggers(left, rec_fns, target, seen, out);
             collect_rec_call_triggers(right, rec_fns, target, seen, out);
         }
@@ -864,6 +1059,11 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
             **left = subst_local(left, target, rep);
             **right = subst_local(right, target, rep);
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            **k = subst_local(k, target, rep);
+            **left = subst_local(left, target, rep);
+            **right = subst_local(right, target, rep);
+        }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
@@ -891,7 +1091,15 @@ fn subst_local(expr: &TypedExpr, target: LocalId, rep: &TypedExpr) -> TypedExpr 
                 *v = subst_local(v, target, rep);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                **k = subst_local(k, target, rep);
+            }
             if let Some(r) = receiver {
                 **r = subst_local(r, target, rep);
             }
@@ -1042,6 +1250,11 @@ pub(crate) fn subst_locals_with_this(
             **left = subst_locals_with_this(left, map, this_rep);
             **right = subst_locals_with_this(right, map, this_rep);
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            **k = subst_locals_with_this(k, map, this_rep);
+            **left = subst_locals_with_this(left, map, this_rep);
+            **right = subst_locals_with_this(right, map, this_rep);
+        }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
@@ -1061,7 +1274,15 @@ pub(crate) fn subst_locals_with_this(
                 *v = subst_locals_with_this(v, map, this_rep);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                **k = subst_locals_with_this(k, map, this_rep);
+            }
             if let Some(r) = receiver {
                 **r = subst_locals_with_this(r, map, this_rep);
             }

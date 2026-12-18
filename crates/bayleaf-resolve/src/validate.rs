@@ -707,6 +707,7 @@ fn validate_expr(
         TypedExprKind::FunctionCall {
             func,
             receiver,
+            prefix_k,
             args,
             ..
         } => {
@@ -727,6 +728,9 @@ fn validate_expr(
             }
             if let Some(rec) = receiver {
                 validate_expr(ctx, meta, bctx, rec, diags);
+            }
+            if let Some(k) = prefix_k {
+                validate_expr(ctx, meta, bctx, k, diags);
             }
             for a in args {
                 validate_expr(ctx, meta, bctx, a, diags);
@@ -813,6 +817,11 @@ fn validate_expr(
             validate_expr(ctx, meta, bctx, e, diags);
         }
         TypedExprKind::Binary { left, right, .. } => {
+            validate_expr(ctx, meta, bctx, left, diags);
+            validate_expr(ctx, meta, bctx, right, diags);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            validate_expr(ctx, meta, bctx, k, diags);
             validate_expr(ctx, meta, bctx, left, diags);
             validate_expr(ctx, meta, bctx, right, diags);
         }
@@ -1074,6 +1083,7 @@ fn validate_stmt(
         TypedStmtKind::MethodCall {
             method,
             receiver,
+            prefix_k,
             args,
             outs,
             ..
@@ -1105,6 +1115,9 @@ fn validate_stmt(
             }
             if let Some(rec) = receiver {
                 validate_expr(ctx, meta, bctx, rec, diags);
+            }
+            if let Some(k) = prefix_k {
+                validate_expr(ctx, meta, bctx, k, diags);
             }
             for a in args {
                 validate_expr(ctx, meta, bctx, a, diags);
@@ -1218,9 +1231,19 @@ fn validate_stmt(
                 validate_expr(ctx, meta, bctx, m, diags);
             }
         }
-        TypedStmtKind::Calc { lines, .. } => {
+        TypedStmtKind::Calc {
+            default_op_k,
+            lines,
+            ..
+        } => {
+            if let Some(k) = default_op_k {
+                validate_expr(ctx, meta, bctx, k, diags);
+            }
             for l in lines {
                 validate_expr(ctx, meta, bctx, &l.expr, diags);
+                if let Some(k) = &l.op_k {
+                    validate_expr(ctx, meta, bctx, k, diags);
+                }
                 for h in &l.hints {
                     for s in h {
                         validate_stmt(ctx, meta, bctx, s, diags);

@@ -6,12 +6,20 @@ use bayleaf_resolve::{
     TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
     TypedStmtKind, TypedVarInit, VarDeclHir,
 };
-use bayleaf_syntax::{BinOp, ForDir, MethodKind, QuantKind};
+use bayleaf_syntax::{BinOp, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
-type LemmaEnsuresEntry = (Option<LocalId>, Vec<LocalId>, Vec<TypedExpr>);
+type LemmaEnsuresEntry = (
+    MethodKind,
+    Vec<u32>,
+    Option<LocalId>,
+    Vec<LocalId>,
+    Vec<TypedExpr>,
+);
 
 struct DesugarCtx<'a> {
     datatypes: &'a [DatatypeHir],
+    codatatypes: HashSet<DefId>,
+    greatest_preds: HashSet<DefId>,
     lemma_ensures: HashMap<DefId, LemmaEnsuresEntry>,
     next_temp_id: u32,
 }
@@ -50,6 +58,8 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
             (
                 m.id,
                 (
+                    m.kind,
+                    m.type_params.iter().map(|tp| tp.id).collect(),
                     m.this_param.as_ref().map(|tp| tp.id),
                     m.params.iter().map(|p| p.id).collect(),
                     m.ensures.iter().map(|e| e.expr.clone()).collect(),
@@ -57,9 +67,23 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
             )
         })
         .collect();
+    let codatatypes: HashSet<DefId> = prog
+        .datatypes
+        .iter()
+        .filter(|d| d.is_codatatype)
+        .map(|d| d.id)
+        .collect();
+    let greatest_preds: HashSet<DefId> = prog
+        .functions
+        .iter()
+        .filter(|f| f.kind == FunctionKind::GreatestPredicate)
+        .map(|f| f.id)
+        .collect();
     // Pick a temp LocalId base higher than existing locals so fresh temporaries never collide.
     let mut ctx = DesugarCtx {
         datatypes: &prog.datatypes,
+        codatatypes,
+        greatest_preds,
         lemma_ensures,
         next_temp_id: 1_000_000,
     };
@@ -138,6 +162,11 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e) => desugar_expr(ctx, e),
         TypedExprKind::Binary { left, right, .. } => {
+            desugar_expr(ctx, left);
+            desugar_expr(ctx, right);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            desugar_expr(ctx, k);
             desugar_expr(ctx, left);
             desugar_expr(ctx, right);
         }
@@ -224,7 +253,15 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 desugar_expr(ctx, v);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                desugar_expr(ctx, k);
+            }
             if let Some(r) = receiver {
                 desugar_expr(ctx, r);
             }
@@ -519,7 +556,15 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
         }
         TypedStmtKind::AssignSuchThat { predicate, .. } => desugar_expr(ctx, predicate),
-        TypedStmtKind::MethodCall { receiver, args, .. } => {
+        TypedStmtKind::MethodCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                desugar_expr(ctx, k);
+            }
             if let Some(r) = receiver {
                 desugar_expr(ctx, r);
             }
@@ -861,9 +906,19 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_expr(ctx, m);
             }
         }
-        TypedStmtKind::Calc { default_op, lines } => {
+        TypedStmtKind::Calc {
+            default_op,
+            default_op_k,
+            lines,
+        } => {
+            if let Some(dk) = default_op_k {
+                desugar_expr(ctx, dk);
+            }
             for l in lines.iter_mut() {
                 desugar_expr(ctx, &mut l.expr);
+                if let Some(lk) = &mut l.op_k {
+                    desugar_expr(ctx, lk);
+                }
                 for h in &mut l.hints {
                     desugar_stmt_list(ctx, h);
                 }
@@ -871,11 +926,16 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             let mut stmts = Vec::new();
             for idx in 0..lines.len().saturating_sub(1) {
                 let op = lines[idx].op.unwrap_or(*default_op);
-                let step_expr = bin(
+                let step_k = if lines[idx].op.is_some() {
+                    lines[idx].op_k.clone()
+                } else {
+                    lines[idx].op_k.clone().or_else(|| default_op_k.clone())
+                };
+                let step_expr = calc_step_expr(
                     op,
+                    step_k,
                     lines[idx].expr.clone(),
                     lines[idx + 1].expr.clone(),
-                    Ty::Bool,
                     lines[idx].expr.span,
                 );
                 let mut check_branch = lines[idx]
@@ -917,11 +977,12 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 && let (Some(first), Some(last)) = (lines.first(), lines.last())
             {
                 let summary_op = combine_calc_op(*default_op, lines);
-                let goal = bin(
+                let summary_k = combine_calc_op_k(*default_op, default_op_k.as_ref(), lines);
+                let goal = calc_step_expr(
                     summary_op,
+                    summary_k,
                     first.expr.clone(),
                     last.expr.clone(),
-                    Ty::Bool,
                     sp,
                 );
                 stmts.push(TypedStmt {
@@ -1222,6 +1283,81 @@ fn bin(op: BinOp, left: TypedExpr, right: TypedExpr, ty: Ty, span: Span) -> Type
     }
 }
 
+fn calc_step_expr(
+    op: BinOp,
+    op_k: Option<TypedExpr>,
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    span: Span,
+) -> TypedExpr {
+    if let Some(k) = op_k
+        && matches!(op, BinOp::Eq | BinOp::Neq)
+    {
+        return TypedExpr {
+            kind: TypedExprKind::PrefixEq {
+                k: Box::new(k),
+                left: Box::new(lhs),
+                right: Box::new(rhs),
+                is_neq: op == BinOp::Neq,
+            },
+            ty: Ty::Bool,
+            span,
+        };
+    }
+    bin(op, lhs, rhs, Ty::Bool, span)
+}
+
+fn same_calc_k(a: &TypedExpr, b: &TypedExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (TypedExprKind::Local(id1, _), TypedExprKind::Local(id2, _)) => id1 == id2,
+        (TypedExprKind::ConstRef(d1, _), TypedExprKind::ConstRef(d2, _)) => d1 == d2,
+        (TypedExprKind::IntLit(s1), TypedExprKind::IntLit(s2)) => s1 == s2,
+        (TypedExprKind::Unary { op: o1, expr: e1 }, TypedExprKind::Unary { op: o2, expr: e2 }) => {
+            o1 == o2 && same_calc_k(e1, e2)
+        }
+        (
+            TypedExprKind::Binary {
+                op: o1,
+                left: l1,
+                right: r1,
+            },
+            TypedExprKind::Binary {
+                op: o2,
+                left: l2,
+                right: r2,
+            },
+        ) => o1 == o2 && same_calc_k(l1, l2) && same_calc_k(r1, r2),
+        _ => false,
+    }
+}
+
+fn combine_calc_op_k(
+    default_op: BinOp,
+    default_op_k: Option<&TypedExpr>,
+    lines: &[bayleaf_resolve::TypedCalcLine],
+) -> Option<TypedExpr> {
+    let mut found: Option<TypedExpr> = None;
+    for l in lines.iter().take(lines.len().saturating_sub(1)) {
+        let op = l.op.unwrap_or(default_op);
+        if !matches!(op, BinOp::Eq | BinOp::Neq | BinOp::Equiv | BinOp::Implies) {
+            return None;
+        }
+        let step_k = if l.op.is_some() {
+            l.op_k.as_ref()
+        } else {
+            l.op_k.as_ref().or(default_op_k)
+        };
+        if let Some(k) = step_k {
+            match &found {
+                None => found = Some(k.clone()),
+                Some(prev) if !same_calc_k(prev, k) => return None,
+                Some(_) => {}
+            }
+        }
+    }
+    found
+}
+
 fn combine_calc_op(default_op: BinOp, lines: &[bayleaf_resolve::TypedCalcLine]) -> BinOp {
     let ops: Vec<BinOp> = lines
         .iter()
@@ -1319,6 +1455,197 @@ fn infer_forall_ensures(
     out
 }
 
+fn rewrite_forall_greatest_focal(
+    expr: &TypedExpr,
+    k_expr: &TypedExpr,
+    greatest_preds: &HashSet<DefId>,
+    codatatypes: &HashSet<DefId>,
+    pos: bool,
+) -> TypedExpr {
+    let mut out = expr.clone();
+    match &mut out.kind {
+        TypedExprKind::Binary { op, left, right } => match op {
+            BinOp::And | BinOp::Or => {
+                **left =
+                    rewrite_forall_greatest_focal(left, k_expr, greatest_preds, codatatypes, pos);
+                **right =
+                    rewrite_forall_greatest_focal(right, k_expr, greatest_preds, codatatypes, pos);
+            }
+            BinOp::Implies => {
+                **left =
+                    rewrite_forall_greatest_focal(left, k_expr, greatest_preds, codatatypes, !pos);
+                **right =
+                    rewrite_forall_greatest_focal(right, k_expr, greatest_preds, codatatypes, pos);
+            }
+            BinOp::Eq
+                if pos
+                    && matches!(
+                        left.ty.unwrap_subset_base(),
+                        Ty::Datatype { id, .. } if codatatypes.contains(id)
+                    ) =>
+            {
+                out.kind = TypedExprKind::PrefixEq {
+                    k: Box::new(k_expr.clone()),
+                    left: left.clone(),
+                    right: right.clone(),
+                    is_neq: false,
+                };
+            }
+            _ => {}
+        },
+        TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr: inner,
+        } => {
+            **inner =
+                rewrite_forall_greatest_focal(inner, k_expr, greatest_preds, codatatypes, !pos);
+        }
+        TypedExprKind::FunctionCall { func, prefix_k, .. }
+            if pos && prefix_k.is_none() && greatest_preds.contains(func) =>
+        {
+            *prefix_k = Some(Box::new(k_expr.clone()));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn subst_expr_type_params(expr: &TypedExpr, mapping: &[(u32, Ty)]) -> TypedExpr {
+    let mut out = expr.clone();
+    out.ty = out.ty.substitute_params(mapping);
+    match &mut out.kind {
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => {
+            **e = subst_expr_type_params(e, mapping);
+        }
+        TypedExprKind::Cast { expr: e, to } => {
+            **e = subst_expr_type_params(e, mapping);
+            *to = to.substitute_params(mapping);
+        }
+        TypedExprKind::IsType { expr: e, target } => {
+            **e = subst_expr_type_params(e, mapping);
+            *target = target.substitute_params(mapping);
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            **left = subst_expr_type_params(left, mapping);
+            **right = subst_expr_type_params(right, mapping);
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            **k = subst_expr_type_params(k, mapping);
+            **left = subst_expr_type_params(left, mapping);
+            **right = subst_expr_type_params(right, mapping);
+        }
+        TypedExprKind::DatatypeCtor {
+            type_args, args, ..
+        } => {
+            for ta in type_args {
+                *ta = ta.substitute_params(mapping);
+            }
+            for a in args {
+                *a = subst_expr_type_params(a, mapping);
+            }
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs) => {
+            for x in xs {
+                *x = subst_expr_type_params(x, mapping);
+            }
+        }
+        TypedExprKind::FunctionCall {
+            type_args,
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            for ta in type_args {
+                *ta = ta.substitute_params(mapping);
+            }
+            if let Some(k) = prefix_k {
+                **k = subst_expr_type_params(k, mapping);
+            }
+            if let Some(r) = receiver {
+                **r = subst_expr_type_params(r, mapping);
+            }
+            for a in args {
+                *a = subst_expr_type_params(a, mapping);
+            }
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            **callee = subst_expr_type_params(callee, mapping);
+            for a in args {
+                *a = subst_expr_type_params(a, mapping);
+            }
+        }
+        TypedExprKind::If { .. } | TypedExprKind::Let { .. } | TypedExprKind::Quantifier { .. } => {
+            subst_expr_compound_type_params(&mut out.kind, mapping);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn subst_expr_compound_type_params(kind: &mut TypedExprKind, mapping: &[(u32, Ty)]) {
+    match kind {
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            **cond = subst_expr_type_params(cond, mapping);
+            **then_branch = subst_expr_type_params(then_branch, mapping);
+            **else_branch = subst_expr_type_params(else_branch, mapping);
+        }
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
+            for v in vars {
+                v.ty = v.ty.substitute_params(mapping);
+            }
+            for r in rhs {
+                *r = subst_expr_type_params(r, mapping);
+            }
+            **body = subst_expr_type_params(body, mapping);
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            triggers,
+            ..
+        } => {
+            for b in binders {
+                b.ty = b.ty.substitute_params(mapping);
+            }
+            if let Some(r) = range {
+                **r = subst_expr_type_params(r, mapping);
+            }
+            **body = subst_expr_type_params(body, mapping);
+            for tg in triggers {
+                for t in tg {
+                    *t = subst_expr_type_params(t, mapping);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_forall_ensures_walk(
     ctx: &DesugarCtx<'_>,
     binder_ids: &HashSet<LocalId>,
@@ -1340,12 +1667,15 @@ fn collect_forall_ensures_walk(
             }
             TypedStmtKind::MethodCall {
                 method,
+                type_args,
                 receiver,
                 args,
                 outs,
-                ..
+                prefix_k,
             } if outs.is_empty() => {
-                if let Some((this_id, param_ids, callee_ens)) = ctx.lemma_ensures.get(method) {
+                if let Some((mkind, tp_ids, this_id, param_ids, callee_ens)) =
+                    ctx.lemma_ensures.get(method)
+                {
                     let mut sub_map = HashMap::new();
                     for (pid, arg) in param_ids.iter().zip(args.iter()) {
                         sub_map.insert(*pid, arg.clone());
@@ -1356,8 +1686,32 @@ fn collect_forall_ensures_walk(
                     {
                         sub_map.insert(*tid, rec.clone());
                     }
+                    let tp_map: Vec<(u32, Ty)> = tp_ids
+                        .iter()
+                        .copied()
+                        .zip(type_args.iter().cloned())
+                        .collect();
                     for ce in callee_ens {
-                        let inst = crate::induction::subst_locals_with_this(ce, &sub_map, this_rep);
+                        let eff_ce = if *mkind == MethodKind::GreatestLemma
+                            && let Some(ke) = prefix_k
+                        {
+                            rewrite_forall_greatest_focal(
+                                ce,
+                                ke,
+                                &ctx.greatest_preds,
+                                &ctx.codatatypes,
+                                true,
+                            )
+                        } else {
+                            ce.clone()
+                        };
+                        let ty_inst = if tp_map.is_empty() {
+                            eff_ce
+                        } else {
+                            subst_expr_type_params(&eff_ce, &tp_map)
+                        };
+                        let inst =
+                            crate::induction::subst_locals_with_this(&ty_inst, &sub_map, this_rep);
                         if !crate::induction::expr_mentions_any_local(&inst, body_locals) {
                             out.push(inst);
                         }
@@ -1373,16 +1727,16 @@ fn collect_forall_ensures_walk(
                     out.push(expr.clone());
                 }
             }
-            TypedStmtKind::Calc { default_op, lines } if lines.len() >= 2 => {
+            TypedStmtKind::Calc {
+                default_op,
+                default_op_k,
+                lines,
+            } if lines.len() >= 2 => {
                 if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
                     let op = combine_calc_op(*default_op, lines);
-                    let goal = bin(
-                        op,
-                        first.expr.clone(),
-                        last.expr.clone(),
-                        Ty::Bool,
-                        stmt.span,
-                    );
+                    let op_k = combine_calc_op_k(*default_op, default_op_k.as_ref(), lines);
+                    let goal =
+                        calc_step_expr(op, op_k, first.expr.clone(), last.expr.clone(), stmt.span);
                     if !crate::induction::expr_mentions_any_local(&goal, body_locals) {
                         out.push(goal);
                     }

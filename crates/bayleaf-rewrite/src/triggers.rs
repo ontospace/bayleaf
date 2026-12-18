@@ -101,7 +101,15 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
                 }
             }
         }
-        TypedStmtKind::MethodCall { receiver, args, .. } => {
+        TypedStmtKind::MethodCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                rewrite_expr_quantifiers(k);
+            }
             if let Some(r) = receiver {
                 rewrite_expr_quantifiers(r);
             }
@@ -216,6 +224,11 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             rewrite_expr_quantifiers(left);
             rewrite_expr_quantifiers(right);
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            rewrite_expr_quantifiers(k);
+            rewrite_expr_quantifiers(left);
+            rewrite_expr_quantifiers(right);
+        }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
@@ -272,7 +285,15 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
                 rewrite_expr_quantifiers(v);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                rewrite_expr_quantifiers(k);
+            }
             if let Some(r) = receiver {
                 rewrite_expr_quantifiers(r);
             }
@@ -521,11 +542,19 @@ fn collect_trigger_candidates(
                 collect_trigger_candidates(i, bound, out);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
             let mut vars = HashSet::new();
             collect_free_locals(expr, bound, &mut vars);
             if !vars.is_empty() {
                 out.push((expr.clone(), vars));
+            }
+            if let Some(k) = prefix_k {
+                collect_trigger_candidates(k, bound, out);
             }
             if let Some(r) = receiver {
                 collect_trigger_candidates(r, bound, out);
@@ -533,6 +562,16 @@ fn collect_trigger_candidates(
             for a in args {
                 collect_trigger_candidates(a, bound, out);
             }
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            let mut vars = HashSet::new();
+            collect_free_locals(expr, bound, &mut vars);
+            if !vars.is_empty() {
+                out.push((expr.clone(), vars));
+            }
+            collect_trigger_candidates(k, bound, out);
+            collect_trigger_candidates(left, bound, out);
+            collect_trigger_candidates(right, bound, out);
         }
         TypedExprKind::DatatypeDestructor { receiver, .. }
         | TypedExprKind::DatatypeDiscriminator { receiver, .. }
@@ -691,6 +730,11 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
             collect_free_locals(left, target, out);
             collect_free_locals(right, target, out);
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            collect_free_locals(k, target, out);
+            collect_free_locals(left, target, out);
+            collect_free_locals(right, target, out);
+        }
         TypedExprKind::Index { receiver, indices } => {
             collect_free_locals(receiver, target, out);
             for i in indices {
@@ -710,7 +754,15 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
                 collect_free_locals(e, target, out);
             }
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            if let Some(k) = prefix_k {
+                collect_free_locals(k, target, out);
+            }
             if let Some(r) = receiver {
                 collect_free_locals(r, target, out);
             }
@@ -801,6 +853,11 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
             contains_expr_key(left, needle_key, false)
                 || contains_expr_key(right, needle_key, false)
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            contains_expr_key(k, needle_key, false)
+                || contains_expr_key(left, needle_key, false)
+                || contains_expr_key(right, needle_key, false)
+        }
         TypedExprKind::Index { receiver, indices } => {
             contains_expr_key(receiver, needle_key, false)
                 || indices
@@ -829,10 +886,18 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
                     .as_ref()
                     .is_some_and(|e| contains_expr_key(e, needle_key, false))
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
-            receiver
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            prefix_k
                 .as_ref()
-                .is_some_and(|r| contains_expr_key(r, needle_key, false))
+                .is_some_and(|k| contains_expr_key(k, needle_key, false))
+                || receiver
+                    .as_ref()
+                    .is_some_and(|r| contains_expr_key(r, needle_key, false))
                 || args.iter().any(|a| contains_expr_key(a, needle_key, false))
         }
         TypedExprKind::Apply { callee, args }
@@ -851,6 +916,16 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         TypedExprKind::MapDisplay { entries, .. } => entries.iter().any(|(k, v)| {
             contains_expr_key(k, needle_key, false) || contains_expr_key(v, needle_key, false)
         }),
+        TypedExprKind::DatatypeUpdate { .. }
+        | TypedExprKind::Let { .. }
+        | TypedExprKind::SeqComprehension { .. }
+        | TypedExprKind::If { .. } => contains_expr_key_compound(&expr.kind, needle_key),
+        _ => false,
+    }
+}
+
+fn contains_expr_key_compound(kind: &TypedExprKind, needle_key: &str) -> bool {
+    match kind {
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
@@ -915,6 +990,11 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         TypedExprKind::Binary { left, right, .. } => {
             uses_arith_on_bound(left, bound) || uses_arith_on_bound(right, bound)
         }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            uses_arith_on_bound(k, bound)
+                || uses_arith_on_bound(left, bound)
+                || uses_arith_on_bound(right, bound)
+        }
         TypedExprKind::Index { receiver, indices } => {
             uses_arith_on_bound(receiver, bound)
                 || indices.iter().any(|i| uses_arith_on_bound(i, bound))
@@ -939,10 +1019,18 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
                     .is_some_and(|s| uses_arith_on_bound(s, bound))
                 || end.as_ref().is_some_and(|e| uses_arith_on_bound(e, bound))
         }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
-            receiver
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            prefix_k
                 .as_ref()
-                .is_some_and(|r| uses_arith_on_bound(r, bound))
+                .is_some_and(|k| uses_arith_on_bound(k, bound))
+                || receiver
+                    .as_ref()
+                    .is_some_and(|r| uses_arith_on_bound(r, bound))
                 || args.iter().any(|a| uses_arith_on_bound(a, bound))
         }
         TypedExprKind::Apply { callee, args }

@@ -1655,6 +1655,7 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
         | TypedExprKind::Allocated(_)
         | TypedExprKind::Unchanged { .. }
         | TypedExprKind::MemLoc { .. }
+        | TypedExprKind::PrefixEq { .. }
         | TypedExprKind::Unreachable
         | TypedExprKind::Error => rust_default(ctx, &expr.ty),
     }

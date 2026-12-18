@@ -421,6 +421,7 @@ fn build_type_params(
             id,
             name: p.name.name.clone(),
             is_no_ref: p.characteristics.contains(&TypeCharacteristic::NoReference),
+            is_auto_init: p.characteristics.contains(&TypeCharacteristic::AutoInit),
         });
     }
     (out, map)
@@ -758,6 +759,7 @@ fn register_iterator(
         kind: FunctionKind::Predicate,
         is_ghost: true,
         is_opaque: false,
+        is_abstemious: false,
         is_axiom: false,
         is_concurrent: false,
         verify_disabled: true,
@@ -765,6 +767,7 @@ fn register_iterator(
         scc_id: None,
         fuel: None,
         type_params: tp_hirs.clone(),
+        k_param: None,
         this_param: None,
         params: Vec::new(),
         return_var: None,
@@ -803,6 +806,7 @@ fn register_iterator(
         induction_disabled: false,
         induction_vars: Vec::new(),
         type_params: tp_hirs,
+        k_param: None,
         this_param: None,
         params: Vec::new(),
         returns: vec![VarDeclHir {
@@ -869,6 +873,7 @@ fn register_type_decl(
                 is_no_ref: td
                     .characteristics
                     .contains(&TypeCharacteristic::NoReference),
+                is_auto_init: td.characteristics.contains(&TypeCharacteristic::AutoInit),
                 extends: Vec::new(),
                 consts: Vec::new(),
                 functions: Vec::new(),
@@ -3681,18 +3686,7 @@ fn push_method_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn register_function(
-    ctx: &mut ResolverCtx,
-    f: &FunctionDecl,
-    mod_idx: usize,
-    enclosing_datatype: Option<DefId>,
-    file_id: FileId,
-    is_included: bool,
-    opts: &DafnyOptions,
-    pending: &mut PendingUnits,
-) {
-    check_incompatible_attrs(ctx, &f.attrs);
+fn validate_function_params(ctx: &mut ResolverCtx, f: &FunctionDecl) {
     let is_pred = matches!(
         f.kind,
         FunctionKind::Predicate
@@ -3715,6 +3709,21 @@ fn register_function(
             ctx.error(p.span, format!("Duplicate parameter name: {}", n.name));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_function(
+    ctx: &mut ResolverCtx,
+    f: &FunctionDecl,
+    mod_idx: usize,
+    enclosing_datatype: Option<DefId>,
+    file_id: FileId,
+    is_included: bool,
+    opts: &DafnyOptions,
+    pending: &mut PendingUnits,
+) {
+    check_incompatible_attrs(ctx, &f.attrs);
+    validate_function_params(ctx, f);
 
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
@@ -3749,6 +3758,7 @@ fn register_function(
         || (opts.function_syntax == bayleaf_core::FunctionSyntax::V3
             && matches!(f.kind, FunctionKind::Function | FunctionKind::Predicate));
     let is_opaque = f.is_opaque || has_attr(&f.attrs, "opaque");
+    let is_abstemious = has_attr(&f.attrs, "abstemious");
     let is_axiom = has_attr(&f.attrs, "axiom");
     let is_concurrent = has_attr(&f.attrs, "concurrent");
     let verify_disabled = attr_bool(&f.attrs, "verify") == Some(false);
@@ -3764,6 +3774,7 @@ fn register_function(
         kind: f.kind,
         is_ghost,
         is_opaque,
+        is_abstemious,
         is_axiom,
         is_concurrent,
         verify_disabled,
@@ -3771,6 +3782,7 @@ fn register_function(
         scc_id: None,
         fuel,
         type_params: tp_hirs,
+        k_param: None,
         this_param: None,
         params: Vec::new(),
         return_var: None,
@@ -3898,6 +3910,7 @@ fn register_method(
         induction_disabled,
         induction_vars: Vec::new(),
         type_params: tp_hirs,
+        k_param: None,
         this_param: None,
         params: Vec::new(),
         returns: Vec::new(),
@@ -4990,6 +5003,7 @@ fn fill_omitted_named_args(
                 id,
                 name: tp.name.clone(),
                 is_no_ref: tp.is_no_ref,
+                is_auto_init: tp.is_auto_init,
             });
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -5375,6 +5389,7 @@ fn parse_array_type(
             id: tp_id,
             name: tp_name.clone(),
             is_no_ref: false,
+            is_auto_init: false,
         });
         Ty::TypeParam {
             id: tp_id,
@@ -5669,6 +5684,7 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
         TypedExprKind::FunctionCall {
             func,
             receiver,
+            prefix_k,
             args,
             ..
         } => {
@@ -5676,9 +5692,17 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
             if let Some(r) = receiver {
                 collect_func_calls(r, out);
             }
+            if let Some(k) = prefix_k {
+                collect_func_calls(k, out);
+            }
             for a in args {
                 collect_func_calls(a, out);
             }
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            collect_func_calls(k, out);
+            collect_func_calls(left, out);
+            collect_func_calls(right, out);
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
@@ -5890,12 +5914,16 @@ fn collect_method_calls_and_funcs(
         TypedStmtKind::MethodCall {
             method,
             receiver,
+            prefix_k,
             args,
             ..
         } => {
             methods.insert(*method);
             if let Some(r) = receiver {
                 collect_func_calls(r, funcs);
+            }
+            if let Some(k) = prefix_k {
+                collect_func_calls(k, funcs);
             }
             for a in args {
                 collect_func_calls(a, funcs);

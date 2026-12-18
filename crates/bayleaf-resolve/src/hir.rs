@@ -15,6 +15,7 @@ pub struct TypeParamHir {
     pub id: u32,
     pub name: String,
     pub is_no_ref: bool,
+    pub is_auto_init: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +152,7 @@ pub struct OpaqueTypeHir {
     pub boogie_name: String,
     pub type_params: Vec<TypeParamHir>,
     pub is_no_ref: bool,
+    pub is_auto_init: bool,
     pub extends: Vec<Ty>,
     pub consts: Vec<DefId>,
     pub functions: Vec<DefId>,
@@ -206,6 +208,7 @@ pub struct FunctionHir {
     pub kind: FunctionKind,
     pub is_ghost: bool,
     pub is_opaque: bool,
+    pub is_abstemious: bool,
     pub is_axiom: bool,
     pub is_concurrent: bool,
     pub verify_disabled: bool,
@@ -213,6 +216,7 @@ pub struct FunctionHir {
     pub scc_id: Option<usize>,
     pub fuel: Option<usize>,
     pub type_params: Vec<TypeParamHir>,
+    pub k_param: Option<LocalId>,
     pub this_param: Option<VarDeclHir>,
     pub params: Vec<VarDeclHir>,
     pub return_var: Option<VarDeclHir>,
@@ -252,6 +256,7 @@ pub struct MethodHir {
     pub induction_disabled: bool,
     pub induction_vars: Vec<LocalId>,
     pub type_params: Vec<TypeParamHir>,
+    pub k_param: Option<LocalId>,
     pub this_param: Option<VarDeclHir>,
     pub params: Vec<VarDeclHir>,
     pub returns: Vec<VarDeclHir>,
@@ -368,7 +373,14 @@ pub enum TypedExprKind {
         func: DefId,
         type_args: Vec<Ty>,
         receiver: Option<Box<TypedExpr>>,
+        prefix_k: Option<Box<TypedExpr>>,
         args: Vec<TypedExpr>,
+    },
+    PrefixEq {
+        k: Box<TypedExpr>,
+        left: Box<TypedExpr>,
+        right: Box<TypedExpr>,
+        is_neq: bool,
     },
     Apply {
         callee: Box<TypedExpr>,
@@ -552,6 +564,7 @@ pub enum TypedAssignRhs {
 pub struct TypedCalcLine {
     pub expr: TypedExpr,
     pub op: Option<BinOp>,
+    pub op_k: Option<TypedExpr>,
     pub hints: Vec<Vec<TypedStmt>>,
 }
 
@@ -575,6 +588,7 @@ pub enum TypedStmtKind {
         method: DefId,
         type_args: Vec<Ty>,
         receiver: Option<TypedExpr>,
+        prefix_k: Option<Box<TypedExpr>>,
         args: Vec<TypedExpr>,
         outs: Vec<TypedAssignLhs>,
     },
@@ -628,6 +642,7 @@ pub enum TypedStmtKind {
     },
     Calc {
         default_op: BinOp,
+        default_op_k: Option<TypedExpr>,
         lines: Vec<TypedCalcLine>,
     },
     Forall {
