@@ -9,7 +9,14 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
     out.push_str(&prog.prelude_text);
     out.push_str("\n// === bayleaf lowered declarations ===\n\n");
 
-    for decl in &prog.decls {
+    let decls = if prog.prelude_text.is_empty() {
+        prog.decls.as_slice()
+    } else {
+        let skip = prog.core_decl_count.min(prog.decls.len());
+        prog.decls.get(skip..).unwrap_or(&[])
+    };
+
+    for decl in decls {
         match decl {
             BoogieDecl::Sort(name) => {
                 let _ = writeln!(out, "type {name};");
@@ -51,7 +58,8 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
         let _ = write!(
             out,
             "\nprocedure {{:verboseName \"{}\"}} {}(",
-            proc_decl.verbose_name, proc_decl.name
+            escape_boogie_str(&proc_decl.verbose_name),
+            proc_decl.name
         );
         for (i, (pname, psort)) in proc_decl.params.iter().enumerate() {
             if i > 0 {
@@ -72,6 +80,21 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
     out
 }
 
+fn escape_boogie_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn fmt_sort(sort: &BoogieSort) -> String {
     match sort {
         BoogieSort::Bool => "bool".to_owned(),
@@ -80,7 +103,6 @@ fn fmt_sort(sort: &BoogieSort) -> String {
         BoogieSort::Real => "real".to_owned(),
         BoogieSort::BitVec(w) => format!("bv{w}"),
         BoogieSort::Box => "Box".to_owned(),
-        BoogieSort::Ty => "Ty".to_owned(),
         BoogieSort::LayerType => "LayerType".to_owned(),
         BoogieSort::Seq => "Seq".to_owned(),
         BoogieSort::Set => "[Box]bool".to_owned(),
@@ -102,7 +124,7 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
         BoogieExpr::BvLit(s, w) => format!("{s}bv{w}"),
         BoogieExpr::BvZeroExtend(k, inner) => format!("bv_zero_extend({k}, {})", fmt_expr(inner)),
         BoogieExpr::BvExtract(hi, lo, inner) => {
-            format!("{}[{hi}:{lo}]", fmt_expr(inner))
+            format!("{}[{}:{lo}]", fmt_expr(inner), u64::from(*hi) + 1)
         }
         BoogieExpr::BvToInt(inner) => format!("bv2int({})", fmt_expr(inner)),
         BoogieExpr::IntToBv(w, inner) => format!("int2bv{w}({})", fmt_expr(inner)),
@@ -111,35 +133,12 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
             format!("{name}({})", args_s.join(", "))
         }
         BoogieExpr::Unary(op, inner) => match op {
-            BUnOp::Not | BUnOp::BvNot => format!("!({})", fmt_expr(inner)),
-            BUnOp::Neg | BUnOp::BvNeg => format!("-({})", fmt_expr(inner)),
+            BUnOp::Not => format!("!({})", fmt_expr(inner)),
+            BUnOp::Neg => format!("-({})", fmt_expr(inner)),
+            BUnOp::BvNot => format!("bvnot({})", fmt_expr(inner)),
+            BUnOp::BvNeg => format!("bvneg({})", fmt_expr(inner)),
         },
-        BoogieExpr::Binary(op, l, r) => {
-            let sym = match op {
-                BBinOp::Equiv => "<==>",
-                BBinOp::Implies => "==>",
-                BBinOp::And => "&&",
-                BBinOp::Or => "||",
-                BBinOp::Eq => "==",
-                BBinOp::Neq => "!=",
-                BBinOp::Lt | BBinOp::BvULt => "<",
-                BBinOp::Le | BBinOp::BvULe => "<=",
-                BBinOp::Gt | BBinOp::BvUGt => ">",
-                BBinOp::Ge | BBinOp::BvUGe => ">=",
-                BBinOp::Add | BBinOp::BvAdd => "+",
-                BBinOp::Sub | BBinOp::BvSub => "-",
-                BBinOp::Mul | BBinOp::BvMul => "*",
-                BBinOp::Div | BBinOp::BvUDiv => "div",
-                BBinOp::RealDiv => "/",
-                BBinOp::Mod | BBinOp::BvURem => "mod",
-                BBinOp::BvAnd => "&",
-                BBinOp::BvOr => "|",
-                BBinOp::BvXor => "^",
-                BBinOp::BvShl => "<<",
-                BBinOp::BvLShr => ">>",
-            };
-            format!("({} {sym} {})", fmt_expr(l), fmt_expr(r))
-        }
+        BoogieExpr::Binary(op, l, r) => fmt_binary(*op, l, r),
         BoogieExpr::Ite(c, t, e) => {
             format!(
                 "(if {} then {} else {})",
@@ -152,7 +151,7 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
         BoogieExpr::Store(arr, idx, val) => {
             format!("{}[{} := {}]", fmt_expr(arr), fmt_expr(idx), fmt_expr(val))
         }
-        BoogieExpr::ConstArray(idx_sort, val) => {
+        BoogieExpr::ConstArray(idx_sort, _, val) => {
             format!("(lambda _: {} :: {})", fmt_sort(idx_sort), fmt_expr(val))
         }
         BoogieExpr::Let(binds, body) => {
@@ -187,6 +186,46 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
     }
 }
 
+fn fmt_binary(op: BBinOp, l: &BoogieExpr, r: &BoogieExpr) -> String {
+    let (is_bv, sym) = match op {
+        BBinOp::Equiv => (false, "<==>"),
+        BBinOp::Implies => (false, "==>"),
+        BBinOp::And => (false, "&&"),
+        BBinOp::Or => (false, "||"),
+        BBinOp::Eq => (false, "=="),
+        BBinOp::Neq => (false, "!="),
+        BBinOp::Lt => (false, "<"),
+        BBinOp::Le => (false, "<="),
+        BBinOp::Gt => (false, ">"),
+        BBinOp::Ge => (false, ">="),
+        BBinOp::Add => (false, "+"),
+        BBinOp::Sub => (false, "-"),
+        BBinOp::Mul => (false, "*"),
+        BBinOp::Div => (false, "div"),
+        BBinOp::RealDiv => (false, "/"),
+        BBinOp::Mod => (false, "mod"),
+        BBinOp::BvAdd => (true, "bvadd"),
+        BBinOp::BvSub => (true, "bvsub"),
+        BBinOp::BvMul => (true, "bvmul"),
+        BBinOp::BvUDiv => (true, "bvudiv"),
+        BBinOp::BvURem => (true, "bvurem"),
+        BBinOp::BvAnd => (true, "bvand"),
+        BBinOp::BvOr => (true, "bvor"),
+        BBinOp::BvXor => (true, "bvxor"),
+        BBinOp::BvShl => (true, "bvshl"),
+        BBinOp::BvLShr => (true, "bvlshr"),
+        BBinOp::BvULt => (true, "bvult"),
+        BBinOp::BvULe => (true, "bvule"),
+        BBinOp::BvUGt => (true, "bvugt"),
+        BBinOp::BvUGe => (true, "bvuge"),
+    };
+    if is_bv {
+        format!("{sym}({}, {})", fmt_expr(l), fmt_expr(r))
+    } else {
+        format!("({} {sym} {})", fmt_expr(l), fmt_expr(r))
+    }
+}
+
 fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
     let pad = " ".repeat(indent);
     match cmd {
@@ -194,7 +233,7 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
             let _ = writeln!(
                 out,
                 "{pad}assert {{:msg \"{}\"}} {};",
-                meta.message,
+                escape_boogie_str(&meta.message),
                 fmt_expr(expr)
             );
         }
@@ -251,6 +290,7 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
                 lbl.as_deref().map_or_else(String::new, |l| format!(" {l}"))
             );
         }
+        BoogieCmd::ContinueTarget => {}
         BoogieCmd::Label(lbl, inner) => {
             let _ = writeln!(out, "{pad}{lbl}:");
             fmt_cmd(out, inner, indent);

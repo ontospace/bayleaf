@@ -43,7 +43,7 @@ lemma AbsNonNeg(x: int)
         let mut sm = SourceMap::new();
         let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
         let resolved = resolve_units(&loaded.units, &opts).expect("resolve");
-        let rewritten = rewrite_program(&resolved, &opts).expect("rewrite");
+        let rewritten = rewrite_program(&resolved, &opts);
         let bpl = translate_to_boogie(&rewritten, &opts);
         let text = format_boogie_program(&bpl);
         assert!(text.contains("CheckWellformed$$_module.__default.Abs"));
@@ -65,7 +65,7 @@ function TailWhileZero(s: seq<int>): seq<int>
         let mut sm = SourceMap::new();
         let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
         let resolved = resolve_units(&loaded.units, &opts).expect("resolve");
-        let rewritten = rewrite_program(&resolved, &opts).expect("rewrite");
+        let rewritten = rewrite_program(&resolved, &opts);
         let bpl = translate_to_boogie(&rewritten, &opts);
         let text = format_boogie_program(&bpl);
         let conseq_line = text
