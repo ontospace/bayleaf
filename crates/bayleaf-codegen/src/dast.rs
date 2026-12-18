@@ -899,6 +899,9 @@ pub fn stmts_have_tail_self_call<S: std::hash::BuildHasher>(
         TypedStmtKind::MethodCall { method, outs, .. } => {
             tail_call_rewrite_args(cp, ghost_locals, self_id, ret_ids, outs, *method, tail)
         }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            tail_fn_assign_call(cp, ghost_locals, self_id, ret_ids, lhs, rhs).is_some()
+        }
         TypedStmtKind::Block(inner) => {
             stmts_have_tail_self_call(cp, ghost_locals, self_id, ret_ids, inner)
         }
@@ -1156,5 +1159,59 @@ pub fn unwrap_single_assign(stmts: &[TypedStmt]) -> Option<(&[TypedAssignLhs], &
         TypedStmtKind::Assign { lhs, rhs } => Some((lhs.as_slice(), rhs.as_slice())),
         TypedStmtKind::Block(inner) => unwrap_single_assign(inner),
         _ => None,
+    }
+}
+
+/// Detects `ret := f(args...)` tail self-calls inside `by method` function bodies.
+#[must_use]
+pub fn tail_fn_assign_call<'a, S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    ghost_locals: &HashSet<LocalId, S>,
+    self_id: DefId,
+    ret_ids: &[LocalId],
+    lhs: &[TypedAssignLhs],
+    rhs: &'a [TypedAssignRhs],
+) -> Option<(Option<&'a TypedExpr>, &'a [TypedExpr])> {
+    let mut non_ghost: Vec<(&TypedAssignLhs, &'a TypedAssignRhs)> = lhs
+        .iter()
+        .zip(rhs.iter())
+        .filter(|(l, _)| !is_ghost_lhs(cp, ghost_locals, l))
+        .collect();
+    if non_ghost.len() != 1 || ret_ids.len() != 1 {
+        return None;
+    }
+    let (l, r) = non_ghost.pop()?;
+    let TypedAssignLhs::Local(lid, ..) = l else {
+        return None;
+    };
+    if *lid != ret_ids[0] {
+        return None;
+    }
+    let TypedAssignRhs::Expr(TypedExpr {
+        kind:
+            TypedExprKind::FunctionCall {
+                func,
+                receiver,
+                args,
+                ..
+            },
+        ..
+    }) = r
+    else {
+        return None;
+    };
+    if *func != self_id {
+        return None;
+    }
+    Some((receiver.as_deref(), args.as_slice()))
+}
+
+/// Formats the Dafny display label for a datatype constructor (`Module.Dt.Ctor` or `Dt.Ctor`).
+#[must_use]
+pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
+    if dt.module_path.is_empty() {
+        format!("{}.{ctor_name}", dt.name)
+    } else {
+        format!("{}.{}.{ctor_name}", dt.module_path.join("."), dt.name)
     }
 }

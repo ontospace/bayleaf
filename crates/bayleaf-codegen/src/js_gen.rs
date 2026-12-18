@@ -12,11 +12,12 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 use crate::CodegenOptions;
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, collect_class_traits, collect_conjuncts,
-    collect_ghost_locals, compiled_tuple_indices, disambiguate_top, escape_char_lit,
-    escape_string_lit, expr_has_tail_fn_call, extract_binder_domain, func_is_compiled,
-    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt, is_instance_ref_const,
-    method_is_compiled, order_top_consts, qual_type_name, quantifier_domain_parts, sanitize_ident,
-    stmts_have_tail_self_call, tail_call_rewrite_args, ty_mentions_dt_id, unwrap_single_assign,
+    collect_ghost_locals, compiled_tuple_indices, disambiguate_top, dt_ctor_display_name,
+    escape_char_lit, escape_string_lit, expr_has_tail_fn_call, extract_binder_domain,
+    func_is_compiled, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt,
+    is_instance_ref_const, method_is_compiled, order_top_consts, qual_type_name,
+    quantifier_domain_parts, sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args,
+    tail_fn_assign_call, ty_mentions_dt_id, unwrap_single_assign,
 };
 
 const JS_RESERVED: &[&str] = &[
@@ -67,6 +68,18 @@ const JS_RESERVED: &[&str] = &[
     "public",
     "static",
     "_dafny",
+    "Number",
+    "String",
+    "Object",
+    "Array",
+    "Set",
+    "Map",
+    "BigInt",
+    "Math",
+    "Error",
+    "Boolean",
+    "Symbol",
+    "Function",
 ];
 
 #[derive(Clone)]
@@ -287,7 +300,7 @@ const _dafny = {
     if (v && v._dafnyDt) {
       if (v._unwrapped && v._fields.length === 1) return _dafny.toString(v[v._fields[0]]);
       const label = v._display || (v._dafnyDt + "." + v._tag);
-      if (v._fields.length === 0) return label;
+      if (v._isCo || v._fields.length === 0) return label;
       return label + "(" + v._fields.map((k) => _dafny.toString(v[k])).join(", ") + ")";
     }
     if (v && v._dafnyClass) return v._dafnyClass;
@@ -439,7 +452,12 @@ pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
         ctx.line("})();");
     } else if let Some(main_m) = ctx.cp.main_method {
         let mname = ctx.method_name(main_m.id);
-        ctx.line(&format!("{mname}();"));
+        let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
+            "[\"\"]"
+        } else {
+            ""
+        };
+        ctx.line(&format!("{mname}({arg});"));
     }
 
     Ok(ctx.out)
@@ -449,12 +467,17 @@ fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
     let dt_name = ctx.ty_name(dt.id);
     let unwrapped = is_erasable_wrapper_dt(ctx.cp, dt);
     let unwrapped_prop = if unwrapped { ", _unwrapped: true" } else { "" };
+    let co_prop = if dt.is_codatatype {
+        ", _isCo: true"
+    } else {
+        ""
+    };
     ctx.line(&format!("class {dt_name} {{"));
     ctx.indent += 1;
     for ctor in &dt.ctors {
         let cname = sanitize_ident(&ctor.name, JS_RESERVED);
         let raw_cname = escape_string_lit(&ctor.name, false);
-        let display_name = escape_string_lit(&format!("{}.{}", dt.name, ctor.name), false);
+        let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
         let non_ghost: Vec<String> = ctor
             .params
             .iter()
@@ -473,7 +496,7 @@ fn emit_datatype(ctx: &mut JsCtx<'_>, dt: &DatatypeHir) {
             format!(", {}", props.join(", "))
         };
         ctx.line(&format!(
-            "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create({dt_name}.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}, _fields: [{}]{body_props} }})); }}",
+            "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create({dt_name}.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}{co_prop}, _fields: [{}]{body_props} }})); }}",
             fields_arr.join(", ")
         ));
     }
@@ -526,19 +549,17 @@ fn emit_newtype(ctx: &mut JsCtx<'_>, nt: &NewtypeHir) {
     ctx.indent += 1;
     for fid in &nt.functions {
         if let Some(f) = ctx.cp.functions.get(fid).copied()
-            && f.is_static
             && func_is_compiled(f)
         {
-            emit_function(ctx, f, true);
+            emit_function_ex(ctx, f, true, !f.is_static);
         }
     }
     for mid in &nt.methods {
         if let Some(m) = ctx.cp.methods.get(mid).copied()
-            && m.is_static
             && method_is_compiled(m)
             && m.body.is_some()
         {
-            emit_method(ctx, m, true);
+            emit_method_ex(ctx, m, true, !m.is_static);
         }
     }
     ctx.indent -= 1;
@@ -672,6 +693,10 @@ fn emit_const(ctx: &mut JsCtx<'_>, c: &ConstHir) {
 }
 
 fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
+    emit_function_ex(ctx, f, in_class, false);
+}
+
+fn emit_function_ex(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool, newtype_inst: bool) {
     ctx.locals.clear();
     let prev_td = std::mem::take(&mut ctx.type_param_defaults);
     let prev_this = ctx.this_override.take();
@@ -682,6 +707,10 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
     });
     let fname = ctx.fn_name(f.id);
     let mut params: Vec<String> = Vec::new();
+    if newtype_inst {
+        params.push("_this".to_owned());
+        ctx.this_override = Some("_this".to_owned());
+    }
     for tp in &f.type_params {
         if tp.is_auto_init {
             let td = format!("_td_{}", tp.id);
@@ -697,13 +726,32 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
         .collect();
     params.extend(param_names.iter().cloned());
     let prefix = if in_class {
-        if f.is_static { "static " } else { "" }
+        if f.is_static || newtype_inst {
+            "static "
+        } else {
+            ""
+        }
     } else {
         "function "
     };
     ctx.line(&format!("{prefix}{fname}({}) {{", params.join(", ")));
     ctx.indent += 1;
     let has_this = in_class && !f.is_static;
+    emit_function_body(ctx, f, has_this, newtype_inst, param_names);
+    ctx.indent -= 1;
+    ctx.line("}");
+    ctx.type_param_defaults = prev_td;
+    ctx.this_override = prev_this;
+    ctx.tail_target = prev_tail;
+}
+
+fn emit_function_body(
+    ctx: &mut JsCtx<'_>,
+    f: &FunctionHir,
+    has_this: bool,
+    newtype_inst: bool,
+    param_names: Vec<String>,
+) {
     if let Some(stmts) = &f.by_method {
         let rets: Vec<&VarDeclHir> = f.return_var.iter().collect();
         let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
@@ -714,7 +762,7 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
         }
         let is_tail = stmts_have_tail_self_call(ctx.cp, &ctx.ghost_locals, f.id, &ret_ids, stmts);
         if is_tail {
-            if has_this {
+            if has_this && !newtype_inst {
                 ctx.line("let _this = this;");
                 ctx.this_override = Some("_this".to_owned());
             }
@@ -741,7 +789,7 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
         }
     } else if let Some(body) = &f.body {
         if expr_has_tail_fn_call(body, f.id) {
-            if has_this {
+            if has_this && !newtype_inst {
                 ctx.line("let _this = this;");
                 ctx.this_override = Some("_this".to_owned());
             }
@@ -764,14 +812,13 @@ fn emit_function(ctx: &mut JsCtx<'_>, f: &FunctionHir, in_class: bool) {
         let def = js_default(ctx, &f.return_ty);
         ctx.line(&format!("return {def};"));
     }
-    ctx.indent -= 1;
-    ctx.line("}");
-    ctx.type_param_defaults = prev_td;
-    ctx.this_override = prev_this;
-    ctx.tail_target = prev_tail;
 }
 
 fn emit_method(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool) {
+    emit_method_ex(ctx, m, in_class, false);
+}
+
+fn emit_method_ex(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool, newtype_inst: bool) {
     ctx.locals.clear();
     let prev_td = std::mem::take(&mut ctx.type_param_defaults);
     let prev_this = ctx.this_override.take();
@@ -780,6 +827,10 @@ fn emit_method(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool) {
         collect_ghost_locals(&m.params, &m.returns, m.body.as_deref().unwrap_or(&[]));
     let mname = ctx.method_name(m.id);
     let mut params: Vec<String> = Vec::new();
+    if newtype_inst {
+        params.push("_this".to_owned());
+        ctx.this_override = Some("_this".to_owned());
+    }
     for tp in &m.type_params {
         if tp.is_auto_init {
             let td = format!("_td_{}", tp.id);
@@ -795,7 +846,11 @@ fn emit_method(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool) {
         .collect();
     params.extend(param_names.iter().cloned());
     let prefix = if in_class {
-        if m.is_static { "static " } else { "" }
+        if m.is_static || newtype_inst {
+            "static "
+        } else {
+            ""
+        }
     } else {
         "function "
     };
@@ -812,7 +867,7 @@ fn emit_method(ctx: &mut JsCtx<'_>, m: &MethodHir, in_class: bool) {
     let body = m.body.as_deref().unwrap_or(&[]);
     let is_tail = stmts_have_tail_self_call(ctx.cp, &ctx.ghost_locals, m.id, &ret_ids, body);
     if is_tail {
-        if has_this {
+        if has_this && !newtype_inst {
             ctx.line("let _this = this;");
             ctx.this_override = Some("_this".to_owned());
         }
@@ -912,6 +967,21 @@ fn emit_stmt_impl(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir
             }
         }
         TypedStmtKind::Assign { lhs, rhs } => {
+            if in_tail
+                && let Some(tt) = ctx.tail_target.clone()
+                && let Some((recv, fn_args)) =
+                    tail_fn_assign_call(ctx.cp, &ctx.ghost_locals, tt.id, &tt.ret_ids, lhs, rhs)
+            {
+                let f_hir = ctx.cp.functions.get(&tt.id).copied();
+                let mut new_vals = Vec::new();
+                for (idx, a) in fn_args.iter().enumerate() {
+                    if f_hir.is_none_or(|f| f.params.get(idx).is_none_or(|p| !p.is_ghost)) {
+                        new_vals.push(js_expr(ctx, a));
+                    }
+                }
+                emit_js_tail_continue(ctx, &tt, recv, &new_vals);
+                return;
+            }
             let pairs: Vec<(&TypedAssignLhs, &TypedAssignRhs)> = lhs
                 .iter()
                 .zip(rhs.iter())
@@ -986,15 +1056,14 @@ fn emit_stmt_impl(ctx: &mut JsCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir
                     })
                     .map(|(_, a)| js_expr(ctx, a)),
             );
-            let call = if let Some(recv) = receiver
-                && m_hir.is_some_and(|m| !m.is_static)
-            {
-                format!("{}.{mname}({})", js_expr(ctx, recv), cargs.join(", "))
-            } else if let Some(oid) = m_hir.and_then(|m| m.enclosing_datatype) {
-                format!("{}.{mname}({})", ctx.ty_name(oid), cargs.join(", "))
-            } else {
-                format!("{mname}({})", cargs.join(", "))
-            };
+            let call = js_member_call_expr(
+                ctx,
+                &mname,
+                m_hir.and_then(|m| m.enclosing_datatype),
+                m_hir.is_none_or(|m| m.is_static),
+                receiver.as_ref(),
+                &cargs,
+            );
             let total_ret_slots = m_hir.map_or(outs.len(), |m| {
                 m.returns.iter().filter(|r| !r.is_ghost).count()
             });
@@ -1720,26 +1789,7 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
                 && let Some(f) = f_hir
                 && arrow_depth(ctx.cp, &expr.ty) > arrow_depth(ctx.cp, &f.return_ty)
             {
-                let mut pnames = Vec::new();
-                for p in &f.params {
-                    if !p.is_ghost {
-                        pnames.push(format!("_p{}", pnames.len()));
-                    }
-                }
-                cargs.extend(pnames.iter().cloned());
-                let params_s = pnames.join(", ");
-                let args_s = cargs.join(", ");
-                return if let Some(recv) = receiver
-                    && !f.is_static
-                {
-                    let rs = js_expr(ctx, recv);
-                    format!("((_r) => ({params_s}) => _r.{fname}({args_s}))({rs})")
-                } else if let Some(oid) = f.enclosing_datatype {
-                    let tname = ctx.ty_name(oid);
-                    format!("(({params_s}) => {tname}.{fname}({args_s}))")
-                } else {
-                    format!("(({params_s}) => {fname}({args_s}))")
-                };
+                return js_fn_arrow_wrapper(ctx, f, &fname, receiver.as_deref(), &mut cargs);
             }
             cargs.extend(
                 args.iter()
@@ -1749,15 +1799,14 @@ fn js_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr) -> String {
                     })
                     .map(|(_, a)| js_expr(ctx, a)),
             );
-            if let Some(recv) = receiver
-                && f_hir.is_some_and(|f| !f.is_static)
-            {
-                format!("{}.{fname}({})", js_expr(ctx, recv), cargs.join(", "))
-            } else if let Some(oid) = f_hir.and_then(|f| f.enclosing_datatype) {
-                format!("{}.{fname}({})", ctx.ty_name(oid), cargs.join(", "))
-            } else {
-                format!("{fname}({})", cargs.join(", "))
-            }
+            js_member_call_expr(
+                ctx,
+                &fname,
+                f_hir.and_then(|f| f.enclosing_datatype),
+                f_hir.is_none_or(|f| f.is_static),
+                receiver.as_deref(),
+                &cargs,
+            )
         }
         TypedExprKind::Apply { callee, args } => {
             let cs = js_expr(ctx, callee);
@@ -2146,6 +2195,100 @@ fn emit_js_tail_continue(
         ctx.line(&format!("{p} = {t};"));
     }
     ctx.line("continue;");
+}
+
+fn js_recv_expr(ctx: &mut JsCtx<'_>, recv: &TypedExpr) -> String {
+    let rs = js_expr(ctx, recv);
+    if is_codatatype_ty(ctx.cp, &recv.ty) {
+        format!("_dafny.force({rs})")
+    } else {
+        rs
+    }
+}
+
+fn js_member_call_expr(
+    ctx: &mut JsCtx<'_>,
+    member_name: &str,
+    enclosing: Option<DefId>,
+    is_static: bool,
+    receiver: Option<&TypedExpr>,
+    cargs: &[String],
+) -> String {
+    let args_s = cargs.join(", ");
+    if let Some(oid) = enclosing
+        && !is_static
+        && ctx.cp.newtypes.contains_key(&oid)
+    {
+        let recv_s = if let Some(r) = receiver {
+            js_recv_expr(ctx, r)
+        } else {
+            ctx.this_override.as_deref().unwrap_or("this").to_owned()
+        };
+        let all_args = if args_s.is_empty() {
+            recv_s
+        } else {
+            format!("{recv_s}, {args_s}")
+        };
+        return format!("{}.{member_name}({all_args})", ctx.ty_name(oid));
+    }
+    if !is_static && let Some(recv) = receiver {
+        format!("({}).{member_name}({args_s})", js_recv_expr(ctx, recv))
+    } else if !is_static && enclosing.is_some() {
+        let this_s = ctx.this_override.as_deref().unwrap_or("this");
+        format!("{this_s}.{member_name}({args_s})")
+    } else if let Some(oid) = enclosing {
+        format!("{}.{member_name}({args_s})", ctx.ty_name(oid))
+    } else {
+        format!("{member_name}({args_s})")
+    }
+}
+
+fn js_fn_arrow_wrapper(
+    ctx: &mut JsCtx<'_>,
+    f: &FunctionHir,
+    fname: &str,
+    receiver: Option<&TypedExpr>,
+    cargs: &mut Vec<String>,
+) -> String {
+    let mut pnames = Vec::new();
+    for p in &f.params {
+        if !p.is_ghost {
+            pnames.push(format!("_p{}", pnames.len()));
+        }
+    }
+    cargs.extend(pnames.iter().cloned());
+    let params_s = pnames.join(", ");
+    let args_s = cargs.join(", ");
+    if let Some(oid) = f.enclosing_datatype
+        && !f.is_static
+        && ctx.cp.newtypes.contains_key(&oid)
+    {
+        let rs = if let Some(r) = receiver {
+            js_recv_expr(ctx, r)
+        } else {
+            ctx.this_override.as_deref().unwrap_or("this").to_owned()
+        };
+        let nname = ctx.ty_name(oid);
+        let all_args = if args_s.is_empty() {
+            "_r".to_owned()
+        } else {
+            format!("_r, {args_s}")
+        };
+        return format!("((_r) => ({params_s}) => {nname}.{fname}({all_args}))({rs})");
+    }
+    if !f.is_static && (receiver.is_some() || f.enclosing_datatype.is_some()) {
+        let rs = if let Some(r) = receiver {
+            js_recv_expr(ctx, r)
+        } else {
+            ctx.this_override.as_deref().unwrap_or("this").to_owned()
+        };
+        format!("((_r) => ({params_s}) => _r.{fname}({args_s}))({rs})")
+    } else if let Some(oid) = f.enclosing_datatype {
+        let tname = ctx.ty_name(oid);
+        format!("(({params_s}) => {tname}.{fname}({args_s}))")
+    } else {
+        format!("(({params_s}) => {fname}({args_s}))")
+    }
 }
 
 fn emit_js_tail_fn_expr(ctx: &mut JsCtx<'_>, expr: &TypedExpr, tt: &TailTarget) {
