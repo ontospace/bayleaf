@@ -184,7 +184,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             .get(id)
             .cloned()
             .unwrap_or_else(|| BoogieExpr::var(format!("v_{}_{name}", id.0))),
-        TypedExprKind::ConstRef(id, name) => {
+        TypedExprKind::ConstRef(id, name, _) => {
             let (bname, c_ty) = ctx
                 .prog
                 .program
@@ -6259,7 +6259,7 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
                 out,
             );
         }
-        TypedExprKind::ConstRef(id, _) => {
+        TypedExprKind::ConstRef(id, _, _) => {
             let generic_const = ctx
                 .prog
                 .program

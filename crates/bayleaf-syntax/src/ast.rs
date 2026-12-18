@@ -504,6 +504,7 @@ pub enum Stmt {
     },
     Continue {
         label: Option<Ident>,
+        count: usize,
         span: Span,
     },
     Label {

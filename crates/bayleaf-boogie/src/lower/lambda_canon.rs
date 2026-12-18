@@ -634,7 +634,7 @@ impl CanonEncoder<'_> {
                     let _ = write!(self.buf, "L{}", id.0);
                 }
             }
-            TypedExprKind::ConstRef(id, _) => {
+            TypedExprKind::ConstRef(id, _, _) => {
                 let _ = write!(self.buf, "G{}", id.0);
             }
             TypedExprKind::This => self.buf.push_str("this"),

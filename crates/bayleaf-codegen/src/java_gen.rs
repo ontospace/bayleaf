@@ -812,7 +812,7 @@ fn java_expr(ctx: &mut JavaCtx<'_>, expr: &TypedExpr) -> String {
         TypedExprKind::CharLit(s, _) => format!("'{}'", escape_char_lit(s, false)),
         TypedExprKind::StringLit(s, _) => format!("\"{}\"", escape_string_lit(s, false)),
         TypedExprKind::Local(id, name) => ctx.lookup_local(*id, name),
-        TypedExprKind::ConstRef(id, _) => ctx.const_name(*id),
+        TypedExprKind::ConstRef(id, _, _) => ctx.const_name(*id),
         TypedExprKind::This => "this".to_owned(),
         TypedExprKind::Null => "null".to_owned(),
         TypedExprKind::SeqDisplay(elems) => {

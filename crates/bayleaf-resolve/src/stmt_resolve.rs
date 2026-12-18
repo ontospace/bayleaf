@@ -3786,9 +3786,10 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             },
             span: *span,
         },
-        Stmt::Continue { label, span } => TypedStmt {
+        Stmt::Continue { label, count, span } => TypedStmt {
             kind: TypedStmtKind::Continue {
                 label: label.as_ref().map(|i| i.name.clone()),
+                count: *count,
             },
             span: *span,
         },

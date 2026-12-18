@@ -506,6 +506,7 @@ fn register_datatype(
             });
         }
         ctor_hirs.push(DatatypeCtorHir {
+            is_ghost: c.is_ghost,
             name: c.name.name.clone(),
             params: fields,
             span: c.span,
@@ -4070,6 +4071,7 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
                 });
             }
             resolved_ctors.push(DatatypeCtorHir {
+                is_ghost: c.is_ghost,
                 name: c.name.name.clone(),
                 params: fields,
                 span: c.span,
@@ -6538,13 +6540,14 @@ fn collect_func_calls(expr: &TypedExpr, out: &mut HashSet<DefId>) {
                 collect_func_calls(i, out);
             }
         }
+        TypedExprKind::ConstRef(_, _, Some(r)) => collect_func_calls(r, out),
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _)
+        | TypedExprKind::ConstRef(_, _, None)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Error

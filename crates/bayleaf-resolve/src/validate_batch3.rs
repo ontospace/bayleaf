@@ -655,7 +655,10 @@ fn pre_finalize_check_expr(
                 }
             }
         }
-        TypedExprKind::ConstRef(_, _) => {
+        TypedExprKind::ConstRef(_, _, r) => {
+            if let Some(rec) = r {
+                pre_finalize_check_expr(unifier, rec, param_proxies, diags);
+            }
             if matches!(
                 unifier.resolve(&expr.ty),
                 Ty::Proxy(id) if !unifier.is_numeric_proxy(id) && !param_proxies.contains(&id)

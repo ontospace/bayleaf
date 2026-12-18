@@ -535,7 +535,12 @@ fn constraint_expr_uses_ghost(
     expr: &TypedExpr,
 ) -> bool {
     match &expr.kind {
-        TypedExprKind::ConstRef(cid, _) => ghost_consts.contains(cid),
+        TypedExprKind::ConstRef(cid, _, r) => {
+            ghost_consts.contains(cid)
+                || r.as_ref().is_some_and(|rec| {
+                    constraint_expr_uses_ghost(ghost_consts, fn_is_ghost, ghost_ctors, rec)
+                })
+        }
         TypedExprKind::FunctionCall {
             func,
             receiver,
@@ -969,7 +974,12 @@ fn collect_ty_def_ids(ty: &Ty, out: &mut Vec<DefId>) {
 #[allow(clippy::too_many_lines)]
 fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
     match &expr.kind {
-        TypedExprKind::ConstRef(id, _) => out.push(*id),
+        TypedExprKind::ConstRef(id, _, r) => {
+            out.push(*id);
+            if let Some(rec) = r {
+                collect_expr_decl_refs(rec, out);
+            }
+        }
         TypedExprKind::FunctionCall {
             func,
             receiver,
@@ -2036,7 +2046,10 @@ fn check_expr_sem(
                 ));
             }
         }
-        TypedExprKind::ConstRef(cid, name) => {
+        TypedExprKind::ConstRef(cid, name, r) => {
+            if let Some(rec) = r {
+                check_expr_sem(ctx, meta, sc, ghosts, rec, diags);
+            }
             if !sc.in_ghost && meta.ghost_consts.contains(cid) {
                 diags.push((
                     expr.span,
@@ -3494,7 +3507,11 @@ fn expr_references_ghost(
 ) -> bool {
     match &expr.kind {
         TypedExprKind::Local(id, _) => ghosts.contains(id),
-        TypedExprKind::ConstRef(cid, _) => meta.ghost_consts.contains(cid),
+        TypedExprKind::ConstRef(cid, _, r) => {
+            meta.ghost_consts.contains(cid)
+                || r.as_ref()
+                    .is_some_and(|rec| expr_references_ghost(ctx, meta, ghosts, rec))
+        }
         TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
         | TypedExprKind::Allocated(_)

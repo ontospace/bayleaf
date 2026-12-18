@@ -527,13 +527,14 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
                 finalize_expr_types(unifier, i);
             }
         }
+        TypedExprKind::ConstRef(_, _, Some(r)) => finalize_expr_types(unifier, r),
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _)
+        | TypedExprKind::ConstRef(_, _, None)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Error

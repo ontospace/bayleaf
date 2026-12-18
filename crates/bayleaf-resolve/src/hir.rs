@@ -111,6 +111,7 @@ pub struct DatatypeFieldHir {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatatypeCtorHir {
+    pub is_ghost: bool,
     pub name: String,
     pub params: Vec<DatatypeFieldHir>,
     pub span: Span,
@@ -302,7 +303,7 @@ pub enum TypedExprKind {
     CharLit(String, Option<u16>),
     StringLit(String, Option<Vec<u16>>),
     Local(LocalId, String),
-    ConstRef(DefId, String),
+    ConstRef(DefId, String, Option<Box<TypedExpr>>),
     This,
     Null,
     Tuple(Vec<TypedExpr>),
@@ -675,6 +676,7 @@ pub enum TypedStmtKind {
     },
     Continue {
         label: Option<String>,
+        count: usize,
     },
     Label {
         label: String,

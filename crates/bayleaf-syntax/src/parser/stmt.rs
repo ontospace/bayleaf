@@ -156,6 +156,7 @@ impl Parser<'_> {
                     let _ = self.eat(&TokenKind::Semi);
                     Stmt::Continue {
                         label,
+                        count: count + 1,
                         span: start.merge(self.current().span),
                     }
                 } else {
@@ -182,6 +183,7 @@ impl Parser<'_> {
                 let end = self.expect(&TokenKind::Semi, "';' expected after continue");
                 Stmt::Continue {
                     label,
+                    count: 1,
                     span: start.merge(end),
                 }
             }

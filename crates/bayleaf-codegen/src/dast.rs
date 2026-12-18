@@ -7,7 +7,7 @@ use bayleaf_resolve::hir::{
     VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::BinOp;
+use bayleaf_syntax::{BinOp, QuantKind};
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -425,4 +425,678 @@ pub fn extract_such_that_domain(
         }
     }
     None
+}
+
+#[must_use]
+pub fn is_erasable_wrapper_dt(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
+    if dt.is_codatatype || !dt.extends.is_empty() {
+        return false;
+    }
+    let has_compiled_const = cp
+        .program
+        .consts
+        .iter()
+        .any(|c| !c.is_ghost && !c.is_static && c.enclosing_type == Some(dt.id));
+    if has_compiled_const {
+        return false;
+    }
+    let compiled_ctors: Vec<_> = dt.ctors.iter().filter(|c| !c.is_ghost).collect();
+    if compiled_ctors.len() != 1 {
+        return false;
+    }
+    let non_ghost_params: Vec<_> = compiled_ctors[0]
+        .params
+        .iter()
+        .filter(|p| !p.is_ghost)
+        .collect();
+    non_ghost_params.len() == 1 && !ty_mentions_dt_id(cp, &non_ghost_params[0].ty, dt.id)
+}
+
+#[must_use]
+pub fn is_instance_ref_const<'a>(cp: &CompiledProgram<'a>, id: DefId) -> Option<&'a ConstHir> {
+    let c = cp.consts.get(&id).copied()?;
+    if !c.is_static
+        && c.enclosing_type
+            .is_some_and(|eid| cp.classes.contains_key(&eid) || cp.traits.contains_key(&eid))
+    {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub fn should_emit_top_const(cp: &CompiledProgram<'_>, c: &ConstHir) -> bool {
+    fn uses_this(e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::This => true,
+            TypedExprKind::Unary { expr: inner, .. }
+            | TypedExprKind::Cardinality(inner)
+            | TypedExprKind::TupleIndex {
+                receiver: inner, ..
+            }
+            | TypedExprKind::DatatypeDiscriminator {
+                receiver: inner, ..
+            }
+            | TypedExprKind::DatatypeDestructor {
+                receiver: inner, ..
+            }
+            | TypedExprKind::MultiSetFrom(inner)
+            | TypedExprKind::MapMember {
+                receiver: inner, ..
+            }
+            | TypedExprKind::RealFloor(inner)
+            | TypedExprKind::FieldRead {
+                receiver: inner, ..
+            }
+            | TypedExprKind::ArrayLength {
+                receiver: inner, ..
+            }
+            | TypedExprKind::Cast { expr: inner, .. }
+            | TypedExprKind::IsType { expr: inner, .. } => uses_this(inner),
+            TypedExprKind::Binary { left, right, .. } => uses_this(left) || uses_this(right),
+            TypedExprKind::Tuple(xs)
+            | TypedExprKind::SeqDisplay(xs)
+            | TypedExprKind::SetDisplay { elems: xs, .. }
+            | TypedExprKind::MultiSetDisplay(xs)
+            | TypedExprKind::DatatypeCtor { args: xs, .. } => xs.iter().any(uses_this),
+            TypedExprKind::ConstRef(_, _, Some(r)) => uses_this(r),
+            TypedExprKind::FunctionCall { receiver, args, .. } => {
+                receiver.as_deref().is_some_and(uses_this) || args.iter().any(uses_this)
+            }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => uses_this(cond) || uses_this(then_branch) || uses_this(else_branch),
+            _ => false,
+        }
+    }
+    if c.is_ghost || c.is_included {
+        return false;
+    }
+    c.enclosing_type.is_none()
+        || c.is_static
+        || (c
+            .enclosing_type
+            .is_some_and(|eid| cp.datatypes.contains_key(&eid))
+            && !c.init.as_ref().is_some_and(uses_this))
+}
+
+#[must_use]
+pub fn is_compiled_noop<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    ghost_locals: &HashSet<LocalId, S>,
+    stmt: &TypedStmt,
+) -> bool {
+    if is_ghost_stmt(stmt) {
+        return true;
+    }
+    match &stmt.kind {
+        TypedStmtKind::Block(stmts) => stmts.iter().all(|s| is_compiled_noop(cp, ghost_locals, s)),
+        TypedStmtKind::Assign { lhs, .. } => lhs.iter().all(|l| is_ghost_lhs(cp, ghost_locals, l)),
+        TypedStmtKind::MethodCall { method, .. } => {
+            cp.methods.get(method).is_some_and(|m| m.is_ghost)
+        }
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch
+                .iter()
+                .all(|s| is_compiled_noop(cp, ghost_locals, s))
+                && else_branch
+                    .as_deref()
+                    .is_none_or(|e| is_compiled_noop(cp, ghost_locals, e))
+        }
+        TypedStmtKind::While { body, .. } => body
+            .as_deref()
+            .is_none_or(|b| b.iter().all(|s| is_compiled_noop(cp, ghost_locals, s))),
+        TypedStmtKind::Label { stmt: inner, .. } => is_compiled_noop(cp, ghost_locals, inner),
+        _ => false,
+    }
+}
+
+#[must_use]
+pub fn tail_call_rewrite_args<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    ghost_locals: &HashSet<LocalId, S>,
+    self_id: DefId,
+    ret_ids: &[LocalId],
+    outs: &[TypedAssignLhs],
+    called_method: DefId,
+    tail: &[TypedStmt],
+) -> bool {
+    if called_method != self_id || !tail.iter().all(|s| is_compiled_noop(cp, ghost_locals, s)) {
+        return false;
+    }
+    let non_ghost_outs: Vec<LocalId> = outs
+        .iter()
+        .filter(|l| !is_ghost_lhs(cp, ghost_locals, l))
+        .filter_map(|l| match l {
+            TypedAssignLhs::Local(id, ..) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    non_ghost_outs == ret_ids
+}
+
+#[must_use]
+pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
+    expr: &TypedExpr,
+    ids: &HashSet<LocalId, S>,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    match &expr.kind {
+        TypedExprKind::Local(id, _) => ids.contains(id),
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cardinality(inner)
+        | TypedExprKind::TupleIndex {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDiscriminator {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDestructor {
+            receiver: inner, ..
+        }
+        | TypedExprKind::MultiSetFrom(inner)
+        | TypedExprKind::MapMember {
+            receiver: inner, ..
+        }
+        | TypedExprKind::RealFloor(inner)
+        | TypedExprKind::FieldRead {
+            receiver: inner, ..
+        }
+        | TypedExprKind::ArrayLength {
+            receiver: inner, ..
+        }
+        | TypedExprKind::Cast { expr: inner, .. }
+        | TypedExprKind::IsType { expr: inner, .. }
+        | TypedExprKind::Old { expr: inner, .. }
+        | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_mentions_any_local(inner, ids),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => expr_mentions_any_local(left, ids) || expr_mentions_any_local(right, ids),
+        TypedExprKind::ChainedRel { first, ops } => {
+            expr_mentions_any_local(first, ids)
+                || ops.iter().any(|(_, r)| expr_mentions_any_local(r, ids))
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::Unchanged { exprs: xs, .. }
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+            xs.iter().any(|x| expr_mentions_any_local(x, ids))
+        }
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_mentions_any_local(k, ids) || expr_mentions_any_local(v, ids)),
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            receiver
+                .as_deref()
+                .is_some_and(|r| expr_mentions_any_local(r, ids))
+                || args.iter().any(|a| expr_mentions_any_local(a, ids))
+        }
+        TypedExprKind::Apply { callee, args } => {
+            expr_mentions_any_local(callee, ids)
+                || args.iter().any(|a| expr_mentions_any_local(a, ids))
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            expr_mentions_any_local(receiver, ids)
+                || indices.iter().any(|i| expr_mentions_any_local(i, ids))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mentions_any_local(cond, ids)
+                || expr_mentions_any_local(then_branch, ids)
+                || expr_mentions_any_local(else_branch, ids)
+        }
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
+            let shadowed: HashSet<LocalId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !vars.iter().any(|v| v.id == *id))
+                .collect();
+            rhs.iter().any(|r| expr_mentions_any_local(r, ids))
+                || expr_mentions_any_local(body, &shadowed)
+        }
+        _ => false,
+    }
+}
+
+pub enum BinderDomain<'a> {
+    Collection(&'a TypedExpr),
+    IntRange {
+        lo: &'a TypedExpr,
+        lo_inc: bool,
+        hi: &'a TypedExpr,
+        hi_inc: bool,
+    },
+    Bool,
+    NullaryDatatype(DefId),
+}
+
+pub fn collect_conjuncts<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
+    if let TypedExprKind::Binary {
+        op: BinOp::And,
+        left,
+        right,
+    } = &expr.kind
+    {
+        collect_conjuncts(left, out);
+        collect_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+#[must_use]
+pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
+    conjuncts: &[&'a TypedExpr],
+    var_id: LocalId,
+    var_ty: &Ty,
+    unbound: &HashSet<LocalId, S>,
+    cp: &CompiledProgram<'_>,
+) -> Option<(BinderDomain<'a>, Vec<&'a TypedExpr>)> {
+    fn collect_atoms<'a>(e: &'a TypedExpr, out: &mut Vec<(BinOp, &'a TypedExpr, &'a TypedExpr)>) {
+        match &e.kind {
+            TypedExprKind::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => {
+                collect_atoms(left, out);
+                collect_atoms(right, out);
+            }
+            TypedExprKind::Binary { op, left, right } => out.push((*op, left, right)),
+            TypedExprKind::ChainedRel { first, ops } => {
+                let mut prev = first.as_ref();
+                for (op, rhs) in ops {
+                    out.push((*op, prev, rhs));
+                    prev = rhs;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut atoms = Vec::new();
+    for c in conjuncts {
+        collect_atoms(c, &mut atoms);
+    }
+    for (op, lhs, rhs) in &atoms {
+        if *op == BinOp::In
+            && matches!(lhs.kind, TypedExprKind::Local(id, _) if id == var_id)
+            && !expr_mentions_any_local(rhs, unbound)
+        {
+            let rem = conjuncts
+                .iter()
+                .copied()
+                .filter(|c| match &c.kind {
+                    TypedExprKind::Binary {
+                        op: BinOp::In,
+                        left,
+                        ..
+                    } => !matches!(left.kind, TypedExprKind::Local(id, _) if id == var_id),
+                    _ => true,
+                })
+                .collect();
+            return Some((BinderDomain::Collection(rhs), rem));
+        }
+    }
+
+    let unwrapped = cp.unwrap_ty(var_ty);
+    if matches!(unwrapped, Ty::Bool) {
+        return Some((BinderDomain::Bool, conjuncts.to_vec()));
+    }
+    if let Ty::Datatype { id, .. } = unwrapped
+        && let Some(dt) = cp.datatypes.get(id)
+        && !dt.is_codatatype
+        && !dt.ctors.is_empty()
+        && dt
+            .ctors
+            .iter()
+            .all(|c| !c.is_ghost && c.params.iter().all(|p| p.is_ghost))
+    {
+        return Some((BinderDomain::NullaryDatatype(*id), conjuncts.to_vec()));
+    }
+    if matches!(unwrapped, Ty::Int | Ty::Nat | Ty::Ordinal | Ty::BitVec(_)) {
+        let mut edges: Vec<(&'a TypedExpr, bool, &'a TypedExpr)> = Vec::new();
+        for (op, l, r) in atoms {
+            match op {
+                BinOp::Lt => edges.push((l, true, r)),
+                BinOp::Le => edges.push((l, false, r)),
+                BinOp::Gt => edges.push((r, true, l)),
+                BinOp::Ge => edges.push((r, false, l)),
+                _ => {}
+            }
+        }
+        let lo = find_bound(&edges, var_id, unbound, true);
+        let hi = find_bound(&edges, var_id, unbound, false);
+        if let (Some((lo_e, lo_strict)), Some((hi_e, hi_strict))) = (lo, hi) {
+            return Some((
+                BinderDomain::IntRange {
+                    lo: lo_e,
+                    lo_inc: !lo_strict,
+                    hi: hi_e,
+                    hi_inc: !hi_strict,
+                },
+                conjuncts.to_vec(),
+            ));
+        }
+    }
+    None
+}
+
+fn find_bound<'a, S: std::hash::BuildHasher>(
+    edges: &[(&'a TypedExpr, bool, &'a TypedExpr)],
+    var_id: LocalId,
+    unbound: &HashSet<LocalId, S>,
+    find_lower: bool,
+) -> Option<(&'a TypedExpr, bool)> {
+    // Prefer a direct 1-hop bound, falling back to <= 4 hops across other locals.
+    for &(l, strict, r) in edges {
+        if find_lower {
+            if matches!(r.kind, TypedExprKind::Local(id, _) if id == var_id)
+                && !expr_mentions_any_local(l, unbound)
+            {
+                return Some((l, strict));
+            }
+        } else if matches!(l.kind, TypedExprKind::Local(id, _) if id == var_id)
+            && !expr_mentions_any_local(r, unbound)
+        {
+            return Some((r, strict));
+        }
+    }
+    let mut visited = HashSet::from([var_id]);
+    let mut frontier = vec![(var_id, false)];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for (cur_id, cur_strict) in frontier {
+            for &(l, strict, r) in edges {
+                if find_lower {
+                    if matches!(r.kind, TypedExprKind::Local(id, _) if id == cur_id) {
+                        if !expr_mentions_any_local(l, unbound) {
+                            return Some((l, cur_strict || strict));
+                        }
+                        if let TypedExprKind::Local(lid, _) = l.kind
+                            && visited.insert(lid)
+                        {
+                            next.push((lid, cur_strict || strict));
+                        }
+                    }
+                } else if matches!(l.kind, TypedExprKind::Local(id, _) if id == cur_id) {
+                    if !expr_mentions_any_local(r, unbound) {
+                        return Some((r, cur_strict || strict));
+                    }
+                    if let TypedExprKind::Local(rid, _) = r.kind
+                        && visited.insert(rid)
+                    {
+                        next.push((rid, cur_strict || strict));
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    None
+}
+
+#[must_use]
+pub fn expr_has_tail_fn_call(expr: &TypedExpr, self_id: DefId) -> bool {
+    match &expr.kind {
+        TypedExprKind::FunctionCall { func, .. } => *func == self_id,
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_has_tail_fn_call(then_branch, self_id)
+                || expr_has_tail_fn_call(else_branch, self_id)
+        }
+        TypedExprKind::Match { cases, .. } => cases
+            .iter()
+            .any(|c| expr_has_tail_fn_call(&c.body, self_id)),
+        TypedExprKind::Let { body, .. } => expr_has_tail_fn_call(body, self_id),
+        _ => false,
+    }
+}
+
+#[must_use]
+pub fn stmts_have_tail_self_call<S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    ghost_locals: &HashSet<LocalId, S>,
+    self_id: DefId,
+    ret_ids: &[LocalId],
+    stmts: &[TypedStmt],
+) -> bool {
+    let Some(last_idx) = stmts
+        .iter()
+        .rposition(|s| !is_compiled_noop(cp, ghost_locals, s))
+    else {
+        return false;
+    };
+    let tail = &stmts[last_idx + 1..];
+    match &stmts[last_idx].kind {
+        TypedStmtKind::MethodCall { method, outs, .. } => {
+            tail_call_rewrite_args(cp, ghost_locals, self_id, ret_ids, outs, *method, tail)
+        }
+        TypedStmtKind::Block(inner) => {
+            stmts_have_tail_self_call(cp, ghost_locals, self_id, ret_ids, inner)
+        }
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmts_have_tail_self_call(cp, ghost_locals, self_id, ret_ids, then_branch)
+                || else_branch.as_deref().is_some_and(|eb| {
+                    stmts_have_tail_self_call(
+                        cp,
+                        ghost_locals,
+                        self_id,
+                        ret_ids,
+                        std::slice::from_ref(eb),
+                    )
+                })
+        }
+        TypedStmtKind::IfCase { cases } => cases
+            .iter()
+            .any(|(_, b, _)| stmts_have_tail_self_call(cp, ghost_locals, self_id, ret_ids, b)),
+        TypedStmtKind::Match { cases, .. } => cases
+            .iter()
+            .any(|c| stmts_have_tail_self_call(cp, ghost_locals, self_id, ret_ids, &c.body)),
+        TypedStmtKind::Label { stmt: inner, .. } => stmts_have_tail_self_call(
+            cp,
+            ghost_locals,
+            self_id,
+            ret_ids,
+            std::slice::from_ref(inner.as_ref()),
+        ),
+        _ => false,
+    }
+}
+
+#[must_use]
+pub fn quantifier_domain_parts<'a>(
+    kind: QuantKind,
+    range: Option<&'a TypedExpr>,
+    body: &'a TypedExpr,
+) -> (Vec<&'a TypedExpr>, Option<&'a TypedExpr>) {
+    range.map_or_else(
+        || {
+            if kind == QuantKind::Forall
+                && let TypedExprKind::Binary {
+                    op: BinOp::Implies,
+                    left,
+                    right,
+                } = &body.kind
+            {
+                let mut c = Vec::new();
+                collect_conjuncts(left, &mut c);
+                (c, Some(right.as_ref()))
+            } else if kind == QuantKind::Exists {
+                let mut c = Vec::new();
+                collect_conjuncts(body, &mut c);
+                (c, None)
+            } else {
+                (Vec::new(), Some(body))
+            }
+        },
+        |r| {
+            let mut c = Vec::new();
+            collect_conjuncts(r, &mut c);
+            (c, Some(body))
+        },
+    )
+}
+
+fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
+    match &e.kind {
+        TypedExprKind::ConstRef(id, _, r) => {
+            out.push(*id);
+            if let Some(rec) = r {
+                collect_const_deps(rec, out);
+            }
+        }
+        TypedExprKind::Unary { expr: i, .. }
+        | TypedExprKind::Cardinality(i)
+        | TypedExprKind::TupleIndex { receiver: i, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: i, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: i, .. }
+        | TypedExprKind::MultiSetFrom(i)
+        | TypedExprKind::MapMember { receiver: i, .. }
+        | TypedExprKind::RealFloor(i)
+        | TypedExprKind::FieldRead { receiver: i, .. }
+        | TypedExprKind::ArrayLength { receiver: i, .. }
+        | TypedExprKind::Cast { expr: i, .. } => collect_const_deps(i, out),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
+            collect_const_deps(left, out);
+            collect_const_deps(right, out);
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            collect_const_deps(first, out);
+            for (_, r) in ops {
+                collect_const_deps(r, out);
+            }
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. } => {
+            for x in xs {
+                collect_const_deps(x, out);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                collect_const_deps(k, out);
+                collect_const_deps(v, out);
+            }
+        }
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            if let Some(r) = receiver {
+                collect_const_deps(r, out);
+            }
+            for a in args {
+                collect_const_deps(a, out);
+            }
+        }
+        TypedExprKind::Apply { callee, args } => {
+            collect_const_deps(callee, out);
+            for a in args {
+                collect_const_deps(a, out);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_const_deps(cond, out);
+            collect_const_deps(then_branch, out);
+            collect_const_deps(else_branch, out);
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            for r in rhs {
+                collect_const_deps(r, out);
+            }
+            collect_const_deps(body, out);
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            collect_const_deps(scrutinee, out);
+            for c in cases {
+                collect_const_deps(&c.body, out);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for d in dims {
+                collect_const_deps(d, out);
+            }
+            if let Some(i) = init {
+                collect_const_deps(i, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[must_use]
+pub fn order_top_consts<'a>(cp: &CompiledProgram<'a>) -> Vec<&'a ConstHir> {
+    fn visit<'a>(
+        c: &'a ConstHir,
+        by_id: &HashMap<DefId, &'a ConstHir>,
+        visited: &mut HashSet<DefId>,
+        ordered: &mut Vec<&'a ConstHir>,
+    ) {
+        if !visited.insert(c.id) {
+            return;
+        }
+        if let Some(init) = &c.init {
+            let mut deps = Vec::new();
+            collect_const_deps(init, &mut deps);
+            for d in deps {
+                if let Some(dep_c) = by_id.get(&d) {
+                    visit(dep_c, by_id, visited, ordered);
+                }
+            }
+        }
+        ordered.push(c);
+    }
+
+    let top_consts: Vec<&ConstHir> = cp
+        .program
+        .consts
+        .iter()
+        .filter(|c| should_emit_top_const(cp, c))
+        .collect();
+    let by_id: HashMap<DefId, &ConstHir> = top_consts.iter().map(|c| (c.id, *c)).collect();
+    let mut visited = HashSet::new();
+    let mut ordered = Vec::with_capacity(top_consts.len());
+    for c in top_consts {
+        visit(c, &by_id, &mut visited, &mut ordered);
+    }
+    ordered
 }

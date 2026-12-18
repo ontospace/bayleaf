@@ -440,7 +440,7 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _)
+        | TypedExprKind::ConstRef(..)
         | TypedExprKind::This
         | TypedExprKind::MemLoc { .. }
         | TypedExprKind::Null
@@ -1354,7 +1354,7 @@ fn calc_step_expr(
 fn same_calc_k(a: &TypedExpr, b: &TypedExpr) -> bool {
     match (&a.kind, &b.kind) {
         (TypedExprKind::Local(id1, _), TypedExprKind::Local(id2, _)) => id1 == id2,
-        (TypedExprKind::ConstRef(d1, _), TypedExprKind::ConstRef(d2, _)) => d1 == d2,
+        (TypedExprKind::ConstRef(d1, _, _), TypedExprKind::ConstRef(d2, _, _)) => d1 == d2,
         (TypedExprKind::IntLit(s1), TypedExprKind::IntLit(s2)) => s1 == s2,
         (TypedExprKind::Unary { op: o1, expr: e1 }, TypedExprKind::Unary { op: o2, expr: e2 }) => {
             o1 == o2 && same_calc_k(e1, e2)

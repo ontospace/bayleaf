@@ -985,12 +985,15 @@ fn validate_expr(
                 validate_expr(ctx, meta, bctx, i, diags);
             }
         }
+        TypedExprKind::ConstRef(_, _, Some(r)) => {
+            validate_expr(ctx, meta, bctx, r, diags);
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _)
+        | TypedExprKind::ConstRef(_, _, None)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Error

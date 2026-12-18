@@ -4959,7 +4959,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             out.push(BoogieCmd::Return);
         }
         TypedStmtKind::Break { label, .. } => out.push(BoogieCmd::Break(label.clone())),
-        TypedStmtKind::Continue { label } => out.push(BoogieCmd::Continue(label.clone())),
+        TypedStmtKind::Continue { label, .. } => out.push(BoogieCmd::Continue(label.clone())),
         TypedStmtKind::Label { label, stmt: inner } => {
             if pb.ctx.heap_methods.contains(&pb.method.id) {
                 let lh = pb.ctx.fresh_var("heap_lbl");

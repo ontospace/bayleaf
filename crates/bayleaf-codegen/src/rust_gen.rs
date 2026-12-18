@@ -11,9 +11,11 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::dast::{
-    CompiledProgram, collect_ghost_locals, compiled_tuple_indices, disambiguate_top,
-    escape_char_lit, escape_string_lit, extract_such_that_domain, func_is_compiled, is_ghost_lhs,
-    is_ghost_stmt, method_is_compiled, qual_type_name, sanitize_ident, ty_mentions_dt_id,
+    BinderDomain, CompiledProgram, collect_conjuncts, collect_ghost_locals, compiled_tuple_indices,
+    disambiguate_top, escape_char_lit, escape_string_lit, extract_binder_domain, func_is_compiled,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_ghost_stmt, is_instance_ref_const,
+    method_is_compiled, qual_type_name, quantifier_domain_parts, sanitize_ident,
+    should_emit_top_const, stmts_have_tail_self_call, tail_call_rewrite_args, ty_mentions_dt_id,
 };
 
 const RUST_RESERVED: &[&str] = &[
@@ -76,6 +78,13 @@ const RUST_RESERVED: &[&str] = &[
     "dafny_mod",
 ];
 
+#[derive(Clone)]
+struct RustTailTarget {
+    id: DefId,
+    ret_ids: Vec<LocalId>,
+    param_names: Vec<String>,
+}
+
 struct RustCtx<'a> {
     cp: &'a CompiledProgram<'a>,
     type_names: HashMap<DefId, String>,
@@ -84,7 +93,9 @@ struct RustCtx<'a> {
     const_names: HashMap<DefId, String>,
     locals: HashMap<LocalId, String>,
     ghost_locals: HashSet<LocalId>,
+    type_param_defaults: HashMap<u32, String>,
     in_scope_type_params: HashSet<String>,
+    tail_target: Option<RustTailTarget>,
     loop_labels: Vec<String>,
     pending_loop_label: Option<String>,
     loop_label_counter: usize,
@@ -140,7 +151,7 @@ impl<'a> RustCtx<'a> {
         let mut const_names = HashMap::new();
         for c in &cp.program.consts {
             let mut clean = unique_name(&c.name, c.id, RUST_RESERVED);
-            if !c.is_ghost && !c.is_included && c.enclosing_type.is_none() {
+            if should_emit_top_const(cp, c) {
                 clean = disambiguate_top(&mut used_top, clean, c.id);
             }
             const_names.insert(c.id, clean);
@@ -154,7 +165,9 @@ impl<'a> RustCtx<'a> {
             const_names,
             locals: HashMap::new(),
             ghost_locals: HashSet::new(),
+            type_param_defaults: HashMap::new(),
             in_scope_type_params: HashSet::new(),
+            tail_target: None,
             loop_labels: Vec::new(),
             pending_loop_label: None,
             loop_label_counter: 0,
@@ -232,6 +245,9 @@ use std::rc::Rc;
 
 trait DafnyPrint {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_dafny(f)
+    }
     fn dafny_is_char() -> bool where Self: Sized { false }
 }
 
@@ -248,13 +264,14 @@ impl DafnyPrint for usize {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
 }
 impl DafnyPrint for char {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
+    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "'{self}'") }
+    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
     fn dafny_is_char() -> bool { true }
 }
 impl<T: DafnyPrint> DafnyPrint for Vec<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if T::dafny_is_char() {
-            for item in self { item.fmt_dafny(f)?; }
+            for item in self { item.fmt_dafny_raw(f)?; }
             Ok(())
         } else {
             write!(f, "[")?;
@@ -296,7 +313,7 @@ impl<T: DafnyPrint> DafnyPrint for Box<T> {
 }
 impl<A: DafnyPrint> DafnyPrint for (A,) {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(")?; self.0.fmt_dafny(f)?; write!(f, ")")
+        self.0.fmt_dafny(f)
     }
 }
 macro_rules! impl_dafny_print_tuple {
@@ -514,7 +531,7 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
         emit_class(&mut ctx, cls);
     }
     for c in &cp.program.consts {
-        if !c.is_ghost && !c.is_included && c.enclosing_type.is_none() {
+        if should_emit_top_const(cp, c) {
             emit_const(&mut ctx, c);
         }
     }
@@ -630,6 +647,12 @@ fn emit_datatype(ctx: &mut RustCtx<'_>, dt: &DatatypeHir) {
         let raw_cname = escape_string_lit(&format!("{}.{}", dt.name, ctor.name), true);
         if non_ghost.is_empty() {
             ctx.line(&format!("Self::{cname} => write!(f, \"{raw_cname}\"),"));
+        } else if is_erasable_wrapper_dt(ctx.cp, dt) {
+            let pat = non_ghost.join(", ");
+            ctx.line(&format!(
+                "Self::{cname} {{ {pat} }} => {}.fmt_dafny(f),",
+                non_ghost[0]
+            ));
         } else {
             let pat = non_ghost.join(", ");
             ctx.line(&format!("Self::{cname} {{ {pat} }} => {{"));
@@ -849,6 +872,8 @@ fn emit_const(ctx: &mut RustCtx<'_>, c: &ConstHir) {
 
 fn emit_function(ctx: &mut RustCtx<'_>, f: &FunctionHir, in_impl: bool) {
     ctx.locals.clear();
+    let prev_td = std::mem::take(&mut ctx.type_param_defaults);
+    let prev_tail = ctx.tail_target.take();
     ctx.ghost_locals = f.by_method.as_deref().map_or_else(HashSet::new, |stmts| {
         let rets: Vec<VarDeclHir> = f.return_var.iter().cloned().collect();
         collect_ghost_locals(&f.params, &rets, stmts)
@@ -864,10 +889,21 @@ fn emit_function(ctx: &mut RustCtx<'_>, f: &FunctionHir, in_impl: bool) {
     if in_impl && !f.is_static {
         params.push("&self".to_owned());
     }
+    for tp in &f.type_params {
+        if tp.is_auto_init {
+            let td = format!("_td_{}", tp.id);
+            let tp_ty = sanitize_ident(&tp.name, RUST_RESERVED);
+            ctx.type_param_defaults
+                .insert(tp.id, format!("{td}.clone()"));
+            params.push(format!("{td}: {tp_ty}"));
+        }
+    }
+    let mut param_names = Vec::new();
     for p in &f.params {
         if !p.is_ghost {
             let pname = ctx.local_name(p);
             let pty = rust_ty(ctx, &p.ty);
+            param_names.push(pname.clone());
             params.push(format!("{pname}: {pty}"));
         }
     }
@@ -877,34 +913,85 @@ fn emit_function(ctx: &mut RustCtx<'_>, f: &FunctionHir, in_impl: bool) {
         params.join(", ")
     ));
     ctx.indent += 1;
+    emit_function_body(ctx, f, in_impl, &param_names, &ret_ty);
+    ctx.indent -= 1;
+    ctx.line("}");
+    ctx.out.push('\n');
+    ctx.in_scope_type_params = prev_tps;
+    ctx.type_param_defaults = prev_td;
+    ctx.tail_target = prev_tail;
+}
+
+fn emit_function_body(
+    ctx: &mut RustCtx<'_>,
+    f: &FunctionHir,
+    in_impl: bool,
+    param_names: &[String],
+    ret_ty: &str,
+) {
     if let Some(stmts) = &f.by_method {
+        let ret_ids: Vec<LocalId> = f.return_var.iter().map(|r| r.id).collect();
         if let Some(rv) = &f.return_var {
             let rname = ctx.local_name(rv);
             let def = rust_default(ctx, &rv.ty);
             ctx.line(&format!("let mut {rname}: {ret_ty} = {def};"));
         }
-        for stmt in stmts {
-            emit_stmt(ctx, stmt, f.return_var.as_ref());
+        let is_tail = (!in_impl || f.is_static)
+            && stmts_have_tail_self_call(ctx.cp, &ctx.ghost_locals, f.id, &ret_ids, stmts);
+        if is_tail {
+            for pn in param_names {
+                ctx.line(&format!("let mut {pn} = {pn};"));
+            }
+            ctx.tail_target = Some(RustTailTarget {
+                id: f.id,
+                ret_ids,
+                param_names: param_names.to_vec(),
+            });
+            ctx.line("loop {");
+            ctx.indent += 1;
         }
-        if let Some(rv) = &f.return_var {
+        let rets: Vec<&VarDeclHir> = f.return_var.iter().collect();
+        emit_method_stmt_seq(ctx, stmts, &rets, is_tail);
+        if is_tail {
+            if let Some(rv) = &f.return_var {
+                let rname = ctx.local_name(rv);
+                ctx.line(&format!("return {rname};"));
+            }
+            ctx.indent -= 1;
+            ctx.line("}");
+        } else if let Some(rv) = &f.return_var {
             let rname = ctx.local_name(rv);
             ctx.line(&rname);
         }
     } else if let Some(body) = &f.body {
-        let b = rust_expr(ctx, body);
-        ctx.line(&b);
+        if (!in_impl || f.is_static) && rust_expr_has_self_tail(body, f.id) {
+            for pn in param_names {
+                ctx.line(&format!("let mut {pn} = {pn};"));
+            }
+            let tail = RustTailTarget {
+                id: f.id,
+                ret_ids: Vec::new(),
+                param_names: param_names.to_vec(),
+            };
+            ctx.line("loop {");
+            ctx.indent += 1;
+            emit_rust_tail_fn_expr(ctx, body, &tail);
+            ctx.indent -= 1;
+            ctx.line("}");
+        } else {
+            let b = rust_expr(ctx, body);
+            ctx.line(&b);
+        }
     } else {
         let def = rust_default(ctx, &f.return_ty);
         ctx.line(&def);
     }
-    ctx.indent -= 1;
-    ctx.line("}");
-    ctx.out.push('\n');
-    ctx.in_scope_type_params = prev_tps;
 }
 
 fn emit_method(ctx: &mut RustCtx<'_>, m: &MethodHir, in_impl: bool) {
     ctx.locals.clear();
+    let prev_td = std::mem::take(&mut ctx.type_param_defaults);
+    let prev_tail = ctx.tail_target.take();
     ctx.ghost_locals =
         collect_ghost_locals(&m.params, &m.returns, m.body.as_deref().unwrap_or(&[]));
     let prev_tps = ctx.in_scope_type_params.clone();
@@ -918,14 +1005,26 @@ fn emit_method(ctx: &mut RustCtx<'_>, m: &MethodHir, in_impl: bool) {
     if in_impl && !m.is_static {
         params.push("&mut self".to_owned());
     }
+    for tp in &m.type_params {
+        if tp.is_auto_init {
+            let td = format!("_td_{}", tp.id);
+            let tp_ty = sanitize_ident(&tp.name, RUST_RESERVED);
+            ctx.type_param_defaults
+                .insert(tp.id, format!("{td}.clone()"));
+            params.push(format!("{td}: {tp_ty}"));
+        }
+    }
+    let mut param_names = Vec::new();
     for p in &m.params {
         if !p.is_ghost {
             let pname = ctx.local_name(p);
             let pty = rust_ty(ctx, &p.ty);
+            param_names.push(pname.clone());
             params.push(format!("{pname}: {pty}"));
         }
     }
     let non_ghost_rets: Vec<&VarDeclHir> = m.returns.iter().filter(|r| !r.is_ghost).collect();
+    let ret_ids: Vec<LocalId> = non_ghost_rets.iter().map(|r| r.id).collect();
     let ret_sig = if non_ghost_rets.is_empty() {
         String::new()
     } else if non_ghost_rets.len() == 1 {
@@ -945,12 +1044,35 @@ fn emit_method(ctx: &mut RustCtx<'_>, m: &MethodHir, in_impl: bool) {
         let rdef = rust_default(ctx, &r.ty);
         ctx.line(&format!("let mut {rname}: {rty} = {rdef};"));
     }
-    if let Some(body) = &m.body {
-        for stmt in body {
-            emit_method_stmt(ctx, stmt, &non_ghost_rets);
+    let body = m.body.as_deref().unwrap_or(&[]);
+    let is_tail = (!in_impl || m.is_static)
+        && stmts_have_tail_self_call(ctx.cp, &ctx.ghost_locals, m.id, &ret_ids, body);
+    if is_tail {
+        for pn in &param_names {
+            ctx.line(&format!("let mut {pn} = {pn};"));
         }
+        ctx.tail_target = Some(RustTailTarget {
+            id: m.id,
+            ret_ids,
+            param_names,
+        });
+        ctx.line("loop {");
+        ctx.indent += 1;
     }
-    if !non_ghost_rets.is_empty() {
+    emit_method_stmt_seq(ctx, body, &non_ghost_rets, is_tail);
+    if is_tail {
+        if non_ghost_rets.is_empty() {
+            ctx.line("return;");
+        } else if non_ghost_rets.len() == 1 {
+            let r = ctx.local_name(non_ghost_rets[0]);
+            ctx.line(&format!("return {r};"));
+        } else {
+            let names: Vec<String> = non_ghost_rets.iter().map(|r| ctx.local_name(r)).collect();
+            ctx.line(&format!("return ({});", names.join(", ")));
+        }
+        ctx.indent -= 1;
+        ctx.line("}");
+    } else if !non_ghost_rets.is_empty() {
         let names: Vec<String> = non_ghost_rets.iter().map(|r| ctx.local_name(r)).collect();
         if names.len() == 1 {
             ctx.line(&names[0]);
@@ -962,23 +1084,45 @@ fn emit_method(ctx: &mut RustCtx<'_>, m: &MethodHir, in_impl: bool) {
     ctx.line("}");
     ctx.out.push('\n');
     ctx.in_scope_type_params = prev_tps;
+    ctx.type_param_defaults = prev_td;
+    ctx.tail_target = prev_tail;
 }
 
-fn emit_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_var: Option<&VarDeclHir>) {
-    let rets: Vec<&VarDeclHir> = ret_var.into_iter().collect();
-    emit_method_stmt(ctx, stmt, &rets);
+fn emit_method_stmt_seq(
+    ctx: &mut RustCtx<'_>,
+    stmts: &[TypedStmt],
+    ret_vars: &[&VarDeclHir],
+    in_tail: bool,
+) {
+    let last_exec = if in_tail {
+        stmts
+            .iter()
+            .rposition(|s| !is_compiled_noop(ctx.cp, &ctx.ghost_locals, s))
+    } else {
+        None
+    };
+    for (idx, s) in stmts.iter().enumerate() {
+        emit_method_stmt_impl(ctx, s, ret_vars, last_exec == Some(idx));
+    }
+}
+
+fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
+    emit_method_stmt_impl(ctx, stmt, ret_vars, false);
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDeclHir]) {
-    if is_ghost_stmt(stmt) {
+fn emit_method_stmt_impl(
+    ctx: &mut RustCtx<'_>,
+    stmt: &TypedStmt,
+    ret_vars: &[&VarDeclHir],
+    in_tail: bool,
+) {
+    if is_ghost_stmt(stmt) || is_compiled_noop(ctx.cp, &ctx.ghost_locals, stmt) {
         return;
     }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
-            for s in stmts {
-                emit_method_stmt(ctx, s, ret_vars);
-            }
+            emit_method_stmt_seq(ctx, stmts, ret_vars, in_tail);
         }
         TypedStmtKind::VarDecl { vars, init } => emit_var_decl(ctx, vars, init.as_ref()),
         TypedStmtKind::Assign { lhs, rhs } => emit_assign(ctx, lhs, rhs),
@@ -989,7 +1133,34 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             args,
             outs,
             ..
-        } => emit_method_call(ctx, *method, type_args, receiver.as_ref(), args, outs),
+        } => {
+            if in_tail
+                && receiver
+                    .as_ref()
+                    .is_none_or(|r| matches!(r.kind, TypedExprKind::This))
+                && let Some(tt) = ctx.tail_target.clone()
+                && tail_call_rewrite_args(
+                    ctx.cp,
+                    &ctx.ghost_locals,
+                    tt.id,
+                    &tt.ret_ids,
+                    outs,
+                    *method,
+                    &[],
+                )
+            {
+                let m_hir = ctx.cp.methods.get(method).copied();
+                let mut new_vals = Vec::new();
+                for (idx, a) in args.iter().enumerate() {
+                    if m_hir.is_none_or(|m| m.params.get(idx).is_none_or(|p| !p.is_ghost)) {
+                        new_vals.push(rust_expr(ctx, a));
+                    }
+                }
+                emit_rust_tail_continue(ctx, &tt, &new_vals);
+                return;
+            }
+            emit_method_call(ctx, *method, type_args, receiver.as_ref(), args, outs);
+        }
         TypedStmtKind::ExprStmt(e) => {
             let es = rust_expr(ctx, e);
             ctx.line(&format!("let _ = {es};"));
@@ -1004,14 +1175,12 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 .map_or_else(|| "true".to_owned(), |c| rust_expr(ctx, c));
             ctx.line(&format!("if {cs} {{"));
             ctx.indent += 1;
-            for s in then_branch {
-                emit_method_stmt(ctx, s, ret_vars);
-            }
+            emit_method_stmt_seq(ctx, then_branch, ret_vars, in_tail);
             ctx.indent -= 1;
             if let Some(el) = else_branch {
                 ctx.line("} else {");
                 ctx.indent += 1;
-                emit_method_stmt(ctx, el, ret_vars);
+                emit_method_stmt_impl(ctx, el, ret_vars, in_tail);
                 ctx.indent -= 1;
             }
             ctx.line("}");
@@ -1022,9 +1191,7 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 let kw = if idx == 0 { "if" } else { "} else if" };
                 ctx.line(&format!("{kw} {gs} {{"));
                 ctx.indent += 1;
-                for s in body {
-                    emit_method_stmt(ctx, s, ret_vars);
-                }
+                emit_method_stmt_seq(ctx, body, ret_vars, in_tail);
                 ctx.indent -= 1;
             }
             if !cases.is_empty() {
@@ -1069,31 +1236,38 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             let ss = rust_expr(ctx, start);
             ctx.line(&format!("let mut {vname}: i128 = {ss};"));
             ctx.loop_labels.push(lbl.clone());
-            if let Some(end_e) = end {
+            let limit_var = end.as_ref().map(|end_e| {
                 let es = rust_expr(ctx, end_e);
-                let limit_var = format!("_for_end_{}", ctx.loop_label_counter);
+                let lv = format!("_for_end_{}", ctx.loop_label_counter);
                 ctx.loop_label_counter += 1;
-                ctx.line(&format!("let {limit_var}: i128 = {es};"));
-                if *dir == ForDir::To {
-                    ctx.line(&format!("'{lbl}: while {vname} < {limit_var} {{"));
-                } else {
-                    ctx.line(&format!("'{lbl}: while {vname} > {limit_var} {{"));
-                    ctx.line(&format!("    {vname} -= 1;"));
+                ctx.line(&format!("let {lv}: i128 = {es};"));
+                lv
+            });
+            if *dir == ForDir::To {
+                let first_var = format!("_for_first_{}", ctx.loop_label_counter);
+                ctx.loop_label_counter += 1;
+                ctx.line(&format!("let mut {first_var} = true;"));
+                ctx.line(&format!("'{lbl}: loop {{"));
+                ctx.indent += 1;
+                ctx.line(&format!(
+                    "if {first_var} {{ {first_var} = false; }} else {{ {vname} += 1; }}"
+                ));
+                if let Some(lv) = &limit_var {
+                    ctx.line(&format!("if !({vname} < {lv}) {{ break; }}"));
                 }
+            } else if let Some(lv) = &limit_var {
+                ctx.line(&format!("'{lbl}: while {vname} > {lv} {{"));
+                ctx.indent += 1;
+                ctx.line(&format!("{vname} -= 1;"));
             } else {
                 ctx.line(&format!("'{lbl}: loop {{"));
-                if *dir == ForDir::Downto {
-                    ctx.line(&format!("    {vname} -= 1;"));
-                }
+                ctx.indent += 1;
+                ctx.line(&format!("{vname} -= 1;"));
             }
-            ctx.indent += 1;
             if let Some(b) = body {
                 for s in b {
                     emit_method_stmt(ctx, s, ret_vars);
                 }
-            }
-            if *dir == ForDir::To {
-                ctx.line(&format!("{vname} += 1;"));
             }
             ctx.indent -= 1;
             ctx.line("}");
@@ -1129,9 +1303,7 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 for ex in extracts {
                     ctx.line(&ex);
                 }
-                for s in &c.body {
-                    emit_method_stmt(ctx, s, ret_vars);
-                }
+                emit_method_stmt_seq(ctx, &c.body, ret_vars, in_tail);
                 ctx.indent -= 1;
                 ctx.line("}");
             }
@@ -1178,12 +1350,15 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 ctx.line("break;");
             }
         }
-        TypedStmtKind::Continue { label } => {
+        TypedStmtKind::Continue { label, count } => {
             if let Some(l) = label {
                 ctx.line(&format!(
                     "continue 'L_{};",
                     sanitize_ident(l, RUST_RESERVED)
                 ));
+            } else if *count > 1 && ctx.loop_labels.len() >= *count {
+                let target = &ctx.loop_labels[ctx.loop_labels.len() - *count];
+                ctx.line(&format!("continue '{target};"));
             } else {
                 ctx.line("continue;");
             }
@@ -1195,12 +1370,12 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
             ) {
                 let prev = ctx.pending_loop_label.replace(lbl);
-                emit_method_stmt(ctx, stmt, ret_vars);
+                emit_method_stmt_impl(ctx, stmt, ret_vars, in_tail);
                 ctx.pending_loop_label = prev;
             } else {
                 ctx.line(&format!("'{lbl}: {{"));
                 ctx.indent += 1;
-                emit_method_stmt(ctx, stmt, ret_vars);
+                emit_method_stmt_impl(ctx, stmt, ret_vars, in_tail);
                 ctx.indent -= 1;
                 ctx.line("}");
             }
@@ -1212,12 +1387,16 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             }
         }
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {
-            if lhs.len() == 1
-                && !is_ghost_lhs(ctx.cp, &ctx.ghost_locals, &lhs[0])
-                && let TypedAssignLhs::Local(id, name, ty, _) = &lhs[0]
-            {
-                let lname = ctx.lookup_local(*id, name);
-                emit_rust_such_that(ctx, *id, &lname, ty, predicate);
+            let mut target_vars = Vec::new();
+            for l in lhs {
+                if !is_ghost_lhs(ctx.cp, &ctx.ghost_locals, l)
+                    && let TypedAssignLhs::Local(id, name, ty, _) = l
+                {
+                    target_vars.push((*id, ctx.lookup_local(*id, name), ty.clone()));
+                }
+            }
+            if !target_vars.is_empty() {
+                emit_rust_such_that_multi(ctx, &target_vars, predicate);
             }
         }
         TypedStmtKind::Assert { .. }
@@ -1257,15 +1436,16 @@ fn emit_var_decl(ctx: &mut RustCtx<'_>, vars: &[VarDeclHir], init: Option<&Typed
             }
         }
         Some(TypedVarInit::SuchThat { predicate, .. }) => {
+            let mut target_vars = Vec::new();
             for v in &exec_vars {
                 let vname = ctx.local_name(v);
                 let vty = rust_ty(ctx, &v.ty);
                 let def = rust_default(ctx, &v.ty);
                 ctx.line(&format!("let mut {vname}: {vty} = {def};"));
+                target_vars.push((v.id, vname, v.ty.clone()));
             }
-            if exec_vars.len() == 1 {
-                let vname = ctx.local_name(exec_vars[0]);
-                emit_rust_such_that(ctx, exec_vars[0].id, &vname, &exec_vars[0].ty, predicate);
+            if !target_vars.is_empty() {
+                emit_rust_such_that_multi(ctx, &target_vars, predicate);
             }
         }
         None => {
@@ -1357,12 +1537,17 @@ fn emit_method_call(
     if m_hir.is_some_and(|m| m.is_ghost) {
         return;
     }
-    let compiled_args: Vec<String> = args
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| m_hir.is_none_or(|m| m.params.get(*idx).is_none_or(|p| !p.is_ghost)))
-        .map(|(_, a)| rust_expr(ctx, a))
-        .collect();
+    let mut compiled_args = rust_tp_default_args(
+        ctx,
+        m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
+        type_args,
+    );
+    compiled_args.extend(
+        args.iter()
+            .enumerate()
+            .filter(|(idx, _)| m_hir.is_none_or(|m| m.params.get(*idx).is_none_or(|p| !p.is_ghost)))
+            .map(|(_, a)| rust_expr(ctx, a)),
+    );
     let targs = turbofish_suffix(ctx, m_hir.map_or(0, |m| m.type_params.len()), type_args);
 
     let call_expr = if let Some(recv) = receiver
@@ -1495,7 +1680,12 @@ fn rust_default(ctx: &mut RustCtx<'_>, ty: &Ty) -> String {
         Ty::Bool => "false".to_owned(),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => "0_i128".to_owned(),
         Ty::Real => "DafnyReal(0.0)".to_owned(),
-        Ty::Char => "'\\0'".to_owned(),
+        Ty::Char => "'D'.to_owned()".to_owned(),
+        Ty::TypeParam { id, .. } => ctx
+            .type_param_defaults
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "Default::default()".to_owned()),
         Ty::Seq(_) => "Vec::new()".to_owned(),
         Ty::Set(_) | Ty::ISet(_) => "BTreeSet::new()".to_owned(),
         Ty::MultiSet(_) => "DafnyMultiSet(BTreeMap::new())".to_owned(),
@@ -1629,7 +1819,17 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
             )
         }
         TypedExprKind::Local(id, name) => format!("{}.clone()", ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _) => format!("{}()", ctx.const_name(*id)),
+        TypedExprKind::ConstRef(id, _, receiver) => {
+            if let Some(c) = is_instance_ref_const(ctx.cp, *id) {
+                let fname = sanitize_ident(&c.name, RUST_RESERVED);
+                receiver.as_ref().map_or_else(
+                    || format!("self.{fname}.clone()"),
+                    |rec| format!("({}).borrow().{fname}.clone()", rust_expr(ctx, rec)),
+                )
+            } else {
+                format!("{}()", ctx.const_name(*id))
+            }
+        }
         TypedExprKind::This | TypedExprKind::Null => "DafnyRef::null()".to_owned(),
         TypedExprKind::Tuple(elems) => {
             let es: Vec<String> = if let Some(ids) = compiled_tuple_indices(ctx.cp, &expr.ty) {
@@ -1708,8 +1908,15 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
         }
         TypedExprKind::Unary { op, expr: inner } => {
             let s = rust_expr(ctx, inner);
+            let inner_ty = ctx.cp.unwrap_ty(&inner.ty);
             match op {
+                UnOp::Neg if matches!(inner_ty, Ty::BitVec(_)) => {
+                    rust_mask_bv(&format!("({s}).wrapping_neg()"), &expr.ty, ctx.cp)
+                }
                 UnOp::Neg => format!("-({s})"),
+                UnOp::BitNot if matches!(inner_ty, Ty::BitVec(_)) => {
+                    rust_mask_bv(&format!("!({s})"), &expr.ty, ctx.cp)
+                }
                 UnOp::Not | UnOp::BitNot => format!("!({s})"),
             }
         }
@@ -1725,14 +1932,22 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
         }
         TypedExprKind::Cast { expr: inner, to } => {
             let ins = rust_expr(ctx, inner);
-            match (ctx.cp.unwrap_ty(&inner.ty), ctx.cp.unwrap_ty(to)) {
+            let to_u = ctx.cp.unwrap_ty(to);
+            match (ctx.cp.unwrap_ty(&inner.ty), to_u) {
+                (Ty::Char, Ty::BitVec(_)) => {
+                    rust_mask_bv(&format!("({ins} as u32 as i128)"), to, ctx.cp)
+                }
                 (Ty::Char, Ty::Int | Ty::Nat) => format!("({ins} as u32 as i128)"),
-                (Ty::Int | Ty::Nat, Ty::Char) => {
+                (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::Char) => {
                     format!("char::from_u32(u32::try_from({ins}).unwrap_or(0)).unwrap_or('\\0')")
                 }
                 (Ty::Char, Ty::Real) => format!("DafnyReal((({ins}) as u32) as f64)"),
                 (_, Ty::Real) => format!("DafnyReal({ins} as f64)"),
+                (Ty::Real, Ty::BitVec(_)) => {
+                    rust_mask_bv(&format!("({ins}.0.floor() as i128)"), to, ctx.cp)
+                }
                 (Ty::Real, Ty::Int | Ty::Nat) => format!("({ins}.0.floor() as i128)"),
+                (_, Ty::BitVec(_)) => rust_mask_bv(&ins, to, ctx.cp),
                 _ => ins,
             }
         }
@@ -1837,14 +2052,19 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
             if f_hir.is_some_and(|f| !func_is_compiled(f)) {
                 return rust_default(ctx, &expr.ty);
             }
-            let cargs: Vec<String> = args
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| {
-                    f_hir.is_none_or(|f| f.params.get(*idx).is_none_or(|p| !p.is_ghost))
-                })
-                .map(|(_, a)| rust_expr(ctx, a))
-                .collect();
+            let mut cargs = rust_tp_default_args(
+                ctx,
+                f_hir.map_or(&[][..], |f| f.type_params.as_slice()),
+                type_args,
+            );
+            cargs.extend(
+                args.iter()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        f_hir.is_none_or(|f| f.params.get(*idx).is_none_or(|p| !p.is_ghost))
+                    })
+                    .map(|(_, a)| rust_expr(ctx, a)),
+            );
             let targs = turbofish_suffix(ctx, f_hir.map_or(0, |f| f.type_params.len()), type_args);
             if let Some(recv) = receiver
                 && f_hir.is_some_and(|f| !f.is_static)
@@ -1946,20 +2166,12 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
             )
         }
         TypedExprKind::Let {
-            vars, rhs, body, ..
-        } => {
-            let mut stmts = String::from("{ ");
-            for (v, r) in vars.iter().zip(rhs.iter()) {
-                if !v.is_ghost {
-                    let vn = ctx.local_name(v);
-                    let rs = rust_expr(ctx, r);
-                    let _ = write!(stmts, "let {vn} = {rs}; ");
-                }
-            }
-            let bs = rust_expr(ctx, body);
-            let _ = write!(stmts, "{bs} }}");
-            stmts
-        }
+            is_such_that,
+            vars,
+            rhs,
+            body,
+            ..
+        } => rust_let_expr(ctx, *is_such_that, vars, rhs, body),
         TypedExprKind::Match { scrutinee, cases } => {
             let sc = rust_expr(ctx, scrutinee);
             let mut arms = Vec::with_capacity(cases.len() + 1);
@@ -2078,10 +2290,21 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
             let b = rust_expr(ctx, body);
             format!("Rc::new(move |{}| {b})", ps.join(", "))
         }
-        TypedExprKind::SetComprehension { kind, .. } => match kind {
-            CompKind::Set | CompKind::Iset => "BTreeSet::new()".to_owned(),
-            CompKind::Map | CompKind::Imap => "BTreeMap::new()".to_owned(),
-        },
+        TypedExprKind::SetComprehension {
+            kind,
+            binders,
+            range,
+            term,
+            map_val,
+            ..
+        } => rust_comprehension(
+            ctx,
+            *kind,
+            binders,
+            range.as_deref(),
+            term.as_deref(),
+            map_val.as_deref(),
+        ),
         TypedExprKind::DatatypeUpdate {
             receiver,
             datatype,
@@ -2150,6 +2373,365 @@ fn rust_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr) -> String {
     }
 }
 
+fn rust_expr_has_self_tail(expr: &TypedExpr, self_id: DefId) -> bool {
+    match &expr.kind {
+        TypedExprKind::FunctionCall { func, receiver, .. } => {
+            *func == self_id
+                && receiver
+                    .as_ref()
+                    .is_none_or(|r| matches!(r.kind, TypedExprKind::This))
+        }
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            rust_expr_has_self_tail(then_branch, self_id)
+                || rust_expr_has_self_tail(else_branch, self_id)
+        }
+        TypedExprKind::Match { cases, .. } => cases
+            .iter()
+            .any(|c| rust_expr_has_self_tail(&c.body, self_id)),
+        TypedExprKind::Let {
+            is_such_that: false,
+            body,
+            ..
+        } => rust_expr_has_self_tail(body, self_id),
+        _ => false,
+    }
+}
+
+fn emit_rust_tail_continue(ctx: &mut RustCtx<'_>, tt: &RustTailTarget, new_arg_exprs: &[String]) {
+    let base = ctx.loop_label_counter;
+    ctx.loop_label_counter += new_arg_exprs.len();
+    let mut tmps = Vec::with_capacity(new_arg_exprs.len());
+    for (idx, val_s) in new_arg_exprs.iter().enumerate() {
+        let t = format!("_tr_{}", base + idx);
+        ctx.line(&format!("let {t} = {val_s};"));
+        tmps.push(t);
+    }
+    for (p, t) in tt.param_names.iter().zip(tmps.iter()) {
+        ctx.line(&format!("{p} = {t};"));
+    }
+    ctx.line("continue;");
+}
+
+fn emit_rust_tail_fn_expr(ctx: &mut RustCtx<'_>, expr: &TypedExpr, tt: &RustTailTarget) {
+    match &expr.kind {
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } if *func == tt.id
+            && receiver
+                .as_ref()
+                .is_none_or(|r| matches!(r.kind, TypedExprKind::This)) =>
+        {
+            let f_hir = ctx.cp.functions.get(func).copied();
+            let mut new_vals = Vec::new();
+            for (idx, a) in args.iter().enumerate() {
+                if f_hir.is_none_or(|f| f.params.get(idx).is_none_or(|p| !p.is_ghost)) {
+                    new_vals.push(rust_expr(ctx, a));
+                }
+            }
+            emit_rust_tail_continue(ctx, tt, &new_vals);
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let cs = rust_expr(ctx, cond);
+            ctx.line(&format!("if {cs} {{"));
+            ctx.indent += 1;
+            emit_rust_tail_fn_expr(ctx, then_branch, tt);
+            ctx.indent -= 1;
+            ctx.line("} else {");
+            ctx.indent += 1;
+            emit_rust_tail_fn_expr(ctx, else_branch, tt);
+            ctx.indent -= 1;
+            ctx.line("}");
+        }
+        TypedExprKind::Let {
+            is_such_that: false,
+            vars,
+            rhs,
+            body,
+            ..
+        } => {
+            for (v, r) in vars.iter().zip(rhs.iter()) {
+                if !v.is_ghost {
+                    let vn = ctx.local_name(v);
+                    let rs = rust_expr(ctx, r);
+                    ctx.line(&format!("let {vn} = {rs};"));
+                }
+            }
+            emit_rust_tail_fn_expr(ctx, body, tt);
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            let sc = rust_expr(ctx, scrutinee);
+            ctx.line(&format!("match ({sc}) {{"));
+            ctx.indent += 1;
+            let mut has_wildcard = false;
+            for c in cases {
+                if matches!(
+                    c.pattern,
+                    TypedPattern::Wildcard(_, _) | TypedPattern::Var(_)
+                ) {
+                    has_wildcard = true;
+                }
+                let mut boxed_vars = Vec::new();
+                let mut guards = Vec::new();
+                let mut extracts = Vec::new();
+                let pat =
+                    rust_pattern_arm(ctx, &c.pattern, &mut boxed_vars, &mut guards, &mut extracts);
+                let arm_guard = if guards.is_empty() {
+                    String::new()
+                } else {
+                    format!(" if {}", guards.join(" && "))
+                };
+                ctx.line(&format!("{pat}{arm_guard} => {{"));
+                ctx.indent += 1;
+                for bv in boxed_vars {
+                    ctx.line(&format!("let {bv} = *{bv};"));
+                }
+                for ex in extracts {
+                    ctx.line(&ex);
+                }
+                emit_rust_tail_fn_expr(ctx, &c.body, tt);
+                ctx.indent -= 1;
+                ctx.line("}");
+            }
+            if !has_wildcard {
+                ctx.line("_ => unreachable!(),");
+            }
+            ctx.indent -= 1;
+            ctx.line("}");
+        }
+        _ => {
+            let es = rust_expr(ctx, expr);
+            ctx.line(&format!("return {es};"));
+        }
+    }
+}
+
+fn emit_rust_domain_loops<'a>(
+    ctx: &mut RustCtx<'_>,
+    binders: &[(LocalId, String, Ty)],
+    init_conjuncts: Vec<&'a TypedExpr>,
+    assign_existing: bool,
+    inner_body: &mut dyn FnMut(&mut RustCtx<'_>, &[&'a TypedExpr]) -> String,
+) -> Option<String> {
+    let mut rem = init_conjuncts;
+    let mut opens: Vec<String> = Vec::new();
+    let mut closes: usize = 0;
+
+    for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
+        let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
+        let (dom, next_rem) = extract_binder_domain(&rem, *bid, bty, &unbound, ctx.cp)?;
+        rem = next_rem;
+        let cand_var = if assign_existing {
+            let c = format!("_cand_{}", ctx.loop_label_counter);
+            ctx.loop_label_counter += 1;
+            c
+        } else {
+            bname.clone()
+        };
+        match dom {
+            BinderDomain::Collection(coll) => {
+                let cs = rust_expr(ctx, coll);
+                match ctx.cp.unwrap_ty(&coll.ty) {
+                    Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) => {
+                        opens.push(format!("for {cand_var} in ({cs}) {{"));
+                        closes += 1;
+                    }
+                    Ty::MultiSet(_) => {
+                        let cnt = format!("_cnt_{}", ctx.loop_label_counter);
+                        ctx.loop_label_counter += 1;
+                        opens.push(format!(
+                            "for ({cand_var}, {cnt}) in ({cs}).0 {{ if {cnt} > 0 {{"
+                        ));
+                        closes += 2;
+                    }
+                    Ty::Map(_, _) | Ty::IMap(_, _) => {
+                        opens.push(format!("for ({cand_var}, _) in ({cs}) {{"));
+                        closes += 1;
+                    }
+                    _ => return None,
+                }
+            }
+            BinderDomain::IntRange {
+                lo,
+                lo_inc,
+                hi,
+                hi_inc,
+            } => {
+                let lo_s = rust_expr(ctx, lo);
+                let start_s = if lo_inc {
+                    lo_s
+                } else {
+                    format!("(({lo_s}) + 1)")
+                };
+                let hi_s = rust_expr(ctx, hi);
+                let hi_var = format!("_hi_{}", ctx.loop_label_counter);
+                let first_var = format!("_f_{}", ctx.loop_label_counter);
+                ctx.loop_label_counter += 1;
+                let cmp = if hi_inc { "<=" } else { "<" };
+                opens.push(format!(
+                    "let {hi_var}: i128 = {hi_s}; let mut {cand_var}: i128 = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += 1; }} if !({cand_var} {cmp} {hi_var}) {{ break; }}"
+                ));
+                closes += 1;
+            }
+            BinderDomain::Bool => {
+                opens.push(format!("for {cand_var} in [false, true] {{"));
+                closes += 1;
+            }
+            BinderDomain::NullaryDatatype(dt_id) => {
+                let dt_name = ctx.ty_name(dt_id);
+                let items: Vec<String> = ctx.cp.datatypes.get(&dt_id).map_or_default(|dt| {
+                    dt.ctors
+                        .iter()
+                        .filter(|c| !c.is_ghost)
+                        .map(|c| format!("{dt_name}::{}", sanitize_ident(&c.name, RUST_RESERVED)))
+                        .collect()
+                });
+                opens.push(format!("for {cand_var} in [{}] {{", items.join(", ")));
+                closes += 1;
+            }
+        }
+        if assign_existing {
+            opens.push(format!("{bname} = {cand_var};"));
+        }
+    }
+
+    let inner = inner_body(ctx, &rem);
+    let close_str = "} ".repeat(closes);
+    Some(format!("{} {inner} {close_str}", opens.join(" ")))
+}
+
+fn rust_let_expr(
+    ctx: &mut RustCtx<'_>,
+    is_such_that: bool,
+    vars: &[VarDeclHir],
+    rhs: &[TypedExpr],
+    body: &TypedExpr,
+) -> String {
+    if !is_such_that {
+        let mut stmts = String::from("{ ");
+        for (v, r) in vars.iter().zip(rhs.iter()) {
+            if !v.is_ghost {
+                let vn = ctx.local_name(v);
+                let rs = rust_expr(ctx, r);
+                let _ = write!(stmts, "let {vn} = {rs}; ");
+            }
+        }
+        let bs = rust_expr(ctx, body);
+        let _ = write!(stmts, "{bs} }}");
+        return stmts;
+    }
+    let exec_vars: Vec<(LocalId, String, Ty)> = vars
+        .iter()
+        .filter(|v| !v.is_ghost)
+        .map(|v| (v.id, ctx.local_name(v), v.ty.clone()))
+        .collect();
+    let mut decls = String::from("{ ");
+    for (_, name, ty) in &exec_vars {
+        let rty = rust_ty(ctx, ty);
+        let def = rust_default(ctx, ty);
+        let _ = write!(decls, "let mut {name}: {rty} = {def}; ");
+    }
+    if let Some(pred) = rhs.first()
+        && !exec_vars.is_empty()
+    {
+        let mut conjs = Vec::new();
+        collect_conjuncts(pred, &mut conjs);
+        let lbl = format!("_st_{}", ctx.loop_label_counter);
+        ctx.loop_label_counter += 1;
+        if let Some(loops) =
+            emit_rust_domain_loops(ctx, &exec_vars, conjs, true, &mut |ctx, rem| {
+                if rem.is_empty() {
+                    format!("break '{lbl};")
+                } else {
+                    let cond = rem
+                        .iter()
+                        .map(|e| format!("({})", rust_expr(ctx, e)))
+                        .collect::<Vec<_>>()
+                        .join(" && ");
+                    format!("if {cond} {{ break '{lbl}; }}")
+                }
+            })
+        {
+            let _ = write!(decls, "'{lbl}: {{ {loops} }} ");
+        }
+    }
+    let bs = rust_expr(ctx, body);
+    let _ = write!(decls, "{bs} }}");
+    decls
+}
+
+fn rust_comprehension(
+    ctx: &mut RustCtx<'_>,
+    kind: CompKind,
+    binders: &[VarDeclHir],
+    range: Option<&TypedExpr>,
+    term: Option<&TypedExpr>,
+    map_val: Option<&TypedExpr>,
+) -> String {
+    let exec_binders: Vec<(LocalId, String, Ty)> = binders
+        .iter()
+        .map(|b| (b.id, ctx.local_name(b), b.ty.clone()))
+        .collect();
+    let is_map = matches!(kind, CompKind::Map | CompKind::Imap);
+    let empty = if is_map {
+        "BTreeMap::new()"
+    } else {
+        "BTreeSet::new()"
+    };
+    if exec_binders.is_empty() {
+        return empty.to_owned();
+    }
+    let mut conjs = Vec::new();
+    if let Some(r) = range {
+        collect_conjuncts(r, &mut conjs);
+    }
+    let binder_key = || -> String {
+        if exec_binders.len() == 1 {
+            format!("{}.clone()", exec_binders[0].1)
+        } else {
+            let names: Vec<String> = exec_binders
+                .iter()
+                .map(|(_, n, _)| format!("{n}.clone()"))
+                .collect();
+            format!("({})", names.join(", "))
+        }
+    };
+    emit_rust_domain_loops(ctx, &exec_binders, conjs, false, &mut |ctx, rem| {
+        let item_push = if is_map {
+            let k = term.map_or_else(binder_key, |t| rust_expr(ctx, t));
+            let v = map_val.map_or_else(|| "Default::default()".to_owned(), |e| rust_expr(ctx, e));
+            format!("_acc.insert({k}, {v});")
+        } else {
+            let elem = term.map_or_else(binder_key, |t| rust_expr(ctx, t));
+            format!("_acc.insert({elem});")
+        };
+        if rem.is_empty() {
+            item_push
+        } else {
+            let cond = rem
+                .iter()
+                .map(|e| format!("({})", rust_expr(ctx, e)))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            format!("if {cond} {{ {item_push} }}")
+        }
+    })
+    .map_or_else(
+        || empty.to_owned(),
+        |loops| format!("{{ let mut _acc = {empty}; {loops} _acc }}"),
+    )
+}
+
 fn rust_quantifier(
     ctx: &mut RustCtx<'_>,
     kind: QuantKind,
@@ -2157,24 +2739,93 @@ fn rust_quantifier(
     range: Option<&TypedExpr>,
     body: &TypedExpr,
 ) -> String {
-    let Some(b) = binders.first() else {
-        return rust_expr(ctx, body);
+    let exec_binders: Vec<(LocalId, String, Ty)> = binders
+        .iter()
+        .map(|b| (b.id, ctx.local_name(b), b.ty.clone()))
+        .collect();
+    let fallback = match kind {
+        QuantKind::Forall => "true",
+        QuantKind::Exists => "false",
     };
-    let bname = ctx.local_name(b);
-    let body_s = rust_expr(ctx, body);
-    let pred = range.map_or(body_s, |r| {
-        let rs = rust_expr(ctx, r);
-        match kind {
-            QuantKind::Forall => format!("(!({rs}) || ({}))", rust_expr(ctx, body)),
-            QuantKind::Exists => format!("(({rs}) && ({}))", rust_expr(ctx, body)),
-        }
-    });
-    let _ = bname;
-    let _ = pred;
-    match kind {
-        QuantKind::Forall => "true".to_owned(),
-        QuantKind::Exists => "false".to_owned(),
+    if exec_binders.is_empty() {
+        return rust_expr(ctx, body);
     }
+    let (conjs, check_expr) = quantifier_domain_parts(kind, range, body);
+
+    let lbl = format!("_q_{}", ctx.loop_label_counter);
+    ctx.loop_label_counter += 1;
+    let res_var = format!("_qr_{}", ctx.loop_label_counter);
+    ctx.loop_label_counter += 1;
+    emit_rust_domain_loops(ctx, &exec_binders, conjs, false, &mut |ctx, rem| {
+        let mut parts: Vec<String> = rem
+            .iter()
+            .map(|e| format!("({})", rust_expr(ctx, e)))
+            .collect();
+        match (kind, check_expr) {
+            (QuantKind::Forall, Some(b)) => {
+                let bs = rust_expr(ctx, b);
+                if parts.is_empty() {
+                    format!("if !({bs}) {{ {res_var} = false; break '{lbl}; }}")
+                } else {
+                    format!(
+                        "if ({}) && !({bs}) {{ {res_var} = false; break '{lbl}; }}",
+                        parts.join(" && ")
+                    )
+                }
+            }
+            (QuantKind::Exists, ce) => {
+                if let Some(b) = ce {
+                    parts.push(format!("({})", rust_expr(ctx, b)));
+                }
+                if parts.is_empty() {
+                    format!("{res_var} = true; break '{lbl};")
+                } else {
+                    format!(
+                        "if {} {{ {res_var} = true; break '{lbl}; }}",
+                        parts.join(" && ")
+                    )
+                }
+            }
+            _ => String::new(),
+        }
+    })
+    .map_or_else(
+        || fallback.to_owned(),
+        |loops| format!("{{ let mut {res_var} = {fallback}; '{lbl}: {{ {loops} }} {res_var} }}"),
+    )
+}
+
+fn rust_mask_bv(expr_s: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
+    if let Ty::BitVec(w) = cp.unwrap_ty(ty) {
+        if *w == 0 {
+            "0_i128".to_owned()
+        } else if *w < 127 {
+            format!("(({expr_s}) & ((1_i128 << {w}) - 1))")
+        } else if *w == 127 {
+            format!("(({expr_s}) & i128::MAX)")
+        } else {
+            expr_s.to_owned()
+        }
+    } else {
+        expr_s.to_owned()
+    }
+}
+
+fn rust_tp_default_args(
+    ctx: &mut RustCtx<'_>,
+    tps: &[bayleaf_resolve::hir::TypeParamHir],
+    type_args: &[Ty],
+) -> Vec<String> {
+    tps.iter()
+        .enumerate()
+        .filter(|(_, tp)| tp.is_auto_init)
+        .map(|(idx, _)| {
+            type_args.get(idx).map_or_else(
+                || "Default::default()".to_owned(),
+                |ta| rust_default(ctx, ta),
+            )
+        })
+        .collect()
 }
 
 fn rust_binary(ctx: &mut RustCtx<'_>, op: BinOp, left: &TypedExpr, right: &TypedExpr) -> String {
@@ -2226,21 +2877,30 @@ fn rust_binary(ctx: &mut RustCtx<'_>, op: BinOp, left: &TypedExpr, right: &Typed
             _ => "true".to_owned(),
         },
         BinOp::Add => match lty {
+            Ty::Char => format!(
+                "char::from_u32((({ls}) as u32).wrapping_add(({rs}) as u32)).unwrap_or('\\0')"
+            ),
             Ty::Seq(_) => format!("dafny_seq_concat({ls}, {rs})"),
             Ty::Set(_) | Ty::ISet(_) => format!("dafny_set_union({ls}, {rs})"),
             Ty::MultiSet(_) => format!("({ls}.union(&{rs}))"),
             Ty::Map(_, _) | Ty::IMap(_, _) => format!("dafny_map_union({ls}, {rs})"),
+            Ty::BitVec(_) => rust_mask_bv(&format!("({ls}).wrapping_add({rs})"), &left.ty, ctx.cp),
             _ => format!("(({ls}) + ({rs}))"),
         },
         BinOp::Sub => match lty {
+            Ty::Char => format!(
+                "char::from_u32((({ls}) as u32).wrapping_sub(({rs}) as u32)).unwrap_or('\\0')"
+            ),
             Ty::Set(_) | Ty::ISet(_) => format!("dafny_set_diff(&({ls}), &({rs}))"),
             Ty::MultiSet(_) => format!("({ls}.diff(&{rs}))"),
             Ty::Map(_, _) | Ty::IMap(_, _) => format!("dafny_map_diff({ls}, {rs})"),
+            Ty::BitVec(_) => rust_mask_bv(&format!("({ls}).wrapping_sub({rs})"), &left.ty, ctx.cp),
             _ => format!("(({ls}) - ({rs}))"),
         },
         BinOp::Mul => match lty {
             Ty::Set(_) | Ty::ISet(_) => format!("dafny_set_inter(&({ls}), &({rs}))"),
             Ty::MultiSet(_) => format!("({ls}.inter(&{rs}))"),
+            Ty::BitVec(_) => rust_mask_bv(&format!("({ls}).wrapping_mul({rs})"), &left.ty, ctx.cp),
             _ => format!("(({ls}) * ({rs}))"),
         },
         BinOp::Div => match lty {
@@ -2248,7 +2908,17 @@ fn rust_binary(ctx: &mut RustCtx<'_>, op: BinOp, left: &TypedExpr, right: &Typed
             _ => format!("dafny_div({ls}, {rs})"),
         },
         BinOp::Mod => format!("dafny_mod({ls}, {rs})"),
-        BinOp::ShiftLeft => format!("(({ls}) << ({rs}))"),
+        BinOp::ShiftLeft => {
+            if matches!(lty, Ty::BitVec(_)) {
+                rust_mask_bv(
+                    &format!("({ls}).wrapping_shl(u32::try_from({rs}).unwrap_or(0))"),
+                    &left.ty,
+                    ctx.cp,
+                )
+            } else {
+                format!("(({ls}) << ({rs}))")
+            }
+        }
         BinOp::ShiftRight => format!("(({ls}) >> ({rs}))"),
         BinOp::BitAnd => format!("(({ls}) & ({rs}))"),
         BinOp::BitOr => format!("(({ls}) | ({rs}))"),
@@ -2530,45 +3200,27 @@ fn rust_pat_extract_stmts(
     }
 }
 
-fn emit_rust_such_that(
+fn emit_rust_such_that_multi(
     ctx: &mut RustCtx<'_>,
-    var_id: LocalId,
-    var_name: &str,
-    var_ty: &Ty,
+    vars: &[(LocalId, String, Ty)],
     pred: &TypedExpr,
 ) {
-    if let Some((coll, rem)) = extract_such_that_domain(pred, var_id) {
-        let coll_kind = match ctx.cp.unwrap_ty(&coll.ty) {
-            Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) => 0_u8,
-            Ty::MultiSet(_) => 1,
-            Ty::Map(_, _) | Ty::IMap(_, _) => 2,
-            _ => return,
-        };
-        let coll_s = rust_expr(ctx, coll);
-        let cond_s = if rem.is_empty() {
-            "true".to_owned()
+    let mut conjs = Vec::new();
+    collect_conjuncts(pred, &mut conjs);
+    let lbl = format!("_st_{}", ctx.loop_label_counter);
+    ctx.loop_label_counter += 1;
+    if let Some(loops) = emit_rust_domain_loops(ctx, vars, conjs, true, &mut |ctx, rem| {
+        if rem.is_empty() {
+            format!("break '{lbl};")
         } else {
-            rem.iter()
+            let cond = rem
+                .iter()
                 .map(|e| format!("({})", rust_expr(ctx, e)))
                 .collect::<Vec<_>>()
-                .join(" && ")
-        };
-        match coll_kind {
-            0 => ctx.line(&format!(
-                "for _cand in ({coll_s}) {{ {var_name} = _cand; if {cond_s} {{ break; }} }}"
-            )),
-            1 => ctx.line(&format!(
-                "for (_cand, _cnt) in ({coll_s}).0 {{ if _cnt > 0 {{ {var_name} = _cand; if {cond_s} {{ break; }} }} }}"
-            )),
-            2 => ctx.line(&format!(
-                "for (_cand, _) in ({coll_s}) {{ {var_name} = _cand; if {cond_s} {{ break; }} }}"
-            )),
-            _ => {}
+                .join(" && ");
+            format!("if {cond} {{ break '{lbl}; }}")
         }
-    } else if matches!(ctx.cp.unwrap_ty(var_ty), Ty::Bool) {
-        let cond_s = rust_expr(ctx, pred);
-        ctx.line(&format!(
-            "for _cand in [false, true] {{ {var_name} = _cand; if {cond_s} {{ break; }} }}"
-        ));
+    }) {
+        ctx.line(&format!("'{lbl}: {{ {loops} }}"));
     }
 }

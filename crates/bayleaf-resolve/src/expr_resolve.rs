@@ -2469,7 +2469,7 @@ fn resolve_ident_expr(
                 .and_then(|ot| crate::pretype::lookup_member_type_on_ty(&ctx.program, ot, name))
                 .unwrap_or_else(|| c.ty.clone());
             return TypedExpr {
-                kind: TypedExprKind::ConstRef(cid, c.name.clone()),
+                kind: TypedExprKind::ConstRef(cid, c.name.clone(), None),
                 ty,
                 span,
             };
@@ -2566,7 +2566,11 @@ fn resolve_non_heap_member(
         && let Some(c) = ctx.const_decl(cid)
     {
         return Some(TypedExpr {
-            kind: TypedExprKind::ConstRef(cid, c.name.clone()),
+            kind: TypedExprKind::ConstRef(
+                cid,
+                c.name.clone(),
+                (!c.is_static).then(|| Box::new(rec.clone())),
+            ),
             ty: c.ty.clone(),
             span,
         });
@@ -2603,7 +2607,7 @@ fn resolve_value_def_in_mod(
                 .const_decl(*id)
                 .map_or_else(|| "const".to_owned(), |c| c.name.clone());
             TypedExpr {
-                kind: TypedExprKind::ConstRef(*id, name),
+                kind: TypedExprKind::ConstRef(*id, name, None),
                 ty,
                 span,
             }
@@ -3053,7 +3057,7 @@ fn resolve_member_expr(
                     c.ty.substitute_params(&mapping)
                 };
                 return TypedExpr {
-                    kind: TypedExprKind::ConstRef(cid, c.name),
+                    kind: TypedExprKind::ConstRef(cid, c.name, None),
                     ty,
                     span,
                 };
@@ -3162,7 +3166,11 @@ fn resolve_member_expr(
             crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
                 .unwrap_or_else(|| c.ty.clone());
         return TypedExpr {
-            kind: TypedExprKind::ConstRef(cid, c.name.clone()),
+            kind: TypedExprKind::ConstRef(
+                cid,
+                c.name.clone(),
+                (!c.is_static).then(|| Box::new(rec)),
+            ),
             ty: member_ty,
             span,
         };
@@ -4497,7 +4505,7 @@ fn resolve_call_target(
                 TypedExpr {
                     kind: TypedExprKind::Apply {
                         callee: Box::new(TypedExpr {
-                            kind: TypedExprKind::ConstRef(*cid, ch.name.clone()),
+                            kind: TypedExprKind::ConstRef(*cid, ch.name.clone(), None),
                             ty: ch.ty,
                             span,
                         }),
@@ -4625,7 +4633,10 @@ fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
                 *a = rw(a);
             }
         }
-        TypedExprKind::ConstRef(cid, name) => {
+        TypedExprKind::ConstRef(cid, name, receiver) => {
+            if let Some(rec) = receiver {
+                **rec = rw(rec);
+            }
             if let Some(tm) = inst.target_mod
                 && let Some(ValueDef::Const(rc)) = inst.resolver.lookup_value_in_mod(tm, name)
             {
@@ -4750,6 +4761,7 @@ fn compound_mentions_any_local(kind: &TypedExprKind, ids: &HashSet<LocalId>) -> 
         | TypedExprKind::ArrowReads { callee, args } => {
             expr_mentions_any_local(callee, ids) || slice_mentions_any_local(args, ids)
         }
+        TypedExprKind::ConstRef(_, _, Some(rec)) => expr_mentions_any_local(rec, ids),
         TypedExprKind::If {
             cond,
             then_branch,
@@ -4887,7 +4899,7 @@ pub(crate) fn fill_default_arg_slots(
     }
     loop {
         let mut progress = false;
-        let subst: Vec<(LocalId, TypedExpr)> = param_defaults
+        let mut subst: Vec<(LocalId, TypedExpr)> = param_defaults
             .iter()
             .zip(ordered.iter())
             .filter_map(|((id, _), opt)| opt.as_ref().map(|e| (*id, e.clone())))
@@ -4897,9 +4909,10 @@ pub(crate) fn fill_default_arg_slots(
                 && let Some(def) = def_opt
                 && !expr_mentions_any_local(def, &unresolved)
             {
-                ordered[i] = Some(instantiate_default_expr(
-                    ctx, target_mod, def, mapping, &subst, receiver,
-                ));
+                let inst =
+                    instantiate_default_expr(ctx, target_mod, def, mapping, &subst, receiver);
+                subst.push((*pid, inst.clone()));
+                ordered[i] = Some(inst);
                 unresolved.remove(pid);
                 progress = true;
             }
@@ -6121,7 +6134,7 @@ pub fn resolve_pattern(
                     );
                 }
                 return TypedPattern::Lit(TypedExpr {
-                    kind: TypedExprKind::ConstRef(cid, ident.name.clone()),
+                    kind: TypedExprKind::ConstRef(cid, ident.name.clone(), None),
                     ty,
                     span: ident.span,
                 });

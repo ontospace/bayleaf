@@ -266,7 +266,7 @@ impl<'a> ReachBuilder<'a> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
         self.visit_ty(&expr.ty);
         match &expr.kind {
-            TypedExprKind::ConstRef(cid, _) => self.enqueue_def(*cid),
+            TypedExprKind::ConstRef(cid, _, _) => self.enqueue_def(*cid),
             TypedExprKind::SeqDisplay(es)
             | TypedExprKind::MultiSetDisplay(es)
             | TypedExprKind::Tuple(es)
@@ -1341,7 +1341,7 @@ fn expr_uses_heap(
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _)
+        | TypedExprKind::ConstRef(..)
         | TypedExprKind::This
         | TypedExprKind::MemLoc { .. }
         | TypedExprKind::Null
