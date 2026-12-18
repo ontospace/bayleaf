@@ -383,7 +383,9 @@ fn max_local_in_stmt(stmt: &TypedStmt, max_id: &mut Option<u32>) {
                 max_local_in_stmts(b, max_id);
             }
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 max_local_in_expr(v, max_id);
             }

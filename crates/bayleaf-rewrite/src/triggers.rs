@@ -376,7 +376,9 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
                 rewrite_expr_quantifiers(m, ctx);
             }
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 rewrite_expr_quantifiers(v, ctx);
             }
@@ -1956,7 +1958,9 @@ fn collect_free_locals_stmt(
                 }
             }
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 collect_free_locals(v, target, out);
             }
@@ -3347,7 +3351,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             binders.truncate(saved);
             out.push(')');
         }
-        TypedStmtKind::Print(args) => {
+        TypedStmtKind::Print(args) | TypedStmtKind::Yield(args) => {
             out.push_str("print(");
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {

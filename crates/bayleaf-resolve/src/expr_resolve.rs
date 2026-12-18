@@ -6526,6 +6526,7 @@ fn resolve_comprehension(
     spec: CompSpec<'_>,
     expected: Option<&Ty>,
 ) -> TypedExpr {
+    let in_start = ctx.deferred_in_bounds.len();
     scope.push_frame();
     let (r_binders, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, spec.binders);
     let r_range = conjoin_binder_ranges(ctx, scope, spec.binders, dom_preds, spec.range, spec.span)
@@ -6537,11 +6538,22 @@ fn resolve_comprehension(
         .map_val
         .map(|v| Box::new(resolve_expr(ctx, scope, v, None)));
     let r_triggers = resolve_attr_triggers(ctx, scope, spec.attrs);
+    scope.pop_frame();
+
+    flush_deferred_in_bounds(ctx, in_start);
+
+    let resolved_binders: Vec<_> = r_binders
+        .into_iter()
+        .map(|mut b| {
+            b.ty = ctx.unifier.resolve(&b.ty);
+            b
+        })
+        .collect();
 
     let key_ty = r_term
         .as_ref()
         .map(|t| ctx.unifier.resolve(&t.ty))
-        .or_else(|| r_binders.first().map(|b| ctx.unifier.resolve(&b.ty)))
+        .or_else(|| resolved_binders.first().map(|b| b.ty.clone()))
         .unwrap_or_else(|| ctx.unifier.fresh_proxy());
 
     let resolved_exp = expected.map(|t| ctx.unifier.resolve(t));
@@ -6577,12 +6589,11 @@ fn resolve_comprehension(
             }
         }
     };
-    scope.pop_frame();
 
     TypedExpr {
         kind: TypedExprKind::SetComprehension {
             kind: spec.kind,
-            binders: r_binders,
+            binders: resolved_binders,
             range: r_range,
             term: r_term,
             map_val: r_map_val,

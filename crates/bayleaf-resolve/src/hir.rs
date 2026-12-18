@@ -47,6 +47,8 @@ pub struct ClassHir {
     pub methods: Vec<DefId>,
     pub immutable_fields: Vec<String>,
     pub is_iterator: bool,
+    pub iterator_body: Option<Vec<TypedStmt>>,
+    pub iterator_yields: Vec<String>,
     pub span: Span,
 }
 
@@ -685,6 +687,7 @@ pub enum TypedStmtKind {
         stmt: Box<TypedStmt>,
     },
     Print(Vec<TypedExpr>),
+    Yield(Vec<TypedExpr>),
     Opaque {
         ensures: Vec<SpecClauseHir>,
         body: Vec<TypedStmt>,

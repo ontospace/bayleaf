@@ -520,6 +520,7 @@ fn emit_stmt(
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Forall { .. }
+        | TypedStmtKind::Yield(_)
         | TypedStmtKind::Opaque { .. } => Ok(()),
     }
 }

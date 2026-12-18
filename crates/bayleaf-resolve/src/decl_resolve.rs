@@ -598,6 +598,8 @@ fn register_class(
         methods: Vec::new(),
         immutable_fields: Vec::new(),
         is_iterator: false,
+        iterator_body: None,
+        iterator_yields: Vec::new(),
         span: c.span,
     });
     pending.classes.push(PendingClass {
@@ -949,6 +951,8 @@ fn register_iterator(
         methods: vec![ctor_id, move_next_id],
         immutable_fields: Vec::new(),
         is_iterator: true,
+        iterator_body: None,
+        iterator_yields: Vec::new(),
         span: it.span,
     });
 
@@ -7182,7 +7186,9 @@ fn collect_stmt_calls(
         TypedStmtKind::Label { stmt: inner, .. } => {
             collect_stmt_calls(inner, funcs, methods);
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             collect_expr_slice_calls(values, funcs, methods);
         }
         TypedStmtKind::Reveal { .. }

@@ -114,6 +114,11 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         for f in &mut c.fields {
             f.ty = default_proxy(&unifier.resolve(&f.ty));
         }
+        if let Some(body) = &mut c.iterator_body {
+            for s in body {
+                finalize_stmt_types_keep(unifier, &std::collections::HashSet::new(), s);
+            }
+        }
     }
     for t in &mut ctx.program.traits {
         t.extends = t
@@ -838,7 +843,7 @@ fn finalize_stmt_types_keep(
         TypedStmtKind::Label { stmt: inner, .. } => {
             finalize_stmt_types_keep(unifier, keep, inner);
         }
-        TypedStmtKind::Print(args) => {
+        TypedStmtKind::Print(args) | TypedStmtKind::Yield(args) => {
             for a in args {
                 finalize_expr_types_keep(unifier, keep, a);
             }

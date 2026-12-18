@@ -1950,7 +1950,8 @@ fn collect_modified_this_fields(
             | TypedStmtKind::Return { .. }
             | TypedStmtKind::Break { .. }
             | TypedStmtKind::Continue { .. }
-            | TypedStmtKind::Print(_) => {}
+            | TypedStmtKind::Print(_)
+            | TypedStmtKind::Yield(_) => {}
         }
     }
 }
@@ -2554,7 +2555,9 @@ fn collect_read_locals_stmt_ctrl(
             collect_read_locals_stmt(inner_s, bound, &mut inner, out);
             pop_bound_ids(inner, bound);
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 collect_read_locals_expr(v, bound, out);
             }
@@ -3575,7 +3578,8 @@ fn stmt_mutates_heap(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print(_) => false,
+        | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_) => false,
     }
 }
 
@@ -4640,7 +4644,9 @@ fn find_implicit_k_in_stmt(stmt: &TypedStmt, out: &mut BTreeMap<u32, Ty>) {
             find_implicit_k_in_stmts(body, out);
         }
         TypedStmtKind::Label { stmt, .. } => find_implicit_k_in_stmt(stmt, out),
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 find_implicit_k_in_expr(v, out);
             }
@@ -7140,6 +7146,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_)
         | TypedStmtKind::ExprStmt(_)
         | TypedStmtKind::Reveal { .. } => lower_stmt_spec(pb, stmt, out),
         TypedStmtKind::Return { .. }
@@ -7759,7 +7766,8 @@ fn collect_loop_carried_stmt(
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
-        | TypedStmtKind::Print(_) => true,
+        | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_) => true,
     }
 }
 
@@ -7850,7 +7858,8 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print(_) => {}
+        | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_) => {}
     }
 }
 
@@ -8136,7 +8145,8 @@ fn scan_mono_stmt(
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print(_) => {}
+        | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_) => {}
     }
 }
 

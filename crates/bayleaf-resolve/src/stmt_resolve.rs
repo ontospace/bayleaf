@@ -389,6 +389,90 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             mm.ensures = mn_ensures;
             mm.modifies = mn_modifies;
         }
+        resolve_iterator_body(ctx, it);
+    }
+}
+
+fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::decl_resolve::PendingIterator) {
+    let body_this = ctx
+        .method(it.move_next_id)
+        .and_then(|m| m.this_param.clone());
+    let cls_type_params = ctx
+        .program
+        .classes
+        .iter()
+        .find(|c| c.id == it.class_id)
+        .map_or_default(|c| c.type_params.clone());
+    let mut body_scope = make_local_scope_for_callable(
+        ctx,
+        it.mod_idx,
+        it.file_id,
+        it.is_included,
+        &cls_type_params,
+        body_this.as_ref(),
+        &[],
+        &[],
+        Some(it.class_id),
+    );
+    body_scope.in_method = true;
+    body_scope.current_method_id = Some(it.move_next_id);
+    for spec in &it.decl.specs {
+        if let SpecClause::Requires { label: Some(l), .. } = spec {
+            body_scope.assert_labels.insert(l.name.clone());
+        }
+    }
+    let has_explicit_decreases = it
+        .decl
+        .specs
+        .iter()
+        .any(|s| matches!(s, SpecClause::Decreases { .. }));
+    let decreases_tys: Vec<Ty> = if has_explicit_decreases {
+        body_scope.in_ghost_or_spec = true;
+        let mut tys = Vec::new();
+        for spec in &it.decl.specs {
+            if let SpecClause::Decreases { items, .. } = spec {
+                for item in items {
+                    if let DecreasesItem::Expr(e) = item {
+                        let re = resolve_expr(ctx, &mut body_scope, e, None);
+                        tys.push(ctx.unifier.resolve(&re.ty));
+                    }
+                }
+            }
+        }
+        tys
+    } else {
+        ctx.method(it.ctor_id)
+            .map_or_default(|m| m.params.iter().map(|p| p.ty.clone()).collect())
+    };
+    for (idx, ty) in decreases_tys.into_iter().enumerate() {
+        let id = ctx.alloc_local();
+        body_scope.insert(
+            format!("_decreases{idx}"),
+            LocalBinding {
+                id,
+                ty,
+                is_ghost: true,
+                is_mutable: false,
+            },
+        );
+    }
+    body_scope.in_ghost_or_spec = false;
+    let iter_body = it.decl.body.as_ref().map(|blk| {
+        blk.stmts
+            .iter()
+            .map(|s| resolve_stmt(ctx, &mut body_scope, s))
+            .collect()
+    });
+    let iter_yields: Vec<String> = it
+        .decl
+        .yields
+        .iter()
+        .filter(|y| !y.is_ghost)
+        .filter_map(|y| y.name.as_ref().map(|n| n.name.clone()))
+        .collect();
+    if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
+        ch.iterator_body = iter_body;
+        ch.iterator_yields = iter_yields;
     }
 }
 
@@ -2603,7 +2687,9 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
                     }
                 }
             }
-            TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            TypedStmtKind::Return { values }
+            | TypedStmtKind::Print(values)
+            | TypedStmtKind::Yield(values) => {
                 for v in values {
                     apply_widened_local_tys_expr(v, widened);
                 }
@@ -2846,11 +2932,12 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             }
         }
         Stmt::Yield { values, span } => {
-            for v in values {
-                let _ = resolve_expr(ctx, scope, v, None);
-            }
+            let r_vals = values
+                .iter()
+                .map(|v| resolve_expr(ctx, scope, v, None))
+                .collect();
             TypedStmt {
-                kind: TypedStmtKind::Block(Vec::new()),
+                kind: TypedStmtKind::Yield(r_vals),
                 span: *span,
             }
         }

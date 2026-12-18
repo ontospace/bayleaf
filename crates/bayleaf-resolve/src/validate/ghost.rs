@@ -1534,7 +1534,7 @@ fn check_stmt_sem(
         TypedStmtKind::Label { stmt: inner, .. } => {
             check_stmt_sem(ctx, meta, sc, ret_meta, ghosts, inner, diags);
         }
-        TypedStmtKind::Print(args) => {
+        TypedStmtKind::Print(args) | TypedStmtKind::Yield(args) => {
             for a in args {
                 check_expr_sem(ctx, meta, sc, ghosts, a, diags);
             }

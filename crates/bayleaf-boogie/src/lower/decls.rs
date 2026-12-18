@@ -799,7 +799,9 @@ impl<'a> ReachBuilder<'a> {
                     }
                 }
             }
-            TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            TypedStmtKind::Return { values }
+            | TypedStmtKind::Print(values)
+            | TypedStmtKind::Yield(values) => {
                 for v in values {
                     self.visit_expr(v);
                 }
@@ -1527,7 +1529,9 @@ fn stmt_uses_heap(
                     .flatten()
                     .any(|s| stmt_uses_heap(s, heap_funcs, heap_methods))
         }),
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => values
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => values
             .iter()
             .any(|v| expr_uses_heap(v, heap_funcs, heap_methods)),
         TypedStmtKind::Reveal { .. }
@@ -4954,9 +4958,9 @@ fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
         TypedStmtKind::Expect { expr, msg } => {
             expr_uses_any_local(expr, set) || opt_expr_uses_local(msg.as_ref(), set)
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
-            any_expr_uses_local(values, set)
-        }
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => any_expr_uses_local(values, set),
         TypedStmtKind::Label { stmt: inner, .. } => stmt_uses_any_local(inner, set),
         TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Break { .. }

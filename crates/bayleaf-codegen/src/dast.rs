@@ -71,6 +71,18 @@ impl<'a> CompiledProgram<'a> {
                         && m.name == "Main"
                         && m.enclosing_datatype.is_none()
                 })
+            })
+            .or_else(|| {
+                program
+                    .methods
+                    .iter()
+                    .find(|m| !m.is_ghost && !m.is_included && m.body.is_some() && m.name == "Main")
+            })
+            .or_else(|| {
+                program
+                    .methods
+                    .iter()
+                    .find(|m| !m.is_ghost && m.body.is_some() && m.name == "Main")
             });
 
         let test_methods = program

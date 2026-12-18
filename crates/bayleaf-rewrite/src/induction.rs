@@ -612,7 +612,9 @@ fn collect_rec_call_locals_stmt(
             }
             found
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             let mut found = false;
             for v in values {
                 found |= collect_rec_call_locals(v, rec_fns, rec_fn_dec_indices, out_locals);
@@ -1185,7 +1187,9 @@ fn collect_all_locals_stmt(stmt: &TypedStmt, out: &mut HashSet<LocalId>) {
                 collect_all_locals_stmts(b, out);
             }
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 collect_all_locals(v, out);
             }
@@ -2864,7 +2868,9 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             }
             false
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for v in values {
                 *v = subst_local(v, target, rep);
             }

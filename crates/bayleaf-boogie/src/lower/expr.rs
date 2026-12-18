@@ -3312,7 +3312,7 @@ fn stmt_any_expr_ctrl(stmt: &TypedStmt, pred: &mut impl FnMut(&TypedExpr) -> boo
                 || outs.iter().any(|o| lhs_any_expr(o, pred))
         }
         TypedStmtKind::ExprStmt(e) => expr_any(e, pred),
-        TypedStmtKind::Print(es) => es.iter().any(|e| expr_any(e, pred)),
+        TypedStmtKind::Print(es) | TypedStmtKind::Yield(es) => es.iter().any(|e| expr_any(e, pred)),
         TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Reveal { .. }
@@ -5505,6 +5505,7 @@ fn collect_free_env_refs_stmt<S2: BuildHasher>(
         | TypedStmtKind::MethodCall { .. }
         | TypedStmtKind::ExprStmt(_)
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_)
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Reveal { .. } => collect_free_env_refs_stmt_ctrl(stmt, bound, env, out),
@@ -5623,7 +5624,8 @@ fn collect_free_env_refs_stmt_ctrl<S2: BuildHasher>(
         | TypedStmtKind::Label { .. }
         | TypedStmtKind::MethodCall { .. }
         | TypedStmtKind::ExprStmt(_)
-        | TypedStmtKind::Print(_) => {
+        | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_) => {
             collect_free_env_refs_stmt_spec(stmt, bound, env, out);
         }
         TypedStmtKind::Block(_)
@@ -5702,7 +5704,7 @@ fn collect_free_env_refs_stmt_spec<S2: BuildHasher>(
             }
         }
         TypedStmtKind::ExprStmt(e) => collect_free_env_refs(e, bound, env, out),
-        TypedStmtKind::Print(es) => {
+        TypedStmtKind::Print(es) | TypedStmtKind::Yield(es) => {
             for e in es {
                 collect_free_env_refs(e, bound, env, out);
             }
@@ -6364,6 +6366,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         | TypedStmtKind::IfCase { .. }
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Yield(_)
         | TypedStmtKind::Match { .. }
         | TypedStmtKind::While { .. }
         | TypedStmtKind::For { .. }
@@ -6494,7 +6497,9 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
                 wf_branch_stmts_in_expr(ctx, body, env, current_fn, fuel, Some(&g_boogie), out);
             }
         }
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             for e in values {
                 wf_expr_inner(ctx, e, env, current_fn, fuel, out);
             }

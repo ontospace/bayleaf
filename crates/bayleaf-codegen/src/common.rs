@@ -1282,6 +1282,11 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
         queue.push_back(tm.id);
     }
 
+    for cls in &cp.program.classes {
+        if let Some(body) = &cls.iterator_body {
+            collect_stmt_slice_refs(body, &mut queue);
+        }
+    }
     while let Some(id) = queue.pop_front() {
         if !visited.insert(id) {
             continue;
@@ -1363,7 +1368,9 @@ fn collect_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
         | TypedStmtKind::While { .. }
         | TypedStmtKind::For { .. }
         | TypedStmtKind::Match { .. } => collect_control_stmt_refs(stmt, out),
-        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+        TypedStmtKind::Return { values }
+        | TypedStmtKind::Print(values)
+        | TypedStmtKind::Yield(values) => {
             collect_expr_slice_refs(values, out);
         }
         TypedStmtKind::Label { stmt: inner, .. } => collect_stmt_refs(inner, out),
