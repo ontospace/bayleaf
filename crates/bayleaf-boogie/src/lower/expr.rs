@@ -538,6 +538,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 matches!(active, Some((scc, id)) if id == *func || (scc.is_some() && scc == callee_scc))
             };
             let in_def_other = ctx.def_rec_scc.is_some() && !same_rec_scc(ctx.def_rec_scc);
+            let in_ens_same_scc = same_rec_scc(ctx.ensures_rec_scc);
             let wrap_lit = same_rec_scc(ctx.lit_unroll_scc) || (ctx.lit_unroll_all_rec && is_rec);
             let is_extreme = matches!(
                 f_kind,
@@ -566,7 +567,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             let is_prefix_call = prefix_k_val.is_some();
             let mut full_args = Vec::new();
             if let Some(k_arg) = prefix_k_val {
-                let eff_fuel = if in_def_other {
+                let eff_fuel = if in_def_other || in_ens_same_scc {
                     BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])
                 } else {
                     fuel.clone()
@@ -575,7 +576,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 full_args.push(eff_fuel);
                 full_args.push(k_arg);
             } else if is_rec {
-                let eff_fuel = if in_def_other {
+                let eff_fuel = if in_def_other || in_ens_same_scc {
                     BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")])
                 } else {
                     fuel.clone()
@@ -623,7 +624,23 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                     la
                 };
                 let target_ty = f_params.get(i).map_or(&a.ty, |p| &p.ty);
-                let final_arg = if wrap_lit {
+                let ground_wrap = is_rec
+                    && ctx.def_rec_scc.is_none()
+                    && !wrap_lit
+                    && !matches!(
+                        a.kind,
+                        TypedExprKind::BoolLit(_)
+                            | TypedExprKind::IntLit(_)
+                            | TypedExprKind::CharLit(..)
+                            | TypedExprKind::RealLit(_)
+                            | TypedExprKind::StringLit(..)
+                            | TypedExprKind::SeqDisplay(_)
+                            | TypedExprKind::SetDisplay { .. }
+                            | TypedExprKind::MultiSetDisplay(_)
+                            | TypedExprKind::DatatypeCtor { .. }
+                    )
+                    && is_lit_expr(ctx, a);
+                let final_arg = if wrap_lit || ground_wrap {
                     ctx.lit_wrap(coerced, target_ty)
                 } else {
                     coerced
@@ -1182,6 +1199,97 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
     }
 }
 
+fn is_lit_expr(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::Null => true,
+        TypedExprKind::Unary { expr: e, .. } => is_lit_expr(ctx, e),
+        TypedExprKind::Binary { left, right, .. } => {
+            is_lit_expr(ctx, left) && is_lit_expr(ctx, right)
+        }
+        TypedExprKind::DatatypeCtor { args, .. } => args.iter().all(|a| is_lit_expr(ctx, a)),
+        TypedExprKind::FunctionCall {
+            func,
+            receiver,
+            args,
+            ..
+        } => {
+            !ctx.heap_funcs.contains(func)
+                && receiver.as_deref().is_none_or(|r| is_lit_expr(ctx, r))
+                && args.iter().all(|a| is_lit_expr(ctx, a))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            is_lit_expr(ctx, cond) && is_lit_expr(ctx, then_branch) && is_lit_expr(ctx, else_branch)
+        }
+        TypedExprKind::SeqDisplay(es)
+        | TypedExprKind::SetDisplay { elems: es, .. }
+        | TypedExprKind::MultiSetDisplay(es) => es.iter().all(|e| is_lit_expr(ctx, e)),
+        _ => false,
+    }
+}
+
+fn lower_assert_let<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    vars: &[VarDeclHir],
+    rhs: &[TypedExpr],
+    body: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    assert_fuel: &BoogieExpr,
+    allow_pred_inline: bool,
+) -> BoogieExpr {
+    if vars.len() >= 2
+        && rhs.len() == 1
+        && let Some(r0) = rhs.first()
+    {
+        ctx.ensure_tuple_arity(vars.len());
+        let lr = lower_expr(ctx, r0, env, Some(assert_fuel.clone()));
+        let tup_name = format!("let_tup_{}", vars[0].id.0);
+        let tup_expr = BoogieExpr::var(&tup_name);
+        let mut inner_env = env.clone();
+        let mut elem_binds = Vec::with_capacity(vars.len());
+        for (idx, v) in vars.iter().enumerate() {
+            let vname = format!("let_{}", v.id.0);
+            let proj = BoogieExpr::app(
+                format!("_System.Tuple{}._{idx}", vars.len()),
+                vec![tup_expr.clone()],
+            );
+            let unboxed = ctx.unbox_expr(proj, &v.ty);
+            elem_binds.push((vname.clone(), unboxed));
+            inner_env.insert(v.id, BoogieExpr::var(vname));
+        }
+        let lbody = lower_assert_expr_inner(ctx, body, &inner_env, assert_fuel, allow_pred_inline);
+        return BoogieExpr::Let(
+            vec![(tup_name, lr)],
+            Box::new(BoogieExpr::Let(elem_binds, Box::new(lbody))),
+        );
+    }
+    let mut inner_env = env.clone();
+    let mut binds = Vec::with_capacity(vars.len());
+    for (idx, v) in vars.iter().enumerate() {
+        let vname = format!("let_{}", v.id.0);
+        if let Some(r) = rhs.get(idx) {
+            let lr = lower_expr(ctx, r, env, Some(assert_fuel.clone()));
+            let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &v.ty);
+            binds.push((vname.clone(), coerced));
+        }
+        inner_env.insert(v.id, BoogieExpr::var(vname));
+    }
+    let lbody = lower_assert_expr_inner(ctx, body, &inner_env, assert_fuel, allow_pred_inline);
+    if binds.is_empty() {
+        lbody
+    } else {
+        BoogieExpr::Let(binds, Box::new(lbody))
+    }
+}
+
 fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -1234,6 +1342,13 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             assert_fuel,
             allow_pred_inline,
         ),
+        TypedExprKind::Let {
+            vars,
+            is_such_that: false,
+            rhs,
+            body,
+            ..
+        } => lower_assert_let(ctx, vars, rhs, body, env, assert_fuel, allow_pred_inline),
         TypedExprKind::FunctionCall {
             func,
             type_args,

@@ -4072,4 +4072,60 @@ lemma SameBagCons(x: int, a: BagList, b: BagList)
             "refinement specs without ellipsis, arrow-kind canonicalization, positive assertion lowering",
         );
     }
+
+    #[test]
+    fn wave2g_heap_init_multiset_lit_induction_older_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+class Cell {
+  var nxt: Cell?
+  method Init()
+    modifies this
+    ensures nxt == null
+  {
+    nxt := null;
+  }
+}
+ghost function ReadNxt(c: Cell): Cell?
+  reads c
+{
+  c.nxt
+}
+method CheckNewInitAndFieldAlloc() returns (r: Cell)
+  ensures fresh(r) && r.nxt == null
+{
+  r := new Cell.Init();
+  assert ReadNxt(r) == null;
+}
+
+lemma MultiSetCardUnion(ms: multiset<int>, x: int)
+  ensures |ms + multiset{x}| == |ms| + 1
+  ensures |ms - multiset{x}| <= |ms|
+{}
+
+ghost function Pow(b: int, n: nat): int {
+  if n == 0 then 1 else b * Pow(b, n - 1)
+}
+lemma CheckNestedPow()
+  ensures Pow(Pow(2, 3), 1 + Pow(2, 2)) == 32768
+{}
+
+datatype PathG = PEmpty | PExtend(PathG, Cell)
+ghost predicate ReachVia(src: Cell, older p: PathG, dst: Cell, S: set<Cell>)
+  reads S
+  decreases p
+{
+  match p
+  case PEmpty => src == dst
+  case PExtend(prefix, n) => n in S && dst == n && ReachVia(src, prefix, n, S)
+}
+lemma OlderPathAlloc(src: Cell, p: PathG, dst: Cell, S: set<Cell>)
+  requires ReachVia(src, p, dst, S)
+  ensures match p case PEmpty => true case PExtend(_, n) => allocated(n)
+{}
+",
+            "field read alloc axiom, legacy new C.Init(), MultiSet#Card axioms, nested ground IsLit call, older consequence axiom",
+        );
+    }
 }

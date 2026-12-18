@@ -726,8 +726,7 @@ fn should_use_multi_param_induction(
                     .iter()
                     .filter(|p| rec_arg_locals.contains(&p.id))
                     .count()
-                    > 1
-                && m.body.as_ref().is_some_and(Vec::is_empty)))
+                    > 1))
 }
 
 fn collect_prefix_k_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {

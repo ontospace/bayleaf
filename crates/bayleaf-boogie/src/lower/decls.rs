@@ -1643,26 +1643,20 @@ fn emit_field_decls(
             uses: uses.clone(),
         });
 
-        let Some(dtype_ids) = owner_ids else {
-            continue;
-        };
-        if dtype_ids.is_empty() {
+        if owner_ids.is_none_or(<[DefId]>::is_empty) {
             continue;
         }
 
         let h = BoogieExpr::var("h");
         let o = BoogieExpr::var("o");
-        let sel = BoogieExpr::Select(
-            Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(o.clone()))),
-            Box::new(BoogieExpr::var(&fname)),
-        );
+        let sel = BoogieExpr::app("read", vec![h.clone(), o.clone(), BoogieExpr::var(&fname)]);
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
         let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
         let o_alloc = BoogieExpr::app(
             "Unbox_Bool",
-            vec![BoogieExpr::Select(
-                Box::new(BoogieExpr::Select(Box::new(h.clone()), Box::new(o.clone()))),
-                Box::new(BoogieExpr::var("alloc")),
+            vec![BoogieExpr::app(
+                "read",
+                vec![h.clone(), o.clone(), BoogieExpr::var("alloc")],
             )],
         );
         if let Some(val_ac) = ctx.alloc_constraint(&unboxed, &fld.ty, &h) {
@@ -1673,22 +1667,12 @@ fn emit_field_decls(
             });
         }
         if let Some(tc) = prop {
-            let dtype_guard = dtype_ids
-                .iter()
-                .map(|cid| {
-                    BoogieExpr::eq(
-                        BoogieExpr::app("dtype", vec![o.clone()]),
-                        BoogieExpr::int(i64::from(cid.0)),
-                    )
-                })
-                .reduce(BoogieExpr::or)
-                .unwrap_or(BoogieExpr::BoolLit(false));
             let guard = BoogieExpr::and(
                 BoogieExpr::and(
                     BoogieExpr::app("$IsGoodHeap", vec![h]),
                     BoogieExpr::neq(o, BoogieExpr::var("null")),
                 ),
-                BoogieExpr::and(o_alloc, dtype_guard),
+                o_alloc,
             );
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
@@ -3503,6 +3487,110 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     });
 }
 
+fn emit_older_consequence_axiom(
+    ctx: &mut LowerCtx<'_>,
+    f: &FunctionHir,
+    uses_heap: bool,
+    type_tag_vars: &[(String, BoogieExpr)],
+) {
+    if f.body.is_none()
+        || !matches!(f.return_ty.unwrap_subset_base(), Ty::Bool)
+        || !f.params.iter().any(|p| p.is_older)
+        || is_twostate_fn(f)
+        || matches!(
+            f.kind,
+            bayleaf_syntax::FunctionKind::GreatestPredicate
+                | bayleaf_syntax::FunctionKind::LeastPredicate
+        )
+    {
+        return;
+    }
+
+    let oh = BoogieExpr::var("$oh");
+    let mut older_allocs = Vec::new();
+    for p in &f.params {
+        if p.is_older && !ctx.is_no_references_ty(&p.ty) {
+            let pv = BoogieExpr::var(format!("v_{}", p.id.0));
+            older_allocs.push(crate::lower::expr::lower_allocated_val(ctx, pv, &p.ty, &oh));
+        }
+    }
+    let Some(older_conj) = older_allocs.into_iter().reduce(BoogieExpr::and) else {
+        return;
+    };
+
+    let mut qvars = Vec::new();
+    let mut f_call_args = Vec::new();
+    if f.is_recursive {
+        qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
+        f_call_args.push(BoogieExpr::var("$ly"));
+    }
+    if uses_heap {
+        qvars.push(("$Heap".to_owned(), BoogieSort::Heap));
+        f_call_args.push(BoogieExpr::var("$Heap"));
+    }
+    qvars.push(("$oh".to_owned(), BoogieSort::Heap));
+    for (tname, tv) in type_tag_vars {
+        qvars.push((tname.clone(), BoogieSort::Int));
+        f_call_args.push(tv.clone());
+    }
+
+    let mut guards = vec![BoogieExpr::app("$IsGoodHeap", vec![oh.clone()])];
+    if uses_heap {
+        guards.push(BoogieExpr::app(
+            "$HeapSucc",
+            vec![oh.clone(), BoogieExpr::var("$Heap")],
+        ));
+    }
+
+    if !f.is_static
+        && let Some(tp) = &f.this_param
+    {
+        let pname = format!("v_{}", tp.id.0);
+        let pv = BoogieExpr::var(&pname);
+        qvars.push((pname, ctx.sort_of_ty(&tp.ty)));
+        f_call_args.push(pv.clone());
+        if !ctx.is_no_references_ty(&tp.ty) {
+            guards.push(crate::lower::expr::lower_allocated_val(
+                ctx, pv, &tp.ty, &oh,
+            ));
+        }
+    }
+    for p in &f.params {
+        let pname = format!("v_{}", p.id.0);
+        let pv = BoogieExpr::var(&pname);
+        qvars.push((pname, ctx.sort_of_ty(&p.ty)));
+        f_call_args.push(pv.clone());
+        if !p.is_older && !ctx.is_no_references_ty(&p.ty) {
+            guards.push(crate::lower::expr::lower_allocated_val(ctx, pv, &p.ty, &oh));
+        }
+    }
+
+    let f_call = BoogieExpr::app(&f.boogie_name, f_call_args);
+    guards.push(f_call.clone());
+    let guard_conj = guards
+        .into_iter()
+        .reduce(BoogieExpr::and)
+        .unwrap_or(BoogieExpr::BoolLit(true));
+    let triggers = if uses_heap {
+        vec![vec![
+            f_call,
+            BoogieExpr::app("$HeapSucc", vec![oh, BoogieExpr::var("$Heap")]),
+        ]]
+    } else {
+        vec![vec![f_call, BoogieExpr::app("$IsGoodHeap", vec![oh])]]
+    };
+
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            qvars,
+            triggers,
+            None,
+            BoogieExpr::implies(guard_conj, older_conj),
+        ),
+        uses: vec![f.boogie_name.clone(), "Heap".to_owned()],
+    });
+}
+
 #[allow(clippy::too_many_lines)]
 fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let funcs: Vec<FunctionHir> = ctx.prog.program.functions.clone();
@@ -3950,6 +4038,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 });
             }
         }
+        emit_older_consequence_axiom(ctx, &f, uses_heap, &type_tag_vars);
         ctx.cur_this = None;
         ctx.cur_this_sort = None;
         ctx.heap_in_scope = prev_heap_in_scope;

@@ -1082,7 +1082,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             let mut e_obs = Vec::new();
             wf_expr(ctx, &replaced, &ens_env, ls_lz.as_ref(), &mut e_obs);
             emit_wf_cmds(ctx, e_obs, &mut body);
-            let e_assert = lower_assert_expr(ctx, &replaced, &ens_env, ls_lz.clone());
+            ctx.ensures_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
+            let e_assert = lower_assert_expr(ctx, &replaced, &ens_env, Some(default_fuel()));
+            ctx.ensures_rec_scc = None;
             let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
             let meta = ctx.alloc_assert(
                 ens.span,
@@ -5168,6 +5170,7 @@ fn lower_while(
             mono_inits.push((BoogieExpr::var(vname), BoogieExpr::var(init_slot), is_inc));
         }
     }
+    let caller_uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
     let mut havoc_vars = Vec::new();
     let mut mod_constraints = Vec::new();
     let mut defass_preserves = Vec::new();
@@ -5181,6 +5184,11 @@ fn lower_while(
                 }
                 if let Some(rt) = pb.ctx.box_roundtrip_assumption(&ve, ty) {
                     mod_constraints.push(rt);
+                }
+                if caller_uses_heap
+                    && let Some(ac) = pb.ctx.alloc_constraint(&ve, ty, &pb.ctx.cur_heap)
+                {
+                    mod_constraints.push(ac);
                 }
             }
         }
@@ -5213,7 +5221,6 @@ fn lower_while(
             }
         }
     }
-    let caller_uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
     let loop_mutates_heap =
         caller_uses_heap && (!modifies.is_empty() || body.is_some_and(stmts_mutate_heap));
     let loop_h0_opt = if loop_mutates_heap {

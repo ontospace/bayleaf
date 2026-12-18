@@ -2294,12 +2294,22 @@ pub fn resolve_new_expr(
                 .zip(args.iter().cloned())
                 .collect();
             let mut fallback_ctor = None;
+            let mut fallback_init_method = None;
             let mut found = None;
             for &mid in &cl.methods {
                 let Some(m) = ctx.method(mid) else {
                     continue;
                 };
                 if m.kind != bayleaf_syntax::MethodKind::Constructor {
+                    if let Some(cname) = wanted_ctor
+                        && m.kind == bayleaf_syntax::MethodKind::Method
+                        && !m.is_static
+                        && m.returns.is_empty()
+                        && m.name == cname
+                        && fallback_init_method.is_none()
+                    {
+                        fallback_init_method = Some(m);
+                    }
                     continue;
                 }
                 if let Some(cname) = wanted_ctor {
@@ -2320,18 +2330,21 @@ pub fn resolve_new_expr(
                     break;
                 }
             }
-            found.or(fallback_ctor).map_or_else(
-                || (None, Vec::new()),
-                |m| {
-                    (
-                        Some(m.id),
-                        m.params
-                            .iter()
-                            .map(|p| p.ty.substitute_params(&mapping))
-                            .collect(),
-                    )
-                },
-            )
+            found
+                .or(fallback_ctor)
+                .or(fallback_init_method)
+                .map_or_else(
+                    || (None, Vec::new()),
+                    |m| {
+                        (
+                            Some(m.id),
+                            m.params
+                                .iter()
+                                .map(|p| p.ty.substitute_params(&mapping))
+                                .collect(),
+                        )
+                    },
+                )
         } else {
             (None, Vec::new())
         };
