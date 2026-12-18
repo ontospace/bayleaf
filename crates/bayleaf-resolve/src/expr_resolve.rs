@@ -1611,7 +1611,11 @@ fn resolve_expr_inner(
                         } else if vars.len() > 1 && r_rhs.len() == 1 {
                             base_rhs(0)
                                 .and_then(|bt| {
-                                    crate::stmt_resolve::resolve_destructured_ty(ctx, &bt, &[idx])
+                                    crate::stmt_resolve::resolve_destructured_ty(
+                                        ctx,
+                                        &bt,
+                                        &[(None, idx)],
+                                    )
                                 })
                                 .unwrap_or_else(|| ctx.unifier.fresh_proxy())
                         } else {
@@ -1634,22 +1638,30 @@ fn resolve_expr_inner(
                             crate::stmt_resolve::is_destructured_ghost(
                                 ctx,
                                 &ctx.unifier.resolve(&re.ty),
-                                &[idx],
+                                &[(None, idx)],
                             )
                         })
                     } else {
                         false
                     };
                 let eff_ghost = *is_ghost || field_ghost;
-                scope.insert(
-                    bv.name.name.clone(),
-                    LocalBinding {
-                        id,
-                        ty: ty.clone(),
-                        is_ghost: eff_ghost,
-                        is_mutable: false,
-                    },
-                );
+                let zero_ctor = if !*is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
+                    let rty = ctx.unifier.resolve(&ty);
+                    crate::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
+                } else {
+                    None
+                };
+                if zero_ctor.is_none() {
+                    scope.insert(
+                        bv.name.name.clone(),
+                        LocalBinding {
+                            id,
+                            ty: ty.clone(),
+                            is_ghost: eff_ghost,
+                            is_mutable: false,
+                        },
+                    );
+                }
                 r_vars.push(VarDeclHir {
                     id,
                     name: bv.name.name.clone(),
@@ -1671,6 +1683,123 @@ fn resolve_expr_inner(
             let r_body = resolve_expr(ctx, scope, body, expected);
             let out_ty = r_body.ty.clone();
             scope.pop_frame();
+            if !*is_such_that && vars.iter().any(|bv| bv.destruct_path.is_some()) {
+                let mut tmp_vars = Vec::with_capacity(r_rhs.len());
+                let mut tmp_exprs = Vec::with_capacity(r_rhs.len());
+                for rhs_e in &r_rhs {
+                    let tid = ctx.alloc_local();
+                    let tname = format!("_let_pat_{}", tid.0);
+                    let tty = ctx.unifier.resolve(&rhs_e.ty);
+                    let tv = VarDeclHir {
+                        id: tid,
+                        name: tname.clone(),
+                        ty: tty.clone(),
+                        is_ghost: *is_ghost,
+                        is_assumption: false,
+                        is_new: false,
+                        default: None,
+                        span: rhs_e.span,
+                    };
+                    tmp_vars.push(tv);
+                    tmp_exprs.push(TypedExpr {
+                        kind: TypedExprKind::Local(tid, tname),
+                        ty: tty,
+                        span: rhs_e.span,
+                    });
+                }
+                let mut kept_vars = Vec::with_capacity(r_vars.len());
+                let mut extracted_rhs = Vec::with_capacity(r_vars.len());
+                let mut ctor_asserts = Vec::new();
+                for (idx, (bv, mut rv)) in vars.iter().zip(r_vars).enumerate() {
+                    let ext = if let Some((rhs_idx, path)) = &bv.destruct_path {
+                        let base = tmp_exprs.get(*rhs_idx).cloned().unwrap_or(TypedExpr {
+                            kind: TypedExprKind::BoolLit(false),
+                            ty: Ty::Error,
+                            span: bv.span,
+                        });
+                        build_destructured_expr(ctx, base, path, bv.span)
+                    } else if vars.len() > 1 && tmp_exprs.len() == 1 {
+                        build_destructured_expr(ctx, tmp_exprs[0].clone(), &[(None, idx)], bv.span)
+                    } else {
+                        tmp_exprs.get(idx).cloned().unwrap_or(TypedExpr {
+                            kind: TypedExprKind::BoolLit(false),
+                            ty: Ty::Error,
+                            span: bv.span,
+                        })
+                    };
+                    if bv.destruct_path.is_some()
+                        && bv.ty.is_none()
+                        && let Some((dt_id, ctor_idx)) =
+                            crate::stmt_resolve::is_zero_arg_destruct_ctor(
+                                ctx,
+                                &ext.ty,
+                                &bv.name.name,
+                            )
+                    {
+                        ctor_asserts.push(crate::hir::TypedStmt {
+                            kind: crate::hir::TypedStmtKind::Assert {
+                                label: None,
+                                expr: TypedExpr {
+                                    kind: TypedExprKind::DatatypeDiscriminator {
+                                        receiver: Box::new(ext),
+                                        datatype: dt_id,
+                                        ctor_idx,
+                                    },
+                                    ty: Ty::Bool,
+                                    span: bv.span,
+                                },
+                                by_block: None,
+                                is_split_here: false,
+                                is_focus: false,
+                            },
+                            span: bv.span,
+                        });
+                    } else {
+                        let _ = ctx.unifier.unify(&rv.ty, &ext.ty);
+                        rv.ty = ctx.unifier.resolve(&rv.ty);
+                        kept_vars.push(rv);
+                        extracted_rhs.push(ext);
+                    }
+                }
+                let mut inner_body = r_body;
+                for astmt in ctor_asserts.into_iter().rev() {
+                    let asp = astmt.span;
+                    inner_body = TypedExpr {
+                        kind: TypedExprKind::StmtExpr {
+                            stmt: Box::new(astmt),
+                            expr: Box::new(inner_body),
+                        },
+                        ty: out_ty.clone(),
+                        span: asp,
+                    };
+                }
+                let outer_body = if kept_vars.is_empty() {
+                    inner_body
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::Let {
+                            is_ghost: *is_ghost,
+                            vars: kept_vars,
+                            is_such_that: false,
+                            rhs: extracted_rhs,
+                            body: Box::new(inner_body),
+                        },
+                        ty: out_ty.clone(),
+                        span: *span,
+                    }
+                };
+                return TypedExpr {
+                    kind: TypedExprKind::Let {
+                        is_ghost: *is_ghost,
+                        vars: tmp_vars,
+                        is_such_that: false,
+                        rhs: r_rhs,
+                        body: Box::new(outer_body),
+                    },
+                    ty: out_ty,
+                    span: *span,
+                };
+            }
             TypedExpr {
                 kind: TypedExprKind::Let {
                     is_ghost: *is_ghost,
@@ -5522,6 +5651,10 @@ fn resolve_quantifier(
         })
         .collect();
 
+    let has_induction = attrs.iter().any(|attr| {
+        attr.name == "induction" && !matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
+    });
+
     TypedExpr {
         kind: TypedExprKind::Quantifier {
             kind,
@@ -5529,10 +5662,76 @@ fn resolve_quantifier(
             range: r_range,
             body: Box::new(r_body),
             triggers: r_triggers,
+            has_induction,
         },
         ty: Ty::Bool,
         span,
     }
+}
+
+pub(crate) fn build_destructured_expr(
+    ctx: &ResolverCtx,
+    base: TypedExpr,
+    path: &[(Option<String>, usize)],
+    span: Span,
+) -> TypedExpr {
+    let mut cur = base;
+    for (ctor_opt, idx) in path {
+        let idx = *idx;
+        let resolved_ty = ctx
+            .unifier
+            .resolve(&cur.ty)
+            .unwrap_ghost()
+            .unwrap_subset_base()
+            .clone();
+        match resolved_ty {
+            Ty::Tuple(elems) => {
+                let elem_ty = elems
+                    .get(idx)
+                    .map_or(Ty::Error, |t| t.unwrap_ghost().clone());
+                cur = TypedExpr {
+                    kind: TypedExprKind::TupleIndex {
+                        receiver: Box::new(cur),
+                        index: idx,
+                    },
+                    ty: elem_ty,
+                    span,
+                };
+            }
+            Ty::Datatype {
+                id: dt_id, args, ..
+            } => {
+                let Some(dt) = ctx.datatype(dt_id).cloned() else {
+                    break;
+                };
+                let Some(ctor) = crate::stmt_resolve::find_destruct_ctor(&dt, ctor_opt.as_deref())
+                else {
+                    break;
+                };
+                let Some(field) = ctor.params.get(idx) else {
+                    break;
+                };
+                let map: Vec<(u32, Ty)> = dt
+                    .type_params
+                    .iter()
+                    .map(|tp| tp.id)
+                    .zip(args.iter().cloned())
+                    .collect();
+                let field_ty = field.ty.substitute_params(&map).unwrap_ghost().clone();
+                cur = TypedExpr {
+                    kind: TypedExprKind::DatatypeDestructor {
+                        receiver: Box::new(cur),
+                        datatype: dt_id,
+                        field_name: field.name.clone(),
+                    },
+                    ty: field_ty,
+                    span,
+                };
+            }
+            _ => break,
+        }
+    }
+    cur
 }
 
 pub(crate) fn flush_deferred_in_bounds(ctx: &mut ResolverCtx, start_idx: usize) {

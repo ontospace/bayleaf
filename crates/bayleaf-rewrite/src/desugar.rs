@@ -1,13 +1,18 @@
+use std::collections::{HashMap, HashSet};
+
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    DatatypeHir, LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs,
+    DatatypeHir, DefId, LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs,
     TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
     TypedStmtKind, TypedVarInit, VarDeclHir,
 };
-use bayleaf_syntax::{BinOp, ForDir, QuantKind};
+use bayleaf_syntax::{BinOp, ForDir, MethodKind, QuantKind};
+
+type LemmaEnsuresEntry = (Option<LocalId>, Vec<LocalId>, Vec<TypedExpr>);
 
 struct DesugarCtx<'a> {
     datatypes: &'a [DatatypeHir],
+    lemma_ensures: HashMap<DefId, LemmaEnsuresEntry>,
     next_temp_id: u32,
 }
 
@@ -29,9 +34,33 @@ impl DesugarCtx<'_> {
 }
 
 pub fn desugar_program(prog: &mut ResolvedProgram) {
+    let lemma_ensures: HashMap<DefId, LemmaEnsuresEntry> = prog
+        .methods
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                MethodKind::Lemma
+                    | MethodKind::LeastLemma
+                    | MethodKind::GreatestLemma
+                    | MethodKind::TwostateLemma
+            ) && !m.ensures.is_empty()
+        })
+        .map(|m| {
+            (
+                m.id,
+                (
+                    m.this_param.as_ref().map(|tp| tp.id),
+                    m.params.iter().map(|p| p.id).collect(),
+                    m.ensures.iter().map(|e| e.expr.clone()).collect(),
+                ),
+            )
+        })
+        .collect();
     // Pick a temp LocalId base higher than existing locals so fresh temporaries never collide.
     let mut ctx = DesugarCtx {
         datatypes: &prog.datatypes,
+        lemma_ensures,
         next_temp_id: 1_000_000,
     };
 
@@ -911,18 +940,70 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             ensures,
             body,
         } => {
+            let is_agg =
+                ensures.is_empty() && body.as_deref().is_some_and(is_aggregate_assign_forall);
+            if is_agg {
+                if let Some(r) = range {
+                    desugar_expr(ctx, r);
+                }
+                if let Some(b) = body.as_deref_mut()
+                    && let Some(TypedStmtKind::Assign { lhs, rhs }) =
+                        unwrap_single_block_stmt_mut(b).map(|s| &mut s.kind)
+                {
+                    for l in lhs {
+                        match l {
+                            TypedAssignLhs::Field { receiver, .. } => {
+                                desugar_expr(ctx, receiver);
+                            }
+                            TypedAssignLhs::Index {
+                                receiver, indices, ..
+                            } => {
+                                desugar_expr(ctx, receiver);
+                                for i in indices {
+                                    desugar_expr(ctx, i);
+                                }
+                            }
+                            TypedAssignLhs::Local(..) => {}
+                        }
+                    }
+                    for r in rhs {
+                        if let TypedAssignRhs::Expr(e) = r {
+                            desugar_expr(ctx, e);
+                        }
+                    }
+                }
+                return;
+            }
+
+            let mut inferred_ensures = if ensures.is_empty()
+                && let Some(b) = body.as_deref()
+            {
+                infer_forall_ensures(ctx, binders, b)
+            } else {
+                Vec::new()
+            };
+
             if let Some(r) = range {
                 desugar_expr(ctx, r);
             }
             for e in ensures.iter_mut() {
                 desugar_expr(ctx, e);
             }
+            for e in &mut inferred_ensures {
+                desugar_expr(ctx, e);
+            }
             if let Some(b) = body {
                 desugar_stmt_list(ctx, b);
             }
 
+            let effective_ensures = if ensures.is_empty() {
+                inferred_ensures
+            } else {
+                ensures.clone()
+            };
+
             let mut out = Vec::new();
-            if body.is_some() || !ensures.is_empty() {
+            if body.is_some() || !effective_ensures.is_empty() {
                 let mut check_branch = Vec::new();
                 if !binders.is_empty() {
                     check_branch.push(TypedStmt {
@@ -942,7 +1023,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 if let Some(b) = body {
                     check_branch.extend(b.clone());
                 }
-                for ens in ensures.iter() {
+                for ens in &effective_ensures {
                     check_branch.push(TypedStmt {
                         kind: TypedStmtKind::Assert {
                             label: None,
@@ -973,7 +1054,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     span: sp,
                 });
             }
-            for ens in ensures.iter() {
+            for ens in &effective_ensures {
                 let quant = TypedExpr {
                     kind: TypedExprKind::Quantifier {
                         kind: QuantKind::Forall,
@@ -981,6 +1062,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         range: range.clone().map(Box::new),
                         body: Box::new(ens.clone()),
                         triggers: Vec::new(),
+                        has_induction: false,
                     },
                     ty: Ty::Bool,
                     span: ens.span,
@@ -1180,4 +1262,133 @@ fn combine_calc_op(default_op: BinOp, lines: &[bayleaf_resolve::TypedCalcLine]) 
         };
     }
     default_op
+}
+
+fn unwrap_single_block_stmt(mut stmts: &[TypedStmt]) -> Option<&TypedStmt> {
+    loop {
+        if stmts.len() != 1 {
+            return None;
+        }
+        match &stmts[0].kind {
+            TypedStmtKind::Block(inner) => stmts = inner,
+            _ => return Some(&stmts[0]),
+        }
+    }
+}
+
+fn unwrap_single_block_stmt_mut(mut stmts: &mut [TypedStmt]) -> Option<&mut TypedStmt> {
+    loop {
+        if stmts.len() != 1 {
+            return None;
+        }
+        let is_block = matches!(stmts[0].kind, TypedStmtKind::Block(_));
+        if is_block {
+            let TypedStmtKind::Block(inner) = &mut stmts[0].kind else {
+                unreachable!()
+            };
+            stmts = inner;
+        } else {
+            return Some(&mut stmts[0]);
+        }
+    }
+}
+
+fn is_aggregate_assign_forall(stmts: &[TypedStmt]) -> bool {
+    matches!(
+        unwrap_single_block_stmt(stmts).map(|s| &s.kind),
+        Some(TypedStmtKind::Assign { lhs, rhs })
+            if lhs.len() == 1
+                && rhs.len() == 1
+                && matches!(
+                    lhs[0],
+                    TypedAssignLhs::Index { .. } | TypedAssignLhs::Field { .. }
+                )
+                && matches!(rhs[0], TypedAssignRhs::Expr(_))
+    )
+}
+
+fn infer_forall_ensures(
+    ctx: &DesugarCtx<'_>,
+    binders: &[VarDeclHir],
+    stmts: &[TypedStmt],
+) -> Vec<TypedExpr> {
+    let binder_ids: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
+    let mut body_locals = HashSet::new();
+    let mut out = Vec::new();
+    collect_forall_ensures_walk(ctx, &binder_ids, stmts, &mut body_locals, &mut out);
+    out
+}
+
+fn collect_forall_ensures_walk(
+    ctx: &DesugarCtx<'_>,
+    binder_ids: &HashSet<LocalId>,
+    stmts: &[TypedStmt],
+    body_locals: &mut HashSet<LocalId>,
+    out: &mut Vec<TypedExpr>,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            TypedStmtKind::Block(inner) => {
+                collect_forall_ensures_walk(ctx, binder_ids, inner, body_locals, out);
+            }
+            TypedStmtKind::VarDecl { vars, .. } => {
+                for v in vars {
+                    if !binder_ids.contains(&v.id) {
+                        body_locals.insert(v.id);
+                    }
+                }
+            }
+            TypedStmtKind::MethodCall {
+                method,
+                receiver,
+                args,
+                outs,
+                ..
+            } if outs.is_empty() => {
+                if let Some((this_id, param_ids, callee_ens)) = ctx.lemma_ensures.get(method) {
+                    let mut sub_map = HashMap::new();
+                    for (pid, arg) in param_ids.iter().zip(args.iter()) {
+                        sub_map.insert(*pid, arg.clone());
+                    }
+                    let this_rep = receiver.as_ref();
+                    if let Some(tid) = this_id
+                        && let Some(rec) = this_rep
+                    {
+                        sub_map.insert(*tid, rec.clone());
+                    }
+                    for ce in callee_ens {
+                        let inst = crate::induction::subst_locals_with_this(ce, &sub_map, this_rep);
+                        if !crate::induction::expr_mentions_any_local(&inst, body_locals) {
+                            out.push(inst);
+                        }
+                    }
+                }
+            }
+            TypedStmtKind::Assert {
+                expr,
+                is_split_here: false,
+                ..
+            } => {
+                if !crate::induction::expr_mentions_any_local(expr, body_locals) {
+                    out.push(expr.clone());
+                }
+            }
+            TypedStmtKind::Calc { default_op, lines } if lines.len() >= 2 => {
+                if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+                    let op = combine_calc_op(*default_op, lines);
+                    let goal = bin(
+                        op,
+                        first.expr.clone(),
+                        last.expr.clone(),
+                        Ty::Bool,
+                        stmt.span,
+                    );
+                    if !crate::induction::expr_mentions_any_local(&goal, body_locals) {
+                        out.push(goal);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }

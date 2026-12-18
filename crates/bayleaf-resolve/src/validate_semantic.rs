@@ -2298,6 +2298,7 @@ fn check_expr_sem(
             range,
             body,
             triggers,
+            ..
         } => {
             if !sc.in_ghost {
                 for b in binders {

@@ -514,7 +514,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 matches!(active, Some((scc, id)) if id == *func || (scc.is_some() && scc == callee_scc))
             };
             let in_def_other = ctx.def_rec_scc.is_some() && !same_rec_scc(ctx.def_rec_scc);
-            let wrap_lit = same_rec_scc(ctx.lit_unroll_scc);
+            let wrap_lit = same_rec_scc(ctx.lit_unroll_scc) || (ctx.lit_unroll_all_rec && is_rec);
             let mut full_args = Vec::new();
             if is_rec {
                 let eff_fuel = if in_def_other {
@@ -786,6 +786,7 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             range,
             body,
             triggers,
+            ..
         } => {
             let mut q_env = env.clone();
             let mut qvars = Vec::with_capacity(binders.len());
@@ -2017,7 +2018,7 @@ fn lower_function_handle(
     handle_expr
 }
 
-fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bool) -> bool {
+pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bool) -> bool {
     if pred(expr) {
         return true;
     }
@@ -3443,8 +3444,11 @@ pub(crate) fn collect_such_that_candidates<S: BuildHasher + Clone>(
             out.push(BoogieExpr::BoolLit(false));
             out.push(BoogieExpr::BoolLit(true));
         }
-        Ty::Int | Ty::Nat if out.is_empty() => {
-            out.push(BoogieExpr::int(0));
+        Ty::Int | Ty::Nat => {
+            let zero = BoogieExpr::int(0);
+            if !out.contains(&zero) {
+                out.push(zero);
+            }
         }
         _ => {}
     }

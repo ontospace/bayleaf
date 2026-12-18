@@ -2068,6 +2068,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         uses: uses.clone(),
     });
     let eq = BoogieExpr::app("MultiSet#Equal", vec![va.clone(), vb.clone()]);
+    let vo_eq = BoogieExpr::var("o");
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
@@ -2076,7 +2077,28 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             ],
             vec![vec![eq.clone()]],
             None,
-            BoogieExpr::bin(BBinOp::Equiv, eq, BoogieExpr::eq(va, vb)),
+            BoogieExpr::bin(
+                BBinOp::Equiv,
+                eq.clone(),
+                BoogieExpr::forall(
+                    vec![("o".to_owned(), BoogieSort::Box)],
+                    Vec::new(),
+                    None,
+                    BoogieExpr::eq(mult(va.clone(), vo_eq.clone()), mult(vb.clone(), vo_eq)),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+            ],
+            vec![vec![eq.clone()]],
+            None,
+            BoogieExpr::implies(eq, BoogieExpr::eq(va, vb)),
         ),
         uses: uses.clone(),
     });

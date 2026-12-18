@@ -423,6 +423,7 @@ pub enum TypedExprKind {
         range: Option<Box<TypedExpr>>,
         body: Box<TypedExpr>,
         triggers: Vec<Vec<TypedExpr>>,
+        has_induction: bool,
     },
     Lambda {
         params: Vec<VarDeclHir>,

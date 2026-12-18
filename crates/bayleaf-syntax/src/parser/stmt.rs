@@ -954,16 +954,16 @@ impl Parser<'_> {
     fn parse_bound_var_list_inner(
         &mut self,
         allow_domain: bool,
-        root: Option<(usize, &[usize])>,
+        root: Option<(usize, Option<&str>, &[crate::ast::DestructStep])>,
     ) -> Vec<BoundVar> {
         let mut vars = Vec::new();
         let mut elem_idx = 0_usize;
         loop {
-            let (cur_rhs, cur_path): (usize, Vec<usize>) = match root {
+            let (cur_rhs, cur_path): (usize, Vec<crate::ast::DestructStep>) = match root {
                 None => (elem_idx, Vec::new()),
-                Some((r, prefix)) => {
+                Some((r, ctor, prefix)) => {
                     let mut p = prefix.to_vec();
-                    p.push(elem_idx);
+                    p.push((ctor.map(str::to_owned), elem_idx));
                     (r, p)
                 }
             };
@@ -971,9 +971,10 @@ impl Parser<'_> {
             if self.eat(&TokenKind::LParen) {
                 // Destructuring tuple binder `(a, b)` in `var` / `let`.
                 if !self.at(&TokenKind::RParen) {
-                    vars.extend(
-                        self.parse_bound_var_list_inner(allow_domain, Some((cur_rhs, &cur_path))),
-                    );
+                    vars.extend(self.parse_bound_var_list_inner(
+                        allow_domain,
+                        Some((cur_rhs, None, &cur_path)),
+                    ));
                 }
                 self.expect(&TokenKind::RParen, "')' expected in tuple binder");
                 if self.eat(&TokenKind::Colon) {
@@ -992,12 +993,10 @@ impl Parser<'_> {
                 if self.eat(&TokenKind::LParen) {
                     // Destructuring datatype constructor binder `Ctor(a, b)`.
                     if !self.at(&TokenKind::RParen) {
-                        vars.extend(
-                            self.parse_bound_var_list_inner(
-                                allow_domain,
-                                Some((cur_rhs, &cur_path)),
-                            ),
-                        );
+                        vars.extend(self.parse_bound_var_list_inner(
+                            allow_domain,
+                            Some((cur_rhs, Some(name.name.as_str()), &cur_path)),
+                        ));
                     }
                     self.expect(&TokenKind::RParen, "')' expected in constructor binder");
                 } else {

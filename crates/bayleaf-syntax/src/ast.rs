@@ -590,6 +590,8 @@ pub struct CalcLine {
     pub hints: Vec<BlockStmt>,
 }
 
+pub type DestructStep = (Option<String>, usize);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundVar {
     pub attrs: Vec<Attribute>,
@@ -597,7 +599,7 @@ pub struct BoundVar {
     pub ty: Option<TypeExpr>,
     pub domain: Option<Expr>,
     pub range: Option<Expr>,
-    pub destruct_path: Option<(usize, Vec<usize>)>,
+    pub destruct_path: Option<(usize, Vec<DestructStep>)>,
     pub span: Span,
 }
 

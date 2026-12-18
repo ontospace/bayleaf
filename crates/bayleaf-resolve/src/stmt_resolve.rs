@@ -1164,7 +1164,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         }
                     } else if vars.len() > 1 && pre_rhs.len() == 1 {
                         rhs_extracted(0)
-                            .and_then(|bt| resolve_destructured_ty(ctx, &bt, &[idx]))
+                            .and_then(|bt| resolve_destructured_ty(ctx, &bt, &[(None, idx)]))
                             .unwrap_or_else(|| ctx.unifier.fresh_proxy())
                     } else {
                         ctx.unifier.fresh_proxy()
@@ -1187,22 +1187,33 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     && let TypedAssignRhs::Expr(e) = &pre_rhs[0]
                 {
                     let base_rhs_ty = ctx.unifier.resolve(&e.ty);
-                    resolve_destructured_ty(ctx, &base_rhs_ty, &[idx]).unwrap_or(ty)
+                    resolve_destructured_ty(ctx, &base_rhs_ty, &[(None, idx)]).unwrap_or(ty)
                 } else {
                     ty
                 };
+                let is_zero_ctor = matches!(init, Some(VarInit::Assign(_)))
+                    && bv.destruct_path.is_some()
+                    && bv.ty.is_none()
+                    && is_zero_arg_destruct_ctor(
+                        ctx,
+                        &ctx.unifier.resolve(&final_ty),
+                        &bv.name.name,
+                    )
+                    .is_some();
                 if bv.ty.is_none() {
                     scope.unannotated_locals.insert(id);
                 }
-                scope.insert(
-                    bv.name.name.clone(),
-                    LocalBinding {
-                        id,
-                        ty: final_ty.clone(),
-                        is_ghost: *is_ghost,
-                        is_mutable: true,
-                    },
-                );
+                if !is_zero_ctor {
+                    scope.insert(
+                        bv.name.name.clone(),
+                        LocalBinding {
+                            id,
+                            ty: final_ty.clone(),
+                            is_ghost: *is_ghost,
+                            is_mutable: true,
+                        },
+                    );
+                }
                 r_vars.push(VarDeclHir {
                     id,
                     name: bv.name.name.clone(),
@@ -1266,6 +1277,113 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 };
             }
             scope.in_ghost_or_spec = prev_ghost;
+
+            if let Some(TypedVarInit::Assign(rhs_vec)) = &r_init
+                && vars.iter().any(|bv| bv.destruct_path.is_some())
+                && rhs_vec.iter().all(|r| matches!(r, TypedAssignRhs::Expr(_)))
+            {
+                let mut tmp_vars = Vec::with_capacity(rhs_vec.len());
+                let mut tmp_exprs = Vec::with_capacity(rhs_vec.len());
+                for r in rhs_vec {
+                    let TypedAssignRhs::Expr(e) = r else {
+                        continue;
+                    };
+                    let tid = ctx.alloc_local();
+                    let tname = format!("_var_pat_{}", tid.0);
+                    let tty = ctx.unifier.resolve(&e.ty);
+                    tmp_vars.push(VarDeclHir {
+                        id: tid,
+                        name: tname.clone(),
+                        ty: tty.clone(),
+                        is_ghost: *is_ghost,
+                        is_assumption: false,
+                        is_new: false,
+                        default: None,
+                        span: e.span,
+                    });
+                    tmp_exprs.push(TypedExpr {
+                        kind: TypedExprKind::Local(tid, tname),
+                        ty: tty,
+                        span: e.span,
+                    });
+                }
+                let mut kept_vars = Vec::with_capacity(r_vars.len());
+                let mut destruct_rhs = Vec::with_capacity(r_vars.len());
+                let mut ctor_asserts = Vec::new();
+                for (idx, (bv, mut rv)) in vars.iter().zip(r_vars).enumerate() {
+                    let ext = if let Some((rhs_idx, path)) = &bv.destruct_path {
+                        let base = tmp_exprs.get(*rhs_idx).cloned().unwrap_or(TypedExpr {
+                            kind: TypedExprKind::BoolLit(false),
+                            ty: Ty::Error,
+                            span: bv.span,
+                        });
+                        crate::expr_resolve::build_destructured_expr(ctx, base, path, bv.span)
+                    } else if vars.len() > 1 && tmp_exprs.len() == 1 {
+                        crate::expr_resolve::build_destructured_expr(
+                            ctx,
+                            tmp_exprs[0].clone(),
+                            &[(None, idx)],
+                            bv.span,
+                        )
+                    } else {
+                        tmp_exprs.get(idx).cloned().unwrap_or(TypedExpr {
+                            kind: TypedExprKind::BoolLit(false),
+                            ty: Ty::Error,
+                            span: bv.span,
+                        })
+                    };
+                    if bv.destruct_path.is_some()
+                        && bv.ty.is_none()
+                        && let Some((dt_id, ctor_idx)) =
+                            is_zero_arg_destruct_ctor(ctx, &ext.ty, &bv.name.name)
+                    {
+                        ctor_asserts.push(TypedStmt {
+                            kind: TypedStmtKind::Assert {
+                                label: None,
+                                expr: TypedExpr {
+                                    kind: TypedExprKind::DatatypeDiscriminator {
+                                        receiver: Box::new(ext),
+                                        datatype: dt_id,
+                                        ctor_idx,
+                                    },
+                                    ty: Ty::Bool,
+                                    span: bv.span,
+                                },
+                                by_block: None,
+                                is_split_here: false,
+                                is_focus: false,
+                            },
+                            span: bv.span,
+                        });
+                    } else {
+                        let _ = ctx.unifier.unify(&rv.ty, &ext.ty);
+                        rv.ty = ctx.unifier.resolve(&rv.ty);
+                        kept_vars.push(rv);
+                        destruct_rhs.push(TypedAssignRhs::Expr(ext));
+                    }
+                }
+                let mut block_stmts = vec![TypedStmt {
+                    kind: TypedStmtKind::VarDecl {
+                        vars: tmp_vars,
+                        init: r_init,
+                    },
+                    span: *span,
+                }];
+                block_stmts.extend(ctor_asserts);
+                if !kept_vars.is_empty() {
+                    block_stmts.push(TypedStmt {
+                        kind: TypedStmtKind::VarDecl {
+                            vars: kept_vars,
+                            init: Some(TypedVarInit::Assign(destruct_rhs)),
+                        },
+                        span: *span,
+                    });
+                }
+                return TypedStmt {
+                    kind: TypedStmtKind::Block(block_stmts),
+                    span: *span,
+                };
+            }
 
             TypedStmt {
                 kind: TypedStmtKind::VarDecl {
@@ -3616,25 +3734,55 @@ fn reveal_expr_span(expr: &Expr) -> bayleaf_core::Span {
 }
 
 #[must_use]
-pub fn resolve_destructured_ty(ctx: &ResolverCtx, rhs_ty: &Ty, path: &[usize]) -> Option<Ty> {
+pub(crate) fn find_destruct_ctor<'a>(
+    dt: &'a crate::hir::DatatypeHir,
+    ctor_opt: Option<&str>,
+) -> Option<&'a crate::hir::DatatypeCtorHir> {
+    ctor_opt.map_or_else(
+        || (dt.ctors.len() == 1).then(|| &dt.ctors[0]),
+        |cname| dt.ctors.iter().find(|c| c.name == cname),
+    )
+}
+
+pub(crate) fn is_zero_arg_destruct_ctor(
+    ctx: &ResolverCtx,
+    ty: &Ty,
+    name: &str,
+) -> Option<(DefId, usize)> {
+    let Ty::Datatype { id, .. } = ty.unwrap_ghost().unwrap_subset_base() else {
+        return None;
+    };
+    let dt = ctx.datatype(*id)?;
+    dt.ctors
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.name == name && c.params.is_empty())
+        .map(|(idx, _)| (*id, idx))
+}
+
+#[must_use]
+pub fn resolve_destructured_ty(
+    ctx: &ResolverCtx,
+    rhs_ty: &Ty,
+    path: &[(Option<String>, usize)],
+) -> Option<Ty> {
     let mut cur = rhs_ty.clone();
-    for &idx in path {
+    for (ctor_opt, idx) in path {
+        let idx = *idx;
         cur = match cur.unwrap_ghost().unwrap_subset_base().clone() {
             Ty::Tuple(elems) => elems.get(idx)?.unwrap_ghost().clone(),
             Ty::Datatype {
                 id: dt_id, args, ..
             } => {
                 let dt = ctx.datatype(dt_id)?;
-                if dt.ctors.len() != 1 {
-                    return None;
-                }
+                let ctor = find_destruct_ctor(dt, ctor_opt.as_deref())?;
                 let map: Vec<(u32, Ty)> = dt
                     .type_params
                     .iter()
                     .map(|tp| tp.id)
                     .zip(args.iter().cloned())
                     .collect();
-                dt.ctors[0].params.get(idx)?.ty.substitute_params(&map)
+                ctor.params.get(idx)?.ty.substitute_params(&map)
             }
             _ => return None,
         };
@@ -3643,9 +3791,14 @@ pub fn resolve_destructured_ty(ctx: &ResolverCtx, rhs_ty: &Ty, path: &[usize]) -
 }
 
 #[must_use]
-pub fn is_destructured_ghost(ctx: &ResolverCtx, rhs_ty: &Ty, path: &[usize]) -> bool {
+pub fn is_destructured_ghost(
+    ctx: &ResolverCtx,
+    rhs_ty: &Ty,
+    path: &[(Option<String>, usize)],
+) -> bool {
     let mut cur = rhs_ty.clone();
-    for &idx in path {
+    for (ctor_opt, idx) in path {
+        let idx = *idx;
         match cur.unwrap_ghost().unwrap_subset_base().clone() {
             Ty::Tuple(elems) => {
                 let Some(elem) = elems.get(idx) else {
@@ -3662,10 +3815,10 @@ pub fn is_destructured_ghost(ctx: &ResolverCtx, rhs_ty: &Ty, path: &[usize]) -> 
                 let Some(dt) = ctx.datatype(dt_id) else {
                     return false;
                 };
-                if dt.ctors.len() != 1 {
+                let Some(ctor) = find_destruct_ctor(dt, ctor_opt.as_deref()) else {
                     return false;
-                }
-                let Some(field) = dt.ctors[0].params.get(idx) else {
+                };
+                let Some(field) = ctor.params.get(idx) else {
                     return false;
                 };
                 if field.is_ghost {
@@ -3762,6 +3915,7 @@ fn wrap_guard_vars_branch(
             range: None,
             body: Box::new(cond_expr),
             triggers: Vec::new(),
+            has_induction: false,
         },
         ty: Ty::Bool,
         span: cond_span,

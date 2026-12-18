@@ -51,6 +51,7 @@ pub struct LowerCtx<'a> {
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub lit_unroll_scc: Option<(Option<usize>, DefId)>,
+    pub lit_unroll_all_rec: bool,
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
@@ -139,6 +140,7 @@ impl<'a> LowerCtx<'a> {
             instantiated_dt_is: HashMap::new(),
             def_rec_scc: None,
             lit_unroll_scc: None,
+            lit_unroll_all_rec: false,
             in_codatatype_ctor: false,
             heap_in_scope: false,
             in_ghost_wf: false,
@@ -577,7 +579,11 @@ impl<'a> LowerCtx<'a> {
                             format!("_System.Tuple{}._{i}", elems.len()),
                             vec![expr.clone()],
                         );
-                        let unboxed = self.unbox_expr(proj, e_ty);
+                        let unboxed = self.unbox_expr(proj.clone(), e_ty);
+                        if self.sort_of_ty(e_ty) != BoogieSort::Box {
+                            let rt = BoogieExpr::eq(self.box_expr(unboxed.clone(), e_ty), proj);
+                            acc = BoogieExpr::and(acc, rt);
+                        }
                         if let Some(ec) = self.type_constraint_at(&unboxed, e_ty, depth + 1) {
                             acc = BoogieExpr::and(acc, ec);
                         }

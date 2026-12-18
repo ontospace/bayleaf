@@ -3656,4 +3656,105 @@ method BadCall() {
             "twostate predicate rejects newly allocated argument for non-new parameter",
         );
     }
+
+    #[test]
+    fn wave2d_forall_and_induction_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost function Fib(n: nat): nat { if n < 2 then n else Fib(n - 2) + Fib(n - 1) }
+lemma FibEven(n: nat) ensures Fib(n) % 2 == 0 <==> n % 3 == 0 {
+  if n >= 2 { FibEven(n - 2); FibEven(n - 1); }
+}
+lemma FibAll() ensures forall n :: 0 <= n ==> (Fib(n) % 2 == 0 <==> n % 3 == 0) {
+  forall n | 0 <= n { FibEven(n); }
+}
+lemma CalcForall(n: nat) ensures forall i :: 0 <= i < n ==> i + 0 == i {
+  forall i | 0 <= i < n { calc { i + 0; i; } }
+}
+method ArrForall(n: nat) returns (a: array<int>)
+  requires n >= 2
+  ensures a.Length == n && forall i :: 0 <= i < n ==> a[i] == i
+{
+  a := new int[n](_ => 99);
+  forall i | 0 <= i < n { a[i] := i; }
+}
+method Arr2DFrame() {
+  var m := new int[3, 3];
+  m[0, 0] := 7;
+  var s := {0, 2};
+  forall k | k in s { m[k, 1] := 0; }
+  assert m[0, 1] == 0 && m[0, 0] == 7;
+}
+datatype List<T> = Nil | Cons(hd: T, tl: List<T>)
+function App<T>(xs: List<T>, ys: List<T>): List<T> {
+  match xs case Nil => ys case Cons(h, t) => Cons(h, App(t, ys))
+}
+lemma QuantInd<T>(xs: List<T>)
+  ensures App(xs, Nil) == xs
+{
+  assert forall ws: List<T> {:induction} :: App(ws, Nil) == ws;
+}
+lemma NegDec(x: int) requires x <= 0 ensures App(Cons(1, Nil), Nil) == Cons(1, Nil) decreases -x {
+  var y := x + 1;
+}
+",
+            "proof forall inference, aggregate heap forall, quantifier induction, and decreases -x induction",
+        );
+    }
+
+    #[test]
+    fn wave2d_multiset_tuple_destructure_and_lit_regressions() {
+        assert_verify_ok(
+            &[],
+            r"
+trait T { ghost function f(): nat }
+class C extends T {
+  constructor() {}
+  ghost function f(): nat { 0 }
+}
+datatype Foo = Bar(x: int)
+datatype L = Nil | Cons(h: int, t: L)
+ghost function {:opaque} Hidden(): (int, int) { (5, 7) }
+lemma TupEta(y: int, z: int) requires y == Hidden().0 && z == Hidden().1 ensures (y, z) == Hidden() {}
+function Fact(n: nat): nat { if n == 0 then 1 else n * Fact(n - 1) }
+function Fact6(n: nat): nat { Fact(n + 6) }
+method CheckAll(xs: L) requires xs.Cons? {
+  var c := new C();
+  var g: T := c;
+  assert c.f() == 0 && g.f() == 0;
+  assert (var (Bar(a), b) := (Bar(1), 2); a + b) == 3;
+  var Cons(h, t) := xs;
+  assert Cons(h, t) == xs;
+  var a: int;
+  a :| a % 5 == 0 && a % 7 == 0;
+  assert Fact6(0) == 720;
+}
+",
+            "trait dtype, nested & multi-ctor destructuring, AssignSuchThat witness, tuple eta, Lit unrolling",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+datatype List = Nil | Cons(head: int, tail: List)
+ghost function BadZeroCtor(xs: List): int requires xs.Cons? {
+  var Cons(h, Nil) := xs; h
+}
+",
+            "rejects unsafe zero-arg constructor pattern in let destructuring",
+        );
+
+        assert_verify_err(
+            &[],
+            r"
+datatype Option<A> = Some(val: A) | None
+method BadVarPat() {
+  var x: Option<int> := None;
+  var Some(m) := x;
+}
+",
+            "rejects unsafe constructor pattern in var destructuring",
+        );
+    }
 }

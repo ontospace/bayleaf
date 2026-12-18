@@ -2803,6 +2803,21 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
         let ctor_name = format!("#_System._tuple#{arity}._#Make{arity}");
         let is_name = format!("$Is_Tuple{arity}");
         let mut uses = vec![dt_name.clone(), ctor_name.clone(), is_name.clone()];
+        let eta_d = BoogieExpr::var("d");
+        let eta_is = BoogieExpr::app(&is_name, vec![eta_d.clone()]);
+        let eta_args: Vec<BoogieExpr> = (0..arity)
+            .map(|i| BoogieExpr::app(format!("{dt_name}._{i}"), vec![eta_d.clone()]))
+            .collect();
+        let eta_ctor = BoogieExpr::app(&ctor_name, eta_args);
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("d".to_owned(), BoogieSort::Datatype)],
+                vec![vec![eta_is.clone()]],
+                None,
+                BoogieExpr::implies(eta_is, BoogieExpr::eq(eta_d, eta_ctor)),
+            ),
+            uses: uses.clone(),
+        });
         let proj_names: Vec<String> = (0..arity).map(|i| format!("{dt_name}._{i}")).collect();
         uses.extend(proj_names.iter().cloned());
 
@@ -3756,6 +3771,81 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
 
             // Literal unrolling axiom for recursive functions (matches Dafny's `{ F($LS($ly), Lit(...)) }`)
             if f.is_recursive && !value_params.is_empty() {
+                let mut dec_ids = HashSet::new();
+                if f.has_explicit_decreases {
+                    for d in &f.decreases {
+                        if let TypedDecreases::Expr(de) = d {
+                            collect_expr_local_ids(de, &mut dec_ids);
+                        }
+                    }
+                }
+                let wrap_subset = f.has_explicit_decreases
+                    && (f
+                        .this_param
+                        .as_ref()
+                        .is_some_and(|tp| dec_ids.contains(&tp.id))
+                        || f.params.iter().any(|p| dec_ids.contains(&p.id)));
+                let mut lit_args = Vec::new();
+                let mut lit_env = HashMap::new();
+                if let Some(tp) = &f.this_param {
+                    let v = BoogieExpr::var(format!("v_{}", tp.id.0));
+                    let arg = if !wrap_subset || dec_ids.contains(&tp.id) {
+                        ctx.lit_wrap(v, &tp.ty)
+                    } else {
+                        v
+                    };
+                    lit_env.insert(tp.id, arg.clone());
+                    lit_args.push(arg);
+                }
+                for p in &f.params {
+                    let v = BoogieExpr::var(format!("v_{}", p.id.0));
+                    let arg = if !wrap_subset || dec_ids.contains(&p.id) {
+                        ctx.lit_wrap(v, &p.ty)
+                    } else {
+                        v
+                    };
+                    lit_env.insert(p.id, arg.clone());
+                    lit_args.push(arg);
+                }
+                let lit_lhs = f_call_with_ly(Some(ls_ly.clone()), lit_args.clone());
+                let mut lit_req_args = Vec::new();
+                if is_twostate {
+                    lit_req_args.push(BoogieExpr::var("$Heap_old"));
+                }
+                if uses_heap {
+                    lit_req_args.push(BoogieExpr::var("$Heap"));
+                }
+                for (_, tv) in &type_tag_vars {
+                    lit_req_args.push(tv.clone());
+                }
+                lit_req_args.extend(lit_args);
+                let lit_can_call = BoogieExpr::app(&can_call, lit_req_args);
+                ctx.cur_this = f.this_param.as_ref().map(|tp| {
+                    lit_env
+                        .get(&tp.id)
+                        .cloned()
+                        .unwrap_or_else(|| BoogieExpr::var(format!("v_{}", tp.id.0)))
+                });
+                ctx.lit_unroll_scc = Some((f.scc_id, f.id));
+                let raw_lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
+                let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
+                ctx.lit_unroll_scc = None;
+                let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
+                let mut qvars = vec![("$ly".to_owned(), BoogieSort::LayerType)];
+                qvars.extend(req_params);
+                ctx.decls.push(BoogieDecl::Axiom {
+                    expr: BoogieExpr::forall(
+                        qvars,
+                        vec![vec![lit_lhs]],
+                        Some(3),
+                        BoogieExpr::implies(BoogieExpr::and(reveal_guard, lit_can_call), lit_eq),
+                    ),
+                    uses,
+                });
+            } else if !f.is_recursive
+                && !value_params.is_empty()
+                && expr_calls_any_recursive(body, ctx)
+            {
                 let mut lit_args = Vec::new();
                 let mut lit_env = HashMap::new();
                 if let Some(tp) = &f.this_param {
@@ -3768,7 +3858,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     lit_env.insert(p.id, lit.clone());
                     lit_args.push(lit);
                 }
-                let lit_lhs = f_call_with_ly(Some(ls_ly.clone()), lit_args.clone());
+                let lit_lhs = f_call_with_ly(None, lit_args.clone());
                 let mut lit_req_args = Vec::new();
                 if is_twostate {
                     lit_req_args.push(BoogieExpr::var("$Heap_old"));
@@ -3785,16 +3875,14 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     .this_param
                     .as_ref()
                     .map(|tp| ctx.lit_wrap(BoogieExpr::var(format!("v_{}", tp.id.0)), &tp.ty));
-                ctx.lit_unroll_scc = Some((f.scc_id, f.id));
-                let raw_lit_body = lower_expr(ctx, body, &lit_env, Some(ls_ly));
+                ctx.lit_unroll_all_rec = true;
+                let raw_lit_body = lower_expr(ctx, body, &lit_env, None);
                 let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
-                ctx.lit_unroll_scc = None;
+                ctx.lit_unroll_all_rec = false;
                 let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
-                let mut qvars = vec![("$ly".to_owned(), BoogieSort::LayerType)];
-                qvars.extend(req_params);
                 ctx.decls.push(BoogieDecl::Axiom {
                     expr: BoogieExpr::forall(
-                        qvars,
+                        req_params,
                         vec![vec![lit_lhs]],
                         Some(3),
                         BoogieExpr::implies(BoogieExpr::and(reveal_guard, lit_can_call), lit_eq),
@@ -4163,6 +4251,25 @@ fn expr_uses_any_local(
         }
         _ => false,
     }
+}
+
+fn collect_expr_local_ids(expr: &TypedExpr, out: &mut HashSet<bayleaf_resolve::LocalId>) {
+    let _ = crate::lower::expr::expr_any(expr, &mut |e| {
+        if let TypedExprKind::Local(id, _) = &e.kind {
+            out.insert(*id);
+        }
+        false
+    });
+}
+
+fn expr_calls_any_recursive(expr: &TypedExpr, ctx: &LowerCtx<'_>) -> bool {
+    crate::lower::expr::expr_any(expr, &mut |e| match &e.kind {
+        TypedExprKind::FunctionCall { func, .. } => ctx
+            .functions_by_id
+            .get(func)
+            .is_some_and(|c| c.is_recursive),
+        _ => false,
+    })
 }
 
 fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {

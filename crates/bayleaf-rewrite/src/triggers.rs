@@ -170,12 +170,27 @@ fn rewrite_stmt(stmt: &mut TypedStmt) {
                 rewrite_expr_quantifiers(a);
             }
         }
+        TypedStmtKind::Forall {
+            range,
+            ensures,
+            body,
+            ..
+        } => {
+            if let Some(r) = range {
+                rewrite_expr_quantifiers(r);
+            }
+            for e in ensures {
+                rewrite_expr_quantifiers(e);
+            }
+            if let Some(b) = body {
+                rewrite_stmt_list(b);
+            }
+        }
         TypedStmtKind::VarDecl { init: None, .. }
         | TypedStmtKind::For { .. }
         | TypedStmtKind::Match { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
-        | TypedStmtKind::Forall { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -322,6 +337,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
             range,
             body,
             triggers,
+            has_induction,
         } => {
             if let Some(r) = range {
                 rewrite_expr_quantifiers(r);
@@ -365,6 +381,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr) {
                                 range: None,
                                 body: Box::new(conj),
                                 triggers: auto_t,
+                                has_induction: *has_induction,
                             },
                             ty: Ty::Bool,
                             span: expr.span,
