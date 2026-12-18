@@ -400,6 +400,46 @@ fn check_incompatible_attrs(ctx: &mut ResolverCtx, attrs: &[Attribute]) {
     }
 }
 
+fn extract_resource_limit(attrs: &[Attribute], opts: &DafnyOptions) -> Option<u64> {
+    if let Some(attr) = attrs.iter().find(|a| a.name == "resource_limit")
+        && let Some(Expr::IntLit(raw, _)) = attr.args.first()
+        && let Ok(n) = raw.replace('_', "").parse::<u64>()
+    {
+        return Some(n);
+    }
+    if let Some(attr) = attrs.iter().find(|a| a.name == "rlimit")
+        && let Some(Expr::IntLit(raw, _)) = attr.args.first()
+        && let Ok(n) = raw.replace('_', "").parse::<u64>()
+    {
+        return Some(n.saturating_mul(1000));
+    }
+    if let Some(attr) = attrs.iter().find(|a| a.name == "timeLimitMultiplier")
+        && let Some(Expr::IntLit(raw, _)) = attr.args.first()
+        && let Ok(mult) = raw.replace('_', "").parse::<u64>()
+        && let Some(base) = opts.resource_limit
+    {
+        return Some(base.saturating_mul(mult));
+    }
+    None
+}
+
+fn extract_time_limit(attrs: &[Attribute], opts: &DafnyOptions) -> Option<u64> {
+    if let Some(attr) = attrs.iter().find(|a| a.name == "timeLimit")
+        && let Some(Expr::IntLit(raw, _)) = attr.args.first()
+        && let Ok(n) = raw.replace('_', "").parse::<u64>()
+    {
+        return Some(opts.verification_time_limit.map_or(n, |cli| n.min(cli)));
+    }
+    if let Some(attr) = attrs.iter().find(|a| a.name == "timeLimitMultiplier")
+        && let Some(Expr::IntLit(raw, _)) = attr.args.first()
+        && let Ok(mult) = raw.replace('_', "").parse::<u64>()
+        && let Some(base) = opts.verification_time_limit
+    {
+        return Some(base.saturating_mul(mult));
+    }
+    None
+}
+
 fn build_type_params(
     ctx: &mut ResolverCtx,
     params: &[TypeParam],
@@ -766,6 +806,8 @@ fn register_iterator(
         is_recursive: false,
         scc_id: None,
         fuel: None,
+        resource_limit: None,
+        time_limit: None,
         type_params: tp_hirs.clone(),
         k_param: None,
         this_param: None,
@@ -805,6 +847,8 @@ fn register_iterator(
         scc_id: None,
         induction_disabled: false,
         induction_vars: Vec::new(),
+        resource_limit: None,
+        time_limit: None,
         type_params: tp_hirs,
         k_param: None,
         this_param: None,
@@ -1567,6 +1611,8 @@ fn apply_refinement(
                     is_recursive: false,
                     scc_id: None,
                     fuel: orig_f_hir.fuel,
+                    resource_limit: orig_f_hir.resource_limit,
+                    time_limit: orig_f_hir.time_limit,
                     type_params: tp_hirs,
                     k_param: None,
                     this_param: None,
@@ -2106,6 +2152,8 @@ fn clone_inherited_module_functions(
             is_recursive: false,
             scc_id: None,
             fuel: orig_f_hir.fuel,
+            resource_limit: orig_f_hir.resource_limit,
+            time_limit: orig_f_hir.time_limit,
             type_params: tp_hirs,
             k_param: None,
             this_param: None,
@@ -2190,6 +2238,8 @@ fn clone_inherited_module_methods(
             scc_id: None,
             induction_disabled: orig_m_hir.induction_disabled,
             induction_vars: Vec::new(),
+            resource_limit: orig_m_hir.resource_limit,
+            time_limit: orig_m_hir.time_limit,
             type_params: tp_hirs,
             k_param: None,
             this_param: None,
@@ -4160,6 +4210,8 @@ fn register_function(
     let is_axiom = has_attr(&f.attrs, "axiom");
     let is_concurrent = has_attr(&f.attrs, "concurrent");
     let verify_disabled = attr_bool(&f.attrs, "verify") == Some(false);
+    let resource_limit = extract_resource_limit(&f.attrs, opts);
+    let time_limit = extract_time_limit(&f.attrs, opts);
 
     ctx.program.functions.push(FunctionHir {
         id,
@@ -4179,6 +4231,8 @@ fn register_function(
         is_recursive: false,
         scc_id: None,
         fuel,
+        resource_limit,
+        time_limit,
         type_params: tp_hirs,
         k_param: None,
         this_param: None,
@@ -4287,6 +4341,8 @@ fn register_method(
     let induction_disabled = attr_bool(&m.attrs, "induction") == Some(false);
     let is_ghost = is_lemma || m.is_ghost;
     let is_test = has_attr(&m.attrs, "test");
+    let resource_limit = extract_resource_limit(&m.attrs, opts);
+    let time_limit = extract_time_limit(&m.attrs, opts);
 
     ctx.program.methods.push(MethodHir {
         id,
@@ -4307,6 +4363,8 @@ fn register_method(
         scc_id: None,
         induction_disabled,
         induction_vars: Vec::new(),
+        resource_limit,
+        time_limit,
         type_params: tp_hirs,
         k_param: None,
         this_param: None,
@@ -4649,6 +4707,16 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
         combined_tp.extend(pf.type_param_map.clone());
         let allow_implicit = pf.decl.type_params.is_empty();
+        let ordered_tps: Vec<(String, u32)> = pf
+            .decl
+            .type_params
+            .iter()
+            .filter_map(|tp| {
+                combined_tp
+                    .get(&tp.name.name)
+                    .map(|&id| (tp.name.name.clone(), id))
+            })
+            .collect();
         let mut extra_tps: Vec<TypeParamHir> = Vec::new();
         let mut params = Vec::with_capacity(pf.decl.params.len());
         for p in &pf.decl.params {
@@ -4659,6 +4727,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     pf.mod_idx,
                     &mut combined_tp,
                     allow_implicit.then_some(&mut extra_tps),
+                    &ordered_tps,
                     t,
                 ),
                 None => ctx.unifier.fresh_proxy(),
@@ -4691,6 +4760,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     pf.mod_idx,
                     &mut combined_tp,
                     allow_implicit.then_some(&mut extra_tps),
+                    &ordered_tps,
                     t,
                 )
             }),
@@ -4729,6 +4799,16 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
         combined_tp.extend(pm.type_param_map.clone());
         let allow_implicit = pm.decl.type_params.is_empty();
+        let ordered_tps: Vec<(String, u32)> = pm
+            .decl
+            .type_params
+            .iter()
+            .filter_map(|tp| {
+                combined_tp
+                    .get(&tp.name.name)
+                    .map(|&id| (tp.name.name.clone(), id))
+            })
+            .collect();
         let mut extra_tps: Vec<TypeParamHir> = Vec::new();
         let mut params = Vec::with_capacity(pm.decl.params.len());
         for p in &pm.decl.params {
@@ -4739,6 +4819,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     pm.mod_idx,
                     &mut combined_tp,
                     allow_implicit.then_some(&mut extra_tps),
+                    &ordered_tps,
                     t,
                 ),
                 None => ctx.unifier.fresh_proxy(),
@@ -4768,6 +4849,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     pm.mod_idx,
                     &mut combined_tp,
                     allow_implicit.then_some(&mut extra_tps),
+                    &ordered_tps,
                     t,
                 ),
                 None => ctx.unifier.fresh_proxy(),
@@ -5383,7 +5465,7 @@ pub fn resolve_type_expr<S: BuildHasher>(
 ) -> Ty {
     let mut tp_copy: HashMap<String, u32> =
         type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, te)
+    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, &[], te)
 }
 
 fn fill_omitted_named_args(
@@ -5392,8 +5474,9 @@ fn fill_omitted_named_args(
     resolved_args: &mut Vec<Ty>,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
+    ordered_tps: &[(String, u32)],
 ) {
-    for tp in expected_tps.iter().skip(resolved_args.len()) {
+    for (arg_idx, tp) in expected_tps.iter().enumerate().skip(resolved_args.len()) {
         if let Some(&id) = type_params.get(&tp.name) {
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -5412,6 +5495,11 @@ fn fill_omitted_named_args(
                 id,
                 name: tp.name.clone(),
             });
+        } else if let Some((pname, pid)) = ordered_tps.get(arg_idx) {
+            resolved_args.push(Ty::TypeParam {
+                id: *pid,
+                name: pname.clone(),
+            });
         } else {
             resolved_args.push(ctx.unifier.fresh_proxy());
         }
@@ -5424,6 +5512,7 @@ fn resolve_type_expr_impl(
     mod_idx: usize,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
+    ordered_tps: &[(String, u32)],
     te: &TypeExpr,
 ) -> Ty {
     match te {
@@ -5455,7 +5544,14 @@ fn resolve_type_expr_impl(
             elems, ghost_elems, ..
         } => {
             if elems.len() == 1 && !ghost_elems.first().copied().unwrap_or(false) {
-                return resolve_type_expr_impl(ctx, mod_idx, type_params, implicit_tps, &elems[0]);
+                return resolve_type_expr_impl(
+                    ctx,
+                    mod_idx,
+                    type_params,
+                    implicit_tps,
+                    ordered_tps,
+                    &elems[0],
+                );
             }
             let mut resolved = Vec::with_capacity(elems.len());
             for (idx, e) in elems.iter().enumerate() {
@@ -5464,6 +5560,7 @@ fn resolve_type_expr_impl(
                     mod_idx,
                     type_params,
                     implicit_tps.as_deref_mut(),
+                    ordered_tps,
                     e,
                 );
                 if ghost_elems.get(idx).copied().unwrap_or(false) {
@@ -5484,10 +5581,12 @@ fn resolve_type_expr_impl(
                     mod_idx,
                     type_params,
                     implicit_tps.as_deref_mut(),
+                    ordered_tps,
                     p,
                 ));
             }
-            let r_ret = resolve_type_expr_impl(ctx, mod_idx, type_params, implicit_tps, ret);
+            let r_ret =
+                resolve_type_expr_impl(ctx, mod_idx, type_params, implicit_tps, ordered_tps, ret);
             Ty::Arrow {
                 kind: *kind,
                 params: r_params,
@@ -5504,6 +5603,7 @@ fn resolve_type_expr_impl(
                     mod_idx,
                     type_params,
                     implicit_tps.as_deref_mut(),
+                    ordered_tps,
                     a,
                 ));
             }
@@ -5626,6 +5726,7 @@ fn resolve_type_expr_impl(
                         &mut resolved_args,
                         type_params,
                         implicit_tps,
+                        ordered_tps,
                     );
                     Ty::Datatype {
                         id,
@@ -5644,6 +5745,7 @@ fn resolve_type_expr_impl(
                         &mut resolved_args,
                         type_params,
                         implicit_tps,
+                        ordered_tps,
                     );
                     let mapping: Vec<(u32, Ty)> = tps
                         .iter()
@@ -5674,6 +5776,7 @@ fn resolve_type_expr_impl(
                         &mut resolved_args,
                         type_params,
                         implicit_tps,
+                        ordered_tps,
                     );
                     Ty::Opaque {
                         id,
@@ -5688,6 +5791,7 @@ fn resolve_type_expr_impl(
                         &mut resolved_args,
                         type_params,
                         implicit_tps,
+                        ordered_tps,
                     );
                     let mapping: Vec<(u32, Ty)> = params
                         .into_iter()
@@ -5709,6 +5813,7 @@ fn resolve_type_expr_impl(
                             &mut resolved_args,
                             type_params,
                             implicit_tps,
+                            ordered_tps,
                         );
                         let mapping: Vec<(u32, Ty)> =
                             tps.into_iter().map(|tp| tp.id).zip(resolved_args).collect();
@@ -5730,6 +5835,7 @@ fn resolve_type_expr_impl(
                         &mut resolved_args,
                         type_params,
                         implicit_tps,
+                        ordered_tps,
                     );
                     Ty::Class {
                         id,
@@ -5748,6 +5854,7 @@ fn resolve_type_expr_impl(
                         &mut resolved_args,
                         type_params,
                         implicit_tps,
+                        ordered_tps,
                     );
                     Ty::Trait {
                         id,

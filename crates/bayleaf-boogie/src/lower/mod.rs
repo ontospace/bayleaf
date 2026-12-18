@@ -563,19 +563,23 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn lit_wrap(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
-        match self.sort_of_ty(ty) {
-            BoogieSort::Bool => BoogieExpr::app("LitBool", vec![expr]),
-            BoogieSort::Int => BoogieExpr::app("LitInt", vec![expr]),
-            BoogieSort::Char => BoogieExpr::app("LitChar", vec![expr]),
-            BoogieSort::Real => BoogieExpr::app("LitReal", vec![expr]),
-            BoogieSort::Seq => BoogieExpr::app("LitSeq", vec![expr]),
-            BoogieSort::Set => BoogieExpr::app("LitSet", vec![expr]),
-            BoogieSort::MultiSet => BoogieExpr::app("LitMultiSet", vec![expr]),
-            BoogieSort::Map => BoogieExpr::app("LitMap", vec![expr]),
-            BoogieSort::Datatype => BoogieExpr::app("LitDt", vec![expr]),
-            BoogieSort::Box => BoogieExpr::app("LitBox", vec![expr]),
-            _ => expr,
+        let wrapper = match self.sort_of_ty(ty) {
+            BoogieSort::Bool => "LitBool",
+            BoogieSort::Int => "LitInt",
+            BoogieSort::Char => "LitChar",
+            BoogieSort::Real => "LitReal",
+            BoogieSort::Seq => "LitSeq",
+            BoogieSort::Set => "LitSet",
+            BoogieSort::MultiSet => "LitMultiSet",
+            BoogieSort::Map => "LitMap",
+            BoogieSort::Datatype => "LitDt",
+            BoogieSort::Box => "LitBox",
+            _ => return expr,
+        };
+        if matches!(&expr, BoogieExpr::App(func, _) if func == wrapper) {
+            return expr;
         }
+        BoogieExpr::app(wrapper, vec![expr])
     }
 
     #[must_use]

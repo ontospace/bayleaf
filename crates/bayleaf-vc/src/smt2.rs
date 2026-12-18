@@ -45,11 +45,11 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
     let mut out = String::with_capacity(8192);
     out.push_str(BASE_Z3_OPTIONS);
 
-    if let Some(secs) = opts.verification_time_limit {
+    if let Some(secs) = plan.time_limit.or(opts.verification_time_limit) {
         let ms = secs.saturating_mul(1000);
         let _ = writeln!(out, "(set-option :timeout {ms})");
     }
-    if let Some(rlimit) = opts.resource_limit {
+    if let Some(rlimit) = plan.resource_limit.or(opts.resource_limit) {
         let _ = writeln!(out, "(set-option :rlimit {rlimit})");
     }
     if let Some(seed) = opts.random_seed {
@@ -85,7 +85,8 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
             let _ = writeln!(out, "(set-option :smt.random_seed {seed})");
         }
     }
-    for sopt in &opts.solver_options {
+    for raw_sopt in &opts.solver_options {
+        let sopt = raw_sopt.strip_prefix("O:").unwrap_or(raw_sopt);
         if let Some((k, v)) = sopt.split_once('=') {
             let _ = writeln!(out, "(set-option :{k} {v})");
         } else {

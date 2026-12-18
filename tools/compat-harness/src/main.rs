@@ -664,7 +664,10 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                 continue;
             }
             let expects_verify_err = expect_text.lines().any(|l| {
-                l.contains("Dafny program verifier finished") && !l.contains(", 0 errors")
+                l.contains("Dafny program verifier finished")
+                    && (!l.contains(", 0 errors")
+                        || l.contains("out of resource")
+                        || l.contains("time out"))
             });
             let extra_flags = extract_upstream_flags(&file, &text);
             items.push(LitVerifyItem {
@@ -1215,6 +1218,7 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
                 | "--general-newtypes"
                 | "--standard-libraries"
                 | "--induction"
+                | "--resource-limit"
         ) {
             if let Some(next_raw) = toks.get(idx + 1) {
                 let val = next_raw.trim_matches('"');
@@ -1257,6 +1261,7 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
             || tok.starts_with("--track-print-effects")
             || tok.starts_with("--manual-triggers")
             || tok.starts_with("--induction")
+            || tok.starts_with("--resource-limit")
         {
             flags.push(tok.to_owned());
         }

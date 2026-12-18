@@ -932,19 +932,33 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 } else {
                     lines[idx].op_k.clone().or_else(|| default_op_k.clone())
                 };
-                let step_expr = calc_step_expr(
-                    op,
-                    step_k,
-                    lines[idx].expr.clone(),
-                    lines[idx + 1].expr.clone(),
-                    lines[idx].expr.span,
-                );
-                let mut check_branch = lines[idx]
-                    .hints
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let mut check_branch = Vec::new();
+                let step_expr = if op == BinOp::Implies {
+                    check_branch.push(TypedStmt {
+                        kind: TypedStmtKind::Assume {
+                            expr: lines[idx].expr.clone(),
+                        },
+                        span: lines[idx].expr.span,
+                    });
+                    lines[idx + 1].expr.clone()
+                } else if op == BinOp::Explies {
+                    check_branch.push(TypedStmt {
+                        kind: TypedStmtKind::Assume {
+                            expr: lines[idx + 1].expr.clone(),
+                        },
+                        span: lines[idx + 1].expr.span,
+                    });
+                    lines[idx].expr.clone()
+                } else {
+                    calc_step_expr(
+                        op,
+                        step_k,
+                        lines[idx].expr.clone(),
+                        lines[idx + 1].expr.clone(),
+                        lines[idx].expr.span,
+                    )
+                };
+                check_branch.extend(lines[idx].hints.iter().flatten().cloned());
                 check_branch.push(TypedStmt {
                     kind: TypedStmtKind::Assert {
                         label: None,

@@ -2104,7 +2104,10 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ("x".to_owned(), BoogieSort::Box),
                 ("o".to_owned(), BoogieSort::Box),
             ],
-            vec![vec![mult(uone.clone(), vo.clone())]],
+            vec![
+                vec![mult(uone.clone(), vo.clone())],
+                vec![uone.clone(), mult(vm.clone(), vo.clone())],
+            ],
             None,
             BoogieExpr::eq(
                 mult(uone, vo.clone()),

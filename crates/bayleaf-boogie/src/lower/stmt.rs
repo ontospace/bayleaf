@@ -1106,6 +1106,8 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             kind: "well-formedness",
             file_id: f.file_id,
             is_included: f.is_included,
+            resource_limit: f.resource_limit,
+            time_limit: f.time_limit,
             span: f.span,
             params,
             locals,
@@ -1337,6 +1339,8 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         scc_id: f.scc_id,
         induction_disabled: true,
         induction_vars: Vec::new(),
+        resource_limit: f.resource_limit,
+        time_limit: f.time_limit,
         type_params: f.type_params.clone(),
         this_param: f.this_param.clone(),
         params: f.params.clone(),
@@ -2390,6 +2394,8 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             kind: "correctness",
             file_id: m.file_id,
             is_included: m.is_included,
+            resource_limit: m.resource_limit,
+            time_limit: m.time_limit,
             span: m.span,
             params,
             locals: pb.locals,
@@ -2403,6 +2409,8 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             kind: "well-formedness",
             file_id: m.file_id,
             is_included: m.is_included,
+            resource_limit: m.resource_limit,
+            time_limit: m.time_limit,
             span: m.span,
             params,
             locals: pb.locals,
@@ -4812,6 +4820,64 @@ fn build_quant_ind_lt(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> Opt
     }
 }
 
+fn collect_assert_forall_inductive_binders(
+    ctx: &LowerCtx<'_>,
+    binders: &[bayleaf_resolve::VarDeclHir],
+    body: &TypedExpr,
+) -> Vec<usize> {
+    let mut changing_by_fn: HashMap<DefId, Vec<usize>> = HashMap::new();
+    let mut inductive_lids: HashSet<LocalId> = HashSet::new();
+    let _ = crate::lower::expr::expr_any(body, &mut |sub| {
+        if let TypedExprKind::FunctionCall { func, args, .. } = &sub.kind
+            && let Some(f) = ctx.functions_by_id.get(func).copied()
+            && f.is_recursive
+            && let Some(f_body) = &f.body
+        {
+            let changing = changing_by_fn.entry(*func).or_insert_with(|| {
+                let mut idxs = BTreeSet::new();
+                let _ = crate::lower::expr::expr_any(f_body, &mut |fsub| {
+                    if let TypedExprKind::FunctionCall {
+                        func: callee_id,
+                        args: fargs,
+                        ..
+                    } = &fsub.kind
+                        && (*callee_id == f.id
+                            || (f.scc_id.is_some()
+                                && ctx
+                                    .functions_by_id
+                                    .get(callee_id)
+                                    .is_some_and(|cf| cf.scc_id == f.scc_id)))
+                    {
+                        for (p_idx, (param, arg)) in f.params.iter().zip(fargs.iter()).enumerate() {
+                            if !matches!(&arg.kind, TypedExprKind::Local(id, _) if *id == param.id)
+                            {
+                                idxs.insert(p_idx);
+                            }
+                        }
+                    }
+                    false
+                });
+                idxs.into_iter().collect()
+            });
+            for &p_idx in &*changing {
+                if let Some(arg) = args.get(p_idx)
+                    && let TypedExprKind::Local(lid, _) = &arg.kind
+                {
+                    inductive_lids.insert(*lid);
+                }
+            }
+        }
+        false
+    });
+    binders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            (is_quant_inductive_ty(&b.ty) && inductive_lids.contains(&b.id)).then_some(i)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_multi_assert_forall_ih(
     pb: &mut ProcBuilder<'_, '_>,
@@ -4915,11 +4981,18 @@ fn lower_assert_forall_induction(
         )));
     }
 
-    let ind_indices: Vec<usize> = binders
+    let all_ind: Vec<usize> = binders
         .iter()
         .enumerate()
         .filter_map(|(i, b)| is_quant_inductive_ty(&b.ty).then_some(i))
         .collect();
+    let filtered = collect_assert_forall_inductive_binders(pb.ctx, binders, body);
+    let ind_indices = if filtered.is_empty() {
+        all_ind
+    } else {
+        filtered
+    };
+    let eff_ind_idx = ind_indices.first().copied().unwrap_or(ind_idx);
     let multi_ih = if (2..=3).contains(&ind_indices.len()) {
         build_multi_assert_forall_ih(pb, binders, &ind_indices, range, body, &sk_vars, &sk_env)
     } else {
@@ -4929,7 +5002,7 @@ fn lower_assert_forall_induction(
     if let Some(ih_quant) = multi_ih {
         then_cmds.push(BoogieCmd::Assume(ih_quant));
     } else {
-        let ind_b = &binders[ind_idx];
+        let ind_b = &binders[eff_ind_idx];
         let qname = pb.ctx.fresh_var("ind_p");
         let qsort = pb.ctx.sort_of_ty(&ind_b.ty);
         let qe = BoogieExpr::var(&qname);
@@ -4946,7 +5019,7 @@ fn lower_assert_forall_induction(
         {
             ih_guards.push(ac);
         }
-        if let Some(lt) = build_quant_ind_lt(&qe, &sk_vars[ind_idx], &ind_b.ty) {
+        if let Some(lt) = build_quant_ind_lt(&qe, &sk_vars[eff_ind_idx], &ind_b.ty) {
             ih_guards.push(lt);
         }
         let ih_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));

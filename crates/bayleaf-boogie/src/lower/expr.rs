@@ -240,7 +240,11 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 let bx = ctx.box_expr(le, &e.ty);
                 acc = BoogieExpr::app("Seq#Build", vec![acc, bx]);
             }
-            BoogieExpr::app("LitSeq", vec![acc])
+            if elems.iter().all(|e| is_lit_expr(ctx, e)) {
+                BoogieExpr::app("LitSeq", vec![acc])
+            } else {
+                acc
+            }
         }
         TypedExprKind::SeqComprehension { len, init } => {
             lower_seq_comprehension(ctx, len, init, env, fuel)
@@ -252,7 +256,11 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 let bx = ctx.box_expr(le, &e.ty);
                 acc = BoogieExpr::app("Set#UnionOne", vec![acc, bx]);
             }
-            BoogieExpr::app("LitSet", vec![acc])
+            if elems.iter().all(|e| is_lit_expr(ctx, e)) {
+                BoogieExpr::app("LitSet", vec![acc])
+            } else {
+                acc
+            }
         }
         TypedExprKind::MultiSetDisplay(elems) => {
             let mut acc = BoogieExpr::app("MultiSet#Empty", Vec::new());
@@ -261,7 +269,11 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                 let bx = ctx.box_expr(le, &e.ty);
                 acc = BoogieExpr::app("MultiSet#UnionOne", vec![acc, bx]);
             }
-            BoogieExpr::app("LitMultiSet", vec![acc])
+            if elems.iter().all(|e| is_lit_expr(ctx, e)) {
+                BoogieExpr::app("LitMultiSet", vec![acc])
+            } else {
+                acc
+            }
         }
         TypedExprKind::MultiSetFrom(inner) => {
             let li = lower_expr(ctx, inner, env, fuel);
@@ -283,7 +295,14 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                     vec![acc, ctx.box_expr(lk, &k.ty), ctx.box_expr(lv, &v.ty)],
                 );
             }
-            BoogieExpr::app("LitMap", vec![acc])
+            if entries
+                .iter()
+                .all(|(k, v)| is_lit_expr(ctx, k) && is_lit_expr(ctx, v))
+            {
+                BoogieExpr::app("LitMap", vec![acc])
+            } else {
+                acc
+            }
         }
         TypedExprKind::SetComprehension {
             kind,
@@ -471,7 +490,11 @@ pub fn lower_expr<S: BuildHasher + Clone>(
                     .collect();
                 BoogieExpr::app(full_name, lowered)
             };
-            BoogieExpr::app("LitDt", vec![term])
+            if args.iter().all(|a| is_lit_expr(ctx, a)) {
+                BoogieExpr::app("LitDt", vec![term])
+            } else {
+                term
+            }
         }
         TypedExprKind::DatatypeDiscriminator {
             receiver,
@@ -1247,6 +1270,9 @@ fn is_lit_expr(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
         TypedExprKind::SeqDisplay(es)
         | TypedExprKind::SetDisplay { elems: es, .. }
         | TypedExprKind::MultiSetDisplay(es) => es.iter().all(|e| is_lit_expr(ctx, e)),
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .all(|(k, v)| is_lit_expr(ctx, k) && is_lit_expr(ctx, v)),
         _ => false,
     }
 }
@@ -1906,6 +1932,26 @@ fn coerce_bv_width(expr: BoogieExpr, from_ty: &Ty, to_w: u32) -> BoogieExpr {
     }
 }
 
+fn coerce_bv_shift_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
+    if w == 0 {
+        return BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]);
+    }
+    if matches!(rhs_ty.unwrap_newtype_and_subset_base(), Ty::BitVec(_)) {
+        return coerce_bv_width(expr, rhs_ty, w);
+    }
+    let inner = unwrap_lit_int(expr);
+    if let BoogieExpr::IntLit(s) = &inner {
+        return BoogieExpr::BvLit(s.clone(), w);
+    }
+    let k = w.bit_width().min(w).max(1);
+    let narrow = BoogieExpr::IntToBv(k, Box::new(inner));
+    if k < w {
+        BoogieExpr::BvZeroExtend(w - k, Box::new(narrow))
+    } else {
+        narrow
+    }
+}
+
 fn lower_bv_binary(
     op: BinOp,
     w: u32,
@@ -1929,12 +1975,12 @@ fn lower_bv_binary(
         BinOp::ShiftLeft => Some(BoogieExpr::bin(
             BBinOp::BvShl,
             ll,
-            coerce_bv_width(lr, rhs_ty, w),
+            coerce_bv_shift_amt(lr, rhs_ty, w),
         )),
         BinOp::ShiftRight => Some(BoogieExpr::bin(
             BBinOp::BvLShr,
             ll,
-            coerce_bv_width(lr, rhs_ty, w),
+            coerce_bv_shift_amt(lr, rhs_ty, w),
         )),
         _ => None,
     }

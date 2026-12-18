@@ -363,7 +363,7 @@ where
                 }
                 "resource-limit" | "rlimit" => {
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = v.parse::<u64>().map_err(|_| CliError {
+                    let parsed = parse_resource_limit(&v).ok_or_else(|| CliError {
                         exit: ExitValue::DafnyError,
                         message: format!("Invalid integer for --{name}: {v}\n"),
                     })?;
@@ -839,6 +839,29 @@ fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> {
     }
 }
 
+fn parse_resource_limit(raw: &str) -> Option<u64> {
+    let s = raw.trim().replace('_', "");
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    let (mantissa, exp_str) = s.split_once(['e', 'E'])?;
+    let exp = exp_str.parse::<u32>().ok()?;
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let digits = format!("{int_part}{frac_part}");
+    let val = digits.parse::<u64>().ok()?;
+    let frac_len = u32::try_from(frac_part.len()).ok()?;
+    if exp >= frac_len {
+        let pow = 10_u64.checked_pow(exp - frac_len)?;
+        val.checked_mul(pow)
+    } else {
+        let pow = 10_u64.checked_pow(frac_len - exp)?;
+        Some(val / pow)
+    }
+}
+
 fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
     match val {
         "legacy" => Ok(GeneralTraits::Legacy),
@@ -980,5 +1003,12 @@ mod tests {
         assert!(auto0.manual_triggers);
         assert_eq!(auto0.induction_mode, Some(0));
         assert!(auto0.manual_lemma_induction);
+
+        let rlimit_sci = parse_cli_args(["verify", "--resource-limit", "10e6", "a.dfy"])
+            .expect("scientific resource-limit must parse");
+        assert_eq!(rlimit_sci.resource_limit, Some(10_000_000));
+        let rlimit_colon =
+            parse_cli_args(["verify", "--resource-limit:5e6", "a.dfy"]).expect("5e6 must parse");
+        assert_eq!(rlimit_colon.resource_limit, Some(5_000_000));
     }
 }

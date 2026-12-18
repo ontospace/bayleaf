@@ -247,6 +247,8 @@ pub struct BoogieProc {
     pub kind: &'static str,
     pub file_id: FileId,
     pub is_included: bool,
+    pub resource_limit: Option<u64>,
+    pub time_limit: Option<u64>,
     pub span: Span,
     pub params: Vec<(String, BoogieSort)>,
     pub locals: Vec<(String, BoogieSort)>,

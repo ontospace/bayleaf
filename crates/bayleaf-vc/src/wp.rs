@@ -8,6 +8,8 @@ pub struct VcPlan {
     pub dsa_vars: Vec<(String, BoogieSort)>,
     pub assertions: Vec<(AssertMeta, String)>,
     pub goal_formula: BoogieExpr,
+    pub resource_limit: Option<u64>,
+    pub time_limit: Option<u64>,
 }
 
 #[must_use]
@@ -100,6 +102,8 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                     dsa_vars: dsa.vars.clone(),
                     assertions: vec![(meta, flag)],
                     goal_formula: goal,
+                    resource_limit: None,
+                    time_limit: None,
                 }
             })
             .collect()
@@ -127,6 +131,8 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                     dsa_vars: dsa.vars.clone(),
                     assertions: group,
                     goal_formula: goal,
+                    resource_limit: None,
+                    time_limit: None,
                 }
             })
             .collect()

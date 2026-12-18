@@ -538,6 +538,8 @@ fn function_precondition_is_vacuous(
         scc_id: None,
         induction_disabled: true,
         induction_vars: Vec::new(),
+        resource_limit: None,
+        time_limit: None,
         type_params: f.type_params.clone(),
         this_param: f.this_param.clone(),
         params: f.params.clone(),

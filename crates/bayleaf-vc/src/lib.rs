@@ -46,7 +46,9 @@ pub fn generate_vcs(
         let cfg = build_cfg(&proc_decl.body);
         let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
         let plans = generate_vc_plans(&dsa, split_every_assert);
-        for (idx, plan) in plans.into_iter().enumerate() {
+        for (idx, mut plan) in plans.into_iter().enumerate() {
+            plan.resource_limit = proc_decl.resource_limit;
+            plan.time_limit = proc_decl.time_limit;
             let pruned = prune_decls(&boogie.decls, &plan);
             let smt2 = emit_smt2(&plan, &pruned, opts);
             let vc_name = if idx == 0 {
@@ -150,6 +152,8 @@ mod tests {
             kind: "correctness",
             file_id: FileId(0),
             is_included: false,
+            resource_limit: None,
+            time_limit: None,
             span: Span::dummy(),
             params: vec![("x".to_owned(), BoogieSort::Int)],
             locals: Vec::new(),
@@ -217,6 +221,8 @@ mod tests {
             kind: "correctness",
             file_id: fid,
             is_included: false,
+            resource_limit: None,
+            time_limit: None,
             span: Span::new(fid, 2, 3), // line 2
             params: vec![("x".to_owned(), BoogieSort::Int)],
             locals: Vec::new(),

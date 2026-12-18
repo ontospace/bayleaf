@@ -1838,6 +1838,17 @@ fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 None,
                 BoogieExpr::eq(BoogieExpr::app(&unbox_fn, vec![bx]), x),
             ),
+            uses: uses.clone(),
+        });
+        let b = BoogieExpr::var("b");
+        let ub = BoogieExpr::app(&unbox_fn, vec![b.clone()]);
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("b".to_owned(), BoogieSort::Box)],
+                vec![vec![ub.clone()]],
+                None,
+                BoogieExpr::eq(BoogieExpr::app(&box_fn, vec![ub]), b),
+            ),
             uses,
         });
     }
@@ -3189,6 +3200,8 @@ fn emit_witness_wf_proc(
         kind: "well-formedness",
         file_id,
         is_included,
+        resource_limit: None,
+        time_limit: None,
         span,
         params: Vec::new(),
         locals: Vec::new(),
@@ -3395,6 +3408,8 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         kind: "well-formedness",
                         file_id: c.file_id,
                         is_included: c.is_included,
+                        resource_limit: None,
+                        time_limit: None,
                         span: c.span,
                         params: wf_params,
                         locals: Vec::new(),

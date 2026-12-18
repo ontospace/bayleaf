@@ -4542,4 +4542,115 @@ class DigitField {
             "Ref literal-unroll loop prevention, MultiSet Seq#Update axiom, refining import module member cloning, StmtExpr type_args & assert forall fuel, numeric field & leading-zero real & trivial nat SuchThat",
         );
     }
+
+    #[test]
+    fn wave2m_calc_implies_opaque_multiset_prefix_targs_nonlit_ctor_and_rlimit() {
+        assert_verify_ok(
+            &[],
+            r"
+ghost predicate PredA(x: int)
+ghost predicate PredB(x: int)
+lemma AtoB(x: int) requires PredA(x) ensures PredB(x) { assume PredB(x); }
+lemma CheckCalc(x: int) requires PredA(x) ensures PredB(x) {
+  calc {
+    PredA(x);
+  ==> { AtoB(x); }
+    PredB(x);
+  }
+}
+abstract module MOrd {
+  type T
+  predicate Leq(a: T, b: T)
+  lemma Totality(a: T, b: T) ensures Leq(a, b) || Leq(b, a)
+}
+abstract module MSort {
+  import O : MOrd
+  ghost predicate PairOk(a: array<O.T>) requires a.Length == 2 reads a { O.Leq(a[0], a[1]) }
+  method Sort2(a: array<O.T>)
+    requires a.Length == 2
+    modifies a
+    ensures PairOk(a)
+    ensures multiset(a[..]) == old(multiset(a[..]))
+  {
+    O.Totality(a[0], a[1]);
+    if !O.Leq(a[0], a[1]) { a[0], a[1] := a[1], a[0]; }
+  }
+}
+module COrd refines MOrd {
+  type T = int
+  predicate Leq ... { a <= b }
+  lemma Totality ... { }
+}
+module CClient {
+  module CS refines MSort { import O = COrd }
+  method Main2() {
+    var a := new int[2];
+    a[0] := 5;
+    a[1] := 2;
+    assert a[..] == [5, 2];
+    CS.Sort2(a);
+    assert CS.O.Leq(a[0], a[1]);
+    assert a[..] == [2, 5];
+  }
+}
+datatype MyList<T> = MyNil | MyCons(hd: T, tl: MyList)
+ghost function mconcat(xs: MyList, ys: MyList): MyList {
+  match xs case MyNil => ys case MyCons(h, t) => MyCons(h, mconcat(t, ys))
+}
+ghost function FPrefix<A, B>(xs: MyList): MyList<A> { xs }
+lemma AssocLemma<A>(xs: MyList, ys: MyList) {
+  assert forall a: MyList<A>, b, c {:induction} :: mconcat(a, mconcat(b, c)) == mconcat(mconcat(a, b), c);
+}
+",
+            "calc ==> premise in hints, Box_Opaque roundtrip + MultiSet bottom-up trigger, omitted type-arg prefix matching, filtered assert forall induction",
+        );
+    }
+
+    #[test]
+    fn wave2m_nonlit_ctor_and_seq_display_manual_triggers() {
+        assert_verify_ok(
+            &["--manual-triggers"],
+            r"
+datatype ExprTree = Leaf(int) | Node(seq<ExprTree>)
+ghost function SubstExpr(e: ExprTree, v: int): ExprTree decreases e {
+  match e case Leaf(_) => Leaf(v) case Node(cs) => Node(SubstSeq(e, cs, v))
+}
+ghost function SubstSeq(ghost p: ExprTree, q: seq<ExprTree>, v: int): seq<ExprTree>
+  requires forall a :: a in q ==> a < p
+  decreases p, q
+{
+  if q == [] then [] else SubstSeq(p, q[..|q|-1], v) + [SubstExpr(q[|q|-1], v)]
+}
+lemma LemmaSeqTree(p: ExprTree, q: seq<ExprTree>, v: int)
+  requires forall a :: a in q ==> a < p
+  ensures |SubstSeq(p, q, v)| == |q|
+  ensures forall k :: 0 <= k < |q| ==> SubstSeq(p, q, v)[k] == SubstExpr(q[k], v)
+{
+  if q != [] { LemmaSeqTree(p, q[..|q|-1], v); }
+}
+lemma TheoremTree(e: ExprTree, v: int)
+  ensures SubstExpr(SubstExpr(e, v), v) == SubstExpr(e, v)
+{
+  match e
+  case Leaf(_) =>
+  case Node(cs) =>
+    var s1 := SubstSeq(e, cs, v);
+    LemmaSeqTree(e, cs, v);
+    var e1 := SubstExpr(e, v);
+    var s2 := SubstSeq(e1, s1, v);
+    LemmaSeqTree(e1, s1, v);
+    var i := 0;
+    while i < |cs|
+      invariant 0 <= i <= |cs|
+      invariant forall k :: 0 <= k < i ==> s2[k] == s1[k]
+    {
+      TheoremTree(cs[i], v);
+      i := i + 1;
+    }
+    assert s1 == s2;
+}
+",
+            "non-literal DatatypeCtor/SeqDisplay Lit* gating avoids infinite unrolling on SubstExpr/SubstSeq",
+        );
+    }
 }
