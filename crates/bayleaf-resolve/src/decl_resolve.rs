@@ -2035,9 +2035,22 @@ fn apply_refinement(
     visited.insert(item.mod_idx);
 }
 
+fn is_assert_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
+    matches!(
+        stmt,
+        bayleaf_syntax::Stmt::Assert {
+            expr: bayleaf_syntax::Expr::Wildcard(_),
+            ..
+        }
+    )
+}
+
 fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
+    if is_assert_skeleton(stmt) {
+        return true;
+    }
     match stmt {
-        bayleaf_syntax::Stmt::Skeleton(_) => true,
+        bayleaf_syntax::Stmt::Skeleton(_) | bayleaf_syntax::Stmt::New(_) => true,
         bayleaf_syntax::Stmt::Block(b) => block_has_skeleton(b),
         bayleaf_syntax::Stmt::If {
             then_branch,
@@ -2182,22 +2195,63 @@ fn collect_ast_var_decl_names(stmts: &[bayleaf_syntax::Stmt], out: &mut HashSet<
 }
 
 fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_syntax::BlockStmt) {
-    let old = std::mem::take(&mut child.stmts);
-    let mut out = Vec::with_capacity(old.len() + parent.stmts.len());
+    if let Some(c_new) = child
+        .stmts
+        .iter()
+        .position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
+        && let Some(p_new) = parent
+            .stmts
+            .iter()
+            .position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
+    {
+        let p_pre = &parent.stmts[..p_new];
+        let p_post = &parent.stmts[p_new + 1..];
+        let c_pre = &child.stmts[..c_new];
+        let c_post = &child.stmts[c_new + 1..];
+        let new_stmt = child.stmts[c_new].clone();
+        let merged_pre = if c_pre.iter().any(stmt_has_skeleton) {
+            merge_skeleton_stmts(c_pre, p_pre)
+        } else {
+            let mut v = p_pre.to_vec();
+            v.extend(c_pre.iter().cloned());
+            v
+        };
+        let merged_post = merge_skeleton_stmts(c_post, p_post);
+        let mut out = merged_pre;
+        out.push(new_stmt);
+        out.extend(merged_post);
+        child.stmts = out;
+        return;
+    }
+    child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts);
+}
+
+fn merge_skeleton_stmts(
+    child_stmts: &[bayleaf_syntax::Stmt],
+    parent_stmts: &[bayleaf_syntax::Stmt],
+) -> Vec<bayleaf_syntax::Stmt> {
+    let mut out = Vec::with_capacity(child_stmts.len() + parent_stmts.len());
     let mut p_idx = 0_usize;
-    let p_len = parent.stmts.len();
-    for (idx, mut stmt) in old.iter().cloned().enumerate() {
+    let p_len = parent_stmts.len();
+    for (idx, mut stmt) in child_stmts.iter().cloned().enumerate() {
         if matches!(stmt, bayleaf_syntax::Stmt::Skeleton(_)) {
-            let stop_at = old.get(idx + 1..).and_then(|rest| {
+            let next_non_skel = child_stmts.get(idx + 1..).and_then(|rest| {
                 rest.iter()
                     .find(|s| !matches!(s, bayleaf_syntax::Stmt::Skeleton(_)))
-                    .and_then(|next| {
-                        (p_idx..p_len).find(|&j| is_control_match(next, &parent.stmts[j]))
-                    })
+            });
+            let stop_at = next_non_skel.and_then(|next| {
+                if is_assert_skeleton(next) {
+                    (p_idx..p_len)
+                        .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
+                } else if stmt_has_skeleton(next) {
+                    (p_idx..p_len).find(|&j| is_control_match(next, &parent_stmts[j]))
+                } else {
+                    None
+                }
             });
             let end = stop_at.unwrap_or(p_len);
             while p_idx < end {
-                let ps = &parent.stmts[p_idx];
+                let ps = &parent_stmts[p_idx];
                 if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
                     out.push(ps.clone());
                 }
@@ -2205,15 +2259,48 @@ fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_
             }
             continue;
         }
-        if let Some(pos) = (p_idx..p_len).find(|&j| is_control_match(&stmt, &parent.stmts[j])) {
-            merge_skeleton_stmt(&mut stmt, &parent.stmts[pos]);
+        if let bayleaf_syntax::Stmt::Assert {
+            attrs,
+            label,
+            expr: bayleaf_syntax::Expr::Wildcard(_),
+            by_block,
+            span,
+        } = &stmt
+        {
+            if let Some(pos) = (p_idx..p_len)
+                .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
+            {
+                while p_idx < pos {
+                    let ps = &parent_stmts[p_idx];
+                    if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
+                        out.push(ps.clone());
+                    }
+                    p_idx += 1;
+                }
+                if let bayleaf_syntax::Stmt::Assume { expr: p_expr, .. } = &parent_stmts[pos] {
+                    out.push(bayleaf_syntax::Stmt::Assert {
+                        attrs: attrs.clone(),
+                        label: label.clone(),
+                        expr: p_expr.clone(),
+                        by_block: by_block.clone(),
+                        span: *span,
+                    });
+                    p_idx = pos + 1;
+                    continue;
+                }
+            }
+            out.push(stmt);
+            continue;
+        }
+        if stmt_has_skeleton(&stmt)
+            && let Some(pos) = (p_idx..p_len).find(|&j| is_control_match(&stmt, &parent_stmts[j]))
+        {
+            merge_skeleton_stmt(&mut stmt, &parent_stmts[pos]);
             p_idx = pos + 1;
         }
         out.push(stmt);
     }
-    // Wait: if a Skeleton appeared before a matching If/While, also splice any parent declarations preceding it
-    let _ = p_idx;
-    child.stmts = out;
+    out
 }
 
 #[allow(clippy::too_many_lines)]

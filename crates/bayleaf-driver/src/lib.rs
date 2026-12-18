@@ -4332,4 +4332,113 @@ module M1 refines M0 {
             "FDim field/array disjointness, AssignSuchThat quantifier fuel, Count Split lemma induction, autocontracts read/mut synthesis, refined class function cloning",
         );
     }
+
+    #[test]
+    fn wave2k_method_call_this_wrapper_fuel_ctor_refinement_and_widening() {
+        assert_verify_ok(
+            &[],
+            r"
+class Receiver {
+  var last: int
+  method Accept(x: int)
+    modifies this
+    ensures last == x
+  {
+    last := x;
+  }
+}
+
+class Caller {
+  var val: int
+  var other: Receiver
+  method Forward()
+    requires other != null
+    modifies other
+    ensures other.last == val
+  {
+    other.Accept(val);
+  }
+}
+
+function SumTo(a: seq<int>, hi: int): int
+  requires 0 <= hi <= |a|
+{
+  if hi == 0 then 0 else SumTo(a, hi - 1) + a[hi - 1]
+}
+
+ghost predicate PosSum(a: seq<int>, hi: int)
+  requires 0 <= hi <= |a|
+{
+  SumTo(a, hi) >= 0
+}
+
+method LoopWrapper(a: seq<int>)
+  requires |a| > 0 && a[0] >= 0
+{
+  var i := 1;
+  while i < |a|
+    invariant 1 <= i <= |a|
+    invariant PosSum(a, 1)
+  {
+    i := i + 1;
+  }
+}
+
+module R0 {
+  class Box {
+    var x: int
+    ghost predicate Valid'() reads this
+    ghost predicate Valid() reads this { x >= 0 && Valid'() }
+    constructor Init()
+      ensures Valid()
+    {
+      x := 1;
+      new;
+      assume Valid'();
+    }
+  }
+}
+
+module R1 refines R0 {
+  class Box ... {
+    var flag: bool
+    ghost predicate Valid'... { !flag ==> true }
+    constructor Init...
+    {
+      flag := false;
+      new;
+      assert ...;
+    }
+  }
+}
+
+class Node {
+  var next: Node?
+  method Walk(limit: nat) {
+    var p := this;
+    var i := 0;
+    while p != null && i < limit
+      invariant 0 <= i <= limit
+    {
+      p := p.next;
+      i := i + 1;
+    }
+  }
+}
+
+function AddRec(k: nat, l: nat): nat
+  decreases l
+{
+  if l == 0 then k else 1 + AddRec(k, l - 1)
+}
+
+lemma AddRecLemma()
+  ensures forall k: nat, l: nat {:induction} :: AddRec(k, l) == k + l
+{
+  assert forall k: nat, l: nat {:induction} :: AddRec(k, l) == k + l;
+}
+",
+            "MethodCall cur_this order for args, non-recursive recursive-wrapper inlining, two-phase constructor & assert ... refinement, widened local propagation, lexicographic assert forall induction",
+        );
+    }
 }

@@ -3951,6 +3951,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             let mut arg_binds = Vec::new();
             let prev_this = pb.ctx.cur_this.clone();
             let prev_this_sort = pb.ctx.cur_this_sort.clone();
+            let mut next_this: Option<(BoogieExpr, BoogieSort)> = None;
             if let Some(r) = receiver {
                 let lr = lower_expr(pb.ctx, r, &pb.env, fuel.clone());
                 if let Some(tp) = &callee.this_param {
@@ -3988,8 +3989,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     pb.locals.push((this_tmp.clone(), this_sort.clone()));
                     arg_binds.push((this_tmp.clone(), coerced));
                     c_env.insert(tp.id, BoogieExpr::var(&this_tmp));
-                    pb.ctx.cur_this = Some(BoogieExpr::var(this_tmp));
-                    pb.ctx.cur_this_sort = Some(this_sort);
+                    next_this = Some((BoogieExpr::var(this_tmp), this_sort));
                 }
             } else if let Some(tp) = &callee.this_param
                 && let Some(t_e) = prev_this.clone()
@@ -4002,8 +4002,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                     },
                 );
                 c_env.insert(tp.id, coerced_t.clone());
-                pb.ctx.cur_this = Some(coerced_t);
-                pb.ctx.cur_this_sort = Some(pb.ctx.sort_of_ty(&tp.ty));
+                next_this = Some((coerced_t, pb.ctx.sort_of_ty(&tp.ty)));
             }
             for (idx, p) in callee.params.iter().enumerate() {
                 if let Some(a) = args.get(idx) {
@@ -4056,6 +4055,10 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             }
             if !arg_binds.is_empty() {
                 out.push(BoogieCmd::Assign(arg_binds));
+            }
+            if let Some((ct, cts)) = next_this {
+                pb.ctx.cur_this = Some(ct);
+                pb.ctx.cur_this_sort = Some(cts);
             }
             let prev_tp_tags = pb.ctx.active_type_param_tags.clone();
             let prev_tp_tys = pb.ctx.active_type_param_tys.clone();
@@ -4187,6 +4190,10 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
                 for me in &callee.modifies {
                     let lme = lower_expr(pb.ctx, me, &c_env, fuel.clone());
+                    let callee_this = pb.ctx.cur_this.clone();
+                    let callee_this_sort = pb.ctx.cur_this_sort.clone();
+                    pb.ctx.cur_this.clone_from(&prev_this);
+                    pb.ctx.cur_this_sort.clone_from(&prev_this_sort);
                     let cond = match me.ty.unwrap_subset_base() {
                         Ty::Set(_) | Ty::ISet(_) => {
                             let o = BoogieExpr::var("$o");
@@ -4241,6 +4248,8 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                             obj_modifiable_in_method(pb, &lme, fuel.as_ref()),
                         ),
                     };
+                    pb.ctx.cur_this = callee_this;
+                    pb.ctx.cur_this_sort = callee_this_sort;
                     let meta = pb.ctx.alloc_assert(
                         sp,
                         Some(me.span),
@@ -4780,6 +4789,68 @@ fn build_quant_ind_lt(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> Opt
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_multi_assert_forall_ih(
+    pb: &mut ProcBuilder<'_, '_>,
+    binders: &[bayleaf_resolve::VarDeclHir],
+    ind_indices: &[usize],
+    range: Option<&TypedExpr>,
+    body: &TypedExpr,
+    sk_vars: &[BoogieExpr],
+    sk_env: &HashMap<LocalId, BoogieExpr>,
+) -> Option<BoogieExpr> {
+    let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
+    let mut q_env = sk_env.clone();
+    let mut qvars = Vec::with_capacity(binders.len());
+    let mut q_exprs = Vec::with_capacity(binders.len());
+    let mut ih_guards = Vec::new();
+    for b in binders {
+        let qname = pb.ctx.fresh_var("ind_p");
+        let qsort = pb.ctx.sort_of_ty(&b.ty);
+        let qe = BoogieExpr::var(&qname);
+        if let Some(tc) = pb.ctx.type_constraint(&qe, &b.ty) {
+            ih_guards.push(tc);
+        }
+        if uses_heap && let Some(ac) = pb.ctx.binder_alloc_constraint(&qe, &b.ty, &pb.ctx.cur_heap)
+        {
+            ih_guards.push(ac);
+        }
+        q_env.insert(b.id, qe.clone());
+        q_exprs.push(qe);
+        qvars.push((qname, qsort));
+    }
+    let mut disj: Option<BoogieExpr> = None;
+    for (k, &idx_k) in ind_indices.iter().enumerate() {
+        let mut term = build_quant_ind_lt(&q_exprs[idx_k], &sk_vars[idx_k], &binders[idx_k].ty)?;
+        for &idx_j in &ind_indices[..k] {
+            let eq = BoogieExpr::eq(q_exprs[idx_j].clone(), sk_vars[idx_j].clone());
+            term = BoogieExpr::and(eq, term);
+        }
+        disj = Some(match disj {
+            None => term,
+            Some(prev) => BoogieExpr::or(prev, term),
+        });
+    }
+    ih_guards.push(disj?);
+    let ih_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
+    if let Some(r) = range {
+        ih_guards.push(lower_expr(pb.ctx, r, &q_env, ih_fuel.clone()));
+    }
+    let ih_goal = lower_expr(pb.ctx, body, &q_env, ih_fuel);
+    let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
+        BoogieExpr::implies(g, ih_goal)
+    } else {
+        ih_goal
+    };
+    Some(BoogieExpr::Quant {
+        is_forall: true,
+        vars: qvars,
+        triggers: Vec::new(),
+        weight: None,
+        body: Box::new(ih_body),
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lower_assert_forall_induction(
     pb: &mut ProcBuilder<'_, '_>,
     full_expr: &TypedExpr,
@@ -4820,43 +4891,58 @@ fn lower_assert_forall_induction(
         )));
     }
 
-    let ind_b = &binders[ind_idx];
-    let qname = pb.ctx.fresh_var("ind_p");
-    let qsort = pb.ctx.sort_of_ty(&ind_b.ty);
-    let qe = BoogieExpr::var(&qname);
-    let mut q_env = sk_env.clone();
-    q_env.insert(ind_b.id, qe.clone());
-    let mut ih_guards = Vec::new();
-    if let Some(tc) = pb.ctx.type_constraint(&qe, &ind_b.ty) {
-        ih_guards.push(tc);
-    }
-    if uses_heap
-        && let Some(ac) = pb
-            .ctx
-            .binder_alloc_constraint(&qe, &ind_b.ty, &pb.ctx.cur_heap)
-    {
-        ih_guards.push(ac);
-    }
-    if let Some(lt) = build_quant_ind_lt(&qe, &sk_vars[ind_idx], &ind_b.ty) {
-        ih_guards.push(lt);
-    }
-    let ih_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
-    if let Some(r) = range {
-        ih_guards.push(lower_expr(pb.ctx, r, &q_env, ih_fuel.clone()));
-    }
-    let ih_goal = lower_expr(pb.ctx, body, &q_env, ih_fuel);
-    let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
-        BoogieExpr::implies(g, ih_goal)
+    let ind_indices: Vec<usize> = binders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| is_quant_inductive_ty(&b.ty).then_some(i))
+        .collect();
+    let multi_ih = if (2..=3).contains(&ind_indices.len()) {
+        build_multi_assert_forall_ih(pb, binders, &ind_indices, range, body, &sk_vars, &sk_env)
     } else {
-        ih_goal
+        None
     };
-    then_cmds.push(BoogieCmd::Assume(BoogieExpr::Quant {
-        is_forall: true,
-        vars: vec![(qname, qsort)],
-        triggers: Vec::new(),
-        weight: None,
-        body: Box::new(ih_body),
-    }));
+
+    if let Some(ih_quant) = multi_ih {
+        then_cmds.push(BoogieCmd::Assume(ih_quant));
+    } else {
+        let ind_b = &binders[ind_idx];
+        let qname = pb.ctx.fresh_var("ind_p");
+        let qsort = pb.ctx.sort_of_ty(&ind_b.ty);
+        let qe = BoogieExpr::var(&qname);
+        let mut q_env = sk_env.clone();
+        q_env.insert(ind_b.id, qe.clone());
+        let mut ih_guards = Vec::new();
+        if let Some(tc) = pb.ctx.type_constraint(&qe, &ind_b.ty) {
+            ih_guards.push(tc);
+        }
+        if uses_heap
+            && let Some(ac) = pb
+                .ctx
+                .binder_alloc_constraint(&qe, &ind_b.ty, &pb.ctx.cur_heap)
+        {
+            ih_guards.push(ac);
+        }
+        if let Some(lt) = build_quant_ind_lt(&qe, &sk_vars[ind_idx], &ind_b.ty) {
+            ih_guards.push(lt);
+        }
+        let ih_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
+        if let Some(r) = range {
+            ih_guards.push(lower_expr(pb.ctx, r, &q_env, ih_fuel.clone()));
+        }
+        let ih_goal = lower_expr(pb.ctx, body, &q_env, ih_fuel);
+        let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
+            BoogieExpr::implies(g, ih_goal)
+        } else {
+            ih_goal
+        };
+        then_cmds.push(BoogieCmd::Assume(BoogieExpr::Quant {
+            is_forall: true,
+            vars: vec![(qname, qsort)],
+            triggers: Vec::new(),
+            weight: None,
+            body: Box::new(ih_body),
+        }));
+    }
 
     let sk_goal = lower_expr(pb.ctx, body, &sk_env, fuel.cloned());
     let meta = pb

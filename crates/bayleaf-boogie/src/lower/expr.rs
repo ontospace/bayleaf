@@ -1134,6 +1134,16 @@ fn expr_contains_quantifier(expr: &TypedExpr) -> bool {
     })
 }
 
+fn expr_calls_recursive_fn(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
+    expr_any(expr, &mut |e| {
+        matches!(
+            &e.kind,
+            TypedExprKind::FunctionCall { func, .. }
+                if ctx.functions_by_id.get(func).is_some_and(|g| g.is_recursive)
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_assert_forall<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -1402,7 +1412,7 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     let Some(f_body) = &f.body else {
         return orig;
     };
-    if !expr_contains_quantifier(f_body) {
+    if !expr_contains_quantifier(f_body) && !expr_calls_recursive_fn(ctx, f_body) {
         return orig;
     }
 

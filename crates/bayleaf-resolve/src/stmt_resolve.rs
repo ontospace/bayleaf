@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{
@@ -1838,8 +1838,420 @@ pub fn resolve_block(
     for s in &block.stmts {
         out.push(resolve_stmt(ctx, scope, s));
     }
+    if !scope.widened_locals.is_empty() {
+        apply_widened_local_tys_stmts(&mut out, &scope.widened_locals);
+    }
     scope.pop_frame();
     out
+}
+
+fn apply_widened_local_tys_lhs(lhs: &mut [TypedAssignLhs], widened: &HashMap<LocalId, Ty>) {
+    for l in lhs {
+        match l {
+            TypedAssignLhs::Local(id, _, ty, _) => {
+                if let Some(wt) = widened.get(id) {
+                    *ty = wt.clone();
+                }
+            }
+            TypedAssignLhs::Field { receiver, .. } => {
+                apply_widened_local_tys_expr(receiver, widened);
+            }
+            TypedAssignLhs::Index {
+                receiver, indices, ..
+            } => {
+                apply_widened_local_tys_expr(receiver, widened);
+                for i in indices {
+                    apply_widened_local_tys_expr(i, widened);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_widened_local_tys_expr(expr: &mut TypedExpr, widened: &HashMap<LocalId, Ty>) {
+    if let TypedExprKind::Local(id, _) = &expr.kind {
+        if let Some(wt) = widened.get(id) {
+            expr.ty = wt.clone();
+        }
+        return;
+    }
+    match &mut expr.kind {
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e) => apply_widened_local_tys_expr(e, widened),
+        TypedExprKind::Binary {
+            left: a, right: b, ..
+        }
+        | TypedExprKind::SeqComprehension { len: a, init: b } => {
+            apply_widened_local_tys_expr(a, widened);
+            apply_widened_local_tys_expr(b, widened);
+        }
+        TypedExprKind::StmtExpr { stmt, expr: b } => {
+            apply_widened_local_tys_stmts(std::slice::from_mut(stmt.as_mut()), widened);
+            apply_widened_local_tys_expr(b, widened);
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            apply_widened_local_tys_expr(first, widened);
+            for (_, r) in ops {
+                apply_widened_local_tys_expr(r, widened);
+            }
+        }
+        TypedExprKind::PrefixEq {
+            k: a,
+            left: b,
+            right: c,
+            ..
+        }
+        | TypedExprKind::IndexUpdate {
+            receiver: a,
+            index: b,
+            value: c,
+        }
+        | TypedExprKind::If {
+            cond: a,
+            then_branch: b,
+            else_branch: c,
+        } => {
+            apply_widened_local_tys_expr(a, widened);
+            apply_widened_local_tys_expr(b, widened);
+            apply_widened_local_tys_expr(c, widened);
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+            for x in xs {
+                apply_widened_local_tys_expr(x, widened);
+            }
+        }
+        TypedExprKind::MapDisplay { entries, .. } => {
+            for (k, v) in entries {
+                apply_widened_local_tys_expr(k, widened);
+                apply_widened_local_tys_expr(v, widened);
+            }
+        }
+        TypedExprKind::SetComprehension {
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            if let Some(r) = range {
+                apply_widened_local_tys_expr(r, widened);
+            }
+            if let Some(t) = term {
+                apply_widened_local_tys_expr(t, widened);
+            }
+            if let Some(v) = map_val {
+                apply_widened_local_tys_expr(v, widened);
+            }
+            for tg in triggers {
+                for t in tg {
+                    apply_widened_local_tys_expr(t, widened);
+                }
+            }
+        }
+        TypedExprKind::FieldRead { receiver, .. } => {
+            apply_widened_local_tys_expr(receiver, widened);
+        }
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            apply_widened_local_tys_expr(receiver, widened);
+            for (_, v) in updates {
+                apply_widened_local_tys_expr(v, widened);
+            }
+        }
+        TypedExprKind::FunctionCall {
+            receiver,
+            prefix_k,
+            args,
+            ..
+        } => {
+            if let Some(r) = receiver {
+                apply_widened_local_tys_expr(r, widened);
+            }
+            if let Some(k) = prefix_k {
+                apply_widened_local_tys_expr(k, widened);
+            }
+            for a in args {
+                apply_widened_local_tys_expr(a, widened);
+            }
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args }
+        | TypedExprKind::Index {
+            receiver: callee,
+            indices: args,
+        } => {
+            apply_widened_local_tys_expr(callee, widened);
+            for a in args {
+                apply_widened_local_tys_expr(a, widened);
+            }
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            apply_widened_local_tys_expr(receiver, widened);
+            if let Some(s) = start {
+                apply_widened_local_tys_expr(s, widened);
+            }
+            if let Some(e) = end {
+                apply_widened_local_tys_expr(e, widened);
+            }
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            for r in rhs {
+                apply_widened_local_tys_expr(r, widened);
+            }
+            apply_widened_local_tys_expr(body, widened);
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            apply_widened_local_tys_expr(scrutinee, widened);
+            for c in cases {
+                apply_widened_local_tys_expr(&mut c.body, widened);
+            }
+        }
+        TypedExprKind::Quantifier {
+            range,
+            body,
+            triggers,
+            ..
+        } => {
+            if let Some(r) = range {
+                apply_widened_local_tys_expr(r, widened);
+            }
+            apply_widened_local_tys_expr(body, widened);
+            for tg in triggers {
+                for t in tg {
+                    apply_widened_local_tys_expr(t, widened);
+                }
+            }
+        }
+        TypedExprKind::Lambda {
+            requires,
+            reads,
+            body,
+            ..
+        } => {
+            for r in requires {
+                apply_widened_local_tys_expr(r, widened);
+            }
+            for r in reads {
+                apply_widened_local_tys_expr(r, widened);
+            }
+            apply_widened_local_tys_expr(body, widened);
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<LocalId, Ty>) {
+    for stmt in stmts {
+        match &mut stmt.kind {
+            TypedStmtKind::Block(xs) => {
+                apply_widened_local_tys_stmts(xs, widened);
+            }
+            TypedStmtKind::Opaque { ensures, body } => {
+                for s in ensures {
+                    apply_widened_local_tys_expr(&mut s.expr, widened);
+                }
+                apply_widened_local_tys_stmts(body, widened);
+            }
+            TypedStmtKind::VarDecl { vars, init } => {
+                for v in vars {
+                    if let Some(wt) = widened.get(&v.id) {
+                        v.ty = wt.clone();
+                    }
+                }
+                match init {
+                    Some(TypedVarInit::Assign(rhs)) => {
+                        for r in rhs {
+                            if let TypedAssignRhs::Expr(e) = r {
+                                apply_widened_local_tys_expr(e, widened);
+                            }
+                        }
+                    }
+                    Some(TypedVarInit::SuchThat { predicate, .. }) => {
+                        apply_widened_local_tys_expr(predicate, widened);
+                    }
+                    None => {}
+                }
+            }
+            TypedStmtKind::Assign { lhs, rhs } => {
+                apply_widened_local_tys_lhs(lhs, widened);
+                for r in rhs {
+                    if let TypedAssignRhs::Expr(e) = r {
+                        apply_widened_local_tys_expr(e, widened);
+                    }
+                }
+            }
+            TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+                apply_widened_local_tys_lhs(lhs, widened);
+                apply_widened_local_tys_expr(predicate, widened);
+            }
+            TypedStmtKind::MethodCall {
+                receiver,
+                prefix_k,
+                args,
+                outs,
+                ..
+            } => {
+                if let Some(r) = receiver {
+                    apply_widened_local_tys_expr(r, widened);
+                }
+                if let Some(k) = prefix_k {
+                    apply_widened_local_tys_expr(k, widened);
+                }
+                for a in args {
+                    apply_widened_local_tys_expr(a, widened);
+                }
+                apply_widened_local_tys_lhs(outs, widened);
+            }
+            TypedStmtKind::ExprStmt(e) | TypedStmtKind::Assume { expr: e } => {
+                apply_widened_local_tys_expr(e, widened);
+            }
+            TypedStmtKind::Expect { expr, msg } => {
+                apply_widened_local_tys_expr(expr, widened);
+                if let Some(m) = msg {
+                    apply_widened_local_tys_expr(m, widened);
+                }
+            }
+            TypedStmtKind::Assert { expr, by_block, .. } => {
+                apply_widened_local_tys_expr(expr, widened);
+                if let Some(b) = by_block {
+                    apply_widened_local_tys_stmts(b, widened);
+                }
+            }
+            TypedStmtKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if let Some(c) = cond {
+                    apply_widened_local_tys_expr(c, widened);
+                }
+                apply_widened_local_tys_stmts(then_branch, widened);
+                if let Some(eb) = else_branch {
+                    apply_widened_local_tys_stmts(std::slice::from_mut(eb.as_mut()), widened);
+                }
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (c, body, _) in cases {
+                    apply_widened_local_tys_expr(c, widened);
+                    apply_widened_local_tys_stmts(body, widened);
+                }
+            }
+            TypedStmtKind::While {
+                cond,
+                invariants,
+                modifies,
+                body,
+                ..
+            } => {
+                if let Some(c) = cond {
+                    apply_widened_local_tys_expr(c, widened);
+                }
+                for inv in invariants {
+                    apply_widened_local_tys_expr(&mut inv.expr, widened);
+                }
+                for m in modifies {
+                    apply_widened_local_tys_expr(m, widened);
+                }
+                if let Some(b) = body {
+                    apply_widened_local_tys_stmts(b, widened);
+                }
+            }
+            TypedStmtKind::For {
+                start,
+                end,
+                invariants,
+                modifies,
+                body,
+                ..
+            } => {
+                apply_widened_local_tys_expr(start, widened);
+                if let Some(e) = end {
+                    apply_widened_local_tys_expr(e, widened);
+                }
+                for inv in invariants {
+                    apply_widened_local_tys_expr(&mut inv.expr, widened);
+                }
+                for m in modifies {
+                    apply_widened_local_tys_expr(m, widened);
+                }
+                if let Some(b) = body {
+                    apply_widened_local_tys_stmts(b, widened);
+                }
+            }
+            TypedStmtKind::Match { scrutinee, cases } => {
+                apply_widened_local_tys_expr(scrutinee, widened);
+                for c in cases {
+                    apply_widened_local_tys_stmts(&mut c.body, widened);
+                }
+            }
+            TypedStmtKind::Forall {
+                range,
+                ensures,
+                body,
+                ..
+            } => {
+                if let Some(r) = range {
+                    apply_widened_local_tys_expr(r, widened);
+                }
+                for e in ensures {
+                    apply_widened_local_tys_expr(e, widened);
+                }
+                if let Some(b) = body {
+                    apply_widened_local_tys_stmts(b, widened);
+                }
+            }
+            TypedStmtKind::Calc {
+                default_op_k,
+                lines,
+                ..
+            } => {
+                if let Some(k) = default_op_k {
+                    apply_widened_local_tys_expr(k, widened);
+                }
+                for l in lines {
+                    apply_widened_local_tys_expr(&mut l.expr, widened);
+                    if let Some(k) = &mut l.op_k {
+                        apply_widened_local_tys_expr(k, widened);
+                    }
+                    for h in &mut l.hints {
+                        apply_widened_local_tys_stmts(h, widened);
+                    }
+                }
+            }
+            TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+                for v in values {
+                    apply_widened_local_tys_expr(v, widened);
+                }
+            }
+            TypedStmtKind::Label { stmt: inner, .. } => {
+                apply_widened_local_tys_stmts(std::slice::from_mut(inner.as_mut()), widened);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2407,7 +2819,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                 };
             }
 
-            let r_lhs: Vec<TypedAssignLhs> = lhs
+            let mut r_lhs: Vec<TypedAssignLhs> = lhs
                 .iter()
                 .filter_map(|l| resolve_assign_lhs(ctx, scope, l))
                 .collect();
@@ -2431,7 +2843,7 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     )
                 {
                     let rr = resolve_expr(ctx, scope, e, None);
-                    let lt = ctx.unifier.resolve(lhs_ty);
+                    let mut lt = ctx.unifier.resolve(lhs_ty);
                     let rt = ctx.unifier.resolve(&rr.ty);
                     let widened = if matches!(lt, Ty::Object { nullable: true }) {
                         match &rt {
@@ -2460,6 +2872,17 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                     ) {
                         let _ = ctx.unifier.unify(&lt, &Ty::Int);
                         None
+                    } else if is_nullable_ref(&rt) && !matches!(lt, Ty::Proxy(_)) && {
+                        if ctx.unifier.unify(&lt, &rt) {
+                            lt = ctx.unifier.resolve(lhs_ty);
+                            true
+                        } else {
+                            false
+                        }
+                    } {
+                        widen_nullable_ref(&ctx.program, &lt, &rt)
+                    } else if let Some(w) = widen_nullable_ref(&ctx.program, &lt, &rt) {
+                        Some(w)
                     } else if !ctx.unifier.unify(&lt, &rt)
                         && !crate::expr_resolve::is_assignable_subtype(&ctx.program, &rt, &lt)
                     {
@@ -2468,16 +2891,27 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
                         None
                     };
                     if let Some(sup) = widened {
-                        for frame in &mut scope.frames {
-                            for b in frame.values_mut() {
-                                if b.id == *lid {
-                                    b.ty = sup.clone();
-                                }
-                            }
+                        update_widened_local_binding(scope, *lid, &sup);
+                        if let Some(TypedAssignLhs::Local(_, _, l_ty, _)) = r_lhs.get_mut(idx) {
+                            *l_ty = sup;
                         }
                     }
                     r_rhs.push(TypedAssignRhs::Expr(rr));
                     continue;
+                }
+                if let Some(TypedAssignLhs::Local(lid, _, lhs_ty, _)) = r_lhs.get(idx)
+                    && scope.unannotated_locals.contains(lid)
+                    && let AssignRhs::Expr(Expr::Null(_)) = r
+                {
+                    let lt = ctx.unifier.resolve(lhs_ty);
+                    if let Some(sup) =
+                        widen_nullable_ref(&ctx.program, &lt, &Ty::Object { nullable: true })
+                    {
+                        update_widened_local_binding(scope, *lid, &sup);
+                        if let Some(TypedAssignLhs::Local(_, _, l_ty, _)) = r_lhs.get_mut(idx) {
+                            *l_ty = sup;
+                        }
+                    }
                 }
                 let exp = r_lhs.get(idx).map(|l| match l {
                     TypedAssignLhs::Local(_, _, ty, _)
@@ -4865,4 +5299,71 @@ fn wrap_guard_vars_branch(
         ty: Ty::Bool,
         span: cond_span,
     }
+}
+
+fn is_nullable_ref(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Class { nullable: true, .. }
+            | Ty::Trait { nullable: true, .. }
+            | Ty::Array { nullable: true, .. }
+            | Ty::Object { nullable: true }
+    )
+}
+
+fn widen_nullable_ref(program: &ResolvedProgram, lt: &Ty, rt: &Ty) -> Option<Ty> {
+    if !is_nullable_ref(rt) {
+        return None;
+    }
+    let compatible = matches!(rt, Ty::Object { nullable: true })
+        || crate::expr_resolve::is_assignable_subtype(program, rt, lt);
+    if !compatible {
+        return None;
+    }
+    match lt {
+        Ty::Class {
+            id,
+            name,
+            args,
+            nullable: false,
+        } => Some(Ty::Class {
+            id: *id,
+            name: name.clone(),
+            args: args.clone(),
+            nullable: true,
+        }),
+        Ty::Trait {
+            id,
+            name,
+            args,
+            nullable: false,
+        } => Some(Ty::Trait {
+            id: *id,
+            name: name.clone(),
+            args: args.clone(),
+            nullable: true,
+        }),
+        Ty::Array {
+            dims,
+            elem,
+            nullable: false,
+        } => Some(Ty::Array {
+            dims: *dims,
+            elem: elem.clone(),
+            nullable: true,
+        }),
+        Ty::Object { nullable: false } => Some(Ty::Object { nullable: true }),
+        _ => None,
+    }
+}
+
+fn update_widened_local_binding(scope: &mut LocalScope, lid: LocalId, sup: &Ty) {
+    for frame in &mut scope.frames {
+        for b in frame.values_mut() {
+            if b.id == lid {
+                b.ty = sup.clone();
+            }
+        }
+    }
+    scope.widened_locals.insert(lid, sup.clone());
 }
