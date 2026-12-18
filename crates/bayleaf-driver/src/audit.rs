@@ -1,16 +1,15 @@
-#![allow(clippy::literal_string_with_formatting_args)]
-
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Read as _};
-use std::path::Path;
+use std::io;
 
-use bayleaf_core::{DafnyOptions, ExitValue, SourceMap, Span, format_resolve_error_summary};
-use bayleaf_resolve::resolve_units;
+use bayleaf_core::{AuditReportFormat, DafnyOptions, ExitValue, SourceMap, Span};
 use bayleaf_syntax::{
-    AssignRhs, Attribute, BlockStmt, ClassDecl, ConstDecl, DatatypeDecl, DecreasesItem, Expr,
-    FunctionDecl, IteratorDecl, MethodDecl, ModuleDecl, NewtypeDecl, Program, SpecClause, Stmt,
-    TopDecl, TraitDecl, TypeDecl, VarInit, load_program_with_includes,
+    AssignRhs, Attribute, BlockStmt, ClassDecl, ConstDecl, DatatypeDecl, DecreasesItem, ExpectKind,
+    Expr, FrameExpr, FunctionDecl, IteratorDecl, MethodDecl, ModuleDecl, NewtypeDecl, Program,
+    SpecClause, Stmt, TopDecl, TraitDecl, TypeDecl, VarInit,
+};
+
+use crate::pipeline::{
+    escape_html, format_location, load_and_parse, resolve_loaded, write_file_creating_parents,
 };
 
 #[derive(Debug, Clone)]
@@ -35,49 +34,13 @@ pub fn run_audit(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    if opts.inputs.is_empty() && !opts.stdin && stdin_override.is_none() {
-        let _ = writeln!(stdout, "CLI: Error: No input files were specified.");
-        return ExitValue::PreprocessingError;
-    }
-
-    let stdin_text = if let Some(s) = stdin_override {
-        Some(s)
-    } else if opts.stdin {
-        let mut buf = String::new();
-        if let Err(err) = io::stdin().read_to_string(&mut buf) {
-            let _ = writeln!(stdout, "Error reading stdin: {err}");
-            return ExitValue::PreprocessingError;
-        }
-        Some(buf)
-    } else {
-        None
+    let program = match load_and_parse(opts, stdin_override, stdout, "<input>") {
+        Ok(p) => p,
+        Err(exit) => return exit,
     };
 
-    let mut sources = SourceMap::new();
-    let loaded = load_program_with_includes(&mut sources, &opts.inputs, stdin_text, opts);
-    let primary_basename = sources
-        .files()
-        .first()
-        .map_or_else(|| "<input>".to_owned(), bayleaf_core::SourceFile::basename);
-
-    if !loaded.diagnostics.is_empty() {
-        for diag in &loaded.diagnostics {
-            let rendered =
-                diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-            let _ = stdout.write_all(rendered.as_bytes());
-        }
-        return loaded.exit_override.unwrap_or(ExitValue::DafnyError);
-    }
-
-    if let Err(diags) = resolve_units(&loaded.units, opts) {
-        for diag in &diags {
-            let rendered =
-                diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-            let _ = stdout.write_all(rendered.as_bytes());
-        }
-        let _ = stdout
-            .write_all(format_resolve_error_summary(diags.len(), &primary_basename).as_bytes());
-        return ExitValue::DafnyError;
+    if let Err(exit) = resolve_loaded(&program, opts, stdout) {
+        return exit;
     }
 
     let mut findings = Vec::new();
@@ -87,16 +50,31 @@ pub fn run_audit(
         in_trait: false,
     };
 
-    for unit in &loaded.units {
+    for unit in &program.loaded.units {
         if unit.is_library || (!unit.is_root && !opts.verify_included_files) {
             continue;
         }
         audit_program(&unit.program, &root_ctx, &mut findings);
     }
 
-    let report = render_audit_report(&findings, &sources, opts);
+    findings.retain(|f| {
+        if opts.allow_axioms
+            && matches!(
+                f.category,
+                "Axiom" | "AssumeStatement" | "AssumptionVariable" | "BodylessWithPostcondition"
+            )
+        {
+            return false;
+        }
+        if opts.allow_external_contracts && f.category == "Extern" {
+            return false;
+        }
+        true
+    });
+
+    let report = render_audit_report(&findings, &program.sources, opts);
     if let Some(report_path) = &opts.audit_report_file {
-        if let Err(err) = write_report_file(report_path, &report) {
+        if let Err(err) = write_file_creating_parents(report_path, &report) {
             let _ = writeln!(
                 stdout,
                 "Error writing audit report '{}': {err}",
@@ -248,8 +226,14 @@ fn audit_function_decl(f: &FunctionDecl, ctx: &AuditContext, out: &mut Vec<Audit
             span: f.span,
             symbol: sym.clone(),
             category: "BodylessWithPostcondition",
-            message: "Bodyless function/predicate has an `ensures` postcondition assumed without proof".to_owned(),
-            mitigation: "Provide a body to prove the postcondition or mark it intentionally with `{:axiom}` or `{:extern}`",
+            message:
+                "Bodyless function/predicate has an `ensures` postcondition assumed without proof"
+                    .to_owned(),
+            mitigation: concat!(
+                "Provide a body to prove the postcondition or mark it intentionally with `{",
+                ":axiom}` or `{",
+                ":extern}`"
+            ),
         });
     }
 
@@ -280,8 +264,13 @@ fn audit_method_decl(m: &MethodDecl, ctx: &AuditContext, out: &mut Vec<AuditFind
             span: m.span,
             symbol: sym.clone(),
             category: "BodylessWithPostcondition",
-            message: "Bodyless method/lemma has an `ensures` postcondition assumed without proof".to_owned(),
-            mitigation: "Provide a body to prove the postcondition or mark it intentionally with `{:axiom}` or `{:extern}`",
+            message: "Bodyless method/lemma has an `ensures` postcondition assumed without proof"
+                .to_owned(),
+            mitigation: concat!(
+                "Provide a body to prove the postcondition or mark it intentionally with `{",
+                ":axiom}` or `{",
+                ":extern}`"
+            ),
         });
     }
 
@@ -306,29 +295,29 @@ fn check_attrs(attrs: &[Attribute], sym: &str, out: &mut Vec<AuditFinding>) {
                 span: attr.span,
                 symbol: sym.to_owned(),
                 category: "Axiom",
-                message: "Declaration has `{:axiom}` attribute".to_owned(),
+                message: concat!("Declaration has `{", ":axiom}` attribute").to_owned(),
                 mitigation: "Prove the declaration with a body or isolate trusted axioms",
             }),
             "extern" => out.push(AuditFinding {
                 span: attr.span,
                 symbol: sym.to_owned(),
                 category: "Extern",
-                message: "Declaration has `{:extern}` attribute".to_owned(),
+                message: concat!("Declaration has `{", ":extern}` attribute").to_owned(),
                 mitigation: "Audit the external implementation against its Dafny specification",
             }),
             "verify" if is_false_attr(attr) => out.push(AuditFinding {
                 span: attr.span,
                 symbol: sym.to_owned(),
                 category: "Unverified",
-                message: "Verification is disabled with `{:verify false}`".to_owned(),
-                mitigation: "Remove `{:verify false}` and verify the declaration",
+                message: concat!("Verification is disabled with `{", ":verify false}`").to_owned(),
+                mitigation: concat!("Remove `{", ":verify false}` and verify the declaration"),
             }),
             "assumption" => out.push(AuditFinding {
                 span: attr.span,
                 symbol: sym.to_owned(),
                 category: "AssumptionVariable",
-                message: "Variable has `{:assumption}` attribute".to_owned(),
-                mitigation: "Replace `{:assumption}` with verified proof steps",
+                message: concat!("Variable has `{", ":assumption}` attribute").to_owned(),
+                mitigation: concat!("Replace `{", ":assumption}` with verified proof steps"),
             }),
             _ => {}
         }
@@ -352,6 +341,14 @@ fn has_ensures(specs: &[SpecClause]) -> bool {
     specs
         .iter()
         .any(|s| matches!(s, SpecClause::Ensures { .. }))
+}
+
+fn audit_frames(frames: &[FrameExpr], sym: &str, out: &mut Vec<AuditFinding>) {
+    for frame in frames {
+        if let FrameExpr::Expr(expr) = frame {
+            audit_expr(expr, sym, out);
+        }
+    }
 }
 
 fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
@@ -416,8 +413,10 @@ fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
                 check_attrs(attrs, sym, out);
                 audit_expr(expr, sym, out);
             }
-            SpecClause::Reads { attrs, .. } | SpecClause::Modifies { attrs, .. } => {
+            SpecClause::Reads { attrs, frames, .. }
+            | SpecClause::Modifies { attrs, frames, .. } => {
                 check_attrs(attrs, sym, out);
+                audit_frames(frames, sym, out);
             }
         }
     }
@@ -450,7 +449,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
                         check_attrs(attrs, sym, out);
                         if *has_assume {
                             out.push(AuditFinding {
-                                span: stmt_span(stmt),
+                                span: stmt.span(),
                                 symbol: sym.to_owned(),
                                 category: "AssumeStatement",
                                 message: "`:| assume` skips existence proof for variable binding"
@@ -474,10 +473,20 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
         Stmt::AssignSuchThat {
             lhs,
             attrs,
+            has_assume,
             predicate,
-            ..
+            span,
         } => {
             check_attrs(attrs, sym, out);
+            if *has_assume {
+                out.push(AuditFinding {
+                    span: *span,
+                    symbol: sym.to_owned(),
+                    category: "AssumeStatement",
+                    message: "`:| assume` skips existence proof for assignment".to_owned(),
+                    mitigation: "Remove `assume` and prove witness existence",
+                });
+            }
             for e in lhs {
                 audit_expr(e, sym, out);
             }
@@ -618,8 +627,14 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             }
         }
         Stmt::Label { stmt: inner, .. } => audit_stmt(inner, sym, out),
-        Stmt::Modify { attrs, body, .. } => {
+        Stmt::Modify {
+            attrs,
+            frames,
+            body,
+            ..
+        } => {
             check_attrs(attrs, sym, out);
+            audit_frames(frames, sym, out);
             if let Some(b) = body {
                 audit_block(b, sym, out);
             }
@@ -633,7 +648,9 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
                 audit_expr(v, sym, out);
             }
         }
-        Stmt::Print { args, .. } | Stmt::Reveal { targets: args, .. } => {
+        Stmt::Print { args, .. }
+        | Stmt::Reveal { targets: args, .. }
+        | Stmt::Hide { targets: args, .. } => {
             for a in args {
                 audit_expr(a, sym, out);
             }
@@ -658,12 +675,22 @@ fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
         }
         AssignRhs::Expect {
             attrs,
+            kind,
             expr,
             msg,
             by_block,
-            ..
+            span,
         } => {
             check_attrs(attrs, sym, out);
+            if *kind == ExpectKind::Assume {
+                out.push(AuditFinding {
+                    span: *span,
+                    symbol: sym.to_owned(),
+                    category: "AssumeStatement",
+                    message: "`:- assume` introduces an unverified assumption".to_owned(),
+                    mitigation: "Replace `:- assume` with `:- assert` or `:- expect`",
+                });
+            }
             audit_expr(expr, sym, out);
             if let Some(m) = msg {
                 audit_expr(m, sym, out);
@@ -895,37 +922,6 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
     }
 }
 
-const fn stmt_span(stmt: &Stmt) -> Span {
-    match stmt {
-        Stmt::Block(b) => b.span,
-        Stmt::VarDecl { span, .. }
-        | Stmt::Assign { span, .. }
-        | Stmt::AssignSuchThat { span, .. }
-        | Stmt::CallOrExpr { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::IfCase { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::For { span, .. }
-        | Stmt::Match { span, .. }
-        | Stmt::Assert { span, .. }
-        | Stmt::Assume { span, .. }
-        | Stmt::Expect { span, .. }
-        | Stmt::Reveal { span, .. }
-        | Stmt::Calc { span, .. }
-        | Stmt::Forall { span, .. }
-        | Stmt::Return { span, .. }
-        | Stmt::Yield { span, .. }
-        | Stmt::Break { span, .. }
-        | Stmt::Continue { span, .. }
-        | Stmt::Label { span, .. }
-        | Stmt::Modify { span, .. }
-        | Stmt::Print { span, .. }
-        | Stmt::Opaque { span, .. }
-        | Stmt::New(span)
-        | Stmt::Skeleton(span) => *span,
-    }
-}
-
 fn qualify_sym(ctx: &AuditContext, name: &str) -> String {
     if ctx.module_prefix.is_empty() {
         name.to_owned()
@@ -934,30 +930,21 @@ fn qualify_sym(ctx: &AuditContext, name: &str) -> String {
     }
 }
 
-fn format_location(span: Span, sources: &SourceMap, use_basename: bool) -> String {
-    sources.get(span.file).map_or_else(
-        || "<unknown>".to_owned(),
-        |f| {
-            let lc = f.line_col(span.start);
-            let path = if use_basename {
-                f.basename()
-            } else {
-                f.path.to_string_lossy().into_owned()
-            };
-            format!("{path}({},{})", lc.line, lc.col_zero_based)
-        },
-    )
-}
-
 fn render_audit_report(
     findings: &[AuditFinding],
     sources: &SourceMap,
     opts: &DafnyOptions,
 ) -> String {
-    match opts.audit_report_format.as_str() {
-        "markdown" => render_markdown_report(findings, sources, opts.use_basename_for_filename),
-        "html" => render_html_report(findings, sources, opts.use_basename_for_filename),
-        _ => render_text_report(findings, sources, opts.use_basename_for_filename),
+    match opts.audit_report_format {
+        AuditReportFormat::Markdown => {
+            render_markdown_report(findings, sources, opts.use_basename_for_filename)
+        }
+        AuditReportFormat::Html => {
+            render_html_report(findings, sources, opts.use_basename_for_filename)
+        }
+        AuditReportFormat::Text => {
+            render_text_report(findings, sources, opts.use_basename_for_filename)
+        }
     }
 }
 
@@ -1031,20 +1018,4 @@ fn render_html_report(
 
 fn escape_md(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
-}
-
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn write_report_file(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)
 }

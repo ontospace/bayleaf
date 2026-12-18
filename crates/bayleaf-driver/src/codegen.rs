@@ -1,39 +1,24 @@
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_program};
-use bayleaf_core::{
-    Command, DafnyOptions, ExitValue, SourceFile, SourceMap, format_parse_error_summary,
-    format_resolve_error_summary,
-};
-use bayleaf_resolve::resolve_units;
+use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_syntax::load_program_with_includes;
 
+use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
 use crate::verify_rewritten_program;
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 /// Execute `translate`, `build`, `run`, or `test`.
-#[allow(clippy::too_many_lines)]
 pub fn run_codegen(
     opts: &DafnyOptions,
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    if let Err(cli_err) = opts.validate() {
-        let _ = stdout.write_all(cli_err.message.as_bytes());
-        return cli_err.exit;
-    }
-
-    if opts.inputs.is_empty() && !opts.stdin && stdin_override.is_none() {
-        let _ = writeln!(stdout, "CLI: Error: No input files were specified.");
-        return ExitValue::PreprocessingError;
-    }
-
     let target = match resolve_target(opts) {
         Ok(t) => t,
         Err(msg) => {
@@ -42,76 +27,31 @@ pub fn run_codegen(
         }
     };
 
-    let stdin_text = if let Some(s) = stdin_override {
-        Some(s)
-    } else if opts.stdin {
-        let mut buf = String::new();
-        if let Err(err) = io::stdin().read_to_string(&mut buf) {
-            let _ = writeln!(stdout, "Error reading stdin: {err}");
-            return ExitValue::PreprocessingError;
-        }
-        Some(buf)
-    } else {
-        None
+    let program = match load_and_parse(opts, stdin_override, stdout, "out.dfy") {
+        Ok(p) => p,
+        Err(exit) => return exit,
     };
 
-    let mut sources = SourceMap::new();
-    let loaded = load_program_with_includes(&mut sources, &opts.inputs, stdin_text, opts);
-    let primary_basename = sources
-        .files()
-        .first()
-        .map_or_else(|| "out.dfy".to_owned(), SourceFile::basename);
-
-    if !loaded.diagnostics.is_empty() {
-        for diag in &loaded.diagnostics {
-            let rendered =
-                diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-            let _ = stdout.write_all(rendered.as_bytes());
-        }
-        if let Some(exit) = loaded.exit_override {
-            return exit;
-        }
-        let _ = stdout.write_all(
-            format_parse_error_summary(loaded.diagnostics.len(), &primary_basename).as_bytes(),
-        );
-        return ExitValue::DafnyError;
-    }
-
-    let resolved = match resolve_units(&loaded.units, opts) {
+    let resolved = match resolve_loaded(&program, opts, stdout) {
         Ok(r) => r,
-        Err(diags) => {
-            for diag in &diags {
-                let rendered =
-                    diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-                let _ = stdout.write_all(rendered.as_bytes());
-            }
-            let _ = stdout
-                .write_all(format_resolve_error_summary(diags.len(), &primary_basename).as_bytes());
-            return ExitValue::DafnyError;
-        }
-    };
-
-    let rewritten = match rewrite_program(&resolved, opts) {
-        Ok(r) => r,
-        Err(diags) => {
-            for diag in &diags {
-                let rendered =
-                    diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-                let _ = stdout.write_all(rendered.as_bytes());
-            }
-            return ExitValue::DafnyError;
-        }
+        Err(exit) => return exit,
     };
 
     if !opts.no_verify {
-        let verify_exit =
-            verify_rewritten_program(&rewritten, &sources, &primary_basename, opts, stdout);
+        let rewritten = rewrite_program(&resolved, opts);
+        let verify_exit = verify_rewritten_program(
+            &rewritten,
+            &program.sources,
+            &program.primary_basename,
+            opts,
+            stdout,
+        );
         if verify_exit != ExitValue::Success {
             return verify_exit;
         }
     }
 
-    let stem = compute_stem(opts, &primary_basename);
+    let stem = compute_stem(opts, &program.primary_basename);
     let cg_opts = CodegenOptions {
         target,
         stem,
@@ -122,7 +62,7 @@ pub fn run_codegen(
         Ok(g) => g,
         Err(msg) => {
             let _ = writeln!(stdout, "Error during code generation: {msg}");
-            return ExitValue::DafnyError;
+            return ExitValue::CompileError;
         }
     };
 
@@ -167,12 +107,26 @@ fn write_translated_files(
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
+    if generated.files.is_empty() {
+        let _ = writeln!(
+            stdout,
+            "Error during code generation: no output files emitted."
+        );
+        return ExitValue::CompileError;
+    }
+
     let base_dir = opts
         .inputs
         .first()
         .and_then(|p| p.parent())
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let out_dir = opts
+        .output_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(base_dir);
 
     for (idx, (rel_path, content)) in generated.files.iter().enumerate() {
         let dest = if idx == 0
@@ -180,11 +134,11 @@ fn write_translated_files(
         {
             out.clone()
         } else {
-            base_dir.join(rel_path)
+            out_dir.join(rel_path)
         };
-        if let Err(err) = write_text(&dest, content) {
+        if let Err(err) = write_file_creating_parents(&dest, content) {
             let _ = writeln!(stdout, "Error writing '{}': {err}", dest.display());
-            return ExitValue::PreprocessingError;
+            return ExitValue::CompileError;
         }
     }
     ExitValue::Success
@@ -196,11 +150,17 @@ fn build_artifact(
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let work_dir = make_temp_dir("build");
+    let work_dir = match make_temp_dir("build") {
+        Ok(dir) => dir,
+        Err(err) => {
+            let _ = writeln!(stdout, "Error creating temporary build directory: {err}");
+            return ExitValue::PreprocessingError;
+        }
+    };
     if let Err(err) = write_generated_in_dir(&work_dir, generated) {
         let _ = writeln!(stdout, "Error writing generated source: {err}");
         let _ = fs::remove_dir_all(&work_dir);
-        return ExitValue::PreprocessingError;
+        return ExitValue::CompileError;
     }
 
     let entry_src = work_dir.join(&generated.entry_file);
@@ -225,8 +185,8 @@ fn build_artifact(
         Target::Rs => compile_rust(&entry_src, &dest),
         Target::Go => compile_go(&entry_src, &dest),
         Target::Java => compile_java(&entry_src, &dest),
-        Target::Js | Target::Py | Target::Cs => write_text(&dest, &generated.files[0].1)
-            .map_err(|e| format!("Failed writing output '{}': {e}", dest.display())),
+        Target::Cs => compile_csharp(&work_dir, &entry_src, &dest),
+        Target::Js | Target::Py => write_script_outputs(opts, generated, default_out_dir, &dest),
     };
 
     let _ = fs::remove_dir_all(&work_dir);
@@ -234,9 +194,49 @@ fn build_artifact(
         Ok(()) => ExitValue::Success,
         Err(msg) => {
             let _ = writeln!(stdout, "{msg}");
-            ExitValue::DafnyError
+            ExitValue::CompileError
         }
     }
+}
+
+fn write_script_outputs(
+    opts: &DafnyOptions,
+    generated: &GeneratedCode,
+    default_out_dir: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    if generated.files.is_empty() {
+        return Err("Code generation produced no output files.".to_owned());
+    }
+    if opts.output_path.is_some() {
+        let entry = generated
+            .files
+            .iter()
+            .find(|(rel, _)| rel == &generated.entry_file)
+            .or_else(|| generated.files.first())
+            .ok_or_else(|| "Code generation produced no entry file.".to_owned())?;
+        write_file_creating_parents(dest, &entry.1)
+            .map_err(|e| format!("Failed writing output '{}': {e}", dest.display()))?;
+        let extra_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(default_out_dir);
+        for (rel, content) in &generated.files {
+            if rel != &entry.0 {
+                let extra_dest = extra_dir.join(rel);
+                write_file_creating_parents(&extra_dest, content).map_err(|e| {
+                    format!("Failed writing output '{}': {e}", extra_dest.display())
+                })?;
+            }
+        }
+    } else {
+        for (rel, content) in &generated.files {
+            let out_dest = default_out_dir.join(rel);
+            write_file_creating_parents(&out_dest, content)
+                .map_err(|e| format!("Failed writing output '{}': {e}", out_dest.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn execute_generated(
@@ -244,11 +244,17 @@ fn execute_generated(
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let work_dir = make_temp_dir("run");
+    let work_dir = match make_temp_dir("run") {
+        Ok(dir) => dir,
+        Err(err) => {
+            let _ = writeln!(stdout, "Error creating temporary run directory: {err}");
+            return ExitValue::PreprocessingError;
+        }
+    };
     if let Err(err) = write_generated_in_dir(&work_dir, generated) {
         let _ = writeln!(stdout, "Error writing generated source: {err}");
         let _ = fs::remove_dir_all(&work_dir);
-        return ExitValue::PreprocessingError;
+        return ExitValue::CompileError;
     }
 
     let entry_src = work_dir.join(&generated.entry_file);
@@ -259,7 +265,7 @@ fn execute_generated(
                 Ok(()) => run_child(ProcessCommand::new(&bin), stdout),
                 Err(msg) => {
                     let _ = writeln!(stdout, "{msg}");
-                    ExitValue::DafnyError
+                    ExitValue::CompileError
                 }
             }
         }
@@ -273,38 +279,7 @@ fn execute_generated(
             cmd.arg(&entry_src);
             run_child(cmd, stdout)
         }
-        Target::Java => {
-            let classes_dir = work_dir.join("classes");
-            if let Err(err) = fs::create_dir_all(&classes_dir) {
-                let _ = writeln!(stdout, "Error preparing classes dir: {err}");
-                let _ = fs::remove_dir_all(&work_dir);
-                return ExitValue::PreprocessingError;
-            }
-            let compile_out = ProcessCommand::new("javac")
-                .arg("-d")
-                .arg(&classes_dir)
-                .arg(&entry_src)
-                .output();
-            match compile_out {
-                Ok(co) if co.status.success() => {
-                    let class_name = generated
-                        .entry_file
-                        .file_stem()
-                        .map_or_else(|| "Out".to_owned(), |s| s.to_string_lossy().into_owned());
-                    let mut cmd = ProcessCommand::new("java");
-                    cmd.arg("-cp").arg(&classes_dir).arg(class_name);
-                    run_child(cmd, stdout)
-                }
-                Ok(co) => {
-                    let _ = stdout.write_all(&co.stderr);
-                    ExitValue::DafnyError
-                }
-                Err(err) => {
-                    let _ = writeln!(stdout, "Failed to run javac: {err}");
-                    ExitValue::DafnyError
-                }
-            }
-        }
+        Target::Java => execute_java(&work_dir, &entry_src, generated, stdout),
         Target::Go => {
             let mut cmd = ProcessCommand::new("go");
             cmd.arg("run").arg(&entry_src);
@@ -313,14 +288,51 @@ fn execute_generated(
         Target::Cs => {
             let _ = writeln!(
                 stdout,
-                "C# direct execution requires dotnet SDK; use `translate cs` or `build cs`."
+                "C# direct execution requires the .NET SDK (`dotnet`); use `translate cs` or `build cs`."
             );
-            ExitValue::DafnyError
+            ExitValue::CompileError
         }
     };
 
     let _ = fs::remove_dir_all(&work_dir);
     out
+}
+
+fn execute_java(
+    work_dir: &Path,
+    entry_src: &Path,
+    generated: &GeneratedCode,
+    stdout: &mut impl io::Write,
+) -> ExitValue {
+    let classes_dir = work_dir.join("classes");
+    if let Err(err) = fs::create_dir_all(&classes_dir) {
+        let _ = writeln!(stdout, "Error preparing classes dir: {err}");
+        return ExitValue::PreprocessingError;
+    }
+    let compile_out = ProcessCommand::new("javac")
+        .arg("-d")
+        .arg(&classes_dir)
+        .arg(entry_src)
+        .output();
+    match compile_out {
+        Ok(co) if co.status.success() => {
+            let class_name = generated
+                .entry_file
+                .file_stem()
+                .map_or_else(|| "Out".to_owned(), |s| s.to_string_lossy().into_owned());
+            let mut cmd = ProcessCommand::new("java");
+            cmd.arg("-cp").arg(&classes_dir).arg(class_name);
+            run_child(cmd, stdout)
+        }
+        Ok(co) => {
+            let _ = stdout.write_all(&co.stderr);
+            ExitValue::CompileError
+        }
+        Err(err) => {
+            let _ = writeln!(stdout, "Failed to run javac: {err}");
+            ExitValue::CompileError
+        }
+    }
 }
 
 fn compile_rust(src: &Path, dest: &Path) -> Result<(), String> {
@@ -402,6 +414,62 @@ fn compile_java(src: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
+fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String> {
+    let out_dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
+
+    let csproj = work_dir.join("bayleaf_build.csproj");
+    let csproj_body = "<Project Sdk=\"Microsoft.NET.Sdk\">\n\
+        <PropertyGroup>\n\
+          <OutputType>Exe</OutputType>\n\
+          <TargetFramework>net8.0</TargetFramework>\n\
+          <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n\
+        </PropertyGroup>\n\
+        <ItemGroup>\n\
+          <Compile Include=\"*.cs\" />\n\
+        </ItemGroup>\n\
+      </Project>\n";
+    fs::write(&csproj, csproj_body).map_err(|e| format!("Failed creating C# project: {e}"))?;
+
+    match ProcessCommand::new("dotnet")
+        .arg("build")
+        .arg(&csproj)
+        .arg("-c")
+        .arg("Release")
+        .arg("-o")
+        .arg(out_dir)
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "C# compilation failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        Err(dotnet_err) if dotnet_err.kind() == io::ErrorKind::NotFound => {
+            match ProcessCommand::new("csc")
+                .arg(format!("-out:{}", dest.display()))
+                .arg(src)
+                .output()
+            {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(format!(
+                    "C# compilation failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                )),
+                Err(_) => Err(
+                    "C# compilation (`build cs`) requires the .NET SDK (`dotnet`) or `csc` compiler on PATH; use `translate cs` to emit `.cs` source without compiling."
+                        .to_owned(),
+                ),
+            }
+        }
+        Err(err) => Err(format!("Failed invoking dotnet: {err}")),
+    }
+}
+
 fn run_child(mut cmd: ProcessCommand, stdout: &mut impl io::Write) -> ExitValue {
     match cmd.output() {
         Ok(out) => {
@@ -417,30 +485,21 @@ fn run_child(mut cmd: ProcessCommand, stdout: &mut impl io::Write) -> ExitValue 
         }
         Err(err) => {
             let _ = writeln!(stdout, "Failed executing program: {err}");
-            ExitValue::DafnyError
+            ExitValue::CompileError
         }
     }
 }
 
 fn write_generated_in_dir(dir: &Path, generated: &GeneratedCode) -> io::Result<()> {
     for (rel, content) in &generated.files {
-        write_text(&dir.join(rel), content)?;
+        write_file_creating_parents(&dir.join(rel), content)?;
     }
     Ok(())
 }
 
-fn make_temp_dir(kind: &str) -> PathBuf {
+fn make_temp_dir(kind: &str) -> io::Result<PathBuf> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("bayleaf_{kind}_{}_{seq}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
-fn write_text(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
