@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+const MAX_JSON_DEPTH: usize = 256;
+
 /// Minimal zero-dependency JSON AST for JSON-RPC 2.0 / LSP messaging.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Str(String),
     Array(Vec<Self>),
     Object(BTreeMap<String, Self>),
@@ -47,6 +50,16 @@ impl Json {
     }
 
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub const fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(n) => Some(*n),
+            Self::Int(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),
@@ -67,6 +80,13 @@ impl Json {
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Self::Int(n) => {
                 let _ = write!(out, "{n}");
+            }
+            Self::Float(n) => {
+                if n.is_finite() {
+                    let _ = write!(out, "{n}");
+                } else {
+                    out.push_str("null");
+                }
             }
             Self::Str(s) => write_escaped_str(out, s),
             Self::Array(items) => {
@@ -117,12 +137,13 @@ fn write_escaped_str(out: &mut String, s: &str) {
 /// Parse a UTF-8 JSON document into [`Json`].
 ///
 /// # Errors
-/// Returns a parse error description if the input is malformed JSON.
+/// Returns a parse error description if the input is malformed JSON or exceeds the nesting limit.
 pub fn parse_json(input: &str) -> Result<Json, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut parser = JsonParser {
         chars: &chars,
         pos: 0,
+        depth: 0,
     };
     let val = parser.parse_value()?;
     parser.skip_ws();
@@ -135,6 +156,11 @@ pub fn parse_json(input: &str) -> Result<Json, String> {
 struct JsonParser<'a> {
     chars: &'a [char],
     pos: usize,
+    depth: usize,
+}
+
+const fn is_rfc8259_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 impl JsonParser<'_> {
@@ -144,7 +170,7 @@ impl JsonParser<'_> {
 
     fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
-            if c.is_whitespace() {
+            if is_rfc8259_ws(c) {
                 self.pos += 1;
             } else {
                 break;
@@ -213,31 +239,102 @@ impl JsonParser<'_> {
             buf.push('-');
             self.pos += 1;
         }
+        match self.peek() {
+            Some('0') => {
+                buf.push('0');
+                self.pos += 1;
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err("leading zero in JSON number".to_owned());
+                }
+            }
+            Some(c) if c.is_ascii_digit() => {
+                while let Some(d) = self.peek() {
+                    if d.is_ascii_digit() {
+                        buf.push(d);
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return Err(format!("invalid number '{buf}'")),
+        }
+
         let mut is_float = false;
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                buf.push(c);
-                self.pos += 1;
-            } else if matches!(c, '.' | 'e' | 'E' | '+' | '-') {
-                is_float = true;
-                buf.push(c);
-                self.pos += 1;
-            } else {
-                break;
+        if self.peek() == Some('.') {
+            is_float = true;
+            buf.push('.');
+            self.pos += 1;
+            let mut frac_digits = 0_usize;
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    buf.push(d);
+                    self.pos += 1;
+                    frac_digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if frac_digits == 0 {
+                return Err(format!("missing fraction digits in number '{buf}'"));
             }
         }
+
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            buf.push('e');
+            self.pos += 1;
+            if let Some(sign @ ('+' | '-')) = self.peek() {
+                buf.push(sign);
+                self.pos += 1;
+            }
+            let mut exp_digits = 0_usize;
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    buf.push(d);
+                    self.pos += 1;
+                    exp_digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 {
+                return Err(format!("missing exponent digits in number '{buf}'"));
+            }
+        }
+
         if is_float {
             let f = buf
                 .parse::<f64>()
                 .map_err(|_| format!("invalid number '{buf}'"))?;
-            let rounded = format!("{f:.0}").parse::<i64>().unwrap_or(0);
-            Ok(Json::Int(rounded))
-        } else {
-            let n = buf
-                .parse::<i64>()
-                .map_err(|_| format!("invalid integer '{buf}'"))?;
+            if !f.is_finite() {
+                return Err(format!("non-finite number '{buf}'"));
+            }
+            Ok(Json::Float(f))
+        } else if let Ok(n) = buf.parse::<i64>() {
             Ok(Json::Int(n))
+        } else {
+            let f = buf
+                .parse::<f64>()
+                .map_err(|_| format!("invalid integer '{buf}'"))?;
+            if !f.is_finite() {
+                return Err(format!("non-finite integer '{buf}'"));
+            }
+            Ok(Json::Float(f))
         }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let mut hex = String::with_capacity(4);
+        for _ in 0..4 {
+            let h = self.peek().ok_or_else(|| "short \\u escape".to_owned())?;
+            if !h.is_ascii_hexdigit() {
+                return Err(format!("invalid hex digit '{h}' in \\u escape"));
+            }
+            self.pos += 1;
+            hex.push(h);
+        }
+        u16::from_str_radix(&hex, 16).map_err(|_| format!("invalid unicode escape \\u{hex}"))
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
@@ -247,6 +344,9 @@ impl JsonParser<'_> {
             self.pos += 1;
             if c == '"' {
                 return Ok(out);
+            }
+            if (c as u32) < 0x20 {
+                return Err("unescaped control character in JSON string".to_owned());
             }
             if c == '\\' {
                 let esc = self
@@ -261,15 +361,37 @@ impl JsonParser<'_> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     'u' => {
-                        let mut hex = String::with_capacity(4);
-                        for _ in 0..4 {
-                            let h = self.peek().ok_or_else(|| "short \\u escape".to_owned())?;
-                            self.pos += 1;
-                            hex.push(h);
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.chars.get(self.pos) == Some(&'\\')
+                                && self.chars.get(self.pos + 1) == Some(&'u')
+                            {
+                                let saved = self.pos;
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let scalar = 0x1_0000
+                                        + ((u32::from(code) - 0xD800) << 10)
+                                        + (u32::from(low) - 0xDC00);
+                                    out.push(
+                                        char::from_u32(scalar)
+                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                    );
+                                } else {
+                                    self.pos = saved;
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else {
+                            out.push(
+                                char::from_u32(u32::from(code))
+                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+                            );
                         }
-                        let code = u32::from_str_radix(&hex, 16)
-                            .map_err(|_| format!("invalid unicode escape \\u{hex}"))?;
-                        out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
                     }
                     other => return Err(format!("invalid JSON escape '\\{other}'")),
                 }
@@ -281,7 +403,19 @@ impl JsonParser<'_> {
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
+            ));
+        }
         self.expect_char('[')?;
+        self.depth += 1;
+        let res = self.parse_array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self) -> Result<Json, String> {
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(']') {
@@ -303,7 +437,19 @@ impl JsonParser<'_> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
+            ));
+        }
         self.expect_char('{')?;
+        self.depth += 1;
+        let res = self.parse_object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self) -> Result<Json, String> {
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some('}') {
