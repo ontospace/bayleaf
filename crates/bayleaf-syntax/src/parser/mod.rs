@@ -3,10 +3,17 @@ pub mod expr;
 pub mod stmt;
 pub mod ty;
 
-use bayleaf_core::{DafnyOptions, Diagnostic, FileId, Span};
+use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
 use crate::ast::{Attribute, Ident, Include, Program};
 use crate::token::{Token, TokenKind};
+
+const MAX_PARSER_DEPTH: usize = 256;
+
+static EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    span: Span::dummy(),
+};
 
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
@@ -22,8 +29,8 @@ pub(crate) struct SavedState {
 
 /// Parse a token stream into a [`Program`] and any syntax diagnostics.
 #[must_use]
-pub fn parse(file: FileId, tokens: &[Token], opts: &DafnyOptions) -> (Program, Vec<Diagnostic>) {
-    let mut parser = Parser::new(file, tokens, opts.clone());
+pub fn parse(tokens: &[Token], opts: &DafnyOptions) -> (Program, Vec<Diagnostic>) {
+    let mut parser = Parser::new(tokens, opts.clone());
     let program = parser.parse_program();
     (program, parser.diagnostics)
 }
@@ -32,6 +39,7 @@ pub fn parse(file: FileId, tokens: &[Token], opts: &DafnyOptions) -> (Program, V
 pub(crate) struct Parser<'a> {
     pub(crate) tokens: &'a [Token],
     pub(crate) pos: usize,
+    pub(crate) depth: usize,
     pub(crate) opts: DafnyOptions,
     pub(crate) allow_pipe_binop: bool,
     pub(crate) pending_gt: bool,
@@ -42,10 +50,11 @@ pub(crate) struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(_file: FileId, tokens: &'a [Token], opts: DafnyOptions) -> Self {
+    pub(crate) fn new(tokens: &'a [Token], opts: DafnyOptions) -> Self {
         Self {
             tokens,
             pos: 0,
+            depth: 0,
             opts,
             allow_pipe_binop: true,
             pending_gt: false,
@@ -54,6 +63,23 @@ impl<'a> Parser<'a> {
             allow_top_level_new: false,
             diagnostics: Vec::new(),
         }
+    }
+
+    pub(crate) fn enter_depth(&mut self) -> bool {
+        if self.depth >= MAX_PARSER_DEPTH {
+            let sp = self.current().span;
+            self.error(
+                sp,
+                "expression/statement nesting exceeds parser depth limit",
+            );
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    pub(crate) fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     pub(crate) fn save(&self) -> SavedState {
@@ -82,7 +108,16 @@ impl<'a> Parser<'a> {
         self.tokens
             .get(self.pos)
             .or_else(|| self.tokens.last())
-            .expect("token stream always ends with Eof")
+            .unwrap_or(&EOF_TOKEN)
+    }
+
+    pub(crate) fn prev_span(&self) -> Span {
+        if self.pos > 0
+            && let Some(tok) = self.tokens.get(self.pos - 1)
+        {
+            return tok.span;
+        }
+        self.current().span
     }
 
     pub(crate) fn peek_kind(&self, offset: usize) -> &TokenKind {
@@ -198,6 +233,18 @@ impl<'a> Parser<'a> {
             return Ident { name: s, span: sp };
         }
         self.parse_ident(expected_msg)
+    }
+
+    pub(crate) fn try_parse_colon_label(&mut self) -> Option<Ident> {
+        if (is_ident_like(self.peek_kind(0)) || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
+            && matches!(self.peek_kind(1), TokenKind::Colon)
+        {
+            let label = self.parse_ident_or_int("label expected");
+            self.advance();
+            Some(label)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn parse_qualified_ident(&mut self, expected_msg: &str) -> Vec<Ident> {

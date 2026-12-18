@@ -1,8 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bayleaf_core::{DafnyOptions, Diagnostic, ExitValue, FileId, SourceMap, Span};
+use bayleaf_core::{
+    DafnyOptions, Diagnostic, ExitValue, FileId, FunctionSyntax, GeneralTraits, QuantifierSyntax,
+    SourceMap, Span,
+};
 
 use crate::ast::Program;
 use crate::doo::{
@@ -28,35 +31,230 @@ pub struct LoadResult {
     pub exit_override: Option<ExitValue>,
 }
 
+struct Loader<'a> {
+    sources: &'a mut SourceMap,
+    opts: DafnyOptions,
+    visited: HashSet<PathBuf>,
+    visited_libs: HashSet<PathBuf>,
+    queue: Vec<(PathBuf, bool, Option<Span>)>,
+    units: Vec<LoadedUnit>,
+    diagnostics: Vec<Diagnostic>,
+    exit_override: Option<ExitValue>,
+}
+
+impl<'a> Loader<'a> {
+    fn new(sources: &'a mut SourceMap, opts: &DafnyOptions) -> Self {
+        Self {
+            sources,
+            opts: opts.clone(),
+            visited: HashSet::new(),
+            visited_libs: HashSet::new(),
+            queue: Vec::new(),
+            units: Vec::new(),
+            diagnostics: Vec::new(),
+            exit_override: None,
+        }
+    }
+
+    fn apply_project_options(&mut self, cfg_options: &BTreeMap<String, String>) {
+        for (k, v) in cfg_options {
+            match k.as_str() {
+                "unicode-char" | "unicodeChar" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.unicode_char = b;
+                    }
+                }
+                "function-syntax" | "functionSyntax" => match v.as_str() {
+                    "3" => self.opts.function_syntax = FunctionSyntax::V3,
+                    "4" => self.opts.function_syntax = FunctionSyntax::V4,
+                    _ => {}
+                },
+                "quantifier-syntax" | "quantifierSyntax" => match v.as_str() {
+                    "3" => self.opts.quantifier_syntax = QuantifierSyntax::Version3,
+                    "4" => self.opts.quantifier_syntax = QuantifierSyntax::Version4,
+                    _ => {}
+                },
+                "general-traits" | "generalTraits" => match v.as_str() {
+                    "legacy" => self.opts.general_traits = GeneralTraits::Legacy,
+                    "datatype" => self.opts.general_traits = GeneralTraits::Datatype,
+                    "full" => self.opts.general_traits = GeneralTraits::Full,
+                    _ => {}
+                },
+                "type-system-refresh" | "typeSystemRefresh" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.type_system_refresh = b;
+                    }
+                }
+                "reads-clauses-on-methods" | "readsClausesOnMethods" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.reads_clauses_on_methods = b;
+                    }
+                }
+                "enforce-determinism" | "enforceDeterminism" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.enforce_determinism = b;
+                    }
+                }
+                "track-print-effects" | "trackPrintEffects" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.track_print_effects = b;
+                    }
+                }
+                "relax-definite-assignment" | "relaxDefiniteAssignment" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.relax_definite_assignment = b;
+                    }
+                }
+                "allow-warnings" | "allowWarnings" => {
+                    if let Some(b) = parse_toml_bool(v) {
+                        self.opts.allow_warnings = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn load_doo_unit(&mut self, path: &Path, enforce_compat: bool) {
+        let norm = normalize_path(path);
+        if !self.visited_libs.insert(norm) {
+            return;
+        }
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        match load_doo_path(path) {
+            Ok(doo) => {
+                if enforce_compat
+                    && let Err(msg) = check_doo_compatibility(&name, &doo.manifest, &self.opts)
+                {
+                    self.diagnostics.push(Diagnostic::error(Span::dummy(), msg));
+                    return;
+                }
+                let id = self
+                    .sources
+                    .add_file(path, false, doo.program_source.clone());
+                let (tokens, lex_diags) = lex(id, &doo.program_source, self.opts.unicode_char);
+                self.diagnostics.extend(lex_diags);
+                let (program, parse_diags) = parse(&tokens, &self.opts);
+                self.diagnostics.extend(parse_diags);
+                self.units.push(LoadedUnit {
+                    file_id: id,
+                    path: path.to_path_buf(),
+                    is_root: false,
+                    is_library: true,
+                    program,
+                });
+            }
+            Err(err) => {
+                if err.is_io_or_format {
+                    self.exit_override = Some(ExitValue::PreprocessingError);
+                }
+                self.diagnostics
+                    .push(Diagnostic::error(Span::dummy(), err.message));
+            }
+        }
+    }
+
+    fn load_bundled_stdlib(&mut self) {
+        self.load_bundled_doo_asset("DafnyStandardLibraries.doo", crate::doo::BUNDLED_STDLIB_DOO);
+        if !matches!(
+            self.opts.translate_target.as_deref(),
+            Some("rs" | "cpp" | "dfy")
+        ) {
+            self.load_bundled_doo_asset(
+                "DafnyStandardLibraries-notarget.doo",
+                crate::doo::BUNDLED_STDLIB_NOTARGET_DOO,
+            );
+        }
+    }
+
+    fn load_bundled_doo_asset(&mut self, name: &str, bytes: &[u8]) {
+        match load_doo_bytes(name, bytes) {
+            Ok(doo) => {
+                let id = self
+                    .sources
+                    .add_file(name, false, doo.program_source.clone());
+                let (tokens, lex_diags) = lex(id, &doo.program_source, self.opts.unicode_char);
+                self.diagnostics.extend(lex_diags);
+                let (program, parse_diags) = parse(&tokens, &self.opts);
+                self.diagnostics.extend(parse_diags);
+                self.units.push(LoadedUnit {
+                    file_id: id,
+                    path: PathBuf::from(name),
+                    is_root: false,
+                    is_library: true,
+                    program,
+                });
+            }
+            Err(err) => {
+                self.diagnostics
+                    .push(Diagnostic::error(Span::dummy(), err.message));
+            }
+        }
+    }
+}
+
+fn parse_toml_bool(v: &str) -> Option<bool> {
+    if v.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Load a set of root `.dfy`/`.doo` paths (or `<stdin>`), `--library` `.doo`s, `--standard-libraries`,
 /// and transitively parse all `include` files.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn load_program_with_includes(
     sources: &mut SourceMap,
     inputs: &[PathBuf],
     stdin_text: Option<String>,
     opts: &DafnyOptions,
 ) -> LoadResult {
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut visited_libs: HashSet<PathBuf> = HashSet::new();
-    let mut queue: Vec<(PathBuf, bool, Option<Span>)> = Vec::new();
-    let mut units = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut exit_override = None;
+    let mut loader = Loader::new(sources, opts);
+    let mut stdin_includes: Vec<(PathBuf, bool, Option<Span>)> = Vec::new();
+    let mut doo_inputs = Vec::new();
+
+    for input in inputs {
+        if is_doo_path(input) {
+            doo_inputs.push(input.clone());
+        } else if is_toml_path(input) {
+            match load_project_config(input) {
+                Ok(cfg) => {
+                    loader.apply_project_options(&cfg.options);
+                    let project_dir = input.parent().unwrap_or_else(|| Path::new("."));
+                    for file in expand_project_includes(project_dir, &cfg) {
+                        loader.queue.push((normalize_path(&file), true, None));
+                    }
+                }
+                Err(err) => {
+                    loader.exit_override = Some(ExitValue::PreprocessingError);
+                    loader
+                        .diagnostics
+                        .push(Diagnostic::error(Span::dummy(), err.message));
+                }
+            }
+        } else {
+            loader.queue.push((normalize_path(input), true, None));
+        }
+    }
 
     if let Some(text) = stdin_text {
-        let id = sources.add_file("<stdin>", true, text.clone());
-        let (tokens, lex_diags) = lex(id, &text, opts.unicode_char);
-        diagnostics.extend(lex_diags);
-        let (program, parse_diags) = parse(id, &tokens, opts);
-        diagnostics.extend(parse_diags);
+        let id = loader.sources.add_file("<stdin>", true, text.clone());
+        let (tokens, lex_diags) = lex(id, &text, loader.opts.unicode_char);
+        loader.diagnostics.extend(lex_diags);
+        let (program, parse_diags) = parse(&tokens, &loader.opts);
+        loader.diagnostics.extend(parse_diags);
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         for inc in &program.includes {
             let next = normalize_path(&base_dir.join(&inc.path));
-            queue.push((next, false, Some(inc.span)));
+            stdin_includes.push((next, false, Some(inc.span)));
         }
-        units.push(LoadedUnit {
+        loader.units.push(LoadedUnit {
             file_id: id,
             path: PathBuf::from("<stdin>"),
             is_root: true,
@@ -65,58 +263,25 @@ pub fn load_program_with_includes(
         });
     }
 
-    for input in inputs {
-        if is_doo_path(input) {
-            load_doo_unit(
-                input,
-                sources,
-                opts,
-                &mut visited_libs,
-                &mut units,
-                &mut diagnostics,
-                &mut exit_override,
-                false,
-            );
-        } else if is_toml_path(input) {
-            match load_project_config(input) {
-                Ok(cfg) => {
-                    let project_dir = input.parent().unwrap_or_else(|| Path::new("."));
-                    for file in expand_project_includes(project_dir, &cfg) {
-                        queue.push((normalize_path(&file), true, None));
-                    }
-                }
-                Err(err) => {
-                    exit_override = Some(ExitValue::PreprocessingError);
-                    diagnostics.push(Diagnostic::error(Span::dummy(), err.message));
-                }
-            }
-        } else {
-            let norm = normalize_path(input);
-            queue.push((norm, true, None));
-        }
+    // Queue stdin includes after root CLI inputs so an included file cannot shadow a root input.
+    loader.queue.extend(stdin_includes);
+
+    for doo_path in doo_inputs {
+        loader.load_doo_unit(&doo_path, false);
     }
 
-    for lib in &opts.libraries {
-        load_doo_unit(
-            lib,
-            sources,
-            opts,
-            &mut visited_libs,
-            &mut units,
-            &mut diagnostics,
-            &mut exit_override,
-            true,
-        );
+    for lib in opts.libraries.clone() {
+        loader.load_doo_unit(&lib, true);
     }
 
-    if opts.standard_libraries {
-        load_bundled_stdlib(sources, opts, &mut units, &mut diagnostics);
+    if loader.opts.standard_libraries {
+        loader.load_bundled_stdlib();
     }
 
     let mut q_idx = 0_usize;
-    while let Some((path, is_root, include_span)) = queue.get(q_idx).cloned() {
+    while let Some((path, is_root, include_span)) = loader.queue.get(q_idx).cloned() {
         q_idx += 1;
-        if !visited.insert(path.clone()) {
+        if !loader.visited.insert(path.clone()) {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -126,23 +291,23 @@ pub fn load_program_with_includes(
             } else {
                 format!("Included file '{}' not found", path.display())
             };
-            diagnostics.push(Diagnostic::error(span, msg));
+            loader.diagnostics.push(Diagnostic::error(span, msg));
             if is_root {
-                exit_override = Some(ExitValue::PreprocessingError);
+                loader.exit_override = Some(ExitValue::PreprocessingError);
             }
             continue;
         };
-        let id = sources.add_file(&path, false, text.clone());
-        let (tokens, lex_diags) = lex(id, &text, opts.unicode_char);
-        diagnostics.extend(lex_diags);
-        let (program, parse_diags) = parse(id, &tokens, opts);
-        diagnostics.extend(parse_diags);
+        let id = loader.sources.add_file(&path, false, text.clone());
+        let (tokens, lex_diags) = lex(id, &text, loader.opts.unicode_char);
+        loader.diagnostics.extend(lex_diags);
+        let (program, parse_diags) = parse(&tokens, &loader.opts);
+        loader.diagnostics.extend(parse_diags);
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
         for inc in &program.includes {
             let next = normalize_path(&parent_dir.join(&inc.path));
-            queue.push((next, false, Some(inc.span)));
+            loader.queue.push((next, false, Some(inc.span)));
         }
-        units.push(LoadedUnit {
+        loader.units.push(LoadedUnit {
             file_id: id,
             path,
             is_root,
@@ -152,9 +317,9 @@ pub fn load_program_with_includes(
     }
 
     LoadResult {
-        units,
-        diagnostics,
-        exit_override,
+        units: loader.units,
+        diagnostics: loader.diagnostics,
+        exit_override: loader.exit_override,
     }
 }
 
@@ -168,109 +333,6 @@ fn is_toml_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_doo_unit(
-    path: &Path,
-    sources: &mut SourceMap,
-    opts: &DafnyOptions,
-    visited_libs: &mut HashSet<PathBuf>,
-    units: &mut Vec<LoadedUnit>,
-    diagnostics: &mut Vec<Diagnostic>,
-    exit_override: &mut Option<ExitValue>,
-    enforce_compat: bool,
-) {
-    let norm = normalize_path(path);
-    if !visited_libs.insert(norm) {
-        return;
-    }
-    let name = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    match load_doo_path(path) {
-        Ok(doo) => {
-            if enforce_compat && let Err(msg) = check_doo_compatibility(&name, &doo.manifest, opts)
-            {
-                diagnostics.push(Diagnostic::error(Span::dummy(), msg));
-                return;
-            }
-            let id = sources.add_file(path, false, doo.program_source.clone());
-            let (tokens, lex_diags) = lex(id, &doo.program_source, opts.unicode_char);
-            diagnostics.extend(lex_diags);
-            let (program, parse_diags) = parse(id, &tokens, opts);
-            diagnostics.extend(parse_diags);
-            units.push(LoadedUnit {
-                file_id: id,
-                path: path.to_path_buf(),
-                is_root: false,
-                is_library: true,
-                program,
-            });
-        }
-        Err(err) => {
-            if err.is_io_or_format {
-                *exit_override = Some(ExitValue::PreprocessingError);
-            }
-            diagnostics.push(Diagnostic::error(Span::dummy(), err.message));
-        }
-    }
-}
-
-fn load_bundled_stdlib(
-    sources: &mut SourceMap,
-    opts: &DafnyOptions,
-    units: &mut Vec<LoadedUnit>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    load_bundled_doo_asset(
-        "DafnyStandardLibraries.doo",
-        crate::doo::BUNDLED_STDLIB_DOO,
-        sources,
-        opts,
-        units,
-        diagnostics,
-    );
-    if !matches!(opts.translate_target.as_deref(), Some("rs" | "cpp" | "dfy")) {
-        load_bundled_doo_asset(
-            "DafnyStandardLibraries-notarget.doo",
-            crate::doo::BUNDLED_STDLIB_NOTARGET_DOO,
-            sources,
-            opts,
-            units,
-            diagnostics,
-        );
-    }
-}
-
-fn load_bundled_doo_asset(
-    name: &str,
-    bytes: &[u8],
-    sources: &mut SourceMap,
-    opts: &DafnyOptions,
-    units: &mut Vec<LoadedUnit>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    match load_doo_bytes(name, bytes) {
-        Ok(doo) => {
-            let id = sources.add_file(name, false, doo.program_source.clone());
-            let (tokens, lex_diags) = lex(id, &doo.program_source, opts.unicode_char);
-            diagnostics.extend(lex_diags);
-            let (program, parse_diags) = parse(id, &tokens, opts);
-            diagnostics.extend(parse_diags);
-            units.push(LoadedUnit {
-                file_id: id,
-                path: PathBuf::from(name),
-                is_root: false,
-                is_library: true,
-                program,
-            });
-        }
-        Err(err) => {
-            diagnostics.push(Diagnostic::error(Span::dummy(), err.message));
-        }
-    }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

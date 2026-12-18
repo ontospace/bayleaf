@@ -6,38 +6,19 @@ use crate::token::TokenKind;
 
 impl Parser<'_> {
     pub(crate) fn parse_expr(&mut self) -> Expr {
+        if !self.enter_depth() {
+            return Expr::Wildcard(self.current().span);
+        }
+        let expr = self.parse_expr_inner();
+        self.leave_depth();
+        expr
+    }
+
+    fn parse_expr_inner(&mut self) -> Expr {
         // Check unparenthesized single-identifier lambda `x [requires/reads ...] => body`
         // at the lowest expression precedence so `requires d < obj => ...` stops before `=>`.
-        if self.allow_unparen_lambda
-            && is_ident_like(self.peek_kind(0))
-            && matches!(
-                self.peek_kind(1),
-                TokenKind::FatArrow | TokenKind::KwRequires | TokenKind::KwReads
-            )
-        {
-            let start = self.current().span;
-            let saved = self.save();
-            let id = self.parse_ident("lambda parameter expected");
-            let specs = self.parse_lambda_spec_clauses();
-            if self.eat(&TokenKind::FatArrow) {
-                let body = self.parse_expr();
-                let sp = start.merge(expr_span(&body));
-                return Expr::Lambda {
-                    params: vec![crate::ast::BoundVar {
-                        attrs: Vec::new(),
-                        name: id,
-                        ty: None,
-                        domain: None,
-                        range: None,
-                        destruct_path: None,
-                        span: start,
-                    }],
-                    specs,
-                    body: Box::new(body),
-                    span: sp,
-                };
-            }
-            self.restore(saved);
+        if let Some(lambda) = self.try_parse_unparen_lambda(self.current().span) {
+            return lambda;
         }
 
         let first = self.parse_equiv_expr();
@@ -75,6 +56,41 @@ impl Parser<'_> {
             };
         }
         first
+    }
+
+    fn try_parse_unparen_lambda(&mut self, start: Span) -> Option<Expr> {
+        if !self.allow_unparen_lambda
+            || !is_ident_like(self.peek_kind(0))
+            || !matches!(
+                self.peek_kind(1),
+                TokenKind::FatArrow | TokenKind::KwRequires | TokenKind::KwReads
+            )
+        {
+            return None;
+        }
+        let saved = self.save();
+        let id = self.parse_ident("lambda parameter expected");
+        let specs = self.parse_lambda_spec_clauses();
+        if self.eat(&TokenKind::FatArrow) {
+            let body = self.parse_expr();
+            let sp = start.merge(expr_span(&body));
+            return Some(Expr::Lambda {
+                params: vec![crate::ast::BoundVar {
+                    attrs: Vec::new(),
+                    name: id,
+                    ty: None,
+                    domain: None,
+                    range: None,
+                    destruct_path: None,
+                    span: start,
+                }],
+                specs,
+                body: Box::new(body),
+                span: sp,
+            });
+        }
+        self.restore(saved);
+        None
     }
 
     fn parse_equiv_expr(&mut self) -> Expr {
@@ -120,44 +136,33 @@ impl Parser<'_> {
 
     fn parse_logical_expr(&mut self) -> Expr {
         // Leading-bullet `&&` / `||` expressions (e.g. `ensures && a && b`).
-        if self.eat(&TokenKind::AndAnd) {
-            let mut acc = self.parse_relational_expr();
-            while self.eat(&TokenKind::AndAnd) {
-                let right = self.parse_relational_expr();
-                let sp = expr_span(&acc).merge(expr_span(&right));
-                acc = Expr::Binary {
-                    op: BinOp::And,
-                    left: Box::new(acc),
-                    right: Box::new(right),
-                    span: sp,
-                };
-            }
-            return acc;
-        }
-        if self.eat(&TokenKind::OrOr) {
-            let mut acc = self.parse_relational_expr();
-            while self.eat(&TokenKind::OrOr) {
-                let right = self.parse_relational_expr();
-                let sp = expr_span(&acc).merge(expr_span(&right));
-                acc = Expr::Binary {
-                    op: BinOp::Or,
-                    left: Box::new(acc),
-                    right: Box::new(right),
-                    span: sp,
-                };
-            }
-            return acc;
-        }
+        let mut expected_op = if self.eat(&TokenKind::AndAnd) {
+            Some(BinOp::And)
+        } else if self.eat(&TokenKind::OrOr) {
+            Some(BinOp::Or)
+        } else {
+            None
+        };
 
         let mut acc = self.parse_relational_expr();
         loop {
-            let op = if self.eat(&TokenKind::AndAnd) {
-                BinOp::And
-            } else if self.eat(&TokenKind::OrOr) {
-                BinOp::Or
+            let (op, op_span) = if self.at(&TokenKind::AndAnd) {
+                (BinOp::And, self.advance().span)
+            } else if self.at(&TokenKind::OrOr) {
+                (BinOp::Or, self.advance().span)
             } else {
                 break;
             };
+            if let Some(prev_op) = expected_op {
+                if prev_op != op {
+                    self.error(
+                        op_span,
+                        "Ambiguous use of && and ||. Use parentheses to disambiguate.",
+                    );
+                }
+            } else {
+                expected_op = Some(op);
+            }
             let right = self.parse_relational_expr();
             let sp = expr_span(&acc).merge(expr_span(&right));
             acc = Expr::Binary {
@@ -381,7 +386,7 @@ impl Parser<'_> {
         loop {
             if self.eat(&TokenKind::KwAs) {
                 let ty = self.parse_cast_type();
-                let sp = expr_span(&expr).merge(self.current().span);
+                let sp = expr_span(&expr).merge(self.prev_span());
                 expr = Expr::As {
                     expr: Box::new(expr),
                     ty,
@@ -389,7 +394,7 @@ impl Parser<'_> {
                 };
             } else if self.eat(&TokenKind::KwIs) {
                 let ty = self.parse_cast_type();
-                let sp = expr_span(&expr).merge(self.current().span);
+                let sp = expr_span(&expr).merge(self.prev_span());
                 expr = Expr::Is {
                     expr: Box::new(expr),
                     ty,
@@ -526,7 +531,7 @@ impl Parser<'_> {
                         let k = self.parse_expr();
                         self.expect(&TokenKind::RBracket, "']' expected after prefix bound");
                         let args = self.parse_call_arg_list();
-                        let sp = expr_span(&expr).merge(self.current().span);
+                        let sp = expr_span(&expr).merge(self.prev_span());
                         let callee = Expr::Member {
                             receiver: Box::new(expr),
                             member,
@@ -549,7 +554,7 @@ impl Parser<'_> {
                         if self.eat(&TokenKind::At) {
                             let _label = self.parse_ident_or_int("label expected after '@'");
                         }
-                        let sp = expr_span(&expr).merge(self.current().span);
+                        let sp = expr_span(&expr).merge(self.prev_span());
                         expr = Expr::Member {
                             receiver: Box::new(expr),
                             member,
@@ -600,31 +605,9 @@ impl Parser<'_> {
                         span: sp,
                     };
                 }
-            } else if self.eat(&TokenKind::LParen) {
-                let mut args = Vec::new();
-                while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                    if (is_ident_like(self.peek_kind(0))
-                        || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
-                        && matches!(self.peek_kind(1), TokenKind::ColonEq)
-                    {
-                        let n_start = self.current().span;
-                        let name = self.parse_ident_or_int("argument name expected");
-                        self.advance(); // :=
-                        let value = self.parse_expr();
-                        let sp = n_start.merge(expr_span(&value));
-                        args.push(Expr::NamedArg {
-                            name,
-                            value: Box::new(value),
-                            span: sp,
-                        });
-                    } else {
-                        args.push(self.parse_expr());
-                    }
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                let end = self.expect(&TokenKind::RParen, "')' expected after arguments");
+            } else if self.at(&TokenKind::LParen) {
+                let args = self.parse_call_arg_list();
+                let end = self.prev_span();
                 let sp = expr_span(&expr).merge(end);
                 expr = match expr {
                     Expr::Member {
@@ -1028,34 +1011,8 @@ impl Parser<'_> {
                 }
             }
             kind if is_ident_like(&kind) => {
-                if self.allow_unparen_lambda
-                    && matches!(
-                        self.peek_kind(1),
-                        TokenKind::FatArrow | TokenKind::KwRequires | TokenKind::KwReads
-                    )
-                {
-                    let saved = self.save();
-                    let id = self.parse_ident("lambda parameter expected");
-                    let specs = self.parse_lambda_spec_clauses();
-                    if self.eat(&TokenKind::FatArrow) {
-                        let body = self.parse_expr();
-                        let sp = start.merge(expr_span(&body));
-                        return Expr::Lambda {
-                            params: vec![crate::ast::BoundVar {
-                                attrs: Vec::new(),
-                                name: id,
-                                ty: None,
-                                domain: None,
-                                range: None,
-                                destruct_path: None,
-                                span: start,
-                            }],
-                            specs,
-                            body: Box::new(body),
-                            span: sp,
-                        };
-                    }
-                    self.restore(saved);
+                if let Some(lambda) = self.try_parse_unparen_lambda(start) {
+                    return lambda;
                 }
                 let ident = self.parse_ident("identifier expected");
                 if self.eat(&TokenKind::At) {
@@ -1071,7 +1028,7 @@ impl Parser<'_> {
                     let k = self.parse_expr();
                     self.expect(&TokenKind::RBracket, "']' expected after prefix bound");
                     let args = self.parse_call_arg_list();
-                    let sp = start.merge(self.current().span);
+                    let sp = start.merge(self.prev_span());
                     Expr::PrefixCall {
                         callee: Box::new(Expr::Ident(ident)),
                         type_args,
@@ -1084,7 +1041,7 @@ impl Parser<'_> {
                     if self.eat(&TokenKind::At) {
                         let _label = self.parse_ident_or_int("label expected after '@'");
                     }
-                    let sp = start.merge(self.current().span);
+                    let sp = start.merge(self.prev_span());
                     Expr::TypeAppliedIdent {
                         ident,
                         type_args,
@@ -1191,7 +1148,7 @@ impl Parser<'_> {
         self.restore(saved);
         self.advance(); // (
         if self.eat(&TokenKind::RParen) {
-            return Expr::Tuple(Vec::new(), start.merge(self.current().span));
+            return Expr::Tuple(Vec::new(), start.merge(self.prev_span()));
         }
         let prev_semi = self.allow_stmt_expr_semi;
         let prev_unparen = self.allow_unparen_lambda;
@@ -1401,9 +1358,12 @@ impl Parser<'_> {
         self.expect(&TokenKind::LParen, "'(' expected for arguments");
         let mut args = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at_eof() {
-            if is_ident_like(self.peek_kind(0)) && matches!(self.peek_kind(1), TokenKind::ColonEq) {
+            if (is_ident_like(self.peek_kind(0))
+                || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
+                && matches!(self.peek_kind(1), TokenKind::ColonEq)
+            {
                 let n_start = self.current().span;
-                let name = self.parse_ident("argument name expected");
+                let name = self.parse_ident_or_int("argument name expected");
                 self.advance(); // :=
                 let value = self.parse_expr();
                 let sp = n_start.merge(expr_span(&value));
@@ -1501,7 +1461,7 @@ impl Parser<'_> {
             self.expect(&TokenKind::RBracket, "']' expected in array elements");
             init = Some(Expr::SeqDisplay(elems, n_start));
         }
-        let n_end = self.current().span;
+        let n_end = self.prev_span();
         NewParts {
             attrs,
             ty,
@@ -1553,7 +1513,7 @@ impl Parser<'_> {
         };
         let end = term
             .as_ref()
-            .map_or_else(|| self.current().span, |t| expr_span(t));
+            .map_or_else(|| self.prev_span(), |t| expr_span(t));
         Expr::SetComprehension {
             kind: if is_iset {
                 CompKind::Iset

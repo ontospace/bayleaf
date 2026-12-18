@@ -26,10 +26,17 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_stmt(&mut self) -> Stmt {
+        if !self.enter_depth() {
+            return Stmt::Block(BlockStmt {
+                stmts: Vec::new(),
+                span: self.current().span,
+            });
+        }
         let prev_semi = self.allow_stmt_expr_semi;
         self.allow_stmt_expr_semi = false;
         let res = self.parse_stmt_inner();
         self.allow_stmt_expr_semi = prev_semi;
+        self.leave_depth();
         res
     }
 
@@ -50,24 +57,8 @@ impl Parser<'_> {
             TokenKind::KwAssert => self.parse_assert_stmt(),
             TokenKind::KwAssume => self.parse_assume_stmt(),
             TokenKind::KwExpect => self.parse_expect_stmt(),
-            TokenKind::KwReveal => self.parse_reveal_stmt(),
-            TokenKind::Ident(s) if s == "hide" => {
-                self.advance();
-                let mut targets = Vec::new();
-                if self.eat(&TokenKind::Star) {
-                    targets.push(Expr::Wildcard(start));
-                } else {
-                    targets.push(self.parse_expr());
-                    while self.eat(&TokenKind::Comma) {
-                        targets.push(self.parse_expr());
-                    }
-                }
-                let end = self.expect(&TokenKind::Semi, "';' expected after hide");
-                Stmt::Reveal {
-                    targets,
-                    span: start.merge(end),
-                }
-            }
+            TokenKind::KwReveal => self.parse_reveal_or_hide_stmt(false),
+            TokenKind::Ident(s) if s == "hide" => self.parse_reveal_or_hide_stmt(true),
             TokenKind::KwCalc => self.parse_calc_stmt(),
             TokenKind::KwForall => self.parse_forall_stmt(),
             TokenKind::KwOpaque => self.parse_opaque_stmt(),
@@ -156,7 +147,7 @@ impl Parser<'_> {
                     let _ = self.eat(&TokenKind::Semi);
                     Stmt::Continue {
                         label,
-                        span: start.merge(self.current().span),
+                        span: start.merge(self.prev_span()),
                     }
                 } else {
                     let _t_attrs = self.parse_attributes();
@@ -190,7 +181,7 @@ impl Parser<'_> {
                 let label = self.parse_ident_or_int("label name expected");
                 self.expect(&TokenKind::Colon, "':' expected after label");
                 let stmt = self.parse_stmt();
-                let end = self.current().span;
+                let end = self.prev_span();
                 Stmt::Label {
                     label,
                     stmt: Box::new(stmt),
@@ -207,7 +198,7 @@ impl Parser<'_> {
                     self.expect(&TokenKind::Semi, "';' or '{' expected after modify");
                     None
                 };
-                let end = self.current().span;
+                let end = self.prev_span();
                 Stmt::Modify {
                     attrs,
                     frames,
@@ -281,7 +272,7 @@ impl Parser<'_> {
         };
         let end = if skip_semi {
             let _ = self.eat(&TokenKind::Semi);
-            self.current().span
+            self.prev_span()
         } else {
             self.expect(&TokenKind::Semi, "';' expected after variable declaration")
         };
@@ -323,7 +314,7 @@ impl Parser<'_> {
                 } else {
                     None
                 };
-                let e_end = self.current().span;
+                let e_end = self.prev_span();
                 rhs.push(AssignRhs::Expect {
                     attrs,
                     kind,
@@ -388,7 +379,7 @@ impl Parser<'_> {
             }
             let end = if skip_semi {
                 let _ = self.eat(&TokenKind::Semi);
-                self.current().span
+                self.prev_span()
             } else {
                 self.expect(&TokenKind::Semi, "';' expected after assignment")
             };
@@ -399,7 +390,7 @@ impl Parser<'_> {
             }
         } else if self.eat(&TokenKind::ColonBar) {
             let mut attrs = self.parse_attributes();
-            let _ = self.eat(&TokenKind::KwAssume);
+            let has_assume = self.eat(&TokenKind::KwAssume);
             attrs.extend(self.parse_attributes());
             let predicate = self.parse_expr();
             let end = if self.eat(&TokenKind::KwBy) {
@@ -410,6 +401,7 @@ impl Parser<'_> {
             Stmt::AssignSuchThat {
                 lhs,
                 attrs,
+                has_assume,
                 predicate,
                 span: start.merge(end),
             }
@@ -442,27 +434,11 @@ impl Parser<'_> {
             self.at(&TokenKind::LBrace) && matches!(self.peek_kind(1), TokenKind::KwCase);
         if is_alt_braced || self.at(&TokenKind::KwCase) {
             let braced = self.eat(&TokenKind::LBrace);
-            let mut cases = Vec::new();
-            while self.eat(&TokenKind::KwCase) {
-                let c_start = self.current().span;
-                let (guard_vars, guard) = self.parse_case_guard_expr();
-                self.expect(&TokenKind::FatArrow, "'=>' expected in case");
-                let mut body = Vec::new();
-                while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof()
-                {
-                    let prev = self.pos;
-                    body.push(self.parse_stmt());
-                    if self.pos == prev {
-                        self.advance();
-                    }
-                }
-                let c_end = self.current().span;
-                cases.push((guard_vars, guard, body, c_start.merge(c_end)));
-            }
+            let cases = self.parse_case_branches("'=>' expected in case");
             let end = if braced {
                 self.expect(&TokenKind::RBrace, "'}' expected")
             } else {
-                self.current().span
+                self.prev_span()
             };
             return Stmt::IfCase {
                 cases,
@@ -501,7 +477,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         Stmt::If {
             is_binding,
             guard_vars,
@@ -565,28 +541,9 @@ impl Parser<'_> {
         if is_alt_braced {
             // Alternative `while { case ... }`
             self.advance();
-            let mut cases = Vec::new();
-            while self.eat(&TokenKind::KwCase) {
-                let c_start = self.current().span;
-                let (guard_vars, guard) = self.parse_case_guard_expr();
-                self.expect(&TokenKind::FatArrow, "'=>' expected in while case");
-                let mut body = Vec::new();
-                while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof()
-                {
-                    let prev = self.pos;
-                    body.push(self.parse_stmt());
-                    if self.pos == prev {
-                        self.advance();
-                    }
-                }
-                let c_end = self.current().span;
-                cases.push((guard_vars, guard, body, c_start.merge(c_end)));
-            }
+            let cases = self.parse_case_branches("'=>' expected in while case");
             let end = self.expect(&TokenKind::RBrace, "'}' expected");
-            return Stmt::IfCase {
-                cases,
-                span: start.merge(end),
-            };
+            return desugar_while_cases(Vec::new(), cases, start.merge(end));
         }
         let is_paren_star = self.at(&TokenKind::LParen)
             && matches!(self.peek_kind(1), TokenKind::Star)
@@ -615,12 +572,12 @@ impl Parser<'_> {
         let specs = self.parse_spec_clauses();
         if self.at(&TokenKind::LBrace) && matches!(self.peek_kind(1), TokenKind::KwCase) {
             self.advance();
-            let cases = self.parse_while_case_branches();
+            let cases = self.parse_case_branches("'=>' expected in while case");
             let end = self.expect(&TokenKind::RBrace, "'}' expected");
             return desugar_while_cases(specs, cases, start.merge(end));
         } else if self.at(&TokenKind::KwCase) {
-            let cases = self.parse_while_case_branches();
-            let end = self.current().span;
+            let cases = self.parse_case_branches("'=>' expected in while case");
+            let end = self.prev_span();
             return desugar_while_cases(specs, cases, start.merge(end));
         }
         let body = if self.at(&TokenKind::LBrace) {
@@ -628,7 +585,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         Stmt::While {
             cond,
             specs,
@@ -662,7 +619,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         Stmt::For {
             var: Box::new(var),
             start: Box::new(range_start),
@@ -696,7 +653,7 @@ impl Parser<'_> {
                     self.advance();
                 }
             }
-            let c_end = self.current().span;
+            let c_end = self.prev_span();
             cases.push(MatchCaseStmt {
                 attrs,
                 pattern,
@@ -707,7 +664,7 @@ impl Parser<'_> {
         let end = if braced {
             self.expect(&TokenKind::RBrace, "'}' expected after match statement")
         } else {
-            self.current().span
+            self.prev_span()
         };
         Stmt::Match {
             scrutinee,
@@ -719,26 +676,7 @@ impl Parser<'_> {
     fn parse_assert_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // assert
         let attrs = self.parse_attributes();
-        let label = if (is_ident_like(self.peek_kind(0))
-            || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
-            && matches!(self.peek_kind(1), TokenKind::Colon)
-        {
-            let tok = self.advance();
-            let l = match tok.kind {
-                TokenKind::IntLit(s) => crate::ast::Ident {
-                    name: s,
-                    span: tok.span,
-                },
-                other => crate::ast::Ident {
-                    name: crate::parser::ident_name(&other).unwrap_or_default(),
-                    span: tok.span,
-                },
-            };
-            self.advance();
-            Some(l)
-        } else {
-            None
-        };
+        let label = self.try_parse_colon_label();
         let expr = self.parse_expr();
         let by_block = if self.eat(&TokenKind::KwBy) {
             Some(self.parse_block_stmt())
@@ -746,7 +684,7 @@ impl Parser<'_> {
             let _ = self.expect(&TokenKind::Semi, "';' expected after assert");
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         Stmt::Assert {
             attrs,
             label,
@@ -783,7 +721,7 @@ impl Parser<'_> {
             let _ = self.expect(&TokenKind::Semi, "';' expected after expect");
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         Stmt::Expect {
             attrs,
             expr,
@@ -793,9 +731,9 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_reveal_stmt(&mut self) -> Stmt {
-        let start = self.advance().span; // reveal
-        let mut targets = if self.eat(&TokenKind::Star) {
+    fn parse_reveal_or_hide_stmt(&mut self, is_hide: bool) -> Stmt {
+        let start = self.advance().span; // reveal | hide
+        let targets = if self.eat(&TokenKind::Star) {
             vec![Expr::Wildcard(start)]
         } else {
             let mut t = vec![self.parse_expr()];
@@ -804,11 +742,17 @@ impl Parser<'_> {
             }
             t
         };
-        let _ = &mut targets;
-        let end = self.expect(&TokenKind::Semi, "';' expected after reveal");
-        Stmt::Reveal {
-            targets,
-            span: start.merge(end),
+        let msg = if is_hide {
+            "';' expected after hide"
+        } else {
+            "';' expected after reveal"
+        };
+        let end = self.expect(&TokenKind::Semi, msg);
+        let span = start.merge(end);
+        if is_hide {
+            Stmt::Hide { targets, span }
+        } else {
+            Stmt::Reveal { targets, span }
         }
     }
 
@@ -832,7 +776,7 @@ impl Parser<'_> {
                     hints.push(self.parse_block_stmt());
                 } else {
                     let sub = self.parse_calc_stmt();
-                    let sp = self.current().span;
+                    let sp = sub.span();
                     hints.push(BlockStmt {
                         stmts: vec![sub],
                         span: sp,
@@ -920,7 +864,7 @@ impl Parser<'_> {
             let _ = self.eat(&TokenKind::Semi);
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         Stmt::Forall {
             attrs,
             binders,
@@ -1025,7 +969,7 @@ impl Parser<'_> {
                     } else {
                         None
                     };
-                    let b_end = self.current().span;
+                    let b_end = self.prev_span();
                     if crate::parser::is_reserved_type_ident(&name.name) {
                         self.error(name.span, "invalid Ident");
                     }
@@ -1060,7 +1004,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         if crate::parser::is_reserved_type_ident(&name.name) {
             self.error(name.span, "invalid Ident");
         }
@@ -1114,7 +1058,7 @@ impl Parser<'_> {
         let mut pat = self.parse_atom_pattern();
         if self.eat(&TokenKind::Colon) {
             let ty = self.parse_type();
-            let end = self.current().span;
+            let end = self.prev_span();
             pat = Pattern::Typed {
                 inner: Box::new(pat),
                 ty,
@@ -1123,7 +1067,7 @@ impl Parser<'_> {
         }
         while self.eat(&TokenKind::Pipe) {
             let rhs = self.parse_atom_pattern();
-            let end = self.current().span;
+            let end = self.prev_span();
             pat = Pattern::Or {
                 left: Box::new(pat),
                 right: Box::new(rhs),
@@ -1139,20 +1083,17 @@ impl Parser<'_> {
             if self.eat(&TokenKind::RParen) {
                 return Pattern::Tuple {
                     elems: Vec::new(),
-                    span: start.merge(self.current().span),
+                    span: start.merge(self.prev_span()),
                 };
             }
             let mut elems = vec![self.parse_pattern()];
-            let mut is_tuple = false;
             while self.eat(&TokenKind::Comma) {
-                is_tuple = true;
                 if self.at(&TokenKind::RParen) {
                     break;
                 }
                 elems.push(self.parse_pattern());
             }
             let end = self.expect(&TokenKind::RParen, "')' expected in pattern");
-            let _ = is_tuple;
             return Pattern::Tuple {
                 elems,
                 span: start.merge(end),
@@ -1201,7 +1142,7 @@ impl Parser<'_> {
                 let id = path.pop().expect("len == 1");
                 return Pattern::Ident(id);
             }
-            let end = self.current().span;
+            let end = self.prev_span();
             return Pattern::Ctor {
                 path,
                 args: Vec::new(),
@@ -1215,12 +1156,15 @@ impl Parser<'_> {
         Pattern::Wildcard(sp)
     }
 
-    fn parse_while_case_branches(&mut self) -> Vec<(Vec<BoundVar>, Expr, Vec<Stmt>, Span)> {
+    fn parse_case_branches(
+        &mut self,
+        arrow_msg: &str,
+    ) -> Vec<(Vec<BoundVar>, Expr, Vec<Stmt>, Span)> {
         let mut cases = Vec::new();
         while self.eat(&TokenKind::KwCase) {
-            let c_start = self.current().span;
+            let c_start = self.prev_span();
             let (guard_vars, guard) = self.parse_case_guard_expr();
-            self.expect(&TokenKind::FatArrow, "'=>' expected in while case");
+            self.expect(&TokenKind::FatArrow, arrow_msg);
             let mut body = Vec::new();
             while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof() {
                 let prev = self.pos;
@@ -1229,7 +1173,7 @@ impl Parser<'_> {
                     self.advance();
                 }
             }
-            let c_end = self.current().span;
+            let c_end = self.prev_span();
             cases.push((guard_vars, guard, body, c_start.merge(c_end)));
         }
         cases

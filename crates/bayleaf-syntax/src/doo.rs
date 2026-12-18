@@ -40,18 +40,105 @@ pub struct DooFile {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DtrFile {
-    pub file_format_version: String,
-    pub dafny_version: String,
-    pub options: BTreeMap<String, String>,
-    pub raw: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectConfigFile {
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
     pub options: BTreeMap<String, String>,
+}
+
+fn parse_toml_kv_sections(
+    text: &str,
+    mut on_kv: impl FnMut(bool, &str, &str) -> Result<(), DooError>,
+    on_unknown_section: impl Fn(&str) -> Result<(), DooError>,
+) -> Result<(), DooError> {
+    let mut in_options = false;
+    let mut pending_key: Option<String> = None;
+    let mut pending_val = String::new();
+    let mut bracket_depth: usize = 0;
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(key) = pending_key.as_deref() {
+            if !pending_val.is_empty() {
+                pending_val.push(' ');
+            }
+            pending_val.push_str(line);
+            bracket_depth = bracket_depth
+                .saturating_add(count_brackets_outside_quotes(line, '['))
+                .saturating_sub(count_brackets_outside_quotes(line, ']'));
+            if bracket_depth == 0 {
+                let complete = std::mem::take(&mut pending_val);
+                let owned_key = key.to_owned();
+                pending_key = None;
+                on_kv(in_options, &owned_key, &complete)?;
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line
+                .get(1..line.len().saturating_sub(1))
+                .unwrap_or("")
+                .trim();
+            if sec == "options" {
+                in_options = true;
+            } else {
+                on_unknown_section(sec)?;
+                in_options = false;
+            }
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let val = v_raw.trim();
+        if val.starts_with('[') {
+            let opens = count_brackets_outside_quotes(val, '[');
+            let closes = count_brackets_outside_quotes(val, ']');
+            if opens > closes {
+                pending_key = Some(key.to_owned());
+                val.clone_into(&mut pending_val);
+                bracket_depth = opens - closes;
+                continue;
+            }
+        }
+        on_kv(in_options, key, val)?;
+    }
+    if let Some(key) = pending_key {
+        return Err(DooError {
+            is_io_or_format: true,
+            message: format!("Unterminated array value for '{key}' in TOML"),
+        });
+    }
+    Ok(())
+}
+
+fn count_brackets_outside_quotes(line: &str, target: char) -> usize {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut count = 0;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == target && !in_double && !in_single {
+            count += 1;
+        }
+    }
+    count
 }
 
 impl DooManifest {
@@ -61,38 +148,25 @@ impl DooManifest {
     /// Returns [`DooError`] if required manifest fields are missing or malformed.
     pub fn parse(name: &str, text: &str) -> Result<Self, DooError> {
         let mut out = Self::default();
-        let mut in_options = false;
-
-        for raw_line in text.lines() {
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                let sec = line
-                    .get(1..line.len().saturating_sub(1))
-                    .unwrap_or("")
-                    .trim();
-                in_options = sec == "options";
-                continue;
-            }
-            let Some((key_raw, val_raw)) = line.split_once('=') else {
-                continue;
-            };
-            let key = key_raw.trim();
-            let val = unquote_toml_scalar(val_raw.trim());
-            if in_options {
-                out.options.insert(key.to_owned(), val);
-            } else {
-                match key {
-                    "doo_file_version" => out.doo_file_version = val,
-                    "dafny_version" => out.dafny_version = val,
-                    "solver_identifier" => out.solver_identifier = Some(val),
-                    "solver_version" => out.solver_version = Some(val),
-                    _ => {}
+        parse_toml_kv_sections(
+            text,
+            |in_options, key, val_raw| {
+                let val = unquote_toml_scalar(val_raw);
+                if in_options {
+                    out.options.insert(key.to_owned(), val);
+                } else {
+                    match key {
+                        "doo_file_version" => out.doo_file_version = val,
+                        "dafny_version" => out.dafny_version = val,
+                        "solver_identifier" => out.solver_identifier = Some(val),
+                        "solver_version" => out.solver_version = Some(val),
+                        _ => {}
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
 
         if out.doo_file_version.is_empty() || out.dafny_version.is_empty() {
             return Err(DooError {
@@ -219,55 +293,6 @@ pub fn check_doo_compatibility(
     Ok(())
 }
 
-/// Parse a `.dtr` translation record file.
-///
-/// # Errors
-/// Returns [`DooError`] when UTF-8 decoding fails or metadata is missing.
-pub fn parse_dtr_bytes(name: &str, bytes: &[u8]) -> Result<DtrFile, DooError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| DooError {
-        is_io_or_format: true,
-        message: format!("Invalid .dtr file '{name}': not UTF-8"),
-    })?;
-    let mut out = DtrFile {
-        raw: text.to_owned(),
-        ..DtrFile::default()
-    };
-    let mut in_options = false;
-    for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_options = line
-                .get(1..line.len().saturating_sub(1))
-                .unwrap_or("")
-                .trim()
-                == "options";
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = unquote_toml_scalar(v.trim());
-        if in_options {
-            out.options.insert(key.to_owned(), val);
-        } else if key == "file_format_version" {
-            out.file_format_version = val;
-        } else if key == "dafny_version" {
-            out.dafny_version = val;
-        }
-    }
-    if out.file_format_version.is_empty() && out.dafny_version.is_empty() {
-        return Err(DooError {
-            is_io_or_format: true,
-            message: format!("Invalid .dtr file '{name}': missing translation record header"),
-        });
-    }
-    Ok(out)
-}
-
 /// Parse a `dfyconfig.toml` project configuration file.
 ///
 /// # Errors
@@ -278,53 +303,38 @@ pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, DooError> {
         message: format!("Project file '{}' not found: {err}", path.display()),
     })?;
     let mut cfg = ProjectConfigFile::default();
-    let mut in_options = false;
-
-    for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line
-                .get(1..line.len().saturating_sub(1))
-                .unwrap_or("")
-                .trim();
-            if sec == "options" {
-                in_options = true;
-                continue;
+    parse_toml_kv_sections(
+        &text,
+        |in_options, key, val| {
+            if in_options {
+                cfg.options.insert(key.to_owned(), unquote_toml_scalar(val));
+            } else {
+                match key {
+                    "includes" => cfg.includes = parse_toml_string_array(val)?,
+                    "excludes" => cfg.excludes = parse_toml_string_array(val)?,
+                    other => {
+                        return Err(DooError {
+                            is_io_or_format: true,
+                            message: format!(
+                                "Unknown property '{other}' in project file '{}'",
+                                path.display()
+                            ),
+                        });
+                    }
+                }
             }
-            return Err(DooError {
+            Ok(())
+        },
+        |sec| {
+            Err(DooError {
                 is_io_or_format: true,
                 message: format!(
                     "Unknown section '[{sec}]' in project file '{}'",
                     path.display()
                 ),
-            });
-        }
-        let Some((k_raw, v_raw)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k_raw.trim();
-        let val = v_raw.trim();
-        if in_options {
-            cfg.options.insert(key.to_owned(), unquote_toml_scalar(val));
-        } else {
-            match key {
-                "includes" => cfg.includes = parse_toml_string_array(val)?,
-                "excludes" => cfg.excludes = parse_toml_string_array(val)?,
-                other => {
-                    return Err(DooError {
-                        is_io_or_format: true,
-                        message: format!(
-                            "Unknown property '{other}' in project file '{}'",
-                            path.display()
-                        ),
-                    });
-                }
-            }
-        }
-    }
+            })
+        },
+    )?;
     Ok(cfg)
 }
 
@@ -369,17 +379,52 @@ fn collect_dfy_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn simple_glob_match(pattern: &str, rel: &str) -> bool {
-    let clean = pattern.trim_start_matches("./");
-    if let Some(prefix) = clean.strip_suffix("/**/*") {
-        return rel.starts_with(&format!("{prefix}/")) || rel == prefix;
+    let clean = pattern.trim_start_matches("./").replace('\\', "/");
+    let pat_segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let rel_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    glob_match_segments(&pat_segs, &rel_segs)
+}
+
+fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_match_segments(pat.get(1..).unwrap_or(&[]), path)
+                || (!path.is_empty() && glob_match_segments(pat, path.get(1..).unwrap_or(&[])))
+        }
+        (Some(p), Some(s)) => {
+            glob_match_segment_chars(p, s)
+                && glob_match_segments(pat.get(1..).unwrap_or(&[]), path.get(1..).unwrap_or(&[]))
+        }
+        (Some(_), None) | (None, Some(_)) => false,
     }
-    if let Some(suffix) = clean.strip_prefix("**/") {
-        return rel == suffix || rel.ends_with(&format!("/{suffix}"));
+}
+
+fn glob_match_segment_chars(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let (mut pat_backtrack, mut txt_backtrack) = (None, 0_usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            pat_backtrack = Some(pi);
+            txt_backtrack = ti;
+            pi += 1;
+        } else if let Some(sp) = pat_backtrack {
+            pi = sp + 1;
+            txt_backtrack += 1;
+            ti = txt_backtrack;
+        } else {
+            return false;
+        }
     }
-    if let Some(prefix) = clean.strip_suffix("/*") {
-        return rel.starts_with(&format!("{prefix}/"));
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
-    rel == clean || rel.ends_with(&format!("/{clean}"))
+    pi == p.len()
 }
 
 fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, DooError> {
@@ -411,20 +456,23 @@ fn parse_bool_str(val: &str) -> Option<bool> {
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
         if escaped {
             escaped = false;
             continue;
         }
-        if ch == '\\' && in_quotes {
+        if ch == '\\' && in_double {
             escaped = true;
             continue;
         }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == '#' && !in_quotes {
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
             return line.get(..idx).unwrap_or(line);
         }
     }
@@ -499,69 +547,92 @@ fn read_zip_entries(name: &str, bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>
     let mut entries = BTreeMap::new();
     let mut cur = cd_offset;
     for _ in 0..cd_count {
-        if read_u32_le(bytes, cur) != Some(0x0201_4b50) {
-            return Err(zip_err(name, "corrupt central directory header"));
-        }
-        let method =
-            read_u16_le(bytes, cur + 10).ok_or_else(|| zip_err(name, "truncated CD header"))?;
-        let expected_crc =
-            read_u32_le(bytes, cur + 16).ok_or_else(|| zip_err(name, "truncated CD header"))?;
-        let comp_size = read_u32_le(bytes, cur + 20)
-            .ok_or_else(|| zip_err(name, "truncated CD header"))? as usize;
-        let uncomp_size = read_u32_le(bytes, cur + 24)
-            .ok_or_else(|| zip_err(name, "truncated CD header"))?
-            as usize;
-        let name_len = usize::from(
-            read_u16_le(bytes, cur + 28).ok_or_else(|| zip_err(name, "truncated CD header"))?,
-        );
-        let extra_len = usize::from(
-            read_u16_le(bytes, cur + 30).ok_or_else(|| zip_err(name, "truncated CD header"))?,
-        );
-        let comment_len = usize::from(
-            read_u16_le(bytes, cur + 32).ok_or_else(|| zip_err(name, "truncated CD header"))?,
-        );
-        let local_off = read_u32_le(bytes, cur + 42)
-            .ok_or_else(|| zip_err(name, "truncated CD header"))? as usize;
-
-        let name_bytes = bytes
-            .get(cur + 46..cur + 46 + name_len)
-            .ok_or_else(|| zip_err(name, "truncated entry name"))?;
-        let entry_name = String::from_utf8_lossy(name_bytes).into_owned();
-        cur = cur + 46 + name_len + extra_len + comment_len;
-
-        if read_u32_le(bytes, local_off) != Some(0x0403_4b50) {
-            return Err(zip_err(name, "corrupt local file header"));
-        }
-        let l_name_len = usize::from(
-            read_u16_le(bytes, local_off + 26)
-                .ok_or_else(|| zip_err(name, "truncated local header"))?,
-        );
-        let l_extra_len = usize::from(
-            read_u16_le(bytes, local_off + 28)
-                .ok_or_else(|| zip_err(name, "truncated local header"))?,
-        );
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
-        let comp_slice = bytes
-            .get(data_start..data_start.saturating_add(comp_size))
-            .ok_or_else(|| zip_err(name, "compressed entry exceeds archive length"))?;
-
-        let decoded = match method {
-            0 => comp_slice.to_vec(),
-            8 => inflate(name, comp_slice, uncomp_size)?,
-            other => {
-                return Err(zip_err(
-                    name,
-                    &format!("unsupported ZIP compression method {other}"),
-                ));
-            }
-        };
-        if crc32(&decoded) != expected_crc {
-            return Err(zip_err(name, &format!("CRC-32 mismatch in '{entry_name}'")));
-        }
+        let (entry_name, decoded, next_cur) = read_zip_entry(name, bytes, cur)?;
+        cur = next_cur;
         entries.insert(entry_name, decoded);
     }
 
     Ok(entries)
+}
+
+fn read_zip_entry(
+    name: &str,
+    bytes: &[u8],
+    cur: usize,
+) -> Result<(String, Vec<u8>, usize), DooError> {
+    if read_u32_le(bytes, cur) != Some(0x0201_4b50) {
+        return Err(zip_err(name, "corrupt central directory header"));
+    }
+    let method =
+        read_u16_le(bytes, cur + 10).ok_or_else(|| zip_err(name, "truncated CD header"))?;
+    let expected_crc =
+        read_u32_le(bytes, cur + 16).ok_or_else(|| zip_err(name, "truncated CD header"))?;
+    let comp_size =
+        read_u32_le(bytes, cur + 20).ok_or_else(|| zip_err(name, "truncated CD header"))? as usize;
+    let uncomp_size =
+        read_u32_le(bytes, cur + 24).ok_or_else(|| zip_err(name, "truncated CD header"))? as usize;
+    let name_len = usize::from(
+        read_u16_le(bytes, cur + 28).ok_or_else(|| zip_err(name, "truncated CD header"))?,
+    );
+    let extra_len = usize::from(
+        read_u16_le(bytes, cur + 30).ok_or_else(|| zip_err(name, "truncated CD header"))?,
+    );
+    let comment_len = usize::from(
+        read_u16_le(bytes, cur + 32).ok_or_else(|| zip_err(name, "truncated CD header"))?,
+    );
+    let local_off =
+        read_u32_le(bytes, cur + 42).ok_or_else(|| zip_err(name, "truncated CD header"))? as usize;
+
+    let name_end = cur
+        .checked_add(46)
+        .and_then(|n| n.checked_add(name_len))
+        .ok_or_else(|| zip_err(name, "central directory entry offset overflow"))?;
+    let name_bytes = bytes
+        .get(cur + 46..name_end)
+        .ok_or_else(|| zip_err(name, "truncated entry name"))?;
+    let entry_name = String::from_utf8_lossy(name_bytes).into_owned();
+    let next_cur = name_end
+        .checked_add(extra_len)
+        .and_then(|n| n.checked_add(comment_len))
+        .ok_or_else(|| zip_err(name, "central directory entry size overflow"))?;
+
+    if read_u32_le(bytes, local_off) != Some(0x0403_4b50) {
+        return Err(zip_err(name, "corrupt local file header"));
+    }
+    let l_name_len = usize::from(
+        read_u16_le(bytes, local_off + 26)
+            .ok_or_else(|| zip_err(name, "truncated local header"))?,
+    );
+    let l_extra_len = usize::from(
+        read_u16_le(bytes, local_off + 28)
+            .ok_or_else(|| zip_err(name, "truncated local header"))?,
+    );
+    let data_start = local_off
+        .checked_add(30)
+        .and_then(|n| n.checked_add(l_name_len))
+        .and_then(|n| n.checked_add(l_extra_len))
+        .ok_or_else(|| zip_err(name, "local header offset overflow"))?;
+    let data_end = data_start
+        .checked_add(comp_size)
+        .ok_or_else(|| zip_err(name, "compressed entry size overflow"))?;
+    let comp_slice = bytes
+        .get(data_start..data_end)
+        .ok_or_else(|| zip_err(name, "compressed entry exceeds archive length"))?;
+
+    let decoded = match method {
+        0 => comp_slice.to_vec(),
+        8 => inflate(name, comp_slice, uncomp_size)?,
+        other => {
+            return Err(zip_err(
+                name,
+                &format!("unsupported ZIP compression method {other}"),
+            ));
+        }
+    };
+    if crc32(&decoded) != expected_crc {
+        return Err(zip_err(name, &format!("CRC-32 mismatch in '{entry_name}'")));
+    }
+    Ok((entry_name, decoded, next_cur))
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -806,24 +877,10 @@ fn dynamic_tables(
     ))
 }
 
-fn inflate(name: &str, data: &[u8], expected_size: usize) -> Result<Vec<u8>, DooError> {
-    const LEN_BASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u8; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u8; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
+const MAX_INFLATE_BYTES: usize = 64 * 1024 * 1024;
 
-    let mut out = Vec::with_capacity(expected_size);
+fn inflate(name: &str, data: &[u8], expected_size: usize) -> Result<Vec<u8>, DooError> {
+    let mut out = Vec::with_capacity(expected_size.min(1024 * 1024));
     let mut reader = BitReader::new(data);
 
     loop {
@@ -845,6 +902,12 @@ fn inflate(name: &str, data: &[u8], expected_size: usize) -> Result<Vec<u8>, Doo
                 if len != !nlen {
                     return Err(zip_err(name, "invalid stored block complement length"));
                 }
+                if out.len().saturating_add(usize::from(len)) > MAX_INFLATE_BYTES {
+                    return Err(zip_err(
+                        name,
+                        "decompressed DEFLATE entry exceeds size limit",
+                    ));
+                }
                 for _ in 0..len {
                     let b = reader
                         .read_aligned_byte()
@@ -852,53 +915,7 @@ fn inflate(name: &str, data: &[u8], expected_size: usize) -> Result<Vec<u8>, Doo
                     out.push(b);
                 }
             }
-            1 | 2 => {
-                let (lit_table, dist_table) = if btype == 1 {
-                    fixed_tables(name)?
-                } else {
-                    dynamic_tables(name, &mut reader)?
-                };
-                loop {
-                    let sym = lit_table
-                        .decode(&mut reader)
-                        .ok_or_else(|| zip_err(name, "corrupt DEFLATE symbol"))?;
-                    match sym.cmp(&256) {
-                        std::cmp::Ordering::Less => out.push(u8::try_from(sym).unwrap_or(0)),
-                        std::cmp::Ordering::Equal => break,
-                        std::cmp::Ordering::Greater => {
-                            let idx = usize::from(sym - 257);
-                            let base_len = *LEN_BASE
-                                .get(idx)
-                                .ok_or_else(|| zip_err(name, "invalid DEFLATE length code"))?;
-                            let extra_len = reader
-                                .read_bits(LEN_EXTRA[idx])
-                                .ok_or_else(|| zip_err(name, "truncated DEFLATE length bits"))?;
-                            let copy_len =
-                                usize::from(base_len) + usize::try_from(extra_len).unwrap_or(0);
-
-                            let d_sym = dist_table
-                                .decode(&mut reader)
-                                .ok_or_else(|| zip_err(name, "corrupt DEFLATE distance symbol"))?;
-                            let d_idx = usize::from(d_sym);
-                            let base_dist = *DIST_BASE
-                                .get(d_idx)
-                                .ok_or_else(|| zip_err(name, "invalid DEFLATE distance code"))?;
-                            let extra_dist = reader
-                                .read_bits(DIST_EXTRA[d_idx])
-                                .ok_or_else(|| zip_err(name, "truncated DEFLATE distance bits"))?;
-                            let dist =
-                                usize::from(base_dist) + usize::try_from(extra_dist).unwrap_or(0);
-                            if dist == 0 || dist > out.len() {
-                                return Err(zip_err(name, "DEFLATE back-reference out of range"));
-                            }
-                            for _ in 0..copy_len {
-                                let b = out[out.len() - dist];
-                                out.push(b);
-                            }
-                        }
-                    }
-                }
-            }
+            1 | 2 => inflate_huffman_block(name, &mut reader, btype == 2, &mut out)?,
             _ => return Err(zip_err(name, "reserved DEFLATE block type 3")),
         }
 
@@ -908,6 +925,88 @@ fn inflate(name: &str, data: &[u8], expected_size: usize) -> Result<Vec<u8>, Doo
     }
 
     Ok(out)
+}
+
+fn inflate_huffman_block(
+    name: &str,
+    reader: &mut BitReader<'_>,
+    dynamic: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), DooError> {
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let (lit_table, dist_table) = if dynamic {
+        dynamic_tables(name, reader)?
+    } else {
+        fixed_tables(name)?
+    };
+    loop {
+        let sym = lit_table
+            .decode(reader)
+            .ok_or_else(|| zip_err(name, "corrupt DEFLATE symbol"))?;
+        match sym.cmp(&256) {
+            std::cmp::Ordering::Less => {
+                if out.len() >= MAX_INFLATE_BYTES {
+                    return Err(zip_err(
+                        name,
+                        "decompressed DEFLATE entry exceeds size limit",
+                    ));
+                }
+                out.push(u8::try_from(sym).unwrap_or(0));
+            }
+            std::cmp::Ordering::Equal => break,
+            std::cmp::Ordering::Greater => {
+                let idx = usize::from(sym - 257);
+                let base_len = *LEN_BASE
+                    .get(idx)
+                    .ok_or_else(|| zip_err(name, "invalid DEFLATE length code"))?;
+                let extra_len = reader
+                    .read_bits(LEN_EXTRA[idx])
+                    .ok_or_else(|| zip_err(name, "truncated DEFLATE length bits"))?;
+                let copy_len = usize::from(base_len) + usize::try_from(extra_len).unwrap_or(0);
+
+                let d_sym = dist_table
+                    .decode(reader)
+                    .ok_or_else(|| zip_err(name, "corrupt DEFLATE distance symbol"))?;
+                let d_idx = usize::from(d_sym);
+                let base_dist = *DIST_BASE
+                    .get(d_idx)
+                    .ok_or_else(|| zip_err(name, "invalid DEFLATE distance code"))?;
+                let extra_dist = reader
+                    .read_bits(DIST_EXTRA[d_idx])
+                    .ok_or_else(|| zip_err(name, "truncated DEFLATE distance bits"))?;
+                let dist = usize::from(base_dist) + usize::try_from(extra_dist).unwrap_or(0);
+                if dist == 0 || dist > out.len() {
+                    return Err(zip_err(name, "DEFLATE back-reference out of range"));
+                }
+                if out.len().saturating_add(copy_len) > MAX_INFLATE_BYTES {
+                    return Err(zip_err(
+                        name,
+                        "decompressed DEFLATE entry exceeds size limit",
+                    ));
+                }
+                for _ in 0..copy_len {
+                    let b = out[out.len() - dist];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -936,7 +1035,7 @@ mod tests {
         let opts = DafnyOptions::default();
         let (tokens, lex_diags) = lex(fid, &doo.program_source, opts.unicode_char);
         assert!(lex_diags.is_empty(), "lex errors: {lex_diags:?}");
-        let (_prog, parse_diags) = parse(fid, &tokens, &opts);
+        let (_prog, parse_diags) = parse(&tokens, &opts);
         assert!(parse_diags.is_empty(), "parse errors: {parse_diags:?}");
     }
 
@@ -957,5 +1056,31 @@ mod tests {
         let err = check_doo_compatibility("lib.doo", &doo.manifest, &opts)
             .expect_err("must detect function-syntax mismatch");
         assert!(err.contains("function-syntax"));
+    }
+
+    #[test]
+    fn glob_matches_recursive_and_multiline_toml_arrays() {
+        assert!(simple_glob_match("**/*.dfy", "a.dfy"));
+        assert!(simple_glob_match("**/*.dfy", "src/sub/a.dfy"));
+        assert!(simple_glob_match("src/**/*.dfy", "src/a.dfy"));
+        assert!(simple_glob_match("src/**/*.dfy", "src/sub/a.dfy"));
+        assert!(!simple_glob_match("src/**/*.dfy", "other/a.dfy"));
+        assert!(simple_glob_match("*.dfy", "a.dfy"));
+
+        let dir = std::env::temp_dir().join(format!("bayleaf_toml_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let toml_path = dir.join("dfyconfig.toml");
+        fs::write(
+            &toml_path,
+            "includes = [\n  \"src/**/*.dfy\", # comment\n  'lib/*.dfy'\n]\n[options]\nshow-snippets = false\n",
+        )
+        .expect("write dfyconfig.toml");
+        let cfg = load_project_config(&toml_path).expect("load multiline toml");
+        assert_eq!(cfg.includes, vec!["src/**/*.dfy", "lib/*.dfy"]);
+        assert_eq!(
+            cfg.options.get("show-snippets").map(String::as_str),
+            Some("false")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

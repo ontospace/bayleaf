@@ -12,7 +12,7 @@ fn parse_ok_with_opts(src: &str, opts: &DafnyOptions) {
     let id = sm.add_file("test.dfy", false, src.to_owned());
     let (toks, lex_diags) = lex(id, src, opts.unicode_char);
     assert_eq!(lex_diags, [] as [bayleaf_core::Diagnostic; 0]);
-    let (_prog, parse_diags) = parse(id, &toks, opts);
+    let (_prog, parse_diags) = parse(&toks, opts);
     assert_eq!(parse_diags, [] as [bayleaf_core::Diagnostic; 0]);
 }
 
@@ -87,4 +87,63 @@ fn parses_unbraced_if_case_and_spec_lambdas() {
         }
         ",
     );
+}
+
+#[test]
+fn parses_while_case_hide_assign_such_that_and_options_scope() {
+    let mut sm = SourceMap::new();
+    let src = r#"
+method W(x: int) {
+  while { case x > 0 => break; }
+  var y: int;
+  y :| assume y > 0;
+  hide *;
+}
+{:options "/functionSyntax:3"}
+function OldFn(x: int): int { x }
+function NewDefault(x: int): int by method { return x; }
+"#;
+    let id = sm.add_file("case.dfy", false, src.to_owned());
+    let opts = DafnyOptions::default();
+    let (toks, lex_diags) = lex(id, src, opts.unicode_char);
+    assert!(lex_diags.is_empty(), "lex={lex_diags:?}");
+    let (prog, parse_diags) = parse(&toks, &opts);
+    assert!(parse_diags.is_empty(), "parse={parse_diags:?}");
+    assert!(matches!(
+        &prog.decls[0],
+        bayleaf_syntax::TopDecl::Method(m)
+            if matches!(
+                m.body.as_ref().and_then(|b| b.stmts.first()),
+                Some(bayleaf_syntax::Stmt::While { .. })
+            )
+                && matches!(
+                    m.body.as_ref().and_then(|b| b.stmts.get(2)),
+                    Some(bayleaf_syntax::Stmt::AssignSuchThat { has_assume: true, .. })
+                )
+                && matches!(
+                    m.body.as_ref().and_then(|b| b.stmts.get(3)),
+                    Some(bayleaf_syntax::Stmt::Hide { .. })
+                )
+    ));
+}
+
+#[test]
+fn rejects_mixed_logical_ops_and_handles_utf8_escape_and_shift_right() {
+    let mut sm = SourceMap::new();
+    let bad_logic = "predicate P(a: bool, b: bool, c: bool) { a || b && c }";
+    let id = sm.add_file("logic.dfy", false, bad_logic.to_owned());
+    let opts = DafnyOptions::default();
+    let (toks, _) = lex(id, bad_logic, opts.unicode_char);
+    let (_, parse_diags) = parse(&toks, &opts);
+    assert!(
+        parse_diags
+            .iter()
+            .any(|d| d.message.contains("Ambiguous use of && and ||")),
+        "expected mixed logical error, got {parse_diags:?}"
+    );
+
+    let bad_esc = r#"const s := "\😀";"#;
+    let id2 = sm.add_file("esc.dfy", false, bad_esc.to_owned());
+    let (_, lex_diags) = lex(id2, bad_esc, true);
+    assert_eq!(lex_diags.len(), 1, "lex_diags={lex_diags:?}");
 }

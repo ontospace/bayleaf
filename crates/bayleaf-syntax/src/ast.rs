@@ -69,6 +69,7 @@ pub struct ImportDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportDecl {
+    pub attrs: Vec<Attribute>,
     pub name: Option<Ident>,
     pub is_refining: bool,
     pub extends: Vec<Ident>,
@@ -340,7 +341,6 @@ pub enum SpecClause {
     Requires {
         attrs: Vec<Attribute>,
         is_free: bool,
-        is_yield: bool,
         label: Option<Ident>,
         expr: Expr,
         span: Span,
@@ -348,13 +348,11 @@ pub enum SpecClause {
     Ensures {
         attrs: Vec<Attribute>,
         is_free: bool,
-        is_yield: bool,
         expr: Expr,
         span: Span,
     },
     Reads {
         attrs: Vec<Attribute>,
-        is_yield: bool,
         frames: Vec<FrameExpr>,
         span: Span,
     },
@@ -412,6 +410,7 @@ pub enum Stmt {
     AssignSuchThat {
         lhs: Vec<Expr>,
         attrs: Vec<Attribute>,
+        has_assume: bool,
         predicate: Expr,
         span: Span,
     },
@@ -475,6 +474,10 @@ pub enum Stmt {
         targets: Vec<Expr>,
         span: Span,
     },
+    Hide {
+        targets: Vec<Expr>,
+        span: Span,
+    },
     Calc {
         op: Option<String>,
         lines: Vec<CalcLine>,
@@ -527,6 +530,41 @@ pub enum Stmt {
     },
     New(Span),
     Skeleton(Span),
+}
+
+impl Stmt {
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Block(b) => b.span,
+            Self::VarDecl { span, .. }
+            | Self::Assign { span, .. }
+            | Self::AssignSuchThat { span, .. }
+            | Self::CallOrExpr { span, .. }
+            | Self::If { span, .. }
+            | Self::IfCase { span, .. }
+            | Self::While { span, .. }
+            | Self::For { span, .. }
+            | Self::Match { span, .. }
+            | Self::Assert { span, .. }
+            | Self::Assume { span, .. }
+            | Self::Expect { span, .. }
+            | Self::Reveal { span, .. }
+            | Self::Hide { span, .. }
+            | Self::Calc { span, .. }
+            | Self::Forall { span, .. }
+            | Self::Return { span, .. }
+            | Self::Yield { span, .. }
+            | Self::Break { span, .. }
+            | Self::Continue { span, .. }
+            | Self::Label { span, .. }
+            | Self::Modify { span, .. }
+            | Self::Print { span, .. }
+            | Self::Opaque { span, .. }
+            | Self::New(span)
+            | Self::Skeleton(span) => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,6 +18,13 @@ enum DeclFixity {
 }
 
 #[derive(Clone, Copy)]
+enum ModifierAction {
+    Continue,
+    Copredicate,
+    Colemma,
+}
+
+#[derive(Clone, Copy)]
 struct DeclModifiers {
     is_static: bool,
     is_ghost: bool,
@@ -26,13 +33,25 @@ struct DeclModifiers {
 }
 
 impl Parser<'_> {
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn parse_top_decl(&mut self, in_class_like: bool) -> Option<TopDecl> {
         let attrs = self.parse_attributes();
+        let has_options = attrs.iter().any(|a| a.name == "options");
+        let saved_opts = has_options.then(|| self.opts.clone());
+        if has_options {
+            self.apply_options_attrs(&attrs);
+        }
+        let decl = self.parse_top_decl_inner(attrs, in_class_like);
+        if let Some(prev) = saved_opts {
+            self.opts = prev;
+        }
+        decl
+    }
 
-        let saved_opts = self.opts.clone();
-        self.apply_options_attrs(&attrs);
-
+    fn parse_top_decl_inner(
+        &mut self,
+        attrs: Vec<Attribute>,
+        in_class_like: bool,
+    ) -> Option<TopDecl> {
         let mut is_abstract = false;
         let mut is_replaceable = false;
         let mut is_static = false;
@@ -40,46 +59,17 @@ impl Parser<'_> {
         let mut is_opaque = false;
         let mut fixity = DeclFixity::Normal;
 
-        loop {
-            match self.peek_kind(0) {
-                TokenKind::KwAbstract => {
-                    is_abstract = true;
-                    self.advance();
-                }
-                TokenKind::KwStatic => {
-                    is_static = true;
-                    self.advance();
-                }
-                TokenKind::KwGhost => {
-                    is_ghost = true;
-                    self.advance();
-                }
-                TokenKind::KwOpaque => {
-                    is_opaque = true;
-                    self.advance();
-                }
-                TokenKind::KwTwostate => {
-                    fixity = DeclFixity::Twostate;
-                    self.advance();
-                }
-                TokenKind::KwLeast => {
-                    fixity = DeclFixity::Least;
-                    self.advance();
-                }
-                TokenKind::KwGreatest => {
-                    fixity = DeclFixity::Greatest;
-                    self.advance();
-                }
-                TokenKind::Ident(s) if s == "replaceable" => {
-                    is_abstract = true;
-                    is_replaceable = true;
-                    self.advance();
-                }
-                TokenKind::Ident(s) if s == "inductive" => {
-                    fixity = DeclFixity::Least;
-                    self.advance();
-                }
-                TokenKind::Ident(s) if s == "copredicate" => {
+        while let Some(override_decl) = self.consume_decl_modifier(
+            &mut is_abstract,
+            &mut is_replaceable,
+            &mut is_static,
+            &mut is_ghost,
+            &mut is_opaque,
+            &mut fixity,
+        ) {
+            match override_decl {
+                ModifierAction::Continue => {}
+                ModifierAction::Copredicate => {
                     return Some(TopDecl::Function(self.parse_function(
                         attrs,
                         DeclModifiers {
@@ -90,7 +80,7 @@ impl Parser<'_> {
                         },
                     )));
                 }
-                TokenKind::Ident(s) if s == "colemma" => {
+                ModifierAction::Colemma => {
                     return Some(TopDecl::Method(self.parse_method(
                         attrs,
                         DeclModifiers {
@@ -101,18 +91,23 @@ impl Parser<'_> {
                         },
                     )));
                 }
-                _ => break,
             }
         }
 
+        let mods = DeclModifiers {
+            is_static,
+            is_ghost,
+            is_opaque,
+            fixity,
+        };
         match self.peek_kind(0) {
-            TokenKind::KwModule => {
-                let d = TopDecl::Module(self.parse_module(attrs, is_abstract, is_replaceable));
-                self.opts = saved_opts;
-                Some(d)
-            }
+            TokenKind::KwModule => Some(TopDecl::Module(self.parse_module(
+                attrs,
+                is_abstract,
+                is_replaceable,
+            ))),
             TokenKind::KwImport => Some(TopDecl::Import(self.parse_import(attrs))),
-            TokenKind::KwExport => Some(TopDecl::Export(self.parse_export())),
+            TokenKind::KwExport => Some(TopDecl::Export(self.parse_export(attrs))),
             TokenKind::KwDatatype => Some(TopDecl::Datatype(self.parse_datatype(attrs, false))),
             TokenKind::KwCodatatype => Some(TopDecl::Datatype(self.parse_datatype(attrs, true))),
             TokenKind::KwClass => Some(TopDecl::Class(self.parse_class(attrs))),
@@ -126,26 +121,10 @@ impl Parser<'_> {
                 Some(TopDecl::Field(self.parse_field(attrs, is_ghost)))
             }
             TokenKind::KwFunction | TokenKind::KwPredicate => {
-                Some(TopDecl::Function(self.parse_function(
-                    attrs,
-                    DeclModifiers {
-                        is_static,
-                        is_ghost,
-                        is_opaque,
-                        fixity,
-                    },
-                )))
+                Some(TopDecl::Function(self.parse_function(attrs, mods)))
             }
             TokenKind::KwMethod | TokenKind::KwLemma | TokenKind::KwConstructor => {
-                Some(TopDecl::Method(self.parse_method(
-                    attrs,
-                    DeclModifiers {
-                        is_static,
-                        is_ghost,
-                        is_opaque,
-                        fixity,
-                    },
-                )))
+                Some(TopDecl::Method(self.parse_method(attrs, mods)))
             }
             TokenKind::KwIterator => Some(TopDecl::Iterator(self.parse_iterator(attrs))),
             _ => {
@@ -160,10 +139,43 @@ impl Parser<'_> {
                     self.error(sp, "declaration expected after modifiers/attributes");
                     self.synchronize_decl();
                 }
-                self.opts = saved_opts;
                 None
             }
         }
+    }
+
+    fn consume_decl_modifier(
+        &mut self,
+        is_abstract: &mut bool,
+        is_replaceable: &mut bool,
+        is_static: &mut bool,
+        is_ghost: &mut bool,
+        is_opaque: &mut bool,
+        fixity: &mut DeclFixity,
+    ) -> Option<ModifierAction> {
+        match self.peek_kind(0) {
+            TokenKind::KwAbstract => *is_abstract = true,
+            TokenKind::KwStatic => *is_static = true,
+            TokenKind::KwGhost => *is_ghost = true,
+            TokenKind::KwOpaque => *is_opaque = true,
+            TokenKind::KwTwostate => *fixity = DeclFixity::Twostate,
+            TokenKind::KwLeast => *fixity = DeclFixity::Least,
+            TokenKind::KwGreatest => *fixity = DeclFixity::Greatest,
+            TokenKind::Ident(s) if s == "replaceable" => {
+                *is_abstract = true;
+                *is_replaceable = true;
+            }
+            TokenKind::Ident(s) if s == "inductive" => *fixity = DeclFixity::Least,
+            TokenKind::Ident(s) if s == "copredicate" => {
+                return Some(ModifierAction::Copredicate);
+            }
+            TokenKind::Ident(s) if s == "colemma" => {
+                return Some(ModifierAction::Colemma);
+            }
+            _ => return None,
+        }
+        self.advance();
+        Some(ModifierAction::Continue)
     }
 
     fn apply_options_attrs(&mut self, attrs: &[Attribute]) {
@@ -218,16 +230,17 @@ impl Parser<'_> {
         self.apply_options_attrs(&attrs);
         let name = self.parse_qualified_ident("module name expected");
         let mut is_replaces = false;
-        let refines = if self.eat(&TokenKind::KwRefines)
-            || matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "replaces")
-        {
-            if !matches!(self.peek_kind(0), TokenKind::KwRefines) {
-                // Already consumed `KwRefines`, or consume `replaces` ident.
-                if matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "replaces") {
-                    is_replaces = true;
-                    self.advance();
-                }
+        let refines = if self.eat(&TokenKind::KwRefines) {
+            if matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "replaces")
+                && is_ident_like(self.peek_kind(1))
+            {
+                is_replaces = true;
+                self.advance();
             }
+            Some(self.parse_qualified_ident("refined module name expected"))
+        } else if matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "replaces") {
+            is_replaces = true;
+            self.advance();
             Some(self.parse_qualified_ident("refined module name expected"))
         } else {
             None
@@ -300,7 +313,7 @@ impl Parser<'_> {
             }
         }
         let _ = self.eat(&TokenKind::Semi);
-        let end = self.current().span;
+        let end = self.prev_span();
         ImportDecl {
             attrs,
             opened,
@@ -312,7 +325,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_export(&mut self) -> ExportDecl {
+    fn parse_export(&mut self, attrs: Vec<Attribute>) -> ExportDecl {
         let start = self.advance().span; // export
         let name = if (is_ident_like(self.peek_kind(0))
             || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
@@ -343,8 +356,9 @@ impl Parser<'_> {
             }
         }
         let _ = self.eat(&TokenKind::Semi);
-        let end = self.current().span;
+        let end = self.prev_span();
         ExportDecl {
+            attrs,
             name,
             is_refining,
             extends,
@@ -379,7 +393,7 @@ impl Parser<'_> {
                 } else {
                     false
                 };
-                let end = self.current().span;
+                let end = self.prev_span();
                 items.push(ExportItem {
                     path,
                     all_members,
@@ -424,7 +438,7 @@ impl Parser<'_> {
                 } else {
                     Vec::new()
                 };
-                let ctor_end = self.current().span;
+                let ctor_end = self.prev_span();
                 ctors.push(DatatypeCtor {
                     attrs: ctor_attrs,
                     is_ghost,
@@ -443,7 +457,7 @@ impl Parser<'_> {
             let _ = self.eat(&TokenKind::Semi);
             Vec::new()
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         DatatypeDecl {
             attrs,
             is_codatatype,
@@ -466,7 +480,7 @@ impl Parser<'_> {
         let extends = self.parse_extends();
         is_refining |= self.eat(&TokenKind::Ellipsis);
         let members = self.parse_class_body();
-        let end = self.current().span;
+        let end = self.prev_span();
         ClassDecl {
             attrs,
             is_refining,
@@ -487,7 +501,7 @@ impl Parser<'_> {
         let extends = self.parse_extends();
         is_refining |= self.eat(&TokenKind::Ellipsis);
         let members = self.parse_class_body();
-        let end = self.current().span;
+        let end = self.prev_span();
         TraitDecl {
             attrs,
             is_refining,
@@ -570,7 +584,7 @@ impl Parser<'_> {
             let _ = self.eat(&TokenKind::Semi);
             Vec::new()
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         TypeDecl {
             attrs,
             is_opaque,
@@ -620,7 +634,7 @@ impl Parser<'_> {
             let _ = self.eat(&TokenKind::Semi);
             Vec::new()
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         NewtypeDecl {
             attrs,
             is_refining,
@@ -678,7 +692,7 @@ impl Parser<'_> {
             None
         };
         let _ = self.eat(&TokenKind::Semi);
-        let end = self.current().span;
+        let end = self.prev_span();
         ConstDecl {
             attrs,
             is_static,
@@ -708,7 +722,7 @@ impl Parser<'_> {
             }
         }
         let _ = self.eat(&TokenKind::Semi);
-        let end = self.current().span;
+        let end = self.prev_span();
         FieldDecl {
             attrs,
             is_ghost,
@@ -847,7 +861,7 @@ impl Parser<'_> {
                 "a function/predicate with 'by method' cannot be declared 'ghost' or 'method'",
             );
         }
-        let end = self.current().span;
+        let end = self.prev_span();
         FunctionDecl {
             attrs,
             is_static: mods.is_static,
@@ -916,7 +930,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         MethodDecl {
             attrs,
             is_static: mods.is_static,
@@ -958,7 +972,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = self.current().span;
+        let end = self.prev_span();
         IteratorDecl {
             attrs,
             is_refining,
@@ -1052,7 +1066,7 @@ impl Parser<'_> {
             } else {
                 None
             };
-            let p_end = self.current().span;
+            let p_end = self.prev_span();
             params.push(Param {
                 attrs,
                 is_ghost,
@@ -1108,33 +1122,13 @@ impl Parser<'_> {
                 TokenKind::KwRequires => {
                     self.advance();
                     let attrs = self.parse_attributes();
-                    let label = if (is_ident_like(self.peek_kind(0))
-                        || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
-                        && matches!(self.peek_kind(1), TokenKind::Colon)
-                    {
-                        let tok = self.advance();
-                        let l = match tok.kind {
-                            TokenKind::IntLit(s) => crate::ast::Ident {
-                                name: s,
-                                span: tok.span,
-                            },
-                            other => crate::ast::Ident {
-                                name: crate::parser::ident_name(&other).unwrap_or_default(),
-                                span: tok.span,
-                            },
-                        };
-                        self.advance();
-                        Some(l)
-                    } else {
-                        None
-                    };
+                    let label = self.try_parse_colon_label();
                     let expr = self.parse_expr();
                     let _ = self.eat(&TokenKind::Semi);
-                    let end = self.current().span;
+                    let end = self.prev_span();
                     specs.push(SpecClause::Requires {
                         attrs,
                         is_free,
-                        is_yield,
                         label,
                         expr,
                         span: start.merge(end),
@@ -1145,11 +1139,10 @@ impl Parser<'_> {
                     let attrs = self.parse_attributes();
                     let expr = self.parse_expr();
                     let _ = self.eat(&TokenKind::Semi);
-                    let end = self.current().span;
+                    let end = self.prev_span();
                     specs.push(SpecClause::Ensures {
                         attrs,
                         is_free,
-                        is_yield,
                         expr,
                         span: start.merge(end),
                     });
@@ -1159,10 +1152,9 @@ impl Parser<'_> {
                     let attrs = self.parse_attributes();
                     let frames = self.parse_frame_list();
                     let _ = self.eat(&TokenKind::Semi);
-                    let end = self.current().span;
+                    let end = self.prev_span();
                     specs.push(SpecClause::Reads {
                         attrs,
-                        is_yield,
                         frames,
                         span: start.merge(end),
                     });
@@ -1172,7 +1164,7 @@ impl Parser<'_> {
                     let attrs = self.parse_attributes();
                     let frames = self.parse_frame_list();
                     let _ = self.eat(&TokenKind::Semi);
-                    let end = self.current().span;
+                    let end = self.prev_span();
                     specs.push(SpecClause::Modifies {
                         attrs,
                         frames,
@@ -1184,7 +1176,7 @@ impl Parser<'_> {
                     let attrs = self.parse_attributes();
                     let items = self.parse_decreases_list();
                     let _ = self.eat(&TokenKind::Semi);
-                    let end = self.current().span;
+                    let end = self.prev_span();
                     specs.push(SpecClause::Decreases {
                         attrs,
                         items,
@@ -1196,7 +1188,7 @@ impl Parser<'_> {
                     let attrs = self.parse_attributes();
                     let expr = self.parse_expr();
                     let _ = self.eat(&TokenKind::Semi);
-                    let end = self.current().span;
+                    let end = self.prev_span();
                     specs.push(SpecClause::Invariant {
                         attrs,
                         expr,
