@@ -155,7 +155,6 @@ pub enum TokenKind {
     Tilde,        // `~`
     At,           // `@`
     Hash,         // `#`
-    Turnstile,    // `|-`
     Ellipsis,     // `...`
     Backtick,     // `` ` ``
 

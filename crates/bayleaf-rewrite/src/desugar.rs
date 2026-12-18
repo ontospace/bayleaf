@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::Span;
 use bayleaf_resolve::{
     DatatypeHir, DefId, LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs,
-    TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, VarDeclHir,
+    TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
@@ -21,13 +21,13 @@ struct DesugarCtx<'a> {
     codatatypes: HashSet<DefId>,
     greatest_preds: HashSet<DefId>,
     lemma_ensures: HashMap<DefId, LemmaEnsuresEntry>,
-    next_temp_id: u32,
+    next_temp_id: &'a mut u32,
 }
 
 impl DesugarCtx<'_> {
     fn fresh_local(&mut self, prefix: &str, ty: Ty, span: Span) -> VarDeclHir {
-        let id = LocalId(self.next_temp_id);
-        self.next_temp_id = self.next_temp_id.saturating_add(1);
+        let id = LocalId(*self.next_temp_id);
+        *self.next_temp_id = self.next_temp_id.saturating_add(1);
         VarDeclHir {
             id,
             name: format!("{prefix}_{}", id.0),
@@ -43,6 +43,14 @@ impl DesugarCtx<'_> {
 }
 
 pub fn desugar_program(prog: &mut ResolvedProgram) {
+    let mut next_id = crate::next_local_id_for_program(prog);
+    desugar_program_with_id(prog, &mut next_id);
+    prog.next_local_id = next_id;
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: &mut u32) {
+    let datatypes = prog.datatypes.clone();
     let lemma_ensures: HashMap<DefId, LemmaEnsuresEntry> = prog
         .methods
         .iter()
@@ -80,26 +88,38 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
         .filter(|f| f.kind == FunctionKind::GreatestPredicate)
         .map(|f| f.id)
         .collect();
-    // Pick a temp LocalId base higher than existing locals so fresh temporaries never collide.
     let mut ctx = DesugarCtx {
-        datatypes: &prog.datatypes,
+        datatypes: &datatypes,
         codatatypes,
         greatest_preds,
         lemma_ensures,
-        next_temp_id: 1_000_000,
+        next_temp_id,
     };
 
+    for dt in &mut prog.datatypes {
+        for ctor in &mut dt.ctors {
+            for field in &mut ctor.params {
+                if let Some(def) = &mut field.default {
+                    desugar_expr(&mut ctx, def);
+                }
+            }
+        }
+    }
     for sub in &mut prog.subsets {
+        desugar_var_decl(&mut ctx, &mut sub.binder);
         desugar_expr(&mut ctx, &mut sub.constraint);
-        if let bayleaf_resolve::TypedWitness::Expr(w) = &mut sub.witness {
+        if let TypedWitness::Expr(w) = &mut sub.witness {
             desugar_expr(&mut ctx, w);
         }
     }
     for nt in &mut prog.newtypes {
+        if let Some(binder) = &mut nt.binder {
+            desugar_var_decl(&mut ctx, binder);
+        }
         if let Some(constraint) = &mut nt.constraint {
             desugar_expr(&mut ctx, constraint);
         }
-        if let bayleaf_resolve::TypedWitness::Expr(w) = &mut nt.witness {
+        if let TypedWitness::Expr(w) = &mut nt.witness {
             desugar_expr(&mut ctx, w);
         }
     }
@@ -109,11 +129,23 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
         }
     }
     for f in &mut prog.functions {
+        if let Some(this_p) = &mut f.this_param {
+            desugar_var_decl(&mut ctx, this_p);
+        }
+        for p in &mut f.params {
+            desugar_var_decl(&mut ctx, p);
+        }
+        if let Some(ret) = &mut f.return_var {
+            desugar_var_decl(&mut ctx, ret);
+        }
         for req in &mut f.requires {
             desugar_expr(&mut ctx, &mut req.expr);
         }
         for ens in &mut f.ensures {
             desugar_expr(&mut ctx, &mut ens.expr);
+        }
+        for r in &mut f.reads {
+            desugar_expr(&mut ctx, r);
         }
         for d in &mut f.decreases {
             if let TypedDecreases::Expr(e) = d {
@@ -128,11 +160,26 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
         }
     }
     for m in &mut prog.methods {
+        if let Some(this_p) = &mut m.this_param {
+            desugar_var_decl(&mut ctx, this_p);
+        }
+        for p in &mut m.params {
+            desugar_var_decl(&mut ctx, p);
+        }
+        for r in &mut m.returns {
+            desugar_var_decl(&mut ctx, r);
+        }
         for req in &mut m.requires {
             desugar_expr(&mut ctx, &mut req.expr);
         }
         for ens in &mut m.ensures {
             desugar_expr(&mut ctx, &mut ens.expr);
+        }
+        for r in &mut m.reads {
+            desugar_expr(&mut ctx, r);
+        }
+        for md in &mut m.modifies {
+            desugar_expr(&mut ctx, md);
         }
         for d in &mut m.decreases {
             if let TypedDecreases::Expr(e) = d {
@@ -141,6 +188,44 @@ pub fn desugar_program(prog: &mut ResolvedProgram) {
         }
         if let Some(body) = &mut m.body {
             desugar_stmt_list(&mut ctx, body);
+        }
+    }
+}
+
+fn desugar_var_decl(ctx: &mut DesugarCtx<'_>, v: &mut VarDeclHir) {
+    if let Some(def) = &mut v.default {
+        desugar_expr(ctx, def);
+    }
+}
+
+fn desugar_pattern(ctx: &mut DesugarCtx<'_>, pat: &mut TypedPattern) {
+    match pat {
+        TypedPattern::Wildcard(..) => {}
+        TypedPattern::Var(v) => desugar_var_decl(ctx, v),
+        TypedPattern::Lit(e) => desugar_expr(ctx, e),
+        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
+            for a in args {
+                desugar_pattern(ctx, a);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            desugar_pattern(ctx, left);
+            desugar_pattern(ctx, right);
+        }
+    }
+}
+
+fn desugar_assign_lhs(ctx: &mut DesugarCtx<'_>, lhs: &mut TypedAssignLhs) {
+    match lhs {
+        TypedAssignLhs::Local(..) => {}
+        TypedAssignLhs::Field { receiver, .. } => desugar_expr(ctx, receiver),
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            desugar_expr(ctx, receiver);
+            for i in indices {
+                desugar_expr(ctx, i);
+            }
         }
     }
 }
@@ -161,8 +246,14 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => desugar_expr(ctx, e),
-        TypedExprKind::Binary { left, right, .. } => {
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => desugar_expr(ctx, e),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => {
             desugar_expr(ctx, left);
             desugar_expr(ctx, right);
         }
@@ -215,14 +306,12 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
         | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. } => {
             for x in xs {
                 desugar_expr(ctx, x);
             }
-        }
-        TypedExprKind::SeqComprehension { len, init } => {
-            desugar_expr(ctx, len);
-            desugar_expr(ctx, init);
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             for (k, v) in entries {
@@ -231,11 +320,16 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
             }
         }
         TypedExprKind::SetComprehension {
+            binders,
             range,
             term,
             map_val,
+            triggers,
             ..
         } => {
+            for b in binders {
+                desugar_var_decl(ctx, b);
+            }
             if let Some(r) = range {
                 desugar_expr(ctx, r);
             }
@@ -244,6 +338,11 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
             }
             if let Some(v) = map_val {
                 desugar_expr(ctx, v);
+            }
+            for tg in triggers {
+                for t in tg {
+                    desugar_expr(ctx, t);
+                }
             }
         }
         TypedExprKind::DatatypeUpdate {
@@ -272,16 +371,14 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         }
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
-        | TypedExprKind::ArrowReads { callee, args } => {
+        | TypedExprKind::ArrowReads { callee, args }
+        | TypedExprKind::Index {
+            receiver: callee,
+            indices: args,
+        } => {
             desugar_expr(ctx, callee);
             for a in args {
                 desugar_expr(ctx, a);
-            }
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            desugar_expr(ctx, receiver);
-            for i in indices {
-                desugar_expr(ctx, i);
             }
         }
         TypedExprKind::IndexUpdate {
@@ -315,7 +412,12 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
             desugar_expr(ctx, then_branch);
             desugar_expr(ctx, else_branch);
         }
-        TypedExprKind::Let { rhs, body, .. } => {
+        TypedExprKind::Let {
+            vars, rhs, body, ..
+        } => {
+            for v in vars {
+                desugar_var_decl(ctx, v);
+            }
             for r in rhs {
                 desugar_expr(ctx, r);
             }
@@ -324,6 +426,7 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
         TypedExprKind::Match { scrutinee, cases } => {
             desugar_expr(ctx, scrutinee);
             for c in cases.iter_mut() {
+                desugar_pattern(ctx, &mut c.pattern);
                 desugar_expr(ctx, &mut c.body);
             }
             let out_ty = expr.ty.clone();
@@ -389,18 +492,36 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 span: sp,
             };
         }
-        TypedExprKind::Quantifier { range, body, .. } => {
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            triggers,
+            ..
+        } => {
+            for b in binders {
+                desugar_var_decl(ctx, b);
+            }
             if let Some(r) = range {
                 desugar_expr(ctx, r);
             }
             desugar_expr(ctx, body);
+            for tg in triggers {
+                for t in tg {
+                    desugar_expr(ctx, t);
+                }
+            }
         }
         TypedExprKind::Lambda {
+            params,
             requires,
             reads,
             body,
             ..
         } => {
+            for p in params {
+                desugar_var_decl(ctx, p);
+            }
             for r in requires {
                 desugar_expr(ctx, r);
             }
@@ -413,12 +534,14 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
             desugar_stmt(ctx, stmt);
             desugar_expr(ctx, inner);
         }
-        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
-            desugar_expr(ctx, receiver);
-        }
-        TypedExprKind::NewObject { args, .. } => {
-            for a in args {
-                desugar_expr(ctx, a);
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            if let Some(r) = receiver {
+                desugar_expr(ctx, r);
+            }
+            for i in indices {
+                desugar_expr(ctx, i);
             }
         }
         TypedExprKind::NewArray { dims, init, .. } => {
@@ -429,20 +552,15 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 desugar_expr(ctx, i);
             }
         }
-        TypedExprKind::Unchanged { exprs, .. } => {
-            for e in exprs {
-                desugar_expr(ctx, e);
-            }
-        }
+        TypedExprKind::ConstRef(_, _, Some(r)) => desugar_expr(ctx, r),
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::ConstRef(_, _, None)
         | TypedExprKind::This
-        | TypedExprKind::MemLoc { .. }
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
         | TypedExprKind::Error => {}
@@ -478,7 +596,11 @@ fn collect_covered_ctors(
             collect_covered_ctors(left, dt_id, covered);
             collect_covered_ctors(right, dt_id, covered);
         }
-        _ => {}
+        TypedPattern::Wildcard(..)
+        | TypedPattern::Var(..)
+        | TypedPattern::Lit(..)
+        | TypedPattern::Ctor { .. }
+        | TypedPattern::Tuple { .. } => {}
     }
 }
 
@@ -493,7 +615,10 @@ fn collect_covered_bools(pat: &TypedPattern, seen_true: &mut bool, seen_false: &
             collect_covered_bools(left, seen_true, seen_false);
             collect_covered_bools(right, seen_true, seen_false);
         }
-        _ => {}
+        TypedPattern::Wildcard(..)
+        | TypedPattern::Var(..)
+        | TypedPattern::Ctor { .. }
+        | TypedPattern::Tuple { .. } => {}
     }
 }
 
@@ -527,6 +652,74 @@ fn match_is_syntactically_exhaustive(
     }
 }
 
+fn is_trivial_for_bound(expr: &TypedExpr, body: Option<&[TypedStmt]>) -> bool {
+    match &expr.kind {
+        TypedExprKind::IntLit(_) | TypedExprKind::ConstRef(_, _, None) => true,
+        TypedExprKind::Local(id, _) => !body.is_some_and(|stmts| stmts_modify_local(stmts, *id)),
+        _ => false,
+    }
+}
+
+fn lhs_modifies_local(lhs: &[TypedAssignLhs], target: LocalId) -> bool {
+    lhs.iter()
+        .any(|l| matches!(l, TypedAssignLhs::Local(id, _, _, _) if *id == target))
+}
+
+fn stmts_modify_local(stmts: &[TypedStmt], target: LocalId) -> bool {
+    stmts.iter().any(|s| stmt_modifies_local(s, target))
+}
+
+fn stmt_modifies_local(stmt: &TypedStmt, target: LocalId) -> bool {
+    match &stmt.kind {
+        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
+            stmts_modify_local(xs, target)
+        }
+        TypedStmtKind::Assign { lhs, .. } | TypedStmtKind::AssignSuchThat { lhs, .. } => {
+            lhs_modifies_local(lhs, target)
+        }
+        TypedStmtKind::MethodCall { outs, .. } => lhs_modifies_local(outs, target),
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmts_modify_local(then_branch, target)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|el| stmt_modifies_local(el, target))
+        }
+        TypedStmtKind::IfCase { cases } => {
+            cases.iter().any(|(_, b, _)| stmts_modify_local(b, target))
+        }
+        TypedStmtKind::While { body, .. } | TypedStmtKind::For { body, .. } => {
+            body.as_ref().is_some_and(|b| stmts_modify_local(b, target))
+        }
+        TypedStmtKind::Match { cases, .. } => {
+            cases.iter().any(|c| stmts_modify_local(&c.body, target))
+        }
+        TypedStmtKind::Assert { by_block, .. } => by_block
+            .as_ref()
+            .is_some_and(|b| stmts_modify_local(b, target)),
+        TypedStmtKind::Calc { lines, .. } => lines
+            .iter()
+            .any(|l| l.hints.iter().any(|h| stmts_modify_local(h, target))),
+        TypedStmtKind::Forall { body, .. } => {
+            body.as_ref().is_some_and(|b| stmts_modify_local(b, target))
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => stmt_modifies_local(inner, target),
+        TypedStmtKind::VarDecl { .. }
+        | TypedStmtKind::ExprStmt(_)
+        | TypedStmtKind::Assume { .. }
+        | TypedStmtKind::AssumeWf { .. }
+        | TypedStmtKind::Expect { .. }
+        | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Return { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. }
+        | TypedStmtKind::Print(_) => false,
+    }
+}
+
 fn desugar_stmt_list(ctx: &mut DesugarCtx<'_>, stmts: &mut [TypedStmt]) {
     for s in stmts {
         desugar_stmt(ctx, s);
@@ -538,29 +731,43 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
     let sp = stmt.span;
     match &mut stmt.kind {
         TypedStmtKind::Block(xs) => desugar_stmt_list(ctx, xs),
-        TypedStmtKind::VarDecl { init, .. } => match init {
-            Some(TypedVarInit::Assign(rs)) => {
-                for r in rs {
-                    if let TypedAssignRhs::Expr(e) = r {
-                        desugar_expr(ctx, e);
+        TypedStmtKind::VarDecl { vars, init } => {
+            for v in vars {
+                desugar_var_decl(ctx, v);
+            }
+            match init {
+                Some(TypedVarInit::Assign(rs)) => {
+                    for r in rs {
+                        if let TypedAssignRhs::Expr(e) = r {
+                            desugar_expr(ctx, e);
+                        }
                     }
                 }
+                Some(TypedVarInit::SuchThat { predicate: e, .. }) => desugar_expr(ctx, e),
+                None => {}
             }
-            Some(TypedVarInit::SuchThat { predicate: e, .. }) => desugar_expr(ctx, e),
-            None => {}
-        },
-        TypedStmtKind::Assign { rhs, .. } => {
+        }
+        TypedStmtKind::Assign { lhs, rhs } => {
+            for l in lhs {
+                desugar_assign_lhs(ctx, l);
+            }
             for r in rhs {
                 if let TypedAssignRhs::Expr(e) = r {
                     desugar_expr(ctx, e);
                 }
             }
         }
-        TypedStmtKind::AssignSuchThat { predicate, .. } => desugar_expr(ctx, predicate),
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            for l in lhs {
+                desugar_assign_lhs(ctx, l);
+            }
+            desugar_expr(ctx, predicate);
+        }
         TypedStmtKind::MethodCall {
             receiver,
-            args,
             prefix_k,
+            args,
+            outs,
             ..
         } => {
             if let Some(k) = prefix_k {
@@ -571,6 +778,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
             for a in args {
                 desugar_expr(ctx, a);
+            }
+            for o in outs {
+                desugar_assign_lhs(ctx, o);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -630,6 +840,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             modifies,
             body,
         } => {
+            desugar_var_decl(ctx, var);
             desugar_expr(ctx, start);
             if let Some(e) = end {
                 desugar_expr(ctx, e);
@@ -654,13 +865,53 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 ty: var.ty.clone(),
                 span: var.span,
             };
+            let one_ty = var.ty.unwrap_subset_base().clone();
             let one = TypedExpr {
                 kind: TypedExprKind::IntLit("1".to_owned()),
-                ty: Ty::Int,
+                ty: one_ty,
                 span: sp,
             };
+            let dec_ty = match var.ty.unwrap_newtype_and_subset_base() {
+                Ty::BitVec(w) if *w > 0 => var.ty.unwrap_subset_base().clone(),
+                _ if matches!(var.ty.unwrap_subset_base(), Ty::Newtype { .. }) => {
+                    var.ty.unwrap_subset_base().clone()
+                }
+                _ => Ty::Int,
+            };
 
-            let (init_val, step_op, cond_expr, bounds_inv, default_dec) = match (dir, end.clone()) {
+            let mut block_stmts = vec![TypedStmt {
+                kind: TypedStmtKind::VarDecl {
+                    vars: vec![var.clone()],
+                    init: Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(
+                        start.clone(),
+                    )])),
+                },
+                span: sp,
+            }];
+
+            let bound_end = end.clone().map(|end_expr| {
+                if is_trivial_for_bound(&end_expr, body.as_deref()) {
+                    end_expr
+                } else {
+                    let end_var = ctx.fresh_local("_for_end", end_expr.ty.clone(), end_expr.span);
+                    let end_ref = TypedExpr {
+                        kind: TypedExprKind::Local(end_var.id, end_var.name.clone()),
+                        ty: end_var.ty.clone(),
+                        span: end_expr.span,
+                    };
+                    block_stmts.push(TypedStmt {
+                        kind: TypedStmtKind::VarDecl {
+                            vars: vec![end_var],
+                            init: Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(end_expr)])),
+                        },
+                        span: sp,
+                    });
+                    end_ref
+                }
+            });
+
+            let dir_val = *dir;
+            let (step_op, cond_expr, bounds_inv, default_dec) = match (dir_val, bound_end) {
                 (ForDir::To, Some(hi)) => {
                     let cond = bin(BinOp::Lt, var_ref.clone(), hi.clone(), Ty::Bool, sp);
                     let ge_start = bin(BinOp::Le, start.clone(), var_ref.clone(), Ty::Bool, sp);
@@ -673,14 +924,8 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         Ty::Bool,
                         sp,
                     );
-                    let dec = bin(BinOp::Sub, hi, var_ref.clone(), Ty::Int, sp);
-                    (
-                        start.clone(),
-                        BinOp::Add,
-                        Some(cond),
-                        Some(bound),
-                        Some(dec),
-                    )
+                    let dec = bin(BinOp::Sub, hi, var_ref.clone(), dec_ty, sp);
+                    (BinOp::Add, Some(cond), Some(bound), Some(dec))
                 }
                 (ForDir::Downto, Some(lo)) => {
                     let cond = bin(BinOp::Gt, var_ref.clone(), lo.clone(), Ty::Bool, sp);
@@ -694,22 +939,16 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         Ty::Bool,
                         sp,
                     );
-                    let dec = bin(BinOp::Sub, var_ref.clone(), lo, Ty::Int, sp);
-                    (
-                        start.clone(),
-                        BinOp::Sub,
-                        Some(cond),
-                        Some(bound),
-                        Some(dec),
-                    )
+                    let dec = bin(BinOp::Sub, var_ref.clone(), lo, dec_ty, sp);
+                    (BinOp::Sub, Some(cond), Some(bound), Some(dec))
                 }
                 (dir_kind, None) => {
-                    let op = if *dir_kind == ForDir::To {
+                    let op = if dir_kind == ForDir::To {
                         BinOp::Add
                     } else {
                         BinOp::Sub
                     };
-                    (start.clone(), op, None, None, None)
+                    (op, None, None, None)
                 }
             };
 
@@ -730,7 +969,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 decreases.clone()
             };
             let loop_body = body.clone().map(|mut stmts| {
-                stmts.push(TypedStmt {
+                let step_stmt = TypedStmt {
                     kind: TypedStmtKind::Assign {
                         lhs: vec![TypedAssignLhs::Local(
                             var.id,
@@ -747,36 +986,35 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         ))],
                     },
                     span: sp,
-                });
+                };
+                if dir_val == ForDir::Downto {
+                    stmts.insert(0, step_stmt);
+                } else {
+                    stmts.push(step_stmt);
+                }
                 stmts
             });
 
+            block_stmts.push(TypedStmt {
+                kind: TypedStmtKind::While {
+                    cond: cond_expr,
+                    invariants: all_invs,
+                    decreases: all_decs,
+                    modifies: modifies.clone(),
+                    body: loop_body,
+                },
+                span: sp,
+            });
+
             *stmt = TypedStmt {
-                kind: TypedStmtKind::Block(vec![
-                    TypedStmt {
-                        kind: TypedStmtKind::VarDecl {
-                            vars: vec![var.clone()],
-                            init: Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(init_val)])),
-                        },
-                        span: sp,
-                    },
-                    TypedStmt {
-                        kind: TypedStmtKind::While {
-                            cond: cond_expr,
-                            invariants: all_invs,
-                            decreases: all_decs,
-                            modifies: modifies.clone(),
-                            body: loop_body,
-                        },
-                        span: sp,
-                    },
-                ]),
+                kind: TypedStmtKind::Block(block_stmts),
                 span: sp,
             };
         }
         TypedStmtKind::Match { scrutinee, cases } => {
             desugar_expr(ctx, scrutinee);
             for c in cases.iter_mut() {
+                desugar_pattern(ctx, &mut c.pattern);
                 desugar_stmt_list(ctx, &mut c.body);
             }
             let tmp = ctx.fresh_local("_scrut", scrutinee.ty.clone(), sp);
@@ -1005,8 +1243,8 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
             if lines.len() >= 2
                 && let (Some(first), Some(last)) = (lines.first(), lines.last())
+                && let Some(summary_op) = combine_calc_op(*default_op, lines)
             {
-                let summary_op = combine_calc_op(*default_op, lines);
                 let summary_k = combine_calc_op_k(*default_op, default_op_k.as_ref(), lines);
                 let goal = calc_step_expr(
                     summary_op,
@@ -1034,6 +1272,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             ensures,
             body,
         } => {
+            for b in binders.iter_mut() {
+                desugar_var_decl(ctx, b);
+            }
             let is_agg =
                 ensures.is_empty() && body.as_deref().is_some_and(is_aggregate_assign_forall);
             if is_agg {
@@ -1045,20 +1286,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         unwrap_single_block_stmt_mut(b).map(|s| &mut s.kind)
                 {
                     for l in lhs {
-                        match l {
-                            TypedAssignLhs::Field { receiver, .. } => {
-                                desugar_expr(ctx, receiver);
-                            }
-                            TypedAssignLhs::Index {
-                                receiver, indices, ..
-                            } => {
-                                desugar_expr(ctx, receiver);
-                                for i in indices {
-                                    desugar_expr(ctx, i);
-                                }
-                            }
-                            TypedAssignLhs::Local(..) => {}
-                        }
+                        desugar_assign_lhs(ctx, l);
                     }
                     for r in rhs {
                         if let TypedAssignRhs::Expr(e) = r {
@@ -1076,7 +1304,6 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             } else {
                 Vec::new()
             };
-
             if let Some(r) = range {
                 desugar_expr(ctx, r);
             }
@@ -1182,7 +1409,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 span: sp,
             };
         }
-        TypedStmtKind::Return { values } => {
+        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
             for v in values {
                 desugar_expr(ctx, v);
             }
@@ -1194,17 +1421,13 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
             desugar_stmt_list(ctx, body);
         }
-        TypedStmtKind::Print(args) => {
-            for a in args {
-                desugar_expr(ctx, a);
-            }
-        }
         TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn compile_pattern(
     scrutinee: &TypedExpr,
     pat: &TypedPattern,
@@ -1238,7 +1461,7 @@ fn compile_pattern(
             let mut cond = bool_true;
             let mut binds = Vec::new();
             for (idx, sub) in elems.iter().enumerate() {
-                let elem_ty = match &scrutinee.ty {
+                let elem_ty = match scrutinee.ty.unwrap_subset_base() {
                     Ty::Tuple(ts) => ts.get(idx).cloned().unwrap_or(Ty::Error),
                     _ => Ty::Error,
                 };
@@ -1378,7 +1601,7 @@ fn same_calc_k(a: &TypedExpr, b: &TypedExpr) -> bool {
 fn combine_calc_op_k(
     default_op: BinOp,
     default_op_k: Option<&TypedExpr>,
-    lines: &[bayleaf_resolve::TypedCalcLine],
+    lines: &[TypedCalcLine],
 ) -> Option<TypedExpr> {
     let mut found: Option<TypedExpr> = None;
     for l in lines.iter().take(lines.len().saturating_sub(1)) {
@@ -1402,61 +1625,67 @@ fn combine_calc_op_k(
     found
 }
 
-fn combine_calc_op(default_op: BinOp, lines: &[bayleaf_resolve::TypedCalcLine]) -> BinOp {
+fn combine_calc_op(default_op: BinOp, lines: &[TypedCalcLine]) -> Option<BinOp> {
     let ops: Vec<BinOp> = lines
         .iter()
         .take(lines.len().saturating_sub(1))
         .map(|l| l.op.unwrap_or(default_op))
         .collect();
+    if ops.is_empty() {
+        return None;
+    }
     if ops.iter().all(|o| *o == BinOp::Eq) {
-        return BinOp::Eq;
+        return Some(BinOp::Eq);
     }
     if ops.iter().filter(|o| **o == BinOp::Neq).count() == 1
-        && ops.iter().all(|o| matches!(o, BinOp::Eq | BinOp::Neq))
+        && ops.iter().all(|o| matches!(o, BinOp::Neq | BinOp::Eq))
     {
-        return BinOp::Neq;
+        return Some(BinOp::Neq);
     }
     if ops.contains(&BinOp::Lt)
         && ops
             .iter()
             .all(|o| matches!(o, BinOp::Lt | BinOp::Le | BinOp::Eq))
     {
-        return BinOp::Lt;
+        return Some(BinOp::Lt);
     }
     if ops.iter().all(|o| matches!(o, BinOp::Le | BinOp::Eq)) {
-        return BinOp::Le;
+        return Some(BinOp::Le);
     }
     if ops.contains(&BinOp::Gt)
         && ops
             .iter()
             .all(|o| matches!(o, BinOp::Gt | BinOp::Ge | BinOp::Eq))
     {
-        return BinOp::Gt;
+        return Some(BinOp::Gt);
     }
     if ops.iter().all(|o| matches!(o, BinOp::Ge | BinOp::Eq)) {
-        return BinOp::Ge;
+        return Some(BinOp::Ge);
     }
     if ops
         .iter()
         .all(|o| matches!(o, BinOp::Implies | BinOp::Equiv | BinOp::Eq))
     {
-        return if ops.contains(&BinOp::Implies) {
+        return Some(if ops.contains(&BinOp::Implies) {
             BinOp::Implies
         } else {
             BinOp::Equiv
-        };
+        });
     }
     if ops
         .iter()
         .all(|o| matches!(o, BinOp::Explies | BinOp::Equiv | BinOp::Eq))
     {
-        return if ops.contains(&BinOp::Explies) {
+        return Some(if ops.contains(&BinOp::Explies) {
             BinOp::Explies
         } else {
             BinOp::Equiv
-        };
+        });
     }
-    default_op
+    if ops.len() == 1 {
+        return ops.first().copied();
+    }
+    None
 }
 
 fn unwrap_single_block_stmt(mut stmts: &[TypedStmt]) -> Option<&TypedStmt> {
@@ -1791,8 +2020,9 @@ fn collect_forall_ensures_walk(
                 default_op_k,
                 lines,
             } if lines.len() >= 2 => {
-                if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
-                    let op = combine_calc_op(*default_op, lines);
+                if let (Some(first), Some(last)) = (lines.first(), lines.last())
+                    && let Some(op) = combine_calc_op(*default_op, lines)
+                {
                     let op_k = combine_calc_op_k(*default_op, default_op_k.as_ref(), lines);
                     let goal =
                         calc_step_expr(op, op_k, first.expr.clone(), last.expr.clone(), stmt.span);

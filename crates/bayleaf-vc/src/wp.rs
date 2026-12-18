@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use bayleaf_boogie::{AssertMeta, BoogieExpr, BoogieSort};
 
 use crate::dsa::{DsaCmd, DsaResult};
@@ -25,7 +27,7 @@ fn expr_contains_quant(e: &BoogieExpr) -> bool {
         | BoogieExpr::BvToInt(inner)
         | BoogieExpr::IntToBv(_, inner)
         | BoogieExpr::Unary(_, inner)
-        | BoogieExpr::ConstArray(_, inner) => expr_contains_quant(inner),
+        | BoogieExpr::ConstArray(_, _, inner) => expr_contains_quant(inner),
         BoogieExpr::Binary(_, lhs, rhs) | BoogieExpr::Select(lhs, rhs) => {
             expr_contains_quant(lhs) || expr_contains_quant(rhs)
         }
@@ -126,14 +128,7 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
             .into_iter()
             .map(|(meta, flag)| {
                 let goal = BoogieExpr::var(&flag);
-                VcPlan {
-                    bool_defs: bool_defs.clone(),
-                    dsa_vars: dsa.vars.clone(),
-                    assertions: vec![(meta, flag)],
-                    goal_formula: goal,
-                    resource_limit: None,
-                    time_limit: None,
-                }
+                build_sliced_plan(&bool_defs, &dsa.vars, vec![(meta, flag)], goal)
             })
             .collect()
     } else {
@@ -155,15 +150,133 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                     .map(|(_, flag)| BoogieExpr::var(flag))
                     .reduce(BoogieExpr::or)
                     .unwrap_or(BoogieExpr::BoolLit(false));
-                VcPlan {
-                    bool_defs: bool_defs.clone(),
-                    dsa_vars: dsa.vars.clone(),
-                    assertions: group,
-                    goal_formula: goal,
-                    resource_limit: None,
-                    time_limit: None,
-                }
+                build_sliced_plan(&bool_defs, &dsa.vars, group, goal)
             })
             .collect()
+    }
+}
+
+fn build_sliced_plan(
+    all_bool_defs: &[(String, BoogieExpr)],
+    all_dsa_vars: &[(String, BoogieSort)],
+    assertions: Vec<(AssertMeta, String)>,
+    goal_formula: BoogieExpr,
+) -> VcPlan {
+    let def_idx: HashMap<&str, usize> = all_bool_defs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (name.as_str(), i))
+        .collect();
+    let mut needed_defs = vec![false; all_bool_defs.len()];
+    let mut referenced_vars: HashSet<String> = HashSet::new();
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    let mut bound: Vec<String> = Vec::new();
+
+    collect_expr_vars(&goal_formula, &mut bound, &mut referenced_vars);
+    for var in &referenced_vars {
+        if let Some(&idx) = def_idx.get(var.as_str())
+            && !needed_defs[idx]
+        {
+            needed_defs[idx] = true;
+            worklist.push_back(idx);
+        }
+    }
+
+    while let Some(idx) = worklist.pop_front() {
+        let mut newly_seen = HashSet::new();
+        collect_expr_vars(&all_bool_defs[idx].1, &mut bound, &mut newly_seen);
+        for var in newly_seen {
+            if let Some(&next_idx) = def_idx.get(var.as_str())
+                && !needed_defs[next_idx]
+            {
+                needed_defs[next_idx] = true;
+                worklist.push_back(next_idx);
+            }
+            referenced_vars.insert(var);
+        }
+    }
+
+    let bool_defs: Vec<(String, BoogieExpr)> = all_bool_defs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| needed_defs[i])
+        .map(|(_, def)| def.clone())
+        .collect();
+    let dsa_vars: Vec<(String, BoogieSort)> = all_dsa_vars
+        .iter()
+        .filter(|(name, _)| referenced_vars.contains(name))
+        .cloned()
+        .collect();
+
+    VcPlan {
+        bool_defs,
+        dsa_vars,
+        assertions,
+        goal_formula,
+        resource_limit: None,
+        time_limit: None,
+    }
+}
+
+fn collect_expr_vars(expr: &BoogieExpr, bound: &mut Vec<String>, out: &mut HashSet<String>) {
+    match expr {
+        BoogieExpr::Var(name) => {
+            if !bound.iter().any(|b| b == name) {
+                out.insert(name.clone());
+            }
+        }
+        BoogieExpr::App(_, args) => {
+            for a in args {
+                collect_expr_vars(a, bound, out);
+            }
+        }
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e)
+        | BoogieExpr::ConstArray(_, _, e) => collect_expr_vars(e, bound, out),
+        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+            collect_expr_vars(l, bound, out);
+            collect_expr_vars(r, bound, out);
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            collect_expr_vars(c, bound, out);
+            collect_expr_vars(t, bound, out);
+            collect_expr_vars(e, bound, out);
+        }
+        BoogieExpr::Let(binds, body) => {
+            for (_, v) in binds {
+                collect_expr_vars(v, bound, out);
+            }
+            let prev = bound.len();
+            for (n, _) in binds {
+                bound.push(n.clone());
+            }
+            collect_expr_vars(body, bound, out);
+            bound.truncate(prev);
+        }
+        BoogieExpr::Quant {
+            vars,
+            triggers,
+            body,
+            ..
+        } => {
+            let prev = bound.len();
+            for (n, _) in vars {
+                bound.push(n.clone());
+            }
+            for tg in triggers {
+                for t in tg {
+                    collect_expr_vars(t, bound, out);
+                }
+            }
+            collect_expr_vars(body, bound, out);
+            bound.truncate(prev);
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _) => {}
     }
 }

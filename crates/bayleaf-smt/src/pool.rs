@@ -31,7 +31,12 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
             combined.push_str(&vc.smt2);
             combined.push('\n');
         }
-        let _ = write_solver_log(log_path, &combined);
+        if let Err(err) = write_solver_log(log_path, &combined) {
+            eprintln!(
+                "Warning: failed writing --solver-log to '{}': {err}",
+                log_path.display()
+            );
+        }
     }
 
     if vcs.is_empty() {
@@ -136,7 +141,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                                     &vc.flag_names,
                                     opts.extract_counterexample,
                                 );
-                                if eval.status == Z3Status::Unsat {
+                                if eval.status == Z3Status::Unsat && eval.error_detail.is_none() {
                                     cache.store_unsat(&cache_key, eval.resource_count);
                                 }
                                 VcSolveResult {
@@ -200,7 +205,7 @@ fn choose_worker_count(opts: &DafnyOptions, total_vcs: usize) -> usize {
         if let Some(pct_s) = spec.strip_suffix('%')
             && let Ok(pct) = pct_s.parse::<usize>()
         {
-            return (default_cpus * pct / 100).max(1);
+            return (default_cpus.saturating_mul(pct) / 100).max(1);
         }
         spec.parse::<usize>().unwrap_or(default_cpus).max(1)
     });

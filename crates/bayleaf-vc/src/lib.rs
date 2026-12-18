@@ -26,6 +26,40 @@ pub struct VerificationCondition {
     pub flag_names: Vec<String>,
 }
 
+fn lower_proc_to_vcs(
+    boogie: &BoogieProgram,
+    proc_decl: &BoogieProc,
+    opts: &DafnyOptions,
+    split_every_assert: bool,
+    out: &mut Vec<VerificationCondition>,
+) {
+    let cfg = build_cfg(&proc_decl.body);
+    let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
+    let plans = generate_vc_plans(&dsa, split_every_assert);
+    for (idx, mut plan) in plans.into_iter().enumerate() {
+        plan.resource_limit = proc_decl.resource_limit;
+        plan.time_limit = proc_decl.time_limit;
+        let pruned = prune_decls(&boogie.decls, &plan);
+        let smt2 = emit_smt2(&plan, &pruned, opts);
+        let vc_name = if idx == 0 {
+            proc_decl.name.clone()
+        } else {
+            format!("{}#split{idx}", proc_decl.name)
+        };
+        let (assertions, flag_names): (Vec<_>, Vec<_>) = plan.assertions.into_iter().unzip();
+        out.push(VerificationCondition {
+            name: vc_name,
+            verbose_name: proc_decl.verbose_name.clone(),
+            member_name: proc_decl.member_name.clone(),
+            kind: proc_decl.kind,
+            span: proc_decl.span,
+            smt2,
+            assertions,
+            flag_names,
+        });
+    }
+}
+
 /// Generate SMT-LIB2 verification conditions from a [`BoogieProgram`].
 #[must_use]
 pub fn generate_vcs(
@@ -43,31 +77,21 @@ pub fn generate_vcs(
         if !should_verify_proc(proc_decl, opts, sources) {
             continue;
         }
-        let cfg = build_cfg(&proc_decl.body);
-        let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-        let plans = generate_vc_plans(&dsa, split_every_assert);
-        for (idx, mut plan) in plans.into_iter().enumerate() {
-            plan.resource_limit = proc_decl.resource_limit;
-            plan.time_limit = proc_decl.time_limit;
-            let pruned = prune_decls(&boogie.decls, &plan);
-            let smt2 = emit_smt2(&plan, &pruned, opts);
-            let vc_name = if idx == 0 {
-                proc_decl.name.clone()
-            } else {
-                format!("{}#split{idx}", proc_decl.name)
-            };
-            let (assertions, flag_names): (Vec<_>, Vec<_>) = plan.assertions.into_iter().unzip();
-            out.push(VerificationCondition {
-                name: vc_name,
-                verbose_name: proc_decl.verbose_name.clone(),
-                member_name: proc_decl.member_name.clone(),
-                kind: proc_decl.kind,
-                span: proc_decl.span,
-                smt2,
-                assertions,
-                flag_names,
-            });
-        }
+        lower_proc_to_vcs(boogie, proc_decl, opts, split_every_assert, &mut out);
+    }
+    out
+}
+
+/// Generate isolated per-assertion SMT-LIB2 verification conditions for a single Boogie procedure.
+#[must_use]
+pub fn generate_isolated_vcs_for_proc(
+    program: &BoogieProgram,
+    proc_name: &str,
+    opts: &DafnyOptions,
+) -> Vec<VerificationCondition> {
+    let mut out = Vec::new();
+    if let Some(proc_decl) = program.procs.iter().find(|p| p.name == proc_name) {
+        lower_proc_to_vcs(program, proc_decl, opts, true, &mut out);
     }
     out
 }
@@ -84,50 +108,66 @@ fn should_verify_proc(proc_decl: &BoogieProc, opts: &DafnyOptions, sources: &Sou
                 .or_else(|| b.strip_prefix("-proc:"))
         })
         .collect();
-    let matches_symbol = |pats: &[String]| {
-        pats.iter()
-            .any(|pat| proc_decl.member_name.contains(pat) || proc_decl.name.contains(pat))
-    };
-    if (!opts.filter_symbol.is_empty() && !matches_symbol(&opts.filter_symbol))
-        || (!boogie_procs.is_empty()
-            && !boogie_procs
-                .iter()
-                .any(|pat| proc_decl.member_name.contains(pat) || proc_decl.name.contains(pat)))
+    let matches_symbol =
+        |pat: &str| proc_decl.member_name.contains(pat) || proc_decl.name.contains(pat);
+    if (!opts.filter_symbol.is_empty() && !opts.filter_symbol.iter().any(|p| matches_symbol(p)))
+        || (!boogie_procs.is_empty() && !boogie_procs.iter().any(|p| matches_symbol(p)))
     {
         return false;
     }
-    if !opts.filter_position.is_empty()
-        && let Some(file) = sources.get(proc_decl.span.file)
-    {
+    if !opts.filter_position.is_empty() {
+        let Some(file) = sources.get(proc_decl.span.file) else {
+            return false;
+        };
         let start_lc = file.line_col(proc_decl.span.start);
-        let matches_pos = opts.filter_position.iter().any(|fp| {
-            if let Ok(line) = fp.parse::<u32>() {
-                return start_lc.line == line;
-            }
-            if let Some((fpart, loc_part)) = fp.rsplit_once(':') {
-                let path_str = file.path.to_string_lossy();
-                let file_ok = path_str.ends_with(fpart) || file.basename() == fpart;
-                if !file_ok {
-                    return false;
-                }
-                if let Some((s_str, e_str)) = loc_part.split_once('-')
-                    && let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>())
-                {
-                    return start_lc.line >= s && start_lc.line <= e;
-                }
-                let line_str = loc_part.split(':').next().unwrap_or("");
-                if let Ok(line) = line_str.parse::<u32>() {
-                    return start_lc.line == line;
-                }
-                return file_ok;
-            }
-            file.path.to_string_lossy().ends_with(fp.as_str())
-        });
+        let end_lc = file.line_col(proc_decl.span.end.max(proc_decl.span.start));
+        let matches_pos = opts
+            .filter_position
+            .iter()
+            .any(|fp| matches_filter_position(fp, file, start_lc.line, end_lc.line));
         if !matches_pos {
             return false;
         }
     }
     true
+}
+
+fn matches_filter_position(
+    fp: &str,
+    file: &bayleaf_core::SourceFile,
+    start_line: u32,
+    end_line: u32,
+) -> bool {
+    if let Ok(line) = fp.parse::<u32>() {
+        return start_line <= line && line <= end_line;
+    }
+    let path_matches = |fpart: &str| {
+        let path_str = file.path.to_string_lossy();
+        let norm_fp = fpart.replace('\\', "/");
+        let norm_path = path_str.replace('\\', "/");
+        norm_path == norm_fp
+            || norm_path.ends_with(&format!("/{norm_fp}"))
+            || file.basename() == fpart
+    };
+    // Strip optional trailing `:col` if preceded by `:line`, then parse `:line` or `:start-end`.
+    if let Some((left, right)) = fp.rsplit_once(':') {
+        if let Ok(col_or_line) = right.parse::<u32>() {
+            if let Some((file_part, line_part)) = left.rsplit_once(':')
+                && let Ok(line) = line_part.parse::<u32>()
+            {
+                let _ = col_or_line;
+                return path_matches(file_part) && start_line <= line && line <= end_line;
+            }
+            return path_matches(left) && start_line <= col_or_line && col_or_line <= end_line;
+        }
+        if let Some((s_str, e_str)) = right.split_once('-')
+            && let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>())
+        {
+            return path_matches(left) && start_line <= e && s <= end_line;
+        }
+        return false;
+    }
+    path_matches(fp)
 }
 
 #[cfg(test)]

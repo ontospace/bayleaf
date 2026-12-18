@@ -2,9 +2,6 @@ pub mod cache;
 pub mod pool;
 pub mod z3;
 
-use bayleaf_core::DafnyOptions;
-use bayleaf_vc::VerificationCondition;
-
 pub use pool::{SolveReport, solve_vcs_detailed};
 pub use z3::Z3Status;
 
@@ -13,7 +10,6 @@ pub enum SolverVerdict {
     Unsat,
     Sat,
     Unknown,
-    Unimplemented,
 }
 
 #[derive(Debug, Clone)]
@@ -27,16 +23,10 @@ pub struct VcSolveResult {
     pub counterexample: Option<String>,
 }
 
-/// Solve generated verification conditions via Z3.
-#[must_use]
-pub fn solve_vcs(vcs: &[VerificationCondition], opts: &DafnyOptions) -> SolverVerdict {
-    solve_vcs_detailed(vcs, opts).verdict
-}
-
 #[cfg(test)]
 mod tests {
-    use bayleaf_core::Span;
-    use bayleaf_vc::AssertMeta;
+    use bayleaf_core::{DafnyOptions, Span};
+    use bayleaf_vc::{AssertMeta, VerificationCondition};
 
     use super::*;
 

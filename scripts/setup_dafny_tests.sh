@@ -6,6 +6,11 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="$(tr -d '[:space:]' < "$repo_root/.dafny-version")"
+if [ -z "$version" ]; then
+    echo "Error: .dafny-version is empty." >&2
+    exit 1
+fi
+
 target_dir="$repo_root/.dafny-tests"
 lit_subpath="Source/IntegrationTests/TestFiles/LitTests/LitTest"
 
@@ -15,11 +20,19 @@ if [ -d "$target_dir/.git" ]; then
         echo "Upstream Dafny tests already checked out at $version ($target_dir/$lit_subpath)."
         exit 0
     fi
-    rm -rf "$target_dir"
 fi
+
+staging_dir="$(mktemp -d "${repo_root}/.dafny-tests.staging.XXXXXX")"
+cleanup() {
+    rm -rf "$staging_dir"
+}
+trap cleanup EXIT
 
 echo "Cloning dafny-lang/dafny@$version ($lit_subpath) into $target_dir..."
 git clone --depth 1 --branch "$version" --filter=blob:none --sparse \
-    https://github.com/dafny-lang/dafny.git "$target_dir"
-git -C "$target_dir" sparse-checkout set "$lit_subpath"
+    https://github.com/dafny-lang/dafny.git "$staging_dir/repo"
+git -C "$staging_dir/repo" sparse-checkout set "$lit_subpath"
+
+rm -rf "$target_dir"
+mv "$staging_dir/repo" "$target_dir"
 echo "Upstream Dafny LitTest suite ready at $target_dir/$lit_subpath."

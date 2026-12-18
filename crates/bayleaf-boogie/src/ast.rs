@@ -9,7 +9,6 @@ pub enum BoogieSort {
     Real,
     BitVec(u32),
     Box,
-    Ty,
     LayerType,
     Seq,
     Set,
@@ -82,7 +81,7 @@ pub enum BoogieExpr {
     Ite(Box<Self>, Box<Self>, Box<Self>),
     Select(Box<Self>, Box<Self>),
     Store(Box<Self>, Box<Self>, Box<Self>),
-    ConstArray(BoogieSort, Box<Self>),
+    ConstArray(BoogieSort, BoogieSort, Box<Self>),
     Let(Vec<(String, Self)>, Box<Self>),
     Quant {
         is_forall: bool,
@@ -214,6 +213,7 @@ pub enum BoogieCmd {
     Return,
     Break(Option<String>),
     Continue(Option<String>),
+    ContinueTarget,
     Label(String, Box<Self>),
 }
 
@@ -258,6 +258,7 @@ pub struct BoogieProc {
 #[derive(Debug, Default, Clone)]
 pub struct BoogieProgram {
     pub prelude_text: String,
+    pub core_decl_count: usize,
     pub decls: Vec<BoogieDecl>,
     pub procs: Vec<BoogieProc>,
 }

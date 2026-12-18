@@ -4,13 +4,6 @@ use bayleaf_syntax::{BinOp, CompKind, ForDir, FunctionKind, MethodKind, QuantKin
 use crate::types::{DefId, LocalId, Ty};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedAttribute {
-    pub name: String,
-    pub args: Vec<TypedExpr>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeParamHir {
     pub id: u32,
     pub name: String,
@@ -566,6 +559,15 @@ pub enum TypedAssignLhs {
     },
 }
 
+impl TypedAssignLhs {
+    #[must_use]
+    pub const fn ty(&self) -> &Ty {
+        match self {
+            Self::Local(_, _, ty, _) | Self::Field { ty, .. } | Self::Index { ty, .. } => ty,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedAssignRhs {
     Expr(TypedExpr),
@@ -720,5 +722,5 @@ pub struct ResolvedProgram {
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
     pub included_files: std::collections::HashSet<FileId>,
-    pub warnings: Vec<String>,
+    pub next_local_id: u32,
 }

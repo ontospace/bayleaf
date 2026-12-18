@@ -4,7 +4,7 @@ pub mod expr;
 pub mod lambda_canon;
 pub mod stmt;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::{
@@ -19,13 +19,14 @@ use crate::ast::{
 use crate::prelude::{build_core_theory, preprocess_prelude};
 
 pub type LambdaCaptureKey = lambda_canon::LambdaCanonKey;
-pub type SeqGenCaptureKey = (Span, Vec<LocalId>);
+pub type SeqGenCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct LowerCtx<'a> {
     pub prog: &'a RewrittenProgram,
     pub opts: &'a DafnyOptions,
     pub decls: Vec<BoogieDecl>,
+    pub core_decl_count: usize,
     pub procs: Vec<BoogieProc>,
     pub datatypes_by_id: HashMap<DefId, &'a DatatypeHir>,
     pub subsets_by_id: HashMap<DefId, &'a SubsetTypeHir>,
@@ -40,10 +41,13 @@ pub struct LowerCtx<'a> {
     pub old_heap: BoogieExpr,
     pub cur_this: Option<BoogieExpr>,
     pub cur_this_sort: Option<BoogieSort>,
-    pub extra_fields: HashSet<String>,
+    pub extra_fields: BTreeSet<String>,
     pub label_heaps: HashMap<String, String>,
-    pub tuple_arities: HashSet<usize>,
-    pub bv_widths: HashSet<u32>,
+    pub tuple_arities: BTreeSet<usize>,
+    pub bv_widths: BTreeSet<u32>,
+    pub apply_arities: BTreeSet<usize>,
+    pub requires_arities: BTreeSet<usize>,
+    pub reads_arities: BTreeSet<usize>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
@@ -145,10 +149,14 @@ impl<'a> LowerCtx<'a> {
             )
         });
 
+        let decls = build_core_theory(opts.unicode_char);
+        let core_decl_count = decls.len();
+
         Self {
             prog,
             opts,
-            decls: build_core_theory(opts.unicode_char),
+            decls,
+            core_decl_count,
             procs: Vec::new(),
             datatypes_by_id,
             subsets_by_id,
@@ -163,10 +171,13 @@ impl<'a> LowerCtx<'a> {
             old_heap: BoogieExpr::var("$Heap_old"),
             cur_this: None,
             cur_this_sort: None,
-            extra_fields: HashSet::new(),
+            extra_fields: BTreeSet::new(),
             label_heaps: HashMap::new(),
-            tuple_arities: HashSet::new(),
-            bv_widths: HashSet::new(),
+            tuple_arities: BTreeSet::new(),
+            bv_widths: BTreeSet::new(),
+            apply_arities: (0..=6).collect(),
+            requires_arities: BTreeSet::new(),
+            reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
             lambda_handles: HashMap::new(),
             fn_handles: HashMap::new(),
@@ -232,20 +243,48 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn find_declaring_trait_field(
+    #[must_use]
+    pub fn type_extends(&self, owner: DefId) -> Option<&[Ty]> {
+        self.classes_by_id
+            .get(&owner)
+            .map(|c| c.extends.as_slice())
+            .or_else(|| {
+                self.datatypes_by_id
+                    .get(&owner)
+                    .map(|d| d.extends.as_slice())
+            })
+            .or_else(|| self.traits_by_id.get(&owner).map(|t| t.extends.as_slice()))
+    }
+
+    #[must_use]
+    pub fn collect_trait_ancestors(&self, extends: &[Ty]) -> Vec<DefId> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        self.visit_trait_ancestors(extends, &mut seen, &mut out);
+        out
+    }
+
+    fn visit_trait_ancestors(
         &self,
         extends: &[Ty],
-        field: &str,
-        visited: &mut HashSet<DefId>,
-    ) -> Option<String> {
-        for ext in extends {
-            if let Ty::Trait { id, .. } = ext.unwrap_newtype_and_subset_base()
-                && visited.insert(*id)
-                && let Some(t) = self.traits_by_id.get(id)
+        seen: &mut HashSet<DefId>,
+        out: &mut Vec<DefId>,
+    ) {
+        for ty in extends {
+            if let Ty::Trait { id, .. } = ty.unwrap_newtype_and_subset_base()
+                && seen.insert(*id)
             {
-                if let Some(anc) = self.find_declaring_trait_field(&t.extends, field, visited) {
-                    return Some(anc);
+                out.push(*id);
+                if let Some(tr) = self.traits_by_id.get(id) {
+                    self.visit_trait_ancestors(&tr.extends, seen, out);
                 }
+            }
+        }
+    }
+
+    fn find_declaring_trait_field(&self, extends: &[Ty], field: &str) -> Option<String> {
+        for tid in self.collect_trait_ancestors(extends).into_iter().rev() {
+            if let Some(t) = self.traits_by_id.get(&tid) {
                 let has_field = t.fields.iter().any(|f| f.name == field)
                     || t.consts.iter().any(|cid| {
                         self.prog
@@ -296,14 +335,14 @@ impl<'a> LowerCtx<'a> {
         };
         if let Some(c) = self.classes_by_id.get(&oid) {
             let owner_bname = self
-                .find_declaring_trait_field(&c.extends, field, &mut HashSet::new())
+                .find_declaring_trait_field(&c.extends, field)
                 .or_else(|| self.find_declaring_refined_class_field(oid, field))
                 .unwrap_or_else(|| c.boogie_name.clone());
             return format!("{owner_bname}.{field}");
         }
         if let Some(t) = self.traits_by_id.get(&oid) {
             let owner_bname = self
-                .find_declaring_trait_field(&t.extends, field, &mut HashSet::new())
+                .find_declaring_trait_field(&t.extends, field)
                 .unwrap_or_else(|| t.boogie_name.clone());
             return format!("{owner_bname}.{field}");
         }
@@ -419,23 +458,24 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn trait_is_ref_trait(&self, id: DefId) -> bool {
-        let mut visited = HashSet::new();
-        let mut stack = vec![id];
-        while let Some(cur) = stack.pop() {
-            if !visited.insert(cur) {
-                continue;
-            }
-            if let Some(tr) = self.traits_by_id.get(&cur) {
-                for ext in &tr.extends {
-                    match ext.unwrap_newtype_and_subset_base() {
-                        Ty::Object { .. } => return true,
-                        Ty::Trait { id: pid, .. } => stack.push(*pid),
-                        _ => {}
-                    }
-                }
-            }
+        let Some(tr) = self.traits_by_id.get(&id) else {
+            return false;
+        };
+        let has_obj = |extends: &[Ty]| {
+            extends
+                .iter()
+                .any(|e| matches!(e.unwrap_newtype_and_subset_base(), Ty::Object { .. }))
+        };
+        if has_obj(&tr.extends) {
+            return true;
         }
-        false
+        self.collect_trait_ancestors(&tr.extends)
+            .into_iter()
+            .any(|aid| {
+                self.traits_by_id
+                    .get(&aid)
+                    .is_some_and(|a| has_obj(&a.extends))
+            })
     }
 
     #[must_use]
@@ -548,6 +588,7 @@ impl<'a> LowerCtx<'a> {
             Ty::Set(_) | Ty::ISet(_) => BoogieSort::Set,
             Ty::MultiSet(_) => BoogieSort::MultiSet,
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieSort::Map,
+            Ty::Tuple(es) if es.len() == 1 => self.sort_of_ty(&es[0]),
             Ty::Datatype { .. } | Ty::Tuple(_) => BoogieSort::Datatype,
             Ty::Arrow { .. } => BoogieSort::Handle,
             Ty::Opaque { name, .. } => BoogieSort::Named(format!("Opaque.{name}")),
@@ -650,9 +691,9 @@ impl<'a> LowerCtx<'a> {
     pub fn eq_expr(&self, left: BoogieExpr, right: BoogieExpr, ty: &Ty) -> BoogieExpr {
         match ty.unwrap_subset_base() {
             Ty::Seq(_) => BoogieExpr::app("Seq#Equal", vec![left, right]),
-            Ty::Set(_) => BoogieExpr::app("Set#Equal", vec![left, right]),
+            Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Equal", vec![left, right]),
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Equal", vec![left, right]),
-            Ty::Map(_, _) => BoogieExpr::app("Map#Equal", vec![left, right]),
+            Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app("Map#Equal", vec![left, right]),
             Ty::Datatype { id, .. }
                 if self
                     .datatypes_by_id
@@ -839,7 +880,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 acc
             }),
-            Ty::Tuple(elems) if elems.len() >= 2 => {
+            Ty::Tuple(elems) if elems.is_empty() || elems.len() >= 2 => {
                 let mut acc =
                     BoogieExpr::app(format!("$Is_Tuple{}", elems.len()), vec![expr.clone()]);
                 if depth < 4 {
@@ -1057,7 +1098,7 @@ impl<'a> LowerCtx<'a> {
             Ty::Datatype { id, args, .. } => {
                 self.alloc_datatype_constraint(expr, *id, args, heap, depth)
             }
-            Ty::Tuple(elems) if elems.len() >= 2 => {
+            Ty::Tuple(elems) if elems.is_empty() || elems.len() >= 2 => {
                 let mut acc: Option<BoogieExpr> = None;
                 for (i, e_ty) in elems.iter().enumerate() {
                     let proj = BoogieExpr::app(
@@ -1195,7 +1236,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub fn ensure_tuple_arity(&mut self, arity: usize) {
-        if arity >= 2 {
+        if arity == 0 || arity >= 2 {
             self.tuple_arities.insert(arity);
         }
     }
@@ -1319,9 +1360,14 @@ impl<'a> LowerCtx<'a> {
 pub fn translate_to_boogie(program: &RewrittenProgram, opts: &DafnyOptions) -> BoogieProgram {
     let mut ctx = LowerCtx::new(program, opts);
     decls::lower_all_declarations(&mut ctx);
-    let prelude_text = preprocess_prelude(opts.unicode_char, opts.prelude.as_deref());
+    let prelude_text = if opts.bprint.is_some() {
+        preprocess_prelude(opts.unicode_char, opts.prelude.as_deref())
+    } else {
+        String::new()
+    };
     BoogieProgram {
         prelude_text,
+        core_decl_count: ctx.core_decl_count,
         decls: ctx.decls,
         procs: ctx.procs,
     }

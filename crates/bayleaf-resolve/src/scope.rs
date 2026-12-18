@@ -106,7 +106,6 @@ pub struct LocalBinding {
 
 #[derive(Debug, Clone)]
 pub struct DeferredMemberCheck {
-    pub mod_idx: usize,
     pub rec_ty: Ty,
     pub member: String,
     pub result_ty: Ty,
@@ -138,7 +137,6 @@ pub struct ResolverCtx {
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
     pub export_const_tys: HashMap<(usize, DefId), Ty>,
-    pub export_ctor_tys: HashMap<(usize, DefId, usize), Vec<Ty>>,
     pub synonym_tps: HashMap<DefId, Vec<crate::hir::TypeParamHir>>,
     pub synonym_ast: HashMap<DefId, SynonymAstEntry>,
     pub datatype_owner_mod: HashMap<DefId, usize>,
@@ -149,6 +147,15 @@ pub struct ResolverCtx {
     pub assume_such_that_spans: HashSet<Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
     pub refined_method_info: HashMap<DefId, RefinedMethodInfo>,
+    datatype_idx: HashMap<DefId, usize>,
+    class_idx: HashMap<DefId, usize>,
+    trait_idx: HashMap<DefId, usize>,
+    newtype_idx: HashMap<DefId, usize>,
+    subset_idx: HashMap<DefId, usize>,
+    opaque_idx: HashMap<DefId, usize>,
+    const_idx: HashMap<DefId, usize>,
+    function_idx: HashMap<DefId, usize>,
+    method_idx: HashMap<DefId, usize>,
     next_def_id: u32,
     next_local_id: u32,
     next_type_param_id: u32,
@@ -178,7 +185,6 @@ impl ResolverCtx {
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),
             export_const_tys: HashMap::new(),
-            export_ctor_tys: HashMap::new(),
             synonym_tps: HashMap::new(),
             synonym_ast: HashMap::new(),
             datatype_owner_mod: HashMap::new(),
@@ -189,10 +195,78 @@ impl ResolverCtx {
             assume_such_that_spans: HashSet::new(),
             bind_or_return_info: HashMap::new(),
             refined_method_info: HashMap::new(),
+            datatype_idx: HashMap::new(),
+            class_idx: HashMap::new(),
+            trait_idx: HashMap::new(),
+            newtype_idx: HashMap::new(),
+            subset_idx: HashMap::new(),
+            opaque_idx: HashMap::new(),
+            const_idx: HashMap::new(),
+            function_idx: HashMap::new(),
+            method_idx: HashMap::new(),
             next_def_id: 0,
             next_local_id: 0,
             next_type_param_id: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn next_local_id(&self) -> u32 {
+        self.next_local_id
+    }
+
+    pub fn push_datatype(&mut self, item: DatatypeHir) {
+        let idx = self.program.datatypes.len();
+        self.datatype_idx.insert(item.id, idx);
+        self.program.datatypes.push(item);
+    }
+
+    pub fn push_class(&mut self, item: ClassHir) {
+        let idx = self.program.classes.len();
+        self.class_idx.insert(item.id, idx);
+        self.program.classes.push(item);
+    }
+
+    pub fn push_trait(&mut self, item: TraitHir) {
+        let idx = self.program.traits.len();
+        self.trait_idx.insert(item.id, idx);
+        self.program.traits.push(item);
+    }
+
+    pub fn push_newtype(&mut self, item: NewtypeHir) {
+        let idx = self.program.newtypes.len();
+        self.newtype_idx.insert(item.id, idx);
+        self.program.newtypes.push(item);
+    }
+
+    pub fn push_subset(&mut self, item: SubsetTypeHir) {
+        let idx = self.program.subsets.len();
+        self.subset_idx.insert(item.id, idx);
+        self.program.subsets.push(item);
+    }
+
+    pub fn push_opaque(&mut self, item: OpaqueTypeHir) {
+        let idx = self.program.opaques.len();
+        self.opaque_idx.insert(item.id, idx);
+        self.program.opaques.push(item);
+    }
+
+    pub fn push_const(&mut self, item: ConstHir) {
+        let idx = self.program.consts.len();
+        self.const_idx.insert(item.id, idx);
+        self.program.consts.push(item);
+    }
+
+    pub fn push_function(&mut self, item: FunctionHir) {
+        let idx = self.program.functions.len();
+        self.function_idx.insert(item.id, idx);
+        self.program.functions.push(item);
+    }
+
+    pub fn push_method(&mut self, item: MethodHir) {
+        let idx = self.program.methods.len();
+        self.method_idx.insert(item.id, idx);
+        self.program.methods.push(item);
     }
 
     pub fn alloc_def(&mut self) -> DefId {
@@ -233,9 +307,7 @@ impl ResolverCtx {
                 ..ModuleScope::default()
             });
             self.modules[cur].submodules.insert(seg.clone(), new_idx);
-            self.modules[cur]
-                .values
-                .insert(seg.clone(), ValueDef::Module(new_idx));
+            self.modules[cur].insert_value(seg.clone(), ValueDef::Module(new_idx));
             cur = new_idx;
         }
         cur
@@ -455,7 +527,7 @@ impl ResolverCtx {
                         TypeDef::Newtype { id, .. } => (3, id.0),
                         TypeDef::Class { id, .. } => (4, id.0),
                         TypeDef::Trait { id, .. } => (5, id.0),
-                        TypeDef::Synonym { .. } => (6, u32::try_from(opened).unwrap_or(0)),
+                        TypeDef::Synonym { id, .. } => (6, id.0),
                     };
                     if !ids.contains(&key) {
                         ids.push(key);
@@ -546,54 +618,91 @@ impl ResolverCtx {
 
     #[must_use]
     pub fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
-        self.program.datatypes.iter().find(|d| d.id == id)
+        self.datatype_idx
+            .get(&id)
+            .and_then(|&i| self.program.datatypes.get(i))
+            .or_else(|| self.program.datatypes.iter().find(|d| d.id == id))
     }
 
     #[must_use]
     pub fn class_decl(&self, id: DefId) -> Option<&ClassHir> {
-        self.program.classes.iter().find(|c| c.id == id)
+        self.class_idx
+            .get(&id)
+            .and_then(|&i| self.program.classes.get(i))
+            .or_else(|| self.program.classes.iter().find(|c| c.id == id))
     }
 
     #[must_use]
     pub fn trait_decl(&self, id: DefId) -> Option<&TraitHir> {
-        self.program.traits.iter().find(|t| t.id == id)
+        self.trait_idx
+            .get(&id)
+            .and_then(|&i| self.program.traits.get(i))
+            .or_else(|| self.program.traits.iter().find(|t| t.id == id))
     }
 
     #[must_use]
     pub fn newtype(&self, id: DefId) -> Option<&NewtypeHir> {
-        self.program.newtypes.iter().find(|n| n.id == id)
+        self.newtype_idx
+            .get(&id)
+            .and_then(|&i| self.program.newtypes.get(i))
+            .or_else(|| self.program.newtypes.iter().find(|n| n.id == id))
     }
 
     #[must_use]
     pub fn subset(&self, id: DefId) -> Option<&SubsetTypeHir> {
-        self.program.subsets.iter().find(|s| s.id == id)
+        self.subset_idx
+            .get(&id)
+            .and_then(|&i| self.program.subsets.get(i))
+            .or_else(|| self.program.subsets.iter().find(|s| s.id == id))
     }
 
     #[must_use]
     pub fn opaque(&self, id: DefId) -> Option<&OpaqueTypeHir> {
-        self.program.opaques.iter().find(|o| o.id == id)
+        self.opaque_idx
+            .get(&id)
+            .and_then(|&i| self.program.opaques.get(i))
+            .or_else(|| self.program.opaques.iter().find(|o| o.id == id))
     }
 
     #[must_use]
     pub fn const_decl(&self, id: DefId) -> Option<&ConstHir> {
-        self.program.consts.iter().find(|c| c.id == id)
+        self.const_idx
+            .get(&id)
+            .and_then(|&i| self.program.consts.get(i))
+            .or_else(|| self.program.consts.iter().find(|c| c.id == id))
     }
 
     #[must_use]
     pub fn function(&self, id: DefId) -> Option<&FunctionHir> {
-        self.program.functions.iter().find(|f| f.id == id)
+        self.function_idx
+            .get(&id)
+            .and_then(|&i| self.program.functions.get(i))
+            .or_else(|| self.program.functions.iter().find(|f| f.id == id))
     }
 
     #[must_use]
     pub fn method(&self, id: DefId) -> Option<&MethodHir> {
-        self.program.methods.iter().find(|m| m.id == id)
+        self.method_idx
+            .get(&id)
+            .and_then(|&i| self.program.methods.get(i))
+            .or_else(|| self.program.methods.iter().find(|m| m.id == id))
     }
 
     pub fn function_mut(&mut self, id: DefId) -> Option<&mut FunctionHir> {
+        if let Some(&i) = self.function_idx.get(&id)
+            && self.program.functions.get(i).is_some_and(|f| f.id == id)
+        {
+            return self.program.functions.get_mut(i);
+        }
         self.program.functions.iter_mut().find(|f| f.id == id)
     }
 
     pub fn method_mut(&mut self, id: DefId) -> Option<&mut MethodHir> {
+        if let Some(&i) = self.method_idx.get(&id)
+            && self.program.methods.get(i).is_some_and(|m| m.id == id)
+        {
+            return self.program.methods.get_mut(i);
+        }
         self.program.methods.iter_mut().find(|m| m.id == id)
     }
 }

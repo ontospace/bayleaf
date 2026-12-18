@@ -44,6 +44,9 @@ const CORE_SORTS: [&str; 11] = [
 pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str(BASE_Z3_OPTIONS);
+    if opts.disable_nonlinear_arithmetic {
+        out.push_str("(set-option :smt.arith.nl false)\n");
+    }
 
     if let Some(secs) = plan.time_limit.or(opts.verification_time_limit) {
         let ms = secs.saturating_mul(1000);
@@ -86,12 +89,24 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
         }
     }
     for raw_sopt in &opts.solver_options {
-        let sopt = raw_sopt.strip_prefix("O:").unwrap_or(raw_sopt);
+        let trimmed = raw_sopt.trim().trim_matches(|c| c == '"' || c == '\'');
+        let sopt = trimmed.strip_prefix("O:").unwrap_or(trimmed);
+        if sopt.is_empty()
+            || sopt.starts_with("PROVER_PATH=")
+            || sopt.contains('%')
+            || sopt.contains('\'')
+            || sopt.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
         if let Some((k, v)) = sopt.split_once('=') {
             let _ = writeln!(out, "(set-option :{k} {v})");
         } else {
             let _ = writeln!(out, "(set-option :{sopt} true)");
         }
+    }
+    if plan_uses_int_to_bv(plan) {
+        out.push_str("(set-option :smt.arith.solver 2)\n");
     }
     out.push('\n');
 
@@ -238,15 +253,28 @@ pub fn smt_sym(raw: &str) -> String {
     if bare_ok {
         raw.to_owned()
     } else {
-        let clean = raw.replace('|', "_");
-        format!("|{clean}|")
+        let mut clean = String::with_capacity(raw.len() + 4);
+        clean.push('|');
+        for ch in raw.chars() {
+            match ch {
+                '$' => clean.push_str("$$"),
+                '|' => clean.push_str("$7c"),
+                '\\' => clean.push_str("$5c"),
+                _ => clean.push(ch),
+            }
+        }
+        clean.push('|');
+        clean
     }
 }
 
 fn is_smt2_reserved(s: &str) -> bool {
     matches!(
         s,
-        "true"
+        "_" | "!"
+            | "par"
+            | "match"
+            | "true"
             | "false"
             | "not"
             | "and"
@@ -265,12 +293,34 @@ fn is_smt2_reserved(s: &str) -> bool {
             | "Int"
             | "Real"
             | "Array"
+            | "BitVec"
             | "to_real"
             | "to_int"
             | "is_int"
             | "select"
             | "store"
             | "const"
+            | "bvadd"
+            | "bvsub"
+            | "bvmul"
+            | "bvudiv"
+            | "bvurem"
+            | "bvand"
+            | "bvor"
+            | "bvxor"
+            | "bvshl"
+            | "bvlshr"
+            | "bvult"
+            | "bvule"
+            | "bvugt"
+            | "bvuge"
+            | "bvnot"
+            | "bvneg"
+            | "bv2nat"
+            | "int2bv"
+            | "extract"
+            | "zero_extend"
+            | "sign_extend"
             | "assert"
             | "check-sat"
             | "declare-fun"
@@ -279,6 +329,19 @@ fn is_smt2_reserved(s: &str) -> bool {
             | "define-fun"
             | "set-option"
             | "set-info"
+            | "set-logic"
+            | "push"
+            | "pop"
+            | "reset"
+            | "exit"
+            | "echo"
+            | "get-value"
+            | "get-model"
+            | "get-info"
+            | "get-assignment"
+            | "get-assertions"
+            | "get-proof"
+            | "get-unsat-core"
     )
 }
 
@@ -290,7 +353,6 @@ fn smt_sort(sort: &BoogieSort) -> String {
         BoogieSort::Real => "Real".to_owned(),
         BoogieSort::BitVec(w) => format!("(_ BitVec {w})"),
         BoogieSort::Box => "DafnyBox".to_owned(),
-        BoogieSort::Ty => "DafnyTy".to_owned(),
         BoogieSort::LayerType => "DafnyLayer".to_owned(),
         BoogieSort::Seq => "DafnySeq".to_owned(),
         BoogieSort::Set => "(Array DafnyBox Bool)".to_owned(),
@@ -388,16 +450,11 @@ fn smt_expr(expr: &BoogieExpr) -> String {
                 smt_expr(val)
             )
         }
-        BoogieExpr::ConstArray(idx_sort, val) => {
-            let val_sort = match val.as_ref() {
-                BoogieExpr::BoolLit(_) => "Bool",
-                BoogieExpr::IntLit(_) => "Int",
-                BoogieExpr::RealLit(_) => "Real",
-                _ => "DafnyBox",
-            };
+        BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
             format!(
-                "((as const (Array {} {val_sort})) {})",
+                "((as const (Array {} {})) {})",
                 smt_sort(idx_sort),
+                smt_sort(val_sort),
                 smt_expr(val)
             )
         }
@@ -470,12 +527,13 @@ fn is_valid_smt_pattern(expr: &BoogieExpr) -> bool {
 
 fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
     match expr {
-        BoogieExpr::Quant { .. } | BoogieExpr::Let(_, _) => true,
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
+        BoogieExpr::Quant { .. } | BoogieExpr::Let(_, _) | BoogieExpr::Ite(_, _, _) => true,
+        BoogieExpr::Unary(op, e) => matches!(op, BUnOp::Not) || has_forbidden_pattern_node(e),
+        BoogieExpr::BvZeroExtend(_, e)
         | BoogieExpr::BvExtract(_, _, e)
         | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e) => has_forbidden_pattern_node(e),
+        | BoogieExpr::IntToBv(_, e)
+        | BoogieExpr::ConstArray(_, _, e) => has_forbidden_pattern_node(e),
         BoogieExpr::Binary(op, l, r) => {
             matches!(
                 op,
@@ -485,11 +543,65 @@ fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
                     | BBinOp::Equiv
                     | BBinOp::Eq
                     | BBinOp::Neq
+                    | BBinOp::Lt
+                    | BBinOp::Le
+                    | BBinOp::Gt
+                    | BBinOp::Ge
+                    | BBinOp::BvULt
+                    | BBinOp::BvULe
+                    | BBinOp::BvUGt
+                    | BBinOp::BvUGe
             ) || has_forbidden_pattern_node(l)
                 || has_forbidden_pattern_node(r)
         }
         BoogieExpr::App(_, args) => args.iter().any(has_forbidden_pattern_node),
         BoogieExpr::Select(a, i) => has_forbidden_pattern_node(a) || has_forbidden_pattern_node(i),
-        _ => false,
+        BoogieExpr::Store(a, i, v) => {
+            has_forbidden_pattern_node(a)
+                || has_forbidden_pattern_node(i)
+                || has_forbidden_pattern_node(v)
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _)
+        | BoogieExpr::Var(_) => false,
+    }
+}
+
+fn plan_uses_int_to_bv(plan: &VcPlan) -> bool {
+    expr_uses_int_to_bv(&plan.goal_formula)
+        || plan
+            .bool_defs
+            .iter()
+            .any(|(_, def)| expr_uses_int_to_bv(def))
+}
+
+fn expr_uses_int_to_bv(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::IntToBv(_, _) => true,
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::ConstArray(_, _, e) => expr_uses_int_to_bv(e),
+        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+            expr_uses_int_to_bv(l) || expr_uses_int_to_bv(r)
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            expr_uses_int_to_bv(c) || expr_uses_int_to_bv(t) || expr_uses_int_to_bv(e)
+        }
+        BoogieExpr::App(_, args) => args.iter().any(expr_uses_int_to_bv),
+        BoogieExpr::Let(binds, body) => {
+            binds.iter().any(|(_, v)| expr_uses_int_to_bv(v)) || expr_uses_int_to_bv(body)
+        }
+        BoogieExpr::Quant { triggers, body, .. } => {
+            expr_uses_int_to_bv(body) || triggers.iter().flatten().any(expr_uses_int_to_bv)
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _)
+        | BoogieExpr::Var(_) => false,
     }
 }

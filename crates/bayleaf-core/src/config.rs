@@ -52,6 +52,14 @@ pub enum LogFormatKind {
     Trx,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditReportFormat {
+    #[default]
+    Text,
+    Markdown,
+    Html,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogFormatSpec {
     pub kind: LogFormatKind,
@@ -71,12 +79,10 @@ pub struct DafnyOptions {
     pub quantifier_syntax: QuantifierSyntax,
     pub type_system_refresh: bool,
     pub general_traits: GeneralTraits,
-    pub general_newtypes: bool,
     pub verification_time_limit: Option<u64>,
     pub resource_limit: Option<u64>,
     pub cores: Option<String>,
     pub verify_included_files: bool,
-    pub dont_verify_dependencies: bool,
     pub filter_symbol: Vec<String>,
     pub filter_position: Vec<String>,
     pub isolate_assertions: bool,
@@ -93,7 +99,6 @@ pub struct DafnyOptions {
     pub stdin: bool,
     pub no_cache: bool,
     pub strict_fresh_solver: bool,
-    pub fast_smt: bool,
     pub disable_nonlinear_arithmetic: bool,
     pub manual_lemma_induction: bool,
     pub manual_triggers: bool,
@@ -103,20 +108,15 @@ pub struct DafnyOptions {
     pub enforce_determinism: bool,
     pub track_print_effects: bool,
     pub relax_definite_assignment: bool,
-    pub warn_shadowing: bool,
-    pub default_function_opacity: String,
     pub allow_axioms: bool,
     pub allow_external_contracts: bool,
-    pub warn_missing_constructor_parentheses: bool,
-    pub warn_contradictory_assumptions: bool,
-    pub warn_redundant_assumptions: bool,
     pub referrers: bool,
     pub translate_target: Option<String>,
     pub output_path: Option<PathBuf>,
     pub no_verify: bool,
     pub format_check: bool,
     pub format_print: bool,
-    pub audit_report_format: String,
+    pub audit_report_format: AuditReportFormat,
     pub audit_report_file: Option<PathBuf>,
     pub iterations: usize,
     pub random_seed: Option<u64>,
@@ -138,12 +138,10 @@ impl Default for DafnyOptions {
             quantifier_syntax: QuantifierSyntax::Version4,
             type_system_refresh: false,
             general_traits: GeneralTraits::Legacy,
-            general_newtypes: false,
             verification_time_limit: None,
             resource_limit: None,
             cores: None,
             verify_included_files: false,
-            dont_verify_dependencies: false,
             filter_symbol: Vec::new(),
             filter_position: Vec::new(),
             isolate_assertions: false,
@@ -160,7 +158,6 @@ impl Default for DafnyOptions {
             stdin: false,
             no_cache: false,
             strict_fresh_solver: false,
-            fast_smt: false,
             disable_nonlinear_arithmetic: false,
             manual_lemma_induction: false,
             manual_triggers: false,
@@ -170,20 +167,15 @@ impl Default for DafnyOptions {
             enforce_determinism: false,
             track_print_effects: false,
             relax_definite_assignment: false,
-            warn_shadowing: false,
-            default_function_opacity: "Transparent".to_owned(),
             allow_axioms: false,
             allow_external_contracts: false,
-            warn_missing_constructor_parentheses: false,
-            warn_contradictory_assumptions: false,
-            warn_redundant_assumptions: false,
             referrers: false,
             translate_target: None,
             output_path: None,
             no_verify: false,
             format_check: false,
             format_print: false,
-            audit_report_format: "text".to_owned(),
+            audit_report_format: AuditReportFormat::Text,
             audit_report_file: None,
             iterations: 10,
             random_seed: None,
@@ -267,6 +259,7 @@ where
                 if cmd == Command::Translate
                     && let Some(target) = raw.get(idx)
                     && !target.starts_with('-')
+                    && split_flag(target).is_none()
                 {
                     opts.translate_target = Some(target.clone());
                     idx += 1;
@@ -290,9 +283,7 @@ where
                 "unicode-char" => {
                     let v = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                     opts.unicode_char = v;
-                    if !v {
-                        opts.unicode_char_explicit_false = true;
-                    }
+                    opts.unicode_char_explicit_false = !v;
                 }
                 "allow-warnings" => {
                     opts.allow_warnings = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
@@ -307,15 +298,27 @@ where
                     opts.type_system_refresh =
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
-                "general-newtypes" => {
-                    opts.general_newtypes = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                "general-newtypes"
+                | "dont-verify-dependencies"
+                | "fast-smt"
+                | "warn-shadowing"
+                | "warn-missing-constructor-parentheses"
+                | "warn-contradictory-assumptions"
+                | "warn-redundant-assumptions"
+                | "show-hints"
+                | "analyze-proofs"
+                | "suggest-proof-refactoring"
+                | "legacy-module-names"
+                | "find-project"
+                | "include-runtime"
+                | "optimize-erasable-datatype-wrapper"
+                | "trace"
+                | "trace-times"
+                | "trace-pos" => {
+                    let _ = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "verify-included-files" => {
                     opts.verify_included_files =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "dont-verify-dependencies" => {
-                    opts.dont_verify_dependencies =
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "isolate-assertions" => {
@@ -337,9 +340,6 @@ where
                 "strict-fresh-solver" => {
                     opts.strict_fresh_solver =
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "fast-smt" => {
-                    opts.fast_smt = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "function-syntax" => {
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
@@ -443,30 +443,14 @@ where
                     opts.relax_definite_assignment =
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
-                "warn-shadowing" => {
-                    opts.warn_shadowing = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
                 "default-function-opacity" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.default_function_opacity = v;
+                    let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "allow-axioms" => {
                     opts.allow_axioms = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "allow-external-contracts" => {
                     opts.allow_external_contracts =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "warn-missing-constructor-parentheses" => {
-                    opts.warn_missing_constructor_parentheses =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "warn-contradictory-assumptions" => {
-                    opts.warn_contradictory_assumptions =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "warn-redundant-assumptions" => {
-                    opts.warn_redundant_assumptions =
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "referrers" => {
@@ -497,10 +481,10 @@ where
                 }
                 "report-format" => {
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let norm = match v.to_ascii_lowercase().as_str() {
-                        "text" => "text",
-                        "markdown" | "md" => "markdown",
-                        "html" => "html",
+                    opts.audit_report_format = match v.to_ascii_lowercase().as_str() {
+                        "text" => AuditReportFormat::Text,
+                        "markdown" | "md" => AuditReportFormat::Markdown,
+                        "html" => AuditReportFormat::Html,
                         _ => {
                             return Err(CliError {
                                 exit: ExitValue::DafnyError,
@@ -508,7 +492,6 @@ where
                             });
                         }
                     };
-                    norm.clone_into(&mut opts.audit_report_format);
                 }
                 "report-file" => {
                     let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
@@ -571,24 +554,14 @@ where
                         opts.manual_lemma_induction = true;
                     }
                 }
-                "show-hints"
-                | "analyze-proofs"
-                | "suggest-proof-refactoring"
-                | "legacy-module-names"
-                | "find-project"
-                | "include-runtime"
-                | "optimize-erasable-datatype-wrapper"
-                | "trace"
-                | "trace-times"
-                | "trace-pos" => {
-                    let _ = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
                 "print" => {
                     if opts.command == Command::Format {
                         opts.format_print = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                     } else if inline_val.is_some()
                         || raw.get(idx + 1).is_some_and(|next| {
-                            !next.starts_with('-') && split_flag(next).is_none()
+                            !next.starts_with('-')
+                                && split_flag(next).is_none()
+                                && !looks_like_input_file(next)
                         })
                     {
                         let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
@@ -616,10 +589,7 @@ where
                         || raw.get(idx + 1).is_some_and(|next| {
                             !next.starts_with('-')
                                 && split_flag(next).is_none()
-                                && (name != "compile"
-                                    || !std::path::Path::new(next)
-                                        .extension()
-                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dfy")))
+                                && !looks_like_input_file(next)
                         })
                     {
                         let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
@@ -638,7 +608,10 @@ where
         idx += 1;
     }
 
-    if opts.unicode_char_explicit_false && !opts.allow_deprecation {
+    if opts.unicode_char_explicit_false
+        && !opts.allow_deprecation
+        && opts.command != Command::Resolve
+    {
         opts.cli_warnings
             .push("CLI: Warning: the option unicode-char has been deprecated.".to_owned());
     }
@@ -692,10 +665,20 @@ fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
         rest
     };
 
-    if let Some((key, val)) = stripped.split_once([':', '=']) {
+    if let Some(sep_idx) = stripped.find([':', '='])
+        && let (Some(key), Some(val)) = (stripped.get(..sep_idx), stripped.get(sep_idx + 1..))
+    {
         return Some((normalize_flag_name(key), Some(val.to_owned())));
     }
     Some((normalize_flag_name(stripped), None))
+}
+
+fn looks_like_input_file(arg: &str) -> bool {
+    std::path::Path::new(arg).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("dfy")
+            || ext.eq_ignore_ascii_case("doo")
+            || ext.eq_ignore_ascii_case("toml")
+    })
 }
 
 fn normalize_flag_name(raw: &str) -> String {
@@ -920,6 +903,10 @@ mod tests {
         assert_eq!(err.exit, ExitValue::DafnyError);
         assert!(err.message.contains("unicode-char has been deprecated"));
         assert!(err.message.contains("--allow-warnings is false"));
+
+        let res_opts = parse_cli_args(["resolve", "--unicode-char:false", "foo.dfy"])
+            .expect("resolve parse must succeed");
+        assert!(res_opts.validate().is_ok());
     }
 
     #[test]
@@ -975,7 +962,7 @@ mod tests {
         assert_eq!(opts.random_seed, Some(42));
         assert_eq!(opts.output_path, Some(PathBuf::from("/tmp/out.rs")));
         assert_eq!(opts.filter_symbol, vec!["*Foo*"]);
-        assert_eq!(opts.audit_report_format, "markdown");
+        assert_eq!(opts.audit_report_format, AuditReportFormat::Markdown);
         assert_eq!(opts.iterations, 5);
         assert_eq!(opts.max_resource_count, Some(100_000));
         assert_eq!(opts.inputs, vec![PathBuf::from("/Users/example/test.dfy")]);
@@ -1010,5 +997,35 @@ mod tests {
         let rlimit_colon =
             parse_cli_args(["verify", "--resource-limit:5e6", "a.dfy"]).expect("5e6 must parse");
         assert_eq!(rlimit_colon.resource_limit, Some(5_000_000));
+    }
+
+    #[test]
+    fn equals_flags_with_colons_and_bare_compat_flags_preserve_inputs() {
+        let opts = parse_cli_args([
+            "verify",
+            "--prover-opt=O:smt.random_seed=7",
+            "--filter-position=file.dfy:10",
+            "--deprecation",
+            "foo.dfy",
+        ])
+        .expect("equals flags with colons must parse");
+        assert_eq!(opts.solver_options, vec!["smt.random_seed=7"]);
+        assert_eq!(opts.filter_position, vec!["file.dfy:10"]);
+        assert_eq!(opts.inputs, vec![PathBuf::from("foo.dfy")]);
+
+        let tr = parse_cli_args(["translate", "/target:js", "foo.dfy"])
+            .expect("translate /target:js must parse");
+        assert_eq!(tr.command, Command::Translate);
+        assert_eq!(tr.translate_target.as_deref(), Some("js"));
+        assert_eq!(tr.inputs, vec![PathBuf::from("foo.dfy")]);
+
+        let uc = parse_cli_args([
+            "verify",
+            "--unicode-char:false",
+            "--unicode-char:true",
+            "foo.dfy",
+        ])
+        .expect("unicode-char toggle must parse");
+        assert!(uc.validate().is_ok());
     }
 }

@@ -279,12 +279,22 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         if self.peek(0) == Some(b'0') && matches!(self.peek(1), Some(b'x' | b'X')) {
             self.pos += 2;
+            let mut has_hex = false;
             while let Some(b) = self.peek(0) {
-                if b.is_ascii_hexdigit() || b == b'_' {
+                if b.is_ascii_hexdigit() {
+                    has_hex = true;
+                    self.pos += 1;
+                } else if b == b'_' {
                     self.pos += 1;
                 } else {
                     break;
                 }
+            }
+            if !has_hex {
+                self.diagnostics.push(Diagnostic::error(
+                    self.span(start, self.pos),
+                    "hexadecimal literal requires at least one digit",
+                ));
             }
             let slice = self.text.get(start..self.pos).unwrap_or("");
             self.push(TokenKind::IntLit(slice.to_owned()), start, self.pos);
@@ -609,11 +619,16 @@ impl<'a> Lexer<'a> {
                     ));
                 }
             }
-            other => {
-                self.pos += 1;
+            _ => {
+                let ch = self
+                    .text
+                    .get(self.pos..)
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('\u{FFFD}');
+                self.pos += ch.len_utf8();
                 self.diagnostics.push(Diagnostic::error(
                     self.span(esc_start, self.pos),
-                    format!("unrecognized escape sequence '\\{}'", char::from(other)),
+                    format!("unrecognized escape sequence '\\{ch}'"),
                 ));
             }
         }

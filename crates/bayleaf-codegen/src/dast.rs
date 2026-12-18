@@ -48,19 +48,25 @@ impl<'a> CompiledProgram<'a> {
             .methods
             .iter()
             .find(|m| {
-                !m.is_ghost && !m.is_included && m.name == "Main" && m.enclosing_datatype.is_none()
+                !m.is_ghost
+                    && !m.is_included
+                    && m.body.is_some()
+                    && m.name == "Main"
+                    && m.enclosing_datatype.is_none()
             })
             .or_else(|| {
-                program
-                    .methods
-                    .iter()
-                    .find(|m| !m.is_ghost && m.name == "Main" && m.enclosing_datatype.is_none())
+                program.methods.iter().find(|m| {
+                    !m.is_ghost
+                        && m.body.is_some()
+                        && m.name == "Main"
+                        && m.enclosing_datatype.is_none()
+                })
             });
 
         let test_methods = program
             .methods
             .iter()
-            .filter(|m| !m.is_ghost && !m.is_included && m.is_test)
+            .filter(|m| !m.is_ghost && !m.is_included && m.body.is_some() && m.is_test)
             .filter(|m| {
                 test_filters.is_empty()
                     || test_filters
@@ -108,11 +114,12 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
-        TypedStmtKind::Forall { body, .. } => body
-            .as_deref()
-            .is_none_or(|b| b.is_empty() || b.iter().all(is_ghost_stmt)),
-        TypedStmtKind::VarDecl { vars, .. } => !vars.is_empty() && vars.iter().all(|v| v.is_ghost),
-        TypedStmtKind::Block(stmts) => !stmts.is_empty() && stmts.iter().all(is_ghost_stmt),
+        TypedStmtKind::Forall { body, .. } => {
+            body.as_deref().is_none_or(|b| b.iter().all(is_ghost_stmt))
+        }
+        TypedStmtKind::VarDecl { vars, .. } => vars.iter().all(|v| v.is_ghost),
+        TypedStmtKind::Block(stmts) => stmts.iter().all(is_ghost_stmt),
+        TypedStmtKind::Label { stmt: inner, .. } => is_ghost_stmt(inner),
         _ => false,
     }
 }
@@ -200,16 +207,30 @@ pub fn escape_char_lit(s: &str, rust_braces: bool) -> String {
     }
 }
 
+/// Escape a Go rune literal (double quote `"` must NOT be backslash-escaped in Go rune literals).
+#[must_use]
+pub fn escape_go_rune_lit(s: &str) -> String {
+    let ch = s.chars().next().unwrap_or('\0');
+    if ch == '"' {
+        "\"".to_owned()
+    } else {
+        escape_char_lit(s, false)
+    }
+}
+
+#[must_use]
+pub fn const_is_compiled(c: &ConstHir) -> bool {
+    !c.is_ghost && c.init.is_some()
+}
+
 #[must_use]
 pub fn method_is_compiled(m: &MethodHir) -> bool {
-    !m.is_ghost && !m.is_included && (m.body.is_some() || !m.requires.is_empty() || m.is_test)
+    !m.is_ghost && m.body.is_some()
 }
 
 #[must_use]
 pub fn func_is_compiled(f: &FunctionHir) -> bool {
-    !f.is_included
-        && (!f.is_ghost || f.by_method.is_some())
-        && (f.body.is_some() || f.by_method.is_some())
+    (!f.is_ghost || f.by_method.is_some()) && (f.body.is_some() || f.by_method.is_some())
 }
 
 #[must_use]
@@ -462,7 +483,7 @@ pub fn is_instance_ref_const<'a>(cp: &CompiledProgram<'a>, id: DefId) -> Option<
         && c.enclosing_type.is_some_and(|eid| {
             cp.classes.contains_key(&eid)
                 || cp.traits.contains_key(&eid)
-                || (cp.datatypes.contains_key(&eid) && !should_emit_top_const(cp, c))
+                || (cp.datatypes.contains_key(&eid) && !should_emit_top_const_base(cp, c))
         })
     {
         Some(c)
@@ -473,60 +494,7 @@ pub fn is_instance_ref_const<'a>(cp: &CompiledProgram<'a>, id: DefId) -> Option<
 
 #[must_use]
 pub fn should_emit_top_const(cp: &CompiledProgram<'_>, c: &ConstHir) -> bool {
-    fn uses_this(e: &TypedExpr) -> bool {
-        match &e.kind {
-            TypedExprKind::This => true,
-            TypedExprKind::Unary { expr: inner, .. }
-            | TypedExprKind::Cardinality(inner)
-            | TypedExprKind::TupleIndex {
-                receiver: inner, ..
-            }
-            | TypedExprKind::DatatypeDiscriminator {
-                receiver: inner, ..
-            }
-            | TypedExprKind::DatatypeDestructor {
-                receiver: inner, ..
-            }
-            | TypedExprKind::MultiSetFrom(inner)
-            | TypedExprKind::MapMember {
-                receiver: inner, ..
-            }
-            | TypedExprKind::RealFloor(inner)
-            | TypedExprKind::FieldRead {
-                receiver: inner, ..
-            }
-            | TypedExprKind::ArrayLength {
-                receiver: inner, ..
-            }
-            | TypedExprKind::Cast { expr: inner, .. }
-            | TypedExprKind::IsType { expr: inner, .. } => uses_this(inner),
-            TypedExprKind::Binary { left, right, .. } => uses_this(left) || uses_this(right),
-            TypedExprKind::Tuple(xs)
-            | TypedExprKind::SeqDisplay(xs)
-            | TypedExprKind::SetDisplay { elems: xs, .. }
-            | TypedExprKind::MultiSetDisplay(xs)
-            | TypedExprKind::DatatypeCtor { args: xs, .. } => xs.iter().any(uses_this),
-            TypedExprKind::ConstRef(_, _, Some(r)) => uses_this(r),
-            TypedExprKind::FunctionCall { receiver, args, .. } => {
-                receiver.as_deref().is_some_and(uses_this) || args.iter().any(uses_this)
-            }
-            TypedExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => uses_this(cond) || uses_this(then_branch) || uses_this(else_branch),
-            _ => false,
-        }
-    }
-    if c.is_ghost || c.is_included {
-        return false;
-    }
-    c.enclosing_type.is_none()
-        || c.is_static
-        || (c
-            .enclosing_type
-            .is_some_and(|eid| cp.datatypes.contains_key(&eid))
-            && !c.init.as_ref().is_some_and(uses_this))
+    !c.is_included && should_emit_top_const_base(cp, c)
 }
 
 #[must_use]
@@ -1077,6 +1045,82 @@ fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
 
 #[must_use]
 pub fn order_top_consts<'a>(cp: &CompiledProgram<'a>) -> Vec<&'a ConstHir> {
+    order_top_consts_filtered(cp, |c| const_is_compiled(c) && should_emit_top_const(cp, c))
+}
+
+#[must_use]
+pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'a>,
+    reachable: &HashSet<DefId, S>,
+) -> Vec<&'a ConstHir> {
+    order_top_consts_filtered(cp, |c| {
+        !c.is_ghost
+            && should_emit_top_const_base(cp, c)
+            && (!c.is_included || reachable.contains(&c.id))
+    })
+}
+
+fn should_emit_top_const_base(cp: &CompiledProgram<'_>, c: &ConstHir) -> bool {
+    fn uses_this(e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::This => true,
+            TypedExprKind::Unary { expr: inner, .. }
+            | TypedExprKind::Cardinality(inner)
+            | TypedExprKind::TupleIndex {
+                receiver: inner, ..
+            }
+            | TypedExprKind::DatatypeDiscriminator {
+                receiver: inner, ..
+            }
+            | TypedExprKind::DatatypeDestructor {
+                receiver: inner, ..
+            }
+            | TypedExprKind::MultiSetFrom(inner)
+            | TypedExprKind::MapMember {
+                receiver: inner, ..
+            }
+            | TypedExprKind::RealFloor(inner)
+            | TypedExprKind::FieldRead {
+                receiver: inner, ..
+            }
+            | TypedExprKind::ArrayLength {
+                receiver: inner, ..
+            }
+            | TypedExprKind::Cast { expr: inner, .. }
+            | TypedExprKind::IsType { expr: inner, .. } => uses_this(inner),
+            TypedExprKind::Binary { left, right, .. } => uses_this(left) || uses_this(right),
+            TypedExprKind::Tuple(xs)
+            | TypedExprKind::SeqDisplay(xs)
+            | TypedExprKind::SetDisplay { elems: xs, .. }
+            | TypedExprKind::MultiSetDisplay(xs)
+            | TypedExprKind::DatatypeCtor { args: xs, .. } => xs.iter().any(uses_this),
+            TypedExprKind::ConstRef(_, _, Some(r)) => uses_this(r),
+            TypedExprKind::FunctionCall { receiver, args, .. } => {
+                receiver.as_deref().is_some_and(uses_this) || args.iter().any(uses_this)
+            }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => uses_this(cond) || uses_this(then_branch) || uses_this(else_branch),
+            _ => false,
+        }
+    }
+    if c.is_ghost {
+        return false;
+    }
+    c.enclosing_type.is_none()
+        || c.is_static
+        || (c
+            .enclosing_type
+            .is_some_and(|eid| cp.datatypes.contains_key(&eid))
+            && !c.init.as_ref().is_some_and(uses_this))
+}
+
+fn order_top_consts_filtered<'a, F: FnMut(&ConstHir) -> bool>(
+    cp: &CompiledProgram<'a>,
+    mut keep: F,
+) -> Vec<&'a ConstHir> {
     fn visit<'a>(
         c: &'a ConstHir,
         by_id: &HashMap<DefId, &'a ConstHir>,
@@ -1098,12 +1142,7 @@ pub fn order_top_consts<'a>(cp: &CompiledProgram<'a>) -> Vec<&'a ConstHir> {
         ordered.push(c);
     }
 
-    let top_consts: Vec<&ConstHir> = cp
-        .program
-        .consts
-        .iter()
-        .filter(|c| should_emit_top_const(cp, c))
-        .collect();
+    let top_consts: Vec<&ConstHir> = cp.program.consts.iter().filter(|c| keep(c)).collect();
     let by_id: HashMap<DefId, &ConstHir> = top_consts.iter().map(|c| (c.id, *c)).collect();
     let mut visited = HashSet::new();
     let mut ordered = Vec::with_capacity(top_consts.len());
@@ -1579,6 +1618,23 @@ fn subst_expr_local(
             else_branch: Box::new(rec(else_branch)),
         },
         TypedExprKind::Cardinality(e) => TypedExprKind::Cardinality(Box::new(rec(e))),
+        _ => return subst_expr_local_member(expr, from_id, to_id, to_name),
+    };
+    TypedExpr {
+        kind,
+        ty: expr.ty.clone(),
+        span: expr.span,
+    }
+}
+
+fn subst_expr_local_member(
+    expr: &TypedExpr,
+    from_id: LocalId,
+    to_id: LocalId,
+    to_name: &str,
+) -> TypedExpr {
+    let rec = |e: &TypedExpr| subst_expr_local(e, from_id, to_id, to_name);
+    let kind = match &expr.kind {
         TypedExprKind::Index { receiver, indices } => TypedExprKind::Index {
             receiver: Box::new(rec(receiver)),
             indices: indices.iter().map(&rec).collect(),
@@ -1614,6 +1670,11 @@ fn subst_expr_local(
             datatype: *datatype,
             field_name: field_name.clone(),
         },
+        TypedExprKind::ConstRef(id, name, receiver) => TypedExprKind::ConstRef(
+            *id,
+            name.clone(),
+            receiver.as_deref().map(|r| Box::new(rec(r))),
+        ),
         other => other.clone(),
     };
     TypedExpr {

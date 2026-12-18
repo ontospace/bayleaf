@@ -1,0 +1,32 @@
+mod decls;
+mod exprs;
+mod ghost;
+mod meta;
+mod stmts;
+mod traits;
+mod types;
+mod visitor;
+
+use bayleaf_core::{DafnyOptions, Span};
+
+use crate::decl_resolve::PendingUnits;
+use crate::scope::ResolverCtx;
+
+pub use types::validate_pre_finalize;
+
+/// Post-resolution semantic validation pass over non-included user declarations.
+pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
+    let meta = meta::ValidationMeta::collect(ctx, pending, opts);
+    let mut diags: Vec<(Span, String)> = Vec::new();
+
+    decls::validate_declarations(ctx, pending, &meta, opts, &mut diags);
+    traits::validate_traits_and_overrides(ctx, pending, opts, &mut diags);
+    types::validate_types(ctx, pending, &mut diags);
+    ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut diags);
+    exprs::validate_expressions(ctx, pending, &meta, &mut diags);
+    stmts::validate_statements(ctx, pending, &meta, opts, &mut diags);
+
+    for (span, msg) in diags {
+        ctx.error(span, msg);
+    }
+}

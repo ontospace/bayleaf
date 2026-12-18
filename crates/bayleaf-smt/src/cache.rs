@@ -2,8 +2,11 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bayleaf_core::{DafnyOptions, hash_hex};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Sound `unsat`-only verification cache keyed by compiler + solver version + options + SMT2.
 #[derive(Debug, Clone)]
@@ -19,10 +22,15 @@ impl UnsatCache {
         let enabled = !opts.no_cache && !opts.strict_fresh_solver && opts.solver_log.is_none();
         let dir = resolve_cache_dir();
         let mut prefix_key = String::new();
-        prefix_key.push_str("bayleaf-v0.1.0\0");
+        prefix_key.push_str("bayleaf-v");
+        prefix_key.push_str(env!("CARGO_PKG_VERSION"));
+        prefix_key.push('\0');
         prefix_key.push_str(z3_version);
         prefix_key.push('\0');
-        prefix_key.push_str(&opts.solver_options.join(","));
+        for sopt in &opts.solver_options {
+            prefix_key.push_str(sopt);
+            prefix_key.push('\0');
+        }
         prefix_key.push('\0');
         if let Some(tl) = opts.verification_time_limit {
             let _ = write!(prefix_key, "tl={tl};");
@@ -47,6 +55,7 @@ impl UnsatCache {
     pub fn key_for(&self, smt2: &str) -> String {
         let mut material = Vec::with_capacity(self.prefix_key.len() + smt2.len() + 1);
         material.extend_from_slice(self.prefix_key.as_bytes());
+        material.push(0);
         material.extend_from_slice(smt2.as_bytes());
         hash_hex(&material)
     }
@@ -77,10 +86,11 @@ impl UnsatCache {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("{key}.{}.{seq}.tmp", std::process::id()));
         let payload = format!("unsat\n{resource_count}\n");
-        if fs::write(&tmp, payload).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+        if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 

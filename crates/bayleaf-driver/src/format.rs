@@ -5,6 +5,8 @@ use std::path::Path;
 use bayleaf_core::{DafnyOptions, ExitValue, SourceMap};
 use bayleaf_syntax::{lex, parse};
 
+use crate::pipeline::validate_options;
+
 const INDENT_STR: &str = "  ";
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -29,6 +31,10 @@ pub fn run_format(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
+    if let Err(exit) = validate_options(opts, stdout) {
+        return exit;
+    }
+
     if opts.inputs.is_empty() && !opts.stdin && stdin_override.is_none() {
         let _ = writeln!(stdout, "CLI: Error: No input files were specified.");
         return ExitValue::PreprocessingError;
@@ -48,7 +54,7 @@ pub fn run_format(
             return ExitValue::PreprocessingError;
         };
 
-        if !validate_parses(path, &raw, opts, stdout) {
+        if !validate_parses(path, false, &raw, opts, stdout) {
             return ExitValue::DafnyError;
         }
 
@@ -73,7 +79,7 @@ pub fn run_format(
     }
 
     if opts.format_check && needs_formatting {
-        ExitValue::DafnyError
+        ExitValue::FormatError
     } else {
         ExitValue::Success
     }
@@ -99,7 +105,7 @@ fn read_stdin_if_requested(
 }
 
 fn format_stdin_text(src: &str, opts: &DafnyOptions, stdout: &mut impl io::Write) -> ExitValue {
-    if !validate_parses(Path::new("<stdin>"), src, opts, stdout) {
+    if !validate_parses(Path::new("<stdin>"), true, src, opts, stdout) {
         return ExitValue::DafnyError;
     }
     let formatted = format_dafny_source(src);
@@ -108,7 +114,7 @@ fn format_stdin_text(src: &str, opts: &DafnyOptions, stdout: &mut impl io::Write
             ExitValue::Success
         } else {
             let _ = writeln!(stdout, "<stdin> needs formatting");
-            ExitValue::DafnyError
+            ExitValue::FormatError
         }
     } else {
         let _ = stdout.write_all(formatted.as_bytes());
@@ -118,15 +124,15 @@ fn format_stdin_text(src: &str, opts: &DafnyOptions, stdout: &mut impl io::Write
 
 fn validate_parses(
     path: &Path,
+    is_stdin: bool,
     src: &str,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
 ) -> bool {
     let mut sources = SourceMap::new();
-    let label = path.to_string_lossy().into_owned();
-    let file_id = sources.add_file(label, true, src.to_owned());
+    let file_id = sources.add_file(path, is_stdin, src.to_owned());
     let (tokens, mut diags) = lex(file_id, src, opts.unicode_char);
-    let (_, parse_diags) = parse(file_id, &tokens, opts);
+    let (_, parse_diags) = parse(&tokens, opts);
     diags.extend(parse_diags);
     if diags.is_empty() {
         return true;
@@ -149,16 +155,25 @@ pub fn format_dafny_source(src: &str) -> String {
     let mut seen_non_blank = false;
 
     for raw_line in normalized.split('\n') {
-        if state.block_comment_depth > 0 || state.in_verbatim_string {
-            scan_code_line(raw_line, &mut state);
+        if state.in_verbatim_string {
+            let scan = scan_code_line(raw_line, &mut state);
+            out_lines.push(raw_line.to_owned());
+            brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
+            consecutive_blanks = 0;
+            seen_non_blank = true;
+            continue;
+        }
+        if state.block_comment_depth > 0 {
+            let scan = scan_code_line(raw_line, &mut state);
             out_lines.push(raw_line.trim_end_matches([' ', '\t']).to_owned());
+            brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
             consecutive_blanks = 0;
             seen_non_blank = true;
             continue;
         }
 
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+        let lead_trimmed = raw_line.trim_start();
+        if lead_trimmed.trim_end().is_empty() {
             if seen_non_blank && consecutive_blanks == 0 {
                 out_lines.push(String::new());
             }
@@ -168,19 +183,24 @@ pub fn format_dafny_source(src: &str) -> String {
 
         seen_non_blank = true;
         consecutive_blanks = 0;
-        let scan = scan_code_line(trimmed, &mut state);
+        let scan = scan_code_line(lead_trimmed, &mut state);
+        let content = if state.in_verbatim_string {
+            lead_trimmed
+        } else {
+            lead_trimmed.trim_end()
+        };
         let base_depth = brace_depth.saturating_sub(scan.leading_closes);
-        let extra = usize::from(state.in_header_specs && is_spec_clause_line(trimmed));
+        let extra = usize::from(state.in_header_specs && is_spec_clause_line(content));
 
         let mut line = String::new();
         for _ in 0..(base_depth + extra) {
             line.push_str(INDENT_STR);
         }
-        line.push_str(trimmed);
+        line.push_str(content);
         out_lines.push(line);
 
         brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
-        update_header_spec_state(&mut state, trimmed, scan);
+        update_header_spec_state(&mut state, content, scan);
     }
 
     while out_lines.last().is_some_and(String::is_empty) {
@@ -270,7 +290,15 @@ fn starts_with_keyword(text: &str, kw: &str) -> bool {
         || rest
             .chars()
             .next()
-            .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '\'' && c != '?')
+            .is_some_and(|c| !is_ident_continue_char(c))
+}
+
+const fn is_ident_start_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c == '?'
+}
+
+const fn is_ident_continue_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '?'
 }
 
 fn scan_code_line(line: &str, state: &mut LexState) -> LineScan {
@@ -338,6 +366,19 @@ fn scan_code_line(line: &str, state: &mut LexState) -> LineScan {
             idx = skip_quoted_literal(&chars, idx + 1, '\'');
             continue;
         }
+        if is_ident_start_char(ch) {
+            still_leading = false;
+            let mut last_id = ch;
+            idx += 1;
+            while let Some(&next) = chars.get(idx)
+                && is_ident_continue_char(next)
+            {
+                last_id = next;
+                idx += 1;
+            }
+            last_sig_char = Some(last_id);
+            continue;
+        }
 
         if ch == '}' {
             if still_leading {
@@ -362,6 +403,13 @@ fn scan_code_line(line: &str, state: &mut LexState) -> LineScan {
 }
 
 fn looks_like_char_literal(chars: &[char], quote_idx: usize) -> bool {
+    if quote_idx > 0
+        && chars
+            .get(quote_idx - 1)
+            .is_some_and(|c| is_ident_continue_char(*c))
+    {
+        return false;
+    }
     let Some(&next) = chars.get(quote_idx + 1) else {
         return false;
     };

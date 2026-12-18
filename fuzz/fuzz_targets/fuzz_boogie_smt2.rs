@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
         let file_id = sources.add_file("fuzz.dfy", true, src.to_owned());
         let opts = DafnyOptions::default();
         let (tokens, lex_diags) = lex(file_id, src, opts.unicode_char);
-        let (program, parse_diags) = parse(file_id, &tokens, &opts);
+        let (program, parse_diags) = parse(&tokens, &opts);
         if lex_diags.is_empty() && parse_diags.is_empty() {
             let unit = LoadedUnit {
                 file_id,
@@ -25,9 +25,8 @@ fuzz_target!(|data: &[u8]| {
                 is_library: false,
                 program,
             };
-            if let Ok(resolved) = resolve_units(&[unit], &opts)
-                && let Ok(rewritten) = rewrite_program(&resolved, &opts)
-            {
+            if let Ok(resolved) = resolve_units(&[unit], &opts) {
+                let rewritten = rewrite_program(&resolved, &opts);
                 let boogie = translate_to_boogie(&rewritten, &opts);
                 let _ = generate_vcs(&boogie, &opts, &sources);
             }

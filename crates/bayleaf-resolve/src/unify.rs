@@ -50,77 +50,7 @@ impl TypeUnifier {
                 }
                 Ty::Proxy(curr)
             }
-            Ty::Seq(t) => Ty::Seq(Box::new(self.resolve(t))),
-            Ty::Set(t) => Ty::Set(Box::new(self.resolve(t))),
-            Ty::ISet(t) => Ty::ISet(Box::new(self.resolve(t))),
-            Ty::MultiSet(t) => Ty::MultiSet(Box::new(self.resolve(t))),
-            Ty::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
-            Ty::IMap(k, v) => Ty::IMap(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
-            Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| self.resolve(e)).collect()),
-            Ty::Ghost(t) => Ty::Ghost(Box::new(self.resolve(t))),
-            Ty::Arrow { kind, params, ret } => Ty::Arrow {
-                kind: *kind,
-                params: params.iter().map(|p| self.resolve(p)).collect(),
-                ret: Box::new(self.resolve(ret)),
-            },
-            Ty::Datatype { id, name, args } => Ty::Datatype {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| self.resolve(a)).collect(),
-            },
-            Ty::Subset {
-                id,
-                name,
-                base,
-                args,
-            } => Ty::Subset {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(self.resolve(base)),
-                args: args.iter().map(|a| self.resolve(a)).collect(),
-            },
-            Ty::Opaque { id, name, args } => Ty::Opaque {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| self.resolve(a)).collect(),
-            },
-            Ty::Newtype { id, name, base } => Ty::Newtype {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(self.resolve(base)),
-            },
-            Ty::Class {
-                id,
-                name,
-                args,
-                nullable,
-            } => Ty::Class {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| self.resolve(a)).collect(),
-                nullable: *nullable,
-            },
-            Ty::Trait {
-                id,
-                name,
-                args,
-                nullable,
-            } => Ty::Trait {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| self.resolve(a)).collect(),
-                nullable: *nullable,
-            },
-            Ty::Array {
-                dims,
-                elem,
-                nullable,
-            } => Ty::Array {
-                dims: *dims,
-                elem: Box::new(self.resolve(elem)),
-                nullable: *nullable,
-            },
-            other => other.clone(),
+            _ => ty.map_children(&mut |child| self.resolve(child)),
         }
     }
 
@@ -332,8 +262,8 @@ impl TypeUnifier {
             | (Ty::Real, Ty::Real)
             | (Ty::Char, Ty::Char)
             | (Ty::Ordinal, Ty::Ordinal)
-            | (Ty::Object { .. }, Ty::Object { .. })
             | (Ty::Field, Ty::Field) => true,
+            (Ty::Object { nullable: a }, Ty::Object { nullable: b }) => a == b,
             (Ty::BitVec(a), Ty::BitVec(b))
             | (Ty::TypeParam { id: a, .. }, Ty::TypeParam { id: b, .. }) => a == b,
             (Ty::Newtype { id: a, .. }, Ty::Newtype { id: b, .. }) => a == b,
@@ -366,24 +296,44 @@ impl TypeUnifier {
                 Ty::Opaque {
                     id: b, args: a2, ..
                 },
-            )
-            | (
+            ) => {
+                a == b
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| self.unify_invariant(x, y))
+            }
+            (
                 Ty::Class {
-                    id: a, args: a1, ..
+                    id: a,
+                    args: a1,
+                    nullable: n1,
+                    ..
                 },
                 Ty::Class {
-                    id: b, args: a2, ..
+                    id: b,
+                    args: a2,
+                    nullable: n2,
+                    ..
                 },
             )
             | (
                 Ty::Trait {
-                    id: a, args: a1, ..
+                    id: a,
+                    args: a1,
+                    nullable: n1,
+                    ..
                 },
                 Ty::Trait {
-                    id: b, args: a2, ..
+                    id: b,
+                    args: a2,
+                    nullable: n2,
+                    ..
                 },
             ) => {
                 a == b
+                    && n1 == n2
                     && a1.len() == a2.len()
                     && a1
                         .iter()
@@ -407,12 +357,16 @@ impl TypeUnifier {
             }
             (
                 Ty::Array {
-                    dims: d1, elem: e1, ..
+                    dims: d1,
+                    elem: e1,
+                    nullable: n1,
                 },
                 Ty::Array {
-                    dims: d2, elem: e2, ..
+                    dims: d2,
+                    elem: e2,
+                    nullable: n2,
                 },
-            ) => d1 == d2 && self.unify_invariant(&e1, &e2),
+            ) => d1 == d2 && n1 == n2 && self.unify_invariant(&e1, &e2),
             (
                 Ty::Arrow {
                     kind: k1,

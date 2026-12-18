@@ -31,7 +31,7 @@ impl Parser<'_> {
                     bounds.push(self.parse_type());
                 }
             }
-            let end = self.current().span;
+            let end = self.prev_span();
             params.push(TypeParam {
                 variance,
                 name,
@@ -105,23 +105,29 @@ impl Parser<'_> {
     }
 
     fn parse_type_with_cast_mode(&mut self, in_cast: bool) -> TypeExpr {
+        if !self.enter_depth() {
+            return TypeExpr::Infer(self.current().span);
+        }
         let start = self.current().span;
         let first = self.parse_single_type(in_cast);
-        if let Some(arrow) = self.try_parse_arrow_kind() {
+        let res = if let Some(arrow) = self.try_parse_arrow_kind() {
             let ret = self.parse_type_with_cast_mode(in_cast);
             let end = type_span(&ret);
             let params = match first {
                 TypeExpr::Tuple { elems, .. } => elems,
                 other => vec![other],
             };
-            return TypeExpr::Arrow {
+            TypeExpr::Arrow {
                 kind: arrow,
                 params,
                 ret: Box::new(ret),
                 span: start.merge(end),
-            };
-        }
-        first
+            }
+        } else {
+            first
+        };
+        self.leave_depth();
+        res
     }
 
     fn try_parse_arrow_kind(&mut self) -> Option<ArrowKind> {
@@ -143,7 +149,7 @@ impl Parser<'_> {
                 return TypeExpr::Tuple {
                     elems: Vec::new(),
                     ghost_elems: Vec::new(),
-                    span: start.merge(self.current().span),
+                    span: start.merge(self.prev_span()),
                 };
             }
             let mut ghost_elems = vec![self.eat(&TokenKind::KwGhost)];
@@ -254,10 +260,14 @@ impl Parser<'_> {
     }
 
     pub(crate) fn looks_like_type_args(&self) -> bool {
-        let Some(end_idx) = self.scan_type_args_end() else {
+        let Some((end_idx, has_trailing_gt)) = self.scan_type_args_end() else {
             return false;
         };
-        let next = self.tokens.get(end_idx + 1).map(|t| &t.kind);
+        let next = if has_trailing_gt {
+            Some(&TokenKind::Gt)
+        } else {
+            self.tokens.get(end_idx + 1).map(|t| &t.kind)
+        };
         matches!(
             next,
             Some(
@@ -279,7 +289,7 @@ impl Parser<'_> {
         )
     }
 
-    fn scan_type_args_end(&self) -> Option<usize> {
+    fn scan_type_args_end(&self) -> Option<(usize, bool)> {
         if !self.at(&TokenKind::Lt) {
             return None;
         }
@@ -296,7 +306,9 @@ impl Parser<'_> {
                         1
                     };
                     if angle_depth <= close_count && paren_depth == 0 {
-                        return Some(i);
+                        let has_trailing_gt =
+                            matches!(tok.kind, TokenKind::ShiftRight) && angle_depth == 1;
+                        return Some((i, has_trailing_gt));
                     }
                     angle_depth = angle_depth.saturating_sub(close_count);
                 }

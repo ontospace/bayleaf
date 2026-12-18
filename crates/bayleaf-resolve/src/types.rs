@@ -129,6 +129,94 @@ impl Ty {
     }
 
     #[must_use]
+    pub fn map_children(&self, f: &mut impl FnMut(&Self) -> Self) -> Self {
+        match self {
+            Self::Seq(t) => Self::Seq(Box::new(f(t))),
+            Self::Set(t) => Self::Set(Box::new(f(t))),
+            Self::ISet(t) => Self::ISet(Box::new(f(t))),
+            Self::MultiSet(t) => Self::MultiSet(Box::new(f(t))),
+            Self::Map(k, v) => Self::Map(Box::new(f(k)), Box::new(f(v))),
+            Self::IMap(k, v) => Self::IMap(Box::new(f(k)), Box::new(f(v))),
+            Self::Tuple(elems) => Self::Tuple(elems.iter().map(f).collect()),
+            Self::Ghost(t) => Self::Ghost(Box::new(f(t))),
+            Self::Arrow { kind, params, ret } => Self::Arrow {
+                kind: *kind,
+                params: params.iter().map(&mut *f).collect(),
+                ret: Box::new(f(ret)),
+            },
+            Self::Datatype { id, name, args } => Self::Datatype {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(f).collect(),
+            },
+            Self::Subset {
+                id,
+                name,
+                base,
+                args,
+            } => Self::Subset {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(f(base)),
+                args: args.iter().map(f).collect(),
+            },
+            Self::Newtype { id, name, base } => Self::Newtype {
+                id: *id,
+                name: name.clone(),
+                base: Box::new(f(base)),
+            },
+            Self::Opaque { id, name, args } => Self::Opaque {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(f).collect(),
+            },
+            Self::Class {
+                id,
+                name,
+                args,
+                nullable,
+            } => Self::Class {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(f).collect(),
+                nullable: *nullable,
+            },
+            Self::Trait {
+                id,
+                name,
+                args,
+                nullable,
+            } => Self::Trait {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(f).collect(),
+                nullable: *nullable,
+            },
+            Self::Array {
+                dims,
+                elem,
+                nullable,
+            } => Self::Array {
+                dims: *dims,
+                elem: Box::new(f(elem)),
+                nullable: *nullable,
+            },
+            Self::Bool
+            | Self::Int
+            | Self::Nat
+            | Self::Real
+            | Self::Char
+            | Self::BitVec(_)
+            | Self::Ordinal
+            | Self::Field
+            | Self::Object { .. }
+            | Self::TypeParam { .. }
+            | Self::Proxy(_)
+            | Self::Error => self.clone(),
+        }
+    }
+
+    #[must_use]
     pub fn substitute_params(&self, mapping: &[(u32, Self)]) -> Self {
         if mapping.is_empty() {
             return self.clone();
@@ -138,99 +226,17 @@ impl Ty {
                 .iter()
                 .find(|(pid, _)| pid == id)
                 .map_or_else(|| self.clone(), |(_, rep)| rep.clone()),
-            Self::Seq(t) => Self::Seq(Box::new(t.substitute_params(mapping))),
-            Self::Set(t) => Self::Set(Box::new(t.substitute_params(mapping))),
-            Self::ISet(t) => Self::ISet(Box::new(t.substitute_params(mapping))),
-            Self::MultiSet(t) => Self::MultiSet(Box::new(t.substitute_params(mapping))),
-            Self::Map(k, v) => Self::Map(
-                Box::new(k.substitute_params(mapping)),
-                Box::new(v.substitute_params(mapping)),
-            ),
-            Self::IMap(k, v) => Self::IMap(
-                Box::new(k.substitute_params(mapping)),
-                Box::new(v.substitute_params(mapping)),
-            ),
-            Self::Tuple(elems) => {
-                Self::Tuple(elems.iter().map(|e| e.substitute_params(mapping)).collect())
-            }
-            Self::Ghost(t) => Self::Ghost(Box::new(t.substitute_params(mapping))),
-            Self::Arrow { kind, params, ret } => Self::Arrow {
-                kind: *kind,
-                params: params
-                    .iter()
-                    .map(|p| p.substitute_params(mapping))
-                    .collect(),
-                ret: Box::new(ret.substitute_params(mapping)),
-            },
-            Self::Datatype { id, name, args } => Self::Datatype {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_params(mapping)).collect(),
-            },
-            Self::Subset {
-                id,
-                name,
-                base,
-                args,
-            } => Self::Subset {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.substitute_params(mapping)),
-                args: args.iter().map(|a| a.substitute_params(mapping)).collect(),
-            },
-            Self::Newtype { id, name, base } => Self::Newtype {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.substitute_params(mapping)),
-            },
-            Self::Opaque { id, name, args } => Self::Opaque {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_params(mapping)).collect(),
-            },
-            Self::Class {
-                id,
-                name,
-                args,
-                nullable,
-            } => Self::Class {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_params(mapping)).collect(),
-                nullable: *nullable,
-            },
-            Self::Trait {
-                id,
-                name,
-                args,
-                nullable,
-            } => Self::Trait {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_params(mapping)).collect(),
-                nullable: *nullable,
-            },
-            Self::Array {
-                dims,
-                elem,
-                nullable,
-            } => Self::Array {
-                dims: *dims,
-                elem: Box::new(elem.substitute_params(mapping)),
-                nullable: *nullable,
-            },
-            other => other.clone(),
+            _ => self.map_children(&mut |child| child.substitute_params(mapping)),
         }
     }
 
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn substitute_param_opaques(&self, mapping: &[(DefId, Vec<u32>, Self)]) -> Self {
         if mapping.is_empty() {
             return self.clone();
         }
         match self {
-            Self::Opaque { id, args, name } => {
+            Self::Opaque { id, args, .. } => {
                 if let Some((_, tp_ids, rep)) = mapping.iter().find(|(oid, _, _)| oid == id) {
                     let tp_map: Vec<(u32, Self)> = tp_ids
                         .iter()
@@ -239,108 +245,10 @@ impl Ty {
                         .collect();
                     rep.substitute_params(&tp_map)
                 } else {
-                    Self::Opaque {
-                        id: *id,
-                        name: name.clone(),
-                        args: args
-                            .iter()
-                            .map(|a| a.substitute_param_opaques(mapping))
-                            .collect(),
-                    }
+                    self.map_children(&mut |child| child.substitute_param_opaques(mapping))
                 }
             }
-            Self::Seq(t) => Self::Seq(Box::new(t.substitute_param_opaques(mapping))),
-            Self::Set(t) => Self::Set(Box::new(t.substitute_param_opaques(mapping))),
-            Self::ISet(t) => Self::ISet(Box::new(t.substitute_param_opaques(mapping))),
-            Self::MultiSet(t) => Self::MultiSet(Box::new(t.substitute_param_opaques(mapping))),
-            Self::Map(k, v) => Self::Map(
-                Box::new(k.substitute_param_opaques(mapping)),
-                Box::new(v.substitute_param_opaques(mapping)),
-            ),
-            Self::IMap(k, v) => Self::IMap(
-                Box::new(k.substitute_param_opaques(mapping)),
-                Box::new(v.substitute_param_opaques(mapping)),
-            ),
-            Self::Tuple(elems) => Self::Tuple(
-                elems
-                    .iter()
-                    .map(|e| e.substitute_param_opaques(mapping))
-                    .collect(),
-            ),
-            Self::Ghost(t) => Self::Ghost(Box::new(t.substitute_param_opaques(mapping))),
-            Self::Arrow { kind, params, ret } => Self::Arrow {
-                kind: *kind,
-                params: params
-                    .iter()
-                    .map(|p| p.substitute_param_opaques(mapping))
-                    .collect(),
-                ret: Box::new(ret.substitute_param_opaques(mapping)),
-            },
-            Self::Datatype { id, name, args } => Self::Datatype {
-                id: *id,
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| a.substitute_param_opaques(mapping))
-                    .collect(),
-            },
-            Self::Subset {
-                id,
-                name,
-                base,
-                args,
-            } => Self::Subset {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.substitute_param_opaques(mapping)),
-                args: args
-                    .iter()
-                    .map(|a| a.substitute_param_opaques(mapping))
-                    .collect(),
-            },
-            Self::Newtype { id, name, base } => Self::Newtype {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.substitute_param_opaques(mapping)),
-            },
-            Self::Class {
-                id,
-                name,
-                args,
-                nullable,
-            } => Self::Class {
-                id: *id,
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| a.substitute_param_opaques(mapping))
-                    .collect(),
-                nullable: *nullable,
-            },
-            Self::Trait {
-                id,
-                name,
-                args,
-                nullable,
-            } => Self::Trait {
-                id: *id,
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| a.substitute_param_opaques(mapping))
-                    .collect(),
-                nullable: *nullable,
-            },
-            Self::Array {
-                dims,
-                elem,
-                nullable,
-            } => Self::Array {
-                dims: *dims,
-                elem: Box::new(elem.substitute_param_opaques(mapping)),
-                nullable: *nullable,
-            },
-            _ => self.clone(),
+            _ => self.map_children(&mut |child| child.substitute_param_opaques(mapping)),
         }
     }
 
@@ -350,97 +258,11 @@ impl Ty {
             return self.clone();
         }
         match self {
-            Self::Opaque { id, args, .. } => mapping.iter().find(|(oid, _)| oid == id).map_or_else(
-                || Self::Opaque {
-                    id: *id,
-                    name: match self {
-                        Self::Opaque { name, .. } => name.clone(),
-                        _ => String::new(),
-                    },
-                    args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
-                },
+            Self::Opaque { id, .. } => mapping.iter().find(|(oid, _)| oid == id).map_or_else(
+                || self.map_children(&mut |child| child.substitute_opaques(mapping)),
                 |(_, rep)| rep.clone(),
             ),
-            Self::Seq(t) => Self::Seq(Box::new(t.substitute_opaques(mapping))),
-            Self::Set(t) => Self::Set(Box::new(t.substitute_opaques(mapping))),
-            Self::ISet(t) => Self::ISet(Box::new(t.substitute_opaques(mapping))),
-            Self::MultiSet(t) => Self::MultiSet(Box::new(t.substitute_opaques(mapping))),
-            Self::Map(k, v) => Self::Map(
-                Box::new(k.substitute_opaques(mapping)),
-                Box::new(v.substitute_opaques(mapping)),
-            ),
-            Self::IMap(k, v) => Self::IMap(
-                Box::new(k.substitute_opaques(mapping)),
-                Box::new(v.substitute_opaques(mapping)),
-            ),
-            Self::Tuple(elems) => Self::Tuple(
-                elems
-                    .iter()
-                    .map(|e| e.substitute_opaques(mapping))
-                    .collect(),
-            ),
-            Self::Ghost(t) => Self::Ghost(Box::new(t.substitute_opaques(mapping))),
-            Self::Arrow { kind, params, ret } => Self::Arrow {
-                kind: *kind,
-                params: params
-                    .iter()
-                    .map(|p| p.substitute_opaques(mapping))
-                    .collect(),
-                ret: Box::new(ret.substitute_opaques(mapping)),
-            },
-            Self::Datatype { id, name, args } => Self::Datatype {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
-            },
-            Self::Subset {
-                id,
-                name,
-                base,
-                args,
-            } => Self::Subset {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.substitute_opaques(mapping)),
-                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
-            },
-            Self::Newtype { id, name, base } => Self::Newtype {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.substitute_opaques(mapping)),
-            },
-            Self::Class {
-                id,
-                name,
-                args,
-                nullable,
-            } => Self::Class {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
-                nullable: *nullable,
-            },
-            Self::Trait {
-                id,
-                name,
-                args,
-                nullable,
-            } => Self::Trait {
-                id: *id,
-                name: name.clone(),
-                args: args.iter().map(|a| a.substitute_opaques(mapping)).collect(),
-                nullable: *nullable,
-            },
-            Self::Array {
-                dims,
-                elem,
-                nullable,
-            } => Self::Array {
-                dims: *dims,
-                elem: Box::new(elem.substitute_opaques(mapping)),
-                nullable: *nullable,
-            },
-            other => other.clone(),
+            _ => self.map_children(&mut |child| child.substitute_opaques(mapping)),
         }
     }
 }

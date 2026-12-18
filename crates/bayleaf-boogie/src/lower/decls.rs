@@ -1,14 +1,14 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use bayleaf_resolve::{
-    ClassHir, DatatypeHir, DefId, FieldHir, FunctionHir, MethodHir, NewtypeHir, ResolvedProgram,
-    SubsetTypeHir, TraitHir, Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
-    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    DatatypeHir, DefId, FieldHir, FunctionHir, LocalId, NewtypeHir, ResolvedProgram, SubsetTypeHir,
+    Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
 use crate::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
-use crate::lower::expr::{collect_used_tuple_arities, emit_wf_cmds, lower_expr, wf_expr};
+use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
 use crate::lower::stmt::{emit_proc_wf, lower_method_impl};
 
 #[derive(Default)]
@@ -18,8 +18,8 @@ struct ReachableDefs {
     consts: HashSet<DefId>,
     datatypes: HashSet<DefId>,
     instantiated_datatypes: Vec<(DefId, Vec<Ty>)>,
-    tuple_arities: HashSet<usize>,
-    bv_widths: HashSet<u32>,
+    tuple_arities: BTreeSet<usize>,
+    bv_widths: BTreeSet<u32>,
     subsets: HashSet<DefId>,
     opaques: HashSet<DefId>,
     newtypes: HashSet<DefId>,
@@ -174,7 +174,7 @@ impl<'a> ReachBuilder<'a> {
                 self.visit_ty(v);
             }
             Ty::Tuple(es) => {
-                if es.len() >= 2 {
+                if es.is_empty() || es.len() >= 2 {
                     self.defs.tuple_arities.insert(es.len());
                 }
                 for e in es {
@@ -1003,7 +1003,6 @@ impl<'a> ReachBuilder<'a> {
 pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     let reachable = ReachBuilder::new(&ctx.prog.program, ctx.opts.verify_included_files).run();
     (ctx.heap_funcs, ctx.heap_methods) = compute_heap_usage(&ctx.prog.program);
-    collect_tuple_arities_in_program(ctx, &reachable);
     ctx.tuple_arities
         .extend(reachable.tuple_arities.iter().copied());
     ctx.bv_widths.extend(reachable.bv_widths.iter().copied());
@@ -1038,8 +1037,7 @@ fn emit_type_ctor_decls(ctx: &mut LowerCtx<'_>) {
 }
 
 fn emit_bv_box_decls(ctx: &mut LowerCtx<'_>) {
-    let mut widths: Vec<u32> = ctx.bv_widths.iter().copied().collect();
-    widths.sort_unstable();
+    let widths: Vec<u32> = ctx.bv_widths.iter().copied().collect();
     for w in widths {
         let box_fn = format!("Box_Bv{w}");
         let unbox_fn = format!("Unbox_Bv{w}");
@@ -1084,13 +1082,12 @@ fn emit_extra_fields(ctx: &mut LowerCtx<'_>) {
             _ => None,
         })
         .collect();
-    let mut missing: Vec<String> = ctx
+    let missing: Vec<String> = ctx
         .extra_fields
         .iter()
         .filter(|name| !existing.contains(*name))
         .cloned()
         .collect();
-    missing.sort();
     for fname in missing {
         let uses = vec!["Heap".to_owned(), fname.clone()];
         ctx.decls.push(BoogieDecl::Const {
@@ -1609,24 +1606,6 @@ fn compute_heap_usage(prog: &ResolvedProgram) -> (HashSet<DefId>, HashSet<DefId>
     (heap_funcs, heap_methods)
 }
 
-fn collect_trait_ancestors(
-    ctx: &LowerCtx<'_>,
-    extends: &[Ty],
-    seen: &mut HashSet<DefId>,
-    out: &mut Vec<DefId>,
-) {
-    for ty in extends {
-        if let Ty::Trait { id, .. } = ty.unwrap_subset_base()
-            && seen.insert(*id)
-        {
-            out.push(*id);
-            if let Some(tr) = ctx.traits_by_id.get(id) {
-                collect_trait_ancestors(ctx, &tr.extends, seen, out);
-            }
-        }
-    }
-}
-
 fn emit_field_decls(
     ctx: &mut LowerCtx<'_>,
     owner_def_id: Option<DefId>,
@@ -1713,21 +1692,20 @@ fn emit_field_decls(
 }
 
 fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let classes: Vec<ClassHir> = ctx.prog.program.classes.clone();
-    let traits: Vec<TraitHir> = ctx.prog.program.traits.clone();
+    let prog = ctx.prog;
+    let classes = &prog.program.classes;
+    let traits = &prog.program.traits;
     let mut trait_implementors: HashMap<DefId, Vec<DefId>> = HashMap::new();
-    for cls in &classes {
+    for cls in classes {
         if !reachable.classes.contains(&cls.id) {
             continue;
         }
-        let mut ancestors = Vec::new();
-        collect_trait_ancestors(ctx, &cls.extends, &mut HashSet::new(), &mut ancestors);
-        for tid in ancestors {
+        for tid in ctx.collect_trait_ancestors(&cls.extends) {
             trait_implementors.entry(tid).or_default().push(cls.id);
         }
     }
     let mut seen = HashSet::new();
-    for tr in &traits {
+    for tr in traits {
         if reachable.traits.contains(&tr.id) {
             let impls = trait_implementors
                 .get(&tr.id)
@@ -1742,7 +1720,7 @@ fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             );
         }
     }
-    for cls in &classes {
+    for cls in classes {
         if reachable.classes.contains(&cls.id) {
             let cid = [cls.id];
             emit_field_decls(
@@ -1795,76 +1773,6 @@ fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 });
             }
         }
-    }
-}
-
-fn collect_tuple_arities_in_program(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let mut arities = HashSet::new();
-    for f in &ctx.prog.program.functions {
-        if !reachable.funcs.contains(&f.id) {
-            continue;
-        }
-        for p in &f.params {
-            collect_ty_tuples(&p.ty, &mut arities);
-        }
-        collect_ty_tuples(&f.return_ty, &mut arities);
-        if let Some(b) = &f.body {
-            collect_used_tuple_arities(b, &mut arities);
-        }
-        for r in &f.requires {
-            collect_used_tuple_arities(&r.expr, &mut arities);
-        }
-        for e in &f.ensures {
-            collect_used_tuple_arities(&e.expr, &mut arities);
-        }
-    }
-    for m in &ctx.prog.program.methods {
-        if !reachable.methods.contains(&m.id) {
-            continue;
-        }
-        for p in &m.params {
-            collect_ty_tuples(&p.ty, &mut arities);
-        }
-        for r in &m.returns {
-            collect_ty_tuples(&r.ty, &mut arities);
-        }
-        for r in &m.requires {
-            collect_used_tuple_arities(&r.expr, &mut arities);
-        }
-        for e in &m.ensures {
-            collect_used_tuple_arities(&e.expr, &mut arities);
-        }
-    }
-    ctx.tuple_arities = arities;
-}
-
-fn collect_ty_tuples(ty: &Ty, out: &mut HashSet<usize>) {
-    match ty {
-        Ty::Tuple(elems) => {
-            if elems.len() >= 2 {
-                out.insert(elems.len());
-            }
-            for e in elems {
-                collect_ty_tuples(e, out);
-            }
-        }
-        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => collect_ty_tuples(t, out),
-        Ty::Map(k, v) | Ty::IMap(k, v) => {
-            collect_ty_tuples(k, out);
-            collect_ty_tuples(v, out);
-        }
-        Ty::Datatype { args, .. } | Ty::Subset { args, .. } | Ty::Opaque { args, .. } => {
-            for a in args {
-                collect_ty_tuples(a, out);
-            }
-        }
-        Ty::Arrow { params, ret, .. } => {
-            for p in params {
-                collect_ty_tuples(p, out);
-            }
-            collect_ty_tuples(ret, out);
-        }
-        _ => {}
     }
 }
 
@@ -2020,7 +1928,6 @@ fn emit_container_rank_axioms(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn emit_alloc_collection_helpers(ctx: &mut LowerCtx<'_>) {
     emit_alloc_set_ref_helper(ctx);
     emit_alloc_seq_ref_helper(ctx);
@@ -2156,16 +2063,16 @@ fn emit_alloc_seq_ref_helper(ctx: &mut LowerCtx<'_>) {
 fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     ctx.alloc_datatypes = compute_alloc_datatypes(ctx, reachable);
     let instantiated_specs = seed_instantiated_datatypes(ctx, reachable);
-    let datatypes: Vec<DatatypeHir> = ctx.prog.program.datatypes.clone();
-    for dt in datatypes {
+    let prog = ctx.prog;
+    for dt in &prog.program.datatypes {
         if !reachable.datatypes.contains(&dt.id) {
             continue;
         }
-        let (is_name, dt_uses, ctor_names, disc_names, all_fields) = emit_datatype_decls(ctx, &dt);
+        let (is_name, dt_uses, ctor_names, disc_names, all_fields) = emit_datatype_decls(ctx, dt);
         for (c_idx, ctor) in dt.ctors.iter().enumerate() {
             emit_datatype_ctor_axioms(
                 ctx,
-                &dt,
+                dt,
                 c_idx,
                 ctor,
                 &ctor_names[c_idx],
@@ -2174,10 +2081,10 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 &dt_uses,
             );
         }
-        emit_datatype_exhaustiveness_axioms(ctx, &dt, &is_name, &dt_uses, &ctor_names, &disc_names);
-        super::coinduction::emit_codatatype_eq_decls(ctx, &dt, &dt_uses);
+        emit_datatype_exhaustiveness_axioms(ctx, dt, &is_name, &dt_uses, &ctor_names, &disc_names);
+        super::coinduction::emit_codatatype_eq_decls(ctx, dt, &dt_uses);
         if ctx.alloc_datatypes.contains(&dt.id) {
-            emit_datatype_alloc_axioms(ctx, &dt, &ctor_names, &disc_names, &all_fields);
+            emit_datatype_alloc_axioms(ctx, dt, &ctor_names, &disc_names, &all_fields);
         }
     }
     ctx.instantiated_dt_specs.clone_from(&instantiated_specs);
@@ -2550,6 +2457,42 @@ fn compute_alloc_datatypes(ctx: &LowerCtx<'_>, reachable: &ReachableDefs) -> Has
     alloc_dts
 }
 
+fn emit_datatype_destructor_alloc_axioms(
+    ctx: &mut LowerCtx<'_>,
+    dt_bname: &str,
+    ctor_params: &[bayleaf_resolve::DatatypeFieldHir],
+    disc_name: &str,
+    alloc_fn: &str,
+    field_sorts: &HashMap<&str, &BoogieSort>,
+) {
+    let h = BoogieExpr::var("h");
+    let dvar = BoogieExpr::var("d");
+    let disc_term = BoogieExpr::app(disc_name, vec![dvar.clone()]);
+    let alloc_d = BoogieExpr::app(alloc_fn, vec![h.clone(), dvar.clone()]);
+    let ax_uses = vec![alloc_fn.to_owned()];
+    for field in ctor_params {
+        let expected_sort = ctx.sort_of_ty(&field.ty);
+        if field_sorts.get(field.name.as_str()).copied() != Some(&expected_sort) {
+            continue;
+        }
+        let f_expr = BoogieExpr::app(format!("{dt_bname}.{}", field.name), vec![dvar.clone()]);
+        if let Some(fac) = ctx.alloc_constraint(&f_expr, &field.ty, &h) {
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr: BoogieExpr::forall(
+                    vec![
+                        ("h".to_owned(), BoogieSort::Heap),
+                        ("d".to_owned(), BoogieSort::Datatype),
+                    ],
+                    vec![vec![alloc_d.clone(), f_expr]],
+                    None,
+                    BoogieExpr::implies(BoogieExpr::and(alloc_d.clone(), disc_term.clone()), fac),
+                ),
+                uses: ax_uses.clone(),
+            });
+        }
+    }
+}
+
 fn emit_datatype_alloc_axioms(
     ctx: &mut LowerCtx<'_>,
     dt: &DatatypeHir,
@@ -2610,37 +2553,14 @@ fn emit_datatype_alloc_axioms(
             uses: ax_uses.clone(),
         });
 
-        // Destructor unfolding axioms (multi-triggered on {$Alloc#dt(h, d), dt.field(d)})
-        let dvar = BoogieExpr::var("d");
-        let disc_term = BoogieExpr::app(&disc_names[c_idx], vec![dvar.clone()]);
-        let alloc_d = BoogieExpr::app(&alloc_fn, vec![h.clone(), dvar.clone()]);
-        for field in &ctor.params {
-            let expected_sort = ctx.sort_of_ty(&field.ty);
-            if field_sorts.get(field.name.as_str()).copied() != Some(&expected_sort) {
-                continue;
-            }
-            let f_expr = BoogieExpr::app(
-                format!("{}.{}", dt.boogie_name, field.name),
-                vec![dvar.clone()],
-            );
-            if let Some(fac) = ctx.alloc_constraint(&f_expr, &field.ty, &h) {
-                ctx.decls.push(BoogieDecl::Axiom {
-                    expr: BoogieExpr::forall(
-                        vec![
-                            ("h".to_owned(), BoogieSort::Heap),
-                            ("d".to_owned(), BoogieSort::Datatype),
-                        ],
-                        vec![vec![alloc_d.clone(), f_expr]],
-                        None,
-                        BoogieExpr::implies(
-                            BoogieExpr::and(alloc_d.clone(), disc_term.clone()),
-                            fac,
-                        ),
-                    ),
-                    uses: ax_uses.clone(),
-                });
-            }
-        }
+        emit_datatype_destructor_alloc_axioms(
+            ctx,
+            &dt.boogie_name,
+            &ctor.params,
+            &disc_names[c_idx],
+            &alloc_fn,
+            &field_sorts,
+        );
     }
 
     // Heap monotonicity axiom
@@ -2806,7 +2726,7 @@ fn emit_instantiated_datatype_predicates(
     specs: &[(DefId, Vec<Ty>, String)],
 ) {
     for (id, args, inst_is_name) in specs {
-        let Some(dt) = ctx.datatypes_by_id.get(id).copied().cloned() else {
+        let Some(dt) = ctx.datatypes_by_id.get(id).copied() else {
             continue;
         };
         let inst_uses = vec![inst_is_name.clone()];
@@ -2840,7 +2760,7 @@ fn emit_instantiated_datatype_predicates(
             .map(|(tp, arg)| (tp.id, arg.clone()))
             .collect();
         for ctor in &dt.ctors {
-            emit_instantiated_ctor_axioms(ctx, &dt, ctor, &mapping, inst_is_name, &inst_uses);
+            emit_instantiated_ctor_axioms(ctx, dt, ctor, &mapping, inst_is_name, &inst_uses);
         }
     }
 }
@@ -2974,6 +2894,25 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
                 uses: uses.clone(),
             });
         }
+        if arity == 0 {
+            let unit_val = BoogieExpr::app(&ctor_name, Vec::new());
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr: BoogieExpr::app(&is_name, vec![unit_val.clone()]),
+                uses: uses.clone(),
+            });
+            let d = BoogieExpr::var("d");
+            let is_d = BoogieExpr::app(&is_name, vec![d.clone()]);
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr: BoogieExpr::forall(
+                    vec![("d".to_owned(), BoogieSort::Datatype)],
+                    vec![vec![is_d.clone()]],
+                    None,
+                    BoogieExpr::implies(is_d, BoogieExpr::eq(d, unit_val)),
+                ),
+                uses,
+            });
+            continue;
+        }
         let vars: Vec<(String, BoogieSort)> = (0..arity)
             .map(|i| (format!("$t{i}"), BoogieSort::Box))
             .collect();
@@ -3078,8 +3017,8 @@ fn emit_map_items_tuple_axioms(ctx: &mut LowerCtx<'_>, ctor_name: &str, is_name:
 }
 
 fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let subsets: Vec<SubsetTypeHir> = ctx.prog.program.subsets.clone();
-    for sub in subsets {
+    let prog = ctx.prog;
+    for sub in &prog.program.subsets {
         if !reachable.subsets.contains(&sub.id) {
             continue;
         }
@@ -3108,8 +3047,8 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
 }
 
 fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let newtypes: Vec<NewtypeHir> = ctx.prog.program.newtypes.clone();
-    for nt in newtypes {
+    let prog = ctx.prog;
+    for nt in &prog.program.newtypes {
         if !reachable.newtypes.contains(&nt.id) {
             continue;
         }
@@ -3204,6 +3143,9 @@ fn default_witness_expr(ctx: &LowerCtx<'_>, ty: &Ty) -> DefaultWitness {
             } else {
                 DefaultWitness::ExistsCheck
             }
+        }
+        Ty::Tuple(es) if es.is_empty() => {
+            DefaultWitness::SomeExpr(BoogieExpr::app("#_System._tuple#0._#Make0", Vec::new()))
         }
         _ => DefaultWitness::Skip,
     }
@@ -3391,14 +3333,14 @@ fn const_owner_ty(ctx: &LowerCtx<'_>, owner: DefId) -> Option<Ty> {
         })
 }
 
-fn emit_const_wellformedness(
+fn emit_const_wf_proc(
     ctx: &mut LowerCtx<'_>,
     c: &bayleaf_resolve::ConstHir,
+    owner_ty: Option<&Ty>,
     init: &TypedExpr,
     rhs: &BoogieExpr,
-    owner_ty: Option<&Ty>,
-    env: &HashMap<bayleaf_resolve::LocalId, BoogieExpr>,
 ) {
+    let env = HashMap::new();
     let const_uses_heap = expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods);
     ctx.heap_in_scope = const_uses_heap;
     let mut wf_params = Vec::new();
@@ -3418,7 +3360,7 @@ fn emit_const_wellformedness(
         }
     }
     let mut wf_guards = Vec::new();
-    wf_expr(ctx, init, env, None, &mut wf_guards);
+    wf_expr(ctx, init, &env, None, &mut wf_guards);
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
     if let Some(tc) = ctx.type_constraint(rhs, &c.ty) {
         let meta = ctx.alloc_assert(
@@ -3448,8 +3390,8 @@ fn emit_const_wellformedness(
 }
 
 fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let consts = ctx.prog.program.consts.clone();
-    for c in consts {
+    let prog = ctx.prog;
+    for c in &prog.program.consts {
         if !reachable.consts.contains(&c.id) {
             continue;
         }
@@ -3466,7 +3408,7 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             ctx.cur_this_sort = Some(this_sort);
         }
 
-        let c_name = super::const_boogie_name(&c);
+        let c_name = super::const_boogie_name(c);
         let sort = ctx.sort_of_ty(&c.ty);
         let uses = vec![c_name.clone()];
         ctx.decls.push(BoogieDecl::Const {
@@ -3505,7 +3447,7 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 ctx.decls.push(BoogieDecl::Axiom { expr: eq, uses });
             }
             if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
-                emit_const_wellformedness(ctx, &c, init, &rhs, owner_ty.as_ref(), &env);
+                emit_const_wf_proc(ctx, c, owner_ty.as_ref(), init, &rhs);
             }
         }
         ctx.cur_this = prev_this;
@@ -3817,7 +3759,8 @@ fn emit_specialized_generic_dt_instance(
         f_args.push(pv.clone());
         cc_args.push(pv.clone());
         let inst_ty = p.ty.substitute_params(&mapping);
-        if let Some(tc) = ctx.type_constraint(&pv, &inst_ty) {
+        let pv_inst = ctx.coerce_to_expected_sort(pv, &p.ty, &inst_ty);
+        if let Some(tc) = ctx.type_constraint(&pv_inst, &inst_ty) {
             prem = BoogieExpr::and(prem.clone(), tc);
         }
     };
@@ -4100,13 +4043,13 @@ fn emit_function_frame_axiom(
 
 #[allow(clippy::too_many_lines)]
 fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let funcs: Vec<FunctionHir> = ctx.prog.program.functions.clone();
-    for f in funcs {
+    let prog = ctx.prog;
+    for f in &prog.program.functions {
         if !reachable.funcs.contains(&f.id) {
             continue;
         }
         let uses_heap = ctx.heap_funcs.contains(&f.id);
-        let is_twostate = is_twostate_fn(&f);
+        let is_twostate = is_twostate_fn(f);
         let mut params: Vec<(String, BoogieSort)> = Vec::new();
         let mut value_params: Vec<(String, BoogieSort)> = Vec::new();
         let mut req_params: Vec<(String, BoogieSort)> = Vec::new();
@@ -4295,7 +4238,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
         super::coinduction::emit_extreme_predicate_prefix(
             ctx,
-            &f,
+            f,
             uses_heap,
             &type_tag_vars,
             &req_params,
@@ -4381,7 +4324,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 uses: uses.clone(),
             });
         }
-        emit_specialized_generic_dt_consequences(ctx, &f, uses_heap, is_twostate, &uses);
+        emit_specialized_generic_dt_consequences(ctx, f, uses_heap, is_twostate, &uses);
 
         // Definition axiom (for functions with a body)
         if let Some(body) = &f.body {
@@ -4605,17 +4548,17 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 }
             }
         }
-        emit_older_consequence_axiom(ctx, &f, uses_heap, &type_tag_vars);
-        emit_function_frame_axiom(ctx, &f, uses_heap, &type_tag_vars);
+        emit_older_consequence_axiom(ctx, f, uses_heap, &type_tag_vars);
+        emit_function_frame_axiom(ctx, f, uses_heap, &type_tag_vars);
         ctx.cur_this = None;
         ctx.cur_this_sort = None;
         ctx.heap_in_scope = prev_heap_in_scope;
         ctx.active_type_param_tags = prev_tp_tags;
-        emit_trait_dispatch_bridge(ctx, &f);
+        emit_trait_dispatch_bridge(ctx, f);
 
         // Well-formedness check procedure
         if !f.verify_disabled && !f.is_axiom && (!f.is_included || ctx.opts.verify_included_files) {
-            emit_proc_wf(ctx, &f);
+            emit_proc_wf(ctx, f);
         }
 
         // Optional `by method` implementation procedure
@@ -4624,7 +4567,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             && !f.is_axiom
             && (!f.is_included || ctx.opts.verify_included_files)
         {
-            crate::lower::stmt::lower_function_by_method(ctx, &f);
+            crate::lower::stmt::lower_function_by_method(ctx, f);
         }
     }
 }
@@ -4720,13 +4663,20 @@ fn collect_can_calls_walk(
                     req_args.push(ctx.type_tag_expr(&ta));
                 }
                 if !callee.is_static
-                    && callee.this_param.is_some()
+                    && let Some(tp) = &callee.this_param
                     && let Some(r) = receiver
                 {
-                    req_args.push(lower_expr(ctx, r, env, fuel.cloned()));
+                    let lr = lower_expr(ctx, r, env, fuel.cloned());
+                    req_args.push(ctx.coerce_to_expected_sort(lr, &r.ty, &tp.ty));
                 }
-                for a in args {
-                    req_args.push(lower_expr(ctx, a, env, fuel.cloned()));
+                for (i, a) in args.iter().enumerate() {
+                    let la = lower_expr(ctx, a, env, fuel.cloned());
+                    let coerced = if let Some(p) = callee.params.get(i) {
+                        ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
+                    } else {
+                        la
+                    };
+                    req_args.push(coerced);
                 }
                 let can_call_expr =
                     BoogieExpr::app(format!("{}#canCall", callee.boogie_name), req_args);
@@ -4907,11 +4857,227 @@ fn collect_can_calls_walk(
     }
 }
 
-fn expr_uses_any_local(
-    expr: &bayleaf_resolve::TypedExpr,
-    set: &HashSet<bayleaf_resolve::LocalId>,
-) -> bool {
-    use bayleaf_resolve::TypedExprKind;
+fn without_var_decls(set: &HashSet<LocalId>, vars: &[VarDeclHir]) -> HashSet<LocalId> {
+    let mut inner = set.clone();
+    for v in vars {
+        inner.remove(&v.id);
+    }
+    inner
+}
+
+fn collect_pattern_bound_ids(pat: &TypedPattern, out: &mut Vec<LocalId>) {
+    match pat {
+        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
+        TypedPattern::Var(v) => out.push(v.id),
+        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
+            for a in args {
+                collect_pattern_bound_ids(a, out);
+            }
+        }
+        TypedPattern::Or { left, right, .. } => {
+            collect_pattern_bound_ids(left, out);
+            collect_pattern_bound_ids(right, out);
+        }
+    }
+}
+
+fn assign_lhs_uses_any_local(lhs: &TypedAssignLhs, set: &HashSet<LocalId>) -> bool {
+    match lhs {
+        TypedAssignLhs::Local(id, ..) => set.contains(id),
+        TypedAssignLhs::Field { receiver, .. } => expr_uses_any_local(receiver, set),
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            expr_uses_any_local(receiver, set)
+                || indices.iter().any(|i| expr_uses_any_local(i, set))
+        }
+    }
+}
+
+fn any_expr_uses_local(exprs: &[TypedExpr], set: &HashSet<LocalId>) -> bool {
+    exprs.iter().any(|e| expr_uses_any_local(e, set))
+}
+
+fn any_stmt_uses_local(stmts: &[TypedStmt], set: &HashSet<LocalId>) -> bool {
+    stmts.iter().any(|s| stmt_uses_any_local(s, set))
+}
+
+fn opt_expr_uses_local(expr: Option<&TypedExpr>, set: &HashSet<LocalId>) -> bool {
+    expr.is_some_and(|e| expr_uses_any_local(e, set))
+}
+
+fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    match &stmt.kind {
+        TypedStmtKind::Block(stmts) => any_stmt_uses_local(stmts, set),
+        TypedStmtKind::VarDecl { vars, init } => init.as_ref().is_some_and(|i| match i {
+            TypedVarInit::Assign(rhs) => rhs.iter().any(|r| match r {
+                TypedAssignRhs::Expr(e) => expr_uses_any_local(e, set),
+                TypedAssignRhs::Havoc(_) => false,
+            }),
+            TypedVarInit::SuchThat {
+                predicate: pred, ..
+            } => expr_uses_any_local(pred, &without_var_decls(set, vars)),
+        }),
+        TypedStmtKind::Assign { lhs, rhs } => {
+            lhs.iter().any(|l| assign_lhs_uses_any_local(l, set))
+                || rhs.iter().any(|r| match r {
+                    TypedAssignRhs::Expr(e) => expr_uses_any_local(e, set),
+                    TypedAssignRhs::Havoc(_) => false,
+                })
+        }
+        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+            lhs.iter().any(|l| assign_lhs_uses_any_local(l, set))
+                || expr_uses_any_local(predicate, set)
+        }
+        TypedStmtKind::MethodCall {
+            receiver,
+            args,
+            outs,
+            ..
+        } => {
+            opt_expr_uses_local(receiver.as_ref(), set)
+                || any_expr_uses_local(args, set)
+                || outs.iter().any(|o| assign_lhs_uses_any_local(o, set))
+        }
+        TypedStmtKind::ExprStmt(e)
+        | TypedStmtKind::Assume { expr: e, .. }
+        | TypedStmtKind::AssumeWf { expr: e } => expr_uses_any_local(e, set),
+        TypedStmtKind::Assert { expr, by_block, .. } => {
+            expr_uses_any_local(expr, set)
+                || by_block
+                    .as_deref()
+                    .is_some_and(|b| any_stmt_uses_local(b, set))
+        }
+        TypedStmtKind::Expect { expr, msg } => {
+            expr_uses_any_local(expr, set) || opt_expr_uses_local(msg.as_ref(), set)
+        }
+        TypedStmtKind::Return { values } | TypedStmtKind::Print(values) => {
+            any_expr_uses_local(values, set)
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => stmt_uses_any_local(inner, set),
+        TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. } => false,
+        TypedStmtKind::If { .. }
+        | TypedStmtKind::IfCase { .. }
+        | TypedStmtKind::While { .. }
+        | TypedStmtKind::For { .. }
+        | TypedStmtKind::Match { .. }
+        | TypedStmtKind::Calc { .. }
+        | TypedStmtKind::Forall { .. }
+        | TypedStmtKind::Opaque { .. } => stmt_compound_uses_any_local(stmt, set),
+    }
+}
+
+fn loop_stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
+    match &stmt.kind {
+        TypedStmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            modifies,
+            body,
+        } => {
+            opt_expr_uses_local(cond.as_ref(), set)
+                || invariants
+                    .iter()
+                    .any(|cl| expr_uses_any_local(&cl.expr, set))
+                || decreases.iter().any(|d| match d {
+                    TypedDecreases::Expr(e) => expr_uses_any_local(e, set),
+                    TypedDecreases::Star(_) => false,
+                })
+                || any_expr_uses_local(modifies, set)
+                || body.as_deref().is_some_and(|b| any_stmt_uses_local(b, set))
+        }
+        TypedStmtKind::For {
+            var,
+            start,
+            end,
+            invariants,
+            decreases,
+            modifies,
+            body,
+            ..
+        } => {
+            let mut inner = set.clone();
+            inner.remove(&var.id);
+            expr_uses_any_local(start, set)
+                || opt_expr_uses_local(end.as_ref(), set)
+                || invariants
+                    .iter()
+                    .any(|cl| expr_uses_any_local(&cl.expr, &inner))
+                || decreases.iter().any(|d| match d {
+                    TypedDecreases::Expr(e) => expr_uses_any_local(e, &inner),
+                    TypedDecreases::Star(_) => false,
+                })
+                || any_expr_uses_local(modifies, &inner)
+                || body
+                    .as_deref()
+                    .is_some_and(|b| any_stmt_uses_local(b, &inner))
+        }
+        _ => false,
+    }
+}
+
+fn stmt_compound_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
+    match &stmt.kind {
+        TypedStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            opt_expr_uses_local(cond.as_ref(), set)
+                || any_stmt_uses_local(then_branch, set)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|el| stmt_uses_any_local(el, set))
+        }
+        TypedStmtKind::IfCase { cases } => cases
+            .iter()
+            .any(|(g, body, _)| expr_uses_any_local(g, set) || any_stmt_uses_local(body, set)),
+        TypedStmtKind::While { .. } | TypedStmtKind::For { .. } => {
+            loop_stmt_uses_any_local(stmt, set)
+        }
+        TypedStmtKind::Match { scrutinee, cases } => {
+            expr_uses_any_local(scrutinee, set)
+                || cases.iter().any(|c| {
+                    let mut bound = Vec::new();
+                    collect_pattern_bound_ids(&c.pattern, &mut bound);
+                    let mut inner = set.clone();
+                    for id in bound {
+                        inner.remove(&id);
+                    }
+                    any_stmt_uses_local(&c.body, &inner)
+                })
+        }
+        TypedStmtKind::Calc { lines, .. } => lines.iter().any(|l| {
+            expr_uses_any_local(&l.expr, set) || l.hints.iter().any(|h| any_stmt_uses_local(h, set))
+        }),
+        TypedStmtKind::Forall {
+            binders,
+            range,
+            ensures,
+            body,
+        } => {
+            let inner = without_var_decls(set, binders);
+            opt_expr_uses_local(range.as_ref(), &inner)
+                || any_expr_uses_local(ensures, &inner)
+                || body
+                    .as_deref()
+                    .is_some_and(|b| any_stmt_uses_local(b, &inner))
+        }
+        TypedStmtKind::Opaque { ensures, body } => {
+            ensures.iter().any(|e| expr_uses_any_local(&e.expr, set))
+                || any_stmt_uses_local(body, set)
+        }
+        _ => false,
+    }
+}
+
+fn expr_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
     if set.is_empty() {
         return false;
     }
@@ -4921,15 +5087,36 @@ fn expr_uses_any_local(
         | TypedExprKind::Cardinality(inner)
         | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::IsType { expr: inner, .. }
+        | TypedExprKind::DatatypeDiscriminator {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDestructor {
+            receiver: inner, ..
+        }
         | TypedExprKind::FieldRead {
             receiver: inner, ..
         }
         | TypedExprKind::TupleIndex {
             receiver: inner, ..
         }
+        | TypedExprKind::ArrayLength {
+            receiver: inner, ..
+        }
+        | TypedExprKind::MapMember {
+            receiver: inner, ..
+        }
+        | TypedExprKind::RealFloor(inner)
+        | TypedExprKind::Old { expr: inner, .. }
+        | TypedExprKind::Fresh { expr: inner, .. }
+        | TypedExprKind::Allocated(inner)
         | TypedExprKind::MultiSetFrom(inner) => expr_uses_any_local(inner, set),
-        TypedExprKind::Binary { left, right, .. } => {
-            expr_uses_any_local(left, set) || expr_uses_any_local(right, set)
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => expr_uses_any_local(left, set) || expr_uses_any_local(right, set),
+        TypedExprKind::ChainedRel { first, ops } => {
+            expr_uses_any_local(first, set) || ops.iter().any(|(_, r)| expr_uses_any_local(r, set))
         }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
             expr_uses_any_local(k, set)
@@ -4945,33 +5132,153 @@ fn expr_uses_any_local(
                 || expr_uses_any_local(then_branch, set)
                 || expr_uses_any_local(else_branch, set)
         }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            expr_uses_any_local(receiver, set)
+                || expr_uses_any_local(index, set)
+                || expr_uses_any_local(value, set)
+        }
+        TypedExprKind::Tuple(_)
+        | TypedExprKind::SeqDisplay(_)
+        | TypedExprKind::SetDisplay { .. }
+        | TypedExprKind::MultiSetDisplay(_)
+        | TypedExprKind::DatatypeCtor { .. }
+        | TypedExprKind::NewObject { .. }
+        | TypedExprKind::Unchanged { .. }
+        | TypedExprKind::MapDisplay { .. }
+        | TypedExprKind::DatatypeUpdate { .. }
+        | TypedExprKind::FunctionCall { .. }
+        | TypedExprKind::Apply { .. }
+        | TypedExprKind::ArrowRequires { .. }
+        | TypedExprKind::ArrowReads { .. } => expr_agg_uses_any_local(expr, set),
+        TypedExprKind::Let { .. }
+        | TypedExprKind::SetComprehension { .. }
+        | TypedExprKind::Quantifier { .. }
+        | TypedExprKind::Lambda { .. }
+        | TypedExprKind::Match { .. }
+        | TypedExprKind::Index { .. }
+        | TypedExprKind::Slice { .. }
+        | TypedExprKind::MemLoc { .. }
+        | TypedExprKind::NewArray { .. }
+        | TypedExprKind::StmtExpr { .. } => expr_compound_uses_any_local(expr, set),
+        TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::This
+        | TypedExprKind::Null
+        | TypedExprKind::Error
+        | TypedExprKind::Unreachable => false,
+    }
+}
+
+fn expr_agg_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
+    match &expr.kind {
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs) => xs.iter().any(|x| expr_uses_any_local(x, set)),
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. }
+        | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. } => any_expr_uses_local(xs, set),
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_uses_any_local(k, set) || expr_uses_any_local(v, set)),
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            expr_uses_any_local(receiver, set)
+                || updates.iter().any(|(_, v)| expr_uses_any_local(v, set))
+        }
         TypedExprKind::FunctionCall {
             receiver,
             args,
             prefix_k,
             ..
         } => {
-            prefix_k
-                .as_deref()
-                .is_some_and(|k| expr_uses_any_local(k, set))
-                || receiver
-                    .as_deref()
-                    .is_some_and(|r| expr_uses_any_local(r, set))
-                || args.iter().any(|a| expr_uses_any_local(a, set))
+            opt_expr_uses_local(prefix_k.as_deref(), set)
+                || opt_expr_uses_local(receiver.as_deref(), set)
+                || any_expr_uses_local(args, set)
         }
-        TypedExprKind::DatatypeCtor { args, .. } | TypedExprKind::Apply { args, .. } => {
-            args.iter().any(|a| expr_uses_any_local(a, set))
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            expr_uses_any_local(callee, set) || any_expr_uses_local(args, set)
         }
-        TypedExprKind::Let { rhs, body, .. } => {
-            rhs.iter().any(|r| expr_uses_any_local(r, set)) || expr_uses_any_local(body, set)
+        _ => false,
+    }
+}
+
+fn expr_compound_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
+    match &expr.kind {
+        TypedExprKind::Let {
+            vars,
+            is_such_that,
+            rhs,
+            body,
+            ..
+        } => {
+            let inner = without_var_decls(set, vars);
+            let rhs_set = if *is_such_that { &inner } else { set };
+            any_expr_uses_local(rhs, rhs_set) || expr_uses_any_local(body, &inner)
+        }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            let inner = without_var_decls(set, binders);
+            opt_expr_uses_local(range.as_deref(), &inner)
+                || opt_expr_uses_local(term.as_deref(), &inner)
+                || opt_expr_uses_local(map_val.as_deref(), &inner)
+                || triggers.iter().any(|tg| any_expr_uses_local(tg, &inner))
+        }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            triggers,
+            ..
+        } => {
+            let inner = without_var_decls(set, binders);
+            opt_expr_uses_local(range.as_deref(), &inner)
+                || expr_uses_any_local(body, &inner)
+                || triggers.iter().any(|tg| any_expr_uses_local(tg, &inner))
+        }
+        TypedExprKind::Lambda {
+            params,
+            requires,
+            reads,
+            body,
+            ..
+        } => {
+            let inner = without_var_decls(set, params);
+            any_expr_uses_local(requires, &inner)
+                || any_expr_uses_local(reads, &inner)
+                || expr_uses_any_local(body, &inner)
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            expr_uses_any_local(scrutinee, set)
+                || cases.iter().any(|c| {
+                    let mut bound = Vec::new();
+                    collect_pattern_bound_ids(&c.pattern, &mut bound);
+                    let mut inner = set.clone();
+                    for id in bound {
+                        inner.remove(&id);
+                    }
+                    expr_uses_any_local(&c.body, &inner)
+                })
         }
         TypedExprKind::Index { receiver, indices } => {
-            expr_uses_any_local(receiver, set)
-                || indices.iter().any(|i| expr_uses_any_local(i, set))
+            expr_uses_any_local(receiver, set) || any_expr_uses_local(indices, set)
         }
         TypedExprKind::Slice {
             receiver,
@@ -4979,10 +5286,17 @@ fn expr_uses_any_local(
             end,
         } => {
             expr_uses_any_local(receiver, set)
-                || start
-                    .as_deref()
-                    .is_some_and(|x| expr_uses_any_local(x, set))
-                || end.as_deref().is_some_and(|x| expr_uses_any_local(x, set))
+                || opt_expr_uses_local(start.as_deref(), set)
+                || opt_expr_uses_local(end.as_deref(), set)
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => opt_expr_uses_local(receiver.as_deref(), set) || any_expr_uses_local(indices, set),
+        TypedExprKind::NewArray { dims, init, .. } => {
+            any_expr_uses_local(dims, set) || opt_expr_uses_local(init.as_deref(), set)
+        }
+        TypedExprKind::StmtExpr { stmt, expr } => {
+            stmt_uses_any_local(stmt, set) || expr_uses_any_local(expr, set)
         }
         _ => false,
     }
@@ -5008,14 +5322,14 @@ fn expr_calls_any_recursive(expr: &TypedExpr, ctx: &LowerCtx<'_>) -> bool {
 }
 
 fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let methods: Vec<MethodHir> = ctx.prog.program.methods.clone();
-    for m in methods {
+    let prog = ctx.prog;
+    for m in &prog.program.methods {
         if reachable.methods.contains(&m.id)
             && (!m.is_included || ctx.opts.verify_included_files)
             && !m.verify_disabled
             && !m.is_axiom
         {
-            lower_method_impl(ctx, &m);
+            lower_method_impl(ctx, m);
         }
     }
 }
