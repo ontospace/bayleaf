@@ -84,6 +84,8 @@ struct RustCtx<'a> {
     locals: HashMap<LocalId, String>,
     ghost_locals: HashSet<LocalId>,
     in_scope_type_params: HashSet<String>,
+    loop_labels: Vec<String>,
+    pending_loop_label: Option<String>,
     loop_label_counter: usize,
     out: String,
     indent: usize,
@@ -152,6 +154,8 @@ impl<'a> RustCtx<'a> {
             locals: HashMap::new(),
             ghost_locals: HashSet::new(),
             in_scope_type_params: HashSet::new(),
+            loop_labels: Vec::new(),
+            pending_loop_label: None,
             loop_label_counter: 0,
             out: String::with_capacity(8192),
             indent: 0,
@@ -354,7 +358,9 @@ impl Mul for DafnyReal { type Output = Self; fn mul(self, r: Self) -> Self { Sel
 impl Div for DafnyReal { type Output = Self; fn div(self, r: Self) -> Self { Self(self.0 / r.0) } }
 impl Rem for DafnyReal { type Output = Self; fn rem(self, r: Self) -> Self { Self(self.0 % r.0) } }
 impl DafnyPrint for DafnyReal {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}", self.0) }
+    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.fract() == 0.0 { write!(f, "{:.1}", self.0) } else { write!(f, "{}", self.0) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -648,14 +654,127 @@ fn emit_datatype(ctx: &mut RustCtx<'_>, dt: &DatatypeHir) {
     ctx.line("}");
     ctx.indent -= 1;
     ctx.line("}");
+    emit_datatype_default(ctx, dt, &name, &tp_use);
     ctx.out.push('\n');
+}
+
+fn emit_datatype_default(ctx: &mut RustCtx<'_>, dt: &DatatypeHir, name: &str, tp_use: &str) {
+    let default_bounds = fmt_type_params_decl(&dt.type_params, ": Default");
+    ctx.line(&format!(
+        "impl{default_bounds} Default for {name}{tp_use} {{"
+    ));
+    ctx.indent += 1;
+    ctx.line("fn default() -> Self {");
+    ctx.indent += 1;
+    let chosen = dt
+        .ctors
+        .iter()
+        .find(|c| {
+            !c.params
+                .iter()
+                .any(|p| !p.is_ghost && ty_mentions_dt_id(ctx.cp, &p.ty, dt.id))
+        })
+        .or_else(|| {
+            (!dt.is_codatatype).then(|| &dt.ctors[0]).filter(|c| {
+                !c.params
+                    .iter()
+                    .any(|p| !p.is_ghost && ty_mentions_dt_id(ctx.cp, &p.ty, dt.id))
+            })
+        });
+    if let Some(ctor) = chosen {
+        let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
+        let non_ghost: Vec<&bayleaf_resolve::hir::DatatypeFieldHir> =
+            ctor.params.iter().filter(|p| !p.is_ghost).collect();
+        if non_ghost.is_empty() {
+            ctx.line(&format!("Self::{cname}"));
+        } else {
+            let fields: Vec<String> = non_ghost
+                .iter()
+                .map(|p| {
+                    let fname = sanitize_ident(&p.name, RUST_RESERVED);
+                    let def = rust_default(ctx, &p.ty);
+                    let val = if is_boxed_dt_field(ctx.cp, &p.ty) {
+                        format!("Box::new({def})")
+                    } else {
+                        def
+                    };
+                    format!("{fname}: {val}")
+                })
+                .collect();
+            ctx.line(&format!("Self::{cname} {{ {} }}", fields.join(", ")));
+        }
+    } else {
+        ctx.line("panic!(\"no finite default value for recursive datatype\")");
+    }
+    ctx.indent -= 1;
+    ctx.line("}");
+    ctx.indent -= 1;
+    ctx.line("}");
+}
+
+fn emit_class_default(
+    ctx: &mut RustCtx<'_>,
+    cls: &ClassHir,
+    inst_consts: &[&ConstHir],
+    name: &str,
+    tp_use: &str,
+) {
+    let def_bounds = fmt_type_params_decl(&cls.type_params, ": Default");
+    ctx.line(&format!("impl{def_bounds} Default for {name}{tp_use} {{"));
+    ctx.indent += 1;
+    ctx.line("fn default() -> Self {");
+    ctx.indent += 1;
+    ctx.line("Self {");
+    ctx.indent += 1;
+    for fld in &cls.fields {
+        if !fld.is_ghost {
+            let fname = sanitize_ident(&fld.name, RUST_RESERVED);
+            let fdef = rust_default(ctx, &fld.ty);
+            ctx.line(&format!("{fname}: {fdef},"));
+        }
+    }
+    for c in inst_consts {
+        let fname = sanitize_ident(&c.name, RUST_RESERVED);
+        let val = if let Some(e) = &c.init {
+            rust_expr(ctx, e)
+        } else {
+            rust_default(ctx, &c.ty)
+        };
+        ctx.line(&format!("{fname}: {val},"));
+    }
+    if !cls.type_params.is_empty() {
+        ctx.line("_phantom: std::marker::PhantomData,");
+    }
+    ctx.indent -= 1;
+    ctx.line("}");
+    ctx.indent -= 1;
+    ctx.line("}");
+    ctx.indent -= 1;
+    ctx.line("}");
 }
 
 fn emit_class(ctx: &mut RustCtx<'_>, cls: &ClassHir) {
     let name = ctx.ty_name(cls.id);
     let tp_decl = fmt_type_params_decl(&cls.type_params, ": Default");
     let tp_use = fmt_type_params_use(&cls.type_params);
-    ctx.line("#[derive(Clone, Debug, Default)]");
+    let inst_consts: Vec<&ConstHir> = ctx
+        .cp
+        .program
+        .consts
+        .iter()
+        .filter(|c| {
+            !c.is_ghost
+                && !c.is_static
+                && c.enclosing_type == Some(cls.id)
+                && !cls.fields.iter().any(|f| !f.is_ghost && f.name == c.name)
+        })
+        .collect();
+    let has_const_init = inst_consts.iter().any(|c| c.init.is_some());
+    if has_const_init {
+        ctx.line("#[derive(Clone, Debug)]");
+    } else {
+        ctx.line("#[derive(Clone, Debug, Default)]");
+    }
     ctx.line(&format!("struct {name}{tp_decl} {{"));
     ctx.indent += 1;
     for fld in &cls.fields {
@@ -665,6 +784,11 @@ fn emit_class(ctx: &mut RustCtx<'_>, cls: &ClassHir) {
             ctx.line(&format!("pub {fname}: {fty},"));
         }
     }
+    for c in &inst_consts {
+        let fname = sanitize_ident(&c.name, RUST_RESERVED);
+        let fty = rust_ty(ctx, &c.ty);
+        ctx.line(&format!("pub {fname}: {fty},"));
+    }
     if let Some(pt) = phantom_tuple_ty(&cls.type_params) {
         ctx.line(&format!(
             "pub _phantom: std::marker::PhantomData<fn() -> {pt}>,"
@@ -672,6 +796,9 @@ fn emit_class(ctx: &mut RustCtx<'_>, cls: &ClassHir) {
     }
     ctx.indent -= 1;
     ctx.line("}");
+    if has_const_init {
+        emit_class_default(ctx, cls, &inst_consts, &name, &tp_use);
+    }
 
     let funcs: Vec<&FunctionHir> = cls
         .functions
@@ -903,10 +1030,16 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             }
         }
         TypedStmtKind::While { cond, body, .. } => {
+            let lbl = ctx.pending_loop_label.take().unwrap_or_else(|| {
+                let id = format!("__loop_{}", ctx.loop_label_counter);
+                ctx.loop_label_counter += 1;
+                id
+            });
             let cs = cond
                 .as_ref()
                 .map_or_else(|| "true".to_owned(), |c| rust_expr(ctx, c));
-            ctx.line(&format!("while {cs} {{"));
+            ctx.loop_labels.push(lbl.clone());
+            ctx.line(&format!("'{lbl}: while {cs} {{"));
             ctx.indent += 1;
             if let Some(b) = body {
                 for s in b {
@@ -915,6 +1048,7 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             }
             ctx.indent -= 1;
             ctx.line("}");
+            ctx.loop_labels.pop();
         }
         TypedStmtKind::For {
             var,
@@ -924,6 +1058,11 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
             body,
             ..
         } => {
+            let lbl = ctx.pending_loop_label.take().unwrap_or_else(|| {
+                let id = format!("__loop_{}", ctx.loop_label_counter);
+                ctx.loop_label_counter += 1;
+                id
+            });
             let vname = ctx.local_name(var);
             let ss = rust_expr(ctx, start);
             ctx.line(&format!("let mut {vname}: i128 = {ss};"));
@@ -932,10 +1071,11 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 let limit_var = format!("_for_end_{}", ctx.loop_label_counter);
                 ctx.loop_label_counter += 1;
                 ctx.line(&format!("let {limit_var}: i128 = {es};"));
+                ctx.loop_labels.push(lbl.clone());
                 if *dir == ForDir::To {
-                    ctx.line(&format!("while {vname} < {limit_var} {{"));
+                    ctx.line(&format!("'{lbl}: while {vname} < {limit_var} {{"));
                 } else {
-                    ctx.line(&format!("while {vname} > {limit_var} {{"));
+                    ctx.line(&format!("'{lbl}: while {vname} > {limit_var} {{"));
                     ctx.line(&format!("    {vname} -= 1;"));
                 }
                 ctx.indent += 1;
@@ -949,6 +1089,7 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 }
                 ctx.indent -= 1;
                 ctx.line("}");
+                ctx.loop_labels.pop();
             }
         }
         TypedStmtKind::Match { scrutinee, cases } => {
@@ -1020,9 +1161,43 @@ fn emit_method_stmt(ctx: &mut RustCtx<'_>, stmt: &TypedStmt, ret_vars: &[&VarDec
                 ctx.line(&format!("return ({});", vs.join(", ")));
             }
         }
-        TypedStmtKind::Break { .. } => ctx.line("break;"),
-        TypedStmtKind::Continue { .. } => ctx.line("continue;"),
-        TypedStmtKind::Label { stmt, .. } => emit_method_stmt(ctx, stmt, ret_vars),
+        TypedStmtKind::Break { label, count } => {
+            if let Some(l) = label {
+                ctx.line(&format!("break 'L_{};", sanitize_ident(l, RUST_RESERVED)));
+            } else if *count > 1 && ctx.loop_labels.len() >= *count {
+                let target = &ctx.loop_labels[ctx.loop_labels.len() - *count];
+                ctx.line(&format!("break '{target};"));
+            } else {
+                ctx.line("break;");
+            }
+        }
+        TypedStmtKind::Continue { label } => {
+            if let Some(l) = label {
+                ctx.line(&format!(
+                    "continue 'L_{};",
+                    sanitize_ident(l, RUST_RESERVED)
+                ));
+            } else {
+                ctx.line("continue;");
+            }
+        }
+        TypedStmtKind::Label { label, stmt } => {
+            let lbl = format!("L_{}", sanitize_ident(label, RUST_RESERVED));
+            if matches!(
+                stmt.kind,
+                TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
+            ) {
+                let prev = ctx.pending_loop_label.replace(lbl);
+                emit_method_stmt(ctx, stmt, ret_vars);
+                ctx.pending_loop_label = prev;
+            } else {
+                ctx.line(&format!("'{lbl}: {{"));
+                ctx.indent += 1;
+                emit_method_stmt(ctx, stmt, ret_vars);
+                ctx.indent -= 1;
+                ctx.line("}");
+            }
+        }
         TypedStmtKind::Print(args) => {
             for arg in args {
                 let as_s = rust_expr(ctx, arg);
@@ -2082,27 +2257,61 @@ fn phantom_tuple_ty(tps: &[bayleaf_resolve::hir::TypeParamHir]) -> Option<String
     }
 }
 
+fn ty_mentions_dt_id(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId) -> bool {
+    match cp.unwrap_ty(ty) {
+        Ty::Datatype { id, args, .. } => {
+            *id == dt_id || args.iter().any(|a| ty_mentions_dt_id(cp, a, dt_id))
+        }
+        Ty::Seq(i) | Ty::Set(i) | Ty::ISet(i) | Ty::MultiSet(i) | Ty::Array { elem: i, .. } => {
+            ty_mentions_dt_id(cp, i, dt_id)
+        }
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            ty_mentions_dt_id(cp, k, dt_id) || ty_mentions_dt_id(cp, v, dt_id)
+        }
+        Ty::Tuple(ts) => ts
+            .iter()
+            .filter(|t| !matches!(t, Ty::Ghost(_)))
+            .any(|t| ty_mentions_dt_id(cp, t, dt_id)),
+        Ty::Class { args, .. } | Ty::Trait { args, .. } => {
+            args.iter().any(|a| ty_mentions_dt_id(cp, a, dt_id))
+        }
+        Ty::Arrow { params, ret, .. } => {
+            params
+                .iter()
+                .filter(|p| !matches!(p, Ty::Ghost(_)))
+                .any(|p| ty_mentions_dt_id(cp, p, dt_id))
+                || ty_mentions_dt_id(cp, ret, dt_id)
+        }
+        _ => false,
+    }
+}
+
 fn has_unused_dt_type_param(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
-    fn mentions_tp(cp: &CompiledProgram<'_>, ty: &Ty, name: &str) -> bool {
+    fn mentions_tp(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId, name: &str) -> bool {
         match cp.unwrap_ty(ty) {
             Ty::TypeParam { name: tp_name, .. } => tp_name == name,
             Ty::Seq(i) | Ty::Set(i) | Ty::ISet(i) | Ty::MultiSet(i) | Ty::Array { elem: i, .. } => {
-                mentions_tp(cp, i, name)
+                mentions_tp(cp, i, dt_id, name)
             }
-            Ty::Map(k, v) | Ty::IMap(k, v) => mentions_tp(cp, k, name) || mentions_tp(cp, v, name),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                mentions_tp(cp, k, dt_id, name) || mentions_tp(cp, v, dt_id, name)
+            }
             Ty::Tuple(ts) => ts
                 .iter()
                 .filter(|t| !matches!(t, Ty::Ghost(_)))
-                .any(|t| mentions_tp(cp, t, name)),
-            Ty::Datatype { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => {
-                args.iter().any(|a| mentions_tp(cp, a, name))
+                .any(|t| mentions_tp(cp, t, dt_id, name)),
+            Ty::Datatype { id, args, .. } => {
+                *id != dt_id && args.iter().any(|a| mentions_tp(cp, a, dt_id, name))
+            }
+            Ty::Class { args, .. } | Ty::Trait { args, .. } => {
+                args.iter().any(|a| mentions_tp(cp, a, dt_id, name))
             }
             Ty::Arrow { params, ret, .. } => {
                 params
                     .iter()
                     .filter(|p| !matches!(p, Ty::Ghost(_)))
-                    .any(|p| mentions_tp(cp, p, name))
-                    || mentions_tp(cp, ret, name)
+                    .any(|p| mentions_tp(cp, p, dt_id, name))
+                    || mentions_tp(cp, ret, dt_id, name)
             }
             _ => false,
         }
@@ -2113,7 +2322,7 @@ fn has_unused_dt_type_param(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool 
             c.params
                 .iter()
                 .filter(|p| !p.is_ghost)
-                .any(|p| mentions_tp(cp, &p.ty, &tp.name))
+                .any(|p| mentions_tp(cp, &p.ty, dt.id, &tp.name))
         })
     })
 }
