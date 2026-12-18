@@ -8,7 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "External Z3 pipe orchestration, warm worker pool, LPT scheduling, and BLAKE3 unsat cache."
+description = "External Z3 pipe orchestration, warm worker pool, LPT scheduling, and SHA-256 unsat cache."
 
 [dependencies]
 bayleaf-core.workspace = true
