@@ -112,11 +112,9 @@ pub fn lookup_member_type_on_ty(
             }
             None
         }
-        Ty::Trait { id, args, .. } => {
+        base_ty @ Ty::Trait { .. } => {
             let mut visited = HashSet::new();
-            let _ = args;
-            let _ = id;
-            lookup_in_trait_chain(program, rec_ty, member_name, &mut visited)
+            lookup_in_trait_chain(program, base_ty, member_name, &mut visited)
         }
         Ty::Newtype { id, .. } => {
             let nt = program.newtypes.iter().find(|n| n.id == *id)?;
@@ -347,7 +345,7 @@ pub fn solve_deferred_members(ctx: &mut ResolverCtx) {
     }
 
     let pending = std::mem::take(&mut ctx.deferred_members);
-    for _pass in 0..4 {
+    for _ in 0..pending.len().max(1) {
         let mut changed = false;
         for item in &pending {
             let rec = ctx.unifier.resolve(&item.rec_ty);
@@ -363,7 +361,10 @@ pub fn solve_deferred_members(ctx: &mut ResolverCtx) {
                 } else {
                     member_ty
                 };
-                if ctx.unifier.unify(&item.result_ty, &target_ty) {
+                let prev = ctx.unifier.resolve(&item.result_ty);
+                if ctx.unifier.unify(&item.result_ty, &target_ty)
+                    && ctx.unifier.resolve(&item.result_ty) != prev
+                {
                     changed = true;
                 }
             }

@@ -7,8 +7,6 @@ pub mod stmt_resolve;
 pub mod types;
 pub mod unify;
 pub mod validate;
-pub mod validate_batch3;
-pub mod validate_semantic;
 
 use bayleaf_core::{DafnyOptions, Diagnostic};
 use bayleaf_syntax::LoadedUnit;
@@ -66,10 +64,11 @@ pub fn resolve_units(
     crate::pretype::solve_deferred_members(&mut ctx);
     compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
-    crate::validate_batch3::validate_pre_finalize(&mut ctx, &pending, opts);
-    crate::validate_batch3::check_pre_finalize_bodies(&mut ctx, &pending);
+    ctx.program.next_local_id = ctx.next_local_id();
+    crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
     crate::validate::validate_program(&mut ctx, &pending, opts);
+    ctx.program.next_local_id = ctx.next_local_id();
 
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
@@ -132,7 +131,19 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
             finalize_expr_types(unifier, init);
         }
     }
+    for o in &mut ctx.program.opaques {
+        o.extends = o
+            .extends
+            .iter()
+            .map(|e| default_proxy(&unifier.resolve(e)))
+            .collect();
+    }
     for d in &mut ctx.program.datatypes {
+        d.extends = d
+            .extends
+            .iter()
+            .map(|e| default_proxy(&unifier.resolve(e)))
+            .collect();
         for c in &mut d.ctors {
             for p in &mut c.params {
                 p.ty = default_proxy(&unifier.resolve(&p.ty));
@@ -192,6 +203,12 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         for s in &mut m.ensures {
             finalize_expr_types(unifier, &mut s.expr);
         }
+        for r in &mut m.reads {
+            finalize_expr_types(unifier, r);
+        }
+        for md in &mut m.modifies {
+            finalize_expr_types(unifier, md);
+        }
         for d in &mut m.decreases {
             if let TypedDecreases::Expr(e) = d {
                 finalize_expr_types(unifier, e);
@@ -208,77 +225,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
 fn default_proxy(ty: &Ty) -> Ty {
     match ty {
         Ty::Proxy(_) => Ty::Int,
-        Ty::Seq(t) => Ty::Seq(Box::new(default_proxy(t))),
-        Ty::Set(t) => Ty::Set(Box::new(default_proxy(t))),
-        Ty::ISet(t) => Ty::ISet(Box::new(default_proxy(t))),
-        Ty::MultiSet(t) => Ty::MultiSet(Box::new(default_proxy(t))),
-        Ty::Map(k, v) => Ty::Map(Box::new(default_proxy(k)), Box::new(default_proxy(v))),
-        Ty::IMap(k, v) => Ty::IMap(Box::new(default_proxy(k)), Box::new(default_proxy(v))),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(default_proxy).collect()),
-        Ty::Ghost(t) => Ty::Ghost(Box::new(default_proxy(t))),
-        Ty::Datatype { id, name, args } => Ty::Datatype {
-            id: *id,
-            name: name.clone(),
-            args: args.iter().map(default_proxy).collect(),
-        },
-        Ty::Subset {
-            id,
-            name,
-            base,
-            args,
-        } => Ty::Subset {
-            id: *id,
-            name: name.clone(),
-            base: Box::new(default_proxy(base)),
-            args: args.iter().map(default_proxy).collect(),
-        },
-        Ty::Newtype { id, name, base } => Ty::Newtype {
-            id: *id,
-            name: name.clone(),
-            base: Box::new(default_proxy(base)),
-        },
-        Ty::Opaque { id, name, args } => Ty::Opaque {
-            id: *id,
-            name: name.clone(),
-            args: args.iter().map(default_proxy).collect(),
-        },
-        Ty::Class {
-            id,
-            name,
-            args,
-            nullable,
-        } => Ty::Class {
-            id: *id,
-            name: name.clone(),
-            args: args.iter().map(default_proxy).collect(),
-            nullable: *nullable,
-        },
-        Ty::Trait {
-            id,
-            name,
-            args,
-            nullable,
-        } => Ty::Trait {
-            id: *id,
-            name: name.clone(),
-            args: args.iter().map(default_proxy).collect(),
-            nullable: *nullable,
-        },
-        Ty::Array {
-            dims,
-            elem,
-            nullable,
-        } => Ty::Array {
-            dims: *dims,
-            elem: Box::new(default_proxy(elem)),
-            nullable: *nullable,
-        },
-        Ty::Arrow { kind, params, ret } => Ty::Arrow {
-            kind: *kind,
-            params: params.iter().map(default_proxy).collect(),
-            ret: Box::new(default_proxy(ret)),
-        },
-        other => other.clone(),
+        _ => ty.map_children(&mut default_proxy),
     }
 }
 
@@ -289,16 +236,34 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+        | TypedExprKind::MultiSetDisplay(xs) => {
             for x in xs {
                 finalize_expr_types(unifier, x);
             }
         }
+        TypedExprKind::DatatypeCtor {
+            type_args, args, ..
+        }
+        | TypedExprKind::NewObject {
+            type_args, args, ..
+        } => {
+            for ta in type_args {
+                *ta = default_proxy(&unifier.resolve(ta));
+            }
+            for x in args {
+                finalize_expr_types(unifier, x);
+            }
+        }
+        TypedExprKind::Cast { expr: e, to } => {
+            *to = default_proxy(&unifier.resolve(to));
+            finalize_expr_types(unifier, e);
+        }
+        TypedExprKind::IsType { expr: e, target } => {
+            *target = default_proxy(&unifier.resolve(target));
+            finalize_expr_types(unifier, e);
+        }
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cardinality(e)
-        | TypedExprKind::Cast { expr: e, .. }
-        | TypedExprKind::IsType { expr: e, .. }
         | TypedExprKind::TupleIndex { receiver: e, .. }
         | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
         | TypedExprKind::DatatypeDestructor { receiver: e, .. }
@@ -333,6 +298,7 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
             range,
             term,
             map_val,
+            triggers,
             ..
         } => {
             for b in binders {
@@ -346,6 +312,11 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
             }
             if let Some(v) = map_val {
                 finalize_expr_types(unifier, v);
+            }
+            for tg in triggers {
+                for t in tg {
+                    finalize_expr_types(unifier, t);
+                }
             }
         }
         TypedExprKind::DatatypeUpdate {
@@ -480,16 +451,6 @@ fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr
         TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
             finalize_expr_types(unifier, receiver);
         }
-        TypedExprKind::NewObject {
-            type_args, args, ..
-        } => {
-            for ta in type_args {
-                *ta = default_proxy(&unifier.resolve(ta));
-            }
-            for a in args {
-                finalize_expr_types(unifier, a);
-            }
-        }
         TypedExprKind::NewArray {
             elem_ty,
             dims,
@@ -594,8 +555,16 @@ fn finalize_assign_lhs_types(unifier: &crate::unify::TypeUnifier, lhs: &mut Type
 #[allow(clippy::too_many_lines)]
 fn finalize_stmt_types(unifier: &crate::unify::TypeUnifier, stmt: &mut TypedStmt) {
     match &mut stmt.kind {
-        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
+        TypedStmtKind::Block(xs) => {
             for s in xs {
+                finalize_stmt_types(unifier, s);
+            }
+        }
+        TypedStmtKind::Opaque { ensures, body } => {
+            for s in ensures {
+                finalize_expr_types(unifier, &mut s.expr);
+            }
+            for s in body {
                 finalize_stmt_types(unifier, s);
             }
         }
