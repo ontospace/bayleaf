@@ -84,17 +84,27 @@ pub fn hash_bytes(data: &[u8]) -> [u8; 32] {
     let mut state = INITIAL_STATE;
     let bit_len = (data.len() as u64).wrapping_mul(8);
 
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let (blocks, _) = padded.as_chunks::<64>();
+    let (blocks, rem) = data.as_chunks::<64>();
     for block in blocks {
         compress_block(&mut state, block);
+    }
+
+    let mut tail = [0_u8; 128];
+    let tail_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
+    if let Some(dest) = tail.get_mut(..rem.len()) {
+        dest.copy_from_slice(rem);
+    }
+    if let Some(marker) = tail.get_mut(rem.len()) {
+        *marker = 0x80;
+    }
+    if let Some(len_dest) = tail.get_mut(tail_len - 8..tail_len) {
+        len_dest.copy_from_slice(&bit_len.to_be_bytes());
+    }
+    if let Some(tail_blocks) = tail.get(..tail_len) {
+        let (final_blocks, _) = tail_blocks.as_chunks::<64>();
+        for block in final_blocks {
+            compress_block(&mut state, block);
+        }
     }
 
     let mut out = [0_u8; 32];

@@ -56,16 +56,6 @@ impl Diagnostic {
     }
 
     #[must_use]
-    pub fn info(span: Span, message: impl Into<String>) -> Self {
-        Self {
-            severity: Severity::Info,
-            span,
-            message: message.into(),
-            related: Vec::new(),
-        }
-    }
-
-    #[must_use]
     pub fn with_related(mut self, span: Span, message: impl Into<String>) -> Self {
         self.related.push(RelatedLocation {
             span,
