@@ -19,7 +19,7 @@ use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
     compiled_tuple_indices, dt_ctor_display_name, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, extract_binder_domain, func_is_compiled, is_compiled_noop,
+    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, is_compiled_noop,
     is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
     quantifier_domain_parts, sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args,
     tail_fn_assign_call, unwrap_single_assign,
@@ -96,7 +96,7 @@ const _dafny = {
     if (typeof v === "boolean") return v ? "true" : "false";
     if (typeof v === "bigint") return v.toString();
     if (typeof v === "number") return Number.isInteger(v) ? v.toFixed(1) : String(v);
-    if (typeof v === "string") return v;
+    if (typeof v === "string") return "[" + Array.from(v, (c) => "'" + c + "'").join(", ") + "]";
     if (v && v._dafnyChar !== undefined) return "'" + v._dafnyChar + "'";
     if (v && v._dafnySet) return "{" + v._dafnySet.map(_dafny.toString).join(", ") + "}";
     if (v && v._dafnyMultiSet) {
@@ -116,15 +116,19 @@ const _dafny = {
     if (v && v._dafnyClass) return v._dafnyClass;
     if (Array.isArray(v)) {
       if (v._isTuple) {
-        if (v.length === 1) return _dafny.toString(v[0]);
+        if (v.length === 1) {
+          return _dafny._optimizeWrappers ? _dafny.toString(v[0]) : "(" + _dafny.toString(v[0]) + ")";
+        }
         return "(" + v.map(_dafny.toString).join(", ") + ")";
       }
       return "[" + v.map(_dafny.toString).join(", ") + "]";
     }
     return String(v);
   },
+  _optimizeWrappers: true,
+  toRawString(v) { return typeof v === "string" ? v : _dafny.toString(v); },
   print(...args) {
-    process.stdout.write(args.map(_dafny.toString).join(""));
+    process.stdout.write(args.map(_dafny.toRawString).join(""));
   },
   div(a, b) {
     const q = a / b;
@@ -148,6 +152,7 @@ const _dafny = {
     return 0n;
   },
   newArray(arr) {
+    if (typeof arr === "string") arr = Array.from(arr, _dafny.char);
     arr._isDafnyArray = true;
     return arr;
   },
@@ -247,7 +252,7 @@ const _dafny = {
     return { _dafnyMap: a._dafnyMap.filter(([k]) => !_dafny.setHas(keys, k)) };
   },
   expect(cond, msg) {
-    if (!cond) throw new Error(msg === undefined ? "expectation violation" : _dafny.toString(msg));
+    if (!cond) throw new Error(msg === undefined ? "expectation violation" : _dafny.toRawString(msg));
   },
   tuple(...xs) { xs._isTuple = true; return xs; }
 };
@@ -267,6 +272,9 @@ pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     };
     g.ctx.writer.push_str(JS_PRELUDE);
     g.ctx.blank();
+    if !opts.optimize_erasable_datatype_wrappers {
+        g.ctx.line("_dafny._optimizeWrappers = false;");
+    }
 
     for dt in &cp.program.datatypes {
         emit_datatype(&mut g, dt)?;
@@ -1313,10 +1321,81 @@ fn emit_assign(
         g.ctx.line(&format!("const {tmp} = {rs};"));
         tmps.push(tmp);
     }
-    for ((l, _), t) in pairs.into_iter().zip(tmps.iter()) {
-        emit_single_lhs_assign(g, l, t)?;
+    // Evaluate all LHS receivers and index expressions before any mutation so
+    // simultaneous updates (e.g. `m[a, b], a := ...`) see pre-assignment values.
+    let mut targets = Vec::with_capacity(pairs.len());
+    for (l, _) in &pairs {
+        targets.push(prepare_js_lhs_target(g, l)?);
+    }
+    for (target, t) in targets.into_iter().zip(tmps.iter()) {
+        write_js_lhs_target(g, target, t);
     }
     Ok(())
+}
+
+enum PreparedJsLhs {
+    Local(String),
+    Field { recv: String, field: String },
+    Index { recv: String, idxs: Vec<String> },
+}
+
+fn prepare_js_lhs_target(g: &mut JsGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedJsLhs, String> {
+    match lhs {
+        TypedAssignLhs::Local(id, name, _, _) => {
+            Ok(PreparedJsLhs::Local(g.ctx.lookup_local(*id, name)))
+        }
+        TypedAssignLhs::Field {
+            receiver, field, ..
+        } => {
+            let rs = js_expr(g, receiver)?;
+            let r_tmp = g.ctx.fresh_tmp("_lhs_r");
+            g.ctx.line(&format!("const {r_tmp} = {rs};"));
+            Ok(PreparedJsLhs::Field {
+                recv: r_tmp,
+                field: sanitize_ident(field, JS_RESERVED),
+            })
+        }
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            let rs = js_expr(g, receiver)?;
+            let r_tmp = g.ctx.fresh_tmp("_lhs_r");
+            g.ctx.line(&format!("const {r_tmp} = {rs};"));
+            let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
+            if indices.is_empty() {
+                idx_tmps.push("0".to_owned());
+            } else {
+                for ix in indices {
+                    let is = js_expr(g, ix)?;
+                    let itmp = g.ctx.fresh_tmp("_lhs_i");
+                    g.ctx.line(&format!("const {itmp} = Number({is});"));
+                    idx_tmps.push(itmp);
+                }
+            }
+            Ok(PreparedJsLhs::Index {
+                recv: r_tmp,
+                idxs: idx_tmps,
+            })
+        }
+    }
+}
+
+fn write_js_lhs_target(g: &mut JsGen<'_>, target: PreparedJsLhs, val: &str) {
+    match target {
+        PreparedJsLhs::Local(lname) => {
+            g.ctx.line(&format!("{lname} = {val};"));
+        }
+        PreparedJsLhs::Field { recv, field } => {
+            g.ctx.line(&format!("{recv}.{field} = {val};"));
+        }
+        PreparedJsLhs::Index { recv, idxs } => {
+            let mut chain = String::new();
+            for it in idxs {
+                let _ = write!(chain, "[{it}]");
+            }
+            g.ctx.line(&format!("{recv}{chain} = {val};"));
+        }
+    }
 }
 
 fn emit_method_call(
@@ -2155,7 +2234,7 @@ fn js_fn_call_expr(
 ) -> Result<String, String> {
     let fname = g.ctx.fn_name(func);
     let f_hir = g.ctx.cp.functions.get(&func).copied();
-    if f_hir.is_some_and(|f| !func_is_compiled(f)) {
+    if f_hir.is_some_and(|f| !func_is_callable(g.ctx.cp, f)) {
         return js_default(g, expr_ty);
     }
     let mut cargs = js_tp_default_args(
@@ -2226,9 +2305,18 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
                 None => "0".to_owned(),
                 Some(s) => format!("Number({})", js_expr(g, s)?),
             };
-            match end.as_ref() {
-                None => Ok(format!("({rs}).slice({ss})")),
-                Some(e) => Ok(format!("({rs}).slice({ss}, Number({}))", js_expr(g, e)?)),
+            let is_char_arr = matches!(
+                g.ctx.cp.unwrap_ty(&receiver.ty),
+                Ty::Array { elem, .. } if matches!(g.ctx.cp.unwrap_ty(elem), Ty::Char)
+            );
+            let slice_call = match end.as_ref() {
+                None => format!("({rs}).slice({ss})"),
+                Some(e) => format!("({rs}).slice({ss}, Number({}))", js_expr(g, e)?),
+            };
+            if is_char_arr {
+                Ok(format!("{slice_call}.map(_dafny.charVal).join(\"\")"))
+            } else {
+                Ok(slice_call)
             }
         }
         TypedExprKind::MapMember { receiver, member } => {

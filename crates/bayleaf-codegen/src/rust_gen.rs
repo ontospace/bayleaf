@@ -17,12 +17,12 @@ use crate::common::{
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_conjuncts, collect_ghost_locals, compiled_tuple_indices,
-    dt_ctor_display_name, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
-    extract_binder_domain, func_is_compiled, is_compiled_noop, is_erasable_wrapper_dt,
-    is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts, quantifier_domain_parts,
-    sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
-    unwrap_single_assign,
+    collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
+    compiled_tuple_indices, dt_ctor_display_name, escape_char_lit, escape_string_lit,
+    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, is_compiled_noop,
+    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
+    quantifier_domain_parts, sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args,
+    tail_fn_assign_call, unwrap_single_assign,
 };
 
 const RUST_CFG: NamingConfig = NamingConfig {
@@ -49,6 +49,7 @@ struct RustTailTarget {
     id: DefId,
     ret_ids: Vec<LocalId>,
     param_names: Vec<String>,
+    has_this: bool,
 }
 
 struct RustGen<'a> {
@@ -75,6 +76,7 @@ trait DafnyPrint {
         self.fmt_dafny(f)
     }
     fn dafny_is_char() -> bool where Self: Sized { false }
+    fn dafny_as_char(&self) -> std::option::Option<char> { std::option::Option::None }
 }
 
 impl DafnyPrint for bool {
@@ -91,24 +93,31 @@ impl DafnyPrint for usize {
 }
 impl DafnyPrint for char {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "'{self}'") }
-    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
     fn dafny_is_char() -> bool { true }
+    fn dafny_as_char(&self) -> std::option::Option<char> { std::option::Option::Some(*self) }
 }
 impl<T: DafnyPrint> DafnyPrint for Box<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { (**self).fmt_dafny(f) }
 }
 impl<T: DafnyPrint> DafnyPrint for Vec<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[")?;
+        for (i, item) in self.iter().enumerate() {
+            if i > 0 { write!(f, ", ")?; }
+            item.fmt_dafny(f)?;
+        }
+        write!(f, "]")
+    }
+    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if T::dafny_is_char() {
-            for item in self { item.fmt_dafny_raw(f)?; }
+            for item in self {
+                if let std::option::Option::Some(ch) = item.dafny_as_char() {
+                    write!(f, "{ch}")?;
+                }
+            }
             Ok(())
         } else {
-            write!(f, "[")?;
-            for (i, item) in self.iter().enumerate() {
-                if i > 0 { write!(f, ", ")?; }
-                item.fmt_dafny(f)?;
-            }
-            write!(f, "]")
+            self.fmt_dafny(f)
         }
     }
 }
@@ -139,7 +148,13 @@ impl DafnyPrint for () {
 }
 impl<A: DafnyPrint> DafnyPrint for (A,) {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt_dafny(f)
+        if DAFNY_OPTIMIZE_WRAPPERS {
+            self.0.fmt_dafny(f)
+        } else {
+            write!(f, "(")?;
+            self.0.fmt_dafny(f)?;
+            write!(f, ")")
+        }
     }
 }
 macro_rules! impl_dafny_print_tuple {
@@ -183,6 +198,10 @@ struct DafnyFmt<'a, T: DafnyPrint>(&'a T);
 impl<'a, T: DafnyPrint> fmt::Display for DafnyFmt<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt_dafny(f) }
 }
+struct DafnyFmtRaw<'a, T: DafnyPrint>(&'a T);
+impl<'a, T: DafnyPrint> fmt::Display for DafnyFmtRaw<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt_dafny_raw(f) }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DafnyReal(f64);
@@ -215,6 +234,24 @@ trait DafnyClassName {
     fn dafny_class_name() -> &'static str { "<object>" }
 }
 impl<T> DafnyClassName for Vec<T> {
+    fn dafny_class_name() -> &'static str { "<array>" }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct DafnyMdArray<T> {
+    dims: Vec<i128>,
+    data: Vec<T>,
+}
+impl<T> DafnyMdArray<T> {
+    fn index(&self, idxs: &[i128]) -> usize {
+        let mut off = 0_usize;
+        for (i, d) in idxs.iter().zip(self.dims.iter()) {
+            off = off * usize::try_from(*d).unwrap_or(0)
+                + usize::try_from(*i).expect("array index");
+        }
+        off
+    }
+}
+impl<T> DafnyClassName for DafnyMdArray<T> {
     fn dafny_class_name() -> &'static str { "<array>" }
 }
 impl DafnyClassName for () {}
@@ -428,6 +465,10 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
     };
     g.ctx.writer.push_str(RUST_PRELUDE);
     g.ctx.blank();
+    g.ctx.line(&format!(
+        "const DAFNY_OPTIMIZE_WRAPPERS: bool = {};",
+        opts.optimize_erasable_datatype_wrappers
+    ));
 
     for dt in &cp.program.datatypes {
         emit_datatype(&mut g, dt)?;
@@ -604,7 +645,7 @@ fn emit_datatype_print(
     ));
     g.ctx.indent();
     g.ctx
-        .line("fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {");
+        .line("fn fmt_dafny(&self, _dafny_fmt: &mut fmt::Formatter<'_>) -> fmt::Result {");
     g.ctx.indent();
     g.ctx.line("match self {");
     g.ctx.indent();
@@ -618,30 +659,32 @@ fn emit_datatype_print(
             .collect();
         let raw_cname = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), true);
         if non_ghost.is_empty() {
-            g.ctx
-                .line(&format!("Self::{cname} => f.write_str(\"{raw_cname}\"),"));
+            g.ctx.line(&format!(
+                "Self::{cname} => _dafny_fmt.write_str(\"{raw_cname}\"),"
+            ));
         } else if dt.is_codatatype {
             g.ctx.line(&format!(
-                "Self::{cname} {{ .. }} => f.write_str(\"{raw_cname}\"),"
+                "Self::{cname} {{ .. }} => _dafny_fmt.write_str(\"{raw_cname}\"),"
             ));
         } else if is_erasable_wrapper_dt(g.ctx.cp, dt) {
             let pat = non_ghost.join(", ");
             g.ctx.line(&format!(
-                "Self::{cname} {{ {pat} }} => {}.fmt_dafny(f),",
+                "Self::{cname} {{ {pat} }} => {}.fmt_dafny(_dafny_fmt),",
                 non_ghost[0]
             ));
         } else {
             let pat = non_ghost.join(", ");
             g.ctx.line(&format!("Self::{cname} {{ {pat} }} => {{"));
             g.ctx.indent();
-            g.ctx.line(&format!("f.write_str(\"{raw_cname}(\")?;"));
+            g.ctx
+                .line(&format!("_dafny_fmt.write_str(\"{raw_cname}(\")?;"));
             for (idx, field) in non_ghost.iter().enumerate() {
                 if idx > 0 {
-                    g.ctx.line("f.write_str(\", \")?;");
+                    g.ctx.line("_dafny_fmt.write_str(\", \")?;");
                 }
-                g.ctx.line(&format!("{field}.fmt_dafny(f)?;"));
+                g.ctx.line(&format!("{field}.fmt_dafny(_dafny_fmt)?;"));
             }
-            g.ctx.line("f.write_str(\")\")");
+            g.ctx.line("_dafny_fmt.write_str(\")\")");
             g.ctx.dedent();
             g.ctx.line("}");
         }
@@ -833,7 +876,6 @@ fn emit_static_namespace_struct(
 fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     let name = g.ctx.ty_name(cls.id);
     let traits = collect_class_traits(g.ctx.cp, cls);
-    let tp_decl = fmt_type_params_decl(&cls.type_params, ": Default");
     let tp_unbounded = fmt_type_params_decl(&cls.type_params, "");
     let tp_use = fmt_type_params_use(&cls.type_params);
     let mut seen_fields = HashSet::new();
@@ -870,7 +912,7 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     } else {
         "#[derive(Clone, Debug, Default)]"
     });
-    g.ctx.line(&format!("struct {name}{tp_decl} {{"));
+    g.ctx.line(&format!("struct {name}{tp_unbounded} {{"));
     g.ctx.indent();
     for (fname, raw_ty) in &fields {
         let fty = rust_ty(g.ctx.cp, &g.ctx, raw_ty);
@@ -1153,9 +1195,12 @@ fn emit_function_body(
             let def = rust_default(g, &rv.ty)?;
             g.ctx.line(&format!("let mut {rname}: {ret_ty} = {def};"));
         }
-        let is_tail = g.impl_kind == ImplKind::None
+        let is_tail = matches!(g.impl_kind, ImplKind::None | ImplKind::Class)
             && stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, f.id, &ret_ids, stmts);
         if is_tail {
+            if g.impl_kind == ImplKind::Class {
+                g.ctx.line("let mut _dafny_this = _dafny_this;");
+            }
             for pn in param_names {
                 g.ctx.line(&format!("let mut {pn} = {pn};"));
             }
@@ -1163,8 +1208,9 @@ fn emit_function_body(
                 id: f.id,
                 ret_ids,
                 param_names: param_names.to_vec(),
+                has_this: g.impl_kind == ImplKind::Class,
             });
-            g.ctx.line("loop {");
+            g.ctx.line("'tail_loop: loop {");
             g.ctx.indent();
         }
         emit_method_stmt_seq(g, stmts, &rets, is_tail)?;
@@ -1180,7 +1226,12 @@ fn emit_function_body(
             g.ctx.line(&rname);
         }
     } else if let Some(body) = &f.body {
-        if g.impl_kind == ImplKind::None && expr_has_tail_fn_call(body, f.id) {
+        if matches!(g.impl_kind, ImplKind::None | ImplKind::Class)
+            && expr_has_tail_fn_call(body, f.id)
+        {
+            if g.impl_kind == ImplKind::Class {
+                g.ctx.line("let mut _dafny_this = _dafny_this;");
+            }
             for pn in param_names {
                 g.ctx.line(&format!("let mut {pn} = {pn};"));
             }
@@ -1188,8 +1239,9 @@ fn emit_function_body(
                 id: f.id,
                 ret_ids: Vec::new(),
                 param_names: param_names.to_vec(),
+                has_this: g.impl_kind == ImplKind::Class,
             };
-            g.ctx.line("loop {");
+            g.ctx.line("'tail_loop: loop {");
             g.ctx.indent();
             emit_rust_tail_fn_expr(g, body, &tail)?;
             g.ctx.dedent();
@@ -1320,9 +1372,12 @@ fn emit_method_body(
         g.ctx.line(&format!("let mut {rname}: {rty} = {rdef};"));
     }
     let body = m.body.as_deref().unwrap_or(&[]);
-    let is_tail = g.impl_kind == ImplKind::None
+    let is_tail = matches!(g.impl_kind, ImplKind::None | ImplKind::Class)
         && stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, m.id, &ret_ids, body);
     if is_tail {
+        if g.impl_kind == ImplKind::Class {
+            g.ctx.line("let mut _dafny_this = _dafny_this;");
+        }
         for pn in param_names {
             g.ctx.line(&format!("let mut {pn} = {pn};"));
         }
@@ -1330,8 +1385,9 @@ fn emit_method_body(
             id: m.id,
             ret_ids,
             param_names: param_names.to_vec(),
+            has_this: g.impl_kind == ImplKind::Class,
         });
-        g.ctx.line("loop {");
+        g.ctx.line("'tail_loop: loop {");
         g.ctx.indent();
     }
     emit_method_stmt_seq(g, body, &m.returns, is_tail)?;
@@ -1394,6 +1450,28 @@ fn emit_stmt_impl(
 ) -> Result<(), String> {
     if is_ghost_stmt_in(g.ctx.cp, stmt) || is_compiled_noop(g.ctx.cp, &g.ghost_locals, stmt) {
         return Ok(());
+    }
+    if let Some(outer_lbl) = dafny_label.as_ref()
+        && !matches!(
+            stmt.kind,
+            TypedStmtKind::Block(_) | TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
+        )
+    {
+        let rust_lbl = g.ctx.fresh_tmp("'_blk");
+        g.ctx.loop_stack.push(LoopFrame {
+            dafny_label: Some(outer_lbl.clone()),
+            break_label: rust_lbl.clone(),
+            continue_label: String::new(),
+            is_loop: false,
+            is_rust_for_step: false,
+        });
+        g.ctx.line(&format!("{rust_lbl}: {{"));
+        g.ctx.indent();
+        let res = emit_stmt_impl(g, stmt, all_returns, in_tail, None);
+        g.ctx.dedent();
+        g.ctx.line("}");
+        g.ctx.loop_stack.pop();
+        return res;
     }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => emit_block_stmt(g, stmts, all_returns, in_tail, dafny_label),
@@ -1472,7 +1550,7 @@ fn emit_stmt_tail(
             let es = rust_expr(g, expr)?;
             let ms = match msg.as_ref() {
                 None => "\"expectation violation\"".to_owned(),
-                Some(m) => format!("format!(\"{{}}\", DafnyFmt(&({})))", rust_expr(g, m)?),
+                Some(m) => format!("format!(\"{{}}\", DafnyFmtRaw(&({})))", rust_expr(g, m)?),
             };
             g.ctx
                 .line(&format!("if !({es}) {{ panic!(\"{{}}\", {ms}); }}"));
@@ -1488,7 +1566,7 @@ fn emit_stmt_tail(
             for arg in args {
                 let as_s = rust_expr(g, arg)?;
                 g.ctx
-                    .line(&format!("print!(\"{{}}\", DafnyFmt(&({as_s})));"));
+                    .line(&format!("print!(\"{{}}\", DafnyFmtRaw(&({as_s})));"));
             }
             Ok(())
         }
@@ -1941,7 +2019,7 @@ fn emit_rust_pattern_guard(
                     let tmp = g.ctx.fresh_tmp("_pf");
                     field_binds.push(format!("{fname}: {tmp}"));
                     let boxed = is_boxed_field(g.ctx.cp, *datatype, &f.ty);
-                    let access = if boxed { format!("(*{tmp})") } else { tmp };
+                    let access = if boxed { format!("(**{tmp})") } else { tmp };
                     sub_checks.push((access, subpat));
                 }
             }
@@ -2062,14 +2140,13 @@ fn emit_assign(
         && let Some(tt) = g.tail_target.clone()
         && let Some((recv, fn_args)) =
             tail_fn_assign_call(g.ctx.cp, &g.ghost_locals, tt.id, &tt.ret_ids, lhs, rhs)
-        && recv.is_none_or(|r| matches!(r.kind, TypedExprKind::This))
     {
         let f_hir = g.ctx.cp.functions.get(&tt.id).copied();
         let new_vals: Vec<String> = exec_call_args(f_hir.map(|f| f.params.as_slice()), fn_args)
             .into_iter()
             .map(|a| rust_expr(g, a))
             .collect::<Result<_, _>>()?;
-        emit_rust_tail_continue(g, &tt, &new_vals);
+        emit_rust_tail_continue(g, &tt, recv, &new_vals)?;
         return Ok(());
     }
     let pairs: Vec<(&TypedAssignLhs, &TypedAssignRhs)> = lhs
@@ -2087,10 +2164,109 @@ fn emit_assign(
         g.ctx.line(&format!("let {tmp} = {rs};"));
         vals.push(tmp);
     }
-    for ((l, _), val) in pairs.into_iter().zip(vals.iter()) {
-        emit_single_lhs_assign(g, l, val)?;
+    let mut targets = Vec::with_capacity(pairs.len());
+    for (l, _) in &pairs {
+        targets.push(prepare_rust_lhs_target(g, l)?);
+    }
+    for (target, val) in targets.into_iter().zip(vals.iter()) {
+        write_rust_lhs_target(g, target, val);
     }
     Ok(())
+}
+
+enum PreparedRustLhs {
+    Local(String),
+    Field {
+        recv: String,
+        field: String,
+    },
+    Index {
+        arr: String,
+        idx: String,
+        is_md: bool,
+    },
+}
+
+fn prepare_rust_lhs_target(
+    g: &mut RustGen<'_>,
+    lhs: &TypedAssignLhs,
+) -> Result<PreparedRustLhs, String> {
+    match lhs {
+        TypedAssignLhs::Local(id, name, _, _) => {
+            Ok(PreparedRustLhs::Local(g.ctx.lookup_local(*id, name)))
+        }
+        TypedAssignLhs::Field {
+            receiver, field, ..
+        } => {
+            let fname = sanitize_ident(field, RUST_RESERVED);
+            let recv =
+                if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
+                    "_dafny_this".to_owned()
+                } else {
+                    let rs = rust_expr(g, receiver)?;
+                    let r_tmp = g.ctx.fresh_tmp("_lhs_r");
+                    g.ctx.line(&format!("let {r_tmp} = {rs};"));
+                    r_tmp
+                };
+            Ok(PreparedRustLhs::Field { recv, field: fname })
+        }
+        TypedAssignLhs::Index {
+            receiver, indices, ..
+        } => {
+            let is_md = indices.len() >= 2
+                || matches!(
+                    g.ctx.cp.unwrap_ty(&receiver.ty),
+                    Ty::Array { dims, .. } if *dims >= 2
+                );
+            let rs = rust_expr(g, receiver)?;
+            let arr_tmp = g.ctx.fresh_tmp("_arr");
+            g.ctx.line(&format!("let {arr_tmp} = {rs};"));
+            let idx_tmp = g.ctx.fresh_tmp("_idx");
+            if is_md {
+                let mut idxs_s = Vec::with_capacity(indices.len());
+                for ix in indices {
+                    idxs_s.push(rust_expr(g, ix)?);
+                }
+                g.ctx.line(&format!(
+                    "let {idx_tmp} = {arr_tmp}.borrow().index(&[{}]);",
+                    idxs_s.join(", ")
+                ));
+            } else {
+                let idx_s = match indices.first() {
+                    None => "0_usize".to_owned(),
+                    Some(i) => format!(
+                        "usize::try_from({}).expect(\"array index\")",
+                        rust_expr(g, i)?
+                    ),
+                };
+                g.ctx.line(&format!("let {idx_tmp} = {idx_s};"));
+            }
+            Ok(PreparedRustLhs::Index {
+                arr: arr_tmp,
+                idx: idx_tmp,
+                is_md,
+            })
+        }
+    }
+}
+
+fn write_rust_lhs_target(g: &mut RustGen<'_>, target: PreparedRustLhs, val: &str) {
+    match target {
+        PreparedRustLhs::Local(lname) => {
+            g.ctx.line(&format!("{lname} = {val};"));
+        }
+        PreparedRustLhs::Field { recv, field } => {
+            g.ctx.line(&format!("{recv}.borrow_mut().{field} = {val};"));
+        }
+        PreparedRustLhs::Index { arr, idx, is_md } => {
+            if is_md {
+                g.ctx
+                    .line(&format!("{arr}.borrow_mut().data[{idx}] = {val};"));
+            } else {
+                g.ctx.line(&format!("{arr}.borrow_mut()[{idx}] = {val};"));
+            }
+        }
+    }
 }
 
 fn emit_single_lhs_assign(
@@ -2098,42 +2274,8 @@ fn emit_single_lhs_assign(
     lhs: &TypedAssignLhs,
     val: &str,
 ) -> Result<(), String> {
-    match lhs {
-        TypedAssignLhs::Local(id, name, _, _) => {
-            let lname = g.ctx.lookup_local(*id, name);
-            g.ctx.line(&format!("{lname} = {val};"));
-        }
-        TypedAssignLhs::Field {
-            receiver, field, ..
-        } => {
-            let fname = sanitize_ident(field, RUST_RESERVED);
-            if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut().{fname} = {val};"));
-            } else {
-                let rs = rust_expr(g, receiver)?;
-                g.ctx.line(&format!("{rs}.borrow_mut().{fname} = {val};"));
-            }
-        }
-        TypedAssignLhs::Index {
-            receiver, indices, ..
-        } => {
-            let rs = rust_expr(g, receiver)?;
-            let idx_s = match indices.first() {
-                None => "0_usize".to_owned(),
-                Some(i) => format!(
-                    "usize::try_from({}).expect(\"array index\")",
-                    rust_expr(g, i)?
-                ),
-            };
-            let arr_tmp = g.ctx.fresh_tmp("_arr");
-            let idx_tmp = g.ctx.fresh_tmp("_idx");
-            g.ctx.line(&format!("let {arr_tmp} = {rs};"));
-            g.ctx.line(&format!("let {idx_tmp} = {idx_s};"));
-            g.ctx
-                .line(&format!("{arr_tmp}.borrow_mut()[{idx_tmp}] = {val};"));
-        }
-    }
+    let target = prepare_rust_lhs_target(g, lhs)?;
+    write_rust_lhs_target(g, target, val);
     Ok(())
 }
 
@@ -2152,9 +2294,6 @@ fn emit_method_call(
         return Ok(());
     }
     if in_tail
-        && receiver
-            .as_ref()
-            .is_none_or(|r| matches!(r.kind, TypedExprKind::This))
         && let Some(tt) = g.tail_target.clone()
         && tail_call_rewrite_args(
             g.ctx.cp,
@@ -2170,18 +2309,19 @@ fn emit_method_call(
             .into_iter()
             .map(|a| rust_expr(g, a))
             .collect::<Result<_, _>>()?;
-        emit_rust_tail_continue(g, &tt, &new_vals);
+        emit_rust_tail_continue(g, &tt, receiver, &new_vals)?;
         return Ok(());
     }
+    let resolved_targs = infer_method_call_type_args(g.ctx.cp, m_hir, type_args, args, outs);
     let mut compiled_args = rust_tp_default_args(
         g,
         m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
-        type_args,
+        &resolved_targs,
     )?;
     for a in exec_call_args(m_hir.map(|m| m.params.as_slice()), args) {
         compiled_args.push(rust_expr(g, a)?);
     }
-    let targs = turbofish_suffix(g, m_hir.map_or(0, |m| m.type_params.len()), type_args);
+    let targs = turbofish_suffix(g, m_hir.map_or(0, |m| m.type_params.len()), &resolved_targs);
     let call_expr = format_method_call_expr(
         g,
         &mname,
@@ -2264,7 +2404,15 @@ fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
                 format!("DafnyRef<{base}<{}>>", ps.join(", "))
             }
         }
-        Ty::Array { elem, .. } => format!("DafnyRef<Vec<{}>>", rust_ty(cp, ctx, elem)),
+        Ty::Array { dims, elem, .. } => {
+            let ety = rust_ty(cp, ctx, elem);
+            if *dims <= 1 {
+                format!("DafnyRef<Vec<{ety}>>")
+            } else {
+                format!("DafnyRef<DafnyMdArray<{ety}>>")
+            }
+        }
+        Ty::Object { .. } => "DafnyRef<()>".to_owned(),
         Ty::Arrow { params, ret, .. } => {
             let ps: Vec<String> = params
                 .iter()
@@ -2631,12 +2779,27 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
                 Ty::Arrow { ret, .. } => rust_ty(g.ctx.cp, &g.ctx, ret),
                 _ => rust_ty(g.ctx.cp, &g.ctx, &body.ty),
             };
+            let mut bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
+            bound_ids.extend(g.ghost_locals.iter().copied());
+            let mut clones = Vec::new();
+            if g.impl_kind == ImplKind::Class {
+                clones.push("let _dafny_this = _dafny_this.clone();".to_owned());
+            }
+            for (fid, fname) in collect_free_locals(body, &bound_ids) {
+                let lname = g.ctx.lookup_local(fid, &fname);
+                clones.push(format!("let {lname} = {lname}.clone();"));
+            }
             let b = rust_expr(g, body)?;
-            Ok(format!(
+            let fn_expr = format!(
                 "DafnyFn::<dyn Fn({}) -> {rty}>(Rc::new(move |{}| {b}))",
                 ptys.join(", "),
                 ps.join(", ")
-            ))
+            );
+            if clones.is_empty() {
+                Ok(fn_expr)
+            } else {
+                Ok(format!("{{ {} {fn_expr} }}", clones.join(" ")))
+            }
         }
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
             if is_ghost_stmt_in(g.ctx.cp, stmt) {
@@ -3047,10 +3210,17 @@ fn rust_call_and_heap_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<Stri
                 ))
             }
         }
-        TypedExprKind::ArrayLength { receiver, .. } => Ok(format!(
-            "({}.borrow().len() as i128)",
-            rust_expr(g, receiver)?
-        )),
+        TypedExprKind::ArrayLength { receiver, dim } => {
+            let rs = rust_expr(g, receiver)?;
+            if matches!(
+                g.ctx.cp.unwrap_ty(&receiver.ty),
+                Ty::Array { dims, .. } if *dims >= 2
+            ) {
+                Ok(format!("({rs}.borrow().dims[{dim}])"))
+            } else {
+                Ok(format!("({rs}.borrow().len() as i128)"))
+            }
+        }
         TypedExprKind::NewObject { .. } | TypedExprKind::NewArray { .. } => {
             rust_new_obj_or_array_expr(g, expr)
         }
@@ -3068,24 +3238,25 @@ fn rust_fn_call_expr(
 ) -> Result<String, String> {
     let fname = g.ctx.fn_name(func);
     let f_hir = g.ctx.cp.functions.get(&func).copied();
-    if f_hir.is_some_and(|f| !func_is_compiled(f)) {
+    if f_hir.is_some_and(|f| !func_is_callable(g.ctx.cp, f)) {
         return rust_default(g, expr_ty);
     }
+    let resolved_targs = infer_fn_call_type_args(g.ctx.cp, f_hir, type_args, args, expr_ty);
     let mut cargs = rust_tp_default_args(
         g,
         f_hir.map_or(&[][..], |f| f.type_params.as_slice()),
-        type_args,
+        &resolved_targs,
     )?;
     if args.is_empty()
         && let Some(f) = f_hir
         && arrow_depth(g.ctx.cp, expr_ty) > arrow_depth(g.ctx.cp, &f.return_ty)
     {
-        return rust_fn_value(g, f, expr_ty, receiver, type_args, cargs);
+        return rust_fn_value(g, f, expr_ty, receiver, &resolved_targs, cargs);
     }
     for a in exec_call_args(f_hir.map(|f| f.params.as_slice()), args) {
         cargs.push(rust_expr(g, a)?);
     }
-    let targs = turbofish_suffix(g, f_hir.map_or(0, |f| f.type_params.len()), type_args);
+    let targs = turbofish_suffix(g, f_hir.map_or(0, |f| f.type_params.len()), &resolved_targs);
     let is_static = f_hir.is_none_or(|f| f.is_static);
     let owner_id = f_hir.and_then(|f| f.enclosing_datatype);
     if let Some(oid) = owner_id
@@ -3225,36 +3396,7 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             dims,
             init,
             ..
-        } => {
-            if dims.is_empty() {
-                match init.as_ref() {
-                    None => Ok("DafnyRef::new(Vec::new())".to_owned()),
-                    Some(e) => Ok(format!("DafnyRef::new({})", rust_expr(g, e)?)),
-                }
-            } else {
-                let d0 = match dims.first() {
-                    None => "0_i128".to_owned(),
-                    Some(d) => rust_expr(g, d)?,
-                };
-                match init.as_deref() {
-                    Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Seq(_)) => {
-                        Ok(format!("DafnyRef::new(({}).clone())", rust_expr(g, e)?))
-                    }
-                    Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. }) => {
-                        let f_s = rust_expr(g, e)?;
-                        Ok(format!(
-                            "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| _f(_i as i128)).collect::<Vec<_>>() }})"
-                        ))
-                    }
-                    _ => {
-                        let val = rust_default(g, elem_ty)?;
-                        Ok(format!(
-                            "DafnyRef::new(vec![{val}; usize::try_from({d0}).unwrap_or(0)])"
-                        ))
-                    }
-                }
-            }
-        }
+        } => rust_new_array_expr(g, elem_ty, dims, init.as_deref()),
         _ => Err("internal error in rust_new_obj_or_array_expr".to_owned()),
     }
 }
@@ -3263,6 +3405,22 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
     match &expr.kind {
         TypedExprKind::Index { receiver, indices } => {
             let rs = rust_expr(g, receiver)?;
+            let is_md = indices.len() >= 2
+                || matches!(
+                    g.ctx.cp.unwrap_ty(&receiver.ty),
+                    Ty::Array { dims, .. } if *dims >= 2
+                );
+            if is_md {
+                let arr = g.ctx.fresh_tmp("_arr");
+                let mut is = Vec::with_capacity(indices.len());
+                for ix in indices {
+                    is.push(rust_expr(g, ix)?);
+                }
+                return Ok(format!(
+                    "{{ let {arr} = {rs}; let _idx = {arr}.borrow().index(&[{}]); let _elem = {arr}.borrow().data[_idx].clone(); _elem }}",
+                    is.join(", ")
+                ));
+            }
             let idx0 = match indices.first() {
                 None => "0_i128".to_owned(),
                 Some(i) => rust_expr(g, i)?,
@@ -3529,17 +3687,235 @@ fn rust_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, St
     }
 }
 
-fn emit_rust_tail_continue(g: &mut RustGen<'_>, tt: &RustTailTarget, new_arg_exprs: &[String]) {
+fn emit_rust_tail_continue(
+    g: &mut RustGen<'_>,
+    tt: &RustTailTarget,
+    receiver: Option<&TypedExpr>,
+    new_arg_exprs: &[String],
+) -> Result<(), String> {
+    let this_tmp = if tt.has_this {
+        match receiver {
+            None => None,
+            Some(r) if matches!(r.kind, TypedExprKind::This) => None,
+            Some(r) => {
+                let rs = rust_expr(g, r)?;
+                let t = g.ctx.fresh_tmp("_tr_this");
+                g.ctx.line(&format!("let {t} = {rs};"));
+                Some(t)
+            }
+        }
+    } else {
+        None
+    };
     let mut tmps = Vec::with_capacity(new_arg_exprs.len());
     for (idx, val_s) in new_arg_exprs.iter().enumerate() {
         let t = g.ctx.fresh_tmp(&format!("_tr_{idx}"));
         g.ctx.line(&format!("let {t} = {val_s};"));
         tmps.push(t);
     }
+    if let Some(t) = this_tmp {
+        g.ctx.line(&format!("_dafny_this = {t};"));
+    }
     for (p, t) in tt.param_names.iter().zip(tmps.iter()) {
         g.ctx.line(&format!("{p} = {t};"));
     }
-    g.ctx.line("continue;");
+    g.ctx.line("continue 'tail_loop;");
+    Ok(())
+}
+
+fn rust_new_array_expr(
+    g: &mut RustGen<'_>,
+    elem_ty: &Ty,
+    dims: &[TypedExpr],
+    init: Option<&TypedExpr>,
+) -> Result<String, String> {
+    if dims.is_empty() {
+        return match init {
+            None => Ok("DafnyRef::new(Vec::new())".to_owned()),
+            Some(e) => Ok(format!("DafnyRef::new({})", rust_expr(g, e)?)),
+        };
+    }
+    if dims.len() == 1 {
+        let d0 = rust_expr(g, &dims[0])?;
+        return match init {
+            Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Seq(_)) => {
+                Ok(format!("DafnyRef::new(({}).clone())", rust_expr(g, e)?))
+            }
+            Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. }) => {
+                let f_s = rust_expr(g, e)?;
+                Ok(format!(
+                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| _f(_i as i128)).collect::<Vec<_>>() }})"
+                ))
+            }
+            _ => {
+                let val = rust_default(g, elem_ty)?;
+                Ok(format!(
+                    "DafnyRef::new(vec![{val}; usize::try_from({d0}).unwrap_or(0)])"
+                ))
+            }
+        };
+    }
+    let mut dim_binds = String::new();
+    let mut dim_vars = Vec::with_capacity(dims.len());
+    let mut idx_vars = Vec::with_capacity(dims.len());
+    for (i, d) in dims.iter().enumerate() {
+        let dv = g.ctx.fresh_tmp(&format!("_d{i}"));
+        let ds = rust_expr(g, d)?;
+        let _ = write!(dim_binds, "let {dv}: i128 = {ds}; ");
+        dim_vars.push(dv);
+        idx_vars.push(g.ctx.fresh_tmp(&format!("_i{i}")));
+    }
+    let data_expr = if let Some(e) = init
+        && matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. })
+    {
+        let f_s = rust_expr(g, e)?;
+        let f_tmp = g.ctx.fresh_tmp("_finit");
+        let _ = write!(
+            dim_binds,
+            "let {f_tmp} = {f_s}; let mut _data = Vec::new(); "
+        );
+        let mut loop_head = String::new();
+        for (dv, iv) in dim_vars.iter().zip(idx_vars.iter()) {
+            let _ = write!(loop_head, "for {iv} in 0..{dv} {{ ");
+        }
+        let call_args: Vec<String> = idx_vars.clone();
+        let closes = "}".repeat(dim_vars.len());
+        format!(
+            "{loop_head}_data.push({f_tmp}({})); {closes} _data",
+            call_args.join(", ")
+        )
+    } else {
+        let val = rust_default(g, elem_ty)?;
+        let prods: Vec<String> = dim_vars
+            .iter()
+            .map(|d| format!("usize::try_from({d}).unwrap_or(0)"))
+            .collect();
+        format!("vec![{val}; {}]", prods.join(" * "))
+    };
+    Ok(format!(
+        "DafnyRef::new({{ {dim_binds}DafnyMdArray {{ dims: vec![{}], data: {{ {data_expr} }} }} }})",
+        dim_vars.join(", ")
+    ))
+}
+
+fn infer_fn_call_type_args(
+    cp: &CompiledProgram<'_>,
+    f_hir: Option<&FunctionHir>,
+    type_args: &[Ty],
+    args: &[TypedExpr],
+    expr_ty: &Ty,
+) -> Vec<Ty> {
+    let Some(f) = f_hir else {
+        return type_args.to_vec();
+    };
+    let mut subst: HashMap<u32, Ty> = HashMap::new();
+    match_ty_for_params(cp, &f.return_ty, expr_ty, &mut subst);
+    for (p, a) in f.params.iter().filter(|p| !p.is_ghost).zip(args.iter()) {
+        let concrete = infer_arg_concrete_ty(a);
+        match_ty_for_params(cp, &p.ty, &concrete, &mut subst);
+    }
+    f.type_params
+        .iter()
+        .enumerate()
+        .map(|(idx, tp)| {
+            subst
+                .get(&tp.id)
+                .cloned()
+                .or_else(|| {
+                    type_args
+                        .get(idx)
+                        .filter(|t| !matches!(t, Ty::Proxy(_) | Ty::Error))
+                        .cloned()
+                })
+                .unwrap_or(Ty::Int)
+        })
+        .collect()
+}
+
+fn infer_method_call_type_args(
+    cp: &CompiledProgram<'_>,
+    m_hir: Option<&MethodHir>,
+    type_args: &[Ty],
+    args: &[TypedExpr],
+    outs: &[TypedAssignLhs],
+) -> Vec<Ty> {
+    let Some(m) = m_hir else {
+        return type_args.to_vec();
+    };
+    let mut subst: HashMap<u32, Ty> = HashMap::new();
+    for (ret, lhs) in m.returns.iter().zip(outs.iter()) {
+        if !ret.is_ghost {
+            match_ty_for_params(cp, &ret.ty, lhs.ty(), &mut subst);
+        }
+    }
+    for (p, a) in exec_call_args(Some(m.params.as_slice()), args)
+        .into_iter()
+        .zip(m.params.iter().filter(|p| !p.is_ghost))
+    {
+        let concrete = infer_arg_concrete_ty(p);
+        match_ty_for_params(cp, &a.ty, &concrete, &mut subst);
+    }
+    m.type_params
+        .iter()
+        .enumerate()
+        .map(|(idx, tp)| {
+            subst
+                .get(&tp.id)
+                .cloned()
+                .or_else(|| {
+                    type_args
+                        .get(idx)
+                        .filter(|t| !matches!(t, Ty::Proxy(_) | Ty::Error))
+                        .cloned()
+                })
+                .unwrap_or(Ty::Int)
+        })
+        .collect()
+}
+
+fn infer_arg_concrete_ty(arg: &TypedExpr) -> Ty {
+    if matches!(arg.kind, TypedExprKind::Null) {
+        Ty::Object { nullable: true }
+    } else {
+        arg.ty.clone()
+    }
+}
+
+fn match_ty_for_params(
+    cp: &CompiledProgram<'_>,
+    pattern: &Ty,
+    concrete: &Ty,
+    subst: &mut HashMap<u32, Ty>,
+) {
+    match (cp.unwrap_ty(pattern), cp.unwrap_ty(concrete)) {
+        (Ty::TypeParam { id, .. }, c) if !matches!(c, Ty::Proxy(_) | Ty::Error) => {
+            subst.entry(*id).or_insert_with(|| c.clone());
+        }
+        (Ty::Seq(a), Ty::Seq(b))
+        | (Ty::Set(a) | Ty::ISet(a), Ty::Set(b) | Ty::ISet(b))
+        | (Ty::MultiSet(a), Ty::MultiSet(b))
+        | (Ty::Array { elem: a, .. }, Ty::Array { elem: b, .. }) => {
+            match_ty_for_params(cp, a, b, subst);
+        }
+        (Ty::Map(k1, v1) | Ty::IMap(k1, v1), Ty::Map(k2, v2) | Ty::IMap(k2, v2)) => {
+            match_ty_for_params(cp, k1, k2, subst);
+            match_ty_for_params(cp, v1, v2, subst);
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                match_ty_for_params(cp, x, y, subst);
+            }
+        }
+        (
+            Ty::Datatype { args: a1, .. } | Ty::Class { args: a1, .. } | Ty::Trait { args: a1, .. },
+            Ty::Datatype { args: a2, .. } | Ty::Class { args: a2, .. } | Ty::Trait { args: a2, .. },
+        ) => {
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                match_ty_for_params(cp, x, y, subst);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn emit_rust_tail_fn_expr(
@@ -3553,17 +3929,13 @@ fn emit_rust_tail_fn_expr(
             receiver,
             args,
             ..
-        } if *func == tt.id
-            && receiver
-                .as_ref()
-                .is_none_or(|r| matches!(r.kind, TypedExprKind::This)) =>
-        {
+        } if *func == tt.id => {
             let f_hir = g.ctx.cp.functions.get(func).copied();
             let new_vals: Vec<String> = exec_call_args(f_hir.map(|f| f.params.as_slice()), args)
                 .into_iter()
                 .map(|a| rust_expr(g, a))
                 .collect::<Result<_, _>>()?;
-            emit_rust_tail_continue(g, tt, &new_vals);
+            emit_rust_tail_continue(g, tt, receiver.as_deref(), &new_vals)?;
             Ok(())
         }
         TypedExprKind::If {
@@ -4394,6 +4766,7 @@ fn wrap_rust_rem_guard(rem: &[String], stmt_s: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_rust_forall(
     g: &mut RustGen<'_>,
     binders: &[VarDeclHir],
@@ -4443,20 +4816,41 @@ fn emit_rust_forall(
                 receiver, indices, ..
             } => {
                 let fa = g.ctx.fresh_tmp("_fa");
-                let Some(loops) =
-                    emit_rust_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
+                let is_md = indices.len() >= 2
+                    || matches!(
+                        g.ctx.cp.unwrap_ty(&receiver.ty),
+                        Ty::Array { dims, .. } if *dims >= 2
+                    );
+                let Some(loops) = emit_rust_domain_loops(
+                    g,
+                    &binder_info,
+                    conjs,
+                    false,
+                    &mut |g, rem| {
                         let rs = rust_expr(g, receiver)?;
-                        let i0 = match indices.first() {
-                            None => "0_usize".to_owned(),
-                            Some(i) => format!(
-                                "usize::try_from({}).expect(\"array index\")",
-                                rust_expr(g, i)?
-                            ),
+                        let idx_expr = if is_md {
+                            let mut idxs_s = Vec::with_capacity(indices.len());
+                            for ix in indices {
+                                idxs_s.push(rust_expr(g, ix)?);
+                            }
+                            format!(
+                                "{{ let _r_fa = ({rs}).clone(); let _idx_fa = _r_fa.borrow().index(&[{}]); _idx_fa }}",
+                                idxs_s.join(", ")
+                            )
+                        } else {
+                            match indices.first() {
+                                None => "0_usize".to_owned(),
+                                Some(i) => format!(
+                                    "usize::try_from({}).expect(\"array index\")",
+                                    rust_expr(g, i)?
+                                ),
+                            }
                         };
                         let vs = rust_expr(g, rhs_e)?;
-                        let push = format!("{fa}.push((({rs}).clone(), {i0}, {vs}));");
+                        let push = format!("{fa}.push((({rs}).clone(), {idx_expr}, {vs}));");
                         Ok(wrap_rust_rem_guard(rem, &push))
-                    })?
+                    },
+                )?
                 else {
                     return Err(
                         "unbounded `forall` statement is not supported in Rust codegen".to_owned(),
@@ -4464,9 +4858,15 @@ fn emit_rust_forall(
                 };
                 g.ctx.line(&format!("let mut {fa} = Vec::new();"));
                 g.ctx.line(&loops);
-                g.ctx.line(&format!(
-                    "for (_r, _i, _v) in {fa} {{ _r.borrow_mut()[_i] = _v; }}"
-                ));
+                if is_md {
+                    g.ctx.line(&format!(
+                        "for (_r, _i, _v) in {fa} {{ _r.borrow_mut().data[_i] = _v; }}"
+                    ));
+                } else {
+                    g.ctx.line(&format!(
+                        "for (_r, _i, _v) in {fa} {{ _r.borrow_mut()[_i] = _v; }}"
+                    ));
+                }
                 return Ok(());
             }
             TypedAssignLhs::Local(..) => {}

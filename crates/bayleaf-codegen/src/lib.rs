@@ -60,6 +60,7 @@ pub struct CodegenOptions {
     pub stem: String,
     pub test_mode: bool,
     pub test_filters: Vec<String>,
+    pub optimize_erasable_datatype_wrappers: bool,
 }
 
 /// Generated source artifact(s) ready to write to disk.
@@ -78,7 +79,11 @@ pub fn compile_program(
     program: &ResolvedProgram,
     opts: &CodegenOptions,
 ) -> Result<GeneratedCode, String> {
-    let compiled = CompiledProgram::build(program, &opts.test_filters);
+    let compiled = CompiledProgram::build_with_options(
+        program,
+        &opts.test_filters,
+        opts.optimize_erasable_datatype_wrappers,
+    );
     let file_stem = if opts.target == Target::Java {
         let safe_stem = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
         format!(

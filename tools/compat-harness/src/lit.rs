@@ -445,7 +445,7 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
         .collect();
     dfy_files.sort();
 
-    let mut cases: Vec<(PathBuf, String, Vec<String>)> = Vec::new();
+    let mut cases: Vec<(PathBuf, String, Vec<String>, Vec<String>)> = Vec::new();
     let mut skipped = 0_usize;
     for path in &dfy_files {
         let expect_path = PathBuf::from(format!("{}.expect", path.display()));
@@ -465,17 +465,17 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
             skipped += 1;
             continue;
         }
-        let expected_stdout = normalize_comp_expect(&expect_raw);
         let run_meta = analyze_lit_runs(&src, false);
         let flags = extract_upstream_flags_for_lines(path, &run_meta.flag_lines);
-        cases.push((path.clone(), expected_stdout, flags));
+        cases.push((path.clone(), expect_raw, flags, run_meta.flag_lines));
     }
 
     let mut any_failed = false;
     for target in ["rs", "js"] {
         let mut passed = 0_usize;
         let mut failed_names = Vec::new();
-        for (path, expected, flags) in &cases {
+        for (path, expect_raw, flags, run_lines) in &cases {
+            let expected = normalize_comp_expect_for_target(expect_raw, run_lines, target);
             let mut full_flags = vec![
                 "--no-verify".to_owned(),
                 "--target".to_owned(),
@@ -491,7 +491,7 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
             );
             if let Ok(out) = res
                 && out.status.success()
-                && String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n") == *expected
+                && String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n") == expected
             {
                 passed += 1;
             } else if let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) {
@@ -522,6 +522,38 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &str) -> String {
+    let run_targets: Vec<Option<String>> = run_lines
+        .iter()
+        .filter(|l| l.contains("%run"))
+        .map(|l| {
+            let toks: Vec<&str> = l.split_whitespace().collect();
+            toks.windows(2)
+                .find(|w| w[0] == "--target" || w[0] == "-t")
+                .map(|w| w[1].trim_matches('"').to_owned())
+        })
+        .collect();
+    let multi_target = run_targets.len() > 1 && run_lines.iter().any(|l| l.contains(">>"));
+    if multi_target {
+        let normalized = raw.replace("\r\n", "\n");
+        let sections: Vec<&str> = normalized
+            .split("Dafny program verifier did not attempt verification\n")
+            .skip(1)
+            .collect();
+        if sections.len() == run_targets.len() {
+            let chosen = run_targets
+                .iter()
+                .position(|t| t.as_deref() == Some(target))
+                .or_else(|| run_targets.iter().position(|t| t.as_deref() == Some("js")))
+                .unwrap_or(0);
+            if let Some(sec) = sections.get(chosen) {
+                return sec.trim_start_matches('\n').to_owned();
+            }
+        }
+    }
+    normalize_comp_expect(raw)
 }
 
 fn normalize_comp_expect(raw: &str) -> String {
@@ -801,6 +833,7 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
             || tok.starts_with("--referrers")
             || tok.starts_with("--enforce-determinism")
             || tok.starts_with("--track-print-effects")
+            || tok.starts_with("--optimize-erasable-datatype-wrapper")
             || tok.starts_with("--manual-triggers")
             || tok.starts_with("--induction")
             || tok.starts_with("--resource-limit")

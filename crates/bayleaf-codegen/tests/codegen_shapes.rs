@@ -35,6 +35,7 @@ fn compile_src(src: &str, target: Target) -> Result<String, String> {
         stem: "test_mod".to_owned(),
         test_mode: false,
         test_filters: Vec::new(),
+        optimize_erasable_datatype_wrappers: true,
     };
     let generated = compile_program(&prog, &opts)?;
     Ok(generated
@@ -184,6 +185,7 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
                 stem: "one_tuple".to_owned(),
                 test_mode: false,
                 test_filters: Vec::new(),
+                optimize_erasable_datatype_wrappers: true,
             },
         )
         .expect("compile 1-tuple")
@@ -374,6 +376,7 @@ fn or_pattern_bindings_unify_across_all_targets() {
             stem: "or_pat".to_owned(),
             test_mode: false,
             test_filters: Vec::new(),
+            optimize_erasable_datatype_wrappers: true,
         },
     )
     .expect("rs")

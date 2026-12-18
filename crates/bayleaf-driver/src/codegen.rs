@@ -57,6 +57,7 @@ pub fn run_codegen(
         stem,
         test_mode: opts.command == Command::Test,
         test_filters: opts.filter_symbol.clone(),
+        optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
     };
     let generated = match compile_program(&resolved, &cg_opts) {
         Ok(g) => g,

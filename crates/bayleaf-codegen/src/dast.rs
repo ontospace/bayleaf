@@ -22,11 +22,21 @@ pub struct CompiledProgram<'a> {
     pub subsets: HashMap<DefId, &'a SubsetTypeHir>,
     pub main_method: Option<&'a MethodHir>,
     pub test_methods: Vec<&'a MethodHir>,
+    pub optimize_erasable_datatype_wrappers: bool,
 }
 
 impl<'a> CompiledProgram<'a> {
     #[must_use]
     pub fn build(program: &'a ResolvedProgram, test_filters: &[String]) -> Self {
+        Self::build_with_options(program, test_filters, true)
+    }
+
+    #[must_use]
+    pub fn build_with_options(
+        program: &'a ResolvedProgram,
+        test_filters: &[String],
+        optimize_erasable_datatype_wrappers: bool,
+    ) -> Self {
         let datatypes: HashMap<DefId, &'a DatatypeHir> =
             program.datatypes.iter().map(|d| (d.id, d)).collect();
         let classes: HashMap<DefId, &'a ClassHir> =
@@ -87,6 +97,7 @@ impl<'a> CompiledProgram<'a> {
             subsets,
             main_method,
             test_methods,
+            optimize_erasable_datatype_wrappers,
         }
     }
 
@@ -231,6 +242,14 @@ pub fn method_is_compiled(m: &MethodHir) -> bool {
 #[must_use]
 pub fn func_is_compiled(f: &FunctionHir) -> bool {
     (!f.is_ghost || f.by_method.is_some()) && (f.body.is_some() || f.by_method.is_some())
+}
+
+#[must_use]
+pub fn func_is_callable(cp: &CompiledProgram<'_>, f: &FunctionHir) -> bool {
+    func_is_compiled(f)
+        || (!f.is_ghost
+            && f.enclosing_datatype
+                .is_some_and(|oid| cp.traits.contains_key(&oid)))
 }
 
 #[must_use]
@@ -452,7 +471,7 @@ pub fn extract_such_that_domain(
 
 #[must_use]
 pub fn is_erasable_wrapper_dt(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
-    if dt.is_codatatype || !dt.extends.is_empty() {
+    if !cp.optimize_erasable_datatype_wrappers || dt.is_codatatype || !dt.extends.is_empty() {
         return false;
     }
     let has_compiled_const = cp
@@ -1060,61 +1079,123 @@ pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
     })
 }
 
-fn should_emit_top_const_base(cp: &CompiledProgram<'_>, c: &ConstHir) -> bool {
-    fn uses_this(e: &TypedExpr) -> bool {
-        match &e.kind {
-            TypedExprKind::This => true,
-            TypedExprKind::Unary { expr: inner, .. }
-            | TypedExprKind::Cardinality(inner)
-            | TypedExprKind::TupleIndex {
-                receiver: inner, ..
-            }
-            | TypedExprKind::DatatypeDiscriminator {
-                receiver: inner, ..
-            }
-            | TypedExprKind::DatatypeDestructor {
-                receiver: inner, ..
-            }
-            | TypedExprKind::MultiSetFrom(inner)
-            | TypedExprKind::MapMember {
-                receiver: inner, ..
-            }
-            | TypedExprKind::RealFloor(inner)
-            | TypedExprKind::FieldRead {
-                receiver: inner, ..
-            }
-            | TypedExprKind::ArrayLength {
-                receiver: inner, ..
-            }
-            | TypedExprKind::Cast { expr: inner, .. }
-            | TypedExprKind::IsType { expr: inner, .. } => uses_this(inner),
-            TypedExprKind::Binary { left, right, .. } => uses_this(left) || uses_this(right),
-            TypedExprKind::Tuple(xs)
-            | TypedExprKind::SeqDisplay(xs)
-            | TypedExprKind::SetDisplay { elems: xs, .. }
-            | TypedExprKind::MultiSetDisplay(xs)
-            | TypedExprKind::DatatypeCtor { args: xs, .. } => xs.iter().any(uses_this),
-            TypedExprKind::ConstRef(_, _, Some(r)) => uses_this(r),
-            TypedExprKind::FunctionCall { receiver, args, .. } => {
-                receiver.as_deref().is_some_and(uses_this) || args.iter().any(uses_this)
-            }
-            TypedExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => uses_this(cond) || uses_this(then_branch) || uses_this(else_branch),
-            _ => false,
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn expr_uses_this(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::This => true,
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cardinality(inner)
+        | TypedExprKind::TupleIndex {
+            receiver: inner, ..
         }
+        | TypedExprKind::DatatypeDiscriminator {
+            receiver: inner, ..
+        }
+        | TypedExprKind::DatatypeDestructor {
+            receiver: inner, ..
+        }
+        | TypedExprKind::MultiSetFrom(inner)
+        | TypedExprKind::MapMember {
+            receiver: inner, ..
+        }
+        | TypedExprKind::RealFloor(inner)
+        | TypedExprKind::FieldRead {
+            receiver: inner, ..
+        }
+        | TypedExprKind::ArrayLength {
+            receiver: inner, ..
+        }
+        | TypedExprKind::Cast { expr: inner, .. }
+        | TypedExprKind::IsType { expr: inner, .. }
+        | TypedExprKind::StmtExpr { expr: inner, .. }
+        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_uses_this(inner),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => expr_uses_this(left) || expr_uses_this(right),
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => xs.iter().any(expr_uses_this),
+        TypedExprKind::Index { receiver, indices } => {
+            expr_uses_this(receiver) || indices.iter().any(expr_uses_this)
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => expr_uses_this(receiver) || expr_uses_this(index) || expr_uses_this(value),
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            expr_uses_this(receiver)
+                || start.as_deref().is_some_and(expr_uses_this)
+                || end.as_deref().is_some_and(expr_uses_this)
+        }
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_uses_this(k) || expr_uses_this(v)),
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => expr_uses_this(receiver) || updates.iter().any(|(_, v)| expr_uses_this(v)),
+        TypedExprKind::FunctionCall { receiver, args, .. } => {
+            receiver.as_deref().is_some_and(expr_uses_this) || args.iter().any(expr_uses_this)
+        }
+        TypedExprKind::Apply { callee, args } => {
+            expr_uses_this(callee) || args.iter().any(expr_uses_this)
+        }
+        TypedExprKind::Let { rhs, body, .. } => {
+            rhs.iter().any(expr_uses_this) || expr_uses_this(body)
+        }
+        TypedExprKind::Match { scrutinee, cases } => {
+            expr_uses_this(scrutinee) || cases.iter().any(|c| expr_uses_this(&c.body))
+        }
+        TypedExprKind::Lambda { body, .. } => expr_uses_this(body),
+        TypedExprKind::Quantifier { range, body, .. } => {
+            range.as_deref().is_some_and(expr_uses_this) || expr_uses_this(body)
+        }
+        TypedExprKind::SetComprehension {
+            range,
+            term,
+            map_val,
+            ..
+        } => {
+            range.as_deref().is_some_and(expr_uses_this)
+                || term.as_deref().is_some_and(expr_uses_this)
+                || map_val.as_deref().is_some_and(expr_uses_this)
+        }
+        TypedExprKind::ChainedRel { first, ops } => {
+            expr_uses_this(first) || ops.iter().any(|(_, r)| expr_uses_this(r))
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            dims.iter().any(expr_uses_this) || init.as_deref().is_some_and(expr_uses_this)
+        }
+        TypedExprKind::NewObject { args, .. } => args.iter().any(expr_uses_this),
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => expr_uses_this(cond) || expr_uses_this(then_branch) || expr_uses_this(else_branch),
+        _ => false,
     }
+}
+
+fn should_emit_top_const_base(cp: &CompiledProgram<'_>, c: &ConstHir) -> bool {
     if c.is_ghost {
         return false;
     }
     c.enclosing_type.is_none()
         || c.is_static
-        || (c
-            .enclosing_type
-            .is_some_and(|eid| cp.datatypes.contains_key(&eid))
-            && !c.init.as_ref().is_some_and(uses_this))
+        || (c.enclosing_type.is_some_and(|eid| {
+            cp.datatypes
+                .get(&eid)
+                .is_some_and(|dt| dt.type_params.is_empty())
+        }) && !c.init.as_ref().is_some_and(expr_uses_this))
 }
 
 fn order_top_consts_filtered<'a, F: FnMut(&ConstHir) -> bool>(

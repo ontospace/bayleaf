@@ -111,6 +111,7 @@ pub struct DafnyOptions {
     pub allow_axioms: bool,
     pub allow_external_contracts: bool,
     pub referrers: bool,
+    pub optimize_erasable_datatype_wrappers: bool,
     pub translate_target: Option<String>,
     pub output_path: Option<PathBuf>,
     pub no_verify: bool,
@@ -170,6 +171,7 @@ impl Default for DafnyOptions {
             allow_axioms: false,
             allow_external_contracts: false,
             referrers: false,
+            optimize_erasable_datatype_wrappers: true,
             translate_target: None,
             output_path: None,
             no_verify: false,
@@ -311,11 +313,14 @@ where
                 | "legacy-module-names"
                 | "find-project"
                 | "include-runtime"
-                | "optimize-erasable-datatype-wrapper"
                 | "trace"
                 | "trace-times"
                 | "trace-pos" => {
                     let _ = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                }
+                "optimize-erasable-datatype-wrapper" | "optimize-erasable-datatype-wrappers" => {
+                    opts.optimize_erasable_datatype_wrappers =
+                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "verify-included-files" => {
                     opts.verify_included_files =
