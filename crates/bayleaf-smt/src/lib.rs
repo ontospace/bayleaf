@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod inproc;
 pub mod pool;
 pub mod z3;
 
@@ -81,5 +82,23 @@ mod tests {
         assert_eq!(rep.results[0].status, Z3Status::Unsat);
         assert_eq!(rep.results[1].status, Z3Status::Sat);
         assert_eq!(rep.results[1].failing_assertions, vec![0]);
+    }
+
+    #[test]
+    fn inproc_z3_solves_without_external_binary() {
+        let ver = inproc::inproc_z3_version();
+        assert_ne!(ver, "");
+        let out = inproc::with_dafny_z3_context(|| {
+            let mut w = inproc::InProcZ3Worker::new();
+            w.eval_vc(
+                "(set-option :timeout 5000)\n(declare-const x Int)\n(declare-const bayleaf_fail_0 Bool)\n(assert (= bayleaf_fail_0 (not (> x 0))))\n(assert bayleaf_fail_0)\n(check-sat)\n",
+                &["bayleaf_fail_0".to_owned()],
+                true,
+            )
+        });
+        assert_eq!(out.status, Z3Status::Sat);
+        assert_eq!(out.failing_flags, vec![0]);
+        assert!(out.error_detail.is_none());
+        assert!(out.counterexample.is_some());
     }
 }

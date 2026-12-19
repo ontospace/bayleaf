@@ -776,7 +776,7 @@ fn is_internal_model_sym(raw_name: &str) -> bool {
         || raw_name.starts_with("heap_lbl")
 }
 
-fn format_counterexample(lines: &[String]) -> Option<String> {
+pub(crate) fn format_counterexample(lines: &[String]) -> Option<String> {
     use std::fmt::Write as _;
     let joined = lines.join(" ");
     let mut entries = Vec::new();

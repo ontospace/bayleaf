@@ -1,6 +1,6 @@
 # bayleaf
 
-A pure-Rust, drop-in replacement for Dafny `4.11.0`. It ships as a single native binary with `#![forbid(unsafe_code)]` and zero third-party dependencies in the workspace, and delegates SMT solving to external Z3 over pipes.
+A pure-Rust, drop-in replacement for Dafny `4.11.0`. It ships as a single native binary with `#![forbid(unsafe_code)]`, a statically bundled Z3 solver, and the Dafny `4.11.0` standard library built in. No separate Z3 or Dafny installation is required.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -23,13 +23,31 @@ A pure-Rust, drop-in replacement for Dafny `4.11.0`. It ships as a single native
 
 ## Install
 
-Requires [Z3](https://github.com/Z3Prover/z3) on `PATH` (or bundled with an installed Dafny toolchain).
+No external Z3 or Dafny installation is required. Both Z3 and the Dafny `4.11.0` standard library are bundled inside `bayleaf`.
+
+### Prebuilt binary (recommended)
+
+Download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) and put `bayleaf` on your `PATH`:
+
+```bash
+# macOS (Apple Silicon)
+curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-aarch64-apple-darwin.tar.gz \
+  | tar -xz -C ~/.local/bin
+
+# Linux (x86_64)
+curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-x86_64-unknown-linux-gnu.tar.gz \
+  | tar -xz -C ~/.local/bin
+```
+
+### From crates.io
+
+Building from source requires `cmake` and a C++ compiler to compile the bundled Z3 library statically:
 
 ```bash
 cargo install bayleaf-cli
 ```
 
-Prebuilt `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` binaries are attached to [GitHub Releases](https://github.com/ontospace/bayleaf/releases).
+To use a custom Z3 binary instead of the bundled solver, pass `--solver-path <path>` or set `BAYLEAF_Z3_PATH`.
 
 ## Usage
 

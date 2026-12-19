@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -8,13 +8,21 @@ use bayleaf_core::DafnyOptions;
 use bayleaf_vc::VerificationCondition;
 
 use crate::cache::UnsatCache;
-use crate::z3::{Z3Status, Z3Worker, find_z3_binary, query_z3_version};
+use crate::inproc::{InProcZ3Worker, inproc_z3_version, with_dafny_z3_context};
+use crate::z3::{Z3Status, Z3Worker, query_z3_version};
 use crate::{SolverVerdict, VcSolveResult};
 
 #[derive(Debug, Clone)]
 pub struct SolveReport {
     pub verdict: SolverVerdict,
     pub results: Vec<VcSolveResult>,
+}
+
+fn explicit_external_z3(opts: &DafnyOptions) -> Option<PathBuf> {
+    if let Some(p) = &opts.solver_path {
+        return Some(p.clone());
+    }
+    std::env::var_os("BAYLEAF_Z3_PATH").map(PathBuf::from)
 }
 
 /// Solve verification conditions in parallel (LPT longest-VC-first) using a warm Z3 worker pool
@@ -46,7 +54,10 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
         };
     }
 
-    let Some(z3_path) = find_z3_binary(opts) else {
+    let external_z3 = explicit_external_z3(opts);
+    if let Some(ref p) = external_z3
+        && !p.exists()
+    {
         let results = vcs
             .iter()
             .enumerate()
@@ -56,7 +67,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                 failing_assertions: Vec::new(),
                 duration_micros: 0,
                 resource_count: 0,
-                error_detail: Some("Z3 executable not found".to_owned()),
+                error_detail: Some(format!("Z3 executable not found: '{}'", p.display())),
                 counterexample: None,
             })
             .collect();
@@ -64,9 +75,11 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
             verdict: SolverVerdict::Unknown,
             results,
         };
-    };
+    }
 
-    let z3_version = query_z3_version(&z3_path);
+    let z3_version = external_z3
+        .as_deref()
+        .map_or_else(inproc_z3_version, query_z3_version);
     let cache = UnsatCache::new(&z3_version, opts);
 
     // LPT order: longest SMT2 first so long tails start immediately.
@@ -78,88 +91,76 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
     let slots: Vec<Mutex<Option<VcSolveResult>>> =
         (0..vcs.len()).map(|_| Mutex::new(None)).collect();
 
+    let ext_path = external_z3.as_deref();
+    let order_ref = &order;
+    let next_pos_ref = &next_pos;
+    let slots_ref = &slots;
+    let cache_ref = &cache;
+
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
-            scope.spawn(|| {
-                let mut worker: Option<Z3Worker> = None;
-                loop {
-                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
-                    let Some(&vc_idx) = order.get(pos) else {
-                        break;
-                    };
-                    let vc = &vcs[vc_idx];
-                    let started = Instant::now();
-                    let cache_key = cache.key_for(&vc.smt2);
-                    let res = if let Some(rlimit) = cache.lookup_unsat(&cache_key) {
-                        VcSolveResult {
-                            vc_index: vc_idx,
-                            status: Z3Status::Unsat,
-                            failing_assertions: Vec::new(),
-                            duration_micros: u64::try_from(started.elapsed().as_micros())
-                                .unwrap_or(u64::MAX),
-                            resource_count: rlimit,
-                            error_detail: None,
-                            counterexample: None,
-                        }
-                    } else {
-                        if worker.is_none() {
-                            match Z3Worker::spawn(&z3_path, opts.strict_fresh_solver) {
-                                Ok(w) => worker = Some(w),
-                                Err(err) => {
-                                    let fail_res = VcSolveResult {
+            scope.spawn(move || {
+                if let Some(z3_path) = ext_path {
+                    run_external_worker(
+                        z3_path,
+                        vcs,
+                        order_ref,
+                        next_pos_ref,
+                        slots_ref,
+                        cache_ref,
+                        opts,
+                    );
+                } else {
+                    with_dafny_z3_context(|| {
+                        let mut worker = InProcZ3Worker::new();
+                        loop {
+                            let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(&vc_idx) = order_ref.get(pos) else {
+                                break;
+                            };
+                            let vc = &vcs[vc_idx];
+                            let started = Instant::now();
+                            let cache_key = cache_ref.key_for(&vc.smt2);
+                            let res = cache_ref.lookup_unsat(&cache_key).map_or_else(
+                                || {
+                                    let eval = worker.eval_vc(
+                                        &vc.smt2,
+                                        &vc.flag_names,
+                                        opts.extract_counterexample,
+                                    );
+                                    if eval.status == Z3Status::Unsat && eval.error_detail.is_none()
+                                    {
+                                        cache_ref.store_unsat(&cache_key, eval.resource_count);
+                                    }
+                                    VcSolveResult {
                                         vc_index: vc_idx,
-                                        status: Z3Status::Unknown,
-                                        failing_assertions: Vec::new(),
+                                        status: eval.status,
+                                        failing_assertions: eval.failing_flags,
                                         duration_micros: u64::try_from(
                                             started.elapsed().as_micros(),
                                         )
                                         .unwrap_or(u64::MAX),
-                                        resource_count: 0,
-                                        error_detail: Some(format!("failed to spawn z3: {err}")),
-                                        counterexample: None,
-                                    };
-                                    if let Ok(mut guard) = slots[vc_idx].lock() {
-                                        *guard = Some(fail_res);
+                                        resource_count: eval.resource_count,
+                                        error_detail: eval.error_detail,
+                                        counterexample: eval.counterexample,
                                     }
-                                    continue;
-                                }
-                            }
-                        }
-                        worker.as_mut().map_or_else(
-                            || VcSolveResult {
-                                vc_index: vc_idx,
-                                status: Z3Status::Unknown,
-                                failing_assertions: Vec::new(),
-                                duration_micros: 0,
-                                resource_count: 0,
-                                error_detail: Some("missing Z3 worker".to_owned()),
-                                counterexample: None,
-                            },
-                            |w| {
-                                let eval = w.eval_vc(
-                                    &vc.smt2,
-                                    &vc.flag_names,
-                                    opts.extract_counterexample,
-                                );
-                                if eval.status == Z3Status::Unsat && eval.error_detail.is_none() {
-                                    cache.store_unsat(&cache_key, eval.resource_count);
-                                }
-                                VcSolveResult {
+                                },
+                                |rlimit| VcSolveResult {
                                     vc_index: vc_idx,
-                                    status: eval.status,
-                                    failing_assertions: eval.failing_flags,
+                                    status: Z3Status::Unsat,
+                                    failing_assertions: Vec::new(),
                                     duration_micros: u64::try_from(started.elapsed().as_micros())
                                         .unwrap_or(u64::MAX),
-                                    resource_count: eval.resource_count,
-                                    error_detail: eval.error_detail,
-                                    counterexample: eval.counterexample,
-                                }
-                            },
-                        )
-                    };
-                    if let Ok(mut guard) = slots[vc_idx].lock() {
-                        *guard = Some(res);
-                    }
+                                    resource_count: rlimit,
+                                    error_detail: None,
+                                    counterexample: None,
+                                },
+                            );
+                            if let Ok(mut guard) = slots_ref[vc_idx].lock() {
+                                *guard = Some(res);
+                            }
+                        }
+                    });
                 }
             });
         }
@@ -196,6 +197,90 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
     SolveReport {
         verdict: overall,
         results,
+    }
+}
+
+fn run_external_worker(
+    z3_path: &Path,
+    vcs: &[VerificationCondition],
+    order: &[usize],
+    next_pos: &AtomicUsize,
+    slots: &[Mutex<Option<VcSolveResult>>],
+    cache: &UnsatCache,
+    opts: &DafnyOptions,
+) {
+    let mut worker: Option<Z3Worker> = None;
+    loop {
+        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+        let Some(&vc_idx) = order.get(pos) else {
+            break;
+        };
+        let vc = &vcs[vc_idx];
+        let started = Instant::now();
+        let cache_key = cache.key_for(&vc.smt2);
+        let res = if let Some(rlimit) = cache.lookup_unsat(&cache_key) {
+            VcSolveResult {
+                vc_index: vc_idx,
+                status: Z3Status::Unsat,
+                failing_assertions: Vec::new(),
+                duration_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                resource_count: rlimit,
+                error_detail: None,
+                counterexample: None,
+            }
+        } else {
+            if worker.is_none() {
+                match Z3Worker::spawn(z3_path, opts.strict_fresh_solver) {
+                    Ok(w) => worker = Some(w),
+                    Err(err) => {
+                        let fail_res = VcSolveResult {
+                            vc_index: vc_idx,
+                            status: Z3Status::Unknown,
+                            failing_assertions: Vec::new(),
+                            duration_micros: u64::try_from(started.elapsed().as_micros())
+                                .unwrap_or(u64::MAX),
+                            resource_count: 0,
+                            error_detail: Some(format!("failed to spawn z3: {err}")),
+                            counterexample: None,
+                        };
+                        if let Ok(mut guard) = slots[vc_idx].lock() {
+                            *guard = Some(fail_res);
+                        }
+                        continue;
+                    }
+                }
+            }
+            worker.as_mut().map_or_else(
+                || VcSolveResult {
+                    vc_index: vc_idx,
+                    status: Z3Status::Unknown,
+                    failing_assertions: Vec::new(),
+                    duration_micros: 0,
+                    resource_count: 0,
+                    error_detail: Some("missing Z3 worker".to_owned()),
+                    counterexample: None,
+                },
+                |w| {
+                    let eval = w.eval_vc(&vc.smt2, &vc.flag_names, opts.extract_counterexample);
+                    if eval.status == Z3Status::Unsat && eval.error_detail.is_none() {
+                        cache.store_unsat(&cache_key, eval.resource_count);
+                    }
+                    VcSolveResult {
+                        vc_index: vc_idx,
+                        status: eval.status,
+                        failing_assertions: eval.failing_flags,
+                        duration_micros: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                        resource_count: eval.resource_count,
+                        error_detail: eval.error_detail,
+                        counterexample: eval.counterexample,
+                    }
+                },
+            )
+        };
+        if let Ok(mut guard) = slots[vc_idx].lock() {
+            *guard = Some(res);
+        }
     }
 }
 
