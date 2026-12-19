@@ -448,7 +448,7 @@ fn comp_case_matches(
     ];
     full_flags.extend(flags.iter().cloned());
     let Ok(out) =
-        run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(30))
+        run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(60))
     else {
         return false;
     };

@@ -206,7 +206,7 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
                     "{code}"
                 );
             }
-            Target::Py => assert!(code.contains("(42,)"), "{code}"),
+            Target::Py => assert!(code.contains("_dafny_tuple(42)"), "{code}"),
             Target::Js => assert!(code.contains("_dafny.tuple(42n)"), "{code}"),
             Target::Go => assert!(
                 code.contains("DafnyTuple{Elems: []any{int64(42)}}"),
@@ -464,11 +464,12 @@ method Main() {
   }
 }
 ";
-    for target in [Target::Rs, Target::Js] {
+    for target in [Target::Rs, Target::Js, Target::Py] {
         let code = compile_src(unbounded, target).expect("unbounded for should compile");
         let needle = match target {
             Target::Rs => "loop {",
             Target::Js => "for (; ;",
+            Target::Py => "while True:",
             _ => unreachable!(),
         };
         assert!(
@@ -476,7 +477,7 @@ method Main() {
             "{target:?} missing {needle}:\n{code}"
         );
     }
-    for target in [Target::Py, Target::Go, Target::Cs, Target::Java] {
+    for target in [Target::Go, Target::Cs, Target::Java] {
         let err = compile_src(unbounded, target).expect_err("unbounded for must error");
         assert!(
             err.contains("unbounded `for`"),
@@ -748,13 +749,13 @@ fn unsupported_constructs_return_explicit_errors() {
     let set_comp_src = "method Main() { var s := set x: int | 0 <= x < 3; print |s|; }";
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
     for src in [quantifier_src, set_comp_src, assign_st_src] {
-        for target in [Target::Rs, Target::Js] {
+        for target in [Target::Rs, Target::Js, Target::Py] {
             assert!(
                 compile_src(src, target).is_ok(),
                 "expected Ok for {target:?} on:\n{src}"
             );
         }
-        for target in [Target::Py, Target::Go, Target::Cs, Target::Java] {
+        for target in [Target::Go, Target::Cs, Target::Java] {
             assert!(
                 compile_src(src, target).is_err(),
                 "expected Err for {target:?} on:\n{src}"

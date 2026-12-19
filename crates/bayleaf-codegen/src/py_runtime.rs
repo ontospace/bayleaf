@@ -1,0 +1,696 @@
+use crate::common::PY_RESERVED;
+use crate::dast::{escape_string_lit, sanitize_ident};
+
+pub fn py_ident(raw: &str) -> String {
+    let s = sanitize_ident(raw, PY_RESERVED);
+    if s.starts_with("__") {
+        format!("d_{s}")
+    } else {
+        s
+    }
+}
+
+pub fn clean_py_int_lit(s: &str) -> String {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return s.replace('_', "");
+    }
+    let clean = s.replace('_', "");
+    let stripped = clean.trim_start_matches('0');
+    if stripped.is_empty() {
+        "0".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+pub fn py_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
+    raw_units.map_or_else(
+        || format!("\"{}\"", escape_string_lit(s, false)),
+        |units| {
+            let mut out = String::from("\"");
+            for &u in units {
+                match u {
+                    0x00 => out.push_str("\\0"),
+                    0x09 => out.push_str("\\t"),
+                    0x0A => out.push_str("\\n"),
+                    0x0D => out.push_str("\\r"),
+                    0x22 => out.push_str("\\\""),
+                    0x5C => out.push_str("\\\\"),
+                    0x20..=0x7E => {
+                        if let Some(ch) = char::from_u32(u32::from(u)) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "\\u{u:04x}");
+                    }
+                }
+            }
+            out.push('"');
+            out
+        },
+    )
+}
+
+pub const PY_PRELUDE: &str = r#"from functools import cmp_to_key
+import math
+import sys
+
+_dafny_optimize_wrappers = True
+_dafny_unicode_char = True
+_ITER_DONE = object()
+
+class _PyBreak(Exception):
+    def __init__(self, target):
+        self.target = target
+
+class _PyContinue(Exception):
+    def __init__(self, target):
+        self.target = target
+
+class _DafnyArray(list):
+    def __eq__(self, other):
+        return self is other
+    def __ne__(self, other):
+        return self is not other
+    __hash__ = object.__hash__
+
+def _dafny_new_array(arr, dims=None):
+    if isinstance(arr, str):
+        arr = [_DafnyChar(c) for c in arr]
+    a = _DafnyArray(arr)
+    if dims is not None:
+        a._dims = tuple(dims)
+    return a
+
+def _dafny_array_len(a, dim):
+    if hasattr(a, "_dims") and dim < len(a._dims):
+        return a._dims[dim]
+    return len(a)
+
+class _DafnyTuple(tuple):
+    pass
+
+def _dafny_tuple(*args):
+    return _DafnyTuple(args)
+
+class _DafnyChar:
+    __slots__ = ("val", "code")
+    def __init__(self, v):
+        if isinstance(v, _DafnyChar):
+            self.val = v.val
+            self.code = v.code
+        elif isinstance(v, int):
+            self.code = v
+            self.val = chr(v)
+        else:
+            s = str(v)
+            self.val = s
+            self.code = ord(s[0]) if s else 0
+    def __eq__(self, other):
+        if isinstance(other, _DafnyChar):
+            return self.code == other.code
+        return False
+    def __ne__(self, other):
+        return not self.__eq__(other)
+    def __lt__(self, other):
+        return self.code < _dafny_char_code(other)
+    def __le__(self, other):
+        return self.code <= _dafny_char_code(other)
+    def __gt__(self, other):
+        return self.code > _dafny_char_code(other)
+    def __ge__(self, other):
+        return self.code >= _dafny_char_code(other)
+    def __add__(self, other):
+        return _DafnyChar(self.code + _dafny_char_code(other))
+    def __sub__(self, other):
+        return _DafnyChar(self.code - _dafny_char_code(other))
+    def __hash__(self):
+        return hash(("_dc", self.code))
+    def __repr__(self):
+        return "'" + _dafny_escape_char(self.val) + "'"
+
+def _dafny_char(v):
+    return v if isinstance(v, _DafnyChar) else _DafnyChar(v)
+
+def _dafny_char_val(c):
+    if isinstance(c, _DafnyChar):
+        return c.val
+    if isinstance(c, int):
+        return chr(c)
+    return str(c)
+
+def _dafny_char_code(c):
+    if isinstance(c, _DafnyChar):
+        return c.code
+    if isinstance(c, int):
+        return c
+    return ord(str(c)[0]) if c else 0
+
+def _dafny_escape_char(c):
+    if c == "\0": return "\\0"
+    if c == "\t": return "\\t"
+    if c == "\n": return "\\n"
+    if c == "\r": return "\\r"
+    if c == "\\": return "\\\\"
+    if c == "\"": return "\\\""
+    if c == "'": return "\\'"
+    return c
+
+def _dafny_escape_str(s):
+    chars = s if isinstance(s, str) else "".join(_dafny_char_val(c) for c in s)
+    return "\"" + "".join(_dafny_escape_char(c) for c in chars) + "\""
+
+class _DafnyReal:
+    __slots__ = ("num", "den")
+    def __init__(self, num, den=1):
+        if den < 0:
+            num = -num
+            den = -den
+        self.num = num
+        self.den = den
+    def __add__(self, other): return _dafny_real_add(self, other)
+    def __sub__(self, other): return _dafny_real_add(self, _DafnyReal(-other.num, other.den))
+    def __mul__(self, other): return _DafnyReal(self.num * other.num, self.den * other.den)
+    def __truediv__(self, other): return _DafnyReal(self.num * other.den, self.den * other.num)
+    def __neg__(self): return _DafnyReal(-self.num, self.den)
+    def __eq__(self, other):
+        return isinstance(other, _DafnyReal) and self.num * other.den == other.num * self.den
+    def __ne__(self, other): return not self.__eq__(other)
+    def __lt__(self, other): return self.num * other.den < other.num * self.den
+    def __le__(self, other): return self.num * other.den <= other.num * self.den
+    def __gt__(self, other): return self.num * other.den > other.num * self.den
+    def __ge__(self, other): return self.num * other.den >= other.num * self.den
+    def floor(self):
+        q = self.num // self.den
+        return q
+    def to_string(self):
+        if self.num == 0:
+            return "0.0"
+        g = math.gcd(abs(self.num), self.den)
+        num = self.num // g
+        den = self.den // g
+        if den == 1:
+            return f"{num}.0"
+        d, p2, p5 = den, 0, 0
+        while d % 2 == 0:
+            d //= 2
+            p2 += 1
+        while d % 5 == 0:
+            d //= 5
+            p5 += 1
+        if d != 1:
+            return f"({num}.0 / {den}.0)"
+        k = max(p2, p5)
+        scaled = num * (2 ** (k - p2)) * (5 ** (k - p5))
+        neg = scaled < 0
+        if neg:
+            scaled = -scaled
+        digits = str(scaled).rjust(k + 1, "0")
+        cut = len(digits) - k
+        return ("-" if neg else "") + digits[:cut] + "." + digits[cut:]
+
+def _dafny_real(num, den=1):
+    return _DafnyReal(num, den)
+
+def _dafny_real_add(a, b):
+    if a.den == b.den:
+        return _DafnyReal(a.num + b.num, a.den)
+    if b.den % a.den == 0:
+        return _DafnyReal(a.num * (b.den // a.den) + b.num, b.den)
+    if a.den % b.den == 0:
+        return _DafnyReal(a.num + b.num * (a.den // b.den), a.den)
+    return _DafnyReal(a.num * b.den + b.num * a.den, a.den * b.den)
+
+def _dafny_real_from_str(s):
+    s = s.replace("_", "")
+    neg = s.startswith("-")
+    if neg:
+        s = s[1:]
+    if "." in s:
+        ip, fp = s.split(".", 1)
+    else:
+        ip, fp = s, ""
+    fp = fp.rstrip("0")
+    num = int((ip or "0") + fp)
+    if neg and num != 0:
+        num = -num
+    return _DafnyReal(num, 10 ** len(fp))
+
+class _DafnyLazy:
+    __slots__ = ("_fn", "_memo", "_done")
+    def __init__(self, fn):
+        self._fn = fn
+        self._memo = None
+        self._done = False
+
+def _dafny_lazy(fn):
+    return _DafnyLazy(fn)
+
+def _dafny_force(v):
+    while isinstance(v, _DafnyLazy):
+        if not v._done:
+            v._memo = v._fn()
+            v._done = True
+        v = v._memo
+    return v
+
+class _DafnySet:
+    __slots__ = ("_elems",)
+    def __init__(self, elems=None):
+        arr = []
+        if elems is not None:
+            for e in elems:
+                if not any(_dafny_eq(x, e) for x in arr):
+                    arr.append(e)
+        self._elems = arr
+    @classmethod
+    def from_iter(cls, it):
+        return cls(it)
+    def __len__(self):
+        return len(self._elems)
+    def __contains__(self, x):
+        return any(_dafny_eq(e, x) for e in self._elems)
+    def __iter__(self):
+        return iter(self._elems)
+    def union(self, other):
+        return _DafnySet(self._elems + other._elems)
+    def inter(self, other):
+        return _DafnySet(e for e in self._elems if e in other)
+    def diff(self, other):
+        return _DafnySet(e for e in self._elems if e not in other)
+    def issubset(self, other, strict=False):
+        if strict and len(self._elems) >= len(other._elems):
+            return False
+        if not strict and len(self._elems) > len(other._elems):
+            return False
+        return all(e in other for e in self._elems)
+    def isdisjoint(self, other):
+        return all(e not in other for e in self._elems)
+    def __eq__(self, other):
+        return isinstance(other, _DafnySet) and len(self._elems) == len(other._elems) and self.issubset(other, False)
+    def __ne__(self, other): return not self.__eq__(other)
+    def __le__(self, other): return self.issubset(other, False)
+    def __lt__(self, other): return self.issubset(other, True)
+    def __ge__(self, other): return other.issubset(self, False)
+    def __gt__(self, other): return other.issubset(self, True)
+    def __or__(self, other): return self.union(other)
+    def __add__(self, other): return self.union(other)
+    def __and__(self, other): return self.inter(other)
+    def __mul__(self, other): return self.inter(other)
+    def __sub__(self, other): return self.diff(other)
+
+class _DafnyMultiSet:
+    __slots__ = ("_pairs",)
+    def __init__(self, pairs=None):
+        arr = []
+        if pairs is not None:
+            for k, c in pairs:
+                if c <= 0:
+                    continue
+                found = False
+                for idx, (ek, ec) in enumerate(arr):
+                    if _dafny_eq(ek, k):
+                        arr[idx] = (ek, ec + c)
+                        found = True
+                        break
+                if not found:
+                    arr.append((k, c))
+        self._pairs = arr
+    @classmethod
+    def from_iter(cls, it):
+        return cls((x, 1) for x in it)
+    def count(self, k):
+        for ek, ec in self._pairs:
+            if _dafny_eq(ek, k):
+                return ec
+        return 0
+    def update(self, k, n):
+        arr = [(ek, ec) for ek, ec in self._pairs if not _dafny_eq(ek, k)]
+        if n > 0:
+            arr.append((k, n))
+        return _DafnyMultiSet(arr)
+    def __len__(self):
+        return sum(c for _, c in self._pairs)
+    def __contains__(self, k):
+        return self.count(k) > 0
+    def __getitem__(self, k):
+        return self.count(k)
+    def __iter__(self):
+        for k, c in self._pairs:
+            for _ in range(c):
+                yield k
+    def union(self, other):
+        return _DafnyMultiSet(self._pairs + other._pairs)
+    def diff(self, other):
+        return _DafnyMultiSet((k, c - other.count(k)) for k, c in self._pairs)
+    def inter(self, other):
+        return _DafnyMultiSet((k, min(c, other.count(k))) for k, c in self._pairs)
+    def issubset(self, other, strict=False):
+        if not all(c <= other.count(k) for k, c in self._pairs):
+            return False
+        if strict:
+            return len(self) < len(other)
+        return True
+    def isdisjoint(self, other):
+        return all(other.count(k) == 0 for k, _ in self._pairs)
+    def __eq__(self, other):
+        return isinstance(other, _DafnyMultiSet) and self.issubset(other, False) and other.issubset(self, False)
+    def __ne__(self, other): return not self.__eq__(other)
+    def __add__(self, other): return self.union(other)
+    def __sub__(self, other): return self.diff(other)
+    def __mul__(self, other): return self.inter(other)
+    def __le__(self, other): return self.issubset(other, False)
+    def __lt__(self, other): return self.issubset(other, True)
+    def __ge__(self, other): return other.issubset(self, False)
+    def __gt__(self, other): return other.issubset(self, True)
+
+class _DafnyMap:
+    __slots__ = ("_entries",)
+    def __init__(self, entries=None):
+        arr = []
+        if entries is not None:
+            for k, v in entries:
+                found = False
+                for idx, (ek, _) in enumerate(arr):
+                    if _dafny_eq(ek, k):
+                        arr[idx] = (k, v)
+                        found = True
+                        break
+                if not found:
+                    arr.append((k, v))
+        self._entries = arr
+    @classmethod
+    def from_pairs(cls, it):
+        return cls(it)
+    def __len__(self):
+        return len(self._entries)
+    def __contains__(self, k):
+        return any(_dafny_eq(ek, k) for ek, _ in self._entries)
+    def __getitem__(self, k):
+        for ek, ev in self._entries:
+            if _dafny_eq(ek, k):
+                return ev
+        raise KeyError(k)
+    def __iter__(self):
+        for ek, _ in self._entries:
+            yield ek
+    def keys(self):
+        return _DafnySet(ek for ek, _ in self._entries)
+    def values(self):
+        return _DafnySet(ev for _, ev in self._entries)
+    def items(self):
+        return _DafnySet(_DafnyTuple((ek, ev)) for ek, ev in self._entries)
+    def update(self, k, v):
+        return _DafnyMap(self._entries + [(k, v)])
+    def union(self, other):
+        return _DafnyMap(self._entries + other._entries)
+    def diff(self, keys):
+        return _DafnyMap((ek, ev) for ek, ev in self._entries if ek not in keys)
+    def __eq__(self, other):
+        if not isinstance(other, _DafnyMap) or len(self._entries) != len(other._entries):
+            return False
+        return all((ek in other) and _dafny_eq(other[ek], ev) for ek, ev in self._entries)
+    def __ne__(self, other): return not self.__eq__(other)
+    def __add__(self, other): return self.union(other)
+    def __sub__(self, keys): return self.diff(keys)
+
+def _dafny_eq(a, b):
+    a = _dafny_force(a)
+    b = _dafny_force(b)
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    if isinstance(a, _DafnyArray) or isinstance(b, _DafnyArray):
+        return False
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if isinstance(a, _DafnyReal) and isinstance(b, _DafnyReal):
+        return a.num * b.den == b.num * a.den
+    if isinstance(a, _DafnyChar) and isinstance(b, _DafnyChar):
+        return a.code == b.code
+    if isinstance(a, str) and isinstance(b, str):
+        return a == b
+    if isinstance(a, str) and isinstance(b, list):
+        return len(a) == len(b) and all(_dafny_eq(_DafnyChar(ca), cb) for ca, cb in zip(a, b))
+    if isinstance(a, list) and isinstance(b, str):
+        return _dafny_eq(b, a)
+    if isinstance(a, _DafnySet) and isinstance(b, _DafnySet):
+        return a == b
+    if isinstance(a, _DafnyMap) and isinstance(b, _DafnyMap):
+        return a == b
+    if isinstance(a, _DafnyMultiSet) and isinstance(b, _DafnyMultiSet):
+        return a == b
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_dafny_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_dafny_eq(x, y) for x, y in zip(a, b))
+    if hasattr(a, "_dafny_dt") and hasattr(b, "_dafny_dt"):
+        if a._dafny_dt != b._dafny_dt or a._tag != b._tag or len(a._fields) != len(b._fields):
+            return False
+        return all(_dafny_eq(getattr(a, k), getattr(b, k)) for k in a._fields)
+    return False
+
+def _dafny_cmp(a, b):
+    a = _dafny_force(a)
+    b = _dafny_force(b)
+    if isinstance(a, bool) and isinstance(b, bool):
+        return 0 if a == b else (1 if a else -1)
+    if isinstance(a, int) and isinstance(b, int) and not isinstance(a, bool) and not isinstance(b, bool):
+        return -1 if a < b else (1 if a > b else 0)
+    if isinstance(a, _DafnyReal) and isinstance(b, _DafnyReal):
+        x, y = a.num * b.den, b.num * a.den
+        return -1 if x < y else (1 if x > y else 0)
+    if isinstance(a, _DafnyChar) and isinstance(b, _DafnyChar):
+        return -1 if a.code < b.code else (1 if a.code > b.code else 0)
+    if isinstance(a, str) and isinstance(b, str):
+        return -1 if a < b else (1 if a > b else 0)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if isinstance(a, _DafnyArray) or isinstance(b, _DafnyArray):
+            return None
+        for x, y in zip(a, b):
+            d = _dafny_cmp(x, y)
+            if d is None:
+                return None
+            if d != 0:
+                return d
+        return -1 if len(a) < len(b) else (1 if len(a) > len(b) else 0)
+    return None
+
+def _dafny_str(v):
+    v = _dafny_force(v)
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return str(v)
+    if isinstance(v, _DafnyReal):
+        return v.to_string()
+    if isinstance(v, _DafnyChar):
+        return "'" + _dafny_escape_char(v.val) + "'"
+    if isinstance(v, str):
+        return "[" + ", ".join("'" + _dafny_escape_char(c) + "'" for c in v) + "]"
+    if isinstance(v, _DafnySet):
+        elems = sorted(v._elems, key=cmp_to_key(lambda a, b: _dafny_cmp(a, b) or 0))
+        return "{" + ", ".join(_dafny_str(x) for x in elems) + "}"
+    if isinstance(v, _DafnyMultiSet):
+        pairs = sorted(v._pairs, key=cmp_to_key(lambda a, b: _dafny_cmp(a[0], b[0]) or 0))
+        items = []
+        for k, c in pairs:
+            ks = _dafny_str(k)
+            for _ in range(c):
+                items.append(ks)
+        return "multiset{" + ", ".join(items) + "}"
+    if isinstance(v, _DafnyMap):
+        entries = sorted(v._entries, key=cmp_to_key(lambda a, b: _dafny_cmp(a[0], b[0]) or 0))
+        return "map[" + ", ".join(f"{_dafny_str(k)} := {_dafny_str(val)}" for k, val in entries) + "]"
+    if hasattr(v, "_dafny_dt"):
+        if v._unwrapped and len(v._fields) == 1:
+            return _dafny_str(getattr(v, v._fields[0]))
+        label = v._display
+        if v._is_co or len(v._fields) == 0:
+            return label
+        parts = []
+        for k in v._fields:
+            fv = getattr(v, k)
+            if k in v._str_fields:
+                parts.append(_dafny_escape_str(fv))
+            else:
+                parts.append(_dafny_str(fv))
+        return label + "(" + ", ".join(parts) + ")"
+    if hasattr(v, "_dafny_class"):
+        return v._dafny_class
+    if isinstance(v, _DafnyTuple):
+        if len(v) == 1:
+            return _dafny_str(v[0]) if _dafny_optimize_wrappers else "(" + _dafny_str(v[0]) + ")"
+        return "(" + ", ".join(_dafny_str(x) for x in v) + ")"
+    if isinstance(v, list):
+        return "[" + ", ".join(_dafny_str(x) for x in v) + "]"
+    if callable(v):
+        return "Function"
+    return str(v)
+
+def _dafny_str_raw(v):
+    v = _dafny_force(v)
+    while hasattr(v, "_dafny_dt") and v._unwrapped and len(v._fields) == 1:
+        v = _dafny_force(getattr(v, v._fields[0]))
+    if isinstance(v, str):
+        return v
+    if not _dafny_unicode_char and isinstance(v, _DafnyChar):
+        return v.val
+    return _dafny_str(v)
+
+def _dafny_print_str(v):
+    v = _dafny_force(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return "".join(_dafny_char_val(c) for c in v)
+    return _dafny_str_raw(v)
+
+def _dafny_print(*args):
+    sys.stdout.write("".join(_dafny_str_raw(a) for a in args))
+
+def _dafny_div(a, b):
+    if isinstance(a, _DafnyReal) and isinstance(b, _DafnyReal):
+        return a / b
+    r = a % b
+    if r < 0:
+        r += abs(b)
+    return (a - r) // b
+
+def _dafny_mod(a, b):
+    r = a % b
+    if r < 0:
+        r += abs(b)
+    return r
+
+def _dafny_bv_mask(v, w):
+    if w == 0:
+        return 0
+    return v & ((1 << w) - 1)
+
+def _dafny_bv_rotl(v, shift, w):
+    if w == 0:
+        return 0
+    mask = (1 << w) - 1
+    k = shift % w
+    v = v & mask
+    return ((v << k) | (v >> (w - k))) & mask
+
+def _dafny_bv_rotr(v, shift, w):
+    if w == 0:
+        return 0
+    mask = (1 << w) - 1
+    k = shift % w
+    v = v & mask
+    return ((v >> k) | (v << (w - k))) & mask
+
+def _dafny_expect(cond, msg="expectation violation"):
+    if not cond:
+        raise AssertionError(_dafny_str_raw(msg))
+
+def _dafny_next_or_err(it, msg="let-such-that found no witness"):
+    try:
+        return next(it)
+    except StopIteration:
+        raise AssertionError(msg)
+
+def _dafny_len(v):
+    if isinstance(v, _DafnyMultiSet):
+        return len(v)
+    return len(v)
+
+def _dafny_concat(a, b):
+    if isinstance(a, str) or isinstance(b, str):
+        sa = a if isinstance(a, str) else "".join(_dafny_char_val(c) for c in a)
+        sb = b if isinstance(b, str) else "".join(_dafny_char_val(c) for c in b)
+        return sa + sb
+    return list(a) + list(b)
+
+def _dafny_seq_at(s, i):
+    if isinstance(s, str):
+        return _DafnyChar(s[i])
+    return s[i]
+
+def _dafny_seq_slice(s, lo, hi):
+    return s[lo:hi]
+
+def _dafny_seq_prefix(a, b, strict):
+    if (len(a) >= len(b)) if strict else (len(a) > len(b)):
+        return False
+    if isinstance(a, str) and isinstance(b, str):
+        return b.startswith(a)
+    for i in range(len(a)):
+        if not _dafny_eq(_dafny_seq_at(a, i), _dafny_seq_at(b, i)):
+            return False
+    return True
+
+def _dafny_seq_has(s, x):
+    if isinstance(s, str):
+        return _dafny_char_val(x) in s
+    return any(_dafny_eq(e, x) for e in s)
+
+def _dafny_seq_update(s, idx, val):
+    if isinstance(s, str):
+        return s[:idx] + _dafny_char_val(val) + s[idx + 1:]
+    c = list(s)
+    c[idx] = val
+    return c
+
+def _dafny_iter_coll(c):
+    if isinstance(c, _DafnySet):
+        return c._elems
+    if isinstance(c, _DafnyMap):
+        return [k for k, _ in c._entries]
+    if isinstance(c, _DafnyMultiSet):
+        return [k for k, cnt in c._pairs if cnt > 0]
+    if isinstance(c, str):
+        return [_DafnyChar(ch) for ch in c]
+    return c
+
+def _dafny_int_up(lo):
+    i = lo
+    while True:
+        yield i
+        i += 1
+
+def _dafny_int_down(hi):
+    i = hi
+    while True:
+        yield i
+        i -= 1
+
+def _dafny_int_all():
+    yield 0
+    k = 1
+    while True:
+        yield k
+        yield -k
+        k += 1
+
+def _dafny_is_type_obj(v, tname, nullable):
+    if v is None:
+        return nullable
+    v = _dafny_force(v)
+    return hasattr(v, "_dafny_types") and (tname in v._dafny_types)
+
+def _dafny_dt_update(v, **kwargs):
+    v = _dafny_force(v)
+    return type(v)(*(kwargs.get(f, getattr(v, f)) for f in v._fields))
+
+def _dafny_subsets(sup, strict=False):
+    elems = sup._elems
+    lim = 1 << len(elems)
+    if strict:
+        lim -= 1
+    for mask in range(lim):
+        yield _DafnySet([e for i, e in enumerate(elems) if (mask >> i) & 1])
+"#;
