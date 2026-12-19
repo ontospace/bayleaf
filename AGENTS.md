@@ -13,11 +13,11 @@
 
 - `crates/bayleaf-core`: UTF-16/UTF-8 spans, diagnostics, `ExitValue (0..5)`, CLI options, SHA-256 helper, VSTest `--log-format` writer.
 - `crates/bayleaf-syntax`: Config-aware lexer (`\uXXXX` vs `\U{XXXX}`), lossless CST/AST, full Dafny 4.11.0 parser, `dfyconfig.toml` project config, `.doo` & include loader.
-- `crates/bayleaf-resolve`: Name/type resolution (Phase 2–3).
-- `crates/bayleaf-rewrite`: Post-resolve rewriters (`ForallStmt`, `Induction`, `QuantifierSplitter`, `AutoTriggers`, `NestedMatch`) (Phase 2–3).
-- `crates/bayleaf-boogie`: Boogie `3.5.5` AST, `DafnyPrelude.bpl`, Dafny->Boogie lowering (Phase 2–4).
-- `crates/bayleaf-vc`: CFG, `ExpandLambdas`, DSA/WP VCGen, `uses {}` pruning, `VCExpr` type erasure, SMT-LIB2 emission, model localization (Phase 2–4).
-- `crates/bayleaf-smt`: External Z3 pipe orchestration, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 `unsat` cache (Phase 2–4).
+- `crates/bayleaf-resolve`: Name/type resolution.
+- `crates/bayleaf-rewrite`: Post-resolve rewriters (`ForallStmt`, `Induction`, `QuantifierSplitter`, `AutoTriggers`, `NestedMatch`).
+- `crates/bayleaf-boogie`: Boogie `3.5.5` AST, `DafnyPrelude.bpl`, Dafny->Boogie lowering.
+- `crates/bayleaf-vc`: CFG, `ExpandLambdas`, DSA/WP VCGen, `uses {}` pruning, `VCExpr` type erasure, SMT-LIB2 emission, model localization.
+- `crates/bayleaf-smt`: External Z3 pipe orchestration, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 `unsat` cache.
 - `crates/bayleaf-codegen`: Target-neutral DAST lowering and multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`).
 - `crates/bayleaf-lsp`: Zero-dependency JSON-RPC stdio LSP server and gutter status provider.
 - `crates/bayleaf-driver` & `crates/bayleaf-cli`: End-to-end command dispatch (drop-in compatible when invoked as `dafny` via symlink / `argv[0] == "dafny"`).

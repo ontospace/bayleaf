@@ -4,7 +4,7 @@ Pure-Rust, drop-in replacement for Dafny `4.11.0` (`dafny` CLI, diagnostics, par
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> Pure-Rust (`#![forbid(unsafe_code)]`, zero third-party workspace dependencies) drop-in replacement for Dafny `4.11.0`: CLI, parser, name/type resolution, Boogie 3.5.5 lowering & WP VCGen, warm Z3 worker pool + SHA-256 cache, `format` / `audit` / `measure-complexity`, multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`), `bayleaf-lsp` stdio server, experimental tools (`doc`, `generate-tests`, `find-dead-code`, `merge-coverage-reports`), and selectable `--backend=bayleaf` support in [yocontra/LemmaScript](https://github.com/yocontra/LemmaScript/tree/feat/bayleaf-backend).
+> Pure-Rust (`#![forbid(unsafe_code)]`, zero third-party workspace dependencies) drop-in replacement for Dafny `4.11.0`: CLI, parser, name/type resolution, Boogie 3.5.5 lowering & WP VCGen, warm Z3 worker pool + SHA-256 cache, `format` / `audit` / `measure-complexity`, multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`), `bayleaf-lsp` stdio server, experimental tools (`doc`, `generate-tests`, `find-dead-code`, `merge-coverage-reports`), and selectable `--backend=bayleaf` support in LemmaScript ([midspiral/LemmaScript#542](https://github.com/midspiral/LemmaScript/pull/542)).
 
 ## Architecture
 
@@ -54,7 +54,7 @@ cargo build --release --workspace
 | `audit`, `measure-complexity` | Implemented | Verification assumption/assurance audit & S-expression complexity report |
 | `translate`, `build`, `run`, `test` | Implemented | `45/45` Rust (`rs`) and `45/45` JavaScript (`js`) upstream LitTest `comp` parity; `py`, `go`, `cs`, `java` targets |
 | `server` (LSP) & experimental commands | Implemented | Incremental `publishDiagnostics`, gutter status, `doc`, `generate-tests`, `find-dead-code`, `merge-coverage-reports` |
-| LemmaScript integration (`--backend=bayleaf`) | Implemented | [yocontra/LemmaScript](https://github.com/yocontra/LemmaScript/tree/feat/bayleaf-backend) `--backend=bayleaf` support |
+| LemmaScript integration (`--backend=bayleaf`) | Implemented | [midspiral/LemmaScript#542](https://github.com/midspiral/LemmaScript/pull/542) (`yocontra/LemmaScript` `feat/bayleaf-backend`) |
 
 ## Quick start
 
@@ -89,7 +89,7 @@ GitHub Actions runs [`.github/workflows/upstream-watch.yml`](.github/workflows/u
 
 ## Development
 
-See [docs/roadmap.md](docs/roadmap.md) for the full Phase 0–8 execution record, [CONTRIBUTING.md](CONTRIBUTING.md), and [AGENTS.md](AGENTS.md) for workspace lints, compatibility tiers, and differential testing:
+See [docs/roadmap.md](docs/roadmap.md) for the release history and compatibility milestones, [CONTRIBUTING.md](CONTRIBUTING.md), and [AGENTS.md](AGENTS.md) for workspace lints, compatibility tiers, and differential testing:
 
 ```bash
 just setup-dafny-tests   # fetch pinned Dafny 4.11.0 LitTest suite into .dafny-tests/

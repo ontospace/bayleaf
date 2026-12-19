@@ -803,9 +803,14 @@ fn emit_datatype_enum_convert_body(
             } else {
                 pname.clone()
             };
-            let mut val_expr = convert_field_for_dt(
-                g.ctx.cp, &g.ctx, &src_val, &p.ty, &tp_map, &new_map, true, true,
-            );
+            let conv = DtConvCtx {
+                cp: g.ctx.cp,
+                ctx: &g.ctx,
+                tp_map: &tp_map,
+                new_map: &new_map,
+                covariant: true,
+            };
+            let mut val_expr = convert_field_for_dt(&conv, &src_val, &p.ty, true);
             if boxed {
                 val_expr = format!("Box::new({val_expr})");
             }
@@ -825,25 +830,35 @@ fn emit_datatype_enum_convert_body(
     g.ctx.line("}");
 }
 
-#[allow(clippy::too_many_arguments)]
-fn convert_field_for_dt(
-    cp: &CompiledProgram<'_>,
-    ctx: &CodegenCtx<'_>,
-    val_s: &str,
-    ty: &Ty,
-    tp_map: &HashMap<u32, usize>,
-    new_map: &HashMap<u32, String>,
+struct DtConvCtx<'a> {
+    cp: &'a CompiledProgram<'a>,
+    ctx: &'a CodegenCtx<'a>,
+    tp_map: &'a HashMap<u32, usize>,
+    new_map: &'a HashMap<u32, String>,
     covariant: bool,
-    by_ref: bool,
-) -> String {
+}
+
+impl DtConvCtx<'_> {
+    fn flipped(&self) -> Self {
+        Self {
+            cp: self.cp,
+            ctx: self.ctx,
+            tp_map: self.tp_map,
+            new_map: self.new_map,
+            covariant: !self.covariant,
+        }
+    }
+}
+
+fn convert_field_for_dt(conv: &DtConvCtx<'_>, val_s: &str, ty: &Ty, by_ref: bool) -> String {
     let clone_suffix = if by_ref { ".clone()" } else { "" };
-    if !ty_mentions_tp(cp, ty, tp_map) {
+    if !ty_mentions_tp(conv.cp, ty, conv.tp_map) {
         return format!("{val_s}{clone_suffix}");
     }
-    match cp.unwrap_ty(ty) {
+    match conv.cp.unwrap_ty(ty) {
         Ty::TypeParam { id, .. } => {
-            if let Some(&idx) = tp_map.get(id) {
-                let fn_prefix = if covariant { "_f" } else { "_inv" };
+            if let Some(&idx) = conv.tp_map.get(id) {
+                let fn_prefix = if conv.covariant { "_f" } else { "_inv" };
                 if by_ref {
                     format!("{fn_prefix}{idx}({val_s})")
                 } else {
@@ -854,41 +869,34 @@ fn convert_field_for_dt(
             }
         }
         Ty::Seq(inner) => {
-            let step = convert_field_for_dt(cp, ctx, "_e", inner, tp_map, new_map, covariant, true);
+            let step = convert_field_for_dt(conv, "_e", inner, true);
             format!("({val_s}).iter().map(|_e| {step}).collect::<Vec<_>>()")
         }
         Ty::Set(inner) | Ty::ISet(inner) => {
-            let step = convert_field_for_dt(cp, ctx, "_e", inner, tp_map, new_map, covariant, true);
+            let step = convert_field_for_dt(conv, "_e", inner, true);
             format!("({val_s}).iter().map(|_e| {step}).collect::<BTreeSet<_>>()")
         }
         Ty::MultiSet(inner) => {
-            let step = convert_field_for_dt(cp, ctx, "_e", inner, tp_map, new_map, covariant, true);
+            let step = convert_field_for_dt(conv, "_e", inner, true);
             format!("({val_s}).map_keys(|_e| {step})")
         }
         Ty::Map(k, v) | Ty::IMap(k, v) => {
-            let ks = convert_field_for_dt(cp, ctx, "_k", k, tp_map, new_map, covariant, true);
-            let vs = convert_field_for_dt(cp, ctx, "_v", v, tp_map, new_map, covariant, true);
+            let ks = convert_field_for_dt(conv, "_k", k, true);
+            let vs = convert_field_for_dt(conv, "_v", v, true);
             format!("({val_s}).iter().map(|(_k, _v)| ({ks}, {vs})).collect::<BTreeMap<_, _>>()")
         }
-        Ty::Tuple(elems) => convert_tuple_field_for_dt(
-            cp,
-            ctx,
-            val_s,
-            elems,
-            tp_map,
-            new_map,
-            covariant,
-            clone_suffix,
-        ),
+        Ty::Tuple(elems) => convert_tuple_field_for_dt(conv, val_s, elems, clone_suffix),
         Ty::Trait { id, args, .. } => {
-            let base = ctx.ty_name(*id);
+            let base = conv.ctx.ty_name(*id);
             let obj = format!("({val_s}).0.clone()");
             if args.is_empty() {
                 format!("{base}({obj})")
             } else {
                 let ps: Vec<String> = args
                     .iter()
-                    .map(|a| rust_ty_with_tp_map(cp, ctx, a, new_map, covariant))
+                    .map(|a| {
+                        rust_ty_with_tp_map(conv.cp, conv.ctx, a, conv.new_map, conv.covariant)
+                    })
                     .collect();
                 format!(
                     "{base}::<{}>({obj}, std::marker::PhantomData)",
@@ -896,23 +904,15 @@ fn convert_field_for_dt(
                 )
             }
         }
-        Ty::Datatype { id, args, .. } if !args.is_empty() && cp.datatypes.contains_key(id) => {
-            convert_nested_dt_field(cp, ctx, val_s, args, tp_map, new_map, covariant)
+        Ty::Datatype { id, args, .. } if !args.is_empty() && conv.cp.datatypes.contains_key(id) => {
+            convert_nested_dt_field(conv, val_s, args)
         }
-        Ty::Arrow { params, ret, .. } => convert_arrow_field_for_dt(
-            cp,
-            ctx,
-            val_s,
-            params,
-            ret,
-            tp_map,
-            new_map,
-            covariant,
-            clone_suffix,
-        ),
+        Ty::Arrow { params, ret, .. } => {
+            convert_arrow_field_for_dt(conv, val_s, params, ret, clone_suffix)
+        }
         _ => {
-            let old_t = rust_ty_with_tp_map(cp, ctx, ty, &HashMap::new(), covariant);
-            let new_t = rust_ty_with_tp_map(cp, ctx, ty, new_map, covariant);
+            let old_t = rust_ty_with_tp_map(conv.cp, conv.ctx, ty, &HashMap::new(), conv.covariant);
+            let new_t = rust_ty_with_tp_map(conv.cp, conv.ctx, ty, conv.new_map, conv.covariant);
             if old_t == new_t {
                 format!("{val_s}{clone_suffix}")
             } else {
@@ -922,15 +922,10 @@ fn convert_field_for_dt(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn convert_tuple_field_for_dt(
-    cp: &CompiledProgram<'_>,
-    ctx: &CodegenCtx<'_>,
+    conv: &DtConvCtx<'_>,
     val_s: &str,
     elems: &[Ty],
-    tp_map: &HashMap<u32, usize>,
-    new_map: &HashMap<u32, String>,
-    covariant: bool,
     clone_suffix: &str,
 ) -> String {
     let non_ghost: Vec<&Ty> = elems
@@ -940,18 +935,7 @@ fn convert_tuple_field_for_dt(
     let steps: Vec<String> = non_ghost
         .iter()
         .enumerate()
-        .map(|(i, e)| {
-            convert_field_for_dt(
-                cp,
-                ctx,
-                &format!("&_dt_t.{i}"),
-                e,
-                tp_map,
-                new_map,
-                covariant,
-                true,
-            )
-        })
+        .map(|(i, e)| convert_field_for_dt(conv, &format!("&_dt_t.{i}"), e, true))
         .collect();
     let body = if steps.len() == 1 {
         format!("({},)", steps[0])
@@ -961,27 +945,19 @@ fn convert_tuple_field_for_dt(
     format!("{{ let _dt_t = {val_s}{clone_suffix}; {body} }}")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn convert_nested_dt_field(
-    cp: &CompiledProgram<'_>,
-    ctx: &CodegenCtx<'_>,
-    val_s: &str,
-    args: &[Ty],
-    tp_map: &HashMap<u32, usize>,
-    new_map: &HashMap<u32, String>,
-    covariant: bool,
-) -> String {
+fn convert_nested_dt_field(conv: &DtConvCtx<'_>, val_s: &str, args: &[Ty]) -> String {
+    let flipped = conv.flipped();
     let new_arg_tys: Vec<String> = args
         .iter()
-        .map(|a| rust_ty_with_tp_map(cp, ctx, a, new_map, covariant))
+        .map(|a| rust_ty_with_tp_map(conv.cp, conv.ctx, a, conv.new_map, conv.covariant))
         .collect();
     let mut closures = Vec::with_capacity(args.len() * 2);
     for a in args {
-        let old_a = rust_ty_with_tp_map(cp, ctx, a, &HashMap::new(), covariant);
-        let new_a = rust_ty_with_tp_map(cp, ctx, a, new_map, covariant);
-        let fwd = convert_field_for_dt(cp, ctx, "_x", a, tp_map, new_map, covariant, true);
-        let inv = convert_field_for_dt(cp, ctx, "_x", a, tp_map, new_map, !covariant, true);
-        let c_binds: Vec<String> = (0..tp_map.len())
+        let old_a = rust_ty_with_tp_map(conv.cp, conv.ctx, a, &HashMap::new(), conv.covariant);
+        let new_a = rust_ty_with_tp_map(conv.cp, conv.ctx, a, conv.new_map, conv.covariant);
+        let fwd = convert_field_for_dt(conv, "_x", a, true);
+        let inv = convert_field_for_dt(&flipped, "_x", a, true);
+        let c_binds: Vec<String> = (0..conv.tp_map.len())
             .flat_map(|i| {
                 [
                     format!("let _f{i} = _f{i}.clone();"),
@@ -1005,47 +981,37 @@ fn convert_nested_dt_field(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn convert_arrow_field_for_dt(
-    cp: &CompiledProgram<'_>,
-    ctx: &CodegenCtx<'_>,
+    conv: &DtConvCtx<'_>,
     val_s: &str,
     params: &[Ty],
     ret: &Ty,
-    tp_map: &HashMap<u32, usize>,
-    new_map: &HashMap<u32, String>,
-    covariant: bool,
     clone_suffix: &str,
 ) -> String {
+    let flipped = conv.flipped();
     let cp_ps: Vec<&Ty> = params
         .iter()
         .filter(|p| !matches!(p, Ty::Ghost(_)))
         .collect();
     let new_ptys: Vec<String> = cp_ps
         .iter()
-        .map(|p| rust_ty_with_tp_map(cp, ctx, p, new_map, !covariant))
+        .map(|p| rust_ty_with_tp_map(conv.cp, conv.ctx, p, conv.new_map, flipped.covariant))
         .collect();
-    let new_rty = rust_ty_with_tp_map(cp, ctx, ret, new_map, covariant);
+    let new_rty = rust_ty_with_tp_map(conv.cp, conv.ctx, ret, conv.new_map, conv.covariant);
     let mut arg_binds = Vec::with_capacity(cp_ps.len());
     let mut call_args = Vec::with_capacity(cp_ps.len());
     for (i, p) in cp_ps.iter().enumerate() {
         let aname = format!("_da_{i}");
         arg_binds.push(format!("{aname}: {}", new_ptys[i]));
-        call_args.push(convert_field_for_dt(
-            cp, ctx, &aname, p, tp_map, new_map, !covariant, false,
-        ));
+        call_args.push(convert_field_for_dt(&flipped, &aname, p, false));
     }
     let rconv = convert_field_for_dt(
-        cp,
-        ctx,
+        conv,
         &format!("(_fn)({})", call_args.join(", ")),
         ret,
-        tp_map,
-        new_map,
-        covariant,
         false,
     );
-    let c_binds: Vec<String> = (0..tp_map.len())
+    let c_binds: Vec<String> = (0..conv.tp_map.len())
         .flat_map(|i| {
             [
                 format!("let _f{i} = _f{i}.clone();"),

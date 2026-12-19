@@ -25,7 +25,7 @@
 
 ### Phase 0–1 — Bootstrap, CLI, Diagnostics & Full Dafny 4.11.0 Parser (Done)
 
-- Pure-Rust 10-crate workspace with `pg_accel`-grade lints, `deny.toml`, `prek`, `Justfile`, CI (`ubuntu-latest` + `macos-14`), and `compat-harness`.
+- Pure-Rust workspace with `pg_accel`-grade lints, `deny.toml`, `prek`, `Justfile`, CI (`ubuntu-latest` + `macos-latest` with Z3), and `compat-harness`.
 - UTF-16 spans, all 6 `ExitValue` codes (`0..5`), Dafny snippet renderer, CLI option parity, config-aware lexer, and full Dafny `4.11.0` parser.
 - Verified baseline:
   - `Smoke checks`: `5/5` matched Dafny `4.11.0`.
@@ -98,16 +98,15 @@
   - `cargo test --workspace`: `112/112` passed (`0` failures across all `12` crates); `clippy -D warnings` clean; `cargo deny` clean.
   - `onto-new/.lemmascript` corpus (`264/264`) and mutation checks (`12/12`) remain at `100%`.
 
-### Phase 8 — LemmaScript Integration, Fork Validation on `onto-new` & Upstream PR Draft (Done)
+### Phase 8 — LemmaScript Integration, `v0.1.0` Release & Upstream PR (Done)
 
-1. **LemmaScript fork (`yocontra/LemmaScript`, branch `feat/bayleaf-backend`, commit `58834f0`):** Added selectable `--backend=bayleaf` and `LSC_BAYLEAF_BINARY` executable override in `tools/src/lsc.ts`, `tools/src/dafny-commands.ts`, and `README.md` (keeping `dafny` as the unchanged default and leaving `lean` untouched). Built cleanly (`npm run build`, `npm run typecheck`) and passed `147/147` tests across `dafny-commands.test.ts`, `cli-commands.test.ts`, `batch-options.test.ts`, `run-log.test.ts`, and `multi-file-cli.test.ts`.
-2. **Corpus & parity validation on `onto-new`:**
-   - All `256/256` existing `.dfy` files in `onto-new/.lemmascript` passed under `bayleaf verify` (`0` failed, `81.82s`).
-   - Side-by-side benchmark on `onto-new/.lemmascript/scripts/lib/*.dfy` (`18` files): `bayleaf` `18/18` in `0.72s` vs Dafny `4.11.0` `18/18` in `28.35s` (**`39.6x` faster**).
-   - `compat-harness --seeds 10`: `100/100` (`10` seeds x `10` files, `0` failed); `--mutation`: `12/12` rejected with exit `4` (`0` false accepts).
-   - Note: `onto-new` pins `lemmascript@0.6.20` with a local patch, and `.claude/skills/onto/scripts/lib/inventory-code.ts` on `0.6.22` fails under both Dafny `4.11.0` and `bayleaf`.
-3. **End-to-end LemmaScript CLI & examples:**
-   - Self-verification of LemmaScript's own `LemmaScript-files.txt` (`3/3` modules, with `LSC_RUN_LOG=true` recording `stage: "ok"` and full member lists in `.lemmascript/runs.jsonl`): `lsc check --backend=bayleaf` finished in `18.41s` vs `lsc check --backend=dafny` in `76.18s` (**`4.14x` end-to-end speedup** including `ts-morph` extraction/emission).
-   - `lsc regen --backend=bayleaf` smoke test passed (exit `0`).
-   - LemmaScript `examples/*.dfy` (`--verification-time-limit 15`): `97/108` passed, `10` failed, `1` timed out (`countBadPairs.dfy`, which also timed out under Dafny `4.11.0`).
-4. **Upstream PR ready for operator review:** Prepared a humanized PR draft targeting `midspiral/LemmaScript` (`yocontra:feat/bayleaf-backend` -> `midspiral:main`); held for operator approval before posting publicly.
+1. **LemmaScript fork (`yocontra/LemmaScript`, branch `feat/bayleaf-backend`, commit `2203f88`):** Added selectable `--backend=bayleaf` and `LSC_BAYLEAF_BINARY` override in `tools/src/lsc.ts`, `tools/src/dafny-commands.ts`, and `README.md` (keeping `dafny` as the default and leaving `lean` untouched). Opened upstream PR [midspiral/LemmaScript#542](https://github.com/midspiral/LemmaScript/pull/542).
+2. **`v0.1.0` release verification & publishing:**
+   - All 11 workspace crates published to crates.io (`bayleaf-core` through `bayleaf-cli`) and `v0.1.0` GitHub Release binaries published for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`.
+   - `compat-harness --smoke-only`: `5/5` matched Dafny `4.11.0`; `--mutation`: `12/12` rejected with exit `4` (`0` false accepts).
+   - `compat-harness --upstream-parse`: `1769/1769` (`100.0%`, `355` negative matched, `110` skipped).
+   - `compat-harness --comp-lit`: `45/45` Rust (`rs`) and `45/45` JavaScript (`js`) (`17` skipped).
+   - `compat-harness --verify-lit --allow-failures`: `718/721` (`99.6%`, `0` SMT-LIB errors).
+   - `onto-new/.lemmascript`: `265/265` parsed/resolved in `1.374s`; `265/265` verdict parity (`264` verified + `1` matching exit `4` on `extract-areas.dfy`, `25.231s` cold `--no-cache`).
+   - Fresh benchmarks (Apple M2 Max, `Darwin arm64`, `rustc 1.100.0`, Dafny `4.11.0`, Z3 `5.5.0`, `--release`): `31.3x` CLI startup (`3.52ms` vs `109.94ms`), `103.1x` resolve (`0.040s` vs `4.173s`), `18.5x` cold verify (`0.572s` vs `10.563s`), and `55.5x` warm verify (`0.191s` vs `10.563s`).
+3. **CI & upstream sync tooling:** Fixed `CI` (`ubuntu-latest` + `macos-latest` with Z3) and `Release` workflows; added `scripts/sync_upstream_dafny.sh`, `.github/workflows/upstream-watch.yml`, dynamic `.dafny-version` reading in `compat.yml`, and [docs/upstream-sync.md](upstream-sync.md).

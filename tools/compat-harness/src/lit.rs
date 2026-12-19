@@ -259,7 +259,84 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
     (items, total_skipped)
 }
 
-#[allow(clippy::too_many_lines)]
+type LitVerifyResults = (
+    BTreeMap<String, DirStats>,
+    BTreeMap<String, usize>,
+    Vec<(String, String)>,
+);
+
+fn run_verify_lit_worker(
+    bayleaf: &Path,
+    root: &Path,
+    items: &[LitVerifyItem],
+    next_idx: &AtomicUsize,
+    results: &Mutex<LitVerifyResults>,
+) {
+    let mut local_dirs: BTreeMap<String, DirStats> = BTreeMap::new();
+    let mut local_buckets: BTreeMap<String, usize> = BTreeMap::new();
+    let mut local_failures: Vec<(String, String)> = Vec::new();
+    loop {
+        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+        let Some(item) = items.get(i) else {
+            break;
+        };
+        let res = run_bayleaf_with_timeout(
+            bayleaf,
+            "verify",
+            &item.extra_flags,
+            &item.file,
+            Duration::from_secs(45),
+        );
+        let rel = item
+            .file
+            .strip_prefix(root)
+            .unwrap_or(&item.file)
+            .display()
+            .to_string();
+        match res {
+            Err(()) => {
+                let entry = local_dirs.entry(item.suite.to_owned()).or_default();
+                entry.failed += 1;
+                let bucket = "exit -1: file wall-clock timeout (>45s)".to_owned();
+                *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
+                local_failures.push((rel, bucket));
+            }
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(-1);
+                let ok = if item.expects_verify_err {
+                    code == 4
+                } else {
+                    out.status.success()
+                };
+                let entry = local_dirs.entry(item.suite.to_owned()).or_default();
+                if ok {
+                    entry.passed += 1;
+                } else {
+                    entry.failed += 1;
+                    let bucket = classify_lit_verify_failure(
+                        item.expects_verify_err,
+                        code,
+                        &out.stdout,
+                        &out.stderr,
+                    );
+                    *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
+                    local_failures.push((rel, bucket));
+                }
+            }
+        }
+    }
+    let mut guard = results.lock().expect("lock results");
+    for (dir, st) in local_dirs {
+        let e = guard.0.entry(dir).or_default();
+        e.passed += st.passed;
+        e.failed += st.failed;
+    }
+    for (b, c) in local_buckets {
+        *guard.1.entry(b).or_insert(0) += c;
+    }
+    guard.2.extend(local_failures);
+}
+
 pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
     const SUITES: [&str; 9] = [
         "dafny0",
@@ -299,80 +376,12 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     let started = Instant::now();
     let (items, total_skipped) = collect_lit_verify_items(root, &selected_suites);
     let next_idx = AtomicUsize::new(0);
-    let results = Mutex::new((
-        BTreeMap::<String, DirStats>::new(),
-        BTreeMap::<String, usize>::new(),
-        Vec::<(String, String)>::new(),
-    ));
+    let results = Mutex::new(LitVerifyResults::default());
     let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 3).clamp(2, 4));
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                let mut local_dirs: BTreeMap<String, DirStats> = BTreeMap::new();
-                let mut local_buckets: BTreeMap<String, usize> = BTreeMap::new();
-                let mut local_failures: Vec<(String, String)> = Vec::new();
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else {
-                        break;
-                    };
-                    let res = run_bayleaf_with_timeout(
-                        bayleaf,
-                        "verify",
-                        &item.extra_flags,
-                        &item.file,
-                        Duration::from_secs(45),
-                    );
-                    let rel = item
-                        .file
-                        .strip_prefix(root)
-                        .unwrap_or(&item.file)
-                        .display()
-                        .to_string();
-                    match res {
-                        Err(()) => {
-                            let entry = local_dirs.entry(item.suite.to_owned()).or_default();
-                            entry.failed += 1;
-                            let bucket = "exit -1: file wall-clock timeout (>45s)".to_owned();
-                            *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
-                            local_failures.push((rel, bucket));
-                        }
-                        Ok(out) => {
-                            let code = out.status.code().unwrap_or(-1);
-                            let ok = if item.expects_verify_err {
-                                code == 4
-                            } else {
-                                out.status.success()
-                            };
-                            let entry = local_dirs.entry(item.suite.to_owned()).or_default();
-                            if ok {
-                                entry.passed += 1;
-                            } else {
-                                entry.failed += 1;
-                                let bucket = classify_lit_verify_failure(
-                                    item.expects_verify_err,
-                                    code,
-                                    &out.stdout,
-                                    &out.stderr,
-                                );
-                                *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
-                                local_failures.push((rel, bucket));
-                            }
-                        }
-                    }
-                }
-                let mut guard = results.lock().expect("lock results");
-                for (dir, st) in local_dirs {
-                    let e = guard.0.entry(dir).or_default();
-                    e.passed += st.passed;
-                    e.failed += st.failed;
-                }
-                for (b, c) in local_buckets {
-                    *guard.1.entry(b).or_insert(0) += c;
-                }
-                guard.2.extend(local_failures);
-            });
+            scope.spawn(|| run_verify_lit_worker(bayleaf, root, &items, &next_idx, &results));
         }
     });
 

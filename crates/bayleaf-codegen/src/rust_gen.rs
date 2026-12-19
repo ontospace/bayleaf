@@ -3295,16 +3295,15 @@ fn emit_method_call(
     )?;
     compiled_args.extend(val_args);
     let targs = turbofish_suffix(g, m_hir.map_or(0, |m| m.type_params.len()), &resolved_targs);
-    let call_expr = format_method_call_expr(
-        g,
-        &mname,
-        &targs,
-        m_hir.is_none_or(|m| m.is_static),
-        m_hir.and_then(|m| m.enclosing_datatype),
+    let call_target = MethodCallTarget {
+        mname: &mname,
+        targs: &targs,
+        is_static: m_hir.is_none_or(|m| m.is_static),
+        owner_id: m_hir.and_then(|m| m.enclosing_datatype),
         receiver,
-        compiled_args,
-        &m_pat_pairs,
-    )?;
+        pat_pairs: &m_pat_pairs,
+    };
+    let call_expr = format_method_call_expr(g, &call_target, compiled_args)?;
     emit_method_call_outs(g, m_hir, &call_expr, outs, &tp_map)
 }
 
@@ -6363,7 +6362,13 @@ fn rust_fn_value(
     } else if !f.is_static
         && let Some(recv) = receiver
     {
-        rust_fn_value_recv(g, f, recv, &fname, &targs, &sig, &pbinds_s, cargs)
+        let fn_ctx = FnValueCtx {
+            fname: &fname,
+            targs: &targs,
+            sig: &sig,
+            pbinds_s: &pbinds_s,
+        };
+        rust_fn_value_recv(g, f, recv, &fn_ctx, cargs)
     } else if !f.is_static && f.enclosing_datatype.is_some() {
         if g.impl_kind == ImplKind::Class {
             let mut all_args = vec!["_r.clone()".to_owned()];
@@ -6410,17 +6415,26 @@ fn rust_fn_value(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FnValueCtx<'a> {
+    fname: &'a str,
+    targs: &'a str,
+    sig: &'a str,
+    pbinds_s: &'a str,
+}
+
 fn rust_fn_value_recv(
     g: &mut RustGen<'_>,
     f: &FunctionHir,
     recv: &TypedExpr,
-    fname: &str,
-    targs: &str,
-    sig: &str,
-    pbinds_s: &str,
+    ctx: &FnValueCtx<'_>,
     cargs: Vec<String>,
 ) -> Result<String, String> {
+    let FnValueCtx {
+        fname,
+        targs,
+        sig,
+        pbinds_s,
+    } = *ctx;
     let is_dt = f
         .enclosing_datatype
         .is_some_and(|oid| g.ctx.cp.datatypes.contains_key(&oid))
@@ -6472,17 +6486,28 @@ fn parse_rust_int_u128(s: &str) -> std::option::Option<u128> {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_method_call_expr(
-    g: &mut RustGen<'_>,
-    mname: &str,
-    targs: &str,
+struct MethodCallTarget<'a> {
+    mname: &'a str,
+    targs: &'a str,
     is_static: bool,
     owner_id: Option<DefId>,
-    receiver: Option<&TypedExpr>,
+    receiver: Option<&'a TypedExpr>,
+    pat_pairs: &'a [(&'a Ty, &'a Ty)],
+}
+
+fn format_method_call_expr(
+    g: &mut RustGen<'_>,
+    target: &MethodCallTarget<'_>,
     compiled_args: Vec<String>,
-    pat_pairs: &[(&Ty, &Ty)],
 ) -> Result<String, String> {
+    let MethodCallTarget {
+        mname,
+        targs,
+        is_static,
+        owner_id,
+        receiver,
+        pat_pairs,
+    } = *target;
     if let Some(oid) = owner_id
         && !is_static
         && g.ctx.cp.newtypes.contains_key(&oid)
@@ -6577,7 +6602,61 @@ fn wrap_rust_rem_guard(rem: &[String], stmt_s: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn emit_rust_forall_index_assign(
+    g: &mut RustGen<'_>,
+    binder_info: &[(LocalId, String, Ty)],
+    conjs: Vec<&TypedExpr>,
+    receiver: &TypedExpr,
+    indices: &[TypedExpr],
+    rhs_e: &TypedExpr,
+) -> Result<(), String> {
+    let fa = g.ctx.fresh_tmp("_fa");
+    let is_md = indices.len() >= 2
+        || matches!(
+            g.ctx.cp.unwrap_ty(&receiver.ty),
+            Ty::Array { dims, .. } if *dims >= 2
+        );
+    let Some(loops) = emit_rust_domain_loops(g, binder_info, conjs, false, &mut |g, rem| {
+        let rs = rust_expr(g, receiver)?;
+        let idx_expr = if is_md {
+            let mut idxs_s = Vec::with_capacity(indices.len());
+            for ix in indices {
+                idxs_s.push(rust_expr(g, ix)?);
+            }
+            format!(
+                "{{ let _r_fa = ({rs}).clone(); let _idx_fa = _r_fa.borrow().index(&[{}]); _idx_fa }}",
+                idxs_s.join(", ")
+            )
+        } else {
+            match indices.first() {
+                None => "0_usize".to_owned(),
+                Some(i) => format!(
+                    "usize::try_from({}).expect(\"array index\")",
+                    rust_expr(g, i)?
+                ),
+            }
+        };
+        let vs = rust_expr(g, rhs_e)?;
+        let push = format!("{fa}.push((({rs}).clone(), {idx_expr}, {vs}));");
+        Ok(wrap_rust_rem_guard(rem, &push))
+    })?
+    else {
+        return Err("unbounded `forall` statement is not supported in Rust codegen".to_owned());
+    };
+    g.ctx.line(&format!("let mut {fa} = Vec::new();"));
+    g.ctx.line(&loops);
+    if is_md {
+        g.ctx.line(&format!(
+            "for (_r, _i, _v) in {fa} {{ _r.borrow_mut().data[_i] = _v; }}"
+        ));
+    } else {
+        g.ctx.line(&format!(
+            "for (_r, _i, _v) in {fa} {{ _r.borrow_mut()[_i] = _v; }}"
+        ));
+    }
+    Ok(())
+}
+
 fn emit_rust_forall(
     g: &mut RustGen<'_>,
     binders: &[VarDeclHir],
@@ -6626,59 +6705,14 @@ fn emit_rust_forall(
             TypedAssignLhs::Index {
                 receiver, indices, ..
             } => {
-                let fa = g.ctx.fresh_tmp("_fa");
-                let is_md = indices.len() >= 2
-                    || matches!(
-                        g.ctx.cp.unwrap_ty(&receiver.ty),
-                        Ty::Array { dims, .. } if *dims >= 2
-                    );
-                let Some(loops) = emit_rust_domain_loops(
+                return emit_rust_forall_index_assign(
                     g,
                     &binder_info,
                     conjs,
-                    false,
-                    &mut |g, rem| {
-                        let rs = rust_expr(g, receiver)?;
-                        let idx_expr = if is_md {
-                            let mut idxs_s = Vec::with_capacity(indices.len());
-                            for ix in indices {
-                                idxs_s.push(rust_expr(g, ix)?);
-                            }
-                            format!(
-                                "{{ let _r_fa = ({rs}).clone(); let _idx_fa = _r_fa.borrow().index(&[{}]); _idx_fa }}",
-                                idxs_s.join(", ")
-                            )
-                        } else {
-                            match indices.first() {
-                                None => "0_usize".to_owned(),
-                                Some(i) => format!(
-                                    "usize::try_from({}).expect(\"array index\")",
-                                    rust_expr(g, i)?
-                                ),
-                            }
-                        };
-                        let vs = rust_expr(g, rhs_e)?;
-                        let push = format!("{fa}.push((({rs}).clone(), {idx_expr}, {vs}));");
-                        Ok(wrap_rust_rem_guard(rem, &push))
-                    },
-                )?
-                else {
-                    return Err(
-                        "unbounded `forall` statement is not supported in Rust codegen".to_owned(),
-                    );
-                };
-                g.ctx.line(&format!("let mut {fa} = Vec::new();"));
-                g.ctx.line(&loops);
-                if is_md {
-                    g.ctx.line(&format!(
-                        "for (_r, _i, _v) in {fa} {{ _r.borrow_mut().data[_i] = _v; }}"
-                    ));
-                } else {
-                    g.ctx.line(&format!(
-                        "for (_r, _i, _v) in {fa} {{ _r.borrow_mut()[_i] = _v; }}"
-                    ));
-                }
-                return Ok(());
+                    receiver,
+                    indices,
+                    rhs_e,
+                );
             }
             TypedAssignLhs::Local(..) => {}
         }
