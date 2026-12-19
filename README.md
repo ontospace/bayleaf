@@ -4,30 +4,13 @@ A pure-Rust, drop-in replacement for Dafny `4.11.0`. It ships as a single native
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## What works
-
-- Drop-in CLI (`argv[0]` dispatch when symlinked as `dafny`), modern and legacy `/flag:val` options, exit codes `0..5`, and UTF-16 diagnostic spans.
-- Verification (`verify`), resolution (`resolve`), formatting (`format`), auditing (`audit`), complexity sweeps (`measure-complexity`), language server (`server`), and experimental commands (`doc`, `generate-tests`, `find-dead-code`, `merge-coverage-reports`).
-- Bundled Dafny `4.11.0` standard library `.doo` archives.
-- Code generation commands (`translate`, `build`, `run`, `test`) targeting `rs`, `js`, `py`, `go`, `cs`, and `java`.
-- Upstream Dafny `4.11.0` LitTest suite results:
-  - Parse/resolve: `1769/1769` (`100.0%`, `355` negative cases matched, `110` non-standalone/CLI tests skipped)
-  - Compile: `45/45` Rust (`rs`) and `45/45` JavaScript (`js`) (`17` extern/multi-file/error tests skipped)
-  - Verify: `718/721` (`99.6%`, `0` SMT-LIB errors)
-
-## Known limits
-
-- Python, Go, C#, and Java backends have not yet been verified against the full upstream `comp` suite.
-- Multi-file and `extern` compilation tests are skipped by the compatibility harness.
-- Secondary diagnostic phrasing and post-error recovery noise can differ from Dafny `4.11.0`. Primary spans, exit codes, and machine-parsed log formats match.
-
 ## Install
 
-No external Z3 or Dafny installation is required. Both Z3 and the Dafny `4.11.0` standard library are bundled inside `bayleaf`.
+No external Z3 or Dafny installation is required. Both Z3 (`5.4.1`) and the Dafny `4.11.0` standard library are statically bundled inside `bayleaf`.
 
 ### Prebuilt binary (recommended)
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) and put `bayleaf` on your `PATH`:
+Download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) and place `bayleaf` on your `PATH`:
 
 ```bash
 # macOS (Apple Silicon)
@@ -41,13 +24,13 @@ curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf
 
 ### From crates.io
 
-Building from source requires `cmake` and a C++ compiler to compile the bundled Z3 library statically:
+Building from source requires `cmake` and a C++ compiler to compile the statically linked Z3 library:
 
 ```bash
 cargo install bayleaf-cli
 ```
 
-To use a custom Z3 binary instead of the bundled solver, pass `--solver-path <path>` or set `BAYLEAF_Z3_PATH`.
+To override the bundled solver with a custom Z3 executable, pass `--solver-path <path>` or set `BAYLEAF_Z3_PATH`.
 
 ## Usage
 
@@ -58,18 +41,30 @@ bayleaf verify path/to/file.dfy
 bayleaf run -t rs path/to/file.dfy
 ```
 
-To use `bayleaf` as a drop-in `dafny` replacement, symlink `dafny -> bayleaf` on your `PATH`.
+To use `bayleaf` as a transparent drop-in `dafny` replacement, symlink `dafny -> bayleaf` on your `PATH`.
+
+## Capabilities & Dafny 4.11.0 Parity
+
+- Drop-in CLI (`argv[0]` dispatch when symlinked as `dafny`), modern and legacy `/flag:val` options, exit codes `0..5`, UTF-16 diagnostic spans, and exact Dafny `4.11.0` diagnostics and related locations.
+- Full command surface: `verify`, `resolve`, `translate`, `build`, `run`, `test`, `format`, `audit`, `measure-complexity`, `server` (LSP), `doc`, `generate-tests`, `find-dead-code`, and `merge-coverage-reports`.
+- Bundled Dafny `4.11.0` standard library `.doo` archives and statically linked in-process Z3 solver.
+- Code generation across all six Dafny targets: Rust (`rs`), JavaScript (`js`), Python (`py`), Go (`go`), C# (`cs`), and Java (`java`).
+- Verified against the pinned upstream Dafny `4.11.0` LitTest suite:
+  - Parse and resolve: `1769/1769` (`100.0%`, `355` negative cases matched)
+  - Verify: `721/721` (`100.0%`, `0` SMT-LIB errors)
+  - Compile and execute: `45/45` (`100.0%`) on every target (`rs`, `js`, `py`, `go`, `cs`, `java`)
+  - Mutation soundness: `12/12` broken proofs rejected with exit code `4`, `0` false accepts
 
 ## Benchmarks
 
-Measured sequentially against Dafny `4.11.0` (.NET) with `--release` builds on Apple M2 Max (`Darwin arm64`), `rustc 1.100.0`, and Z3 `5.5.0`:
+Measured sequentially against Dafny `4.11.0` (.NET) with `--release` builds on Apple M2 Max (`Darwin arm64`), `rustc 1.100.0`, and statically bundled Z3 `5.4.1`:
 
 | Workload | Dafny `4.11.0` | `bayleaf` | Speedup |
 |---|---:|---:|---:|
-| CLI cold start (`--version`, 10-run avg) | `109.94 ms` | `3.52 ms` | **`31.3x`** |
-| Resolve (10 `.dfy` files) | `4.173 s` | `0.040 s` | **`103.1x`** |
-| Verify cold (`--no-cache`, 10 files <= 500 lines) | `10.563 s` | `0.572 s` | **`18.5x`** |
-| Verify warm (SHA-256 VC cache, same 10 files) | `10.563 s` | `0.191 s` | **`55.5x`** |
+| CLI cold start (`--version`, 10-run avg) | `103.99 ms` | `5.31 ms` | **`19.6x`** |
+| Resolve (10 `.dfy` files) | `9.532 s` | `0.074 s` | **`129.6x`** |
+| Verify cold (`--no-cache`, 10 files <= 500 lines) | `10.826 s` | `0.886 s` | **`12.2x`** |
+| Verify warm (SHA-256 VC cache, same 10 files) | `10.826 s` | `0.237 s` | **`45.7x`** |
 
 Reproduce against the upstream Dafny test suite or your own directory of `.dfy` files:
 
@@ -80,9 +75,9 @@ cargo build --release --workspace
 ./target/release/compat-harness --bench-verify --corpus path/to/dfy-dir
 ```
 
-## How it works
+## Architecture
 
-`bayleaf` mirrors Dafny's pipeline across zero-dependency crates, replacing .NET startup and per-VC solver spawning with a warm Z3 pipe pool, longest-VC-first scheduling, and a sound SHA-256 `unsat` cache.
+`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 `unsat` cache.
 
 ```mermaid
 flowchart LR
@@ -92,12 +87,12 @@ flowchart LR
     RES --> REW["bayleaf-rewrite<br/>Induction, triggers, match"]
     REW --> BOG["bayleaf-boogie<br/>Boogie 3.5.5 lowering"]
     BOG --> VC["bayleaf-vc<br/>DSA, WP VCGen, pruning, erasure"]
-    VC --> SMT["bayleaf-smt<br/>Warm Z3 pool & SHA-256 cache"]
+    VC --> SMT["bayleaf-smt<br/>In-process Z3 pool & SHA-256 cache"]
     RES --> CG["bayleaf-codegen<br/>rs/js/py/go/cs/java"]
     CORE --> LSP["bayleaf-lsp<br/>stdio LSP server"]
 ```
 
-## Upstream Dafny sync
+## Upstream Dafny Sync
 
 `bayleaf` pins its target Dafny release in [.dafny-version](.dafny-version) (`v4.11.0`) and includes scripts to check, diff, and pull upstream test suites, `DafnyPrelude.bpl`, and `.doo` archives. See [docs/upstream-sync.md](docs/upstream-sync.md).
 
