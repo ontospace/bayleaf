@@ -46,15 +46,9 @@ fn default_corpus_dir() -> PathBuf {
     {
         return PathBuf::from(env_dir);
     }
-    let local_rel = PathBuf::from("../onto-new/.lemmascript");
-    if local_rel.exists() {
-        return local_rel;
-    }
-    if let Some(home) = env::var_os("HOME") {
-        let home_corpus = PathBuf::from(home).join("Projects/onto-new/.lemmascript");
-        if home_corpus.exists() {
-            return home_corpus;
-        }
+    let upstream_sample = default_upstream_dir().join("dafny1");
+    if upstream_sample.exists() {
+        return upstream_sample;
     }
     PathBuf::from("corpus")
 }

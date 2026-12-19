@@ -158,7 +158,7 @@ method Foo() returns (x: int)
 }
 
 #[test]
-fn track1_callable_datatype_field_and_seqgen_dedup() {
+fn callable_datatype_field_and_seqgen_dedup() {
     let src = r"
 type FnAlias<T> = T -> int
 datatype BoxFn<T> = BoxFn(apply: FnAlias<T>) {
@@ -185,7 +185,7 @@ function Pick(items: seq<In>): seq<Out> {
 }
 
 #[test]
-fn track1_multiset_append_comm_and_monotonic_loop_counter() {
+fn multiset_append_comm_and_monotonic_loop_counter() {
     let src = r"
 lemma PermConcat(xs: seq<int>, ys: seq<int>)
   ensures multiset(xs + ys) == multiset(ys + xs)
@@ -217,7 +217,7 @@ method CountPos(n: nat) returns (res: int)
 }
 
 #[test]
-fn track1_ground_cancall_in_let_exists_and_utf16_surrogates() {
+fn ground_cancall_in_let_exists_and_utf16_surrogates() {
     let src_exists = r"
 function Indices(n: nat): seq<int>
   ensures |Indices(n)| == n
@@ -270,7 +270,7 @@ lemma EmojiUnits()
 
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
-fn track1_sort_by_multitrigger_over_apply_wrapper() {
+fn sort_by_multitrigger_over_apply_wrapper() {
     let src = r"
 function {:axiom} SortBy<T(==,!new)>(s: seq<T>, cmp: (T, T) -> int): seq<T>
   requires forall a: T, b: T :: cmp(a, b) <= 0 || cmp(b, a) <= 0
@@ -298,7 +298,7 @@ method SortItems(input: seq<Item>) returns (res: seq<Item>)
 }
 
 #[test]
-fn track2_export_refinement_and_reads_visibility() {
+fn export_refinement_and_reads_visibility() {
     let src_ok = r"
 abstract module A {
   export Spec provides f, T
@@ -348,7 +348,7 @@ module Client {
 }
 
 #[test]
-fn track2_refinement_modifications_and_variance_and_overrides() {
+fn refinement_modifications_and_variance_and_overrides() {
     let opts = parse_cli_args(["resolve", "--no-cache", "--stdin"]).expect("parse");
     let assert_err = |src: &str, label: &str| {
         let mut out = Vec::new();
@@ -434,7 +434,7 @@ method M(d: D) {
 }
 
 #[test]
-fn wave1_smt_regressions_calls_and_ordinals() {
+fn smt_regressions_calls_and_ordinals() {
     assert_verify_ok(
         &[],
         r"
@@ -501,7 +501,7 @@ lemma Test() {
 }
 
 #[test]
-fn wave1_smt_regressions_defaults_and_bind() {
+fn smt_regressions_defaults_and_bind() {
     assert_verify_ok(
         &[],
         r"
@@ -577,7 +577,7 @@ method Use() returns (r: Result<int>) {
 }
 
 #[test]
-fn wave1_smt_regressions_traits_bv_and_rank() {
+fn smt_regressions_traits_bv_and_rank() {
     assert_verify_ok(
         &[],
         r"
@@ -650,7 +650,7 @@ lemma Test(c: C) {
 }
 
 #[test]
-fn wave2a_alloc_and_soundness_regressions() {
+fn alloc_and_soundness_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -723,7 +723,7 @@ function GoodSeq(a: seq<int>): seq<int> { seq(|a|, i requires 0 <= i < |a| => a[
 }
 
 #[test]
-fn wave2a_trait_const_and_type_regressions() {
+fn trait_const_and_type_regressions() {
     assert_verify_err(
         &[],
         r"
@@ -808,7 +808,7 @@ method SliceAndDisplay(c: C, s: SubSeq) {
 
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
-fn wave2b_trait_heap_and_type_tag_regressions() {
+fn trait_heap_and_type_tag_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -895,7 +895,7 @@ lemma Test(s: seq<seq<nat>>) { L(s); assert g(s) == g(f(s)); }
 }
 
 #[test]
-fn wave2b_determinism_defass_and_elephant_regressions() {
+fn determinism_defass_and_elephant_regressions() {
     assert_verify_err(
         &["--enforce-determinism"],
         r"
@@ -981,7 +981,7 @@ method Dup() returns (r: R<int>) {
 }
 
 #[test]
-fn wave2c_hof_domain_and_collection_regressions() {
+fn hof_domain_and_collection_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1014,7 +1014,7 @@ method LoopMapAndAssume(m: map<int, int>) {
 }
 
 #[test]
-fn wave2c_fresh_corec_and_allocated_regressions() {
+fn fresh_corec_and_allocated_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1058,7 +1058,7 @@ method BadCall() {
 }
 
 #[test]
-fn wave2d_forall_and_induction_regressions() {
+fn forall_and_induction_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1104,7 +1104,7 @@ lemma NegDec(x: int) requires x <= 0 ensures App(Cons(1, Nil), Nil) == Cons(1, N
 }
 
 #[test]
-fn wave2d_multiset_tuple_destructure_and_lit_regressions() {
+fn multiset_tuple_destructure_and_lit_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1159,7 +1159,7 @@ method BadVarPat() {
 }
 
 #[test]
-fn wave2e_coinduction_and_prefix_regressions() {
+fn coinduction_and_prefix_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1250,7 +1250,7 @@ ghost function BadFib(): Stream<int> {
 }
 
 #[test]
-fn wave2e_lambda_canon_ctor_fresh_and_rank_regressions() {
+fn lambda_canon_ctor_fresh_and_rank_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1342,7 +1342,7 @@ method RejectHavocNonAutoInit() returns (r: A) {
 }
 
 #[test]
-fn wave2f_type_tags_quant_fuel_induction_older_regressions() {
+fn type_tags_quant_fuel_induction_older_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1408,7 +1408,7 @@ ghost predicate BadOlder<X>(older x: X, s: set<X>) { true }
 }
 
 #[test]
-fn wave2f_refinement_arrow_canon_pos_assert_regressions() {
+fn refinement_arrow_canon_pos_assert_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1474,7 +1474,7 @@ lemma SameBagCons(x: int, a: BagList, b: BagList)
 }
 
 #[test]
-fn wave2g_heap_init_multiset_lit_induction_older_regressions() {
+fn heap_init_multiset_lit_induction_older_regressions() {
     assert_verify_ok(
         &[],
         r"
@@ -1530,7 +1530,7 @@ lemma OlderPathAlloc(src: Cell, p: PathG, dst: Cell, S: set<Cell>)
 }
 
 #[test]
-fn wave2h_old_triggers_frame_anchor_defass_and_set_extensionality() {
+fn old_triggers_frame_anchor_defass_and_set_extensionality() {
     assert_verify_ok(
         &[],
         r"
@@ -1591,7 +1591,7 @@ method SetNeqSkolem(Q: set<int>, x: int) returns (y: int)
 }
 
 #[test]
-fn wave2i_generic_dt_consequence_set_diff_and_copy_mono() {
+fn generic_dt_consequence_set_diff_and_copy_mono() {
     assert_verify_ok(
         &[],
         r"
@@ -1644,7 +1644,7 @@ method MonotonicCopyFromBound(n: int) returns (b: int)
 
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
-fn wave2j_fdim_such_that_induction_autocontracts_and_refinement() {
+fn fdim_such_that_induction_autocontracts_and_refinement() {
     assert_verify_ok(
         &[],
         r"
@@ -1734,7 +1734,7 @@ module M1 refines M0 {
 }
 
 #[test]
-fn wave2k_method_call_this_wrapper_fuel_ctor_refinement_and_widening() {
+fn method_call_this_wrapper_fuel_ctor_refinement_and_widening() {
     assert_verify_ok(
         &[],
         r"
@@ -1843,7 +1843,7 @@ lemma AddRecLemma()
 }
 
 #[test]
-fn wave2l_lit_unroll_ref_multiset_update_refinement_import_stmtexpr_targs_and_such_that() {
+fn lit_unroll_ref_multiset_update_refinement_import_stmtexpr_targs_and_such_that() {
     assert_verify_ok(
         &[],
         r"
@@ -1944,7 +1944,7 @@ class DigitField {
 }
 
 #[test]
-fn wave2m_calc_implies_opaque_multiset_prefix_targs_nonlit_ctor_and_rlimit() {
+fn calc_implies_opaque_multiset_prefix_targs_nonlit_ctor_and_rlimit() {
     assert_verify_ok(
         &[],
         r"
@@ -2007,7 +2007,7 @@ lemma AssocLemma<A>(xs: MyList, ys: MyList) {
 }
 
 #[test]
-fn wave2m_nonlit_ctor_and_seq_display_manual_triggers() {
+fn nonlit_ctor_and_seq_display_manual_triggers() {
     assert_verify_ok(
         &["--manual-triggers"],
         r"
@@ -2055,7 +2055,7 @@ lemma TheoremTree(e: ExprTree, v: int)
 }
 
 #[test]
-fn wave2n_alt_loop_nonneg_countdown() {
+fn alt_loop_nonneg_countdown() {
     assert_verify_ok(
         &[],
         r"
@@ -2079,7 +2079,7 @@ method Countdown(a: nat, b: nat) returns (r: int)
 }
 
 #[test]
-fn wave2n_generic_iterator_movenext_copy() {
+fn generic_iterator_movenext_copy() {
     assert_verify_ok(
         &[],
         r"
@@ -2121,7 +2121,7 @@ method CopySeq<T(0)>(s: seq<T>) returns (res: seq<T>)
 }
 
 #[test]
-fn wave2n_dijkstra_arith_lift_and_no_split_trigger_rejection() {
+fn dijkstra_arith_lift_and_no_split_trigger_rejection() {
     assert_verify_ok(
         &[],
         r"
@@ -2152,7 +2152,7 @@ lemma NoSplitRejectsLoop(a: int)
 }
 
 #[test]
-fn wave2n_tautology_assert_seed_and_calc_explies_wf() {
+fn tautology_assert_seed_and_calc_explies_wf() {
     assert_verify_ok(
         &[],
         r"
@@ -2197,7 +2197,7 @@ lemma Ping(j: nat, n: nat)
 }
 
 #[test]
-fn wave2o_codatatype_wrapped_dt_and_subset_type_tag() {
+fn codatatype_wrapped_dt_and_subset_type_tag() {
     assert_verify_ok(
         &[],
         r"
@@ -2239,7 +2239,7 @@ lemma CalcEqAssumeWf(s: seq<int>, n: int)
 }
 
 #[test]
-fn wave2o_induction3_forall_and_lambda_subset_canon() {
+fn induction3_forall_and_lambda_subset_canon() {
     assert_verify_ok(
         &["--induction=3"],
         r"
@@ -2268,7 +2268,7 @@ lemma FoldLLambdaSubsetCanon(xs: List<int>)
 }
 
 #[test]
-fn wave2o_field_read_trigger_and_set_lex_decreases() {
+fn field_read_trigger_and_set_lex_decreases() {
     assert_verify_ok(
         &[],
         r"
@@ -2297,7 +2297,7 @@ method WalkSet(S: set<Node>, root: Node)
 }
 
 #[test]
-fn wave2o_multistage_skeleton_refinement() {
+fn multistage_skeleton_refinement() {
     assert_verify_ok(
         &[],
         r"
@@ -2363,7 +2363,7 @@ module M2 refines M1 {
 }
 
 #[test]
-fn wave2o_zero_arg_arrow_function_call() {
+fn zero_arg_arrow_function_call() {
     assert_verify_ok(
         &[],
         r"
@@ -2382,7 +2382,7 @@ lemma TestConstZero()
 }
 
 #[test]
-fn wave2o_refined_class_field_shared_with_parent_predicate() {
+fn refined_class_field_shared_with_parent_predicate() {
     assert_verify_ok(
         &[],
         r"
@@ -2416,7 +2416,7 @@ module M1 refines M0 {
 }
 
 #[test]
-fn wave2o_member_fn_self_postcondition_soundness() {
+fn member_fn_self_postcondition_soundness() {
     assert_verify_err(
         &[],
         r"
@@ -2433,7 +2433,7 @@ class C {
 }
 
 #[test]
-fn wave2o_distinct_subset_type_tags() {
+fn distinct_subset_type_tags() {
     assert_verify_err(
         &[],
         r"
@@ -2456,7 +2456,7 @@ method TestDistinct()
 }
 
 #[test]
-fn wave2o_seq_index_no_matching_loop_field_trigger() {
+fn seq_index_no_matching_loop_field_trigger() {
     assert_verify_ok(
         &[],
         r"
@@ -2484,7 +2484,7 @@ method CheckStack(s: seq<Node>)
 }
 
 #[test]
-fn wave2p_calc_eq_then_neq_contradiction() {
+fn calc_eq_then_neq_contradiction() {
     assert_verify_ok(
         &[],
         r"
@@ -2509,7 +2509,7 @@ lemma CalcNeq(a: seq<int>)
 }
 
 #[test]
-fn wave2p_induction3_comm_add_dual_fuel() {
+fn induction3_comm_add_dual_fuel() {
     assert_verify_ok(
         &["--induction=3"],
         r"
@@ -2538,7 +2538,7 @@ lemma CommAdd()
 }
 
 #[test]
-fn wave2p_nonlinear_mul_mod_congruence() {
+fn nonlinear_mul_mod_congruence() {
     assert_verify_ok(
         &[],
         r"
@@ -2567,7 +2567,7 @@ lemma CalcNonlinearMod(x: int, a1: int, base: int)
 }
 
 #[test]
-fn wave2q_manual_triggers_synth_lemma_ih() {
+fn manual_triggers_synth_lemma_ih() {
     assert_verify_ok(
         &["--manual-triggers"],
         r"
@@ -2651,7 +2651,7 @@ lemma stable_merge(g: int, xs: List<int>, ys: List<int>)
 }
 
 #[test]
-fn wave2q_explicit_decreases_expr_lemma_induction() {
+fn explicit_decreases_expr_lemma_induction() {
     assert_verify_ok(
         &["--manual-triggers"],
         r"
@@ -2700,7 +2700,7 @@ lemma fold_steps_sum(xs: List<int>)
 }
 
 #[test]
-fn wave2q_ordinal_limit_and_least_predicate_lemma() {
+fn ordinal_limit_and_least_predicate_lemma() {
     assert_verify_ok(
         &["--manual-triggers"],
         r"
@@ -2741,7 +2741,7 @@ lemma ReachesDetAux(k: ORDINAL, k': ORDINAL, c: com, s: int, t: int, t': int)
 }
 
 #[test]
-fn wave2q_existential_map_semi_associativity() {
+fn existential_map_semi_associativity() {
     assert_verify_ok(
         &["--manual-triggers"],
         r"
@@ -2764,7 +2764,7 @@ lemma SemiAssociativity(c0: com, c1: com, c2: com, s: state, t: state)
 }
 
 #[test]
-fn wave2q_map_comprehension_quantifier_guard() {
+fn map_comprehension_quantifier_guard() {
     assert_verify_ok(
         &[],
         r"

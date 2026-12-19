@@ -16,18 +16,16 @@ Thumbs.db
 .env.local
 .bayleaf-cache/
 .dafny-tests/
-.ruff_cache/
-/.codex/
-.claude/worktrees/
-/.claude/settings.local.json
+
+# Fuzzing build artifacts
+fuzz/target/
+fuzz/Cargo.lock
 
 # Python bytecode
 __pycache__/
 *.py[cod]
 
-# LLVM source-coverage & benchmarks
+# LLVM source-coverage
 *.profraw
 *.profdata
 coverage/*.json
-artifacts/
-benchmarks/runs/

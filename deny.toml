@@ -1,13 +1,5 @@
 [licenses]
-allow = [
-  "MIT",
-  "Apache-2.0",
-  "BSD-2-Clause",
-  "BSD-3-Clause",
-  "ISC",
-  "Zlib",
-  "Unicode-3.0",
-]
+allow = ["MIT"]
 confidence-threshold = 0.8
 
 [bans]

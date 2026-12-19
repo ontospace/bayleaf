@@ -149,7 +149,7 @@ lemma EmojiLen()
 
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
-fn verifies_phase2_literals_lambdas_poly_and_seqs() {
+fn verifies_literals_lambdas_poly_and_seqs() {
     let src = r"
 datatype Option<T> = None | Some(value: T)
 datatype Pair = Pair(a: int, b: int)
@@ -204,7 +204,7 @@ method SeqContainsAppendTakeDrop(xs: seq<int>, v: int)
 }
 
 #[test]
-fn verifies_phase2_arith_triggers_and_loop_break() {
+fn verifies_arith_triggers_and_loop_break() {
     let src = r"
 function JSRem(a: int, b: int): int
   requires b != 0

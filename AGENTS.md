@@ -1,6 +1,6 @@
 # bayleaf Developer Guide
 
-`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0` targeting Boogie `3.5.5` semantics and external Z3 execution over pipes. See [docs/roadmap.md](docs/roadmap.md) for the full phased plan through LemmaScript fork validation and upstream PR, and [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` updates.
+`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0` targeting Boogie `3.5.5` semantics and external Z3 execution over pipes. See [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` updates.
 
 ## Compatibility Baseline
 
@@ -21,11 +21,11 @@
 - `crates/bayleaf-codegen`: Target-neutral DAST lowering and multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`).
 - `crates/bayleaf-lsp`: Zero-dependency JSON-RPC stdio LSP server and gutter status provider.
 - `crates/bayleaf-driver` & `crates/bayleaf-cli`: End-to-end command dispatch (drop-in compatible when invoked as `dafny` via symlink / `argv[0] == "dafny"`).
-- `tools/compat-harness`: Differential oracle against `/opt/homebrew/bin/dafny`, LemmaScript `.dfy` corpus, and the official upstream Dafny `4.11.0` `LitTest` suite (`.dafny-version`, `just setup-dafny-tests`, `just test-dafny`).
+- `tools/compat-harness`: Differential oracle against `dafny` and the upstream Dafny `4.11.0` `LitTest` suite (`.dafny-version`, `just setup-dafny-tests`, `just test-dafny`).
 
 ## Performance SLA
 
-- **Cold small/medium (`<= 500` lines, ~92% of LemmaScript) & multi-file sweeps:** `>= 10x` faster than Dafny `4.11.0`.
+- **Cold small/medium (`<= 500` lines) & multi-file sweeps:** `>= 10x` faster than Dafny `4.11.0`.
 - **Cold large (`> 1000` lines, strict SMT parity):** `>= 4x–6x` faster and `>= 85%` of raw-Z3 Amdahl ceiling.
 - **Incremental (single-function edit, warm daemon + cache):** `>= 15x–50x` faster.
 

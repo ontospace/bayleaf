@@ -978,17 +978,20 @@ mod tests {
         assert!(fmt_opts.format_check);
         assert!(fmt_opts.format_print);
 
-        let wave2i_opts = parse_cli_args([
+        let trigger_and_induction_opts = parse_cli_args([
             "verify",
             "--manual-triggers",
             "--solver-option=\"O:smt.arith.solver=6\"",
             "/induction:3",
             "a.dfy",
         ])
-        .expect("wave2i flags must parse");
-        assert!(wave2i_opts.manual_triggers);
-        assert_eq!(wave2i_opts.solver_options, vec!["smt.arith.solver=6"]);
-        assert_eq!(wave2i_opts.induction_mode, Some(3));
+        .expect("trigger and induction flags must parse");
+        assert!(trigger_and_induction_opts.manual_triggers);
+        assert_eq!(
+            trigger_and_induction_opts.solver_options,
+            vec!["smt.arith.solver=6"]
+        );
+        assert_eq!(trigger_and_induction_opts.induction_mode, Some(3));
 
         let auto0 = parse_cli_args(["/autoTriggers:0", "/induction:0", "a.dfy"])
             .expect("autoTriggers:0 must parse");
