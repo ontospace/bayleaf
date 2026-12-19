@@ -244,19 +244,6 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
-    pub fn type_extends(&self, owner: DefId) -> Option<&[Ty]> {
-        self.classes_by_id
-            .get(&owner)
-            .map(|c| c.extends.as_slice())
-            .or_else(|| {
-                self.datatypes_by_id
-                    .get(&owner)
-                    .map(|d| d.extends.as_slice())
-            })
-            .or_else(|| self.traits_by_id.get(&owner).map(|t| t.extends.as_slice()))
-    }
-
-    #[must_use]
     pub fn collect_trait_ancestors(&self, extends: &[Ty]) -> Vec<DefId> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();

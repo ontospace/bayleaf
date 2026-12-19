@@ -16,7 +16,7 @@ members = [
 exclude = ["fuzz"]
 resolver = "2"
 
-# Keep dev/test builds small across parallel worktrees. Line tables still give file:line backtraces.
+# Keep dev/test builds small; line tables still give file:line backtraces.
 [profile.dev]
 debug = "line-tables-only"
 

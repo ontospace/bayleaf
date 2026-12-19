@@ -63,7 +63,7 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Write Dafny 4.11.0's `--log-format text` schema parsed by LemmaScript's `run-log.js`.
+/// Write Dafny 4.11.0's `--log-format text` schema.
 ///
 /// # Errors
 /// Returns an `std::io::Error` if writing the log file fails.

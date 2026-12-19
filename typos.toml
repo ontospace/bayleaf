@@ -21,7 +21,6 @@ bpl = "bpl"
 smt2 = "smt2"
 doo = "doo"
 dtr = "dtr"
-lemmascript = "lemmascript"
 
 [files]
 extend-exclude = [

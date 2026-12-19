@@ -9,17 +9,6 @@ use bayleaf_syntax::{BinOp, MethodKind, QuantKind};
 
 use crate::triggers::{canonical_expr_key, collect_pattern_bound_locals};
 
-/// Inject automatic well-founded induction hypotheses into bodyless lemmas matching Dafny 4.11.0.
-pub fn inject_lemma_induction(
-    prog: &mut ResolvedProgram,
-    manual_only: bool,
-    induction_mode: Option<u8>,
-) {
-    let mut next_id = crate::next_local_id_for_program(prog);
-    inject_lemma_induction_with_id(prog, manual_only, induction_mode, &mut next_id);
-    prog.next_local_id = next_id;
-}
-
 pub(crate) fn inject_lemma_induction_with_id(
     prog: &mut ResolvedProgram,
     manual_only: bool,

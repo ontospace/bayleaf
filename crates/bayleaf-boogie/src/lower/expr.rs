@@ -5842,21 +5842,6 @@ pub(crate) fn ty_contains_type_param(ty: &Ty) -> bool {
     }
 }
 
-pub fn collect_used_tuple_arities<S: BuildHasher>(expr: &TypedExpr, out: &mut HashSet<usize, S>) {
-    let _ = expr_any(expr, &mut |e| {
-        if let Ty::Tuple(ts) = &e.ty
-            && ts.len() >= 2
-        {
-            out.insert(ts.len());
-        }
-        if let TypedExprKind::Tuple(xs) = &e.kind
-            && xs.len() >= 2
-        {
-            out.insert(xs.len());
-        }
-        false
-    });
-}
 #[derive(Debug, Clone)]
 pub enum WfItem {
     Assert(Span, String, BoogieExpr),

@@ -50,16 +50,6 @@ impl Json {
     }
 
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
-    pub const fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Float(n) => Some(*n),
-            Self::Int(n) => Some(*n as f64),
-            _ => None,
-        }
-    }
-
-    #[must_use]
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),

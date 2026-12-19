@@ -283,20 +283,6 @@ pub fn qual_type_name(module_path: &[String], name: &str) -> String {
     }
 }
 
-pub fn disambiguate_top<S: std::hash::BuildHasher>(
-    used: &mut HashSet<String, S>,
-    clean: String,
-    id: DefId,
-) -> String {
-    if clean == "dafny_Main" || used.insert(clean.clone()) {
-        clean
-    } else {
-        let renamed = format!("{clean}_{}", id.0);
-        used.insert(renamed.clone());
-        renamed
-    }
-}
-
 #[must_use]
 pub fn ty_mentions_dt_id(cp: &CompiledProgram<'_>, ty: &Ty, dt_id: DefId) -> bool {
     match cp.unwrap_ty(ty) {
@@ -438,59 +424,6 @@ pub fn is_ghost_lhs<S: std::hash::BuildHasher>(
     }
 }
 
-/// Extract a membership domain (`x in coll`) for `local_id` from a `SuchThat` predicate,
-/// returning `(coll_expr, remaining_conjuncts)`.
-#[must_use]
-pub fn extract_such_that_domain(
-    pred: &TypedExpr,
-    local_id: LocalId,
-) -> Option<(&TypedExpr, Vec<&TypedExpr>)> {
-    fn collect_conjuncts<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
-        if let TypedExprKind::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } = &expr.kind
-        {
-            collect_conjuncts(left, out);
-            collect_conjuncts(right, out);
-        } else {
-            out.push(expr);
-        }
-    }
-
-    let mut conjuncts = Vec::new();
-    collect_conjuncts(pred, &mut conjuncts);
-    for (idx, c) in conjuncts.iter().enumerate() {
-        let domain = match &c.kind {
-            TypedExprKind::Binary {
-                op: BinOp::In,
-                left,
-                right,
-            } if matches!(left.kind, TypedExprKind::Local(id, _) if id == local_id) => {
-                Some(right.as_ref())
-            }
-            TypedExprKind::ChainedRel { first, ops }
-                if ops.len() == 1
-                    && ops[0].0 == BinOp::In
-                    && matches!(first.kind, TypedExprKind::Local(id, _) if id == local_id) =>
-            {
-                Some(&ops[0].1)
-            }
-            _ => None,
-        };
-        if let Some(dom) = domain {
-            let rem = conjuncts
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, e)| (i != idx).then_some(e))
-                .collect();
-            return Some((dom, rem));
-        }
-    }
-    None
-}
-
 #[must_use]
 pub fn is_erasable_wrapper_dt(cp: &CompiledProgram<'_>, dt: &DatatypeHir) -> bool {
     if !cp.optimize_erasable_datatype_wrappers || dt.is_codatatype || !dt.extends.is_empty() {
@@ -531,11 +464,6 @@ pub fn is_instance_ref_const<'a>(cp: &CompiledProgram<'a>, id: DefId) -> Option<
     } else {
         None
     }
-}
-
-#[must_use]
-pub fn should_emit_top_const(cp: &CompiledProgram<'_>, c: &ConstHir) -> bool {
-    !c.is_included && should_emit_top_const_base(cp, c)
 }
 
 #[must_use]
@@ -1186,11 +1114,6 @@ fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
         }
         _ => {}
     }
-}
-
-#[must_use]
-pub fn order_top_consts<'a>(cp: &CompiledProgram<'a>) -> Vec<&'a ConstHir> {
-    order_top_consts_filtered(cp, |c| const_is_compiled(c) && should_emit_top_const(cp, c))
 }
 
 #[must_use]

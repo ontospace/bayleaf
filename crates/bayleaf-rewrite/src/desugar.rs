@@ -42,12 +42,6 @@ impl DesugarCtx<'_> {
     }
 }
 
-pub fn desugar_program(prog: &mut ResolvedProgram) {
-    let mut next_id = crate::next_local_id_for_program(prog);
-    desugar_program_with_id(prog, &mut next_id);
-    prog.next_local_id = next_id;
-}
-
 #[allow(clippy::too_many_lines)]
 pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: &mut u32) {
     let datatypes = prog.datatypes.clone();

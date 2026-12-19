@@ -1,6 +1,0 @@
-[build]
-# Avoid accumulating incremental state across repeated local and agent builds.
-incremental = false
-# Cap concurrent rustc processes machine-wide (default: half the cores).
-# Set BAYLEAF_RUSTC_SLOTS=0 to disable. See scripts/rustc_slot.py.
-rustc-wrapper = "scripts/rustc_slot.py"

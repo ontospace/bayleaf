@@ -20,13 +20,6 @@ struct TriggerCtx<'a> {
     next_local_id: &'a mut u32,
 }
 
-/// Split quantified conjunctions and synthesize SMT-LIB2 triggers where explicit ones are absent.
-pub fn rewrite_quantifiers_and_triggers(prog: &mut ResolvedProgram, manual_triggers: bool) {
-    let mut next_id = crate::next_local_id_for_program(prog);
-    rewrite_quantifiers_and_triggers_with_id(prog, manual_triggers, &mut next_id);
-    prog.next_local_id = next_id;
-}
-
 #[allow(clippy::too_many_lines)]
 pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
     prog: &mut ResolvedProgram,
