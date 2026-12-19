@@ -111,56 +111,53 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
                         opts,
                     );
                 } else {
-                    with_dafny_z3_context(|| {
-                        let mut worker = InProcZ3Worker::new();
-                        loop {
-                            let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
-                            let Some(&vc_idx) = order_ref.get(pos) else {
-                                break;
-                            };
-                            let vc = &vcs[vc_idx];
-                            let started = Instant::now();
-                            let cache_key = cache_ref.key_for(&vc.smt2);
-                            let res = cache_ref.lookup_unsat(&cache_key).map_or_else(
-                                || {
-                                    let eval = worker.eval_vc(
+                    loop {
+                        let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&vc_idx) = order_ref.get(pos) else {
+                            break;
+                        };
+                        let vc = &vcs[vc_idx];
+                        let started = Instant::now();
+                        let cache_key = cache_ref.key_for(&vc.smt2);
+                        let res = cache_ref.lookup_unsat(&cache_key).map_or_else(
+                            || {
+                                let eval = with_dafny_z3_context(|| {
+                                    let mut worker = InProcZ3Worker::new();
+                                    worker.eval_vc(
                                         &vc.smt2,
                                         &vc.flag_names,
                                         opts.extract_counterexample,
-                                    );
-                                    if eval.status == Z3Status::Unsat && eval.error_detail.is_none()
-                                    {
-                                        cache_ref.store_unsat(&cache_key, eval.resource_count);
-                                    }
-                                    VcSolveResult {
-                                        vc_index: vc_idx,
-                                        status: eval.status,
-                                        failing_assertions: eval.failing_flags,
-                                        duration_micros: u64::try_from(
-                                            started.elapsed().as_micros(),
-                                        )
-                                        .unwrap_or(u64::MAX),
-                                        resource_count: eval.resource_count,
-                                        error_detail: eval.error_detail,
-                                        counterexample: eval.counterexample,
-                                    }
-                                },
-                                |rlimit| VcSolveResult {
+                                    )
+                                });
+                                if eval.status == Z3Status::Unsat && eval.error_detail.is_none() {
+                                    cache_ref.store_unsat(&cache_key, eval.resource_count);
+                                }
+                                VcSolveResult {
                                     vc_index: vc_idx,
-                                    status: Z3Status::Unsat,
-                                    failing_assertions: Vec::new(),
+                                    status: eval.status,
+                                    failing_assertions: eval.failing_flags,
                                     duration_micros: u64::try_from(started.elapsed().as_micros())
                                         .unwrap_or(u64::MAX),
-                                    resource_count: rlimit,
-                                    error_detail: None,
-                                    counterexample: None,
-                                },
-                            );
-                            if let Ok(mut guard) = slots_ref[vc_idx].lock() {
-                                *guard = Some(res);
-                            }
+                                    resource_count: eval.resource_count,
+                                    error_detail: eval.error_detail,
+                                    counterexample: eval.counterexample,
+                                }
+                            },
+                            |rlimit| VcSolveResult {
+                                vc_index: vc_idx,
+                                status: Z3Status::Unsat,
+                                failing_assertions: Vec::new(),
+                                duration_micros: u64::try_from(started.elapsed().as_micros())
+                                    .unwrap_or(u64::MAX),
+                                resource_count: rlimit,
+                                error_detail: None,
+                                counterexample: None,
+                            },
+                        );
+                        if let Ok(mut guard) = slots_ref[vc_idx].lock() {
+                            *guard = Some(res);
                         }
-                    });
+                    }
                 }
             });
         }

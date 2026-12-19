@@ -219,6 +219,7 @@ fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty)
             coerce_bv_width(BoogieExpr::app("char#ToInt", vec![li]), &Ty::Int, *w)
         }
         (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::BitVec(w)) => coerce_bv_width(li, from_ty, *w),
+        (Ty::Int | Ty::Nat, Ty::Ordinal) => BoogieExpr::app("ORD#FromNat", vec![li]),
         _ => ctx.coerce_to_expected_sort(li, from_ty, to_ty),
     }
 }
@@ -3508,7 +3509,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
             qvars.clone(),
             vec![vec![req_call.clone()]],
             None,
-            BoogieExpr::eq(req_call, req_expr),
+            BoogieExpr::implies(req_expr, req_call),
         ),
         uses: req_uses,
     });

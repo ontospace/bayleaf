@@ -756,6 +756,7 @@ fn function_precondition_is_vacuous(
         has_explicit_decreases: false,
         k_param: None,
         body: Some(Vec::new()),
+        refined_own_body_span: None,
         file_id: f.file_id,
         is_included: false,
         span: f.span,

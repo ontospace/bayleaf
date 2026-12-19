@@ -847,6 +847,7 @@ fn build_iterator_ctor_method(
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
+        refined_own_body_span: None,
         file_id,
         is_included: true,
         span,
@@ -909,6 +910,7 @@ fn build_iterator_move_next_method(
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
+        refined_own_body_span: None,
         file_id,
         is_included: true,
         span,
@@ -1606,6 +1608,11 @@ fn refine_methods(
         merge_refined_method_decl(&mut pm.decl, orig);
     }
     for (mid, info) in method_infos {
+        if info.is_body_skeleton
+            && let Some(m) = ctx.program.methods.iter_mut().find(|m| m.id == mid)
+        {
+            m.refined_own_body_span = Some(info.child_own_body_span);
+        }
         ctx.refined_method_info.entry(mid).or_insert(info);
     }
 }
@@ -1653,6 +1660,7 @@ fn build_refined_method_info(
     }
     crate::scope::RefinedMethodInfo {
         child_own_body_span: child_blk.span,
+        is_body_skeleton: orig.body.is_some() && block_has_skeleton(child_blk),
         parent_vars: inherited_var_names,
         parent_fields,
     }
@@ -2438,6 +2446,7 @@ fn clone_inherited_module_methods(
             decreases: Vec::new(),
             has_explicit_decreases: false,
             body: None,
+            refined_own_body_span: None,
             file_id: orig_m_hir.file_id,
             is_included: orig_m_hir.is_included,
             span: orig_m_hir.span,
@@ -4850,6 +4859,7 @@ fn register_method(
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
+        refined_own_body_span: None,
         file_id,
         is_included,
         span: m.span,

@@ -614,6 +614,33 @@ fn add_ordinal_step_axioms(d: &mut Vec<BoogieDecl>) {
         ),
         uses: vec!["ORD".to_owned()],
     });
+    d.push(BoogieDecl::Function {
+        name: "ORD#FromNat".to_owned(),
+        params: vec![("n".to_owned(), BoogieSort::Int)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec!["ORD".to_owned(), "ORD#FromNat".to_owned()],
+    });
+    let fn_n = BoogieExpr::var("n");
+    let ord_from_nat = BoogieExpr::app("ORD#FromNat", vec![fn_n.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("n".to_owned(), BoogieSort::Int)],
+            vec![vec![ord_from_nat.clone()]],
+            None,
+            BoogieExpr::and(
+                BoogieExpr::eq(ord_from_nat.clone(), fn_n.clone()),
+                BoogieExpr::implies(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), fn_n.clone()),
+                    BoogieExpr::and(
+                        BoogieExpr::app("ORD#IsNat", vec![ord_from_nat.clone()]),
+                        BoogieExpr::eq(BoogieExpr::app("ORD#Offset", vec![ord_from_nat]), fn_n),
+                    ),
+                ),
+            ),
+        ),
+        uses: vec!["ORD".to_owned(), "ORD#FromNat".to_owned()],
+    });
 }
 
 fn bvar(name: &str) -> BoogieExpr {

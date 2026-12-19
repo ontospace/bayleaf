@@ -1554,6 +1554,7 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         has_explicit_decreases: f.has_explicit_decreases,
         k_param: None,
         body: Some(stmts.clone()),
+        refined_own_body_span: None,
         file_id: f.file_id,
         is_included: f.is_included,
         span: f.span,
@@ -1711,6 +1712,11 @@ struct ProcBuilder<'a, 'b> {
     ctor_defass_fields: BTreeMap<String, String>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
+    refined_own_body_span: Option<Span>,
+}
+
+fn is_inherited_span(own: Option<Span>, sp: Span) -> bool {
+    own.is_some_and(|o| sp.file != o.file || !(o.start <= sp.start && sp.end <= o.end))
 }
 
 impl ProcBuilder<'_, '_> {
@@ -2984,6 +2990,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         ctor_defass_fields,
         k_param_ref,
         loop_labels: Vec::new(),
+        refined_own_body_span: m.refined_own_body_span,
     };
 
     pb.ctx.in_ghost_wf = m.is_ghost
@@ -7178,6 +7185,35 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
     }
 }
 
+fn mark_first_assert_split_here(cmds: &mut [BoogieCmd]) -> bool {
+    for cmd in cmds {
+        match cmd {
+            BoogieCmd::Assert(meta, _) => {
+                meta.is_split_here = true;
+                return true;
+            }
+            BoogieCmd::Block(inner) => {
+                if mark_first_assert_split_here(inner) {
+                    return true;
+                }
+            }
+            BoogieCmd::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                if mark_first_assert_split_here(then_cmds)
+                    || mark_first_assert_split_here(else_cmds)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn lower_if_stmt(
     pb: &mut ProcBuilder<'_, '_>,
     cond: Option<&TypedExpr>,
@@ -7198,6 +7234,10 @@ fn lower_if_stmt(
     let mut e_cmds = Vec::new();
     if let Some(el) = else_branch {
         lower_stmt(pb, el, &mut e_cmds);
+    }
+    if lcond.is_none() && !t_cmds.is_empty() && !e_cmds.is_empty() {
+        mark_first_assert_split_here(&mut t_cmds);
+        mark_first_assert_split_here(&mut e_cmds);
     }
     out.push(BoogieCmd::If {
         cond: lcond,
@@ -7496,6 +7536,21 @@ fn lower_while_iter_branch(
     pb.loop_labels.pop();
     iter_cmds.push(BoogieCmd::ContinueTarget);
 
+    for inv in spec.invariants {
+        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        if is_inherited_span(pb.refined_own_body_span, inv.span) {
+            iter_cmds.push(BoogieCmd::Assume(li));
+        } else {
+            let meta = pb.ctx.alloc_assert(
+                inv.span,
+                None,
+                "this invariant could not be proved to be maintained by the loop",
+                "invariant violation",
+            );
+            iter_cmds.push(BoogieCmd::Assert(meta, li));
+        }
+    }
+
     for (de, init_v) in decr_inits {
         let post = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
         let meta = pb.ctx.alloc_assert(
@@ -7525,17 +7580,6 @@ fn lower_while_iter_branch(
         );
         iter_cmds.push(BoogieCmd::Assert(meta, term));
     }
-
-    for inv in spec.invariants {
-        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        let meta = pb.ctx.alloc_assert(
-            inv.span,
-            None,
-            "this invariant could not be proved to be maintained by the loop",
-            "invariant violation",
-        );
-        iter_cmds.push(BoogieCmd::Assert(meta, li));
-    }
     iter_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
     iter_cmds
 }
@@ -7547,13 +7591,17 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     for inv in spec.invariants {
         pb.emit_wf(&inv.expr, out);
         let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        let meta = pb.ctx.alloc_assert(
-            inv.span,
-            None,
-            "this loop invariant could not be proved on entry",
-            "invariant violation",
-        );
-        out.push(BoogieCmd::Assert(meta, li));
+        if is_inherited_span(pb.refined_own_body_span, inv.span) {
+            out.push(BoogieCmd::Assume(li));
+        } else {
+            let meta = pb.ctx.alloc_assert(
+                inv.span,
+                None,
+                "this loop invariant could not be proved on entry",
+                "invariant violation",
+            );
+            out.push(BoogieCmd::Assert(meta, li));
+        }
     }
     pb.ctx.in_ghost_wf = prev_ghost;
 

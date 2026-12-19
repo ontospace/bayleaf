@@ -116,6 +116,7 @@ pub struct DeferredMemberCheck {
 #[derive(Debug, Clone)]
 pub struct RefinedMethodInfo {
     pub child_own_body_span: Span,
+    pub is_body_skeleton: bool,
     pub parent_vars: HashSet<String>,
     pub parent_fields: HashSet<String>,
 }

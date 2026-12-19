@@ -49,12 +49,14 @@ struct ParsedSmt2 {
     options: Vec<(String, String)>,
     body: String,
     timeout_ms: u64,
+    rlimit: u64,
 }
 
 fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2 {
     let mut options = Vec::new();
     let mut body = String::with_capacity(smt2.len());
     let mut timeout_ms = 0_u64;
+    let mut rlimit = 0_u64;
 
     for line in smt2.lines() {
         let trimmed = line.trim();
@@ -68,6 +70,10 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2 {
                     && let Ok(ms) = val.parse::<u64>()
                 {
                     timeout_ms = ms;
+                } else if key == "rlimit"
+                    && let Ok(rl) = val.parse::<u64>()
+                {
+                    rlimit = rl;
                 }
                 if !matches!(
                     key,
@@ -89,11 +95,13 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2 {
         options,
         body,
         timeout_ms,
+        rlimit,
     }
 }
 
 fn build_solver_params(solver: &Solver, options: &[(String, String)]) -> Params {
     let mut params = Params::new();
+    params.set_u32("solver2_unknown", 0);
     let valid_descrs = solver.get_param_descrs().ok();
     for (key, val) in options {
         let key_norm = key.replace('-', "_");
@@ -162,12 +170,15 @@ fn extract_model_counterexample(solver: &Solver) -> Option<String> {
     format_counterexample(&lines)
 }
 
-fn map_unknown_reason(solver: &Solver, flag_count: usize) -> (Z3Status, bool) {
+fn map_unknown_reason(solver: &Solver, flag_count: usize, rlimit: u64) -> (Z3Status, bool) {
     let reason = solver.get_reason_unknown().unwrap_or_default();
-    if reason.contains("timeout") || reason.contains("canceled") {
-        (Z3Status::TimedOut, false)
-    } else if reason.contains("rlimit") || reason.contains("resource") {
+    if reason.contains("rlimit")
+        || reason.contains("resource")
+        || (rlimit > 0 && reason.contains("canceled"))
+    {
         (Z3Status::OutOfResource, false)
+    } else if reason.contains("timeout") || reason.contains("canceled") {
+        (Z3Status::TimedOut, false)
     } else if reason.contains("incomplete") && flag_count <= 1 {
         (Z3Status::Sat, true)
     } else {
@@ -244,12 +255,16 @@ pub struct InProcZ3Worker {
     solver: Solver,
 }
 
+fn make_smt_solver() -> Solver {
+    Solver::new()
+}
+
 impl InProcZ3Worker {
     /// Create a new in-process Z3 solver on the current thread's Z3 context.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            solver: Solver::new(),
+            solver: make_smt_solver(),
         }
     }
 
@@ -261,7 +276,7 @@ impl InProcZ3Worker {
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
         let parsed = split_smt2_for_inproc(smt2);
-        self.solver.reset();
+        self.solver = make_smt_solver();
         let params = build_solver_params(&self.solver, &parsed.options);
         if let Err(err) = self.solver.set_params(&params) {
             return Z3EvalOutput {
@@ -289,11 +304,18 @@ impl InProcZ3Worker {
         };
         let mut error_detail = None;
         let mut used_split = false;
-        let (mut status, incomplete_single) = if status == Z3Status::Unknown {
-            map_unknown_reason(&self.solver, flag_names.len())
+        let (mut status, mut incomplete_single) = if status == Z3Status::Unknown {
+            map_unknown_reason(&self.solver, flag_names.len(), parsed.rlimit)
         } else {
             (status, false)
         };
+        if (status == Z3Status::Unknown || incomplete_single)
+            && let Some((inc_status, inc_single)) =
+                self.retry_whole_vc_incremental(&parsed, flag_names.len())
+        {
+            status = inc_status;
+            incomplete_single = inc_single;
+        }
 
         let mut failing_flags = Vec::new();
         let mut split_rlimit = 0_u64;
@@ -361,7 +383,7 @@ impl InProcZ3Worker {
     }
 
     fn extract_vc_counterexample(
-        &self,
+        &mut self,
         parsed: &ParsedSmt2,
         flag_names: &[String],
         incomplete_single: bool,
@@ -386,13 +408,35 @@ impl InProcZ3Worker {
         extract_model_counterexample(&self.solver)
     }
 
-    fn load_base(&self, base_body: &str, options: &[(String, String)]) -> bool {
-        self.solver.reset();
+    fn load_base(&mut self, base_body: &str, options: &[(String, String)]) -> bool {
+        self.solver = make_smt_solver();
         let params = build_solver_params(&self.solver, options);
         if self.solver.set_params(&params).is_err() {
             return false;
         }
+        self.solver.push();
         self.solver.load_smtlib2(base_body.as_bytes()).is_ok()
+    }
+
+    fn retry_whole_vc_incremental(
+        &mut self,
+        parsed: &ParsedSmt2,
+        flag_count: usize,
+    ) -> Option<(Z3Status, bool)> {
+        self.solver = make_smt_solver();
+        let params = build_solver_params(&self.solver, &parsed.options);
+        if self.solver.set_params(&params).is_err() {
+            return None;
+        }
+        self.solver.push();
+        if self.solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
+            return None;
+        }
+        Some(match self.solver.check() {
+            SatResult::Unsat => (Z3Status::Unsat, false),
+            SatResult::Sat => (Z3Status::Sat, false),
+            SatResult::Unknown => map_unknown_reason(&self.solver, flag_count, parsed.rlimit),
+        })
     }
 
     fn eval_split_flags(
@@ -411,12 +455,10 @@ impl InProcZ3Worker {
             };
         }
         let per_vc_ms = if timeout_ms > 0 { timeout_ms } else { 5000 };
-        let split_budget_ms = if per_vc_ms >= 15_000 {
-            10_000
-        } else if flag_names.len() > 64 {
-            per_vc_ms.saturating_mul(3).clamp(15_000, 20_000)
+        let split_budget_ms = if flag_names.len() > 64 {
+            per_vc_ms.saturating_mul(3).clamp(15_000, 30_000)
         } else {
-            per_vc_ms.saturating_mul(2).clamp(10_000, 20_000)
+            per_vc_ms.saturating_mul(2).clamp(10_000, 30_000)
         };
         let budget = SplitBudget {
             start: Instant::now(),
@@ -507,7 +549,7 @@ impl InProcZ3Worker {
         let sub_status = match self.solver.check() {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
-            SatResult::Unknown => map_unknown_reason(&self.solver, slice.len()).0,
+            SatResult::Unknown => map_unknown_reason(&self.solver, slice.len(), 0).0,
         };
         if self.solver.pop(1).is_err() {
             *base_loaded = false;
@@ -562,7 +604,7 @@ impl InProcZ3Worker {
     }
 
     fn eval_single_flag_fresh(
-        &self,
+        &mut self,
         base_body: &str,
         options: &[(String, String)],
         slice: &[String],

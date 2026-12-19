@@ -272,6 +272,7 @@ pub struct MethodHir {
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<Vec<TypedStmt>>,
+    pub refined_own_body_span: Option<Span>,
     pub file_id: FileId,
     pub is_included: bool,
     pub span: Span,

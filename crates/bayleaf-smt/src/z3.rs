@@ -371,12 +371,10 @@ impl Z3Worker {
             })
             .filter(|&n| n > 0)
             .unwrap_or(5000);
-        let split_budget_ms = if per_vc_ms >= 15_000 {
-            10_000
-        } else if flag_names.len() > 64 {
-            per_vc_ms.saturating_mul(3).clamp(15_000, 20_000)
+        let split_budget_ms = if flag_names.len() > 64 {
+            per_vc_ms.saturating_mul(3).clamp(15_000, 30_000)
         } else {
-            per_vc_ms.saturating_mul(2).clamp(10_000, 20_000)
+            per_vc_ms.saturating_mul(2).clamp(10_000, 30_000)
         };
         let budget = SplitBudget {
             start: std::time::Instant::now(),

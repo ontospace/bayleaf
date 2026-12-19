@@ -16,6 +16,7 @@ Thumbs.db
 .env.local
 .bayleaf-cache/
 .dafny-tests/
+.z3-trace
 
 # Fuzzing build artifacts
 fuzz/target/

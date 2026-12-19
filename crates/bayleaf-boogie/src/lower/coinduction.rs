@@ -1316,6 +1316,7 @@ fn is_trigger_wrapper(name: &str) -> bool {
         || name == "AsFuelBottom"
         || name.starts_with("$Is")
         || name == "ORD#IsNat"
+        || name == "ORD#FromNat"
         || name.starts_with("$Alloc#")
         || name == "$IsGoodHeap"
         || name == "read"
