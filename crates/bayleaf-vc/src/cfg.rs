@@ -313,6 +313,7 @@ mod tests {
             id,
             span: Span::dummy(),
             related: None,
+            related_message: None,
             message: format!("a{id}"),
             kind: "assertion",
             is_split_here: false,

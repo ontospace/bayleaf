@@ -185,7 +185,7 @@ fn build_artifact(
 
     let res = match target {
         Target::Rs => compile_rust(&entry_src, &dest),
-        Target::Go => compile_go(&entry_src, &dest),
+        Target::Go => compile_go(&work_dir, &dest),
         Target::Java => compile_java(&entry_src, &dest),
         Target::Cs => compile_csharp(&work_dir, &entry_src, &dest),
         Target::Js | Target::Py => write_script_outputs(opts, generated, default_out_dir, &dest),
@@ -282,18 +282,8 @@ fn execute_generated(
             run_child(cmd, stdout)
         }
         Target::Java => execute_java(&work_dir, &entry_src, generated, stdout),
-        Target::Go => {
-            let mut cmd = ProcessCommand::new("go");
-            cmd.arg("run").arg(&entry_src);
-            run_child(cmd, stdout)
-        }
-        Target::Cs => {
-            let _ = writeln!(
-                stdout,
-                "C# direct execution requires the .NET SDK (`dotnet`); use `translate cs` or `build cs`."
-            );
-            ExitValue::CompileError
-        }
+        Target::Go => execute_go(&work_dir, stdout),
+        Target::Cs => execute_csharp(&work_dir, &entry_src, stdout),
     };
 
     let _ = fs::remove_dir_all(&work_dir);
@@ -371,17 +361,95 @@ fn compile_rust(src: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
-fn compile_go(src: &Path, dest: &Path) -> Result<(), String> {
+fn ensure_go_mod(work_dir: &Path) -> Result<(), String> {
+    let go_mod = work_dir.join("go.mod");
+    if !go_mod.exists() {
+        fs::write(&go_mod, "module bayleaf_out\n\ngo 1.21\n")
+            .map_err(|e| format!("Failed creating go.mod: {e}"))?;
+    }
+    Ok(())
+}
+
+fn execute_go(work_dir: &Path, stdout: &mut impl io::Write) -> ExitValue {
+    if let Err(msg) = ensure_go_mod(work_dir) {
+        let _ = writeln!(stdout, "{msg}");
+        return ExitValue::CompileError;
+    }
+    let mut cmd = ProcessCommand::new("go");
+    cmd.current_dir(work_dir).arg("run").arg(".");
+    run_child(cmd, stdout)
+}
+
+fn find_dotnet() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("DOTNET_ROOT") {
+        let candidate = PathBuf::from(root).join("dotnet");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("dotnet");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for candidate in [
+        "/opt/homebrew/opt/dotnet/bin/dotnet",
+        "/opt/homebrew/opt/dotnet@8/bin/dotnet",
+        "/opt/homebrew/bin/dotnet",
+        "/usr/local/share/dotnet/dotnet",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn execute_csharp(work_dir: &Path, entry_src: &Path, stdout: &mut impl io::Write) -> ExitValue {
+    let bin_dir = work_dir.join("bin");
+    let dll_path = bin_dir.join("bayleaf_build.dll");
+    if let Err(msg) = compile_csharp(work_dir, entry_src, &dll_path) {
+        let _ = writeln!(stdout, "{msg}");
+        return ExitValue::CompileError;
+    }
+    let Some(dotnet) = find_dotnet() else {
+        let _ = writeln!(
+            stdout,
+            "C# direct execution requires the .NET SDK (`dotnet`); use `translate cs` or `build cs`."
+        );
+        return ExitValue::CompileError;
+    };
+    let mut cmd = ProcessCommand::new(dotnet);
+    cmd.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+        .env("DOTNET_NOLOGO", "1")
+        .arg(&dll_path);
+    run_child(cmd, stdout)
+}
+
+fn compile_go(work_dir: &Path, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
     }
+    ensure_go_mod(work_dir)?;
+    let abs_dest = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(dest)
+    };
     let out = ProcessCommand::new("go")
+        .current_dir(work_dir)
         .arg("build")
         .arg("-o")
-        .arg(dest)
-        .arg(src)
+        .arg(abs_dest)
+        .arg(".")
         .output()
         .map_err(|e| format!("Failed invoking go build: {e}"))?;
     if out.status.success() {
@@ -428,6 +496,7 @@ fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String
         <PropertyGroup>\n\
           <OutputType>Exe</OutputType>\n\
           <TargetFramework>net8.0</TargetFramework>\n\
+          <RollForward>Major</RollForward>\n\
           <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n\
         </PropertyGroup>\n\
         <ItemGroup>\n\
@@ -436,39 +505,43 @@ fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String
       </Project>\n";
     fs::write(&csproj, csproj_body).map_err(|e| format!("Failed creating C# project: {e}"))?;
 
-    match ProcessCommand::new("dotnet")
-        .arg("build")
-        .arg(&csproj)
-        .arg("-c")
-        .arg("Release")
-        .arg("-o")
-        .arg(out_dir)
+    if let Some(dotnet) = find_dotnet() {
+        return match ProcessCommand::new(dotnet)
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("DOTNET_NOLOGO", "1")
+            .arg("build")
+            .arg(&csproj)
+            .arg("-c")
+            .arg("Release")
+            .arg("--nologo")
+            .arg("-o")
+            .arg(out_dir)
+            .output()
+        {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(format!(
+                "C# compilation failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Err(err) => Err(format!("Failed invoking dotnet: {err}")),
+        };
+    }
+
+    match ProcessCommand::new("csc")
+        .arg(format!("-out:{}", dest.display()))
+        .arg(src)
         .output()
     {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => Err(format!(
-            "C# compilation failed:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
+            "C# compilation failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         )),
-        Err(dotnet_err) if dotnet_err.kind() == io::ErrorKind::NotFound => {
-            match ProcessCommand::new("csc")
-                .arg(format!("-out:{}", dest.display()))
-                .arg(src)
-                .output()
-            {
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => Err(format!(
-                    "C# compilation failed:\n{}",
-                    String::from_utf8_lossy(&out.stderr)
-                )),
-                Err(_) => Err(
-                    "C# compilation (`build cs`) requires the .NET SDK (`dotnet`) or `csc` compiler on PATH; use `translate cs` to emit `.cs` source without compiling."
-                        .to_owned(),
-                ),
-            }
-        }
-        Err(err) => Err(format!("Failed invoking dotnet: {err}")),
+        Err(_) => Err(
+            "C# compilation (`build cs`) requires the .NET SDK (`dotnet`) or `csc` compiler on PATH; use `translate cs` to emit `.cs` source without compiling."
+                .to_owned(),
+        ),
     }
 }
 

@@ -459,7 +459,12 @@ fn comp_case_matches(
     actual == expected || alt_expected == Some(actual.as_str())
 }
 
-pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
+pub fn run_comp_lit(
+    bayleaf: &Path,
+    root: &Path,
+    targets: &[String],
+    allow_failures: bool,
+) -> ExitCode {
     let comp_dir = root.join("comp");
     if !comp_dir.exists() {
         eprintln!(
@@ -506,7 +511,8 @@ pub fn run_comp_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCo
     }
 
     let mut any_failed = false;
-    for target in ["rs", "js"] {
+    for target in targets {
+        let target = target.as_str();
         let mut passed = 0_usize;
         let mut failed_names = Vec::new();
         for (path, expect_raw, flags, run_lines) in &cases {

@@ -80,6 +80,21 @@ pub struct LowerCtx<'a> {
     next_tmp_id: usize,
 }
 
+#[must_use]
+pub fn default_related_message(kind: &str, message: &str) -> &'static str {
+    match kind {
+        "postcondition violation" => "this is the postcondition that could not be proved",
+        "precondition violation" if !message.starts_with("function precondition") => {
+            "this is the precondition that could not be proved"
+        }
+        "yield-ensures violation" | "yield ensures violation" => {
+            "this is the yield ensures that could not be proved"
+        }
+        "decreases violation" | "termination" => "this decreases clause was not satisfied",
+        _ => "this proposition could not be proved",
+    }
+}
+
 pub(super) fn const_boogie_name(c: &bayleaf_resolve::hir::ConstHir) -> String {
     if !c.is_static && c.enclosing_type.is_some() {
         format!("{}#const", c.boogie_name)
@@ -232,11 +247,14 @@ impl<'a> LowerCtx<'a> {
     ) -> AssertMeta {
         let id = self.next_assert_id;
         self.next_assert_id += 1;
+        let message = message.into();
+        let related_message = related.map(|_| default_related_message(kind, &message).to_owned());
         AssertMeta {
             id,
             span,
             related,
-            message: message.into(),
+            related_message,
+            message,
             kind,
             is_split_here,
             is_focus,

@@ -159,8 +159,27 @@ pub fn format_resolve_success_summary() -> &'static str {
 
 #[must_use]
 pub fn format_verify_summary(verified: usize, errors: usize) -> String {
+    format_verify_summary_full(verified, errors, 0, 0)
+}
+
+#[must_use]
+pub fn format_verify_summary_full(
+    verified: usize,
+    errors: usize,
+    timeouts: usize,
+    out_of_resource: usize,
+) -> String {
     let err_word = if errors == 1 { "error" } else { "errors" };
-    format!("\nDafny program verifier finished with {verified} verified, {errors} {err_word}\n")
+    let mut out =
+        format!("\nDafny program verifier finished with {verified} verified, {errors} {err_word}");
+    if timeouts > 0 {
+        let _ = write!(out, ", {timeouts} time out");
+    }
+    if out_of_resource > 0 {
+        let _ = write!(out, ", {out_of_resource} out of resource");
+    }
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -193,6 +212,18 @@ mod tests {
         assert_eq!(
             format_verify_summary(0, 1),
             "\nDafny program verifier finished with 0 verified, 1 error\n"
+        );
+        assert_eq!(
+            format_verify_summary_full(1, 0, 1, 0),
+            "\nDafny program verifier finished with 1 verified, 0 errors, 1 time out\n"
+        );
+        assert_eq!(
+            format_verify_summary_full(16, 0, 0, 2),
+            "\nDafny program verifier finished with 16 verified, 0 errors, 2 out of resource\n"
+        );
+        assert_eq!(
+            format_verify_summary_full(99, 3, 1, 1),
+            "\nDafny program verifier finished with 99 verified, 3 errors, 1 time out, 1 out of resource\n"
         );
     }
 }

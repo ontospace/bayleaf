@@ -250,11 +250,30 @@ method {:test} FailingTest() {
 }
 
 #[test]
-fn codegen_run_cs_returns_compile_error_with_hint() {
+fn codegen_run_cs_executes_with_dotnet_or_reports_hint() {
+    let has_dotnet = [
+        "/opt/homebrew/opt/dotnet/bin/dotnet",
+        "/opt/homebrew/opt/dotnet@8/bin/dotnet",
+        "/opt/homebrew/bin/dotnet",
+        "/usr/local/share/dotnet/dotnet",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file())
+        || std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join("dotnet").is_file()));
     let opts = parse_cli_args(["run", "--no-verify", "-t", "cs", "--stdin"]).expect("parse cs");
     let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some("method Main() {}".to_owned()), &mut out);
-    assert_eq!(exit, ExitValue::CompileError);
+    let exit = run_with_options(
+        &opts,
+        Some("method Main() { print \"hi\\n\"; }".to_owned()),
+        &mut out,
+    );
     let msg = String::from_utf8_lossy(&out);
-    assert!(msg.contains("build cs"), "msg={msg}");
+    if has_dotnet {
+        assert_eq!(exit, ExitValue::Success, "msg={msg}");
+        assert_eq!(msg, "hi\n", "msg={msg}");
+    } else {
+        assert_eq!(exit, ExitValue::CompileError, "msg={msg}");
+        assert!(msg.contains("build cs"), "msg={msg}");
+    }
 }

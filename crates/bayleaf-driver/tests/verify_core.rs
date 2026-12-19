@@ -571,3 +571,62 @@ method NewtypeOverflow(a: int32, b: int32) returns (c: int32)
     let (exit, out) = verify_src(src, &[]);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
 }
+
+#[test]
+fn emits_exact_dafny_related_location_and_resource_diagnostics() {
+    let post_src = r"
+method M(x: int) returns (y: int)
+  ensures y > 0
+{
+  return x;
+}
+";
+    let (exit, out) = verify_src(post_src, &[]);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(
+        out.contains("Error: a postcondition could not be proved on this return path"),
+        "out={out}"
+    );
+    assert!(
+        out.contains("Related location: this is the postcondition that could not be proved"),
+        "out={out}"
+    );
+    assert!(
+        out.contains("Dafny program verifier finished with 0 verified, 1 error"),
+        "out={out}"
+    );
+
+    let pre_src = r"
+method A(x: int) requires x > 0 {}
+method B(x: int) { A(x); }
+";
+    let (pre_exit, pre_out) = verify_src(pre_src, &[]);
+    assert_eq!(pre_exit, ExitValue::VerificationError, "out={pre_out}");
+    assert!(
+        pre_out.contains("Error: a precondition for this call could not be proved"),
+        "out={pre_out}"
+    );
+    assert!(
+        pre_out.contains("Related location: this is the precondition that could not be proved"),
+        "out={pre_out}"
+    );
+
+    let rlimit_src = r"
+method Heavy(x: int, y: int)
+{
+  assert x * x * x + y * y * y == 1000000 ==> x > 0;
+}
+";
+    let (rl_exit, rl_out) = verify_src(rlimit_src, &["--resource-limit:10"]);
+    assert_eq!(rl_exit, ExitValue::VerificationError, "out={rl_out}");
+    assert!(
+        rl_out.contains("Error: Verification out of resource (Heavy)"),
+        "out={rl_out}"
+    );
+    assert!(
+        rl_out.contains(
+            "Dafny program verifier finished with 0 verified, 0 errors, 1 out of resource"
+        ),
+        "out={rl_out}"
+    );
+}

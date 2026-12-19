@@ -188,6 +188,7 @@ pub struct AssertMeta {
     pub id: usize,
     pub span: Span,
     pub related: Option<Span>,
+    pub related_message: Option<String>,
     pub message: String,
     pub kind: &'static str,
     pub is_split_here: bool,

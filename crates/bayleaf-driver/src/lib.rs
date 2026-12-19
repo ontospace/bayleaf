@@ -13,7 +13,8 @@ use std::io::{self, Write};
 use bayleaf_boogie::{BoogieProgram, format_boogie_program, translate_to_boogie};
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, LogMemberOutcome, LogMemberResult, SourceMap,
-    format_resolve_success_summary, format_verify_summary, parse_cli_args,
+    format_resolve_success_summary, format_verify_summary, format_verify_summary_full,
+    parse_cli_args,
 };
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{VcSolveResult, Z3Status, solve_vcs_detailed};
@@ -171,6 +172,8 @@ pub(crate) fn verify_rewritten_program(
 
     let mut verified_count = 0_usize;
     let mut error_count = 0_usize;
+    let mut timeout_count = 0_usize;
+    let mut out_of_resource_count = 0_usize;
     let mut log_members = Vec::with_capacity(vcs.len());
 
     for (vc, res) in vcs.iter().zip(report.results.iter()) {
@@ -211,7 +214,11 @@ pub(crate) fn verify_rewritten_program(
                         vc_errors += 1;
                         let mut diag = Diagnostic::error(meta.span, meta.message.clone());
                         if let Some(rel) = meta.related {
-                            diag = diag.with_related(rel, "related location");
+                            let rel_msg = meta
+                                .related_message
+                                .as_deref()
+                                .unwrap_or("this proposition could not be proved");
+                            diag = diag.with_related(rel, rel_msg);
                         }
                         let rendered = diag.render(
                             sources,
@@ -238,8 +245,13 @@ pub(crate) fn verify_rewritten_program(
                 LogMemberOutcome::Errors
             }
             Z3Status::TimedOut => {
-                error_count += 1;
-                let diag = Diagnostic::error(vc.span, "Verification timed out");
+                timeout_count += 1;
+                let secs = vc.time_limit.or(opts.verification_time_limit).unwrap_or(30);
+                let msg = format!(
+                    "Verification of '{}' timed out after {secs} seconds. (the limit can be increased using --verification-time-limit)",
+                    vc.member_name
+                );
+                let diag = Diagnostic::error(vc.span, msg);
                 let _ = stdout.write_all(
                     diag.render(sources, opts.use_basename_for_filename, opts.show_snippets)
                         .as_bytes(),
@@ -247,8 +259,9 @@ pub(crate) fn verify_rewritten_program(
                 LogMemberOutcome::TimedOut
             }
             Z3Status::OutOfResource => {
-                error_count += 1;
-                let diag = Diagnostic::error(vc.span, "Verification out of resource");
+                out_of_resource_count += 1;
+                let msg = format!("Verification out of resource ({})", vc.member_name);
+                let diag = Diagnostic::error(vc.span, msg);
                 let _ = stdout.write_all(
                     diag.render(sources, opts.use_basename_for_filename, opts.show_snippets)
                         .as_bytes(),
@@ -284,8 +297,16 @@ pub(crate) fn verify_rewritten_program(
         return exit;
     }
 
-    let _ = stdout.write_all(format_verify_summary(verified_count, error_count).as_bytes());
-    if error_count == 0 {
+    let _ = stdout.write_all(
+        format_verify_summary_full(
+            verified_count,
+            error_count,
+            timeout_count,
+            out_of_resource_count,
+        )
+        .as_bytes(),
+    );
+    if error_count == 0 && timeout_count == 0 && out_of_resource_count == 0 {
         ExitValue::Success
     } else {
         ExitValue::VerificationError

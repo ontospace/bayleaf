@@ -16,7 +16,7 @@ fn arg_dir_or(args: &[String], default: impl FnOnce() -> PathBuf) -> PathBuf {
             skip_next = false;
             continue;
         }
-        if matches!(arg.as_str(), "--seeds" | "--corpus") {
+        if matches!(arg.as_str(), "--seeds" | "--corpus" | "--targets") {
             skip_next = true;
             continue;
         }
@@ -84,6 +84,18 @@ fn find_bayleaf_bin() -> PathBuf {
     PathBuf::from("target/release/bayleaf")
 }
 
+fn parse_targets_arg(args: &[String]) -> Vec<String> {
+    flag_value(args, "--targets").map_or_else(
+        || vec!["rs".to_owned(), "js".to_owned()],
+        |raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        },
+    )
+}
+
 fn parse_seeds_arg(args: &[String]) -> Option<usize> {
     let pos = args.iter().position(|a| a == "--seeds")?;
     Some(
@@ -129,6 +141,7 @@ fn main() -> ExitCode {
     let compare_dafny = args.iter().any(|a| a == "--compare-dafny");
     let allow_failures = args.iter().any(|a| a == "--allow-failures");
     let seeds_count = parse_seeds_arg(&args);
+    let targets = parse_targets_arg(&args);
 
     for arg in &args {
         if arg.starts_with('-')
@@ -146,8 +159,10 @@ fn main() -> ExitCode {
                     | "--allow-failures"
                     | "--seeds"
                     | "--corpus"
+                    | "--targets"
             )
             && !arg.starts_with("--corpus=")
+            && !arg.starts_with("--targets=")
         {
             eprintln!("Unknown compat-harness flag: {arg}");
             return ExitCode::FAILURE;
@@ -189,6 +204,7 @@ fn main() -> ExitCode {
         return lit::run_comp_lit(
             &bayleaf_bin,
             &arg_dir_or(&args, default_upstream_dir),
+            &targets,
             allow_failures,
         );
     }
