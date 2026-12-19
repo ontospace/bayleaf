@@ -76,10 +76,13 @@ fn euclidean_div_mod_helpers_handle_negative_divisors() {
 
     let go = compile_src(src, Target::Go).expect("go");
     assert!(
-        go.contains("if r < 0 {\n\t\tif b < 0 {\n\t\t\treturn q + 1\n\t\t}\n\t\treturn q - 1"),
+        go.contains("if r.Sign() < 0 {\n\t\tif ib.Sign() < 0 {\n\t\t\treturn q.Add(q, big.NewInt(1))\n\t\t}\n\t\treturn q.Sub(q, big.NewInt(1))"),
         "{go}"
     );
-    assert!(go.contains("if b < 0 {\n\t\t\treturn r - b\n\t\t}"), "{go}");
+    assert!(
+        go.contains("if ib.Sign() < 0 {\n\t\t\treturn r.Sub(r, ib)\n\t\t}"),
+        "{go}"
+    );
 }
 
 fn make_one_tuple_program() -> ResolvedProgram {
@@ -209,10 +212,7 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
             }
             Target::Py => assert!(code.contains("_dafny_tuple(42)"), "{code}"),
             Target::Js => assert!(code.contains("_dafny.tuple(42n)"), "{code}"),
-            Target::Go => assert!(
-                code.contains("DafnyTuple{Elems: []any{int64(42)}}"),
-                "{code}"
-            ),
+            Target::Go => assert!(code.contains("DafnyNewTuple(big.NewInt(42))"), "{code}"),
             Target::Java | Target::Cs => assert!(code.contains("new DafnyTuple("), "{code}"),
         }
     }
@@ -464,25 +464,19 @@ method Main() {
   }
 }
 ";
-    for target in [Target::Rs, Target::Js, Target::Py, Target::Cs, Target::Java] {
+    for target in all_targets() {
         let code = compile_src(unbounded, target).expect("unbounded for should compile");
         let needle = match target {
             Target::Rs => "loop {",
             Target::Js => "for (; ;",
             Target::Py => "while True:",
-            Target::Cs | Target::Java => "; ; ",
-            Target::Go => unreachable!(),
+            Target::Cs | Target::Java | Target::Go => "; ; ",
         };
         assert!(
             code.contains(needle),
             "{target:?} missing {needle}:\n{code}"
         );
     }
-    let err = compile_src(unbounded, Target::Go).expect_err("unbounded for must error");
-    assert!(
-        err.contains("unbounded `for`"),
-        "unexpected error for Go: {err}"
-    );
 }
 
 #[test]
@@ -610,21 +604,16 @@ method Main() {
         !go.contains("\t\"math\"\n"),
         "unused math import in Go:\n{go}"
     );
-    assert!(!go.contains("\t\"os\"\n"), "unused os import in Go:\n{go}");
     assert!(
-        go.contains("\t\"reflect\"\n"),
-        "missing reflect import for slice eq:\n{go}"
+        go.contains("\t\"os\"\n"),
+        "expected os import used by DafnyExit in Go:\n{go}"
     );
     assert!(
-        go.contains("'\"'"),
-        "rune double-quote must not have backslash:\n{go}"
+        go.contains("DafnyChar{Code: 0x22}"),
+        "rune double-quote must use codepoint literal:\n{go}"
     );
     assert!(
-        !go.contains("\\\""),
-        "unexpected \\\" in Go rune/code:\n{go}"
-    );
-    assert!(
-        go.contains("dafnyEq("),
+        go.contains("DafnyEq("),
         "missing slice structural eq in Go:\n{go}"
     );
 
@@ -748,16 +737,12 @@ fn unsupported_constructs_return_explicit_errors() {
     let set_comp_src = "method Main() { var s := set x: int | 0 <= x < 3; print |s|; }";
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
     for src in [quantifier_src, set_comp_src, assign_st_src] {
-        for target in [Target::Rs, Target::Js, Target::Py, Target::Cs, Target::Java] {
+        for target in all_targets() {
             assert!(
                 compile_src(src, target).is_ok(),
                 "expected Ok for {target:?} on:\n{src}"
             );
         }
-        assert!(
-            compile_src(src, Target::Go).is_err(),
-            "expected Err for Go on:\n{src}"
-        );
     }
 }
 

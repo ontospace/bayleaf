@@ -52,7 +52,7 @@ method Main() {
 }
 
 #[test]
-fn codegen_run_executes_identically_on_rs_js_py_java() {
+fn codegen_run_executes_identically_on_all_six_targets() {
     let src = r#"
 function Fib(n: nat): nat
   decreases n
@@ -97,7 +97,7 @@ method Main() {
 "#;
     let expected = "Hello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
 
-    for target in ["rs", "js", "py", "java", "cs"] {
+    for target in ["rs", "js", "py", "java", "cs", "go"] {
         let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
             .expect("parse run");
         let mut out = Vec::new();
@@ -119,7 +119,7 @@ method Main() {
   print y, " ", x.Full?, " ", x.val, " ", |s|, " ", s[1], " ", |t|, " ", m[7], "\n";
 }
 "#;
-    for target in ["rs", "js", "py", "cs", "java"] {
+    for target in ["rs", "js", "py", "cs", "java", "go"] {
         let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
             .expect("parse dt run");
         let mut out = Vec::new();
