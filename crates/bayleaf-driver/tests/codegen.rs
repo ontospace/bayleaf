@@ -29,7 +29,7 @@ method Main() {
         ("py", "py", "def Double"),
         ("go", "go", "func Double"),
         ("cs", "cs", "Double("),
-        ("java", "java", "public static BigInteger d_Double"),
+        ("java", "java", "Double("),
     ] {
         let out_file = dir.join(format!("out_{target}.{ext}"));
         let out_s = out_file.to_string_lossy().into_owned();
@@ -119,7 +119,7 @@ method Main() {
   print y, " ", x.Full?, " ", x.val, " ", |s|, " ", s[1], " ", |t|, " ", m[7], "\n";
 }
 "#;
-    for target in ["rs", "js", "py", "cs"] {
+    for target in ["rs", "js", "py", "cs", "java"] {
         let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
             .expect("parse dt run");
         let mut out = Vec::new();

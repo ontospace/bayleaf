@@ -213,8 +213,7 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
                 code.contains("DafnyTuple{Elems: []any{int64(42)}}"),
                 "{code}"
             ),
-            Target::Java => assert!(code.contains("new DafnyTuple(Arrays.asList("), "{code}"),
-            Target::Cs => assert!(code.contains("new DafnyTuple("), "{code}"),
+            Target::Java | Target::Cs => assert!(code.contains("new DafnyTuple("), "{code}"),
         }
     }
 }
@@ -465,27 +464,25 @@ method Main() {
   }
 }
 ";
-    for target in [Target::Rs, Target::Js, Target::Py, Target::Cs] {
+    for target in [Target::Rs, Target::Js, Target::Py, Target::Cs, Target::Java] {
         let code = compile_src(unbounded, target).expect("unbounded for should compile");
         let needle = match target {
             Target::Rs => "loop {",
             Target::Js => "for (; ;",
             Target::Py => "while True:",
-            Target::Cs => "; ; ",
-            _ => unreachable!(),
+            Target::Cs | Target::Java => "; ; ",
+            Target::Go => unreachable!(),
         };
         assert!(
             code.contains(needle),
             "{target:?} missing {needle}:\n{code}"
         );
     }
-    for target in [Target::Go, Target::Java] {
-        let err = compile_src(unbounded, target).expect_err("unbounded for must error");
-        assert!(
-            err.contains("unbounded `for`"),
-            "unexpected error for {target:?}: {err}"
-        );
-    }
+    let err = compile_src(unbounded, Target::Go).expect_err("unbounded for must error");
+    assert!(
+        err.contains("unbounded `for`"),
+        "unexpected error for Go: {err}"
+    );
 }
 
 #[test]
@@ -642,7 +639,7 @@ method Main() {
 ";
     let java = compile_src(java_src, Target::Java).expect("java");
     assert!(
-        java.contains("new String(new char[]{ 'h', 'i' })"),
+        java.contains("DafnyStr.fromUnits(new int[]{"),
         "Java string SeqDisplay:\n{java}"
     );
     assert!(
@@ -650,7 +647,7 @@ method Main() {
         "Java Havoc assign must use explicit type:\n{java}"
     );
     assert!(
-        java.contains("_n_0") && java.contains("_n_3"),
+        java.contains("_n_0") && java.contains("_n_5"),
         "Java NewArray temps must be unique:\n{java}"
     );
 
@@ -751,18 +748,16 @@ fn unsupported_constructs_return_explicit_errors() {
     let set_comp_src = "method Main() { var s := set x: int | 0 <= x < 3; print |s|; }";
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
     for src in [quantifier_src, set_comp_src, assign_st_src] {
-        for target in [Target::Rs, Target::Js, Target::Py, Target::Cs] {
+        for target in [Target::Rs, Target::Js, Target::Py, Target::Cs, Target::Java] {
             assert!(
                 compile_src(src, target).is_ok(),
                 "expected Ok for {target:?} on:\n{src}"
             );
         }
-        for target in [Target::Go, Target::Java] {
-            assert!(
-                compile_src(src, target).is_err(),
-                "expected Err for {target:?} on:\n{src}"
-            );
-        }
+        assert!(
+            compile_src(src, Target::Go).is_err(),
+            "expected Err for Go on:\n{src}"
+        );
     }
 }
 
