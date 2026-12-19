@@ -28,7 +28,7 @@ method Main() {
         ("js", "js", "function Double"),
         ("py", "py", "def Double"),
         ("go", "go", "func Double"),
-        ("cs", "cs", "BigInteger Double"),
+        ("cs", "cs", "Double("),
         ("java", "java", "public static BigInteger d_Double"),
     ] {
         let out_file = dir.join(format!("out_{target}.{ext}"));
@@ -97,7 +97,7 @@ method Main() {
 "#;
     let expected = "Hello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
 
-    for target in ["rs", "js", "py", "java"] {
+    for target in ["rs", "js", "py", "java", "cs"] {
         let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
             .expect("parse run");
         let mut out = Vec::new();
@@ -119,7 +119,7 @@ method Main() {
   print y, " ", x.Full?, " ", x.val, " ", |s|, " ", s[1], " ", |t|, " ", m[7], "\n";
 }
 "#;
-    for target in ["rs", "js", "py"] {
+    for target in ["rs", "js", "py", "cs"] {
         let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
             .expect("parse dt run");
         let mut out = Vec::new();

@@ -464,12 +464,13 @@ method Main() {
   }
 }
 ";
-    for target in [Target::Rs, Target::Js, Target::Py] {
+    for target in [Target::Rs, Target::Js, Target::Py, Target::Cs] {
         let code = compile_src(unbounded, target).expect("unbounded for should compile");
         let needle = match target {
             Target::Rs => "loop {",
             Target::Js => "for (; ;",
             Target::Py => "while True:",
+            Target::Cs => "; ; ",
             _ => unreachable!(),
         };
         assert!(
@@ -477,7 +478,7 @@ method Main() {
             "{target:?} missing {needle}:\n{code}"
         );
     }
-    for target in [Target::Go, Target::Cs, Target::Java] {
+    for target in [Target::Go, Target::Java] {
         let err = compile_src(unbounded, target).expect_err("unbounded for must error");
         assert!(
             err.contains("unbounded `for`"),
@@ -749,13 +750,13 @@ fn unsupported_constructs_return_explicit_errors() {
     let set_comp_src = "method Main() { var s := set x: int | 0 <= x < 3; print |s|; }";
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
     for src in [quantifier_src, set_comp_src, assign_st_src] {
-        for target in [Target::Rs, Target::Js, Target::Py] {
+        for target in [Target::Rs, Target::Js, Target::Py, Target::Cs] {
             assert!(
                 compile_src(src, target).is_ok(),
                 "expected Ok for {target:?} on:\n{src}"
             );
         }
-        for target in [Target::Go, Target::Cs, Target::Java] {
+        for target in [Target::Go, Target::Java] {
             assert!(
                 compile_src(src, target).is_err(),
                 "expected Err for {target:?} on:\n{src}"
