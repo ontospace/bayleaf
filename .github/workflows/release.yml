@@ -3,13 +3,23 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Pack and check without publishing
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: github.event_name == 'push'
     strategy:
       matrix:
         include:
@@ -67,6 +77,7 @@ jobs:
           gzip_bytes="$(gzip -c npm/bayleaf/wasm/pkg/bayleaf_wasm_bg.wasm | wc -c)"
           echo "bayleaf_wasm_bg.wasm gzipped bytes: ${gzip_bytes}"
           test "${gzip_bytes}" -lt 10485760
+          node npm/bayleaf/test/resolve.test.js
       - uses: actions/upload-artifact@v5
         with:
           name: bayleaf-wasm-pkg
@@ -80,22 +91,54 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: "22"
       - uses: actions/download-artifact@v5
         with:
           name: bayleaf-wasm-pkg
           path: npm/bayleaf/wasm/pkg
-      - name: Publish @ontoapp/bayleaf WebAssembly package
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
         shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -n "${NODE_AUTH_TOKEN}" ]]; then
-            npm publish npm/bayleaf --access public --provenance
-          else
-            echo "NPM_TOKEN not configured; skipping automated npm publish."
+          npm_ver="$(npm --version)"
+          echo "Detected npm $npm_ver"
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$npm_ver"; then
+            npm install -g npm@latest
           fi
+
+      - name: Validate package version and check registry
+        id: meta
+        shell: bash
+        env:
+          EXPECTED_TAG: ${{ github.event_name == 'push' && github.ref_name || (github.event_name == 'release' && github.event.release.tag_name || '') }}
+        run: |
+          set -euo pipefail
+          pkg_version="$(node -p "require('./npm/bayleaf/package.json').version")"
+          echo "Package version: ${pkg_version}"
+          if [[ -n "${EXPECTED_TAG}" ]]; then
+            expected="${EXPECTED_TAG#v}"
+            if [[ "${pkg_version}" != "${expected}" ]]; then
+              echo "Tag version (${expected}) does not match npm/bayleaf/package.json (${pkg_version})." >&2
+              exit 1
+            fi
+          fi
+          published="$(npm view "@ontoapp/bayleaf@${pkg_version}" version 2>/dev/null || true)"
+          if [[ "${published}" == "${pkg_version}" ]]; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "@ontoapp/bayleaf@${pkg_version} is already published on npm; skipping."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run pack
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm pack --dry-run npm/bayleaf
+
+      - name: Publish @ontoapp/bayleaf with npm Trusted Publishing (OIDC)
+        if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.meta.outputs.already_published != 'true'
+        run: npm publish npm/bayleaf --provenance --access public
