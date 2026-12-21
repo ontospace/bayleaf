@@ -33,10 +33,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rust_version="$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)"
-          test -n "$rust_version"
-          rustup toolchain install "$rust_version" --profile minimal --component clippy,rustfmt
-          rustup default "$rust_version"
+          # Installs the toolchain pinned in rust-toolchain.toml.
+          rustup toolchain install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all -- --check

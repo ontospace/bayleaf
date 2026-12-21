@@ -1,7 +1,7 @@
 min_version = "2026.9.2"
 
 [tools]
-# CI reads the rust version from this line (.github/workflows/*.yml).
+# Must match channel in rust-toolchain.toml (CI installs from that file).
 rust = { version = "1.100.1", mr_boxington = true }
 mr-boxington = "2.5.1"
 just = "1.59.0"

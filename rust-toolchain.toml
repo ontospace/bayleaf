@@ -1,0 +1,7 @@
+# Keep in sync with `rust` in mise.toml.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+# Release targets built in .github/workflows/release.yml.
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]

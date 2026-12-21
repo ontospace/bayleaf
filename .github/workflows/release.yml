@@ -24,10 +24,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rust_version="$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)"
-          test -n "$rust_version"
-          rustup toolchain install "$rust_version" --profile minimal
-          rustup default "$rust_version"
+          # Installs the toolchain pinned in rust-toolchain.toml.
+          rustup toolchain install
+          rustup show active-toolchain
       - name: Build release binary
         run: cargo build --release --bin bayleaf --target ${{ matrix.target }}
       - name: Package artifact
