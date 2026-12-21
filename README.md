@@ -43,6 +43,43 @@ bayleaf run -t rs path/to/file.dfy
 
 To use `bayleaf` as a transparent drop-in `dafny` replacement, symlink `dafny -> bayleaf` on your `PATH`.
 
+## Using with LemmaScript
+
+[LemmaScript](https://github.com/lemmascript/lemmascript) invokes `dafny` from `PATH` when running `--backend=dafny`. Because `bayleaf` ships Z3 and the Dafny `4.11.0` standard library inside a single native binary, no LemmaScript fork, .NET runtime, or separate Z3 install is required.
+
+### Global override
+
+Symlink `bayleaf` as `dafny` in a directory on your `PATH` (before any existing `dafny` binary):
+
+```bash
+ln -sf "$(command -v bayleaf)" ~/.local/bin/dafny
+dafny --version
+lsc check --backend=dafny path/to/file.ts
+```
+
+### Per-command `PATH` shim
+
+If you want to keep an existing `dafny` installation untouched, place the symlink in a private shim directory and prepend it to `PATH` for LemmaScript commands:
+
+```bash
+mkdir -p .cache/bayleaf-bin
+ln -sf "$(command -v bayleaf)" .cache/bayleaf-bin/dafny
+PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
+```
+
+### GitHub Actions
+
+```yaml
+- name: Install bayleaf as dafny
+  run: |
+    mkdir -p "$HOME/.local/bin"
+    curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-x86_64-unknown-linux-gnu.tar.gz \
+      | tar -xz -C "$HOME/.local/bin"
+    ln -sf "$HOME/.local/bin/bayleaf" "$HOME/.local/bin/dafny"
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+- run: lsc check --backend=dafny path/to/file.ts
+```
+
 ## Capabilities & Dafny 4.11.0 Parity
 
 - Drop-in CLI (`argv[0]` dispatch when symlinked as `dafny`), modern and legacy `/flag:val` options, exit codes `0..5`, UTF-16 diagnostic spans, and exact Dafny `4.11.0` diagnostics and related locations.
@@ -61,10 +98,12 @@ Measured sequentially against Dafny `4.11.0` (.NET) with `--release` builds on A
 
 | Workload | Dafny `4.11.0` | `bayleaf` | Speedup |
 |---|---:|---:|---:|
-| CLI cold start (`--version`, 10-run avg) | `103.99 ms` | `5.31 ms` | **`19.6x`** |
-| Resolve (10 `.dfy` files) | `9.532 s` | `0.074 s` | **`129.6x`** |
-| Verify cold (`--no-cache`, 10 files <= 500 lines) | `10.826 s` | `0.886 s` | **`12.2x`** |
-| Verify warm (SHA-256 VC cache, same 10 files) | `10.826 s` | `0.237 s` | **`45.7x`** |
+| CLI cold start (`--version`, 10-run avg) | `116.9 ms` | `7.3 ms` | **`16.0x`** |
+| Resolve (10 `.dfy` files) | `5.631 s` | `0.158 s` | **`35.6x`** |
+| Verify cold (`--no-cache`, 10 files <= 500 lines) | `13.796 s` | `0.478 s` | **`28.9x`** |
+| Verify warm (SHA-256 VC cache, same 10 files) | `13.796 s` | `0.185 s` | **`74.6x`** |
+
+Compared head-to-head against `bayleaf v0.2.0`, `v0.3.0` is `2.17x` faster on median cold verification (`1.247 s` to `0.576 s` across 5 interleaved runs, `2.57x` less CPU time).
 
 Reproduce against the upstream Dafny test suite or your own directory of `.dfy` files:
 
