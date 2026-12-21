@@ -74,10 +74,10 @@ jobs:
 
   npm-publish:
     needs: [build-wasm]
-    if: ${{ env.NPM_TOKEN != '' }}
     runs-on: ubuntu-latest
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -88,10 +88,14 @@ jobs:
         with:
           name: bayleaf-wasm-pkg
           path: npm/bayleaf/wasm/pkg
-      - name: Publish @ontoapp/bayleaf WASM-first package
+      - name: Publish @ontoapp/bayleaf WebAssembly package
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          npm publish npm/bayleaf --access public
+          if [[ -n "${NODE_AUTH_TOKEN}" ]]; then
+            npm publish npm/bayleaf --access public --provenance
+          else
+            echo "NPM_TOKEN not configured; skipping automated npm publish."
+          fi

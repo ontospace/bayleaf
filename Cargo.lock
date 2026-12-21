@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bayleaf-boogie"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-core",
  "bayleaf-resolve",
@@ -14,14 +14,14 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-driver",
 ]
 
 [[package]]
 name = "bayleaf-codegen"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-core",
  "bayleaf-resolve",
@@ -30,11 +30,11 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-core"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "bayleaf-driver"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-boogie",
  "bayleaf-codegen",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-lsp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-boogie",
  "bayleaf-core",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-resolve"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-core",
  "bayleaf-syntax",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-rewrite"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-core",
  "bayleaf-resolve",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-smt"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-core",
  "bayleaf-vc",
@@ -88,14 +88,14 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-core",
 ]
 
 [[package]]
 name = "bayleaf-vc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-boogie",
  "bayleaf-core",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "bayleaf-wasm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bayleaf-boogie",
  "bayleaf-core",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "compat-harness"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "find-msvc-tools"

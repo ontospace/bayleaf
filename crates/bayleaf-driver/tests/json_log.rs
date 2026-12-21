@@ -15,10 +15,8 @@ fn verify_json(src: &str, extra_args: &[&str]) -> (ExitValue, String) {
 
 #[test]
 fn emits_json_log_file_with_assertion_spans_and_counterexample() {
-    let path = std::env::temp_dir().join(format!(
-        "bayleaf_json_log_test_{}.json",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("bayleaf_json_log_test_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let flag = format!("json;LogFileName={}", path.display());
     let src = "\
@@ -53,8 +51,14 @@ method Good(x: int)
     let (exit, stdout) = verify_json(src, &["--log-format", "json;LogFileName=-"]);
     assert_eq!(exit, ExitValue::Success);
     assert!(stdout.contains("\"version\":1"), "stdout={stdout}");
-    assert!(stdout.contains("\"outcome\":\"Correct\""), "stdout={stdout}");
-    assert!(stdout.contains("\"counterexample\":null"), "stdout={stdout}");
+    assert!(
+        stdout.contains("\"outcome\":\"Correct\""),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("\"counterexample\":null"),
+        "stdout={stdout}"
+    );
 }
 
 #[test]

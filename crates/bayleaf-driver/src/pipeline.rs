@@ -117,8 +117,7 @@ pub fn write_log_formats(
             LogFormatKind::Trx => "trx",
             LogFormatKind::Json => "json",
         };
-        if spec.kind == LogFormatKind::Json
-            && spec.log_file_name.as_deref() == Some(Path::new("-"))
+        if spec.kind == LogFormatKind::Json && spec.log_file_name.as_deref() == Some(Path::new("-"))
         {
             if let Err(err) = stdout.write_all(format_json_log(members).as_bytes()) {
                 let _ = writeln!(stdout, "Error writing JSON log to stdout: {err}");
