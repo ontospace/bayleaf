@@ -75,6 +75,8 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
+      # Offline subset on purpose: hooks must not need network. Advisories are
+      # checked by `just deny` and CI (`cargo deny check`).
       - id: cargo-deny
         name: cargo deny check
         entry: cargo deny --offline check licenses bans sources

@@ -52,8 +52,11 @@ test:
 build:
     cargo build --release --bin bayleaf
 
+# Same as CI: all four checks, including advisories (needs network).
+# The pre-commit hook runs the offline subset (licenses bans sources) on purpose;
+# advisories are enforced in CI and here, not in the hook.
 deny:
-    cargo deny --offline check licenses bans sources
+    cargo deny check
 
 compat *args:
     cargo build --release --bin bayleaf --bin compat-harness
