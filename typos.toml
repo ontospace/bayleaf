@@ -21,6 +21,11 @@ bpl = "bpl"
 smt2 = "smt2"
 doo = "doo"
 dtr = "dtr"
+# Short local identifiers: pn = param name, anc = ancestor, ba = bound args, ot = optional type.
+pn = "pn"
+anc = "anc"
+ba = "ba"
+ot = "ot"
 
 [files]
 extend-exclude = [
@@ -28,6 +33,8 @@ extend-exclude = [
   "*.lock",
   "target/",
   "*.jsonl",
+  # Vendored upstream Dafny assets (prelude, standard library archives).
+  "crates/*/assets/",
 ]
 ignore-hidden = false
 ignore-vcs = true

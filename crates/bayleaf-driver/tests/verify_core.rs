@@ -407,7 +407,7 @@ method BadOther(x: int) {
   assert x != x;
 }
 
-method Splitted(x: int)
+method SplitHere(x: int)
   requires x >= 0
 {
   assert {:split_here} x >= 0;
