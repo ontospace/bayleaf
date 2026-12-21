@@ -411,9 +411,7 @@ pub(crate) fn verify_rewritten_program(
             .collect();
         let member_span = to_log_span(vc.span);
         let member_ce = if res.status == Z3Status::Sat {
-            res.counterexample
-                .clone()
-                .map(LogCounterexample::from_raw)
+            res.counterexample.clone().map(LogCounterexample::from_raw)
         } else {
             None
         };
