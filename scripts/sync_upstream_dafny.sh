@@ -315,10 +315,10 @@ cmd_apply() {
         echo "Querying release assets at $rel_api..."
         local rel_json
         rel_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "$rel_api")"
-        asset_url="$(python3 - "$bare" <<<"$rel_json" <<'PY'
-import json, sys
+        asset_url="$(REL_JSON="$rel_json" python3 - "$bare" <<'PY'
+import json, os, sys
 bare = sys.argv[1]
-assets = json.load(sys.stdin).get("assets", [])
+assets = json.loads(os.environ["REL_JSON"]).get("assets", [])
 for a in assets:
     name = a.get("name", "")
     if name.startswith(f"dafny-{bare}-") and name.endswith(".zip"):
