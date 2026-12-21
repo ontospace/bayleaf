@@ -3,7 +3,7 @@ pub mod inproc;
 pub mod pool;
 pub mod z3;
 
-pub use pool::{SolveReport, solve_vcs_detailed};
+pub use pool::{BatchSolveResult, SolveReport, solve_vc_batches, solve_vcs_detailed};
 pub use z3::Z3Status;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

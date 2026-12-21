@@ -45,6 +45,7 @@ pub fn run_codegen(
             &program.primary_basename,
             opts,
             stdout,
+            false,
         );
         if verify_exit != ExitValue::Success {
             return verify_exit;

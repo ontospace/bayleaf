@@ -2786,3 +2786,234 @@ lemma L(f: map<int, bool>, i: int)
         "map comprehension establishes $IsMap closure so quantified map axioms still instantiate",
     );
 }
+
+#[test]
+fn batched_cold_verify_reports_exact_single_failure() {
+    let src = r"
+method Ok1(x: int) returns (y: int) ensures y == x + 1 { y := x + 1; }
+method Ok2(x: int) returns (y: int) ensures y >= x { y := if x >= 0 then x else x + 1; }
+method Ok3(s: seq<int>) returns (n: int) ensures n == |s| { n := |s|; }
+method Ok4(a: int, b: int) returns (m: int) ensures m >= a && m >= b { m := if a >= b then a else b; }
+method Bad(x: int) {
+  assert x > 0;
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
+    assert!(out_s.contains("4 verified, 1 error"), "out={out_s}");
+    assert!(out_s.contains("assertion might not hold"), "out={out_s}");
+}
+
+#[test]
+fn batched_cold_verify_catches_false_postcondition_used_by_caller() {
+    let src = r"
+function Bad(x: int): int
+  ensures false
+{
+  x
+}
+
+lemma Caller(x: int)
+  ensures Bad(x) == 0
+{}
+
+lemma Helper1(x: int)
+  ensures x + 0 == x
+{}
+
+lemma Helper2(x: int)
+  ensures x * 1 == x
+{}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
+    assert!(out_s.contains("1 error"), "out={out_s}");
+}
+
+#[test]
+fn batched_cold_verify_reveal_consistency() {
+    let src = r"
+ghost function A(): int
+  ensures A() == 5
+{
+  reveal_B();
+  6
+}
+
+ghost function {:opaque} B(): int
+  ensures B() == 5
+{
+  A()
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
+    assert!(out_s.contains("1 verified, 1 error"), "out={out_s}");
+}
+
+#[test]
+fn datatype_ctor_and_field_same_name_verifies() {
+    let src = r"
+datatype DecimalResult = ok(value: int) | error(error: int)
+
+lemma CheckCollision()
+{
+  var r := error(7);
+  assert r.error?;
+  assert r.error == 7;
+  var r2 := r.(error := 9);
+  assert r2.error == 9;
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::Success, "out={out_s}");
+    assert!(out_s.contains("1 verified, 0 errors"), "out={out_s}");
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn non_recursive_ensures_self_ref_does_not_trigger_bogus_induction() {
+    let src = r#"
+function {:axiom} Lower(s: string): string
+  ensures |Lower(s)| == |s|
+
+function Kind(columnType: string): string
+{
+  var t := Lower(columnType);
+  if t in ["int", "integer", "smallint"] then
+    "integer"
+  else if t == "bool" || t == "boolean" then
+    "boolean"
+  else if (|t| >= |"geometry("| && t[..|"geometry("|] == "geometry(") then
+    "geometry"
+  else if (|t| >= |"geometry"| && t[..|"geometry"|] == "geometry") then
+    var rest := t[8..];
+    var sub := if |rest| >= 1 && rest[..1] == "_" then rest[1..] else rest;
+    if sub in ["point", "polygon"] then sub else "string"
+  else
+    "string"
+}
+
+lemma KindEnsures(columnType: string)
+  ensures Kind(columnType) in ["integer", "boolean", "geometry", "point", "polygon", "string"]
+  ensures (Kind(columnType) == "boolean") <==> (Lower(columnType) == "bool" || Lower(columnType) == "boolean")
+{
+}
+"#;
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--verification-time-limit:10",
+        "--stdin",
+    ])
+    .expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::Success, "out={out_s}");
+    assert!(out_s.contains("0 errors"), "out={out_s}");
+}
+
+#[test]
+fn while_invariant_match_option_string_char_cast_verifies() {
+    let src = r"
+datatype Option<T> = None | Some(value: T)
+
+method IssueTitle(markdown: string) returns (res: Option<string>)
+  ensures match res {
+    case Some(s) => forall k: int :: 0 <= k ==> k < |s| ==> (s[k] as int) != 96
+    case None => true
+  }
+{
+  var found := None;
+  var i := 0;
+  while i < |markdown|
+    invariant 0 <= i <= |markdown|
+    invariant match found {
+      case Some(s) => forall k: int :: 0 <= k ==> k < |s| ==> (s[k] as int) != 96
+      case None => true
+    }
+  {
+    i := i + 1;
+  }
+  return found;
+}
+";
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--unicode-char:false",
+        "--allow-deprecation",
+        "--stdin",
+    ])
+    .expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::Success, "out={out_s}");
+    assert!(out_s.contains("1 verified, 0 errors"), "out={out_s}");
+}
+
+#[test]
+fn real_division_scale_at_ensures_verifies() {
+    let src = r"
+function ScaleAt(eye: real, depth: real): real
+  requires (eye + depth) != (0 as real)
+{
+  eye / (eye + depth)
+}
+
+lemma ScaleAtEnsures(eye: real, depth: real)
+  requires (eye + depth) != (0 as real)
+  ensures (ScaleAt(eye, depth) * (eye + depth)) == eye
+  ensures (eye > (0 as real)) ==> (depth > (0 as real)) ==> (((0 as real) < ScaleAt(eye, depth)) && (ScaleAt(eye, depth) < (1 as real)))
+  ensures (eye > (0 as real)) ==> ((0 as real) < depth) ==> (depth <= eye) ==> (ScaleAt(eye, depth) >= 0.5)
+{
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::Success, "out={out_s}");
+    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+}
+
+#[test]
+fn real_seq_chroma_ensures_verifies() {
+    let src = r"
+function Chroma(colour: seq<real>): seq<real>
+  requires |colour| == 3
+{
+  var mean := ((colour[0] + colour[1]) + colour[2]) / (3 as real);
+  var scale := if mean == (0 as real) then (1 as real) else mean;
+  [colour[0] / scale, colour[1] / scale, colour[2] / scale]
+}
+
+lemma ChromaEnsures(colour: seq<real>)
+  requires |colour| == 3
+  ensures |Chroma(colour)| == 3
+  ensures ((colour[0] + colour[1] + colour[2]) != (0 as real)) ==> ((Chroma(colour)[0] + Chroma(colour)[1] + Chroma(colour)[2]) == (3 as real))
+  ensures ((colour[0] + colour[1] + colour[2]) == (0 as real)) ==> (Chroma(colour) == colour)
+{
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::Success, "out={out_s}");
+    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+}

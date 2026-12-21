@@ -52,6 +52,11 @@ impl UnsatCache {
     }
 
     #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
     pub fn key_for(&self, smt2: &str) -> String {
         let mut material = Vec::with_capacity(self.prefix_key.len() + smt2.len() + 1);
         material.extend_from_slice(self.prefix_key.as_bytes());

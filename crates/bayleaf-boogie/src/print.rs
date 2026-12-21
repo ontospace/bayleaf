@@ -48,7 +48,7 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
                     out.push_str(";\n");
                 }
             }
-            BoogieDecl::Axiom { expr, .. } => {
+            BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
                 let _ = writeln!(out, "axiom {};", fmt_expr(expr));
             }
         }

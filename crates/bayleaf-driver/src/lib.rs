@@ -9,6 +9,7 @@ pub use format::format_dafny_source;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bayleaf_boogie::{BoogieProgram, format_boogie_program, translate_to_boogie};
 use bayleaf_core::{
@@ -17,8 +18,10 @@ use bayleaf_core::{
     parse_cli_args,
 };
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{VcSolveResult, Z3Status, solve_vcs_detailed};
-use bayleaf_vc::{VerificationCondition, generate_isolated_vcs_for_proc, generate_vcs};
+use bayleaf_smt::{
+    SolveReport, SolverVerdict, VcSolveResult, Z3Status, solve_vc_batches, solve_vcs_detailed,
+};
+use bayleaf_vc::{VerificationCondition, generate_isolated_vcs_for_proc, prepare_vcs_batched};
 
 use pipeline::{
     load_and_parse, resolve_loaded, validate_options, write_file_creating_parents,
@@ -26,6 +29,17 @@ use pipeline::{
 };
 
 const DAFNY_COMPAT_VERSION: &str = "4.11.0";
+
+static EXIT_WHEN_VERIFY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Let `verify` end the process as soon as it prints its summary.
+///
+/// This skips freeing the AST, the Boogie program, and the VCs, which the OS
+/// reclaims anyway. Only the CLI binary turns this on; library callers and
+/// tests keep normal teardown.
+pub fn exit_when_verify_done() {
+    EXIT_WHEN_VERIFY_DONE.store(true, Ordering::Relaxed);
+}
 
 const HELP_TEXT: &str = "\
 Description:
@@ -143,6 +157,7 @@ fn run_resolve_or_verify(
         &program.primary_basename,
         opts,
         stdout,
+        EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed),
     )
 }
 
@@ -153,6 +168,7 @@ pub(crate) fn verify_rewritten_program(
     primary_basename: &str,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
+    exit_when_done: bool,
 ) -> ExitValue {
     let boogie = translate_to_boogie(rewritten, opts);
     if let Some(bprint_path) = &opts.bprint
@@ -166,8 +182,78 @@ pub(crate) fn verify_rewritten_program(
         return ExitValue::PreprocessingError;
     }
 
-    let vcs = generate_vcs(&boogie, opts, sources);
-    let mut report = solve_vcs_detailed(&vcs, opts);
+    let mut prepared = prepare_vcs_batched(&boogie, opts, sources);
+    let mut report = if prepared.batches.is_empty() {
+        solve_vcs_detailed(&prepared.vcs, opts)
+    } else {
+        let batch_results = solve_vc_batches(&prepared.batches, opts);
+        let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
+        let mut fallback_indices: Vec<usize> = Vec::new();
+        let batches = std::mem::take(&mut prepared.batches);
+        for (batch, bres) in batches.iter().zip(batch_results) {
+            if bres.status == Z3Status::Unsat {
+                let n = u64::try_from(batch.vc_indices.len().max(1)).unwrap_or(1);
+                for &vc_idx in &batch.vc_indices {
+                    results[vc_idx] = Some(VcSolveResult {
+                        vc_index: vc_idx,
+                        status: Z3Status::Unsat,
+                        failing_assertions: Vec::new(),
+                        duration_micros: bres.duration_micros / n,
+                        resource_count: bres.resource_count / n,
+                        error_detail: None,
+                        counterexample: None,
+                    });
+                }
+            } else {
+                for &vc_idx in &batch.vc_indices {
+                    prepared.materialize_vc_smt2(vc_idx, opts);
+                    fallback_indices.push(vc_idx);
+                }
+            }
+        }
+        if !fallback_indices.is_empty() {
+            let fallback_vcs: Vec<VerificationCondition> = fallback_indices
+                .iter()
+                .map(|&idx| prepared.vcs[idx].clone())
+                .collect();
+            let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
+            for (orig_idx, mut res) in fallback_indices.into_iter().zip(fb_report.results) {
+                res.vc_index = orig_idx;
+                results[orig_idx] = Some(res);
+            }
+        }
+        let mut overall = SolverVerdict::Unsat;
+        let finalized: Vec<VcSolveResult> = results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let item = opt.unwrap_or_else(|| VcSolveResult {
+                    vc_index: idx,
+                    status: Z3Status::Unknown,
+                    failing_assertions: Vec::new(),
+                    duration_micros: 0,
+                    resource_count: 0,
+                    error_detail: Some("missing VC result".to_owned()),
+                    counterexample: None,
+                });
+                match item.status {
+                    Z3Status::Unsat => {}
+                    Z3Status::Sat => overall = SolverVerdict::Sat,
+                    Z3Status::TimedOut | Z3Status::OutOfResource | Z3Status::Unknown => {
+                        if overall == SolverVerdict::Unsat {
+                            overall = SolverVerdict::Unknown;
+                        }
+                    }
+                }
+                item
+            })
+            .collect();
+        SolveReport {
+            verdict: overall,
+            results: finalized,
+        }
+    };
+    let vcs = prepared.vcs;
     retry_timed_out_large_vcs_isolated(&boogie, &vcs, &mut report.results, opts);
 
     let mut verified_count = 0_usize;
@@ -306,11 +392,16 @@ pub(crate) fn verify_rewritten_program(
         )
         .as_bytes(),
     );
-    if error_count == 0 && timeout_count == 0 && out_of_resource_count == 0 {
+    let exit = if error_count == 0 && timeout_count == 0 && out_of_resource_count == 0 {
         ExitValue::Success
     } else {
         ExitValue::VerificationError
+    };
+    if exit_when_done {
+        let _ = stdout.flush();
+        std::process::exit(exit as i32);
     }
+    exit
 }
 
 fn base_proc_name(vc_name: &str) -> &str {

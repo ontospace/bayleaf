@@ -21,6 +21,17 @@ use crate::prelude::{build_core_theory, preprocess_prelude};
 pub type LambdaCaptureKey = lambda_canon::LambdaCanonKey;
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SeqLitKey {
+    Bool(bool),
+    Int(String),
+    Real(String),
+    Bv(String, u32),
+    Char(u32),
+    Str(Vec<u32>),
+    NullaryCtor(String),
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct LowerCtx<'a> {
     pub prog: &'a RewrittenProgram,
@@ -52,6 +63,9 @@ pub struct LowerCtx<'a> {
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
     pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
+    pub string_lits: HashMap<Vec<u32>, String>,
+    pub seq_lits: HashMap<Vec<SeqLitKey>, String>,
+    pub string_lit_id_fn_emitted: bool,
     pub seq_create_emitted: bool,
     pub is_alloc_box_emitted: bool,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
@@ -78,6 +92,14 @@ pub struct LowerCtx<'a> {
     pub has_extreme_predicates: bool,
     next_assert_id: usize,
     next_tmp_id: usize,
+}
+
+pub(super) fn dt_destructor_name(dt: &DatatypeHir, field_name: &str) -> String {
+    if dt.ctors.iter().any(|c| c.name == field_name) {
+        format!("{}.dest#{field_name}", dt.boogie_name)
+    } else {
+        format!("{}.{field_name}", dt.boogie_name)
+    }
 }
 
 #[must_use]
@@ -197,6 +219,9 @@ impl<'a> LowerCtx<'a> {
             lambda_handles: HashMap::new(),
             fn_handles: HashMap::new(),
             seq_gen_handles: HashMap::new(),
+            string_lits: HashMap::new(),
+            seq_lits: HashMap::new(),
+            string_lit_id_fn_emitted: false,
             seq_create_emitted: false,
             is_alloc_box_emitted: false,
             instantiated_dt_is: HashMap::new(),
@@ -868,7 +893,7 @@ impl<'a> LowerCtx<'a> {
                                 continue;
                             }
                             let proj = BoogieExpr::app(
-                                format!("{}.{}", dt.boogie_name, field.name),
+                                dt_destructor_name(dt, &field.name),
                                 vec![expr.clone()],
                             );
                             let coerced = self.coerce_to_expected_sort(proj, &field.ty, &inst_ty);
@@ -1160,10 +1185,8 @@ impl<'a> LowerCtx<'a> {
                     if matches!(&inst_ty, Ty::Datatype { id: fid, .. } if *fid == id) {
                         continue;
                     }
-                    let proj = BoogieExpr::app(
-                        format!("{}.{}", dt.boogie_name, field.name),
-                        vec![expr.clone()],
-                    );
+                    let proj =
+                        BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![expr.clone()]);
                     let coerced = self.coerce_to_expected_sort(proj, &field.ty, &inst_ty);
                     if let Some(fc) = self.alloc_constraint_at(&coerced, &inst_ty, heap, depth + 1)
                     {

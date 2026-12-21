@@ -26,6 +26,7 @@ pub struct Z3EvalOutput {
     pub resource_count: u64,
     pub error_detail: Option<String>,
     pub counterexample: Option<String>,
+    pub from_incomplete: bool,
 }
 
 /// Locate the Z3 executable using CLI override, environment variable, `PATH`, or Homebrew defaults.
@@ -170,6 +171,7 @@ impl Z3Worker {
                 resource_count: 0,
                 error_detail: Some("z3 communication failed".to_owned()),
                 counterexample: None,
+                from_incomplete: false,
             };
         };
 
@@ -311,6 +313,7 @@ impl Z3Worker {
             resource_count,
             error_detail,
             counterexample,
+            from_incomplete: incomplete_single,
         }
     }
 

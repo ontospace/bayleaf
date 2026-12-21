@@ -288,7 +288,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
             BoogieExpr::app(&disc, vec![b.clone()]),
         ];
         for field in &ctor.params {
-            let dest = format!("{}.{}", dt.boogie_name, field.name);
+            let dest = super::dt_destructor_name(dt, &field.name);
             let fa = BoogieExpr::app(&dest, vec![a.clone()]);
             let fb = BoogieExpr::app(&dest, vec![b.clone()]);
             let field_eq = if let Ty::Datatype { id: fid, .. } = field.ty.unwrap_subset_base()
@@ -454,10 +454,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     let is_greatest = f.kind == FunctionKind::GreatestPredicate;
     let is_twostate = is_twostate_fn(f);
     let prefix_name = format!("{}#", f.boogie_name);
-    let mut uses = vec![f.boogie_name.clone(), prefix_name.clone(), "ORD".to_owned()];
-    if uses_heap {
-        uses.push("Heap".to_owned());
-    }
+    let uses = vec![f.boogie_name.clone(), prefix_name.clone(), "ORD".to_owned()];
 
     let mut params = vec![
         ("$ly".to_owned(), BoogieSort::LayerType),

@@ -238,6 +238,12 @@ pub enum BoogieDecl {
         expr: BoogieExpr,
         uses: Vec<String>,
     },
+    /// Axiom emitted only when both `gate` and at least one symbol in `uses` are reachable.
+    GatedAxiom {
+        expr: BoogieExpr,
+        gate: String,
+        uses: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

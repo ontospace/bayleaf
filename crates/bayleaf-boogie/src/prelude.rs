@@ -445,17 +445,15 @@ fn add_dt_rank_theory(d: &mut Vec<BoogieDecl>) {
         body: None,
         uses: vec!["BoxRank".to_owned()],
     });
+    let box_rank = BoogieExpr::app("BoxRank", vec![BoogieExpr::app("Box_Dt", vec![dv])]);
     d.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("d".to_owned(), BoogieSort::Datatype)],
-            vec![vec![rank.clone()]],
+            vec![vec![box_rank.clone()]],
             None,
-            BoogieExpr::eq(
-                BoogieExpr::app("BoxRank", vec![BoogieExpr::app("Box_Dt", vec![dv])]),
-                rank,
-            ),
+            BoogieExpr::eq(box_rank, rank),
         ),
-        uses: vec!["BoxRank".to_owned(), "DtRank".to_owned()],
+        uses: vec!["BoxRank".to_owned()],
     });
 }
 

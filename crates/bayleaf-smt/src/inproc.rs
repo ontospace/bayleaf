@@ -1,4 +1,6 @@
-use std::sync::Once;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use z3::ast::Bool;
@@ -6,27 +8,58 @@ use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
 use crate::z3::{Z3EvalOutput, Z3Status, format_counterexample};
 
+const GLOBAL_Z3_DEFAULTS: [(&str, &str); 12] = [
+    ("auto_config", "false"),
+    ("type_check", "true"),
+    ("smt.qi.eager_threshold", "44"),
+    ("smt.delay_units", "true"),
+    ("model_evaluator.completion", "true"),
+    ("model.completion", "true"),
+    ("model.compact", "false"),
+    ("smt.case_split", "3"),
+    ("smt.mbqi", "false"),
+    ("model.v2", "true"),
+    ("pp.bv_literals", "false"),
+    ("smt.arith.solver", "2"),
+];
+
 static INIT_Z3_DEFAULTS: Once = Once::new();
+static VALID_SOLVER_PARAMS: OnceLock<HashSet<String>> = OnceLock::new();
 
 fn ensure_global_defaults() {
     INIT_Z3_DEFAULTS.call_once(|| {
-        for (k, v) in [
-            ("auto_config", "false"),
-            ("type_check", "true"),
-            ("smt.qi.eager_threshold", "44"),
-            ("smt.delay_units", "true"),
-            ("model_evaluator.completion", "true"),
-            ("model.completion", "true"),
-            ("model.compact", "false"),
-            ("smt.case_split", "3"),
-            ("smt.mbqi", "false"),
-            ("model.v2", "true"),
-            ("pp.bv_literals", "false"),
-            ("smt.arith.solver", "2"),
-        ] {
+        for (k, v) in GLOBAL_Z3_DEFAULTS {
             z3::set_global_param(k, v);
         }
     });
+}
+
+fn is_global_default(key: &str, val: &str) -> bool {
+    GLOBAL_Z3_DEFAULTS
+        .iter()
+        .any(|&(k, v)| k == key && v == val)
+}
+
+fn parse_param_names(descrs_text: &str) -> HashSet<String> {
+    let trimmed = descrs_text.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn valid_solver_params(solver: &Solver) -> &'static HashSet<String> {
+    VALID_SOLVER_PARAMS.get_or_init(|| {
+        solver
+            .get_param_descrs()
+            .map_or_default(|d| parse_param_names(&d.to_string()))
+    })
 }
 
 /// Return the bundled Z3 version string.
@@ -37,51 +70,110 @@ pub fn inproc_z3_version() -> String {
 
 /// Run a closure on a fresh thread-local Z3 context configured for Dafny verification.
 pub fn with_dafny_z3_context<R: Send + Sync>(f: impl FnOnce() -> R + Send + Sync) -> R {
+    with_z3_context_models(true, f)
+}
+
+/// Run a closure on a fresh Z3 context that never builds models.
+///
+/// Disjunctive batch checks only distinguish `unsat` from everything else, and
+/// any other answer falls back to per-VC solving with models enabled.
+pub fn with_batch_z3_context<R: Send + Sync>(f: impl FnOnce() -> R + Send + Sync) -> R {
+    with_z3_context_models(false, f)
+}
+
+fn with_z3_context_models<R: Send + Sync>(models: bool, f: impl FnOnce() -> R + Send + Sync) -> R {
     ensure_global_defaults();
     let mut cfg = Config::new();
-    cfg.set_model_generation(true);
+    cfg.set_model_generation(models);
     cfg.set_bool_param_value("auto_config", false);
     z3::with_z3_config(&cfg, f)
 }
 
-#[derive(Debug, Default)]
-struct ParsedSmt2 {
-    options: Vec<(String, String)>,
-    body: String,
+#[derive(Debug)]
+struct ParsedSmt2<'a> {
+    options: Vec<(&'a str, &'a str)>,
+    body: Cow<'a, str>,
     timeout_ms: u64,
     rlimit: u64,
 }
 
-fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2 {
+fn parse_option_line(trimmed: &str) -> Option<(&str, &str)> {
+    let inner = trimmed.strip_prefix("(set-option :")?.strip_suffix(')')?;
+    let mut parts = inner.split_whitespace();
+    let key = parts.next()?;
+    let val = inner
+        .strip_prefix(key)
+        .map_or("", str::trim_start)
+        .trim_end();
+    Some((key, val))
+}
+
+fn record_option<'a>(
+    key: &'a str,
+    val: &'a str,
+    options: &mut Vec<(&'a str, &'a str)>,
+    timeout_ms: &mut u64,
+    rlimit: &mut u64,
+) {
+    if key == "timeout"
+        && let Ok(ms) = val.parse::<u64>()
+    {
+        *timeout_ms = ms;
+    } else if key == "rlimit"
+        && let Ok(rl) = val.parse::<u64>()
+    {
+        *rlimit = rl;
+    }
+    if !matches!(
+        key,
+        "print-success" | "produce-models" | "type_check" | "model.v2"
+    ) && !is_global_default(key, val)
+    {
+        options.push((key, val));
+    }
+}
+
+fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     let mut options = Vec::new();
-    let mut body = String::with_capacity(smt2.len());
     let mut timeout_ms = 0_u64;
     let mut rlimit = 0_u64;
 
+    // Fast path: consume leading set-option/set-info/blank lines and borrow the body zero-copy.
+    let mut body_start = 0_usize;
+    for chunk in smt2.split_inclusive('\n') {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() || trimmed.starts_with("(set-info ") {
+            body_start += chunk.len();
+            continue;
+        }
+        if let Some((key, val)) = parse_option_line(trimmed) {
+            record_option(key, val, &mut options, &mut timeout_ms, &mut rlimit);
+            body_start += chunk.len();
+            continue;
+        }
+        break;
+    }
+    let tail = smt2.get(body_start..).unwrap_or("");
+    let trimmed_tail = tail.trim_end();
+    let borrowed_body = trimmed_tail.strip_suffix("(check-sat)").unwrap_or(tail);
+    if !borrowed_body.contains("(set-option :") && !borrowed_body.contains("(check-sat)") {
+        return ParsedSmt2 {
+            options,
+            body: Cow::Borrowed(borrowed_body),
+            timeout_ms,
+            rlimit,
+        };
+    }
+
+    // Fallback when set-option or check-sat directives appear mid-stream.
+    options.clear();
+    timeout_ms = 0;
+    rlimit = 0;
+    let mut body = String::with_capacity(smt2.len());
     for line in smt2.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("(set-option :")
-            && let Some(inner) = rest.strip_suffix(')')
-        {
-            let mut parts = inner.split_whitespace();
-            if let Some(key) = parts.next() {
-                let val = parts.collect::<Vec<_>>().join(" ");
-                if key == "timeout"
-                    && let Ok(ms) = val.parse::<u64>()
-                {
-                    timeout_ms = ms;
-                } else if key == "rlimit"
-                    && let Ok(rl) = val.parse::<u64>()
-                {
-                    rlimit = rl;
-                }
-                if !matches!(
-                    key,
-                    "print-success" | "produce-models" | "type_check" | "model.v2"
-                ) {
-                    options.push((key.to_owned(), val));
-                }
-            }
+        if let Some((key, val)) = parse_option_line(trimmed) {
+            record_option(key, val, &mut options, &mut timeout_ms, &mut rlimit);
             continue;
         }
         if trimmed == "(check-sat)" {
@@ -93,40 +185,51 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2 {
 
     ParsedSmt2 {
         options,
-        body,
+        body: Cow::Owned(body),
         timeout_ms,
         rlimit,
     }
 }
 
-fn build_solver_params(solver: &Solver, options: &[(String, String)]) -> Params {
+fn build_solver_params(solver: &Solver, options: &[(&str, &str)]) -> Params {
     let mut params = Params::new();
     params.set_u32("solver2_unknown", 0);
-    let valid_descrs = solver.get_param_descrs().ok();
-    for (key, val) in options {
-        let key_norm = key.replace('-', "_");
-        let candidate = if let Some(ref descrs) = valid_descrs {
-            let descrs_s = descrs.to_string();
-            if descrs_s.contains(key.as_str()) {
-                key.as_str()
-            } else if descrs_s.contains(key_norm.as_str()) {
-                key_norm.as_str()
+    if options.is_empty() {
+        return params;
+    }
+    let valid = valid_solver_params(solver);
+    for &(key, val) in options {
+        let candidate = if valid.is_empty() || valid.contains(key) {
+            Cow::Borrowed(key)
+        } else {
+            let key_norm = key.replace('-', "_");
+            if valid.contains(key_norm.as_str()) {
+                Cow::Owned(key_norm)
             } else {
                 continue;
             }
-        } else {
-            key_norm.as_str()
         };
+        let is_double_param = matches!(
+            candidate.as_ref(),
+            "qi.eager_threshold"
+                | "qi.lazy_threshold"
+                | "restart_factor"
+                | "arith.branch_cut_ratio"
+                | "dack.factor"
+                | "dack.gc_inv_decay"
+        );
         if val == "true" {
-            params.set_bool(candidate, true);
+            params.set_bool(candidate.as_ref(), true);
         } else if val == "false" {
-            params.set_bool(candidate, false);
+            params.set_bool(candidate.as_ref(), false);
+        } else if is_double_param && let Ok(f) = val.parse::<f64>() {
+            params.set_f64(candidate.as_ref(), f);
         } else if let Ok(n) = val.parse::<u32>() {
-            params.set_u32(candidate, n);
+            params.set_u32(candidate.as_ref(), n);
         } else if let Ok(f) = val.parse::<f64>() {
-            params.set_f64(candidate, f);
+            params.set_f64(candidate.as_ref(), f);
         } else if !val.is_empty() {
-            params.set_symbol(candidate, val.as_str());
+            params.set_symbol(candidate.as_ref(), val);
         }
     }
     params
@@ -192,6 +295,50 @@ fn strip_trailing_goal_assert(body: &str) -> Option<&str> {
         .map(|(base, _)| base)
 }
 
+fn vc_tail_has_exists(body: &str) -> bool {
+    let vc_tail = body
+        .find("(declare-const b0_")
+        .or_else(|| body.find("(declare-const bayleaf_"))
+        .and_then(|pos| body.get(pos..))
+        .unwrap_or(body);
+    vc_tail.contains("(exists ")
+}
+
+fn has_explicit_arith_solver(options: &[(&str, &str)]) -> bool {
+    options
+        .iter()
+        .any(|(k, _)| matches!(*k, "smt.arith.solver" | "arith.solver"))
+}
+
+fn check_smt2_with_arith_solver_6(
+    body: &str,
+    options: &[(&str, &str)],
+    cap_ms: u64,
+    extra_flag: Option<&str>,
+) -> bool {
+    let mut cfg = Config::new();
+    cfg.set_model_generation(false);
+    cfg.set_bool_param_value("auto_config", false);
+    z3::with_z3_config(&cfg, || {
+        let solver = make_smt_solver();
+        let mut params = build_solver_params(&solver, options);
+        params.set_u32("arith.solver", 6);
+        if solver.set_params(&params).is_err() {
+            return false;
+        }
+        if cap_ms > 0 {
+            let _ = solver.set_params(&make_timeout_params(cap_ms));
+        }
+        if solver.load_smtlib2(body.as_bytes()).is_err() {
+            return false;
+        }
+        if let Some(flag) = extra_flag {
+            solver.assert(Bool::new_const(flag));
+        }
+        matches!(solver.check(), SatResult::Unsat)
+    })
+}
+
 fn make_timeout_params(timeout_ms: u64) -> Params {
     let mut params = Params::new();
     params.set_u32("timeout", u32::try_from(timeout_ms).unwrap_or(u32::MAX));
@@ -250,25 +397,59 @@ impl RangeEvalOutcome {
     }
 }
 
-/// Persistent in-process Z3 worker backed by the vendored `z3` crate.
-pub struct InProcZ3Worker {
-    solver: Solver,
-}
+/// In-process Z3 worker backed by the vendored `z3` crate.
+pub struct InProcZ3Worker;
 
 fn make_smt_solver() -> Solver {
     Solver::new()
 }
 
+struct VcSolver {
+    solver: Solver,
+}
+
 impl InProcZ3Worker {
-    /// Create a new in-process Z3 solver on the current thread's Z3 context.
+    /// Create a new lightweight in-process Z3 worker handle.
     #[must_use]
-    pub fn new() -> Self {
-        Self {
-            solver: make_smt_solver(),
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Check a disjunctive VC batch once, capped at `cap_ms`.
+    ///
+    /// Returns the raw status and the resource count. Callers treat anything
+    /// other than `Unsat` as "solve the members one by one".
+    pub fn check_batch(&mut self, smt2: &str, cap_ms: u64) -> (Z3Status, u64) {
+        let parsed = split_smt2_for_inproc(smt2);
+        let solver = make_smt_solver();
+        let params = build_solver_params(&solver, &parsed.options);
+        if solver.set_params(&params).is_err() {
+            return (Z3Status::Unknown, 0);
         }
+        if parsed.rlimit == 0 {
+            let cap = if parsed.timeout_ms == 0 {
+                cap_ms
+            } else {
+                parsed.timeout_ms.min(cap_ms)
+            };
+            let _ = solver.set_params(&make_timeout_params(cap));
+        }
+        if !vc_tail_has_exists(&parsed.body) {
+            solver.push();
+        }
+        if solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
+            return (Z3Status::Unknown, 0);
+        }
+        let status = match solver.check() {
+            SatResult::Unsat => Z3Status::Unsat,
+            SatResult::Sat => Z3Status::Sat,
+            SatResult::Unknown => Z3Status::Unknown,
+        };
+        (status, read_rlimit_count(&solver))
     }
 
     /// Evaluate a single verification condition in-process.
+    #[allow(clippy::too_many_lines)]
     pub fn eval_vc(
         &mut self,
         smt2: &str,
@@ -276,28 +457,37 @@ impl InProcZ3Worker {
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
         let parsed = split_smt2_for_inproc(smt2);
-        self.solver = make_smt_solver();
-        let params = build_solver_params(&self.solver, &parsed.options);
-        if let Err(err) = self.solver.set_params(&params) {
+        let mut session = VcSolver {
+            solver: make_smt_solver(),
+        };
+        let params = build_solver_params(&session.solver, &parsed.options);
+        if let Err(err) = session.solver.set_params(&params) {
             return Z3EvalOutput {
                 status: Z3Status::Unknown,
                 failing_flags: Vec::new(),
                 resource_count: 0,
                 error_detail: Some(format!("z3 param error: {err}")),
                 counterexample: None,
+                from_incomplete: false,
             };
         }
-        if let Err(err) = self.solver.load_smtlib2(parsed.body.as_bytes()) {
+        let fast_capped =
+            parsed.rlimit == 0 && (parsed.timeout_ms == 0 || parsed.timeout_ms >= 10_000);
+        if fast_capped {
+            let _ = session.solver.set_params(&make_timeout_params(2_000));
+        }
+        if let Err(err) = session.solver.load_smtlib2(parsed.body.as_bytes()) {
             return Z3EvalOutput {
                 status: Z3Status::Unknown,
                 failing_flags: Vec::new(),
                 resource_count: 0,
                 error_detail: Some(format!("(error \"{err}\")")),
                 counterexample: None,
+                from_incomplete: false,
             };
         }
 
-        let status = match self.solver.check() {
+        let status = match session.solver.check() {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
             SatResult::Unknown => Z3Status::Unknown,
@@ -305,16 +495,58 @@ impl InProcZ3Worker {
         let mut error_detail = None;
         let mut used_split = false;
         let (mut status, mut incomplete_single) = if status == Z3Status::Unknown {
-            map_unknown_reason(&self.solver, flag_names.len(), parsed.rlimit)
+            map_unknown_reason(&session.solver, flag_names.len(), parsed.rlimit)
         } else {
             (status, false)
         };
-        if (status == Z3Status::Unknown || incomplete_single)
+        if fast_capped {
+            if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
+                && !vc_tail_has_exists(&parsed.body)
+                && let Some((inc_status, inc_single)) =
+                    session.retry_whole_vc_incremental(&parsed, flag_names.len(), Some(2_000))
+            {
+                status = inc_status;
+                incomplete_single = inc_single;
+            }
+            if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
+                && (parsed.timeout_ms > 0 || flag_names.len() <= 1)
+            {
+                if let Some((ni_status, ni_single)) =
+                    session.retry_whole_vc_non_incremental(&parsed, flag_names.len())
+                {
+                    status = ni_status;
+                    incomplete_single = ni_single;
+                }
+                if (status == Z3Status::Unknown || incomplete_single)
+                    && !vc_tail_has_exists(&parsed.body)
+                    && let Some((inc_status, inc_single)) =
+                        session.retry_whole_vc_incremental(&parsed, flag_names.len(), None)
+                {
+                    status = inc_status;
+                    incomplete_single = inc_single;
+                }
+            }
+        } else if (status == Z3Status::Unknown || incomplete_single)
             && let Some((inc_status, inc_single)) =
-                self.retry_whole_vc_incremental(&parsed, flag_names.len())
+                session.retry_whole_vc_incremental(&parsed, flag_names.len(), None)
         {
             status = inc_status;
             incomplete_single = inc_single;
+        }
+        if (status == Z3Status::Unknown || incomplete_single)
+            && parsed.rlimit == 0
+            && !has_explicit_arith_solver(&parsed.options)
+            && parsed.body.contains("Real")
+        {
+            let cap = if parsed.timeout_ms > 0 {
+                parsed.timeout_ms.min(2_000)
+            } else {
+                2_000
+            };
+            if check_smt2_with_arith_solver_6(&parsed.body, &parsed.options, cap, None) {
+                status = Z3Status::Unsat;
+                incomplete_single = false;
+            }
         }
 
         let mut failing_flags = Vec::new();
@@ -323,7 +555,7 @@ impl InProcZ3Worker {
             failing_flags = if incomplete_single {
                 vec![0]
             } else {
-                eval_model_failing_flags(&self.solver, flag_names)
+                eval_model_failing_flags(&session.solver, flag_names)
             };
         } else if matches!(
             status,
@@ -333,7 +565,7 @@ impl InProcZ3Worker {
         {
             used_split = true;
             let split_out =
-                self.eval_split_flags(base_body, &parsed.options, parsed.timeout_ms, flag_names);
+                session.eval_split_flags(base_body, &parsed.options, parsed.timeout_ms, flag_names);
             split_rlimit = split_out.rlimit;
             match split_out.result {
                 Ok(found) if found.is_empty() => status = Z3Status::Unsat,
@@ -355,7 +587,7 @@ impl InProcZ3Worker {
         }
 
         let counterexample = if status == Z3Status::Sat && extract_counterexample {
-            self.extract_vc_counterexample(
+            session.extract_vc_counterexample(
                 &parsed,
                 flag_names,
                 incomplete_single,
@@ -369,22 +601,24 @@ impl InProcZ3Worker {
         let resource_count = if used_split {
             split_rlimit
         } else {
-            read_rlimit_count(&self.solver)
+            read_rlimit_count(&session.solver)
         };
 
-        self.solver.reset();
         Z3EvalOutput {
             status,
             failing_flags,
             resource_count,
             error_detail,
             counterexample,
+            from_incomplete: incomplete_single,
         }
     }
+}
 
+impl VcSolver {
     fn extract_vc_counterexample(
         &mut self,
-        parsed: &ParsedSmt2,
+        parsed: &ParsedSmt2<'_>,
         flag_names: &[String],
         incomplete_single: bool,
         used_split: bool,
@@ -408,7 +642,7 @@ impl InProcZ3Worker {
         extract_model_counterexample(&self.solver)
     }
 
-    fn load_base(&mut self, base_body: &str, options: &[(String, String)]) -> bool {
+    fn load_base(&mut self, base_body: &str, options: &[(&str, &str)]) -> bool {
         self.solver = make_smt_solver();
         let params = build_solver_params(&self.solver, options);
         if self.solver.set_params(&params).is_err() {
@@ -418,15 +652,39 @@ impl InProcZ3Worker {
         self.solver.load_smtlib2(base_body.as_bytes()).is_ok()
     }
 
-    fn retry_whole_vc_incremental(
+    fn retry_whole_vc_non_incremental(
         &mut self,
-        parsed: &ParsedSmt2,
+        parsed: &ParsedSmt2<'_>,
         flag_count: usize,
     ) -> Option<(Z3Status, bool)> {
         self.solver = make_smt_solver();
         let params = build_solver_params(&self.solver, &parsed.options);
         if self.solver.set_params(&params).is_err() {
             return None;
+        }
+        if self.solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
+            return None;
+        }
+        Some(match self.solver.check() {
+            SatResult::Unsat => (Z3Status::Unsat, false),
+            SatResult::Sat => (Z3Status::Sat, false),
+            SatResult::Unknown => map_unknown_reason(&self.solver, flag_count, parsed.rlimit),
+        })
+    }
+
+    fn retry_whole_vc_incremental(
+        &mut self,
+        parsed: &ParsedSmt2<'_>,
+        flag_count: usize,
+        cap_ms: Option<u64>,
+    ) -> Option<(Z3Status, bool)> {
+        self.solver = make_smt_solver();
+        let params = build_solver_params(&self.solver, &parsed.options);
+        if self.solver.set_params(&params).is_err() {
+            return None;
+        }
+        if let Some(cap) = cap_ms {
+            let _ = self.solver.set_params(&make_timeout_params(cap));
         }
         self.solver.push();
         if self.solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
@@ -442,7 +700,7 @@ impl InProcZ3Worker {
     fn eval_split_flags(
         &mut self,
         base_body: &str,
-        options: &[(String, String)],
+        options: &[(&str, &str)],
         timeout_ms: u64,
         flag_names: &[String],
     ) -> SplitEvalOutcome {
@@ -515,7 +773,7 @@ impl InProcZ3Worker {
     fn eval_flag_range(
         &mut self,
         base_body: &str,
-        options: &[(String, String)],
+        options: &[(&str, &str)],
         flag_names: &[String],
         start: usize,
         end: usize,
@@ -549,7 +807,14 @@ impl InProcZ3Worker {
         let sub_status = match self.solver.check() {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
-            SatResult::Unknown => map_unknown_reason(&self.solver, slice.len(), 0).0,
+            SatResult::Unknown => {
+                let eff_len = if base_body.contains("Real") {
+                    slice.len().max(2)
+                } else {
+                    slice.len()
+                };
+                map_unknown_reason(&self.solver, eff_len, 0).0
+            }
         };
         if self.solver.pop(1).is_err() {
             *base_loaded = false;
@@ -606,7 +871,7 @@ impl InProcZ3Worker {
     fn eval_single_flag_fresh(
         &mut self,
         base_body: &str,
-        options: &[(String, String)],
+        options: &[(&str, &str)],
         slice: &[String],
         flag_idx: usize,
         warm_status: Z3Status,
@@ -615,11 +880,16 @@ impl InProcZ3Worker {
         if budget.start.elapsed() >= budget.limit {
             return RangeEvalOutcome::err(Z3Status::TimedOut);
         }
-        if !self.load_base(base_body, options) {
+        self.solver = make_smt_solver();
+        let params = build_solver_params(&self.solver, options);
+        if self.solver.set_params(&params).is_err() {
             return RangeEvalOutcome::err(warm_status);
         }
         let fresh_ms = budget.rem_ms();
         let _ = self.solver.set_params(&make_timeout_params(fresh_ms));
+        if self.solver.load_smtlib2(base_body.as_bytes()).is_err() {
+            return RangeEvalOutcome::err(warm_status);
+        }
         self.solver.assert(make_flag_or_expr(slice));
         match self.solver.check() {
             SatResult::Unsat => RangeEvalOutcome::ok(Vec::new()),
@@ -627,6 +897,18 @@ impl InProcZ3Worker {
             SatResult::Unknown => {
                 let reason = self.solver.get_reason_unknown().unwrap_or_default();
                 if reason.contains("incomplete") {
+                    if slice.len() == 1
+                        && !has_explicit_arith_solver(options)
+                        && base_body.contains("Real")
+                        && check_smt2_with_arith_solver_6(
+                            base_body,
+                            options,
+                            fresh_ms.min(2_000),
+                            Some(slice[0].as_str()),
+                        )
+                    {
+                        return RangeEvalOutcome::ok(Vec::new());
+                    }
                     RangeEvalOutcome::ok(vec![flag_idx])
                 } else if reason.contains("timeout") || reason.contains("canceled") {
                     RangeEvalOutcome::err(Z3Status::TimedOut)
@@ -643,5 +925,54 @@ impl InProcZ3Worker {
 impl Default for InProcZ3Worker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_solver_params_contains_core_keys() {
+        with_dafny_z3_context(|| {
+            let solver = make_smt_solver();
+            let valid = valid_solver_params(&solver);
+            for expected in [
+                "timeout",
+                "rlimit",
+                "solver2_unknown",
+                "qi.eager_threshold",
+                "random_seed",
+            ] {
+                assert!(
+                    valid.contains(expected),
+                    "missing solver param '{expected}' in cached set ({} entries); sample:\n{}",
+                    valid.len(),
+                    solver
+                        .get_param_descrs()
+                        .map_or_default(|d| d.to_string())
+                        .lines()
+                        .take(15)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn split_smt2_fast_path_borrows_body_and_skips_defaults() {
+        let smt2 = "(set-option :print-success false)\n\
+                    (set-info :smt-lib-version 2.6)\n\
+                    (set-option :smt.qi.eager_threshold 44)\n\
+                    (set-option :timeout 5000)\n\
+                    (declare-const x Int)\n\
+                    (assert (> x 0))\n\
+                    (check-sat)\n";
+        let parsed = split_smt2_for_inproc(smt2);
+        assert!(matches!(parsed.body, Cow::Borrowed(_)));
+        assert_eq!(parsed.timeout_ms, 5000);
+        assert_eq!(parsed.options, vec![("timeout", "5000")]);
+        assert!(!parsed.body.contains("(check-sat)"));
     }
 }

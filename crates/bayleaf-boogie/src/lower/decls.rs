@@ -1091,7 +1091,7 @@ fn emit_extra_fields(ctx: &mut LowerCtx<'_>) {
         .cloned()
         .collect();
     for fname in missing {
-        let uses = vec!["Heap".to_owned(), fname.clone()];
+        let uses = vec![fname.clone()];
         ctx.decls.push(BoogieDecl::Const {
             name: fname,
             sort: BoogieSort::Field,
@@ -1627,7 +1627,7 @@ fn emit_field_decls(
         if !seen.insert(fname.clone()) {
             continue;
         }
-        let uses = vec!["Heap".to_owned(), fname.clone()];
+        let uses = vec![fname.clone()];
         ctx.decls.push(BoogieDecl::Const {
             name: fname.clone(),
             sort: BoogieSort::Field,
@@ -1773,7 +1773,7 @@ fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         None,
                         BoogieExpr::implies(guard, BoogieExpr::eq(read1, read0)),
                     ),
-                    uses: vec!["Heap".to_owned(), fname],
+                    uses: vec![fname],
                 });
             }
         }
@@ -1830,6 +1830,94 @@ fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     }
 }
 
+fn collect_ty_datatypes(ty: &Ty, out: &mut HashSet<DefId>) {
+    match ty {
+        Ty::Datatype { id, args, .. } => {
+            out.insert(*id);
+            for a in args {
+                collect_ty_datatypes(a, out);
+            }
+        }
+        Ty::Seq(inner)
+        | Ty::Set(inner)
+        | Ty::ISet(inner)
+        | Ty::MultiSet(inner)
+        | Ty::Ghost(inner)
+        | Ty::Newtype { base: inner, .. } => collect_ty_datatypes(inner, out),
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            collect_ty_datatypes(k, out);
+            collect_ty_datatypes(v, out);
+        }
+        Ty::Tuple(elems) => {
+            for e in elems {
+                collect_ty_datatypes(e, out);
+            }
+        }
+        Ty::Subset { base, args, .. } => {
+            collect_ty_datatypes(base, out);
+            for a in args {
+                collect_ty_datatypes(a, out);
+            }
+        }
+        Ty::Opaque { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => {
+            for a in args {
+                collect_ty_datatypes(a, out);
+            }
+        }
+        Ty::Arrow { params, ret, .. } => {
+            for p in params {
+                collect_ty_datatypes(p, out);
+            }
+            collect_ty_datatypes(ret, out);
+        }
+        Ty::Array { elem, .. } => collect_ty_datatypes(elem, out),
+        Ty::Bool
+        | Ty::Int
+        | Ty::Nat
+        | Ty::Real
+        | Ty::Char
+        | Ty::BitVec(_)
+        | Ty::Ordinal
+        | Ty::Field
+        | Ty::Object { .. }
+        | Ty::TypeParam { .. }
+        | Ty::Proxy(_)
+        | Ty::Error => {}
+    }
+}
+
+fn compute_recursive_datatypes(prog: &bayleaf_rewrite::RewrittenProgram) -> HashSet<DefId> {
+    let mut edges: HashMap<DefId, HashSet<DefId>> = HashMap::new();
+    for dt in &prog.program.datatypes {
+        let entry = edges.entry(dt.id).or_default();
+        for ctor in &dt.ctors {
+            for p in &ctor.params {
+                collect_ty_datatypes(&p.ty, entry);
+            }
+        }
+    }
+    let mut recursive = HashSet::new();
+    for &start in edges.keys() {
+        let mut stack: Vec<DefId> = edges
+            .get(&start)
+            .map_or_else(Vec::new, |s| s.iter().copied().collect());
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                recursive.insert(start);
+                break;
+            }
+            if seen.insert(cur)
+                && let Some(nexts) = edges.get(&cur)
+            {
+                stack.extend(nexts.iter().copied());
+            }
+        }
+    }
+    recursive
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_container_rank_axiom(
     ctx: &mut LowerCtx<'_>,
     qv: Vec<(String, BoogieSort)>,
@@ -1838,6 +1926,7 @@ fn push_container_rank_axiom(
     guard: BoogieExpr,
     ranked_box: BoogieExpr,
     uses: Vec<String>,
+    gate_rank: bool,
 ) {
     let rk = BoogieExpr::bin(
         BBinOp::Lt,
@@ -1847,15 +1936,21 @@ fn push_container_rank_axiom(
         ),
         BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
     );
-    ctx.decls.push(BoogieDecl::Axiom {
-        expr: BoogieExpr::forall(
-            qv,
-            vec![vec![ctor_term.clone(), trig_term]],
-            None,
-            BoogieExpr::implies(guard, rk),
-        ),
-        uses,
-    });
+    let expr = BoogieExpr::forall(
+        qv,
+        vec![vec![ctor_term.clone(), trig_term]],
+        None,
+        BoogieExpr::implies(guard, rk),
+    );
+    if gate_rank {
+        ctx.decls.push(BoogieDecl::GatedAxiom {
+            expr,
+            gate: "$RankUsed".to_owned(),
+            uses,
+        });
+    } else {
+        ctx.decls.push(BoogieDecl::Axiom { expr, uses });
+    }
 }
 
 fn emit_container_rank_axioms(
@@ -1865,6 +1960,7 @@ fn emit_container_rank_axioms(
     arg_vars: &[(String, BoogieSort)],
     ctor_term: &BoogieExpr,
     dt_uses: &[String],
+    gate_rank: bool,
 ) {
     let mut qv = arg_vars.to_vec();
     qv.push(("$e".to_owned(), BoogieSort::Box));
@@ -1874,9 +1970,16 @@ fn emit_container_rank_axioms(
             if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) =>
         {
             let elem = BoogieExpr::Select(Box::new(field_arg.clone()), Box::new(ev.clone()));
-            let mut uses = dt_uses.to_vec();
-            uses.push("Set".to_owned());
-            push_container_rank_axiom(ctx, qv, ctor_term, elem.clone(), elem, ev, uses);
+            push_container_rank_axiom(
+                ctx,
+                qv,
+                ctor_term,
+                elem.clone(),
+                elem,
+                ev,
+                dt_uses.to_vec(),
+                gate_rank,
+            );
         }
         Ty::Seq(inner) if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) => {
             let mut qv_i = arg_vars.to_vec();
@@ -1891,24 +1994,37 @@ fn emit_container_rank_axioms(
                 ),
             );
             let idx = BoogieExpr::app("Seq#Index", vec![field_arg.clone(), iv]);
-            let mut uses = dt_uses.to_vec();
-            uses.push("Seq".to_owned());
-            push_container_rank_axiom(ctx, qv_i, ctor_term, idx.clone(), in_bounds, idx, uses);
+            push_container_rank_axiom(
+                ctx,
+                qv_i,
+                ctor_term,
+                idx.clone(),
+                in_bounds,
+                idx,
+                dt_uses.to_vec(),
+                gate_rank,
+            );
         }
         Ty::MultiSet(inner) if matches!(inner.unwrap_subset_base(), Ty::Datatype { .. }) => {
             let sel = BoogieExpr::Select(Box::new(field_arg.clone()), Box::new(ev.clone()));
             let pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), sel.clone());
-            let mut uses = dt_uses.to_vec();
-            uses.push("MultiSet".to_owned());
-            push_container_rank_axiom(ctx, qv, ctor_term, sel, pos, ev, uses);
+            push_container_rank_axiom(
+                ctx,
+                qv,
+                ctor_term,
+                sel,
+                pos,
+                ev,
+                dt_uses.to_vec(),
+                gate_rank,
+            );
         }
         Ty::Map(k, v) | Ty::IMap(k, v) => {
             let dom = BoogieExpr::Select(
                 Box::new(BoogieExpr::app("Map#Domain", vec![field_arg.clone()])),
                 Box::new(ev.clone()),
             );
-            let mut uses = dt_uses.to_vec();
-            uses.push("Map".to_owned());
+            let uses = dt_uses.to_vec();
             if matches!(k.unwrap_subset_base(), Ty::Datatype { .. }) {
                 push_container_rank_axiom(
                     ctx,
@@ -1918,6 +2034,7 @@ fn emit_container_rank_axioms(
                     dom.clone(),
                     ev.clone(),
                     uses.clone(),
+                    gate_rank,
                 );
             }
             if matches!(v.unwrap_subset_base(), Ty::Datatype { .. }) {
@@ -1925,7 +2042,7 @@ fn emit_container_rank_axioms(
                     Box::new(BoogieExpr::app("Map#Elements", vec![field_arg.clone()])),
                     Box::new(ev),
                 );
-                push_container_rank_axiom(ctx, qv, ctor_term, el.clone(), dom, el, uses);
+                push_container_rank_axiom(ctx, qv, ctor_term, el.clone(), dom, el, uses, gate_rank);
             }
         }
         _ => {}
@@ -2068,10 +2185,14 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     ctx.alloc_datatypes = compute_alloc_datatypes(ctx, reachable);
     let instantiated_specs = seed_instantiated_datatypes(ctx, reachable);
     let prog = ctx.prog;
+    let recursive_dts = compute_recursive_datatypes(prog);
+    let has_recursive_dts = !recursive_dts.is_empty();
     for dt in &prog.program.datatypes {
         if !reachable.datatypes.contains(&dt.id) {
             continue;
         }
+        let gate_rank =
+            !(recursive_dts.contains(&dt.id) || (has_recursive_dts && !dt.type_params.is_empty()));
         let (is_name, dt_uses, ctor_names, disc_names, all_fields) = emit_datatype_decls(ctx, dt);
         for (c_idx, ctor) in dt.ctors.iter().enumerate() {
             emit_datatype_ctor_axioms(
@@ -2083,6 +2204,7 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 &disc_names,
                 &is_name,
                 &dt_uses,
+                gate_rank,
             );
         }
         emit_datatype_exhaustiveness_axioms(ctx, dt, &is_name, &dt_uses, &ctor_names, &disc_names);
@@ -2171,7 +2293,7 @@ fn emit_datatype_decls(
     }
 
     for (fname, fsort) in &all_fields {
-        let dest_fn = format!("{}.{}", dt.boogie_name, fname);
+        let dest_fn = super::dt_destructor_name(dt, fname);
         let mut f_uses = dt_uses.clone();
         f_uses.push(dest_fn.clone());
         ctx.decls.push(BoogieDecl::Function {
@@ -2196,6 +2318,7 @@ fn emit_datatype_ctor_axioms(
     disc_names: &[String],
     is_name: &str,
     dt_uses: &[String],
+    gate_rank: bool,
 ) {
     let disc_fn = &disc_names[c_idx];
     let arg_vars: Vec<(String, BoogieSort)> = ctor
@@ -2220,8 +2343,9 @@ fn emit_datatype_ctor_axioms(
             );
         }
     }
+    let mut rank_facts: Vec<BoogieExpr> = Vec::new();
     for (f_idx, field) in ctor.params.iter().enumerate() {
-        let dest_fn = format!("{}.{}", dt.boogie_name, field.name);
+        let dest_fn = super::dt_destructor_name(dt, &field.name);
         let proj = BoogieExpr::app(&dest_fn, vec![ctor_term.clone()]);
         fact = BoogieExpr::and(fact, BoogieExpr::eq(proj, arg_exprs[f_idx].clone()));
         let field_sort = ctx.sort_of_ty(&field.ty);
@@ -2238,14 +2362,11 @@ fn emit_datatype_ctor_axioms(
             None
         };
         if let Some(lhs_rank) = rank_lt {
-            fact = BoogieExpr::and(
-                fact,
-                BoogieExpr::bin(
-                    BBinOp::Lt,
-                    lhs_rank,
-                    BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
-                ),
-            );
+            rank_facts.push(BoogieExpr::bin(
+                BBinOp::Lt,
+                lhs_rank,
+                BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
+            ));
         }
         emit_container_rank_axioms(
             ctx,
@@ -2254,12 +2375,32 @@ fn emit_datatype_ctor_axioms(
             &arg_vars,
             &ctor_term,
             dt_uses,
+            gate_rank,
         );
     }
 
     emit_dt_ctor_is_and_lit(
         ctx, ctor, c_fn, is_name, dt_uses, &arg_vars, &arg_exprs, &ctor_term, fact,
     );
+    if let Some(first) = rank_facts.into_iter().reduce(BoogieExpr::and) {
+        let expr = if arg_vars.is_empty() {
+            first
+        } else {
+            BoogieExpr::forall(arg_vars, vec![vec![ctor_term]], None, first)
+        };
+        if gate_rank {
+            ctx.decls.push(BoogieDecl::GatedAxiom {
+                expr,
+                gate: "$RankUsed".to_owned(),
+                uses: dt_uses.to_vec(),
+            });
+        } else {
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr,
+                uses: dt_uses.to_vec(),
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2366,7 +2507,7 @@ fn emit_datatype_exhaustiveness_axioms(
                 .params
                 .iter()
                 .map(|p| {
-                    BoogieExpr::app(format!("{}.{}", dt.boogie_name, p.name), vec![dvar.clone()])
+                    BoogieExpr::app(super::dt_destructor_name(dt, &p.name), vec![dvar.clone()])
                 })
                 .collect();
             BoogieExpr::app(&ctor_names[c_idx], fields)
@@ -2384,7 +2525,7 @@ fn emit_datatype_exhaustiveness_axioms(
 
         for field in &ctor.params {
             let f_expr = BoogieExpr::app(
-                format!("{}.{}", dt.boogie_name, field.name),
+                super::dt_destructor_name(dt, &field.name),
                 vec![dvar.clone()],
             );
             let fc = [
@@ -2463,7 +2604,7 @@ fn compute_alloc_datatypes(ctx: &LowerCtx<'_>, reachable: &ReachableDefs) -> Has
 
 fn emit_datatype_destructor_alloc_axioms(
     ctx: &mut LowerCtx<'_>,
-    dt_bname: &str,
+    dt: &DatatypeHir,
     ctor_params: &[bayleaf_resolve::DatatypeFieldHir],
     disc_name: &str,
     alloc_fn: &str,
@@ -2479,7 +2620,10 @@ fn emit_datatype_destructor_alloc_axioms(
         if field_sorts.get(field.name.as_str()).copied() != Some(&expected_sort) {
             continue;
         }
-        let f_expr = BoogieExpr::app(format!("{dt_bname}.{}", field.name), vec![dvar.clone()]);
+        let f_expr = BoogieExpr::app(
+            super::dt_destructor_name(dt, &field.name),
+            vec![dvar.clone()],
+        );
         if let Some(fac) = ctx.alloc_constraint(&f_expr, &field.ty, &h) {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
@@ -2505,7 +2649,7 @@ fn emit_datatype_alloc_axioms(
     all_fields: &[(String, BoogieSort)],
 ) {
     let alloc_fn = format!("$Alloc#{}", dt.boogie_name);
-    let mut fn_uses = vec![dt.boogie_name.clone(), "Heap".to_owned(), alloc_fn.clone()];
+    let mut fn_uses = vec![dt.boogie_name.clone(), alloc_fn.clone()];
     fn_uses.dedup();
     ctx.decls.push(BoogieDecl::Function {
         name: alloc_fn.clone(),
@@ -2559,7 +2703,7 @@ fn emit_datatype_alloc_axioms(
 
         emit_datatype_destructor_alloc_axioms(
             ctx,
-            &dt.boogie_name,
+            dt,
             &ctor.params,
             &disc_names[c_idx],
             &alloc_fn,
@@ -2823,7 +2967,7 @@ fn emit_instantiated_ctor_axioms(
     for field in &ctor.params {
         let inst_ty = field.ty.substitute_params(mapping);
         let f_expr = BoogieExpr::app(
-            format!("{}.{}", dt.boogie_name, field.name),
+            super::dt_destructor_name(dt, &field.name),
             vec![d_var.clone()],
         );
         let coerced = ctx.coerce_to_expected_sort(f_expr.clone(), &field.ty, &inst_ty);
@@ -3537,10 +3681,8 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         BoogieExpr::app("dtype", vec![BoogieExpr::var(this_v)]),
         BoogieExpr::int(i64::from(owner_id.0)),
     );
-    let mut uses = vec![tf.boogie_name.clone()];
-    if needs_heap {
-        uses.push("Heap".to_owned());
-    }
+    let uses = vec![tf.boogie_name.clone()];
+    let _ = needs_heap;
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             qvars,
@@ -3652,7 +3794,7 @@ fn emit_older_consequence_axiom(
             None,
             BoogieExpr::implies(guard_conj, older_conj),
         ),
-        uses: vec![f.boogie_name.clone(), "Heap".to_owned()],
+        uses: vec![f.boogie_name.clone()],
     });
 }
 
@@ -4041,7 +4183,7 @@ fn emit_function_frame_axiom(
                 BoogieExpr::and(BoogieExpr::eq(f_h0, f_h1), BoogieExpr::eq(cc_h0, cc_h1)),
             ),
         ),
-        uses: vec![f.boogie_name.clone(), "Heap".to_owned()],
+        uses: vec![f.boogie_name.clone()],
     });
 }
 
@@ -4098,10 +4240,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
 
         let ret_sort = ctx.sort_of_ty(&f.return_ty);
-        let mut uses = vec![f.boogie_name.clone()];
-        if uses_heap {
-            uses.push("Heap".to_owned());
-        }
+        let uses = vec![f.boogie_name.clone()];
         ctx.decls.push(BoogieDecl::Function {
             name: f.boogie_name.clone(),
             params: params.clone(),
@@ -4134,7 +4273,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 name: reveal_name.clone(),
                 sort: BoogieSort::Bool,
                 unique: false,
-                uses: uses.clone(),
+                uses: Vec::new(),
             });
         }
 

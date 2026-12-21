@@ -15,7 +15,7 @@ use crate::hir::{
     TypedExpr, TypedExprKind, VarDeclHir,
 };
 use crate::scope::{LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
-use crate::types::{DefId, Ty};
+use crate::types::{DefId, LocalId, Ty};
 
 /// Pending body/spec items paired with their AST sources for Pass 2 & Pass 3 resolution.
 #[derive(Debug)]
@@ -6805,8 +6805,19 @@ pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
         for req in &func.requires {
             collect_expr_calls(&req.expr, &mut called, None);
         }
+        let expected_param_ids: Vec<LocalId> = func
+            .this_param
+            .iter()
+            .chain(func.params.iter())
+            .map(|p| p.id)
+            .collect();
+        let skip_self = Some((
+            func.id,
+            expected_param_ids.as_slice(),
+            func.this_param.is_some(),
+        ));
         for ens in &func.ensures {
-            collect_expr_calls(&ens.expr, &mut called, None);
+            collect_expr_calls_with_skip(&ens.expr, &mut called, None, skip_self);
         }
         for r in &func.reads {
             collect_expr_calls(r, &mut called, None);
@@ -6871,20 +6882,74 @@ pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
     }
 }
 
+fn is_exact_self_result_call(
+    self_id: DefId,
+    param_ids: &[LocalId],
+    has_this_param: bool,
+    callee: DefId,
+    receiver: Option<&TypedExpr>,
+    prefix_k: Option<&TypedExpr>,
+    args: &[TypedExpr],
+) -> bool {
+    if callee != self_id || prefix_k.is_some() {
+        return false;
+    }
+    let matches_slice = |exprs: &[&TypedExpr], pids: &[LocalId], allow_this_first: bool| {
+        exprs.len() == pids.len()
+            && exprs
+                .iter()
+                .zip(pids.iter())
+                .enumerate()
+                .all(|(idx, (a, pid))| {
+                    (idx == 0 && allow_this_first && matches!(&a.kind, TypedExprKind::This))
+                        || matches!(&a.kind, TypedExprKind::Local(id, _) if *id == *pid)
+                })
+    };
+    let all_args: Vec<&TypedExpr> = receiver.into_iter().chain(args.iter()).collect();
+    if matches_slice(&all_args, param_ids, has_this_param) {
+        return true;
+    }
+    if has_this_param && receiver.is_none() && !param_ids.is_empty() {
+        let arg_refs: Vec<&TypedExpr> = args.iter().collect();
+        return matches_slice(&arg_refs, &param_ids[1..], false);
+    }
+    false
+}
+
+type SkipSelfCall<'a> = Option<(DefId, &'a [LocalId], bool)>;
+
 fn collect_expr_slice_calls(
     exprs: &[TypedExpr],
     funcs: &mut BTreeSet<DefId>,
+    methods: Option<&mut BTreeSet<DefId>>,
+) {
+    collect_expr_slice_calls_with_skip(exprs, funcs, methods, None);
+}
+
+fn collect_expr_slice_calls_with_skip(
+    exprs: &[TypedExpr],
+    funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
+    skip_self: SkipSelfCall<'_>,
 ) {
     for e in exprs {
-        collect_expr_calls(e, funcs, methods.as_deref_mut());
+        collect_expr_calls_with_skip(e, funcs, methods.as_deref_mut(), skip_self);
     }
 }
 
 fn collect_expr_calls(
     expr: &TypedExpr,
     funcs: &mut BTreeSet<DefId>,
+    methods: Option<&mut BTreeSet<DefId>>,
+) {
+    collect_expr_calls_with_skip(expr, funcs, methods, None);
+}
+
+fn collect_expr_calls_with_skip(
+    expr: &TypedExpr,
+    funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
+    skip_self: SkipSelfCall<'_>,
 ) {
     match &expr.kind {
         TypedExprKind::FunctionCall {
@@ -6894,14 +6959,27 @@ fn collect_expr_calls(
             args,
             ..
         } => {
+            if let Some((self_id, param_ids, has_this)) = skip_self
+                && is_exact_self_result_call(
+                    self_id,
+                    param_ids,
+                    has_this,
+                    *func,
+                    receiver.as_deref(),
+                    prefix_k.as_deref(),
+                    args,
+                )
+            {
+                return;
+            }
             funcs.insert(*func);
             if let Some(r) = receiver {
-                collect_expr_calls(r, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(r, funcs, methods.as_deref_mut(), skip_self);
             }
             if let Some(k) = prefix_k {
-                collect_expr_calls(k, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(k, funcs, methods.as_deref_mut(), skip_self);
             }
-            collect_expr_slice_calls(args, funcs, methods);
+            collect_expr_slice_calls_with_skip(args, funcs, methods, skip_self);
         }
         TypedExprKind::NewObject { ctor_id, args, .. } => {
             if let Some(cid) = ctor_id
@@ -6909,12 +6987,12 @@ fn collect_expr_calls(
             {
                 m.insert(*cid);
             }
-            collect_expr_slice_calls(args, funcs, methods);
+            collect_expr_slice_calls_with_skip(args, funcs, methods, skip_self);
         }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
-            collect_expr_calls(k, funcs, methods.as_deref_mut());
-            collect_expr_calls(left, funcs, methods.as_deref_mut());
-            collect_expr_calls(right, funcs, methods);
+            collect_expr_calls_with_skip(k, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(left, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(right, funcs, methods, skip_self);
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
@@ -6922,7 +7000,7 @@ fn collect_expr_calls(
         | TypedExprKind::MultiSetDisplay(xs)
         | TypedExprKind::DatatypeCtor { args: xs, .. }
         | TypedExprKind::Unchanged { exprs: xs, .. } => {
-            collect_expr_slice_calls(xs, funcs, methods);
+            collect_expr_slice_calls_with_skip(xs, funcs, methods, skip_self);
         }
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cardinality(e)
@@ -6940,37 +7018,37 @@ fn collect_expr_calls(
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e)) => {
-            collect_expr_calls(e, funcs, methods);
+            collect_expr_calls_with_skip(e, funcs, methods, skip_self);
         }
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
             init: right,
         } => {
-            collect_expr_calls(left, funcs, methods.as_deref_mut());
-            collect_expr_calls(right, funcs, methods);
+            collect_expr_calls_with_skip(left, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(right, funcs, methods, skip_self);
         }
         TypedExprKind::ChainedRel { first, ops } => {
-            collect_expr_calls(first, funcs, methods.as_deref_mut());
+            collect_expr_calls_with_skip(first, funcs, methods.as_deref_mut(), skip_self);
             for (_, rhs) in ops {
-                collect_expr_calls(rhs, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(rhs, funcs, methods.as_deref_mut(), skip_self);
             }
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             for (k, v) in entries {
-                collect_expr_calls(k, funcs, methods.as_deref_mut());
-                collect_expr_calls(v, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(k, funcs, methods.as_deref_mut(), skip_self);
+                collect_expr_calls_with_skip(v, funcs, methods.as_deref_mut(), skip_self);
             }
         }
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
-            collect_expr_calls(receiver, funcs, methods.as_deref_mut());
+            collect_expr_calls_with_skip(receiver, funcs, methods.as_deref_mut(), skip_self);
             for (_, v) in updates {
-                collect_expr_calls(v, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(v, funcs, methods.as_deref_mut(), skip_self);
             }
         }
-        _ => collect_compound_expr_calls(expr, funcs, methods),
+        _ => collect_compound_expr_calls(expr, funcs, methods, skip_self),
     }
 }
 
@@ -6988,13 +7066,14 @@ fn collect_compound_expr_calls(
     expr: &TypedExpr,
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
+    skip_self: SkipSelfCall<'_>,
 ) {
     match &expr.kind {
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            collect_expr_calls(callee, funcs, methods.as_deref_mut());
-            collect_expr_slice_calls(args, funcs, methods);
+            collect_expr_calls_with_skip(callee, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_slice_calls_with_skip(args, funcs, methods, skip_self);
         }
         TypedExprKind::Index { receiver, indices }
         | TypedExprKind::MemLoc {
@@ -7002,14 +7081,14 @@ fn collect_compound_expr_calls(
             indices,
             ..
         } => {
-            collect_expr_calls(receiver, funcs, methods.as_deref_mut());
-            collect_expr_slice_calls(indices, funcs, methods);
+            collect_expr_calls_with_skip(receiver, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_slice_calls_with_skip(indices, funcs, methods, skip_self);
         }
         TypedExprKind::MemLoc {
             receiver: None,
             indices,
             ..
-        } => collect_expr_slice_calls(indices, funcs, methods),
+        } => collect_expr_slice_calls_with_skip(indices, funcs, methods, skip_self),
         TypedExprKind::IndexUpdate {
             receiver,
             index,
@@ -7020,30 +7099,30 @@ fn collect_compound_expr_calls(
             then_branch: index,
             else_branch: value,
         } => {
-            collect_expr_calls(receiver, funcs, methods.as_deref_mut());
-            collect_expr_calls(index, funcs, methods.as_deref_mut());
-            collect_expr_calls(value, funcs, methods);
+            collect_expr_calls_with_skip(receiver, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(index, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(value, funcs, methods, skip_self);
         }
         TypedExprKind::Slice {
             receiver,
             start,
             end,
         } => {
-            collect_expr_calls(receiver, funcs, methods.as_deref_mut());
+            collect_expr_calls_with_skip(receiver, funcs, methods.as_deref_mut(), skip_self);
             if let Some(s) = start {
-                collect_expr_calls(s, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(s, funcs, methods.as_deref_mut(), skip_self);
             }
             if let Some(e) = end {
-                collect_expr_calls(e, funcs, methods);
+                collect_expr_calls_with_skip(e, funcs, methods, skip_self);
             }
         }
         TypedExprKind::NewArray { dims, init, .. } => {
-            collect_expr_slice_calls(dims, funcs, methods.as_deref_mut());
+            collect_expr_slice_calls_with_skip(dims, funcs, methods.as_deref_mut(), skip_self);
             if let Some(i) = init {
-                collect_expr_calls(i, funcs, methods);
+                collect_expr_calls_with_skip(i, funcs, methods, skip_self);
             }
         }
-        _ => collect_binder_expr_calls(expr, funcs, methods),
+        _ => collect_binder_expr_calls(expr, funcs, methods, skip_self),
     }
 }
 
@@ -7051,6 +7130,7 @@ fn collect_binder_expr_calls(
     expr: &TypedExpr,
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
+    skip_self: SkipSelfCall<'_>,
 ) {
     match &expr.kind {
         TypedExprKind::SetComprehension {
@@ -7060,30 +7140,30 @@ fn collect_binder_expr_calls(
             ..
         } => {
             if let Some(r) = range {
-                collect_expr_calls(r, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(r, funcs, methods.as_deref_mut(), skip_self);
             }
             if let Some(t) = term {
-                collect_expr_calls(t, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(t, funcs, methods.as_deref_mut(), skip_self);
             }
             if let Some(v) = map_val {
-                collect_expr_calls(v, funcs, methods);
+                collect_expr_calls_with_skip(v, funcs, methods, skip_self);
             }
         }
         TypedExprKind::Let { rhs, body, .. } => {
-            collect_expr_slice_calls(rhs, funcs, methods.as_deref_mut());
-            collect_expr_calls(body, funcs, methods);
+            collect_expr_slice_calls_with_skip(rhs, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(body, funcs, methods, skip_self);
         }
         TypedExprKind::Match { scrutinee, cases } => {
-            collect_expr_calls(scrutinee, funcs, methods.as_deref_mut());
+            collect_expr_calls_with_skip(scrutinee, funcs, methods.as_deref_mut(), skip_self);
             for c in cases {
-                collect_expr_calls(&c.body, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(&c.body, funcs, methods.as_deref_mut(), skip_self);
             }
         }
         TypedExprKind::Quantifier { range, body, .. } => {
             if let Some(r) = range {
-                collect_expr_calls(r, funcs, methods.as_deref_mut());
+                collect_expr_calls_with_skip(r, funcs, methods.as_deref_mut(), skip_self);
             }
-            collect_expr_calls(body, funcs, methods);
+            collect_expr_calls_with_skip(body, funcs, methods, skip_self);
         }
         TypedExprKind::Lambda {
             requires,
@@ -7091,13 +7171,13 @@ fn collect_binder_expr_calls(
             body,
             ..
         } => {
-            collect_expr_slice_calls(requires, funcs, methods.as_deref_mut());
-            collect_expr_slice_calls(reads, funcs, methods.as_deref_mut());
-            collect_expr_calls(body, funcs, methods);
+            collect_expr_slice_calls_with_skip(requires, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_slice_calls_with_skip(reads, funcs, methods.as_deref_mut(), skip_self);
+            collect_expr_calls_with_skip(body, funcs, methods, skip_self);
         }
         TypedExprKind::StmtExpr { stmt, expr } => {
             collect_stmt_calls(stmt, funcs, methods.as_deref_mut());
-            collect_expr_calls(expr, funcs, methods);
+            collect_expr_calls_with_skip(expr, funcs, methods, skip_self);
         }
         _ => {}
     }

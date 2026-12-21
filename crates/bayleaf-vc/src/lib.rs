@@ -4,15 +4,19 @@ pub mod prune;
 pub mod smt2;
 pub mod wp;
 
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub use bayleaf_boogie::AssertMeta;
-use bayleaf_boogie::{BoogieProc, BoogieProgram};
+use bayleaf_boogie::{BoogieDecl, BoogieProc, BoogieProgram};
 use bayleaf_core::{DafnyOptions, SourceMap, Span};
 
 use crate::cfg::build_cfg;
 use crate::dsa::passify_cfg;
-use crate::prune::prune_decls;
-use crate::smt2::emit_smt2;
-use crate::wp::generate_vc_plans;
+use crate::prune::{PrunedDecls, TriggerIndex, prune_decls_with_index};
+use crate::smt2::{DeclSmtCache, emit_batched_smt2, emit_smt2_cached};
+use crate::wp::{VcPlan, generate_vc_plans};
 
 #[derive(Debug, Clone)]
 pub struct VerificationCondition {
@@ -27,8 +31,10 @@ pub struct VerificationCondition {
     pub flag_names: Vec<String>,
 }
 
-fn lower_proc_to_vcs(
-    boogie: &BoogieProgram,
+fn lower_proc_to_vcs<'a>(
+    boogie: &'a BoogieProgram,
+    trigger_index: &TriggerIndex<'a>,
+    decl_cache: &DeclSmtCache<'a>,
     proc_decl: &BoogieProc,
     opts: &DafnyOptions,
     split_every_assert: bool,
@@ -40,8 +46,8 @@ fn lower_proc_to_vcs(
     for (idx, mut plan) in plans.into_iter().enumerate() {
         plan.resource_limit = proc_decl.resource_limit;
         plan.time_limit = proc_decl.time_limit;
-        let pruned = prune_decls(&boogie.decls, &plan);
-        let smt2 = emit_smt2(&plan, &pruned, opts);
+        let pruned = prune_decls_with_index(&boogie.decls, trigger_index, &plan);
+        let smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
         let vc_name = if idx == 0 {
             proc_decl.name.clone()
         } else {
@@ -62,6 +68,327 @@ fn lower_proc_to_vcs(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VcBatch {
+    pub vc_indices: Vec<usize>,
+    pub smt2: String,
+}
+
+pub struct PreparedVerification<'a> {
+    pub vcs: Vec<VerificationCondition>,
+    pub batches: Vec<VcBatch>,
+    plans: Vec<(VcPlan, PrunedDecls<'a>)>,
+    decl_cache: DeclSmtCache<'a>,
+}
+
+impl PreparedVerification<'_> {
+    /// Materialize individual SMT-LIB2 for `vc_idx` if it was deferred during batching.
+    pub fn materialize_vc_smt2(&mut self, vc_idx: usize, opts: &DafnyOptions) {
+        if let Some(vc) = self.vcs.get_mut(vc_idx)
+            && vc.smt2.is_empty()
+            && let Some((plan, pruned)) = self.plans.get(vc_idx)
+        {
+            vc.smt2 = emit_smt2_cached(plan, pruned, &self.decl_cache, opts);
+        }
+    }
+}
+
+/// Prepare verification conditions and optional sound disjunctive batches for cold solving.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn prepare_vcs_batched<'a>(
+    boogie: &'a BoogieProgram,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+) -> PreparedVerification<'a> {
+    let split_every_assert = opts.isolate_assertions
+        || opts
+            .boogie_options
+            .iter()
+            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
+    let allow_batching = opts.no_cache
+        && !opts.strict_fresh_solver
+        && opts.solver_log.is_none()
+        && !split_every_assert;
+
+    let procs: Vec<&BoogieProc> = boogie
+        .procs
+        .iter()
+        .filter(|p| should_verify_proc(p, opts, sources))
+        .collect();
+    let decl_cache = DeclSmtCache::new(&boogie.decls);
+    if procs.is_empty() {
+        return PreparedVerification {
+            vcs: Vec::new(),
+            batches: Vec::new(),
+            plans: Vec::new(),
+            decl_cache,
+        };
+    }
+    if !allow_batching {
+        let vcs = generate_vcs(boogie, opts, sources);
+        return PreparedVerification {
+            vcs,
+            batches: Vec::new(),
+            plans: Vec::new(),
+            decl_cache,
+        };
+    }
+
+    let trigger_index = TriggerIndex::build(&boogie.decls);
+    let lowered: Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> =
+        lower_procs_plans(boogie, &trigger_index, &procs, split_every_assert);
+    let mut vcs = Vec::with_capacity(lowered.len());
+    let mut plans = Vec::with_capacity(lowered.len());
+    for (vc, plan, pruned) in lowered {
+        vcs.push(vc);
+        plans.push((plan, pruned));
+    }
+
+    if vcs.len() < 2 {
+        for idx in 0..vcs.len() {
+            vcs[idx].smt2 = emit_smt2_cached(&plans[idx].0, &plans[idx].1, &decl_cache, opts);
+        }
+        return PreparedVerification {
+            vcs,
+            batches: Vec::new(),
+            plans,
+            decl_cache,
+        };
+    }
+
+    let mut groups: BTreeMap<(Option<u64>, Option<u64>), Vec<usize>> = BTreeMap::new();
+    for (idx, (plan, _)) in plans.iter().enumerate() {
+        groups
+            .entry((plan.time_limit, plan.resource_limit))
+            .or_default()
+            .push(idx);
+    }
+
+    let core_decl_count = boogie.core_decl_count;
+    let wf_targets: Vec<Option<&str>> = vcs
+        .iter()
+        .map(|vc| {
+            vc.name
+                .strip_prefix("CheckWellformed$$")
+                .map(|s| s.split('#').next().unwrap_or(s))
+        })
+        .collect();
+    let referenced_fns: Vec<HashSet<&str>> = plans
+        .iter()
+        .map(|(_, pruned)| {
+            pruned
+                .indices
+                .iter()
+                .zip(&pruned.decls)
+                .filter(|&(&decl_idx, _)| decl_idx >= core_decl_count)
+                .filter_map(|(_, decl)| match decl {
+                    BoogieDecl::Function { name, .. } | BoogieDecl::Const { name, .. } => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    let vc_conflicts = |i: usize, j: usize| -> bool {
+        wf_targets[i].is_some_and(|f| referenced_fns[j].contains(f))
+            || wf_targets[j].is_some_and(|f| referenced_fns[i].contains(f))
+    };
+
+    let max_batches = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    let max_per_batch = 6_usize;
+    let mut batch_groups: Vec<Vec<usize>> = Vec::new();
+    for mut idxs in groups.into_values() {
+        idxs.sort_by_key(|&i| {
+            let p = &plans[i].0;
+            std::cmp::Reverse(p.bool_defs.len() + p.assertions.len())
+        });
+        let mut bins: Vec<(usize, Vec<usize>)> = Vec::new();
+        for idx in idxs {
+            let p = &plans[idx].0;
+            let weight = (p.bool_defs.len() + p.assertions.len()).max(1);
+            if p.bool_defs.len() >= 60 || p.assertions.len() >= 25 {
+                batch_groups.push(vec![idx]);
+                continue;
+            }
+            let bins_len = bins.len();
+            if (bins_len >= max_batches || bins_len * max_per_batch >= plans.len())
+                && let Some(bin) = bins
+                    .iter_mut()
+                    .filter(|(_, members)| {
+                        members.len() < max_per_batch
+                            && members.iter().all(|&m| !vc_conflicts(idx, m))
+                    })
+                    .min_by_key(|(w, _)| *w)
+            {
+                bin.0 += weight;
+                bin.1.push(idx);
+            } else {
+                bins.push((weight, vec![idx]));
+            }
+        }
+        for (_, members) in bins {
+            batch_groups.push(members);
+        }
+    }
+
+    let mut batches: Vec<VcBatch> = Vec::with_capacity(batch_groups.len());
+    let plans_ref = &plans;
+    let cache_ref = &decl_cache;
+    let slots: Vec<Mutex<Option<(String, bool)>>> =
+        (0..batch_groups.len()).map(|_| Mutex::new(None)).collect();
+    let slots_ref = &slots;
+    let groups_ref = &batch_groups;
+    let next_idx = AtomicUsize::new(0);
+    let next_ref = &next_idx;
+    let workers = batch_groups.len().min(max_batches).max(1);
+
+    let build_one = |bi: usize| {
+        let members = &groups_ref[bi];
+        if members.len() == 1 {
+            let i = members[0];
+            let s = emit_smt2_cached(&plans_ref[i].0, &plans_ref[i].1, cache_ref, opts);
+            if let Ok(mut g) = slots_ref[bi].lock() {
+                *g = Some((s, true));
+            }
+        } else {
+            let items: Vec<(&VcPlan, &PrunedDecls<'a>)> = members
+                .iter()
+                .map(|&i| (&plans_ref[i].0, &plans_ref[i].1))
+                .collect();
+            let s = emit_batched_smt2(&items, cache_ref, core_decl_count, opts);
+            if let Ok(mut g) = slots_ref[bi].lock() {
+                *g = Some((s, false));
+            }
+        }
+    };
+
+    if workers == 1 {
+        for bi in 0..batch_groups.len() {
+            build_one(bi);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(move || {
+                    loop {
+                        let bi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if bi >= groups_ref.len() {
+                            break;
+                        }
+                        build_one(bi);
+                    }
+                });
+            }
+        });
+    }
+
+    for (members, slot) in batch_groups.into_iter().zip(slots) {
+        if let Some((smt2, is_solo)) = slot.into_inner().ok().flatten() {
+            if is_solo && members.len() == 1 {
+                vcs[members[0]].smt2.clone_from(&smt2);
+            }
+            batches.push(VcBatch {
+                vc_indices: members,
+                smt2,
+            });
+        }
+    }
+
+    PreparedVerification {
+        vcs,
+        batches,
+        plans,
+        decl_cache,
+    }
+}
+
+fn lower_procs_plans<'a>(
+    boogie: &'a BoogieProgram,
+    trigger_index: &TriggerIndex<'a>,
+    procs: &[&BoogieProc],
+    split_every_assert: bool,
+) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
+    let lower_one = |proc_decl: &BoogieProc| {
+        let mut local = Vec::new();
+        let cfg = build_cfg(&proc_decl.body);
+        let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
+        let plans = generate_vc_plans(&dsa, split_every_assert);
+        for (idx, mut plan) in plans.into_iter().enumerate() {
+            plan.resource_limit = proc_decl.resource_limit;
+            plan.time_limit = proc_decl.time_limit;
+            let pruned = prune_decls_with_index(&boogie.decls, trigger_index, &plan);
+            let vc_name = if idx == 0 {
+                proc_decl.name.clone()
+            } else {
+                format!("{}#split{idx}", proc_decl.name)
+            };
+            let (assertions, flag_names): (Vec<_>, Vec<_>) =
+                plan.assertions.iter().cloned().unzip();
+            let vc = VerificationCondition {
+                name: vc_name,
+                verbose_name: proc_decl.verbose_name.clone(),
+                member_name: proc_decl.member_name.clone(),
+                kind: proc_decl.kind,
+                span: proc_decl.span,
+                time_limit: plan.time_limit,
+                smt2: String::new(),
+                assertions,
+                flag_names,
+            };
+            local.push((vc, plan, pruned));
+        }
+        local
+    };
+
+    if procs.len() <= 3 {
+        let mut out = Vec::new();
+        for proc_decl in procs {
+            out.append(&mut lower_one(proc_decl));
+        }
+        return out;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(6)
+        .min(procs.len())
+        .max(1);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)>>> =
+        (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
+    let next_ref = &next_idx;
+    let slots_ref = &slots;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&proc_decl) = procs.get(idx) else {
+                        break;
+                    };
+                    let local = lower_one(proc_decl);
+                    if let Ok(mut guard) = slots_ref[idx].lock() {
+                        *guard = local;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(procs.len());
+    for slot in slots {
+        if let Ok(mut vec) = slot.into_inner() {
+            out.append(&mut vec);
+        }
+    }
+    out
+}
+
 /// Generate SMT-LIB2 verification conditions from a [`BoogieProgram`].
 #[must_use]
 pub fn generate_vcs(
@@ -74,12 +401,77 @@ pub fn generate_vcs(
             .boogie_options
             .iter()
             .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
-    let mut out = Vec::new();
-    for proc_decl in &boogie.procs {
-        if !should_verify_proc(proc_decl, opts, sources) {
-            continue;
+    let procs: Vec<&BoogieProc> = boogie
+        .procs
+        .iter()
+        .filter(|p| should_verify_proc(p, opts, sources))
+        .collect();
+    if procs.is_empty() {
+        return Vec::new();
+    }
+    let trigger_index = TriggerIndex::build(&boogie.decls);
+    let decl_cache = DeclSmtCache::new(&boogie.decls);
+    if procs.len() <= 3 {
+        let mut out = Vec::new();
+        for proc_decl in procs {
+            lower_proc_to_vcs(
+                boogie,
+                &trigger_index,
+                &decl_cache,
+                proc_decl,
+                opts,
+                split_every_assert,
+                &mut out,
+            );
         }
-        lower_proc_to_vcs(boogie, proc_decl, opts, split_every_assert, &mut out);
+        return out;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(6)
+        .min(procs.len())
+        .max(1);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Vec<VerificationCondition>>> =
+        (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
+    let procs_ref = &procs;
+    let index_ref = &trigger_index;
+    let cache_ref = &decl_cache;
+    let next_ref = &next_idx;
+    let slots_ref = &slots;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&proc_decl) = procs_ref.get(idx) else {
+                        break;
+                    };
+                    let mut local_out = Vec::new();
+                    lower_proc_to_vcs(
+                        boogie,
+                        index_ref,
+                        cache_ref,
+                        proc_decl,
+                        opts,
+                        split_every_assert,
+                        &mut local_out,
+                    );
+                    if let Ok(mut guard) = slots_ref[idx].lock() {
+                        *guard = local_out;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(procs.len());
+    for slot in slots {
+        if let Ok(mut vec) = slot.into_inner() {
+            out.append(&mut vec);
+        }
     }
     out
 }
@@ -93,7 +485,17 @@ pub fn generate_isolated_vcs_for_proc(
 ) -> Vec<VerificationCondition> {
     let mut out = Vec::new();
     if let Some(proc_decl) = program.procs.iter().find(|p| p.name == proc_name) {
-        lower_proc_to_vcs(program, proc_decl, opts, true, &mut out);
+        let trigger_index = TriggerIndex::build(&program.decls);
+        let decl_cache = DeclSmtCache::new(&program.decls);
+        lower_proc_to_vcs(
+            program,
+            &trigger_index,
+            &decl_cache,
+            proc_decl,
+            opts,
+            true,
+            &mut out,
+        );
     }
     out
 }

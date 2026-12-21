@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
 use bayleaf_core::DafnyOptions;
@@ -25,25 +26,179 @@ const BASE_Z3_OPTIONS: &str = "\
 (set-option :smt.arith.solver 2)
 ";
 
-const CORE_SORTS: [&str; 11] = [
-    "DafnyBox",
-    "DafnyTy",
-    "DafnyLayer",
-    "DafnyChar",
-    "DafnySeq",
-    "DafnyMap",
-    "DafnyIMap",
-    "DafnyDt",
-    "DafnyHandle",
-    "DafnyRef",
-    "DafnyField",
-];
+const BASE_Z3_BATCH_OPTIONS: &str = "\
+(set-option :print-success false)
+(set-info :smt-lib-version 2.6)
+(set-option :auto_config false)
+(set-option :type_check true)
+(set-option :smt.qi.eager_threshold 44)
+(set-option :smt.delay_units true)
+(set-option :smt.case_split 3)
+(set-option :smt.mbqi false)
+(set-option :pp.bv_literals false)
+(set-option :smt.arith.solver 2)
+";
 
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -> String {
-    let mut out = String::with_capacity(8192);
-    out.push_str(BASE_Z3_OPTIONS);
+const CORE_SORTS_HEADER: &str = "\
+(declare-sort DafnyBox 0)
+(declare-sort DafnyTy 0)
+(declare-sort DafnyLayer 0)
+(declare-sort DafnyChar 0)
+(declare-sort DafnySeq 0)
+(declare-sort DafnyMap 0)
+(declare-sort DafnyIMap 0)
+(declare-sort DafnyDt 0)
+(declare-sort DafnyHandle 0)
+(declare-sort DafnyRef 0)
+(declare-sort DafnyField 0)
+";
+
+const fn is_core_sort_name(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"Box"
+            | b"Ty"
+            | b"LayerType"
+            | b"char"
+            | b"Seq"
+            | b"Map"
+            | b"IMap"
+            | b"DatatypeType"
+            | b"HandleType"
+            | b"ref"
+            | b"Field"
+            | b"DafnyBox"
+            | b"DafnyTy"
+            | b"DafnyLayer"
+            | b"DafnyChar"
+            | b"DafnySeq"
+            | b"DafnyMap"
+            | b"DafnyIMap"
+            | b"DafnyDt"
+            | b"DafnyHandle"
+            | b"DafnyRef"
+            | b"DafnyField"
+    )
+}
+
+/// Lazily caches rendered SMT-LIB2 lines per declaration in a [`BoogieProgram`](bayleaf_boogie::BoogieProgram).
+pub struct DeclSmtCache<'a> {
+    decls: &'a [BoogieDecl],
+    rendered: Vec<OnceLock<String>>,
+}
+
+impl<'a> DeclSmtCache<'a> {
+    #[must_use]
+    pub fn new(decls: &'a [BoogieDecl]) -> Self {
+        let mut rendered = Vec::with_capacity(decls.len());
+        rendered.resize_with(decls.len(), OnceLock::new);
+        Self { decls, rendered }
+    }
+
+    #[must_use]
+    pub fn get(&self, idx: usize) -> &str {
+        let Some(slot) = self.rendered.get(idx) else {
+            return "";
+        };
+        slot.get_or_init(|| render_single_decl(&self.decls[idx]))
+            .as_str()
+    }
+}
+
+fn render_single_decl(decl: &BoogieDecl) -> String {
+    let mut out = String::new();
+    match decl {
+        BoogieDecl::Sort(name) => {
+            if !is_core_sort_name(name) {
+                out.push_str("(declare-sort ");
+                write_smt_sym(&mut out, name);
+                out.push_str(" 0)\n");
+            }
+        }
+        BoogieDecl::Const { name, sort, .. } => {
+            out.push_str("(declare-const ");
+            write_smt_sym(&mut out, name);
+            out.push(' ');
+            write_smt_sort(&mut out, sort);
+            out.push_str(")\n");
+        }
+        BoogieDecl::Function {
+            name,
+            params,
+            ret,
+            body: None,
+            ..
+        } => {
+            if name == "Real#FromInt" {
+                out.push_str("(define-fun |Real#FromInt| ((x Int)) Real (to_real x))\n");
+            } else if name == "Real#Floor" {
+                out.push_str("(define-fun |Real#Floor| ((r Real)) Int (to_int r))\n");
+            } else {
+                out.push_str("(declare-fun ");
+                write_smt_sym(&mut out, name);
+                out.push_str(" (");
+                for (i, (_, s)) in params.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    write_smt_sort(&mut out, s);
+                }
+                out.push_str(") ");
+                write_smt_sort(&mut out, ret);
+                out.push_str(")\n");
+            }
+        }
+        BoogieDecl::Function {
+            name,
+            params,
+            ret,
+            body: Some(b),
+            ..
+        } => {
+            out.push_str("(define-fun ");
+            write_smt_sym(&mut out, name);
+            out.push_str(" (");
+            for (i, (n, s)) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('(');
+                write_smt_sym(&mut out, n);
+                out.push(' ');
+                write_smt_sort(&mut out, s);
+                out.push(')');
+            }
+            out.push_str(") ");
+            write_smt_sort(&mut out, ret);
+            out.push(' ');
+            write_smt_expr(&mut out, b);
+            out.push_str(")\n");
+        }
+        BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
+            out.push_str("(assert ");
+            write_smt_expr(&mut out, expr);
+            out.push_str(")\n");
+        }
+    }
+    out
+}
+
+fn write_header_options(out: &mut String, plan: &VcPlan, opts: &DafnyOptions) {
+    write_header_options_inner(out, plan, opts, plan_uses_int_to_bv(plan), false);
+}
+
+fn write_header_options_inner(
+    out: &mut String,
+    plan: &VcPlan,
+    opts: &DafnyOptions,
+    uses_int_to_bv: bool,
+    for_batch: bool,
+) {
+    out.push_str(if for_batch {
+        BASE_Z3_BATCH_OPTIONS
+    } else {
+        BASE_Z3_OPTIONS
+    });
     if opts.disable_nonlinear_arithmetic {
         out.push_str("(set-option :smt.arith.nl false)\n");
     }
@@ -105,145 +260,382 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
             let _ = writeln!(out, "(set-option :{sopt} true)");
         }
     }
-    if plan_uses_int_to_bv(plan) {
+    if uses_int_to_bv {
         out.push_str("(set-option :smt.arith.solver 2)\n");
     }
     out.push('\n');
+    out.push_str(CORE_SORTS_HEADER);
+}
 
-    // Emit core sorts + any reachable custom sorts.
-    let mut declared_sorts = HashSet::new();
-    for s in CORE_SORTS {
-        declared_sorts.insert(s.to_owned());
-        let _ = writeln!(out, "(declare-sort {s} 0)");
+fn write_plan_tail(out: &mut String, plan: &VcPlan) {
+    for (vname, vsort) in &plan.dsa_vars {
+        out.push_str("(declare-const ");
+        write_smt_sym(out, vname);
+        out.push(' ');
+        write_smt_sort(out, vsort);
+        out.push_str(")\n");
     }
-    for decl in &pruned.decls {
+    for (bname, _) in &plan.bool_defs {
+        out.push_str("(declare-const ");
+        write_smt_sym(out, bname);
+        out.push_str(" Bool)\n");
+    }
+    for (bname, bdef) in &plan.bool_defs {
+        out.push_str("(assert (= ");
+        write_smt_sym(out, bname);
+        out.push(' ');
+        write_smt_expr(out, bdef);
+        out.push_str("))\n");
+    }
+    out.push_str("(assert ");
+    write_smt_expr(out, &plan.goal_formula);
+    out.push_str(")\n(check-sat)\n");
+}
+
+#[must_use]
+pub fn emit_smt2_cached(
+    plan: &VcPlan,
+    pruned: &PrunedDecls<'_>,
+    cache: &DeclSmtCache<'_>,
+    opts: &DafnyOptions,
+) -> String {
+    let mut out = String::with_capacity(32_768);
+    write_header_options(&mut out, plan, opts);
+
+    let mut declared_sorts: HashSet<&str> = HashSet::new();
+    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
         if let BoogieDecl::Sort(name) = decl
-            && !matches!(
-                name.as_str(),
-                "Box"
-                    | "Ty"
-                    | "LayerType"
-                    | "char"
-                    | "Seq"
-                    | "Map"
-                    | "IMap"
-                    | "DatatypeType"
-                    | "HandleType"
-                    | "ref"
-                    | "Field"
-            )
-            && !declared_sorts.contains(name)
+            && !is_core_sort_name(name)
+            && declared_sorts.insert(name.as_str())
         {
-            declared_sorts.insert(name.clone());
-            let _ = writeln!(out, "(declare-sort {} 0)", smt_sym(name));
+            out.push_str(cache.get(idx));
         }
     }
 
-    // 1. Declare uninterpreted Consts
+    // 1. Declare uninterpreted Consts + distinct groups.
+    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
+        if let BoogieDecl::Const {
+            name, sort, unique, ..
+        } = decl
+        {
+            out.push_str(cache.get(idx));
+            if *unique {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                distinct_by_sort
+                    .entry(sname)
+                    .or_default()
+                    .push(smt_sym(name));
+            }
+        }
+    }
+    for syms in distinct_by_sort.values() {
+        if syms.len() >= 2 {
+            out.push_str("(assert (distinct ");
+            for (i, sym) in syms.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(sym);
+            }
+            out.push_str("))\n");
+        }
+    }
+
+    // 2. Declare uninterpreted Functions (before defined functions so order never breaks).
+    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
+        if matches!(decl, BoogieDecl::Function { body: None, .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+
+    // 3. Emit defined Functions (define-fun).
+    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
+        if matches!(decl, BoogieDecl::Function { body: Some(_), .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+
+    // 4. Emit Axioms.
+    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
+        if matches!(
+            decl,
+            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+        ) {
+            out.push_str(cache.get(idx));
+        }
+    }
+
+    // 5. Declare DSA variables, bool defs, and goal.
+    write_plan_tail(&mut out, plan);
+    out
+}
+
+/// Emit a single batched SMT-LIB2 query with selector booleans guarding non-shared user axioms.
+///
+/// Sound for `UNSAT`: if this query is `UNSAT`, every VC in `items` is guaranteed `UNSAT` under
+/// its own pruned axioms (a user axiom from member `j` never leaks into member `i`).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn emit_batched_smt2(
+    items: &[(&VcPlan, &PrunedDecls<'_>)],
+    cache: &DeclSmtCache<'_>,
+    core_decl_count: usize,
+    opts: &DafnyOptions,
+) -> String {
+    debug_assert!(!items.is_empty());
+    let mut out = String::with_capacity(65_536);
+    let any_int_to_bv = items.iter().any(|(p, _)| plan_uses_int_to_bv(p));
+    write_header_options_inner(&mut out, items[0].0, opts, any_int_to_bv, true);
+
+    let mut decl_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (k, (_, pruned)) in items.iter().enumerate() {
+        for &idx in &pruned.indices {
+            decl_members.entry(idx).or_default().push(k);
+        }
+    }
+    let union_indices: Vec<usize> = decl_members.keys().copied().collect();
+
+    if items.len() > 1 {
+        for k in 0..items.len() {
+            let _ = writeln!(out, "(declare-const bayleaf_batch_{k} Bool)");
+        }
+        out.push_str("(assert (or");
+        for k in 0..items.len() {
+            let _ = write!(out, " bayleaf_batch_{k}");
+        }
+        out.push_str("))\n");
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                let _ = writeln!(
+                    out,
+                    "(assert (not (and bayleaf_batch_{i} bayleaf_batch_{j})))"
+                );
+            }
+        }
+    }
+
+    let mut declared_sorts: HashSet<&str> = HashSet::new();
+    for &idx in &union_indices {
+        let decl = &cache.decls[idx];
+        if let BoogieDecl::Sort(name) = decl
+            && !is_core_sort_name(name)
+            && declared_sorts.insert(name.as_str())
+        {
+            out.push_str(cache.get(idx));
+        }
+    }
+
+    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &idx in &union_indices {
+        let decl = &cache.decls[idx];
+        if let BoogieDecl::Const {
+            name, sort, unique, ..
+        } = decl
+        {
+            out.push_str(cache.get(idx));
+            if *unique {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                distinct_by_sort
+                    .entry(sname)
+                    .or_default()
+                    .push(smt_sym(name));
+            }
+        }
+    }
+    for syms in distinct_by_sort.values() {
+        if syms.len() >= 2 {
+            out.push_str("(assert (distinct ");
+            for (i, sym) in syms.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(sym);
+            }
+            out.push_str("))\n");
+        }
+    }
+
+    for &idx in &union_indices {
+        if matches!(cache.decls[idx], BoogieDecl::Function { body: None, .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    for &idx in &union_indices {
+        if matches!(cache.decls[idx], BoogieDecl::Function { body: Some(_), .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    for &idx in &union_indices {
+        if matches!(
+            cache.decls[idx],
+            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+        ) {
+            let rendered = cache.get(idx);
+            let members = decl_members.get(&idx).map_or(&[][..], Vec::as_slice);
+            if items.len() == 1 || idx < core_decl_count || members.len() == items.len() {
+                out.push_str(rendered);
+            } else if let Some(inner) = rendered
+                .strip_prefix("(assert ")
+                .and_then(|s| s.strip_suffix(")\n"))
+            {
+                if members.len() == 1 {
+                    let _ = writeln!(out, "(assert (=> bayleaf_batch_{} {inner}))", members[0]);
+                } else {
+                    out.push_str("(assert (=> (or");
+                    for &k in members {
+                        let _ = write!(out, " bayleaf_batch_{k}");
+                    }
+                    let _ = writeln!(out, ") {inner}))");
+                }
+            } else {
+                out.push_str(rendered);
+            }
+        }
+    }
+
+    let mut prefixes = Vec::with_capacity(items.len());
+    let mut local_sets = Vec::with_capacity(items.len());
+    for (k, (plan, _)) in items.iter().enumerate() {
+        let prefix = format!("b{k}_");
+        let mut locals: HashSet<&str> =
+            HashSet::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
+        for (vname, _) in &plan.dsa_vars {
+            locals.insert(vname.as_str());
+        }
+        for (bname, _) in &plan.bool_defs {
+            locals.insert(bname.as_str());
+        }
+        for (vname, vsort) in &plan.dsa_vars {
+            out.push_str("(declare-const ");
+            write_smt_sym_prefixed(&mut out, &prefix, vname);
+            out.push(' ');
+            write_smt_sort(&mut out, vsort);
+            out.push_str(")\n");
+        }
+        for (bname, _) in &plan.bool_defs {
+            out.push_str("(declare-const ");
+            write_smt_sym_prefixed(&mut out, &prefix, bname);
+            out.push_str(" Bool)\n");
+        }
+        let mut shadowed = Vec::new();
+        for (bname, bdef) in &plan.bool_defs {
+            out.push_str("(assert (= ");
+            write_smt_sym_prefixed(&mut out, &prefix, bname);
+            out.push(' ');
+            write_smt_expr_prefixed(&mut out, bdef, &prefix, &locals, &mut shadowed);
+            out.push_str("))\n");
+        }
+        prefixes.push(prefix);
+        local_sets.push(locals);
+    }
+
+    let mut shadowed = Vec::new();
+    if items.len() == 1 {
+        out.push_str("(assert ");
+        write_smt_expr_prefixed(
+            &mut out,
+            &items[0].0.goal_formula,
+            &prefixes[0],
+            &local_sets[0],
+            &mut shadowed,
+        );
+        out.push_str(")\n(check-sat)\n");
+    } else {
+        for (k, (plan, _)) in items.iter().enumerate() {
+            let _ = write!(out, "(assert (=> bayleaf_batch_{k} ");
+            write_smt_expr_prefixed(
+                &mut out,
+                &plan.goal_formula,
+                &prefixes[k],
+                &local_sets[k],
+                &mut shadowed,
+            );
+            out.push_str("))\n");
+        }
+        out.push_str("(check-sat)\n");
+    }
+    out
+}
+
+#[must_use]
+pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -> String {
+    let mut out = String::with_capacity(16_384);
+    write_header_options(&mut out, plan, opts);
+
+    let mut declared_sorts: HashSet<&str> = HashSet::new();
+    for decl in &pruned.decls {
+        if let BoogieDecl::Sort(name) = decl
+            && !is_core_sort_name(name)
+            && declared_sorts.insert(name.as_str())
+        {
+            out.push_str(&render_single_decl(decl));
+        }
+    }
+
     let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for decl in &pruned.decls {
         if let BoogieDecl::Const {
             name, sort, unique, ..
         } = decl
         {
-            let sym = smt_sym(name);
-            let sname = smt_sort(sort);
-            let _ = writeln!(out, "(declare-const {sym} {sname})");
+            out.push_str(&render_single_decl(decl));
             if *unique {
-                distinct_by_sort.entry(sname).or_default().push(sym);
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                distinct_by_sort
+                    .entry(sname)
+                    .or_default()
+                    .push(smt_sym(name));
             }
         }
     }
     for syms in distinct_by_sort.values() {
         if syms.len() >= 2 {
-            let _ = writeln!(out, "(assert (distinct {}))", syms.join(" "));
-        }
-    }
-
-    // 2. Declare uninterpreted Functions (before defined functions so order never breaks).
-    for decl in &pruned.decls {
-        if let BoogieDecl::Function {
-            name,
-            params,
-            ret,
-            body: None,
-            ..
-        } = decl
-        {
-            if name == "Real#FromInt" {
-                out.push_str("(define-fun |Real#FromInt| ((x Int)) Real (to_real x))\n");
-                continue;
+            out.push_str("(assert (distinct ");
+            for (i, sym) in syms.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(sym);
             }
-            if name == "Real#Floor" {
-                out.push_str("(define-fun |Real#Floor| ((r Real)) Int (to_int r))\n");
-                continue;
-            }
-            let sym = smt_sym(name);
-            let param_s: Vec<String> = params.iter().map(|(_, s)| smt_sort(s)).collect();
-            let _ = writeln!(
-                out,
-                "(declare-fun {sym} ({}) {})",
-                param_s.join(" "),
-                smt_sort(ret)
-            );
+            out.push_str("))\n");
         }
     }
 
-    // 3. Emit defined Functions (define-fun).
     for decl in &pruned.decls {
-        if let BoogieDecl::Function {
-            name,
-            params,
-            ret,
-            body: Some(b),
-            ..
-        } = decl
-        {
-            let sym = smt_sym(name);
-            let param_s: Vec<String> = params
-                .iter()
-                .map(|(n, s)| format!("({} {})", smt_sym(n), smt_sort(s)))
-                .collect();
-            let _ = writeln!(
-                out,
-                "(define-fun {sym} ({}) {} {})",
-                param_s.join(" "),
-                smt_sort(ret),
-                smt_expr(b)
-            );
+        if matches!(decl, BoogieDecl::Function { body: None, .. }) {
+            out.push_str(&render_single_decl(decl));
         }
     }
-
-    // 4. Emit Axioms.
     for decl in &pruned.decls {
-        if let BoogieDecl::Axiom { expr, .. } = decl {
-            let _ = writeln!(out, "(assert {})", smt_expr(expr));
+        if matches!(decl, BoogieDecl::Function { body: Some(_), .. }) {
+            out.push_str(&render_single_decl(decl));
+        }
+    }
+    for decl in &pruned.decls {
+        if matches!(
+            decl,
+            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+        ) {
+            out.push_str(&render_single_decl(decl));
         }
     }
 
-    // 5. Declare DSA variables & VC reachability booleans.
-    for (vname, vsort) in &plan.dsa_vars {
-        let _ = writeln!(
-            out,
-            "(declare-const {} {})",
-            smt_sym(vname),
-            smt_sort(vsort)
-        );
-    }
-    for (bname, _) in &plan.bool_defs {
-        let _ = writeln!(out, "(declare-const {} Bool)", smt_sym(bname));
-    }
-    for (bname, bdef) in &plan.bool_defs {
-        let _ = writeln!(out, "(assert (= {} {}))", smt_sym(bname), smt_expr(bdef));
-    }
-
-    let _ = writeln!(out, "(assert {})", smt_expr(&plan.goal_formula));
-    out.push_str("(check-sat)\n");
+    write_plan_tail(&mut out, plan);
     out
 }
 
 #[must_use]
 pub fn smt_sym(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    write_smt_sym(&mut out, raw);
+    out
+}
+
+pub fn write_smt_sym(out: &mut String, raw: &str) {
     let bare_ok = !raw.is_empty()
         && !raw.bytes().next().is_some_and(|b| b.is_ascii_digit())
         && raw
@@ -251,20 +643,42 @@ pub fn smt_sym(raw: &str) -> String {
             .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'))
         && !is_smt2_reserved(raw);
     if bare_ok {
-        raw.to_owned()
+        out.push_str(raw);
     } else {
-        let mut clean = String::with_capacity(raw.len() + 4);
-        clean.push('|');
+        out.push('|');
         for ch in raw.chars() {
             match ch {
-                '$' => clean.push_str("$$"),
-                '|' => clean.push_str("$7c"),
-                '\\' => clean.push_str("$5c"),
-                _ => clean.push(ch),
+                '$' => out.push_str("$$"),
+                '|' => out.push_str("$7c"),
+                '\\' => out.push_str("$5c"),
+                _ => out.push(ch),
             }
         }
-        clean.push('|');
-        clean
+        out.push('|');
+    }
+}
+
+fn write_smt_sym_prefixed(out: &mut String, prefix: &str, raw: &str) {
+    let bare_ok = !prefix.is_empty()
+        && !prefix.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && prefix
+            .bytes()
+            .chain(raw.bytes())
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'));
+    if bare_ok {
+        out.push_str(prefix);
+        out.push_str(raw);
+    } else {
+        out.push('|');
+        for ch in prefix.chars().chain(raw.chars()) {
+            match ch {
+                '$' => out.push_str("$$"),
+                '|' => out.push_str("$7c"),
+                '\\' => out.push_str("$5c"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('|');
     }
 }
 
@@ -345,72 +759,97 @@ fn is_smt2_reserved(s: &str) -> bool {
     )
 }
 
-fn smt_sort(sort: &BoogieSort) -> String {
+fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
     match sort {
-        BoogieSort::Bool => "Bool".to_owned(),
-        BoogieSort::Int => "Int".to_owned(),
-        BoogieSort::Char => "DafnyChar".to_owned(),
-        BoogieSort::Real => "Real".to_owned(),
-        BoogieSort::BitVec(w) => format!("(_ BitVec {w})"),
-        BoogieSort::Box => "DafnyBox".to_owned(),
-        BoogieSort::LayerType => "DafnyLayer".to_owned(),
-        BoogieSort::Seq => "DafnySeq".to_owned(),
-        BoogieSort::Set => "(Array DafnyBox Bool)".to_owned(),
-        BoogieSort::MultiSet => "(Array DafnyBox Int)".to_owned(),
-        BoogieSort::Map => "DafnyMap".to_owned(),
-        BoogieSort::Datatype => "DafnyDt".to_owned(),
-        BoogieSort::Handle => "DafnyHandle".to_owned(),
-        BoogieSort::Ref => "DafnyRef".to_owned(),
-        BoogieSort::Field => "DafnyField".to_owned(),
-        BoogieSort::Heap => "(Array DafnyRef (Array DafnyField DafnyBox))".to_owned(),
+        BoogieSort::Bool => out.push_str("Bool"),
+        BoogieSort::Int => out.push_str("Int"),
+        BoogieSort::Char => out.push_str("DafnyChar"),
+        BoogieSort::Real => out.push_str("Real"),
+        BoogieSort::BitVec(w) => {
+            let _ = write!(out, "(_ BitVec {w})");
+        }
+        BoogieSort::Box => out.push_str("DafnyBox"),
+        BoogieSort::LayerType => out.push_str("DafnyLayer"),
+        BoogieSort::Seq => out.push_str("DafnySeq"),
+        BoogieSort::Set => out.push_str("(Array DafnyBox Bool)"),
+        BoogieSort::MultiSet => out.push_str("(Array DafnyBox Int)"),
+        BoogieSort::Map => out.push_str("DafnyMap"),
+        BoogieSort::Datatype => out.push_str("DafnyDt"),
+        BoogieSort::Handle => out.push_str("DafnyHandle"),
+        BoogieSort::Ref => out.push_str("DafnyRef"),
+        BoogieSort::Field => out.push_str("DafnyField"),
+        BoogieSort::Heap => out.push_str("(Array DafnyRef (Array DafnyField DafnyBox))"),
         BoogieSort::Named(s) => {
             if s == "(Array Box Box)" {
-                "(Array DafnyBox DafnyBox)".to_owned()
+                out.push_str("(Array DafnyBox DafnyBox)");
             } else if s.starts_with('(') {
-                s.clone()
+                out.push_str(s);
             } else {
-                smt_sym(s)
+                write_smt_sym(out, s);
             }
         }
     }
 }
 
 #[allow(clippy::too_many_lines)]
-fn smt_expr(expr: &BoogieExpr) -> String {
+fn write_smt_expr(out: &mut String, expr: &BoogieExpr) {
     match expr {
-        BoogieExpr::BoolLit(b) => b.to_string(),
-        BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => s.clone(),
-        BoogieExpr::BvLit(val, w) => format!("(_ bv{val} {w})"),
-        BoogieExpr::BvZeroExtend(k, inner) => format!("((_ zero_extend {k}) {})", smt_expr(inner)),
-        BoogieExpr::BvExtract(hi, lo, inner) => {
-            format!("((_ extract {hi} {lo}) {})", smt_expr(inner))
+        BoogieExpr::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
+        BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => out.push_str(s),
+        BoogieExpr::BvLit(val, w) => {
+            let _ = write!(out, "(_ bv{val} {w})");
         }
-        BoogieExpr::BvToInt(inner) => format!("(bv2nat {})", smt_expr(inner)),
-        BoogieExpr::IntToBv(w, inner) => format!("((_ int2bv {w}) {})", smt_expr(inner)),
-        BoogieExpr::Var(name) => smt_sym(name),
+        BoogieExpr::BvZeroExtend(k, inner) => {
+            let _ = write!(out, "((_ zero_extend {k}) ");
+            write_smt_expr(out, inner);
+            out.push(')');
+        }
+        BoogieExpr::BvExtract(hi, lo, inner) => {
+            let _ = write!(out, "((_ extract {hi} {lo}) ");
+            write_smt_expr(out, inner);
+            out.push(')');
+        }
+        BoogieExpr::BvToInt(inner) => {
+            out.push_str("(bv2nat ");
+            write_smt_expr(out, inner);
+            out.push(')');
+        }
+        BoogieExpr::IntToBv(w, inner) => {
+            let _ = write!(out, "((_ int2bv {w}) ");
+            write_smt_expr(out, inner);
+            out.push(')');
+        }
+        BoogieExpr::Var(name) => write_smt_sym(out, name),
         BoogieExpr::App(name, args) => {
             if args.is_empty() {
-                smt_sym(name)
+                write_smt_sym(out, name);
             } else {
-                let rendered: Vec<String> = args.iter().map(smt_expr).collect();
-                format!("({} {})", smt_sym(name), rendered.join(" "))
+                out.push('(');
+                write_smt_sym(out, name);
+                for a in args {
+                    out.push(' ');
+                    write_smt_expr(out, a);
+                }
+                out.push(')');
             }
         }
-        BoogieExpr::Unary(op, inner) => match op {
-            BUnOp::Not => format!("(not {})", smt_expr(inner)),
-            BUnOp::Neg => format!("(- {})", smt_expr(inner)),
-            BUnOp::BvNot => format!("(bvnot {})", smt_expr(inner)),
-            BUnOp::BvNeg => format!("(bvneg {})", smt_expr(inner)),
-        },
+        BoogieExpr::Unary(op, inner) => {
+            out.push_str(match op {
+                BUnOp::Not => "(not ",
+                BUnOp::Neg => "(- ",
+                BUnOp::BvNot => "(bvnot ",
+                BUnOp::BvNeg => "(bvneg ",
+            });
+            write_smt_expr(out, inner);
+            out.push(')');
+        }
         BoogieExpr::Binary(op, l, r) => {
             let sym = match op {
                 BBinOp::Equiv | BBinOp::Eq => "=",
                 BBinOp::Implies => "=>",
                 BBinOp::And => "and",
                 BBinOp::Or => "or",
-                BBinOp::Neq => {
-                    return format!("(distinct {} {})", smt_expr(l), smt_expr(r));
-                }
+                BBinOp::Neq => "distinct",
                 BBinOp::Lt => "<",
                 BBinOp::Le => "<=",
                 BBinOp::Gt => ">",
@@ -436,34 +875,63 @@ fn smt_expr(expr: &BoogieExpr) -> String {
                 BBinOp::BvUGt => "bvugt",
                 BBinOp::BvUGe => "bvuge",
             };
-            format!("({sym} {} {})", smt_expr(l), smt_expr(r))
+            out.push('(');
+            out.push_str(sym);
+            out.push(' ');
+            write_smt_expr(out, l);
+            out.push(' ');
+            write_smt_expr(out, r);
+            out.push(')');
         }
         BoogieExpr::Ite(c, t, e) => {
-            format!("(ite {} {} {})", smt_expr(c), smt_expr(t), smt_expr(e))
+            out.push_str("(ite ");
+            write_smt_expr(out, c);
+            out.push(' ');
+            write_smt_expr(out, t);
+            out.push(' ');
+            write_smt_expr(out, e);
+            out.push(')');
         }
-        BoogieExpr::Select(arr, idx) => format!("(select {} {})", smt_expr(arr), smt_expr(idx)),
+        BoogieExpr::Select(arr, idx) => {
+            out.push_str("(select ");
+            write_smt_expr(out, arr);
+            out.push(' ');
+            write_smt_expr(out, idx);
+            out.push(')');
+        }
         BoogieExpr::Store(arr, idx, val) => {
-            format!(
-                "(store {} {} {})",
-                smt_expr(arr),
-                smt_expr(idx),
-                smt_expr(val)
-            )
+            out.push_str("(store ");
+            write_smt_expr(out, arr);
+            out.push(' ');
+            write_smt_expr(out, idx);
+            out.push(' ');
+            write_smt_expr(out, val);
+            out.push(')');
         }
         BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
-            format!(
-                "((as const (Array {} {})) {})",
-                smt_sort(idx_sort),
-                smt_sort(val_sort),
-                smt_expr(val)
-            )
+            out.push_str("((as const (Array ");
+            write_smt_sort(out, idx_sort);
+            out.push(' ');
+            write_smt_sort(out, val_sort);
+            out.push_str(")) ");
+            write_smt_expr(out, val);
+            out.push(')');
         }
         BoogieExpr::Let(binds, body) => {
-            let bs: Vec<String> = binds
-                .iter()
-                .map(|(n, v)| format!("({} {})", smt_sym(n), smt_expr(v)))
-                .collect();
-            format!("(let ({}) {})", bs.join(" "), smt_expr(body))
+            out.push_str("(let (");
+            for (i, (n, v)) in binds.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('(');
+                write_smt_sym(out, n);
+                out.push(' ');
+                write_smt_expr(out, v);
+                out.push(')');
+            }
+            out.push_str(") ");
+            write_smt_expr(out, body);
+            out.push(')');
         }
         BoogieExpr::Quant {
             is_forall,
@@ -472,43 +940,53 @@ fn smt_expr(expr: &BoogieExpr) -> String {
             weight,
             body,
         } => {
-            let body_s = smt_expr(body);
             if vars.is_empty() {
-                return body_s;
+                write_smt_expr(out, body);
+                return;
             }
-            let q = if *is_forall { "forall" } else { "exists" };
-            let bs: Vec<String> = vars
-                .iter()
-                .map(|(n, s)| format!("({} {})", smt_sym(n), smt_sort(s)))
-                .collect();
-            let valid_triggers: Vec<Vec<String>> = triggers
+            out.push_str(if *is_forall { "(forall (" } else { "(exists (" });
+            for (i, (n, s)) in vars.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('(');
+                write_smt_sym(out, n);
+                out.push(' ');
+                write_smt_sort(out, s);
+                out.push(')');
+            }
+            out.push_str(") ");
+            let valid_triggers: Vec<&[BoogieExpr]> = triggers
                 .iter()
                 .filter_map(|tg| {
-                    let terms: Vec<String> = tg
-                        .iter()
-                        .filter(|t| is_valid_smt_pattern(t))
-                        .map(smt_expr)
-                        .collect();
-                    if terms.len() == tg.len() && !terms.is_empty() {
-                        Some(terms)
+                    if !tg.is_empty() && tg.iter().all(is_valid_smt_pattern) {
+                        Some(tg.as_slice())
                     } else {
                         None
                     }
                 })
                 .collect();
-            let mut inner = body_s;
             if !valid_triggers.is_empty() || weight.is_some() {
-                let mut ann = format!("(! {inner}");
+                out.push_str("(! ");
+                write_smt_expr(out, body);
                 if let Some(w) = weight {
-                    let _ = write!(ann, " :weight {w}");
+                    let _ = write!(out, " :weight {w}");
                 }
                 for tg in valid_triggers {
-                    let _ = write!(ann, " :pattern ({})", tg.join(" "));
+                    out.push_str(" :pattern (");
+                    for (i, t) in tg.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        write_smt_expr(out, t);
+                    }
+                    out.push(')');
                 }
-                ann.push(')');
-                inner = ann;
+                out.push(')');
+            } else {
+                write_smt_expr(out, body);
             }
-            format!("({q} ({}) {inner})", bs.join(" "))
+            out.push(')');
         }
     }
 }
@@ -603,5 +1081,340 @@ fn expr_uses_int_to_bv(expr: &BoogieExpr) -> bool {
         | BoogieExpr::RealLit(_)
         | BoogieExpr::BvLit(_, _)
         | BoogieExpr::Var(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_smt_expr_prefixed<'a>(
+    out: &mut String,
+    expr: &'a BoogieExpr,
+    prefix: &str,
+    locals: &HashSet<&str>,
+    shadowed: &mut Vec<&'a str>,
+) {
+    match expr {
+        BoogieExpr::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
+        BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => out.push_str(s),
+        BoogieExpr::BvLit(val, w) => {
+            let _ = write!(out, "(_ bv{val} {w})");
+        }
+        BoogieExpr::BvZeroExtend(k, inner) => {
+            let _ = write!(out, "((_ zero_extend {k}) ");
+            write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::BvExtract(hi, lo, inner) => {
+            let _ = write!(out, "((_ extract {hi} {lo}) ");
+            write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::BvToInt(inner) => {
+            out.push_str("(bv2nat ");
+            write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::IntToBv(w, inner) => {
+            let _ = write!(out, "((_ int2bv {w}) ");
+            write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::Var(name) => {
+            if locals.contains(name.as_str()) && !shadowed.contains(&name.as_str()) {
+                write_smt_sym_prefixed(out, prefix, name);
+            } else {
+                write_smt_sym(out, name);
+            }
+        }
+        BoogieExpr::App(name, args) => {
+            if args.is_empty() {
+                write_smt_sym(out, name);
+            } else {
+                out.push('(');
+                write_smt_sym(out, name);
+                for a in args {
+                    out.push(' ');
+                    write_smt_expr_prefixed(out, a, prefix, locals, shadowed);
+                }
+                out.push(')');
+            }
+        }
+        BoogieExpr::Unary(op, inner) => {
+            out.push_str(match op {
+                BUnOp::Not => "(not ",
+                BUnOp::Neg => "(- ",
+                BUnOp::BvNot => "(bvnot ",
+                BUnOp::BvNeg => "(bvneg ",
+            });
+            write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::Binary(op, l, r) => {
+            let sym = match op {
+                BBinOp::Equiv | BBinOp::Eq => "=",
+                BBinOp::Implies => "=>",
+                BBinOp::And => "and",
+                BBinOp::Or => "or",
+                BBinOp::Neq => "distinct",
+                BBinOp::Lt => "<",
+                BBinOp::Le => "<=",
+                BBinOp::Gt => ">",
+                BBinOp::Ge => ">=",
+                BBinOp::Add => "+",
+                BBinOp::Sub => "-",
+                BBinOp::Mul => "*",
+                BBinOp::Div => "div",
+                BBinOp::RealDiv => "/",
+                BBinOp::Mod => "mod",
+                BBinOp::BvAdd => "bvadd",
+                BBinOp::BvSub => "bvsub",
+                BBinOp::BvMul => "bvmul",
+                BBinOp::BvUDiv => "bvudiv",
+                BBinOp::BvURem => "bvurem",
+                BBinOp::BvAnd => "bvand",
+                BBinOp::BvOr => "bvor",
+                BBinOp::BvXor => "bvxor",
+                BBinOp::BvShl => "bvshl",
+                BBinOp::BvLShr => "bvlshr",
+                BBinOp::BvULt => "bvult",
+                BBinOp::BvULe => "bvule",
+                BBinOp::BvUGt => "bvugt",
+                BBinOp::BvUGe => "bvuge",
+            };
+            out.push('(');
+            out.push_str(sym);
+            out.push(' ');
+            write_smt_expr_prefixed(out, l, prefix, locals, shadowed);
+            out.push(' ');
+            write_smt_expr_prefixed(out, r, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::Ite(c, t, e) => {
+            out.push_str("(ite ");
+            write_smt_expr_prefixed(out, c, prefix, locals, shadowed);
+            out.push(' ');
+            write_smt_expr_prefixed(out, t, prefix, locals, shadowed);
+            out.push(' ');
+            write_smt_expr_prefixed(out, e, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::Select(arr, idx) => {
+            out.push_str("(select ");
+            write_smt_expr_prefixed(out, arr, prefix, locals, shadowed);
+            out.push(' ');
+            write_smt_expr_prefixed(out, idx, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::Store(arr, idx, val) => {
+            out.push_str("(store ");
+            write_smt_expr_prefixed(out, arr, prefix, locals, shadowed);
+            out.push(' ');
+            write_smt_expr_prefixed(out, idx, prefix, locals, shadowed);
+            out.push(' ');
+            write_smt_expr_prefixed(out, val, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
+            out.push_str("((as const (Array ");
+            write_smt_sort(out, idx_sort);
+            out.push(' ');
+            write_smt_sort(out, val_sort);
+            out.push_str(")) ");
+            write_smt_expr_prefixed(out, val, prefix, locals, shadowed);
+            out.push(')');
+        }
+        BoogieExpr::Let(binds, body) => {
+            out.push_str("(let (");
+            for (i, (n, v)) in binds.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('(');
+                write_smt_sym(out, n);
+                out.push(' ');
+                write_smt_expr_prefixed(out, v, prefix, locals, shadowed);
+                out.push(')');
+            }
+            out.push_str(") ");
+            let prev = shadowed.len();
+            for (n, _) in binds {
+                shadowed.push(n.as_str());
+            }
+            write_smt_expr_prefixed(out, body, prefix, locals, shadowed);
+            shadowed.truncate(prev);
+            out.push(')');
+        }
+        BoogieExpr::Quant {
+            is_forall,
+            vars,
+            triggers,
+            weight,
+            body,
+        } => {
+            if vars.is_empty() {
+                write_smt_expr_prefixed(out, body, prefix, locals, shadowed);
+                return;
+            }
+            out.push_str(if *is_forall { "(forall (" } else { "(exists (" });
+            for (i, (n, s)) in vars.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('(');
+                write_smt_sym(out, n);
+                out.push(' ');
+                write_smt_sort(out, s);
+                out.push(')');
+            }
+            out.push_str(") ");
+            let prev = shadowed.len();
+            for (n, _) in vars {
+                shadowed.push(n.as_str());
+            }
+            let valid_triggers: Vec<&[BoogieExpr]> = triggers
+                .iter()
+                .filter_map(|tg| {
+                    if !tg.is_empty() && tg.iter().all(is_valid_smt_pattern) {
+                        Some(tg.as_slice())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !valid_triggers.is_empty() || weight.is_some() {
+                out.push_str("(! ");
+                write_smt_expr_prefixed(out, body, prefix, locals, shadowed);
+                if let Some(w) = weight {
+                    let _ = write!(out, " :weight {w}");
+                }
+                for tg in valid_triggers {
+                    out.push_str(" :pattern (");
+                    for (i, t) in tg.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        write_smt_expr_prefixed(out, t, prefix, locals, shadowed);
+                    }
+                    out.push(')');
+                }
+                out.push(')');
+            } else {
+                write_smt_expr_prefixed(out, body, prefix, locals, shadowed);
+            }
+            shadowed.truncate(prev);
+            out.push(')');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_batched_smt2_prefixes_locals_and_preserves_globals_and_binders() {
+        let decls = vec![BoogieDecl::Const {
+            name: "g_const".to_owned(),
+            sort: BoogieSort::Int,
+            unique: false,
+            uses: vec!["g_const".to_owned()],
+        }];
+        let cache = DeclSmtCache::new(&decls);
+        let plan0 = VcPlan {
+            dsa_vars: vec![("x__0".to_owned(), BoogieSort::Int)],
+            bool_defs: vec![(
+                "bayleaf_fail_0".to_owned(),
+                BoogieExpr::bin(
+                    BBinOp::Eq,
+                    BoogieExpr::var("x__0"),
+                    BoogieExpr::var("g_const"),
+                ),
+            )],
+            assertions: Vec::new(),
+            goal_formula: BoogieExpr::forall(
+                vec![("x__0".to_owned(), BoogieSort::Int)],
+                Vec::new(),
+                None,
+                BoogieExpr::bin(BBinOp::Eq, BoogieExpr::var("x__0"), BoogieExpr::var("x__0")),
+            ),
+            resource_limit: None,
+            time_limit: None,
+        };
+        let plan1 = VcPlan {
+            dsa_vars: vec![("x__0".to_owned(), BoogieSort::Int)],
+            bool_defs: vec![(
+                "bayleaf_fail_0".to_owned(),
+                BoogieExpr::bin(BBinOp::Lt, BoogieExpr::var("x__0"), BoogieExpr::int(0)),
+            )],
+            assertions: Vec::new(),
+            goal_formula: BoogieExpr::var("bayleaf_fail_0"),
+            resource_limit: None,
+            time_limit: None,
+        };
+        let pruned0 = PrunedDecls {
+            decls: vec![&decls[0]],
+            indices: vec![0],
+        };
+        let pruned1 = PrunedDecls {
+            decls: vec![&decls[0]],
+            indices: vec![0],
+        };
+        let opts = DafnyOptions::default();
+        let out = emit_batched_smt2(&[(&plan0, &pruned0), (&plan1, &pruned1)], &cache, 0, &opts);
+        assert!(out.contains("(declare-const bayleaf_batch_0 Bool)"));
+        assert!(out.contains("(declare-const bayleaf_batch_1 Bool)"));
+        assert!(out.contains("(assert (or bayleaf_batch_0 bayleaf_batch_1))"));
+        assert!(out.contains("(assert (not (and bayleaf_batch_0 bayleaf_batch_1)))"));
+        assert!(out.contains("(declare-const b0_x__0 Int)"));
+        assert!(out.contains("(declare-const b1_x__0 Int)"));
+        assert!(out.contains("(declare-const b0_bayleaf_fail_0 Bool)"));
+        assert!(out.contains("(declare-const b1_bayleaf_fail_0 Bool)"));
+        assert!(out.contains("(assert (= b0_bayleaf_fail_0 (= b0_x__0 g_const)))"));
+        assert!(out.contains("(forall ((x__0 Int)) (= x__0 x__0))"));
+        assert!(out.contains("(assert (=> bayleaf_batch_1 b1_bayleaf_fail_0))"));
+        assert_eq!(out.matches("(declare-const g_const Int)").count(), 1);
+    }
+
+    #[test]
+    fn emit_batched_smt2_guards_non_shared_user_axioms() {
+        let decls = vec![
+            BoogieDecl::Axiom {
+                expr: BoogieExpr::BoolLit(true),
+                uses: vec!["core_tag".to_owned()],
+            },
+            BoogieDecl::Axiom {
+                expr: BoogieExpr::BoolLit(false),
+                uses: vec!["bad_ensures".to_owned()],
+            },
+        ];
+        let cache = DeclSmtCache::new(&decls);
+        let plan0 = VcPlan {
+            dsa_vars: Vec::new(),
+            bool_defs: Vec::new(),
+            assertions: Vec::new(),
+            goal_formula: BoogieExpr::BoolLit(true),
+            resource_limit: None,
+            time_limit: None,
+        };
+        let plan1 = VcPlan {
+            dsa_vars: Vec::new(),
+            bool_defs: Vec::new(),
+            assertions: Vec::new(),
+            goal_formula: BoogieExpr::BoolLit(true),
+            resource_limit: None,
+            time_limit: None,
+        };
+        let pruned0 = PrunedDecls {
+            decls: vec![&decls[0]],
+            indices: vec![0],
+        };
+        let pruned1 = PrunedDecls {
+            decls: vec![&decls[0], &decls[1]],
+            indices: vec![0, 1],
+        };
+        let opts = DafnyOptions::default();
+        let out = emit_batched_smt2(&[(&plan0, &pruned0), (&plan1, &pruned1)], &cache, 1, &opts);
+        assert!(out.contains("(assert true)\n"));
+        assert!(out.contains("(assert (=> bayleaf_batch_1 false))\n"));
+        assert!(!out.contains("(assert false)\n"));
     }
 }
