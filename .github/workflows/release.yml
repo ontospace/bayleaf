@@ -19,7 +19,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
         shell: bash
         run: |
@@ -36,6 +36,6 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/bayleaf" dist/bayleaf
           tar -czf "dist/bayleaf-${{ matrix.target }}.tar.gz" -C dist bayleaf
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: dist/*.tar.gz

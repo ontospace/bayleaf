@@ -14,7 +14,7 @@ jobs:
     name: Dafny 4.11.0 Parity
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
         shell: bash
         run: |
@@ -22,7 +22,7 @@ jobs:
           # Installs the toolchain pinned in rust-toolchain.toml.
           rustup toolchain install
           rustup show active-toolchain
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 8.0.x
       - name: Read pinned Dafny version
@@ -35,7 +35,7 @@ jobs:
         with:
           dafny-version: ${{ steps.dafny-ver.outputs.version }}
       - name: Cache upstream Dafny tests
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .dafny-tests
           key: dafny-tests-${{ hashFiles('.dafny-version') }}
