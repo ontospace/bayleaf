@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-12-21
+
+- Cold verification is `2.17x` faster than `v0.2.0` (`28.9x` faster than Dafny `4.11.0`, `0.478 s` vs `13.796 s`; `74.6x` warm at `0.185 s`; `35.6x` resolve at `0.158 s`; `16.0x` CLI cold start at `7.3 ms`).
+- Added gated datatype/container rank axioms, interned ground sequence displays (`$SeqLit#N`), model-free disjunctive VC batching with selector guards, fast-capped incremental/non-incremental solver scheduling, and CLI exit skipping AST/Boogie drop teardown.
+- Fixed datatype constructor/destructor name collisions, exact self-result calls in function `ensures` falsely marking functions recursive, opaque `reveal_` constants pulling uncalled axioms into `CheckWellformed`, stale char-index cast types, and `arith.solver=6` fallback for incomplete real arithmetic.
+- Verified `100.0%` parity against upstream Dafny `4.11.0` LitTests (`1769/1769` parse/resolve, `721/721` verify with `0` errors, `45/45` compile/execute on all 6 targets `rs`/`js`/`py`/`go`/`cs`/`java`, `12/12` mutation checks with `0` false accepts, `5/5` CLI smoke checks), plus `575/575` real-world LemmaScript proofs with zero external Z3 or .NET dependencies.
+- Added LemmaScript `PATH` override documentation (global symlink, per-command shim, and GitHub Actions workflow) to `README.md`.
+
 ## [0.1.0] - 2026-12-18
 
 - Pure-Rust (`#![forbid(unsafe_code)]`, zero third-party workspace dependencies) drop-in replacement for Dafny `4.11.0`, published as 11 crates on crates.io (`bayleaf-core` through `bayleaf-cli`) and as prebuilt `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` release binaries.
