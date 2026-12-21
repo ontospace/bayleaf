@@ -9,7 +9,9 @@ repos:
     hooks:
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
+        exclude: '^crates/[^/]+/assets/'  # vendored upstream Dafny files
       - id: end-of-file-fixer
+        exclude: '^crates/[^/]+/assets/'  # vendored upstream Dafny files
       - id: check-yaml
       - id: check-toml
       - id: check-json
@@ -22,6 +24,7 @@ repos:
       - id: destroyed-symlinks
       - id: mixed-line-ending
         args: [--fix=lf]
+        exclude: '^crates/[^/]+/assets/'  # vendored upstream Dafny files
       - id: detect-private-key
       - id: check-added-large-files
         args: ['--maxkb=1024']
