@@ -17,6 +17,8 @@ pub use diagnostic::{
 pub use exit::ExitValue;
 pub use hash::{hash_bytes, hash_hex};
 pub use log_format::{
-    LogMemberOutcome, LogMemberResult, write_csv_log, write_text_log, write_trx_log,
+    LogAssertionDetail, LogBinding, LogCounterexample, LogMemberOutcome, LogMemberResult, LogSpan,
+    format_json_log, json_string, parse_counterexample_bindings, write_csv_log, write_json_log,
+    write_text_log, write_trx_log,
 };
 pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};

@@ -11,6 +11,7 @@ members = [
   "crates/bayleaf-lsp",
   "crates/bayleaf-driver",
   "crates/bayleaf-cli",
+  "crates/bayleaf-wasm",
   "tools/compat-harness",
 ]
 exclude = ["fuzz"]

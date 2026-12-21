@@ -200,6 +200,9 @@ fn report_and_finish(
             duration_micros: entry.max_micros,
             resource_count: entry.max_rlimit,
             assertions: entry.assertions.clone(),
+            span: None,
+            assertion_details: Vec::new(),
+            counterexample: None,
         });
     }
 

@@ -50,6 +50,7 @@ pub enum LogFormatKind {
     Text,
     Csv,
     Trx,
+    Json,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -869,6 +870,7 @@ fn parse_log_format(val: &str) -> Result<LogFormatSpec, CliError> {
         "text" => LogFormatKind::Text,
         "csv" => LogFormatKind::Csv,
         "trx" => LogFormatKind::Trx,
+        "json" => LogFormatKind::Json,
         _ => {
             return Err(CliError {
                 exit: ExitValue::DafnyError,

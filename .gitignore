@@ -30,3 +30,7 @@ __pycache__/
 *.profraw
 *.profdata
 coverage/*.json
+
+# Generated npm build artifacts
+npm/bayleaf/wasm/pkg/
+npm/*/bin/

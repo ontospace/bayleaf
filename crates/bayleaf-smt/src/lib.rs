@@ -1,9 +1,11 @@
 pub mod cache;
 pub mod inproc;
 pub mod pool;
+pub mod solver;
 pub mod z3;
 
 pub use pool::{BatchSolveResult, SolveReport, solve_vc_batches, solve_vcs_detailed};
+pub use solver::SmtSolver;
 pub use z3::Z3Status;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

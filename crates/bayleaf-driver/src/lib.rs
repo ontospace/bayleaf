@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bayleaf_boogie::{BoogieProgram, format_boogie_program, translate_to_boogie};
 use bayleaf_core::{
-    Command, DafnyOptions, Diagnostic, ExitValue, LogMemberOutcome, LogMemberResult, SourceMap,
-    format_resolve_success_summary, format_verify_summary, format_verify_summary_full,
-    parse_cli_args,
+    Command, DafnyOptions, Diagnostic, ExitValue, LogAssertionDetail, LogCounterexample,
+    LogMemberOutcome, LogMemberResult, LogSpan, SourceMap, Span, format_resolve_success_summary,
+    format_verify_summary, format_verify_summary_full, parse_cli_args,
 };
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
@@ -369,6 +369,55 @@ pub(crate) fn verify_rewritten_program(
             }
         };
 
+        let failed_indices: HashSet<usize> = if res.status == Z3Status::Sat {
+            if res.failing_assertions.is_empty() {
+                (0..vc.assertions.len().min(1)).collect()
+            } else {
+                res.failing_assertions.iter().copied().collect()
+            }
+        } else {
+            HashSet::new()
+        };
+        let to_log_span = |sp: Span| -> Option<LogSpan> {
+            sources.get(sp.file).map(|f| {
+                let lc = f.line_col(sp.start);
+                LogSpan {
+                    file: f.display_path(opts.use_basename_for_filename),
+                    line: lc.line as usize,
+                    column: lc.col_one_based as usize,
+                }
+            })
+        };
+        let assertion_details: Vec<LogAssertionDetail> = vc
+            .assertions
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| {
+                let sp = to_log_span(a.span).unwrap_or_else(|| LogSpan {
+                    file: "<unknown>".to_owned(),
+                    line: 1,
+                    column: 1,
+                });
+                LogAssertionDetail {
+                    file: sp.file,
+                    line: sp.line,
+                    column: sp.column,
+                    message: a.message.clone(),
+                    failed: failed_indices.contains(&idx),
+                    related: a.related.and_then(to_log_span),
+                    related_message: a.related_message.clone(),
+                }
+            })
+            .collect();
+        let member_span = to_log_span(vc.span);
+        let member_ce = if res.status == Z3Status::Sat {
+            res.counterexample
+                .clone()
+                .map(LogCounterexample::from_raw)
+        } else {
+            None
+        };
+
         log_members.push(LogMemberResult {
             name: vc.member_name.clone(),
             kind: vc.kind.to_owned(),
@@ -376,6 +425,9 @@ pub(crate) fn verify_rewritten_program(
             duration_micros: res.duration_micros,
             resource_count: res.resource_count,
             assertions: assertions_desc,
+            span: member_span,
+            assertion_details,
+            counterexample: member_ce,
         });
     }
 
