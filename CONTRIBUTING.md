@@ -4,9 +4,9 @@ Maintainer architecture and parity rules live in [AGENTS.md](AGENTS.md).
 
 ## Prerequisites
 
-- Rust toolchain pinned in [`.tool-versions`](.tool-versions)
+- [mise](https://mise.jdx.dev): `mise install` sets up the pinned Rust, `just`, Dafny and Z3 from [`mise.toml`](mise.toml)
 - `just`
-- Optional for differential oracle tests: Dafny `4.11.0` and Z3
+- Differential oracle tests use Dafny `4.11.0` and Z3 `4.12.1` (both in `mise.toml`)
 
 ## Build and test commands
 

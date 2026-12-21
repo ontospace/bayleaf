@@ -1,0 +1,11 @@
+min_version = "2026.9.2"
+
+[tools]
+# CI reads the rust version from this line (.github/workflows/*.yml).
+rust = { version = "1.100.1", mr_boxington = true }
+mr-boxington = "2.5.1"
+just = "1.59.0"
+# Differential oracle for compat-harness. CI installs Dafny from .dafny-version.
+"github:dafny-lang/dafny" = "4.11.0"
+# The Z3 that Dafny 4.11.0 is tested with. bayleaf itself bundles Z3 via z3-src.
+"github:Z3Prover/z3" = "z3-4.12.1"
