@@ -6,7 +6,9 @@ pub mod wp;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 
 pub use bayleaf_boogie::AssertMeta;
 use bayleaf_boogie::{BoogieDecl, BoogieProc, BoogieProgram};
@@ -196,9 +198,12 @@ pub fn prepare_vcs_batched<'a>(
             || wf_targets[j].is_some_and(|f| referenced_fns[i].contains(f))
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
     let max_batches = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 8);
+    #[cfg(target_arch = "wasm32")]
+    let max_batches = 1_usize;
     let max_per_batch = 6_usize;
     let mut batch_groups: Vec<Vec<usize>> = Vec::new();
     for mut idxs in groups.into_values() {
@@ -266,24 +271,34 @@ pub fn prepare_vcs_batched<'a>(
         }
     };
 
-    if workers == 1 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if workers == 1 {
+            for bi in 0..batch_groups.len() {
+                build_one(bi);
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(move || {
+                        loop {
+                            let bi = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if bi >= groups_ref.len() {
+                                break;
+                            }
+                            build_one(bi);
+                        }
+                    });
+                }
+            });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (workers, next_ref, groups_ref);
         for bi in 0..batch_groups.len() {
             build_one(bi);
         }
-    } else {
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(move || {
-                    loop {
-                        let bi = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if bi >= groups_ref.len() {
-                            break;
-                        }
-                        build_one(bi);
-                    }
-                });
-            }
-        });
     }
 
     for (members, slot) in batch_groups.into_iter().zip(slots) {
@@ -352,41 +367,52 @@ fn lower_procs_plans<'a>(
         return out;
     }
 
-    let workers = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .min(6)
-        .min(procs.len())
-        .max(1);
-    let next_idx = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)>>> =
-        (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
-    let next_ref = &next_idx;
-    let slots_ref = &slots;
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(move || {
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(&proc_decl) = procs.get(idx) else {
-                        break;
-                    };
-                    let local = lower_one(proc_decl);
-                    if let Ok(mut guard) = slots_ref[idx].lock() {
-                        *guard = local;
-                    }
-                }
-            });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut out = Vec::new();
+        for proc_decl in procs {
+            out.append(&mut lower_one(proc_decl));
         }
-    });
-
-    let mut out = Vec::with_capacity(procs.len());
-    for slot in slots {
-        if let Ok(mut vec) = slot.into_inner() {
-            out.append(&mut vec);
-        }
+        return out;
     }
-    out
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(6)
+            .min(procs.len())
+            .max(1);
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)>>> =
+            (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
+        let next_ref = &next_idx;
+        let slots_ref = &slots;
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&proc_decl) = procs.get(idx) else {
+                            break;
+                        };
+                        let local = lower_one(proc_decl);
+                        if let Ok(mut guard) = slots_ref[idx].lock() {
+                            *guard = local;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut out = Vec::with_capacity(procs.len());
+        for slot in slots {
+            if let Ok(mut vec) = slot.into_inner() {
+                out.append(&mut vec);
+            }
+        }
+        out
+    }
 }
 
 /// Generate SMT-LIB2 verification conditions from a [`BoogieProgram`].
@@ -427,53 +453,72 @@ pub fn generate_vcs(
         return out;
     }
 
-    let workers = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .min(6)
-        .min(procs.len())
-        .max(1);
-    let next_idx = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Vec<VerificationCondition>>> =
-        (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
-    let procs_ref = &procs;
-    let index_ref = &trigger_index;
-    let cache_ref = &decl_cache;
-    let next_ref = &next_idx;
-    let slots_ref = &slots;
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(move || {
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(&proc_decl) = procs_ref.get(idx) else {
-                        break;
-                    };
-                    let mut local_out = Vec::new();
-                    lower_proc_to_vcs(
-                        boogie,
-                        index_ref,
-                        cache_ref,
-                        proc_decl,
-                        opts,
-                        split_every_assert,
-                        &mut local_out,
-                    );
-                    if let Ok(mut guard) = slots_ref[idx].lock() {
-                        *guard = local_out;
-                    }
-                }
-            });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut out = Vec::new();
+        for proc_decl in procs {
+            lower_proc_to_vcs(
+                boogie,
+                &trigger_index,
+                &decl_cache,
+                proc_decl,
+                opts,
+                split_every_assert,
+                &mut out,
+            );
         }
-    });
-
-    let mut out = Vec::with_capacity(procs.len());
-    for slot in slots {
-        if let Ok(mut vec) = slot.into_inner() {
-            out.append(&mut vec);
-        }
+        return out;
     }
-    out
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(6)
+            .min(procs.len())
+            .max(1);
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Vec<VerificationCondition>>> =
+            (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
+        let procs_ref = &procs;
+        let index_ref = &trigger_index;
+        let cache_ref = &decl_cache;
+        let next_ref = &next_idx;
+        let slots_ref = &slots;
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&proc_decl) = procs_ref.get(idx) else {
+                            break;
+                        };
+                        let mut local_out = Vec::new();
+                        lower_proc_to_vcs(
+                            boogie,
+                            index_ref,
+                            cache_ref,
+                            proc_decl,
+                            opts,
+                            split_every_assert,
+                            &mut local_out,
+                        );
+                        if let Ok(mut guard) = slots_ref[idx].lock() {
+                            *guard = local_out;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut out = Vec::with_capacity(procs.len());
+        for slot in slots {
+            if let Ok(mut vec) = slot.into_inner() {
+                out.append(&mut vec);
+            }
+        }
+        out
+    }
 }
 
 /// Generate isolated per-assertion SMT-LIB2 verification conditions for a single Boogie procedure.

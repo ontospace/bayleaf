@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use bayleaf_core::{
     DafnyOptions, ExitValue, LogFormatKind, LogMemberResult, SourceFile, SourceMap, Span,
-    format_parse_error_summary, format_resolve_error_summary, write_csv_log, write_text_log,
-    write_trx_log,
+    format_json_log, format_parse_error_summary, format_resolve_error_summary, write_csv_log,
+    write_json_log, write_text_log, write_trx_log,
 };
 use bayleaf_resolve::types::Ty;
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
@@ -115,7 +115,17 @@ pub fn write_log_formats(
             LogFormatKind::Text => "txt",
             LogFormatKind::Csv => "csv",
             LogFormatKind::Trx => "trx",
+            LogFormatKind::Json => "json",
         };
+        if spec.kind == LogFormatKind::Json
+            && spec.log_file_name.as_deref() == Some(Path::new("-"))
+        {
+            if let Err(err) = stdout.write_all(format_json_log(members).as_bytes()) {
+                let _ = writeln!(stdout, "Error writing JSON log to stdout: {err}");
+                return Err(ExitValue::PreprocessingError);
+            }
+            continue;
+        }
         let path = spec
             .log_file_name
             .clone()
@@ -124,6 +134,7 @@ pub fn write_log_formats(
             LogFormatKind::Text => write_text_log(&path, members),
             LogFormatKind::Csv => write_csv_log(&path, members),
             LogFormatKind::Trx => write_trx_log(&path, members),
+            LogFormatKind::Json => write_json_log(&path, members),
         };
         if let Err(err) = res {
             let _ = writeln!(stdout, "Error writing log file '{}': {err}", path.display());

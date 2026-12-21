@@ -15,18 +15,22 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v5
       - name: Install Rust toolchain
         shell: bash
         run: |
           set -euo pipefail
-          # Installs the toolchain pinned in rust-toolchain.toml.
-          rustup toolchain install
-          rustup show active-toolchain
+          rust_version="$(awk '/^channel / { gsub(/"/, "", $3); print $3 }' rust-toolchain.toml)"
+          rustup toolchain install "$rust_version" --profile minimal --target "${{ matrix.target }}"
+          rustup default "$rust_version"
       - name: Build release binary
         run: cargo build --release --bin bayleaf --target ${{ matrix.target }}
       - name: Package artifact
@@ -36,6 +40,58 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/bayleaf" dist/bayleaf
           tar -czf "dist/bayleaf-${{ matrix.target }}.tar.gz" -C dist bayleaf
-      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+      - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.tar.gz
+
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust wasm32 toolchain and tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_version="$(awk '/^channel / { gsub(/"/, "", $3); print $3 }' rust-toolchain.toml)"
+          rustup toolchain install "$rust_version" --profile minimal --target wasm32-unknown-unknown
+          rustup default "$rust_version"
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Build and optimize bayleaf-wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-unknown-unknown -p bayleaf-wasm
+          wasm-bindgen --target bundler --out-dir npm/bayleaf/wasm/pkg target/wasm32-unknown-unknown/release/bayleaf_wasm.wasm
+          wasm-opt -Oz npm/bayleaf/wasm/pkg/bayleaf_wasm_bg.wasm -o npm/bayleaf/wasm/pkg/bayleaf_wasm_bg.wasm
+          gzip_bytes="$(gzip -c npm/bayleaf/wasm/pkg/bayleaf_wasm_bg.wasm | wc -c)"
+          echo "bayleaf_wasm_bg.wasm gzipped bytes: ${gzip_bytes}"
+          test "${gzip_bytes}" -lt 10485760
+      - uses: actions/upload-artifact@v5
+        with:
+          name: bayleaf-wasm-pkg
+          path: npm/bayleaf/wasm/pkg
+
+  npm-publish:
+    needs: [build-wasm]
+    if: ${{ env.NPM_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v5
+        with:
+          name: bayleaf-wasm-pkg
+          path: npm/bayleaf/wasm/pkg
+      - name: Publish @ontoapp/bayleaf WASM-first package
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm publish npm/bayleaf --access public

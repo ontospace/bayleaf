@@ -1,0 +1,285 @@
+//! Single-threaded, in-memory WebAssembly entry point for `bayleaf`.
+//!
+//! Designed for Cloudflare Workers (`workerd`) and browser environments with
+//! zero filesystem, OS thread, or subprocess access.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use bayleaf_boogie::translate_to_boogie;
+use bayleaf_core::{
+    DafnyOptions, Diagnostic, LogAssertionDetail, LogCounterexample, LogMemberOutcome,
+    LogMemberResult, LogSpan, SourceMap, Span, format_json_log, json_string,
+};
+use bayleaf_resolve::resolve_units;
+use bayleaf_rewrite::rewrite_program;
+use bayleaf_syntax::{LoadedUnit, lex, parse};
+use bayleaf_vc::{VerificationCondition, generate_vcs};
+use wasm_bindgen::prelude::*;
+
+/// Return the Bayleaf crate version.
+#[wasm_bindgen]
+#[must_use]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+fn default_opts(timeout_secs: u32) -> DafnyOptions {
+    DafnyOptions {
+        no_cache: true,
+        verification_time_limit: if timeout_secs > 0 {
+            Some(u64::from(timeout_secs))
+        } else {
+            None
+        },
+        ..DafnyOptions::default()
+    }
+}
+
+fn span_to_json(sources: &SourceMap, span: Span) -> String {
+    sources.get(span.file).map_or_else(
+        || "null".to_owned(),
+        |f| {
+            let lc = f.line_col(span.start);
+            format!(
+                "{{\"file\":{},\"line\":{},\"column\":{}}}",
+                json_string(&f.display_path(false)),
+                lc.line,
+                lc.col_one_based
+            )
+        },
+    )
+}
+
+fn diagnostics_to_json(sources: &SourceMap, diags: &[Diagnostic]) -> String {
+    let mut out = String::from("[");
+    for (i, d) in diags.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let sp = span_to_json(sources, d.span);
+        let _ = write!(
+            out,
+            "{{\"message\":{},\"span\":{sp}}}",
+            json_string(&d.message)
+        );
+    }
+    out.push(']');
+    out
+}
+
+fn parse_and_resolve(
+    source: &str,
+    filename: &str,
+    opts: &DafnyOptions,
+) -> Result<(SourceMap, bayleaf_resolve::ResolvedProgram), String> {
+    let mut sources = SourceMap::new();
+    let file_id = sources.add_file(filename, true, source.to_owned());
+    let (tokens, lex_diags) = lex(file_id, source, opts.unicode_char);
+    let (program, parse_diags) = parse(&tokens, opts);
+    let mut diags = lex_diags;
+    diags.extend(parse_diags);
+    if !diags.is_empty() {
+        return Err(format!(
+            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]}}",
+            diagnostics_to_json(&sources, &diags)
+        ));
+    }
+    let unit = LoadedUnit {
+        file_id,
+        path: PathBuf::from(filename),
+        is_root: true,
+        is_library: false,
+        program,
+    };
+    match resolve_units(&[unit], opts) {
+        Ok(resolved) => Ok((sources, resolved)),
+        Err(res_diags) => Err(format!(
+            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]}}",
+            diagnostics_to_json(&sources, &res_diags)
+        )),
+    }
+}
+
+/// Parse and resolve an in-memory Dafny source string.
+///
+/// Returns JSON: `{"ok":bool,"diagnostics":[{"message":string,"span":object|null}]}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn resolve_dafny(source: &str, filename: &str) -> String {
+    let opts = default_opts(0);
+    match parse_and_resolve(source, filename, &opts) {
+        Ok(_) => "{\"ok\":true,\"diagnostics\":[]}".to_owned(),
+        Err(err_json) => err_json,
+    }
+}
+
+fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
+    let mut out = String::from("[");
+    for (i, vc) in vcs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let sp = span_to_json(sources, vc.span);
+        let _ = write!(
+            out,
+            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"smt2\":{},\"flag_names\":[",
+            json_string(&vc.name),
+            json_string(&vc.member_name),
+            json_string(vc.kind),
+            json_string(&vc.smt2)
+        );
+        for (fi, f) in vc.flag_names.iter().enumerate() {
+            if fi > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_string(f));
+        }
+        out.push_str("],\"assertions\":[");
+        for (ai, a) in vc.assertions.iter().enumerate() {
+            if ai > 0 {
+                out.push(',');
+            }
+            let asp = span_to_json(sources, a.span);
+            let rsp = a
+                .related
+                .map_or_else(|| "null".to_owned(), |r| span_to_json(sources, r));
+            let rmsg = a
+                .related_message
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_string);
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"span\":{asp},\"message\":{},\"related\":{rsp},\"related_message\":{rmsg}}}",
+                a.id,
+                json_string(&a.message)
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    out
+}
+
+/// Compile an in-memory Dafny source string all the way to SMT-LIB2 VCs.
+///
+/// Returns JSON: `{"ok":bool,"diagnostics":[...],"vcs":[...]}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_to_vcs(source: &str, filename: &str, timeout_secs: u32) -> String {
+    let opts = default_opts(timeout_secs);
+    let (sources, resolved) = match parse_and_resolve(source, filename, &opts) {
+        Ok(pair) => pair,
+        Err(err_json) => return err_json,
+    };
+    let rewritten = rewrite_program(&resolved, &opts);
+    let boogie = translate_to_boogie(&rewritten, &opts);
+    let vcs = generate_vcs(&boogie, &opts, &sources);
+    format!(
+        "{{\"ok\":true,\"diagnostics\":[],\"vcs\":{}}}",
+        vcs_to_json(&sources, &vcs)
+    )
+}
+
+/// Build a `format_json_log` report from pre-compiled VC metadata and solver verdicts.
+///
+/// Each line in `verdicts_tsv` has 7 tab-separated fields:
+/// `member\tkind\toutcome\tduration_micros\tresource_count\tassertion_msg\tcounterexample_raw`.
+/// Passing empty `verdicts_tsv` returns an empty version-1 report.
+#[wasm_bindgen]
+#[must_use]
+pub fn finalize_report(compiled_file: &str, verdicts_tsv: &str) -> String {
+    let mut members = Vec::new();
+    for line in verdicts_tsv.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let name = (*cols.first().unwrap_or(&"unknown")).to_owned();
+        let kind = (*cols.get(1).unwrap_or(&"correctness")).to_owned();
+        let outcome = match *cols.get(2).unwrap_or(&"Inconclusive") {
+            "Correct" | "Unsat" => LogMemberOutcome::Correct,
+            "Errors" | "Sat" => LogMemberOutcome::Errors,
+            "TimedOut" => LogMemberOutcome::TimedOut,
+            "OutOfResource" => LogMemberOutcome::OutOfResource,
+            _ => LogMemberOutcome::Inconclusive,
+        };
+        let duration_micros = cols.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let resource_count = cols.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let msg = (*cols.get(5).unwrap_or(&"")).to_owned();
+        let ce_raw = (*cols.get(6).unwrap_or(&"")).replace("\\n", "\n");
+        let line_no = cols.get(7).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let col_no = cols.get(8).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let span = Some(LogSpan {
+            file: compiled_file.to_owned(),
+            line: line_no,
+            column: col_no,
+        });
+        let assertion_details = if msg.is_empty() {
+            Vec::new()
+        } else {
+            vec![LogAssertionDetail {
+                file: compiled_file.to_owned(),
+                line: line_no,
+                column: col_no,
+                message: msg,
+                failed: outcome == LogMemberOutcome::Errors,
+                related: None,
+                related_message: None,
+            }]
+        };
+        let counterexample = if outcome == LogMemberOutcome::Errors && !ce_raw.trim().is_empty() {
+            Some(LogCounterexample::from_raw(ce_raw))
+        } else {
+            None
+        };
+        members.push(LogMemberResult {
+            name,
+            kind,
+            outcome,
+            duration_micros,
+            resource_count,
+            assertions: Vec::new(),
+            span,
+            assertion_details,
+            counterexample,
+        });
+    }
+    format_json_log(&members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_and_compiles_in_memory_dafny_to_vcs() {
+        let src = "\
+method Inc(x: int) returns (y: int)
+  requires x >= 0
+  ensures y > x
+{
+  y := x + 1;
+}
+";
+        let resolved = resolve_dafny(src, "model.dfy");
+        assert!(resolved.contains("\"ok\":true"), "resolved={resolved}");
+
+        let compiled = compile_to_vcs(src, "model.dfy", 10);
+        assert!(compiled.contains("\"ok\":true"), "compiled={compiled}");
+        assert!(compiled.contains("\"smt2\":"), "compiled={compiled}");
+        assert!(compiled.contains("Inc"), "compiled={compiled}");
+    }
+
+    #[test]
+    fn reports_parse_error_and_finalizes_json_report() {
+        let bad = resolve_dafny("method Broken( { }", "bad.dfy");
+        assert!(bad.contains("\"ok\":false"), "bad={bad}");
+
+        let tsv = "Bad\tcorrectness\tErrors\t1200\t42\tassertion could not be proved\tCounterexample:\\nx = 0\t4\t3\n";
+        let rep = finalize_report("model.dfy", tsv);
+        assert!(rep.contains("\"version\":1"), "rep={rep}");
+        assert!(rep.contains("\"outcome\":\"Errors\""), "rep={rep}");
+        assert!(rep.contains("\"name\":\"x\",\"value\":\"0\""), "rep={rep}");
+    }
+}
