@@ -512,6 +512,7 @@ impl InProcZ3Worker {
             SatResult::Sat => Z3Status::Sat,
             SatResult::Unknown => Z3Status::Unknown,
         };
+        let fast_elapsed_ms = u64::try_from(vc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut error_detail = None;
         let mut used_split = false;
         let (mut status, mut incomplete_single) = if status == Z3Status::Unknown {
@@ -519,7 +520,12 @@ impl InProcZ3Worker {
         } else {
             (status, false)
         };
-        if fast_capped {
+        let fast_unknown_multi =
+            flag_names.len() > 1 && matches!(status, Z3Status::Unknown) && fast_elapsed_ms < 500;
+        let large_multi_timeout = flag_names.len() > 8
+            && matches!(status, Z3Status::TimedOut | Z3Status::Unknown)
+            && !fast_unknown_multi;
+        if fast_capped && !large_multi_timeout {
             if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
                 && !vc_tail_has_exists(&parsed.body)
                 && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
@@ -532,7 +538,8 @@ impl InProcZ3Worker {
                 status = inc_status;
                 incomplete_single = inc_single;
             }
-            if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
+            if !fast_unknown_multi
+                && (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
                 && (parsed.timeout_ms > 0 || flag_names.len() <= 1)
             {
                 let split_reserve = if flag_names.len() > 1 && parsed.timeout_ms > 0 {
@@ -542,8 +549,16 @@ impl InProcZ3Worker {
                 } else {
                     0
                 };
-                let ni_cap =
-                    rem_budget_ms(parsed.timeout_ms).map(|r| r.saturating_sub(split_reserve));
+                let ni_cap = if incomplete_single && fast_elapsed_ms < 500 {
+                    Some(rem_budget_ms(parsed.timeout_ms).map_or(1_500, |r| r.min(1_500)))
+                } else if flag_names.len() > 1 {
+                    Some(
+                        rem_budget_ms(parsed.timeout_ms)
+                            .map_or(2_000, |r| r.saturating_sub(split_reserve).min(2_000)),
+                    )
+                } else {
+                    rem_budget_ms(parsed.timeout_ms).map(|r| r.saturating_sub(split_reserve))
+                };
                 if ni_cap.is_none_or(|c| c >= 200)
                     && let Some((ni_status, ni_single)) =
                         session.retry_whole_vc_non_incremental(&parsed, flag_names.len(), ni_cap)
@@ -554,6 +569,7 @@ impl InProcZ3Worker {
                 let inc_cap =
                     rem_budget_ms(parsed.timeout_ms).map(|r| r.saturating_sub(split_reserve));
                 if (status == Z3Status::Unknown || incomplete_single)
+                    && !(incomplete_single && fast_elapsed_ms < 500)
                     && inc_cap.is_none_or(|c| c >= 200)
                     && let Some((inc_status, inc_single)) =
                         session.retry_whole_vc_incremental(&parsed, flag_names.len(), inc_cap)
@@ -562,7 +578,8 @@ impl InProcZ3Worker {
                     incomplete_single = inc_single;
                 }
             }
-        } else if (status == Z3Status::Unknown || incomplete_single)
+        } else if !fast_capped
+            && (status == Z3Status::Unknown || incomplete_single)
             && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
             && let Some((inc_status, inc_single)) = session.retry_whole_vc_incremental(
                 &parsed,
@@ -917,8 +934,21 @@ impl VcSolver {
         if budget.start.elapsed() >= budget.limit {
             return RangeEvalOutcome::err(Z3Status::TimedOut);
         }
-        self.solver = make_smt_solver();
         let fresh_ms = budget.rem_ms();
+        if warm_status == Z3Status::TimedOut
+            && slice.len() == 1
+            && !has_explicit_arith_solver(options)
+            && base_body.contains("Real")
+            && check_smt2_with_arith_solver_6(
+                base_body,
+                options,
+                fresh_ms.min(2_000),
+                Some(slice[0].as_str()),
+            )
+        {
+            return RangeEvalOutcome::ok(Vec::new());
+        }
+        self.solver = make_smt_solver();
         let params = build_solver_params_with_timeout(&self.solver, options, Some(fresh_ms));
         if self.solver.set_params(&params).is_err() {
             return RangeEvalOutcome::err(warm_status);

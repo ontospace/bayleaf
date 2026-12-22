@@ -297,64 +297,60 @@ fn run_inproc_worker(
     cache: &UnsatCache,
     opts: &DafnyOptions,
 ) {
-    with_dafny_z3_context(|| {
-        let mut worker = InProcZ3Worker::new();
-        let mut solved_in_ctx = 0_usize;
-        loop {
-            let pos = next_pos.fetch_add(1, Ordering::Relaxed);
-            let Some(&vc_idx) = order.get(pos) else {
-                break;
-            };
-            let vc = &vcs[vc_idx];
-            let started = Instant::now();
-            let cache_key = cache.is_enabled().then(|| cache.key_for(&vc.smt2));
-            let res = cache_key
-                .as_deref()
-                .and_then(|k| cache.lookup_unsat(k))
-                .map_or_else(
-                    || {
-                        let mut eval =
-                            worker.eval_vc(&vc.smt2, &vc.flag_names, opts.extract_counterexample);
-                        if solved_in_ctx > 0 && eval.status != Z3Status::Unsat {
-                            eval = with_dafny_z3_context(|| {
-                                let mut fresh = InProcZ3Worker::new();
-                                fresh.eval_vc(&vc.smt2, &vc.flag_names, opts.extract_counterexample)
-                            });
-                        }
-                        solved_in_ctx += 1;
-                        if let Some(ref k) = cache_key
-                            && eval.status == Z3Status::Unsat
-                            && eval.error_detail.is_none()
-                        {
-                            cache.store_unsat(k, eval.resource_count);
-                        }
-                        VcSolveResult {
-                            vc_index: vc_idx,
-                            status: eval.status,
-                            failing_assertions: eval.failing_flags,
-                            duration_micros: u64::try_from(started.elapsed().as_micros())
-                                .unwrap_or(u64::MAX),
-                            resource_count: eval.resource_count,
-                            error_detail: eval.error_detail,
-                            counterexample: eval.counterexample,
-                        }
-                    },
-                    |rlimit| VcSolveResult {
+    loop {
+        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+        let Some(&vc_idx) = order.get(pos) else {
+            break;
+        };
+        let vc = &vcs[vc_idx];
+        let started = Instant::now();
+        let cache_key = cache.is_enabled().then(|| cache.key_for(&vc.smt2));
+        let res = cache_key
+            .as_deref()
+            .and_then(|k| cache.lookup_unsat(k))
+            .map_or_else(
+                || {
+                    // Fresh context per VC keeps Z3 search deterministic regardless of
+                    // worker scheduling and avoids re-running non-Unsat VCs twice.
+                    let eval = with_dafny_z3_context(|| {
+                        InProcZ3Worker::new().eval_vc(
+                            &vc.smt2,
+                            &vc.flag_names,
+                            opts.extract_counterexample,
+                        )
+                    });
+                    if let Some(ref k) = cache_key
+                        && eval.status == Z3Status::Unsat
+                        && eval.error_detail.is_none()
+                    {
+                        cache.store_unsat(k, eval.resource_count);
+                    }
+                    VcSolveResult {
                         vc_index: vc_idx,
-                        status: Z3Status::Unsat,
-                        failing_assertions: Vec::new(),
+                        status: eval.status,
+                        failing_assertions: eval.failing_flags,
                         duration_micros: u64::try_from(started.elapsed().as_micros())
                             .unwrap_or(u64::MAX),
-                        resource_count: rlimit,
-                        error_detail: None,
-                        counterexample: None,
-                    },
-                );
-            if let Ok(mut guard) = slots[vc_idx].lock() {
-                *guard = Some(res);
-            }
+                        resource_count: eval.resource_count,
+                        error_detail: eval.error_detail,
+                        counterexample: eval.counterexample,
+                    }
+                },
+                |rlimit| VcSolveResult {
+                    vc_index: vc_idx,
+                    status: Z3Status::Unsat,
+                    failing_assertions: Vec::new(),
+                    duration_micros: u64::try_from(started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
+                    resource_count: rlimit,
+                    error_detail: None,
+                    counterexample: None,
+                },
+            );
+        if let Ok(mut guard) = slots[vc_idx].lock() {
+            *guard = Some(res);
         }
-    });
+    }
 }
 
 fn run_external_worker(

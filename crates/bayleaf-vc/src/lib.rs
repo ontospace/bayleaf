@@ -215,7 +215,7 @@ pub fn prepare_vcs_batched<'a>(
         for idx in idxs {
             let p = &plans[idx].0;
             let weight = (p.bool_defs.len() + p.assertions.len()).max(1);
-            if p.bool_defs.len() >= 60 || p.assertions.len() >= 25 {
+            if p.bool_defs.len() >= 24 || p.assertions.len() >= 8 {
                 batch_groups.push(vec![idx]);
                 continue;
             }
