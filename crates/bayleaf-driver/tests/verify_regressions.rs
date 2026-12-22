@@ -3300,7 +3300,8 @@ lemma PushUpCastIntoLShift(v: bv64, idx: nat)
 ";
     assert_verify_ok(
         &[
-            "--verification-time-limit:25",
+            "--verification-time-limit:15",
+            "--isolate-assertions",
             "--solver-option=O:smt.arith.solver=6",
         ],
         src,

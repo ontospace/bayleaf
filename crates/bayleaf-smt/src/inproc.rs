@@ -997,6 +997,23 @@ mod tests {
     }
 
     #[test]
+    fn build_solver_params_strips_smt_prefix_and_preserves_options_with_timeout() {
+        with_dafny_z3_context(|| {
+            let solver = make_smt_solver();
+            let params = build_solver_params_with_timeout(
+                &solver,
+                &[("smt.arith.solver", "6"), ("smt.random_seed", "42")],
+                Some(2_000),
+            );
+            let rendered = params.to_string();
+            assert!(rendered.contains("arith.solver 6"), "params={rendered}");
+            assert!(rendered.contains("random_seed 42"), "params={rendered}");
+            assert!(rendered.contains("solver2_unknown 0"), "params={rendered}");
+            assert!(rendered.contains("timeout 2000"), "params={rendered}");
+        });
+    }
+
+    #[test]
     fn split_smt2_fast_path_borrows_body_and_skips_defaults() {
         let smt2 = "(set-option :print-success false)\n\
                     (set-info :smt-lib-version 2.6)\n\
