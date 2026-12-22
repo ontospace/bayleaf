@@ -3490,11 +3490,11 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             }
         }
     }
-    if ctx.opts.relax_definite_assignment {
-        for (rname, rty) in &return_vars {
-            if let Some(tc) = ctx.type_constraint(&BoogieExpr::var(rname), rty) {
-                pre_cmds.push(BoogieCmd::Assume(tc));
-            }
+    for (rname, rty) in &return_vars {
+        if (ctx.opts.relax_definite_assignment || ctx.is_auto_init_ty(rty))
+            && let Some(tc) = ctx.type_constraint(&BoogieExpr::var(rname), rty)
+        {
+            pre_cmds.push(BoogieCmd::Assume(tc));
         }
     }
     declare_implicit_k_locals(ctx, m, &mut locals, &mut local_tys, &mut env, &mut pre_cmds);
@@ -3900,6 +3900,12 @@ fn lower_rhs_with_alloc(
                     BoogieExpr::app("dtype", vec![nw_e.clone()]),
                     BoogieExpr::int(i64::from(cid.0)),
                 )));
+                if let Some(rtag) = pb.ctx.ref_type_tag(&rhs_expr.ty) {
+                    out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                        BoogieExpr::app("$RefTypeTag", vec![nw_e.clone()]),
+                        BoogieExpr::int(rtag),
+                    )));
+                }
             }
 
             if let Some(cid) = ctor_id
@@ -3975,6 +3981,12 @@ fn lower_rhs_with_alloc(
                         BoogieExpr::app("dtype", vec![nw_e.clone()]),
                         BoogieExpr::int(i64::from(cl_id.0)),
                     )));
+                    if let Some(rtag) = pb.ctx.ref_type_tag(&rhs_expr.ty) {
+                        out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                            BoogieExpr::app("$RefTypeTag", vec![nw_e.clone()]),
+                            BoogieExpr::int(rtag),
+                        )));
+                    }
                 }
                 let o = BoogieExpr::var("$o");
                 let mut skip = BoogieExpr::eq(o.clone(), nw_e.clone());
@@ -4087,6 +4099,12 @@ fn lower_rhs_with_alloc(
                 BoogieExpr::app("dtype", vec![nw_e.clone()]),
                 BoogieExpr::int(-i64::try_from(dim_exprs.len()).unwrap_or(1)),
             )));
+            if let Some(rtag) = pb.ctx.ref_type_tag(&rhs_expr.ty) {
+                out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                    BoogieExpr::app("$RefTypeTag", vec![nw_e.clone()]),
+                    BoogieExpr::int(rtag),
+                )));
+            }
             if dim_exprs.len() == 1 {
                 out.push(BoogieCmd::Assume(BoogieExpr::eq(
                     BoogieExpr::app("_System.array.Length", vec![nw_e.clone()]),
@@ -7822,22 +7840,22 @@ fn build_multi_assert_forall_ih(
     body: &TypedExpr,
     sk_vars: &[BoogieExpr],
     sk_env: &HashMap<LocalId, BoogieExpr>,
-) -> Option<BoogieExpr> {
+) -> Vec<BoogieExpr> {
     let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
     let mut q_env = sk_env.clone();
     let mut qvars = Vec::with_capacity(binders.len());
     let mut q_exprs = Vec::with_capacity(binders.len());
-    let mut ih_guards = Vec::new();
+    let mut base_guards = Vec::new();
     for b in binders {
         let qname = pb.ctx.fresh_var("ind_p");
         let qsort = pb.ctx.sort_of_ty(&b.ty);
         let qe = BoogieExpr::var(&qname);
         if let Some(tc) = pb.ctx.type_constraint(&qe, &b.ty) {
-            ih_guards.push(tc);
+            base_guards.push(tc);
         }
         if uses_heap && let Some(ac) = pb.ctx.binder_alloc_constraint(&qe, &b.ty, &pb.ctx.cur_heap)
         {
-            ih_guards.push(ac);
+            base_guards.push(ac);
         }
         q_env.insert(b.id, qe.clone());
         q_exprs.push(qe);
@@ -7845,7 +7863,11 @@ fn build_multi_assert_forall_ih(
     }
     let mut disj: Option<BoogieExpr> = None;
     for (k, &idx_k) in ind_indices.iter().enumerate() {
-        let mut term = build_quant_ind_lt(&q_exprs[idx_k], &sk_vars[idx_k], &binders[idx_k].ty)?;
+        let Some(mut term) =
+            build_quant_ind_lt(&q_exprs[idx_k], &sk_vars[idx_k], &binders[idx_k].ty)
+        else {
+            return Vec::new();
+        };
         for &idx_j in &ind_indices[..k] {
             let eq = BoogieExpr::eq(q_exprs[idx_j].clone(), sk_vars[idx_j].clone());
             term = BoogieExpr::and(eq, term);
@@ -7855,32 +7877,65 @@ fn build_multi_assert_forall_ih(
             Some(prev) => BoogieExpr::or(prev, term),
         });
     }
-    ih_guards.push(disj?);
-    let base_fuel = Some(BoogieExpr::var("$LZ"));
-    let step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
-    if let Some(r) = range {
-        ih_guards.push(lower_expr(pb.ctx, r, &q_env, step_fuel.clone()));
+    let Some(disj_expr) = disj else {
+        return Vec::new();
+    };
+    base_guards.push(disj_expr);
+
+    let emit_for_fuel = |pb: &mut ProcBuilder<'_, '_>,
+                         fuel: BoogieExpr,
+                         guards: &[BoogieExpr]|
+     -> (BoogieExpr, BoogieExpr) {
+        let mut g_vec = guards.to_vec();
+        if let Some(r) = range {
+            g_vec.push(lower_expr(pb.ctx, r, &q_env, Some(fuel.clone())));
+        }
+        let goal = lower_expr(pb.ctx, body, &q_env, Some(fuel));
+        let triggers = collect_ih_triggers(&goal, &qvars);
+        let ih_body = g_vec
+            .into_iter()
+            .reduce(BoogieExpr::and)
+            .map_or_else(|| goal.clone(), |g| BoogieExpr::implies(g, goal.clone()));
+        let q = BoogieExpr::Quant {
+            is_forall: true,
+            vars: qvars.clone(),
+            triggers,
+            weight: None,
+            body: Box::new(ih_body),
+        };
+        (goal, q)
+    };
+
+    let base_fuel = BoogieExpr::var("$LZ");
+    let (base_goal, base_ih) = emit_for_fuel(pb, base_fuel, &base_guards);
+    if !expr_has_multiple_rec_calls(pb.ctx, body) {
+        return vec![base_ih];
     }
-    let base_goal = lower_expr(pb.ctx, body, &q_env, base_fuel);
-    let step_goal = lower_expr(pb.ctx, body, &q_env, step_fuel);
-    let ih_goal = if base_goal == step_goal {
-        step_goal
+    let step_fuel = BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]);
+    let (step_goal, step_ih) = emit_for_fuel(pb, step_fuel, &base_guards);
+    if base_goal == step_goal {
+        vec![base_ih]
     } else {
-        BoogieExpr::and(base_goal, step_goal)
-    };
-    let triggers = collect_ih_triggers(&ih_goal, &qvars);
-    let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
-        BoogieExpr::implies(g, ih_goal)
-    } else {
-        ih_goal
-    };
-    Some(BoogieExpr::Quant {
-        is_forall: true,
-        vars: qvars,
-        triggers,
-        weight: None,
-        body: Box::new(ih_body),
-    })
+        vec![base_ih, step_ih]
+    }
+}
+
+fn expr_has_multiple_rec_calls(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
+    let mut count = 0_usize;
+    let _ = crate::lower::expr::expr_any(expr, &mut |e| {
+        if let TypedExprKind::FunctionCall { func, .. } = &e.kind
+            && ctx
+                .functions_by_id
+                .get(func)
+                .is_some_and(|g| g.is_recursive)
+        {
+            count += 1;
+            count >= 2
+        } else {
+            false
+        }
+    });
+    count >= 2
 }
 
 fn ih_expr_mentions_var(e: &BoogieExpr, target: &str) -> bool {
@@ -8095,12 +8150,10 @@ fn lower_assert_forall_induction(
     let multi_ih = if (1..=4).contains(&ind_indices.len()) {
         build_multi_assert_forall_ih(pb, binders, &ind_indices, range, body, &sk_vars, &sk_env)
     } else {
-        None
+        Vec::new()
     };
 
-    if let Some(ih_quant) = multi_ih {
-        then_cmds.push(BoogieCmd::Assume(ih_quant));
-    } else {
+    if multi_ih.is_empty() {
         let ind_b = &binders[eff_ind_idx];
         let qname = pb.ctx.fresh_var("ind_p");
         let qsort = pb.ctx.sort_of_ty(&ind_b.ty);
@@ -8140,6 +8193,10 @@ fn lower_assert_forall_induction(
             weight: None,
             body: Box::new(ih_body),
         }));
+    } else {
+        for ih_quant in multi_ih {
+            then_cmds.push(BoogieCmd::Assume(ih_quant));
+        }
     }
 
     let sk_goal = lower_expr(pb.ctx, body, &sk_env, fuel.cloned());

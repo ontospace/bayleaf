@@ -128,6 +128,7 @@ fn check_stdlib(bayleaf_bin: &Path, doo_path: &Path) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let smoke_only = args.iter().any(|a| a == "--smoke-only");
@@ -138,6 +139,7 @@ fn main() -> ExitCode {
     let verify_mode = args.iter().any(|a| a == "--verify");
     let mutation_mode = args.iter().any(|a| a == "--mutation");
     let bench_verify = args.iter().any(|a| a == "--bench-verify");
+    let bench_parity = args.iter().any(|a| a == "--bench-parity");
     let compare_dafny = args.iter().any(|a| a == "--compare-dafny");
     let allow_failures = args.iter().any(|a| a == "--allow-failures");
     let seeds_count = parse_seeds_arg(&args);
@@ -155,6 +157,7 @@ fn main() -> ExitCode {
                     | "--verify"
                     | "--mutation"
                     | "--bench-verify"
+                    | "--bench-parity"
                     | "--compare-dafny"
                     | "--allow-failures"
                     | "--seeds"
@@ -198,6 +201,10 @@ fn main() -> ExitCode {
             &arg_dir_or(&args, default_upstream_dir),
             allow_failures,
         );
+    }
+
+    if bench_parity {
+        return bench::run_parity_benchmark(&bayleaf_bin, &arg_dir_or(&args, default_upstream_dir));
     }
 
     if comp_lit {

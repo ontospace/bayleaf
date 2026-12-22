@@ -4689,7 +4689,16 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             });
 
             // Literal unrolling axiom for recursive functions (matches Dafny's `{ F($LS($ly), Lit(...)) }`)
-            if f.is_recursive && !value_params.is_empty() {
+            let has_let_such_that = crate::lower::expr::expr_any(body, &mut |e| {
+                matches!(
+                    e.kind,
+                    TypedExprKind::Let {
+                        is_such_that: true,
+                        ..
+                    }
+                )
+            });
+            if f.is_recursive && !value_params.is_empty() && !has_let_such_that {
                 let mut dec_ids = HashSet::new();
                 if f.has_explicit_decreases {
                     for d in &f.decreases {

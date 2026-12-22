@@ -2027,6 +2027,11 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             BoogieSort::Bool,
         ),
         (
+            "MultiSet#Disjoint",
+            vec![("a", BoogieSort::MultiSet), ("b", BoogieSort::MultiSet)],
+            BoogieSort::Bool,
+        ),
+        (
             "MultiSet#Card",
             vec![("m", BoogieSort::MultiSet)],
             BoogieSort::Int,
@@ -2337,7 +2342,10 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 eq.clone(),
                 BoogieExpr::forall(
                     vec![("o".to_owned(), BoogieSort::Box)],
-                    Vec::new(),
+                    vec![
+                        vec![mult(va.clone(), vo_eq.clone())],
+                        vec![mult(vb.clone(), vo_eq.clone())],
+                    ],
                     None,
                     BoogieExpr::eq(mult(va.clone(), vo_eq.clone()), mult(vb.clone(), vo_eq)),
                 ),
@@ -2503,7 +2511,175 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                     BoogieExpr::app("MultiSet#Subset", vec![vb2.clone(), va2.clone()]),
                     BoogieExpr::eq(
                         mcard(diff2),
-                        BoogieExpr::bin(BBinOp::Sub, mcard(va2), mcard(vb2)),
+                        BoogieExpr::bin(BBinOp::Sub, mcard(va2.clone()), mcard(vb2.clone())),
+                    ),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    let vd_o = BoogieExpr::var("o");
+    let vd_y = BoogieExpr::var("y");
+    let diff_ab = BoogieExpr::app("MultiSet#Difference", vec![va2.clone(), vb2.clone()]);
+    let inter_ab = BoogieExpr::app("MultiSet#Intersection", vec![va2.clone(), vb2.clone()]);
+    let disj_ab = BoogieExpr::app("MultiSet#Disjoint", vec![va2.clone(), vb2.clone()]);
+    // MultiSet#Difference multiplicity
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+                ("o".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![mult(diff_ab.clone(), vd_o.clone())]],
+            None,
+            BoogieExpr::eq(
+                mult(diff_ab.clone(), vd_o.clone()),
+                BoogieExpr::Ite(
+                    Box::new(BoogieExpr::bin(
+                        BBinOp::Gt,
+                        mult(va2.clone(), vd_o.clone()),
+                        mult(vb2.clone(), vd_o.clone()),
+                    )),
+                    Box::new(BoogieExpr::bin(
+                        BBinOp::Sub,
+                        mult(va2.clone(), vd_o.clone()),
+                        mult(vb2.clone(), vd_o.clone()),
+                    )),
+                    Box::new(BoogieExpr::int(0)),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    // MultiSet#Difference zero when a[y] <= b[y]
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+                ("y".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![
+                diff_ab.clone(),
+                mult(vb2.clone(), vd_y.clone()),
+                mult(va2.clone(), vd_y.clone()),
+            ]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::bin(
+                    BBinOp::Le,
+                    mult(va2.clone(), vd_y.clone()),
+                    mult(vb2.clone(), vd_y.clone()),
+                ),
+                BoogieExpr::eq(mult(diff_ab.clone(), vd_y), BoogieExpr::int(0)),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    // MultiSet#Difference cardinality
+    let diff_ba = BoogieExpr::app("MultiSet#Difference", vec![vb2.clone(), va2.clone()]);
+    let union_ab = BoogieExpr::app("MultiSet#Union", vec![va2.clone(), vb2.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+            ],
+            vec![vec![mcard(diff_ab.clone())]],
+            None,
+            BoogieExpr::and(
+                BoogieExpr::eq(
+                    BoogieExpr::bin(
+                        BBinOp::Add,
+                        BoogieExpr::bin(BBinOp::Add, mcard(diff_ab.clone()), mcard(diff_ba)),
+                        BoogieExpr::bin(BBinOp::Mul, BoogieExpr::int(2), mcard(inter_ab.clone())),
+                    ),
+                    mcard(union_ab),
+                ),
+                BoogieExpr::eq(
+                    mcard(diff_ab),
+                    BoogieExpr::bin(BBinOp::Sub, mcard(va2.clone()), mcard(inter_ab.clone())),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    // MultiSet#Intersection multiplicity
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+                ("o".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![mult(inter_ab.clone(), vd_o.clone())]],
+            None,
+            BoogieExpr::eq(
+                mult(inter_ab.clone(), vd_o.clone()),
+                BoogieExpr::Ite(
+                    Box::new(BoogieExpr::bin(
+                        BBinOp::Lt,
+                        mult(va2.clone(), vd_o.clone()),
+                        mult(vb2.clone(), vd_o.clone()),
+                    )),
+                    Box::new(mult(va2.clone(), vd_o.clone())),
+                    Box::new(mult(vb2.clone(), vd_o.clone())),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    // MultiSet#Intersection idempotence
+    let inter_abb = BoogieExpr::app("MultiSet#Intersection", vec![inter_ab.clone(), vb2.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+            ],
+            vec![vec![inter_abb.clone()]],
+            None,
+            BoogieExpr::eq(inter_abb, inter_ab.clone()),
+        ),
+        uses: uses.clone(),
+    });
+    let inter_left_idem =
+        BoogieExpr::app("MultiSet#Intersection", vec![va2.clone(), inter_ab.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+            ],
+            vec![vec![inter_left_idem.clone()]],
+            None,
+            BoogieExpr::eq(inter_left_idem, inter_ab),
+        ),
+        uses: uses.clone(),
+    });
+    // MultiSet#Disjoint
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::MultiSet),
+                ("b".to_owned(), BoogieSort::MultiSet),
+            ],
+            vec![vec![disj_ab.clone()]],
+            None,
+            BoogieExpr::bin(
+                BBinOp::Equiv,
+                disj_ab,
+                BoogieExpr::forall(
+                    vec![("o".to_owned(), BoogieSort::Box)],
+                    vec![
+                        vec![mult(va2.clone(), vd_o.clone())],
+                        vec![mult(vb2.clone(), vd_o.clone())],
+                    ],
+                    None,
+                    BoogieExpr::or(
+                        BoogieExpr::eq(mult(va2, vd_o.clone()), BoogieExpr::int(0)),
+                        BoogieExpr::eq(mult(vb2, vd_o), BoogieExpr::int(0)),
                     ),
                 ),
             ),
@@ -2987,6 +3163,13 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         ret: BoogieSort::Int,
         body: None,
         uses: vec!["dtype".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "$RefTypeTag".to_owned(),
+        params: vec![("r".to_owned(), BoogieSort::Ref)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec!["$RefTypeTag".to_owned()],
     });
 
     let vh = BoogieExpr::var("H");

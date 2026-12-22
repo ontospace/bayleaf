@@ -537,8 +537,13 @@ fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty)
         (Ty::Real, Ty::BitVec(w)) => {
             coerce_bv_width(BoogieExpr::app("Real#Floor", vec![li]), &Ty::Int, *w)
         }
-        (Ty::BitVec(_), Ty::Char) => {
-            BoogieExpr::app("char#FromInt", vec![BoogieExpr::BvToInt(Box::new(li))])
+        (Ty::BitVec(w), Ty::Char) => {
+            let int_e = if *w > 32 {
+                BoogieExpr::BvToInt(Box::new(coerce_bv_width(li, from_ty, 32)))
+            } else {
+                BoogieExpr::BvToInt(Box::new(li))
+            };
+            BoogieExpr::app("char#FromInt", vec![int_e])
         }
         (Ty::Char, Ty::BitVec(w)) => {
             coerce_bv_width(BoogieExpr::app("char#ToInt", vec![li]), &Ty::Int, *w)
@@ -1626,6 +1631,11 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
             binder_constraints.push(ag);
         }
         if ctx.heap_in_scope
+            && let Some(da) = ctx.dtype_assumption(&bv, &b.ty)
+        {
+            binder_constraints.push(da);
+        }
+        if ctx.heap_in_scope
             && let Some(ac) = ctx.binder_alloc_constraint(&bv, &b.ty, &ctx.cur_heap)
         {
             binder_constraints.push(ac);
@@ -2286,6 +2296,7 @@ fn lower_collection_or_arith_binary(
         }
         BinOp::Disjoint => match lty {
             Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Disjoint", vec![ll, lr]),
+            Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Disjoint", vec![ll, lr]),
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app(
                 "Set#Disjoint",
                 vec![
@@ -5000,10 +5011,18 @@ fn emit_multi_set_comp_axioms(
     let mem_bt = BoogieExpr::Select(Box::new(coll_expr.clone()), Box::new(bt.clone()));
     let mut aq_x = qvars.to_vec();
     aq_x.extend_from_slice(bx_vars);
+    let triggers = if aq_x
+        .iter()
+        .all(|(n, _)| boogie_expr_mentions_var(&mem_bt, n))
+    {
+        vec![vec![mem_bt.clone()]]
+    } else {
+        Vec::new()
+    };
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             aq_x,
-            vec![vec![mem_bt.clone()]],
+            triggers,
             None,
             BoogieExpr::implies(cond.clone(), mem_bt),
         ),
@@ -7848,15 +7867,47 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
             )),
         },
         Ty::Char if !matches!(from_base, Ty::Char) => {
-            let arg = match from_base {
-                Ty::Real => BoogieExpr::app("Real#Floor", vec![li]),
-                Ty::BitVec(w) if *w > 0 => BoogieExpr::BvToInt(Box::new(li)),
-                _ => li,
+            let cond = match from_base {
+                Ty::BitVec(w) if *w > 32 => {
+                    if ctx.opts.unicode_char {
+                        let le_max = BoogieExpr::bin(
+                            BBinOp::BvULe,
+                            li.clone(),
+                            BoogieExpr::BvLit("1114111".to_owned(), *w),
+                        );
+                        let in_surrogate = BoogieExpr::and(
+                            BoogieExpr::bin(
+                                BBinOp::BvULe,
+                                BoogieExpr::BvLit("55296".to_owned(), *w),
+                                li.clone(),
+                            ),
+                            BoogieExpr::bin(
+                                BBinOp::BvULe,
+                                li,
+                                BoogieExpr::BvLit("57343".to_owned(), *w),
+                            ),
+                        );
+                        BoogieExpr::and(le_max, BoogieExpr::not(in_surrogate))
+                    } else {
+                        BoogieExpr::bin(
+                            BBinOp::BvULe,
+                            li,
+                            BoogieExpr::BvLit("65535".to_owned(), *w),
+                        )
+                    }
+                }
+                Ty::Real => {
+                    BoogieExpr::app("char#IsChar", vec![BoogieExpr::app("Real#Floor", vec![li])])
+                }
+                Ty::BitVec(w) if *w > 0 => {
+                    BoogieExpr::app("char#IsChar", vec![BoogieExpr::BvToInt(Box::new(li))])
+                }
+                _ => BoogieExpr::app("char#IsChar", vec![li]),
             };
             out.push(WfItem::Assert(
                 sp,
                 "result of conversion is not guaranteed to be of type 'char'".to_owned(),
-                BoogieExpr::app("char#IsChar", vec![arg]),
+                cond,
             ));
         }
         Ty::BitVec(w) => {
@@ -8299,17 +8350,29 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
                 .map_or(BoogieExpr::BoolLit(false), |frames| {
                     obj_in_lowered_frames(ctx, &o, frames)
                 });
+            let mem_trig = mem.clone();
+            let antecedent = if ctx.heap_in_scope {
+                BoogieExpr::and(
+                    BoogieExpr::and(mem, BoogieExpr::neq(o.clone(), BoogieExpr::var("null"))),
+                    BoogieExpr::app(
+                        "Unbox_Bool",
+                        vec![BoogieExpr::app(
+                            "read",
+                            vec![ctx.cur_heap.clone(), o, BoogieExpr::var("alloc")],
+                        )],
+                    ),
+                )
+            } else {
+                BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null")))
+            };
             out.push(WfItem::Assert(
                 sp,
                 "insufficient reads clause to invoke function".to_owned(),
                 BoogieExpr::forall(
                     vec![("$o".to_owned(), BoogieSort::Ref)],
-                    vec![vec![mem.clone()]],
+                    vec![vec![mem_trig]],
                     None,
-                    BoogieExpr::implies(
-                        BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
-                        in_frames,
-                    ),
+                    BoogieExpr::implies(antecedent, in_frames),
                 ),
             ));
         }
