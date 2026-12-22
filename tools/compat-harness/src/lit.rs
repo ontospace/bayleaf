@@ -377,8 +377,9 @@ fn run_verify_lit_worker(
     guard.2.extend(local_failures);
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
-    const SUITES: [&str; 9] = [
+    const SUITES: [&str; 19] = [
         "dafny0",
         "dafny1",
         "dafny2",
@@ -388,6 +389,16 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
         "triggers",
         "traits",
         "hofs",
+        "DafnyTests",
+        "HigherOrderIntrinsicSpecification",
+        "Landin",
+        "contract-wrappers",
+        "expectations",
+        "ghost",
+        "patterns",
+        "proof-obligation-desc",
+        "unicodecharsFalse",
+        "verification",
     ];
     if !root.exists() {
         eprintln!(
@@ -680,10 +691,10 @@ fn normalize_comp_expect(raw: &str) -> String {
     out
 }
 
-struct LitRunAnalysis {
-    skip: bool,
-    single_exit2_resolve_run: bool,
-    flag_lines: Vec<String>,
+pub struct LitRunAnalysis {
+    pub skip: bool,
+    pub single_exit2_resolve_run: bool,
+    pub flag_lines: Vec<String>,
 }
 
 fn is_dafny_run_line(line: &str) -> bool {
@@ -731,7 +742,7 @@ fn requires_external_artifact(line: &str) -> bool {
         })
 }
 
-fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
+pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     let all_runs: Vec<String> = text
         .lines()
         .take(40)
@@ -797,7 +808,7 @@ fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     }
 }
 
-fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<String> {
+pub fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Vec<String> {
     let mut flags = Vec::new();
     let path_str = path.to_string_lossy();
     let mut unicode_false = path_str.contains("unicodecharsFalse");
@@ -896,6 +907,7 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
                 | "--standard-libraries"
                 | "--induction"
                 | "--resource-limit"
+                | "--default-function-opacity"
         ) {
             if let Some(next_raw) = toks.get(idx + 1) {
                 let val = next_raw.trim_matches('"');
@@ -946,6 +958,7 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
             || tok.starts_with("--manual-triggers")
             || tok.starts_with("--induction")
             || tok.starts_with("--resource-limit")
+            || tok.starts_with("--default-function-opacity")
         {
             flags.push(tok.to_owned());
         }

@@ -158,3 +158,90 @@ pub fn run_resolve_benchmark(bayleaf: &Path, files: &[PathBuf]) -> bool {
     );
     true
 }
+
+pub fn run_parity_benchmark(bayleaf: &Path, root: &Path) -> ExitCode {
+    const BENCH_FILES: [&str; 10] = [
+        "dafny0/DTypes.dfy",
+        "dafny0/LegacyConversions.dfy",
+        "git-issues/git-issue-867.dfy",
+        "dafny0/MultiSets.dfy",
+        "dafny3/Inc.dfy",
+        "VSI-Benchmarks/b3.dfy",
+        "dafny1/PriorityQueue.dfy",
+        "wishlist/git-issue-6158.dfy",
+        "ghost/Aliasing.dfy",
+        "vstte2012/Combinators.dfy",
+    ];
+    if !root.exists() {
+        eprintln!(
+            "Upstream Dafny LitTest directory not found at {}.",
+            root.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "{:<32} {:>9} {:>9} {:>8}  {:>6}",
+        "File", "bayleaf", "dafny", "speedup", "rc"
+    );
+    println!("{}", "-".repeat(72));
+    let mut ratios: Vec<f64> = Vec::new();
+    let mut ran = 0_usize;
+    for rel in BENCH_FILES {
+        let file = root.join(rel);
+        if !file.exists() {
+            println!("{rel:<32} (missing)");
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let meta = crate::lit::analyze_lit_runs(&text, false);
+        let mut flags = crate::lit::extract_upstream_flags_for_lines(&file, &meta.flag_lines);
+        if !flags.iter().any(|f| f.starts_with("--allow-axioms")) {
+            flags.push("--allow-axioms".to_owned());
+        }
+        if !flags
+            .iter()
+            .any(|f| f.starts_with("--verification-time-limit"))
+        {
+            flags.push("--verification-time-limit:15".to_owned());
+        }
+
+        let b_start = Instant::now();
+        let b_out = Command::new(bayleaf)
+            .arg("verify")
+            .arg("--no-cache")
+            .args(&flags)
+            .arg(&file)
+            .output()
+            .expect("run bayleaf parity bench");
+        let b_ms = b_start.elapsed().as_secs_f64() * 1000.0;
+        let b_rc = b_out.status.code().unwrap_or(-1);
+
+        let d_start = Instant::now();
+        let d_out = Command::new("dafny")
+            .arg("verify")
+            .args(&flags)
+            .arg(&file)
+            .output()
+            .expect("run dafny parity bench");
+        let d_ms = d_start.elapsed().as_secs_f64() * 1000.0;
+        let d_rc = d_out.status.code().unwrap_or(-1);
+
+        let ratio = d_ms / b_ms.max(1.0);
+        ratios.push(ratio);
+        ran += 1;
+        let rc_label = if b_rc == d_rc {
+            format!("{b_rc}={d_rc}")
+        } else {
+            format!("{b_rc}!{d_rc}")
+        };
+        println!("{rel:<32} {b_ms:>7.0}ms {d_ms:>7.0}ms {ratio:>7.2}x  {rc_label:>6}");
+    }
+    if ran > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let geo = (ratios.iter().map(|r| r.ln()).sum::<f64>() / ran as f64).exp();
+        println!("{}", "-".repeat(72));
+        println!("Geometric mean speedup ({ran} files): {geo:.2}x (bayleaf vs dafny 4.11.0)");
+    }
+    ExitCode::SUCCESS
+}

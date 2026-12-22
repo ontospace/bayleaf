@@ -86,6 +86,7 @@ pub struct LowerCtx<'a> {
     pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: HashMap<String, i64>,
+    pub concrete_ref_type_tags: std::cell::RefCell<BTreeMap<String, i64>>,
     pub type_ctor_decls: BTreeMap<String, usize>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
@@ -248,6 +249,7 @@ impl<'a> LowerCtx<'a> {
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: HashMap::new(),
+            concrete_ref_type_tags: std::cell::RefCell::new(BTreeMap::new()),
             type_ctor_decls: BTreeMap::new(),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
@@ -1133,25 +1135,256 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn ty_is_concrete_runtime_rec(&self, ty: &Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Ty::TypeParam { .. } | Ty::Proxy(_) | Ty::Error => false,
+            Ty::Opaque { .. } => {
+                let under = self.resolve_opaque_underlying(ty);
+                if matches!(under, Ty::Opaque { .. }) {
+                    false
+                } else {
+                    self.ty_is_concrete_runtime_rec(under, depth + 1)
+                }
+            }
+            Ty::Subset { base, args, .. } => {
+                self.ty_is_concrete_runtime_rec(base, depth + 1)
+                    && args
+                        .iter()
+                        .all(|a| self.ty_is_concrete_runtime_rec(a, depth + 1))
+            }
+            Ty::Newtype { base, .. } => self.ty_is_concrete_runtime_rec(base, depth + 1),
+            Ty::Seq(inner)
+            | Ty::Set(inner)
+            | Ty::ISet(inner)
+            | Ty::MultiSet(inner)
+            | Ty::Ghost(inner)
+            | Ty::Array { elem: inner, .. } => self.ty_is_concrete_runtime_rec(inner, depth + 1),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                self.ty_is_concrete_runtime_rec(k, depth + 1)
+                    && self.ty_is_concrete_runtime_rec(v, depth + 1)
+            }
+            Ty::Tuple(es) => es
+                .iter()
+                .all(|e| self.ty_is_concrete_runtime_rec(e, depth + 1)),
+            Ty::Arrow { params, ret, .. } => {
+                params
+                    .iter()
+                    .all(|p| self.ty_is_concrete_runtime_rec(p, depth + 1))
+                    && self.ty_is_concrete_runtime_rec(ret, depth + 1)
+            }
+            Ty::Datatype { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => args
+                .iter()
+                .all(|a| self.ty_is_concrete_runtime_rec(a, depth + 1)),
+            Ty::Bool
+            | Ty::Int
+            | Ty::Nat
+            | Ty::Real
+            | Ty::Char
+            | Ty::Ordinal
+            | Ty::Field
+            | Ty::BitVec(_)
+            | Ty::Object { .. } => true,
+        }
+    }
+
+    fn norm_ref_ty_key(&self, ty: &Ty, depth: usize) -> String {
+        if depth > 16 {
+            return canonical_ty_key(ty);
+        }
+        match ty {
+            Ty::Opaque { .. } => {
+                let under = self.resolve_opaque_underlying(ty);
+                if matches!(under, Ty::Opaque { .. }) {
+                    canonical_ty_key(ty)
+                } else {
+                    self.norm_ref_ty_key(under, depth + 1)
+                }
+            }
+            Ty::Seq(inner) => format!("Seq({})", self.norm_ref_ty_key(inner, depth + 1)),
+            Ty::Set(inner) => format!("Set({})", self.norm_ref_ty_key(inner, depth + 1)),
+            Ty::ISet(inner) => format!("ISet({})", self.norm_ref_ty_key(inner, depth + 1)),
+            Ty::MultiSet(inner) => format!("MSet({})", self.norm_ref_ty_key(inner, depth + 1)),
+            Ty::Ghost(inner) => format!("Ghost({})", self.norm_ref_ty_key(inner, depth + 1)),
+            Ty::Map(k, v) => format!(
+                "Map({},{})",
+                self.norm_ref_ty_key(k, depth + 1),
+                self.norm_ref_ty_key(v, depth + 1)
+            ),
+            Ty::IMap(k, v) => format!(
+                "IMap({},{})",
+                self.norm_ref_ty_key(k, depth + 1),
+                self.norm_ref_ty_key(v, depth + 1)
+            ),
+            Ty::Array { dims, elem, .. } => {
+                format!("Arr({dims},{})", self.norm_ref_ty_key(elem, depth + 1))
+            }
+            Ty::Tuple(es) => format!(
+                "Tup({})",
+                es.iter()
+                    .map(|e| self.norm_ref_ty_key(e, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Ty::Class { id, args, .. } => format!(
+                "Cls({},{})",
+                id.0,
+                args.iter()
+                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Ty::Trait { id, args, .. } => format!(
+                "Tr({},{})",
+                id.0,
+                args.iter()
+                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Ty::Object { .. } => "Obj".to_owned(),
+            Ty::Datatype { id, args, .. } => format!(
+                "Dt({},{})",
+                id.0,
+                args.iter()
+                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Ty::Subset { id, base, args, .. } => format!(
+                "Sub({},{},{})",
+                id.0,
+                self.norm_ref_ty_key(base, depth + 1),
+                args.iter()
+                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Ty::Newtype { id, base, .. } => {
+                format!("Nt({},{})", id.0, self.norm_ref_ty_key(base, depth + 1))
+            }
+            Ty::Arrow { kind, params, ret } => format!(
+                "Arrow({kind:?},{}->{})",
+                params
+                    .iter()
+                    .map(|p| self.norm_ref_ty_key(p, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                self.norm_ref_ty_key(ret, depth + 1)
+            ),
+            _ => canonical_ty_key(ty),
+        }
+    }
+
     #[must_use]
-    pub fn dtype_assumption(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
-        let (tag, nullable) = match ty.unwrap_subset_base() {
-            Ty::Class { id, nullable, .. } => (i64::from(id.0), *nullable),
-            Ty::Array { dims, nullable, .. } => (-i64::try_from(*dims).unwrap_or(1), *nullable),
+    pub fn ref_type_tag(&self, ty: &Ty) -> Option<i64> {
+        let key = match ty.unwrap_subset_base() {
+            Ty::Array { dims, elem, .. } if self.ty_is_concrete_runtime_rec(elem, 0) => {
+                format!("Arr:{dims}:{}", self.norm_ref_ty_key(elem, 0))
+            }
+            Ty::Class { id, args, .. }
+                if !args.is_empty()
+                    && args.iter().all(|a| self.ty_is_concrete_runtime_rec(a, 0)) =>
+            {
+                let args_k = args
+                    .iter()
+                    .map(|a| self.norm_ref_ty_key(a, 0))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("Cls:{}:{args_k}", id.0)
+            }
             _ => return None,
         };
-        let eq = BoogieExpr::eq(
-            BoogieExpr::app("dtype", vec![expr.clone()]),
-            BoogieExpr::int(tag),
-        );
-        if nullable {
-            Some(BoogieExpr::implies(
-                BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
-                eq,
-            ))
-        } else {
-            Some(eq)
+        let mut map = self.concrete_ref_type_tags.borrow_mut();
+        if let Some(&tag) = map.get(&key) {
+            return Some(tag);
         }
+        let next = i64::try_from(map.len() + 1).unwrap_or(1);
+        let tag = if key.starts_with("Arr:") {
+            -(1_000_000 + next)
+        } else {
+            1_000_000 + next
+        };
+        map.insert(key, tag);
+        Some(tag)
+    }
+
+    fn dtype_assumption_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
+        let base_ty = ty.unwrap_subset_base();
+        match base_ty {
+            Ty::Set(elem) | Ty::ISet(elem) if depth < 3 => {
+                let bx_name = format!("$bx_d_{depth}");
+                let bx_v = BoogieExpr::var(&bx_name);
+                let elem_e = self.unbox_expr(bx_v.clone(), elem);
+                let da = self.dtype_assumption_at(&elem_e, elem, depth + 1)?;
+                let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
+                let triggers = if self.ref_type_tag(elem).is_some() {
+                    vec![vec![mem.clone()]]
+                } else {
+                    vec![vec![mem.clone(), BoogieExpr::app("dtype", vec![elem_e])]]
+                };
+                Some(BoogieExpr::forall(
+                    vec![(bx_name, BoogieSort::Box)],
+                    triggers,
+                    Some(10),
+                    BoogieExpr::implies(mem, da),
+                ))
+            }
+            Ty::Class { id, nullable, .. } => {
+                let mut eq = BoogieExpr::eq(
+                    BoogieExpr::app("dtype", vec![expr.clone()]),
+                    BoogieExpr::int(i64::from(id.0)),
+                );
+                if let Some(rtag) = self.ref_type_tag(base_ty) {
+                    eq = BoogieExpr::and(
+                        eq,
+                        BoogieExpr::eq(
+                            BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
+                            BoogieExpr::int(rtag),
+                        ),
+                    );
+                }
+                if *nullable {
+                    Some(BoogieExpr::implies(
+                        BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
+                        eq,
+                    ))
+                } else {
+                    Some(eq)
+                }
+            }
+            Ty::Array { dims, nullable, .. } => {
+                let mut eq = BoogieExpr::eq(
+                    BoogieExpr::app("dtype", vec![expr.clone()]),
+                    BoogieExpr::int(-i64::try_from(*dims).unwrap_or(1)),
+                );
+                if let Some(rtag) = self.ref_type_tag(base_ty) {
+                    eq = BoogieExpr::and(
+                        eq,
+                        BoogieExpr::eq(
+                            BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
+                            BoogieExpr::int(rtag),
+                        ),
+                    );
+                }
+                if *nullable {
+                    Some(BoogieExpr::implies(
+                        BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
+                        eq,
+                    ))
+                } else {
+                    Some(eq)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn dtype_assumption(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        self.dtype_assumption_at(expr, ty, 0)
     }
 
     #[must_use]

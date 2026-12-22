@@ -3583,3 +3583,163 @@ lemma FoldingIncL(xs: List<int>)
         "unannotated lambda binder b in b + length(ys) widens to int",
     );
 }
+
+#[test]
+fn multiset_difference_intersection_disjoint_and_cardinality() {
+    let src = r"
+method CheckMultiSets(a: multiset<int>, b: multiset<int>) {
+  var ms := multiset{1, 1, 1};
+  var ms2 := multiset{3};
+  assert ((ms - multiset{1}) - multiset{1}) != multiset{};
+  assert ((ms - multiset{1}) - multiset{1}) - multiset{1} == multiset{};
+  assert ms2 - ms == ms2;
+  assert ms - multiset{1} == multiset{1, 1};
+  assert !(multiset{1} !! multiset{1});
+  assert ms !! ms2;
+  assert (ms * multiset{1, 3}) == multiset{1};
+  assert |ms - multiset{1}| == 2;
+  assert |a - b| + |b - a| + 2 * |a * b| == |a + b|;
+}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        src,
+        "multiset difference, intersection, disjoint, and cardinality",
+    );
+}
+
+#[test]
+fn runtime_ref_type_tags_and_opaque_param_soundness() {
+    let ok_src = r"
+class Node {}
+class Stack {}
+class CP<T, U> {}
+class Holder {
+  var n: set<Node?>
+  method M(v: Stack) {
+    var n': set<object?> := n;
+    assert v !in n';
+  }
+  method A0(a: CP?<int, Holder>, b: CP?<int, object>) {
+    var x: object? := a;
+    var y: object? := b;
+    assert x == y ==> x == null;
+  }
+  method A1(a: CP?<int, Holder>) {
+    var x: object? := a;
+    assert forall b: CP?<int, Stack> {:nowarn} :: x == b ==> b == null;
+  }
+}
+method Aliasing(a: array<(int, int)>, b: array<(int, int, ghost int)>, c: array<(int, ghost int)>) {
+  assert a as object != b;
+  assert a as object != c;
+}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        ok_src,
+        "concrete array and class runtime ref type tags",
+    );
+
+    let opaque_src = r"
+abstract module OpaqueTypes {
+  type P<A>
+  method DifferentTypes(a: array<P<int>>, b: array<P<bool>>)
+    ensures a != b as object
+  {}
+}
+";
+    assert_verify_err(
+        &["--no-cache"],
+        opaque_src,
+        "unrefined opaque type parameter must not be assumed distinct",
+    );
+}
+
+#[test]
+fn induction_refutation_let_such_that_and_wide_bv_char_fail_fast() {
+    let ind_src = r"
+datatype Tree<T> = Leaf(T) | Branch(Tree<T>, Tree<T>)
+ghost function LeafCount<G>(tree: Tree<G>): int {
+  match tree
+  case Leaf(_) => 1
+  case Branch(l, r) => LeafCount(l) + LeafCount(r)
+}
+method NotATheorem0<T>(tree: Tree<T>) {
+  assert forall t: Tree<T> {:induction} :: LeafCount(t) % 2 == 1;
+}
+";
+    let start = std::time::Instant::now();
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--verification-time-limit:10",
+        "--stdin",
+    ])
+    .expect("opts");
+    let mut buf = Vec::new();
+    let exit = run_with_options(&opts, Some(ind_src.to_owned()), &mut buf);
+    let out = String::from_utf8_lossy(&buf);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("assertion might not hold"), "out={out}");
+    assert!(!out.contains("timed out"), "out={out}");
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+
+    let lst_src = r"
+function fSetToSeq<T>(t: set<T>): seq<T> {
+  if |t| == 0 then []
+  else
+    var e :| e in t;
+    [e] + fSetToSeq(t - {e})
+}
+";
+    let start = std::time::Instant::now();
+    buf.clear();
+    let exit = run_with_options(&opts, Some(lst_src.to_owned()), &mut buf);
+    let out = String::from_utf8_lossy(&buf);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(!out.contains("timed out"), "out={out}");
+    assert!(start.elapsed().as_secs() < 15, "took {:?}", start.elapsed());
+
+    let bv_src = r"
+type NotSpace = ch: char | ch != ' '
+method CharBigBv(big: bv1024) returns (nr: NotSpace) {
+  nr := big as NotSpace;
+}
+";
+    let start = std::time::Instant::now();
+    buf.clear();
+    let exit = run_with_options(&opts, Some(bv_src.to_owned()), &mut buf);
+    let out = String::from_utf8_lossy(&buf);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(
+        out.contains("result of conversion is not guaranteed to be of type 'char'"),
+        "out={out}"
+    );
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn auto_init_out_param_and_multi_binder_reads_comprehension() {
+    let src = r"
+datatype Term = S | K | Apply(car: Term, cdr: Term)
+lemma PartialOut(t: Term) returns (r: Term, u: Term)
+  ensures r == t
+{
+  r := t;
+}
+function Max(x: int, y: int): int { if x > y then x else y }
+function MaxF<T(!new)>(f: T ~> int, ts: seq<T>, default: int): int
+  reads set x, y | x in ts && y in f.reads(x) :: y
+  requires forall t: T | t in ts :: f.requires(t)
+{
+  if ts == [] then default
+  else Max(f(ts[0]), MaxF(f, ts[1..], default))
+}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        src,
+        "auto-init out-param on partial path and multi-binder set comprehension reads",
+    );
+}
