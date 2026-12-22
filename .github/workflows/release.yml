@@ -137,8 +137,10 @@ jobs:
 
       - name: Dry-run pack
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm pack --dry-run npm/bayleaf
+        working-directory: npm/bayleaf
+        run: npm pack --dry-run
 
       - name: Publish @ontoapp/bayleaf with npm Trusted Publishing (OIDC)
         if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.meta.outputs.already_published != 'true'
-        run: npm publish npm/bayleaf --provenance --access public
+        working-directory: npm/bayleaf
+        run: npm publish --provenance --access public
