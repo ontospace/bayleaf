@@ -3308,3 +3308,86 @@ lemma PushUpCastIntoLShift(v: bv64, idx: nat)
         "smt.arith.solver=6 forwarded to in-process Z3",
     );
 }
+
+#[test]
+fn least_predicate_prefix_prunes_unrelated_and_fails_fast() {
+    let src = r"
+datatype Cmd = Inc | Seq(Cmd, Cmd) | Repeat(Cmd)
+
+least predicate BigStep(c: Cmd, s: int, t: int) {
+  match c
+  case Inc => t == s + 1
+  case Seq(a, b) => exists m :: BigStep(a, s, m) && BigStep(b, m, t)
+  case Repeat(body) => s == t || exists m :: BigStep(body, s, m) && BigStep(c, m, t)
+}
+
+least predicate UnrelatedPred[nat](c: Cmd, s: int) {
+  match c
+  case Inc => s == 0
+  case Seq(a, b) => UnrelatedPred(a, s) && UnrelatedPred(b, s)
+  case Repeat(body) => UnrelatedPred(body, s)
+}
+
+least lemma {:induction false} MonotonicNoInd(c: Cmd, s: int, t: int)
+  requires BigStep(c, s, t)
+  ensures s <= t
+{}
+";
+    let log_path =
+        std::env::temp_dir().join(format!("bayleaf-least-prune-{}.smt2", std::process::id()));
+    let log_arg = format!("--solver-log={}", log_path.display());
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--verification-time-limit:10",
+        &log_arg,
+        "--stdin",
+    ])
+    .expect("parse verify args");
+    let mut out_buf = Vec::new();
+    let start = std::time::Instant::now();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out_buf);
+    let elapsed = start.elapsed();
+    let out = String::from_utf8_lossy(&out_buf).into_owned();
+    let smt2 = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(
+        elapsed.as_secs() < 5,
+        "failing least lemma took {elapsed:?}: {out}"
+    );
+    let mono_vc = smt2
+        .split("; --- ")
+        .find(|sec| {
+            sec.lines()
+                .next()
+                .is_some_and(|hdr| hdr.contains("MonotonicNoInd"))
+        })
+        .expect("missing MonotonicNoInd VC in solver log");
+    assert!(
+        !mono_vc.contains("UnrelatedPred"),
+        "BigStep VC leaked UnrelatedPred via ORD:\n{mono_vc}"
+    );
+}
+
+#[test]
+fn mixed_bv64_bv128_shift_verifies_fast_without_isolate() {
+    let src = r"
+lemma PushUpCastIntoLShift(v: bv64, idx: nat)
+  requires idx <= 64
+  requires v as bv128 << idx < 1 << 64
+  ensures (v as bv128 << idx) as bv64 == v as bv64 << idx
+{}
+";
+    let start = std::time::Instant::now();
+    assert_verify_ok(
+        &["--no-cache", "--verification-time-limit:10"],
+        src,
+        "mixed bv64/bv128 shift verifies cleanly without --isolate-assertions",
+    );
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "mixed bv shift took {:?}",
+        start.elapsed()
+    );
+}

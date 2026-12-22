@@ -454,7 +454,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     let is_greatest = f.kind == FunctionKind::GreatestPredicate;
     let is_twostate = is_twostate_fn(f);
     let prefix_name = format!("{}#", f.boogie_name);
-    let uses = vec![f.boogie_name.clone(), prefix_name.clone(), "ORD".to_owned()];
+    let uses = vec![f.boogie_name.clone(), prefix_name.clone()];
 
     let mut params = vec![
         ("$ly".to_owned(), BoogieSort::LayerType),
@@ -667,7 +667,10 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     let p_pref_ls_lz = p_prefix_call(step_lz, k_var.clone());
 
     if is_greatest {
-        let p_intro_head = p_call_with_ly(f.is_recursive.then(|| BoogieExpr::var("$ly")));
+        let p_intro_head = p_call_with_ly(
+            f.is_recursive
+                .then(|| BoogieExpr::app("$LS", vec![BoogieExpr::var("$ly")])),
+        );
         let mut intro_qvars = if f.is_recursive {
             let mut vs = vec![("$ly".to_owned(), BoogieSort::LayerType)];
             vs.extend(req_params.iter().cloned());
@@ -728,7 +731,10 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             uses: uses.clone(),
         });
 
-        let p_elim_head = p_call_with_ly(f.is_recursive.then(|| BoogieExpr::var("$ly")));
+        let p_elim_head = p_call_with_ly(
+            f.is_recursive
+                .then(|| BoogieExpr::app("$LS", vec![BoogieExpr::var("$ly")])),
+        );
         let elim_qvars = if f.is_recursive {
             let mut vs = vec![("$ly".to_owned(), BoogieSort::LayerType)];
             vs.extend(req_params.iter().cloned());

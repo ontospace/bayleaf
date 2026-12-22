@@ -6686,6 +6686,7 @@ fn build_multi_assert_forall_ih(
     } else {
         BoogieExpr::and(base_goal, step_goal)
     };
+    let triggers = collect_ih_triggers(&ih_goal, &qvars);
     let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
         BoogieExpr::implies(g, ih_goal)
     } else {
@@ -6694,10 +6695,140 @@ fn build_multi_assert_forall_ih(
     Some(BoogieExpr::Quant {
         is_forall: true,
         vars: qvars,
-        triggers: Vec::new(),
+        triggers,
         weight: None,
         body: Box::new(ih_body),
     })
+}
+
+fn ih_expr_mentions_var(e: &BoogieExpr, target: &str) -> bool {
+    match e {
+        BoogieExpr::Var(n) => n == target,
+        BoogieExpr::App(_, args) => args.iter().any(|a| ih_expr_mentions_var(a, target)),
+        BoogieExpr::Unary(_, x)
+        | BoogieExpr::BvZeroExtend(_, x)
+        | BoogieExpr::BvExtract(_, _, x)
+        | BoogieExpr::BvToInt(x)
+        | BoogieExpr::IntToBv(_, x)
+        | BoogieExpr::ConstArray(_, _, x) => ih_expr_mentions_var(x, target),
+        BoogieExpr::Binary(_, a, b) | BoogieExpr::Select(a, b) => {
+            ih_expr_mentions_var(a, target) || ih_expr_mentions_var(b, target)
+        }
+        BoogieExpr::Ite(a, b, c) | BoogieExpr::Store(a, b, c) => {
+            ih_expr_mentions_var(a, target)
+                || ih_expr_mentions_var(b, target)
+                || ih_expr_mentions_var(c, target)
+        }
+        BoogieExpr::Let(bs, body) => {
+            bs.iter().any(|(_, v)| ih_expr_mentions_var(v, target))
+                || (!bs.iter().any(|(n, _)| n == target) && ih_expr_mentions_var(body, target))
+        }
+        BoogieExpr::Quant { vars, body, .. } => {
+            !vars.iter().any(|(n, _)| n == target) && ih_expr_mentions_var(body, target)
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _) => false,
+    }
+}
+
+fn is_bad_ih_trigger_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "DtRank"
+            | "BoxRank"
+            | "Seq#Rank"
+            | "LitInt"
+            | "LitBool"
+            | "LitDt"
+            | "LitBox"
+            | "Box_Int"
+            | "Box_Bool"
+            | "Box_Dt"
+            | "Box_Ref"
+            | "Unbox_Int"
+            | "Unbox_Bool"
+            | "Unbox_Dt"
+            | "Unbox_Ref"
+            | "Mul"
+            | "Div"
+            | "Mod"
+    ) || name.starts_with("$Is")
+        || name.starts_with("is#")
+        || name.ends_with("#requires")
+        || name.ends_with("#canCall")
+}
+
+fn collect_ih_triggers(expr: &BoogieExpr, qvars: &[(String, BoogieSort)]) -> Vec<Vec<BoogieExpr>> {
+    fn walk(e: &BoogieExpr, names: &[&str], out: &mut Vec<BoogieExpr>) {
+        if out.len() >= 4 {
+            return;
+        }
+        match e {
+            BoogieExpr::App(name, args) => {
+                if !is_bad_ih_trigger_fn(name)
+                    && names.iter().all(|n| ih_expr_mentions_var(e, n))
+                    && !args.iter().any(|a| {
+                        matches!(
+                            a,
+                            BoogieExpr::Binary(
+                                BBinOp::Add | BBinOp::Sub | BBinOp::Mul | BBinOp::Div | BBinOp::Mod,
+                                ..
+                            )
+                        )
+                    })
+                    && !out.contains(e)
+                {
+                    out.push(e.clone());
+                    return;
+                }
+                for a in args {
+                    walk(a, names, out);
+                }
+            }
+            BoogieExpr::Unary(_, x)
+            | BoogieExpr::BvZeroExtend(_, x)
+            | BoogieExpr::BvExtract(_, _, x)
+            | BoogieExpr::BvToInt(x)
+            | BoogieExpr::IntToBv(_, x)
+            | BoogieExpr::ConstArray(_, _, x) => walk(x, names, out),
+            BoogieExpr::Binary(_, a, b) | BoogieExpr::Select(a, b) => {
+                walk(a, names, out);
+                walk(b, names, out);
+            }
+            BoogieExpr::Ite(a, b, c) | BoogieExpr::Store(a, b, c) => {
+                walk(a, names, out);
+                walk(b, names, out);
+                walk(c, names, out);
+            }
+            BoogieExpr::Let(bs, body) => {
+                for (_, v) in bs {
+                    walk(v, names, out);
+                }
+                walk(body, names, out);
+            }
+            BoogieExpr::Quant { .. }
+            | BoogieExpr::Var(_)
+            | BoogieExpr::BoolLit(_)
+            | BoogieExpr::IntLit(_)
+            | BoogieExpr::RealLit(_)
+            | BoogieExpr::BvLit(_, _) => {}
+        }
+    }
+    let names: Vec<&str> = qvars.iter().map(|(n, _)| n.as_str()).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    walk(expr, &names, &mut found);
+    // Prefer $LZ triggers over $LS($LZ) triggers if present to avoid unfolding loops.
+    if found.iter().any(|e| ih_expr_mentions_var(e, "$LZ")) {
+        found.retain(|e| {
+            !matches!(e, BoogieExpr::App(_, args) if args.iter().any(|a| matches!(a, BoogieExpr::App(n, _) if n == "$LS")))
+        });
+    }
+    found.into_iter().map(|e| vec![e]).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -6813,6 +6944,8 @@ fn lower_assert_forall_induction(
             ih_guards.push(lower_expr(pb.ctx, r, &q_env, ih_fuel.clone()));
         }
         let ih_goal = lower_expr(pb.ctx, body, &q_env, ih_fuel);
+        let qvars = vec![(qname, qsort)];
+        let triggers = collect_ih_triggers(&ih_goal, &qvars);
         let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
             BoogieExpr::implies(g, ih_goal)
         } else {
@@ -6820,8 +6953,8 @@ fn lower_assert_forall_induction(
         };
         then_cmds.push(BoogieCmd::Assume(BoogieExpr::Quant {
             is_forall: true,
-            vars: vec![(qname, qsort)],
-            triggers: Vec::new(),
+            vars: qvars,
+            triggers,
             weight: None,
             body: Box::new(ih_body),
         }));

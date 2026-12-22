@@ -2538,7 +2538,12 @@ fn coerce_bv_shift_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
     if let BoogieExpr::IntLit(s) = &inner {
         return BoogieExpr::BvLit(s.clone(), w);
     }
-    let k = w.bit_width().min(w).max(1);
+    // Unify shift amounts across bv8..bv128 onto int2bv(8) so mixed widths share one encoding.
+    let k = if (8..=255).contains(&w) {
+        8
+    } else {
+        w.bit_width().min(w).max(1)
+    };
     let narrow = BoogieExpr::IntToBv(k, Box::new(inner));
     if k < w {
         BoogieExpr::BvZeroExtend(w - k, Box::new(narrow))
