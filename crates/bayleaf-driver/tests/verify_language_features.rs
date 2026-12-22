@@ -571,7 +571,7 @@ ghost predicate R2(x: int) { exists y :: R1(x, y) }
 
 lemma CheckAssumeFuel(x: int)
 {
-  assume R2(x);
+  assume {:axiom} R2(x);
   assert exists y :: R1(x, y);
 }
 ";
@@ -858,7 +858,7 @@ ghost predicate ProvedProp(x: int)
 lemma ProveIt()
   ensures ProvedProp(12)
 {
-  assume ProvedProp(12);
+  assume {:axiom} ProvedProp(12);
 }
 
 ghost function ProvedAssertBy(): (i: int)

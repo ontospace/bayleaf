@@ -231,7 +231,7 @@ fn render_generated_tests(
             sanitize_test_id(&f.full_name),
             test_count
         );
-        let _ = writeln!(out, "  var _r := {}({});", f.full_name, args.join(", "));
+        let _ = writeln!(out, "  var result := {}({});", f.full_name, args.join(", "));
         out.push_str("  expect true;\n}\n");
         test_count += 1;
     }
@@ -258,7 +258,7 @@ fn render_generated_tests(
         if m.returns.is_empty() {
             let _ = writeln!(out, "  {}({});", m.full_name, args.join(", "));
         } else {
-            let rets: Vec<String> = (0..m.returns.len()).map(|i| format!("_out_{i}")).collect();
+            let rets: Vec<String> = (0..m.returns.len()).map(|i| format!("out_{i}")).collect();
             let _ = writeln!(
                 out,
                 "  var {} := {}({});",

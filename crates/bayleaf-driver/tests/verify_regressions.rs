@@ -1646,7 +1646,7 @@ method MonotonicCopyFromBound(n: int) returns (b: int)
 #[allow(clippy::literal_string_with_formatting_args)]
 fn fdim_such_that_induction_autocontracts_and_refinement() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class HeapBox {
   var n: int
@@ -1736,7 +1736,7 @@ module M1 refines M0 {
 #[test]
 fn method_call_this_wrapper_fuel_ctor_refinement_and_widening() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class Receiver {
   var last: int
@@ -1845,7 +1845,7 @@ lemma AddRecLemma()
 #[test]
 fn lit_unroll_ref_multiset_update_refinement_import_stmtexpr_targs_and_such_that() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class ListNode<T> {
   ghost var repr: set<object>
@@ -1946,7 +1946,7 @@ class DigitField {
 #[test]
 fn calc_implies_opaque_multiset_prefix_targs_nonlit_ctor_and_rlimit() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 ghost predicate PredA(x: int)
 ghost predicate PredB(x: int)
@@ -2299,7 +2299,7 @@ method WalkSet(S: set<Node>, root: Node)
 #[test]
 fn multistage_skeleton_refinement() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 abstract module M0 {
   method CountDown(n: int) returns (r: int)
@@ -2458,7 +2458,7 @@ method TestDistinct()
 #[test]
 fn seq_index_no_matching_loop_field_trigger() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class Node {
   var children: seq<Node>
