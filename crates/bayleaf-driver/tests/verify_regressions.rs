@@ -3260,3 +3260,31 @@ fn enforces_dafny_411_ordering_operand_rules() {
         assert_eq!(exit, ExitValue::Success, "ok={ok} out={out}");
     }
 }
+
+#[test]
+fn rejects_cardinality_on_non_finite_collection_types() {
+    for bad in [
+        "method M(x: int) { var n := |x|; }",
+        "method M(s: iset<int>) { var n := |s|; }",
+        "method M(m: imap<int, int>) { var n := |m|; }",
+        "method M(b: bool) { var n := |b|; }",
+    ] {
+        let (exit, out) = resolve_src(bad, &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "bad={bad} out={out}");
+        assert!(
+            out.contains("size operator expects a collection argument"),
+            "bad={bad} out={out}"
+        );
+    }
+
+    for ok in [
+        "method M(s: set<int>) { var n := |s|; }",
+        "method M(q: seq<int>) { var n := |q|; }",
+        r#"method M() { var n := |"hi"|; }"#,
+        "method M(ms: multiset<int>) { var n := |ms|; }",
+        "method M(m: map<int, int>) { var n := |m|; }",
+    ] {
+        let (exit, out) = resolve_src(ok, &[]);
+        assert_eq!(exit, ExitValue::Success, "ok={ok} out={out}");
+    }
+}

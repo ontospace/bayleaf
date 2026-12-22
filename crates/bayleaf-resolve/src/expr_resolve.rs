@@ -753,6 +753,21 @@ fn resolve_collection_or_tuple_expr(
         ),
         Expr::Cardinality(inner, sp) => {
             let r = resolve_expr(ctx, scope, inner, None);
+            let rty = ctx.unifier.resolve(&r.ty);
+            if !matches!(
+                rty.unwrap_newtype_and_subset_base(),
+                Ty::Seq(_)
+                    | Ty::Set(_)
+                    | Ty::MultiSet(_)
+                    | Ty::Map(_, _)
+                    | Ty::Error
+                    | Ty::Proxy(_)
+            ) {
+                ctx.error(
+                    *sp,
+                    format!("size operator expects a collection argument (instead got {rty})"),
+                );
+            }
             TypedExpr {
                 kind: TypedExprKind::Cardinality(Box::new(r)),
                 ty: Ty::Nat,

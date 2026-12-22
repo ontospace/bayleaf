@@ -362,5 +362,12 @@ method Inc(x: int) returns (y: int)
         let bad_ord = resolve_dafny(r#"method M() { var b := "a" >= "b"; }"#, "ord.dfy");
         assert!(bad_ord.contains("\"ok\":false"), "bad_ord={bad_ord}");
         assert!(bad_ord.contains("arguments to >="), "bad_ord={bad_ord}");
+
+        let bad_card = resolve_dafny("method M(x: int) { var n := |x|; }", "card.dfy");
+        assert!(bad_card.contains("\"ok\":false"), "bad_card={bad_card}");
+        assert!(
+            bad_card.contains("size operator expects a collection argument"),
+            "bad_card={bad_card}"
+        );
     }
 }
