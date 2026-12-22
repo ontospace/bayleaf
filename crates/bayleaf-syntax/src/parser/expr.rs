@@ -72,6 +72,7 @@ impl Parser<'_> {
         let id = self.parse_ident("lambda parameter expected");
         let specs = self.parse_lambda_spec_clauses();
         if self.eat(&TokenKind::FatArrow) {
+            self.check_declared_ident(&id, true);
             let body = self.parse_expr();
             let sp = start.merge(expr_span(&body));
             return Some(Expr::Lambda {
@@ -953,6 +954,13 @@ impl Parser<'_> {
                 let end = self.expect(&TokenKind::RParen, "')' expected after 'allocated'");
                 Expr::Allocated(Box::new(inner), start.merge(end))
             }
+            TokenKind::KwAssigned if matches!(self.peek_kind(1), TokenKind::LParen) => {
+                self.advance();
+                Expr::Ident(crate::ast::Ident {
+                    name: "assigned".to_owned(),
+                    span: start,
+                })
+            }
             TokenKind::KwUnchanged => {
                 self.advance();
                 let at_label = self.parse_optional_at_label();
@@ -1116,6 +1124,7 @@ impl Parser<'_> {
                 } else {
                     None
                 };
+                self.check_declared_ident(&name, true);
                 params.push(crate::ast::BoundVar {
                     attrs,
                     name,

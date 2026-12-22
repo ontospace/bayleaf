@@ -181,6 +181,7 @@ impl Parser<'_> {
             TokenKind::KwLabel => {
                 self.advance();
                 let label = self.parse_ident_or_int("label name expected");
+                self.check_declared_ident(&label, false);
                 self.expect(&TokenKind::Colon, "':' expected after label");
                 let stmt = self.parse_stmt();
                 let end = self.prev_span();
@@ -984,6 +985,7 @@ impl Parser<'_> {
                     if crate::parser::is_reserved_type_ident(&name.name) {
                         self.error(name.span, "invalid Ident");
                     }
+                    self.check_declared_ident(&name, true);
                     vars.push(BoundVar {
                         attrs,
                         name,
@@ -1019,6 +1021,7 @@ impl Parser<'_> {
         if crate::parser::is_reserved_type_ident(&name.name) {
             self.error(name.span, "invalid Ident");
         }
+        self.check_declared_ident(&name, true);
         BoundVar {
             attrs,
             name,
@@ -1151,6 +1154,7 @@ impl Parser<'_> {
             }
             if path.len() == 1 {
                 let id = path.pop().expect("len == 1");
+                self.check_declared_ident(&id, false);
                 return Pattern::Ident(id);
             }
             let end = self.prev_span();

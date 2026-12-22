@@ -41,8 +41,11 @@ jobs:
           key: dafny-tests-${{ hashFiles('.dafny-version') }}
       - name: Fetch upstream Dafny LitTest suite
         run: ./scripts/setup_dafny_tests.sh
-      - name: Run compat smoke checks and upstream Dafny LitTest parse suite
+      - name: Run compat smoke, mutation, parse, and verify parity suites
         run: |
           cargo build --release --bin bayleaf --bin compat-harness
           ./target/release/compat-harness --smoke-only
+          ./target/release/compat-harness --mutation
           ./target/release/compat-harness --upstream-parse
+          ./target/release/compat-harness --verify-lit
+          cargo test -p bayleaf-wasm

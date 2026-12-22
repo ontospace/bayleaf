@@ -23,6 +23,7 @@ impl Parser<'_> {
                 TypeVariance::Invariant
             };
             let name = self.parse_ident("type parameter name expected");
+            self.check_declared_ident(&name, false);
             let characteristics = self.parse_type_characteristics();
             let mut bounds = Vec::new();
             if self.eat(&TokenKind::KwExtends) {

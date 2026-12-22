@@ -159,17 +159,16 @@ impl Parser<'_> {
             TokenKind::KwGhost => *is_ghost = true,
             TokenKind::KwOpaque => *is_opaque = true,
             TokenKind::KwTwostate => *fixity = DeclFixity::Twostate,
-            TokenKind::KwLeast => *fixity = DeclFixity::Least,
+            TokenKind::KwLeast | TokenKind::KwInductive => *fixity = DeclFixity::Least,
             TokenKind::KwGreatest => *fixity = DeclFixity::Greatest,
             TokenKind::Ident(s) if s == "replaceable" => {
                 *is_abstract = true;
                 *is_replaceable = true;
             }
-            TokenKind::Ident(s) if s == "inductive" => *fixity = DeclFixity::Least,
-            TokenKind::Ident(s) if s == "copredicate" => {
+            TokenKind::KwCopredicate => {
                 return Some(ModifierAction::Copredicate);
             }
-            TokenKind::Ident(s) if s == "colemma" => {
+            TokenKind::KwColemma => {
                 return Some(ModifierAction::Colemma);
             }
             _ => return None,
@@ -229,18 +228,17 @@ impl Parser<'_> {
         let saved_opts = self.opts.clone();
         self.apply_options_attrs(&attrs);
         let name = self.parse_qualified_ident("module name expected");
+        for seg in &name {
+            self.check_declared_ident(seg, false);
+        }
         let mut is_replaces = false;
         let refines = if self.eat(&TokenKind::KwRefines) {
-            if matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "replaces")
-                && is_ident_like(self.peek_kind(1))
-            {
+            if self.eat(&TokenKind::KwReplaces) {
                 is_replaces = true;
-                self.advance();
             }
             Some(self.parse_qualified_ident("refined module name expected"))
-        } else if matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "replaces") {
+        } else if self.eat(&TokenKind::KwReplaces) {
             is_replaces = true;
-            self.advance();
             Some(self.parse_qualified_ident("refined module name expected"))
         } else {
             None
@@ -411,6 +409,7 @@ impl Parser<'_> {
         let start = self.advance().span;
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident("datatype name expected");
+        self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
         let mut is_refining = self.eat(&TokenKind::Ellipsis);
         let extends = self.parse_extends();
@@ -431,7 +430,9 @@ impl Parser<'_> {
                     let sp = self.advance().span;
                     crate::ast::Ident { name: s, span: sp }
                 } else {
-                    self.parse_ident("datatype constructor name expected")
+                    let id = self.parse_ident("datatype constructor name expected");
+                    self.check_declared_ident(&id, false);
+                    id
                 };
                 let params = if self.at(&TokenKind::LParen) {
                     self.parse_params(true)
@@ -475,6 +476,7 @@ impl Parser<'_> {
         let start = self.advance().span;
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident("class name expected");
+        self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
         let mut is_refining = self.eat(&TokenKind::Ellipsis);
         let extends = self.parse_extends();
@@ -496,6 +498,7 @@ impl Parser<'_> {
         let start = self.advance().span;
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident("trait name expected");
+        self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
         let mut is_refining = self.eat(&TokenKind::Ellipsis);
         let extends = self.parse_extends();
@@ -546,6 +549,7 @@ impl Parser<'_> {
         let start = self.advance().span; // type
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident("type name expected");
+        self.check_declared_ident(&name, false);
         let pre_chars = self.parse_type_characteristics();
         let type_params = self.parse_type_params();
         let mut is_refining = self.eat(&TokenKind::Ellipsis);
@@ -558,6 +562,7 @@ impl Parser<'_> {
                 && matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::Pipe);
             if is_subset {
                 let binder = self.parse_ident("subset type variable expected");
+                self.check_declared_ident(&binder, false);
                 let base = if self.eat(&TokenKind::Colon) {
                     Some(self.parse_type())
                 } else {
@@ -603,6 +608,7 @@ impl Parser<'_> {
         let start = self.advance().span; // newtype
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident("newtype name expected");
+        self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
         let mut is_refining = self.eat(&TokenKind::Ellipsis);
         let extends = self.parse_extends();
@@ -615,7 +621,9 @@ impl Parser<'_> {
             let is_constrained = is_ident_like(self.peek_kind(0))
                 && matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::Pipe);
             if is_constrained {
-                constraint_binder = Some(self.parse_ident("newtype binder expected"));
+                let b = self.parse_ident("newtype binder expected");
+                self.check_declared_ident(&b, false);
+                constraint_binder = Some(b);
                 if self.eat(&TokenKind::Colon) {
                     base = Some(self.parse_type());
                 }
@@ -681,6 +689,7 @@ impl Parser<'_> {
         let start = self.advance().span; // const
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident_or_int("const name expected");
+        self.check_declared_ident(&name, false);
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type())
         } else {
@@ -711,6 +720,7 @@ impl Parser<'_> {
         let mut names = Vec::new();
         loop {
             let name = self.parse_ident_or_int("field name expected");
+            self.check_declared_ident(&name, false);
             let ty = if self.eat(&TokenKind::Colon) {
                 Some(self.parse_type())
             } else {
@@ -733,8 +743,10 @@ impl Parser<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn parse_function(&mut self, mut attrs: Vec<Attribute>, mods: DeclModifiers) -> FunctionDecl {
-        let is_predicate = matches!(self.peek_kind(0), TokenKind::KwPredicate)
-            || matches!(self.peek_kind(0), TokenKind::Ident(s) if s == "copredicate");
+        let is_predicate = matches!(
+            self.peek_kind(0),
+            TokenKind::KwPredicate | TokenKind::KwCopredicate
+        );
         let start = self.advance().span;
         let has_method_kw = self.eat(&TokenKind::KwMethod);
         attrs.extend(self.parse_attributes());
@@ -749,6 +761,7 @@ impl Parser<'_> {
             (DeclFixity::Normal, false, false) => FunctionKind::Function,
         };
         let name = self.parse_ident_or_int("function name expected");
+        self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
         let k_type = self.parse_optional_k_type();
         if k_type.is_some()
@@ -800,6 +813,7 @@ impl Parser<'_> {
                     self.advance(); // (
                     let _r_attrs = self.parse_attributes();
                     let r_name = self.parse_ident("return name expected");
+                    self.check_declared_ident(&r_name, false);
                     self.expect(&TokenKind::Colon, "':' expected after return name");
                     let r_ty = self.parse_type();
                     self.expect(&TokenKind::RParen, "')' expected after named return");
@@ -885,7 +899,7 @@ impl Parser<'_> {
     fn parse_method(&mut self, mut attrs: Vec<Attribute>, mods: DeclModifiers) -> MethodDecl {
         let kind = match self.peek_kind(0) {
             TokenKind::KwConstructor => MethodKind::Constructor,
-            TokenKind::Ident(s) if s == "colemma" => MethodKind::GreatestLemma,
+            TokenKind::KwColemma => MethodKind::GreatestLemma,
             TokenKind::KwLemma if mods.fixity == DeclFixity::Twostate => MethodKind::TwostateLemma,
             TokenKind::KwLemma if mods.fixity == DeclFixity::Least => MethodKind::LeastLemma,
             TokenKind::KwLemma if mods.fixity == DeclFixity::Greatest => MethodKind::GreatestLemma,
@@ -902,7 +916,9 @@ impl Parser<'_> {
         {
             None
         } else {
-            Some(self.parse_ident_or_int("method name expected"))
+            let id = self.parse_ident_or_int("method name expected");
+            self.check_declared_ident(&id, false);
+            Some(id)
         };
         let type_params = self.parse_type_params();
         let k_type = self.parse_optional_k_type();
@@ -953,6 +969,7 @@ impl Parser<'_> {
         let start = self.advance().span; // iterator
         attrs.extend(self.parse_attributes());
         let name = self.parse_ident("iterator name expected");
+        self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
         let is_refining = self.eat(&TokenKind::Ellipsis);
         let (params, yields) = if is_refining && !self.at(&TokenKind::LParen) {
@@ -1024,8 +1041,7 @@ impl Parser<'_> {
                 {
                     is_older = true;
                     self.advance();
-                } else if let TokenKind::Ident(s) = self.peek_kind(0)
-                    && s == "nameonly"
+                } else if self.at(&TokenKind::KwNameonly)
                     && !matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::RParen)
                 {
                     self.advance();
@@ -1050,6 +1066,9 @@ impl Parser<'_> {
                 (None, Some(self.parse_type()))
             } else {
                 let n = self.parse_ident("parameter name expected");
+                if !allow_nameless {
+                    self.check_declared_ident(&n, false);
+                }
                 let t = if self.eat(&TokenKind::Colon) {
                     Some(self.parse_type())
                 } else {

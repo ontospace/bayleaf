@@ -32,6 +32,7 @@ pub fn resolve_units(
     let mut ctx = ResolverCtx::new();
     ctx.type_system_refresh = opts.type_system_refresh;
     ctx.referrers = opts.referrers;
+    ctx.allow_axioms = opts.allow_axioms;
     let mut pending = PendingUnits::new();
 
     for unit in units {
@@ -69,6 +70,7 @@ pub fn resolve_units(
     finalize_program_types(&mut ctx);
     crate::validate::validate_program(&mut ctx, &pending, opts);
     ctx.program.next_local_id = ctx.next_local_id();
+    ctx.program.warnings = ctx.warnings;
 
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);

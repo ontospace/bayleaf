@@ -128,11 +128,13 @@ pub type SynonymAstEntry = (
 );
 
 /// Shared resolution state across all compilation units.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
     pub modules: Vec<ModuleScope>,
     pub unifier: TypeUnifier,
     pub program: ResolvedProgram,
     pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
@@ -143,6 +145,7 @@ pub struct ResolverCtx {
     pub datatype_owner_mod: HashMap<DefId, usize>,
     pub type_system_refresh: bool,
     pub referrers: bool,
+    pub allow_axioms: bool,
     pub included_files: HashSet<FileId>,
     pub report_unresolved_types: bool,
     pub assume_such_that_spans: HashSet<Span>,
@@ -181,6 +184,7 @@ impl ResolverCtx {
             unifier: TypeUnifier::new(),
             program: ResolvedProgram::default(),
             diagnostics: Vec::new(),
+            warnings: Vec::new(),
             deferred_members: Vec::new(),
             deferred_in_bounds: Vec::new(),
             export_fn_sigs: HashMap::new(),
@@ -191,6 +195,7 @@ impl ResolverCtx {
             datatype_owner_mod: HashMap::new(),
             type_system_refresh: false,
             referrers: false,
+            allow_axioms: false,
             included_files: HashSet::new(),
             report_unresolved_types: false,
             assume_such_that_spans: HashSet::new(),
@@ -290,6 +295,10 @@ impl ResolverCtx {
 
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(span, msg));
+    }
+
+    pub fn warning(&mut self, span: Span, msg: impl Into<String>) {
+        self.warnings.push(Diagnostic::warning(span, msg));
     }
 
     pub fn get_or_create_module(&mut self, parent_idx: usize, path: &[String]) -> usize {

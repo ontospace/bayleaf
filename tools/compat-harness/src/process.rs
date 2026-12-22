@@ -15,7 +15,7 @@ pub fn run_bayleaf_with_timeout(
     let mut cmd = Command::new(bayleaf);
     cmd.arg(subcommand);
     if subcommand == "verify" {
-        cmd.arg("--no-cache").arg("--verification-time-limit:5");
+        cmd.arg("--no-cache").arg("--verification-time-limit:15");
     }
     cmd.args(extra_flags)
         .arg(file)

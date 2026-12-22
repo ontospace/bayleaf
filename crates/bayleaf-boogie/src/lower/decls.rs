@@ -2478,10 +2478,23 @@ fn emit_datatype_exhaustiveness_axioms(
     for dn in disc_names {
         disj = BoogieExpr::or(disj, BoogieExpr::app(dn, vec![d.clone()]));
     }
+    let triggers = if dt.ctors.len() > 1 {
+        disc_names
+            .iter()
+            .map(|dn| {
+                vec![
+                    BoogieExpr::app(dn, vec![d.clone()]),
+                    BoogieExpr::app(is_name, vec![d.clone()]),
+                ]
+            })
+            .collect()
+    } else {
+        vec![vec![BoogieExpr::app(is_name, vec![d.clone()])]]
+    };
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("d".to_owned(), BoogieSort::Datatype)],
-            vec![vec![BoogieExpr::app(is_name, vec![d.clone()])]],
+            triggers,
             None,
             BoogieExpr::implies(BoogieExpr::app(is_name, vec![d]), disj),
         ),
@@ -3481,6 +3494,32 @@ fn const_owner_ty(ctx: &LowerCtx<'_>, owner: DefId) -> Option<Ty> {
         })
 }
 
+fn emit_const_type_constraint(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    lowered: &BoogieExpr,
+    ty: &Ty,
+    env: &HashMap<LocalId, BoogieExpr>,
+    cmds: &mut Vec<BoogieCmd>,
+) {
+    if let (TypedExprKind::SeqDisplay(elems), Ty::Seq(inner)) = (&expr.kind, ty) {
+        for elem in elems {
+            let le = lower_expr(ctx, elem, env, None);
+            emit_const_type_constraint(ctx, elem, &le, inner, env, cmds);
+        }
+        return;
+    }
+    if let Some(tc) = ctx.type_constraint(lowered, ty) {
+        let meta = ctx.alloc_assert(
+            expr.span,
+            None,
+            format!("constant initializer must satisfy type '{ty}'"),
+            "well-formedness",
+        );
+        cmds.push(BoogieCmd::Assert(meta, tc));
+    }
+}
+
 fn emit_const_wf_proc(
     ctx: &mut LowerCtx<'_>,
     c: &bayleaf_resolve::ConstHir,
@@ -3510,15 +3549,7 @@ fn emit_const_wf_proc(
     let mut wf_guards = Vec::new();
     wf_expr(ctx, init, &env, None, &mut wf_guards);
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
-    if let Some(tc) = ctx.type_constraint(rhs, &c.ty) {
-        let meta = ctx.alloc_assert(
-            init.span,
-            None,
-            format!("constant initializer must satisfy type '{}'", c.ty),
-            "well-formedness",
-        );
-        cmds.push(BoogieCmd::Assert(meta, tc));
-    }
+    emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
     if cmds.iter().any(super::stmt::cmd_has_assert) {
         ctx.procs.push(BoogieProc {
             name: format!("CheckWellformed$${}", c.boogie_name),

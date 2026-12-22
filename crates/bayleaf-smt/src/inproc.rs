@@ -457,6 +457,14 @@ impl InProcZ3Worker {
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
         let parsed = split_smt2_for_inproc(smt2);
+        let vc_start = Instant::now();
+        let rem_budget_ms = |limit: u64| -> Option<u64> {
+            if limit == 0 {
+                return None;
+            }
+            let elapsed = u64::try_from(vc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Some(limit.saturating_sub(elapsed))
+        };
         let mut session = VcSolver {
             solver: make_smt_solver(),
         };
@@ -502,14 +510,19 @@ impl InProcZ3Worker {
         if fast_capped {
             if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
                 && !vc_tail_has_exists(&parsed.body)
-                && let Some((inc_status, inc_single)) =
-                    session.retry_whole_vc_incremental(&parsed, flag_names.len(), Some(2_000))
+                && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
+                && let Some((inc_status, inc_single)) = session.retry_whole_vc_incremental(
+                    &parsed,
+                    flag_names.len(),
+                    Some(rem_budget_ms(parsed.timeout_ms).map_or(2_000, |r| r.min(2_000))),
+                )
             {
                 status = inc_status;
                 incomplete_single = inc_single;
             }
             if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
                 && (parsed.timeout_ms > 0 || flag_names.len() <= 1)
+                && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
             {
                 if let Some((ni_status, ni_single)) =
                     session.retry_whole_vc_non_incremental(&parsed, flag_names.len())
@@ -519,16 +532,24 @@ impl InProcZ3Worker {
                 }
                 if (status == Z3Status::Unknown || incomplete_single)
                     && !vc_tail_has_exists(&parsed.body)
-                    && let Some((inc_status, inc_single)) =
-                        session.retry_whole_vc_incremental(&parsed, flag_names.len(), None)
+                    && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
+                    && let Some((inc_status, inc_single)) = session.retry_whole_vc_incremental(
+                        &parsed,
+                        flag_names.len(),
+                        rem_budget_ms(parsed.timeout_ms),
+                    )
                 {
                     status = inc_status;
                     incomplete_single = inc_single;
                 }
             }
         } else if (status == Z3Status::Unknown || incomplete_single)
-            && let Some((inc_status, inc_single)) =
-                session.retry_whole_vc_incremental(&parsed, flag_names.len(), None)
+            && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
+            && let Some((inc_status, inc_single)) = session.retry_whole_vc_incremental(
+                &parsed,
+                flag_names.len(),
+                rem_budget_ms(parsed.timeout_ms),
+            )
         {
             status = inc_status;
             incomplete_single = inc_single;
@@ -537,12 +558,9 @@ impl InProcZ3Worker {
             && parsed.rlimit == 0
             && !has_explicit_arith_solver(&parsed.options)
             && parsed.body.contains("Real")
+            && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
         {
-            let cap = if parsed.timeout_ms > 0 {
-                parsed.timeout_ms.min(2_000)
-            } else {
-                2_000
-            };
+            let cap = rem_budget_ms(parsed.timeout_ms).map_or(2_000, |r| r.min(2_000));
             if check_smt2_with_arith_solver_6(&parsed.body, &parsed.options, cap, None) {
                 status = Z3Status::Unsat;
                 incomplete_single = false;
@@ -561,11 +579,13 @@ impl InProcZ3Worker {
             status,
             Z3Status::Unknown | Z3Status::TimedOut | Z3Status::OutOfResource
         ) && flag_names.len() > 1
+            && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
             && let Some(base_body) = strip_trailing_goal_assert(&parsed.body)
         {
             used_split = true;
+            let split_cap_ms = rem_budget_ms(parsed.timeout_ms).unwrap_or(parsed.timeout_ms);
             let split_out =
-                session.eval_split_flags(base_body, &parsed.options, parsed.timeout_ms, flag_names);
+                session.eval_split_flags(base_body, &parsed.options, split_cap_ms, flag_names);
             split_rlimit = split_out.rlimit;
             match split_out.result {
                 Ok(found) if found.is_empty() => status = Z3Status::Unsat,
@@ -714,9 +734,9 @@ impl VcSolver {
         }
         let per_vc_ms = if timeout_ms > 0 { timeout_ms } else { 5000 };
         let split_budget_ms = if flag_names.len() > 64 {
-            per_vc_ms.saturating_mul(3).clamp(15_000, 30_000)
+            per_vc_ms.saturating_mul(3).min(30_000)
         } else {
-            per_vc_ms.saturating_mul(2).clamp(10_000, 30_000)
+            per_vc_ms.saturating_mul(2).min(30_000)
         };
         let budget = SplitBudget {
             start: Instant::now(),

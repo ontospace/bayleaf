@@ -139,26 +139,53 @@ fn run_resolve_or_verify(
         Err(exit) => return exit,
     };
 
+    let has_warnings = !resolved.warnings.is_empty();
+
     if opts.command == Command::Resolve {
+        if has_warnings && !opts.allow_warnings {
+            let _ = stdout.write_all(
+                b"Compilation failed because warnings were found and --allow-warnings is false\n",
+            );
+            return ExitValue::DafnyError;
+        }
         let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
         return ExitValue::Success;
     }
 
     if opts.no_verify {
         let _ = stdout.write_all(format_verify_summary(0, 0).as_bytes());
+        if has_warnings && !opts.allow_warnings {
+            let _ = stdout.write_all(
+                b"Compilation failed because warnings were found and --allow-warnings is false\n",
+            );
+            return ExitValue::DafnyError;
+        }
         return ExitValue::Success;
     }
 
     let rewritten = rewrite_program(&resolved, opts);
 
-    verify_rewritten_program(
+    let exit = verify_rewritten_program(
         &rewritten,
         &program.sources,
         &program.primary_basename,
         opts,
         stdout,
-        EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed),
-    )
+        false,
+    );
+    let final_exit = if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
+        let _ = stdout.write_all(
+            b"Compilation failed because warnings were found and --allow-warnings is false\n",
+        );
+        ExitValue::DafnyError
+    } else {
+        exit
+    };
+    if EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed) {
+        let _ = stdout.flush();
+        std::process::exit(final_exit as i32);
+    }
+    final_exit
 }
 
 #[allow(clippy::too_many_lines)]

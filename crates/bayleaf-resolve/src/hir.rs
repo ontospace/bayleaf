@@ -727,5 +727,6 @@ pub struct ResolvedProgram {
     pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
     pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
     pub included_files: std::collections::HashSet<FileId>,
+    pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
 }
