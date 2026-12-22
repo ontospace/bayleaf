@@ -851,6 +851,7 @@ fn finalize_stmt_types_keep(
             }
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }

@@ -184,6 +184,11 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
             desugar_stmt_list(&mut ctx, body);
         }
     }
+    for cls in &mut prog.classes {
+        if let Some(body) = &mut cls.iterator_body {
+            desugar_stmt_list(&mut ctx, body);
+        }
+    }
 }
 
 fn desugar_var_decl(ctx: &mut DesugarCtx<'_>, v: &mut VarDeclHir) {
@@ -707,6 +712,7 @@ fn stmt_modifies_local(stmt: &TypedStmt, target: LocalId) -> bool {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
@@ -874,7 +880,33 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 _ => Ty::Int,
             };
 
-            let mut block_stmts = vec![TypedStmt {
+            let mut block_stmts = Vec::new();
+            if let Some(end_e) = end {
+                let (left, right) = if *dir == ForDir::To {
+                    (start.clone(), end_e.clone())
+                } else {
+                    (end_e.clone(), start.clone())
+                };
+                block_stmts.push(TypedStmt {
+                    kind: TypedStmtKind::Assert {
+                        label: None,
+                        expr: TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op: BinOp::Le,
+                                left: Box::new(left),
+                                right: Box::new(right),
+                            },
+                            ty: Ty::Bool,
+                            span: end_e.span,
+                        },
+                        by_block: None,
+                        is_split_here: false,
+                        is_focus: false,
+                    },
+                    span: end_e.span,
+                });
+            }
+            block_stmts.push(TypedStmt {
                 kind: TypedStmtKind::VarDecl {
                     vars: vec![var.clone()],
                     init: Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(
@@ -882,7 +914,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     )])),
                 },
                 span: sp,
-            }];
+            });
 
             let bound_end = end.clone().map(|end_expr| {
                 if is_trivial_for_bound(&end_expr, body.as_deref()) {
@@ -1419,6 +1451,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             desugar_stmt_list(ctx, body);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -1957,6 +1990,7 @@ fn collect_forall_ensures_walk(
                 args,
                 outs,
                 prefix_k,
+                ..
             } if outs.is_empty() => {
                 if let Some((mkind, tp_ids, this_id, param_ids, callee_ens)) =
                     ctx.lemma_ensures.get(method)

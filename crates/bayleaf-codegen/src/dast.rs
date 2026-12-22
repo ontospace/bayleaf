@@ -145,6 +145,7 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
         TypedStmtKind::Forall { body, .. } => {

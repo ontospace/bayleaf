@@ -1387,6 +1387,7 @@ fn stmt_is_trivial_ghost(
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
         TypedStmtKind::Block(inner) => inner

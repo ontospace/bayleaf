@@ -48,6 +48,10 @@ pub struct LowerCtx<'a> {
     pub traits_by_id: HashMap<DefId, &'a TraitHir>,
     pub heap_funcs: HashSet<DefId>,
     pub heap_methods: HashSet<DefId>,
+    pub hidden_defs: HashSet<DefId>,
+    pub has_hide_all: bool,
+    pub auto_reveal_opacity: bool,
+    pub consts_by_id: HashMap<DefId, &'a bayleaf_resolve::ConstHir>,
     pub cur_heap: BoogieExpr,
     pub old_heap: BoogieExpr,
     pub cur_this: Option<BoogieExpr>,
@@ -79,6 +83,7 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
+    pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: HashMap<String, i64>,
     pub type_ctor_decls: BTreeMap<String, usize>,
@@ -204,6 +209,11 @@ impl<'a> LowerCtx<'a> {
             traits_by_id,
             heap_funcs: HashSet::new(),
             heap_methods: HashSet::new(),
+            hidden_defs: HashSet::new(),
+            has_hide_all: false,
+            auto_reveal_opacity: opts.default_function_opacity.as_deref()
+                == Some("autoRevealDependencies"),
+            consts_by_id: prog.program.consts.iter().map(|c| (c.id, c)).collect(),
             cur_heap: BoogieExpr::var("$Heap"),
             old_heap: BoogieExpr::var("$Heap_old"),
             cur_this: None,
@@ -235,6 +245,7 @@ impl<'a> LowerCtx<'a> {
             in_codatatype_ctor: false,
             heap_in_scope: false,
             in_ghost_wf: false,
+            in_old_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: HashMap::new(),
             type_ctor_decls: BTreeMap::new(),
@@ -487,6 +498,19 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[must_use]
+    pub fn fn_is_reveal_guarded(&self, f: &FunctionHir) -> bool {
+        f.is_opaque
+            || self.has_hide_all
+            || self.hidden_defs.contains(&f.id)
+            || (self.auto_reveal_opacity && f.body.is_some() && !f.is_axiom)
+    }
+
+    #[must_use]
+    pub fn const_is_reveal_guarded(&self, c: &bayleaf_resolve::ConstHir) -> bool {
+        c.is_opaque || self.has_hide_all || self.hidden_defs.contains(&c.id)
+    }
+
+    #[must_use]
     pub fn trait_is_ref_trait(&self, id: DefId) -> bool {
         let Some(tr) = self.traits_by_id.get(&id) else {
             return false;
@@ -552,8 +576,13 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Ty::Subset { id, base, .. } => {
-                let _ = (id, base);
-                false
+                if let Some(sub) = self.subsets_by_id.get(id) {
+                    !matches!(sub.witness, bayleaf_resolve::TypedWitness::Star)
+                        && (matches!(sub.witness, bayleaf_resolve::TypedWitness::Expr(_))
+                            || self.is_auto_init_ty_rec(&sub.base, visited))
+                } else {
+                    self.is_auto_init_ty_rec(base, visited)
+                }
             }
             Ty::Datatype { id, args, .. } => {
                 if !visited.insert(*id) {
@@ -593,6 +622,29 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn resolve_opaque_underlying<'b>(&'b self, mut ty: &'b Ty) -> &'b Ty {
+        for _ in 0..8 {
+            let Ty::Opaque { id, .. } = ty else {
+                break;
+            };
+            if let Some(next) = self
+                .prog
+                .program
+                .refined_opaque_tys
+                .get(id)
+                .or_else(|| self.prog.program.synonym_tys.get(id))
+            {
+                if matches!(next, Ty::Opaque { id: nid, .. } if nid == id) {
+                    break;
+                }
+                ty = next;
+            } else {
+                break;
+            }
+        }
+        ty
+    }
+
     #[must_use]
     pub fn sort_of_ty(&self, ty: &Ty) -> BoogieSort {
         if let Ty::Subset { id, base, .. } = ty {
@@ -621,7 +673,14 @@ impl<'a> LowerCtx<'a> {
             Ty::Tuple(es) if es.len() == 1 => self.sort_of_ty(&es[0]),
             Ty::Datatype { .. } | Ty::Tuple(_) => BoogieSort::Datatype,
             Ty::Arrow { .. } => BoogieSort::Handle,
-            Ty::Opaque { name, .. } => BoogieSort::Named(format!("Opaque.{name}")),
+            Ty::Opaque { name, .. } => {
+                let under = self.resolve_opaque_underlying(ty);
+                if matches!(under, Ty::Opaque { .. }) {
+                    BoogieSort::Named(format!("Opaque.{name}"))
+                } else {
+                    self.sort_of_ty(under)
+                }
+            }
             Ty::Newtype { id, base, .. } => self
                 .newtypes_by_id
                 .get(id)
@@ -657,6 +716,21 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Named(n) => BoogieExpr::app(format!("Box_{n}"), vec![expr]),
             _ => BoogieExpr::app("Box_Int", vec![expr]),
         }
+    }
+
+    #[must_use]
+    pub fn coerce_to_ref(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
+        if self.sort_of_ty(ty) == BoogieSort::Ref {
+            return expr;
+        }
+        if let BoogieExpr::App(ref name, ref args) = expr
+            && name == "Box_Ref"
+            && args.len() == 1
+        {
+            return args[0].clone();
+        }
+        let boxed = self.box_expr(expr, ty);
+        BoogieExpr::app("Unbox_Ref", vec![boxed])
     }
 
     #[must_use]
@@ -752,6 +826,11 @@ impl<'a> LowerCtx<'a> {
             self.box_expr(expr, actual_ty)
         } else if actual_s == BoogieSort::Box {
             self.unbox_expr(expr, expected_ty)
+        } else if matches!(actual_s, BoogieSort::Named(_))
+            || matches!(expected_s, BoogieSort::Named(_))
+        {
+            let boxed = self.box_expr(expr, actual_ty);
+            self.unbox_expr(boxed, expected_ty)
         } else {
             expr
         }
@@ -1042,6 +1121,14 @@ impl<'a> LowerCtx<'a> {
                 expr.clone(),
                 BoogieExpr::var("null"),
             )),
+            Ty::Opaque { .. } if depth < 8 => {
+                let under = self.resolve_opaque_underlying(ty);
+                if matches!(under, Ty::Opaque { .. }) {
+                    None
+                } else {
+                    self.type_constraint_at(expr, under, depth + 1)
+                }
+            }
             _ => None,
         }
     }

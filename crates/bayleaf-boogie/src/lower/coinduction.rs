@@ -560,7 +560,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
         ctx.def_rec_scc = prev_def_rec;
         ctx.prefix_pred_ctx = prev_prefix_ctx;
 
-        let reveal_guard = if f.is_opaque {
+        let reveal_guard = if ctx.fn_is_reveal_guarded(f) {
             BoogieExpr::var(format!("reveal_{}", f.boogie_name))
         } else {
             BoogieExpr::BoolLit(true)

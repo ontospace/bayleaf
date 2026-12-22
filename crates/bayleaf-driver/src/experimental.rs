@@ -732,6 +732,7 @@ fn function_precondition_is_vacuous(
         induction_vars: Vec::new(),
         resource_limit: None,
         time_limit: None,
+        auto_reveal_depth: None,
         type_params: f.type_params.clone(),
         this_param: f.this_param.clone(),
         params: f.params.clone(),

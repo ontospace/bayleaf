@@ -378,6 +378,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
         }
         TypedStmtKind::Label { stmt: inner, .. } => rewrite_stmt(inner, ctx),
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -1963,6 +1964,7 @@ fn collect_free_locals_stmt(
             collect_free_locals_stmt(inner, &mut scoped, out);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -3035,6 +3037,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             prefix_k,
             args,
             outs,
+            ..
         } => {
             let _ = write!(out, "mcall({}[", method.0);
             for (i, t) in type_args.iter().enumerate() {
@@ -3246,6 +3249,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             out.push(')');
         }
+        TypedStmtKind::Hide { .. } => out.push_str("hide;"),
         TypedStmtKind::Reveal { targets, labels } => {
             out.push_str("reveal(");
             for t in targets {

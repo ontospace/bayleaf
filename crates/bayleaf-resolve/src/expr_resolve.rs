@@ -2257,6 +2257,13 @@ fn resolve_let_expr(
             r_rhs.push(resolve_expr(ctx, scope, r, ann.as_ref()));
         }
     }
+    if spec.is_bind && !spec.is_such_that && r_rhs.len() == 1 && {
+        let rhs0_ty = ctx.unifier.resolve(&r_rhs[0].ty);
+        crate::stmt_resolve::has_failure_member(ctx, &rhs0_ty, "IsFailure")
+            && crate::stmt_resolve::has_failure_member(ctx, &rhs0_ty, "PropagateFailure")
+    } {
+        return resolve_bind_let_expr(ctx, scope, spec, r_rhs.remove(0), expected);
+    }
     scope.push_frame();
     let mut r_vars = Vec::with_capacity(spec.vars.len());
     for (idx, bv) in spec.vars.iter().enumerate() {
@@ -2312,6 +2319,169 @@ fn resolve_let_expr(
             is_such_that: spec.is_such_that,
             rhs: r_rhs,
             body: Box::new(r_body),
+        },
+        ty: out_ty,
+        span: spec.span,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_bind_let_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    spec: LetExprSpec<'_>,
+    mut rhs0: TypedExpr,
+    expected: Option<&Ty>,
+) -> TypedExpr {
+    let tmp_id = ctx.alloc_local();
+    let tmp_name = format!("_bind_tmp_{}", tmp_id.0);
+    let tmp_ty = ctx.unifier.resolve(&rhs0.ty);
+    scope.push_frame();
+    scope.insert(
+        tmp_name.clone(),
+        LocalBinding {
+            id: tmp_id,
+            ty: tmp_ty.clone(),
+            is_ghost: spec.is_ghost,
+            is_mutable: false,
+        },
+    );
+    let err_expr = |ty: Ty| TypedExpr {
+        kind: TypedExprKind::BoolLit(false),
+        ty,
+        span: spec.span,
+    };
+    let fail_expr = match crate::stmt_resolve::resolve_tmp_member(
+        ctx,
+        scope,
+        &tmp_name,
+        &tmp_ty,
+        "IsFailure",
+        Some(&Ty::Bool),
+        spec.span,
+    ) {
+        crate::stmt_resolve::TmpMemberResolved::Expr(e) => e,
+        crate::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Bool),
+    };
+    let prop_expr = match crate::stmt_resolve::resolve_tmp_member(
+        ctx,
+        scope,
+        &tmp_name,
+        &tmp_ty,
+        "PropagateFailure",
+        expected,
+        spec.span,
+    ) {
+        crate::stmt_resolve::TmpMemberResolved::Expr(e) => e,
+        crate::stmt_resolve::TmpMemberResolved::Method(..) => {
+            err_expr(expected.cloned().unwrap_or(Ty::Error))
+        }
+    };
+    let else_expr = if crate::stmt_resolve::has_failure_member(ctx, &tmp_ty, "Extract") {
+        let ext_expr = match crate::stmt_resolve::resolve_tmp_member(
+            ctx, scope, &tmp_name, &tmp_ty, "Extract", None, spec.span,
+        ) {
+            crate::stmt_resolve::TmpMemberResolved::Expr(e) => e,
+            crate::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Error),
+        };
+        let else_rhs = vec![ext_expr];
+        let inner_spec = LetExprSpec {
+            is_bind: false,
+            ..spec
+        };
+        scope.push_frame();
+        let mut r_vars = Vec::with_capacity(spec.vars.len());
+        for (idx, bv) in spec.vars.iter().enumerate() {
+            let id = ctx.alloc_local();
+            let ty = resolve_let_var_ty(ctx, scope, &inner_spec, bv, idx, &else_rhs);
+            let eff_ghost =
+                spec.is_ghost || is_let_var_field_ghost(ctx, &inner_spec, bv, idx, &else_rhs);
+            let zero_ctor = if bv.destruct_path.is_some() && bv.ty.is_none() {
+                let rty = ctx.unifier.resolve(&ty);
+                crate::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
+            } else {
+                None
+            };
+            if zero_ctor.is_none() {
+                scope.insert(
+                    bv.name.name.clone(),
+                    LocalBinding {
+                        id,
+                        ty: ty.clone(),
+                        is_ghost: eff_ghost,
+                        is_mutable: false,
+                    },
+                );
+            }
+            r_vars.push(VarDeclHir {
+                id,
+                name: bv.name.name.clone(),
+                ty,
+                is_ghost: eff_ghost,
+                is_assumption: false,
+                is_new: false,
+                is_older: false,
+                default: None,
+                span: bv.span,
+            });
+        }
+        let r_body = resolve_expr(ctx, scope, spec.body, expected);
+        let out_ty = r_body.ty.clone();
+        scope.pop_frame();
+        if spec.vars.iter().any(|bv| bv.destruct_path.is_some()) || spec.vars.len() > 1 {
+            wrap_destructured_let(ctx, &inner_spec, r_vars, else_rhs, r_body, &out_ty)
+        } else {
+            if let Some(rv0) = r_vars.first()
+                && let Some(er0) = else_rhs.first()
+            {
+                let _ = ctx.unifier.unify(&rv0.ty, &er0.ty);
+            }
+            TypedExpr {
+                kind: TypedExprKind::Let {
+                    is_ghost: spec.is_ghost,
+                    vars: r_vars,
+                    is_such_that: false,
+                    rhs: else_rhs,
+                    body: Box::new(r_body),
+                },
+                ty: out_ty,
+                span: spec.span,
+            }
+        }
+    } else {
+        resolve_expr(ctx, scope, spec.body, expected)
+    };
+    scope.pop_frame();
+    let tmp_ty = ctx.unifier.resolve(&tmp_ty);
+    rhs0.ty = ctx.unifier.resolve(&rhs0.ty);
+    let out_ty = else_expr.ty.clone();
+    let if_expr = TypedExpr {
+        kind: TypedExprKind::If {
+            cond: Box::new(fail_expr),
+            then_branch: Box::new(prop_expr),
+            else_branch: Box::new(else_expr),
+        },
+        ty: out_ty.clone(),
+        span: spec.span,
+    };
+    let tmp_var = VarDeclHir {
+        id: tmp_id,
+        name: tmp_name,
+        ty: tmp_ty,
+        is_ghost: spec.is_ghost,
+        is_assumption: false,
+        is_new: false,
+        is_older: false,
+        default: None,
+        span: rhs0.span,
+    };
+    TypedExpr {
+        kind: TypedExprKind::Let {
+            is_ghost: spec.is_ghost,
+            vars: vec![tmp_var],
+            is_such_that: false,
+            rhs: vec![rhs0],
+            body: Box::new(if_expr),
         },
         ty: out_ty,
         span: spec.span,
@@ -6472,7 +6642,8 @@ fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
         }
     }
     let res = ctx.unifier.resolve(lhs);
-    if matches!(op, BinOp::Sub) && matches!(res, Ty::Nat) {
+    let rhs_res = ctx.unifier.resolve(rhs);
+    if matches!(res, Ty::Nat) && (matches!(op, BinOp::Sub) || matches!(rhs_res, Ty::Int)) {
         Ty::Int
     } else {
         res
@@ -6549,9 +6720,7 @@ fn unify_bin_operands(ctx: &mut ResolverCtx, lhs: &Ty, rhs: &Ty) -> bool {
     let l_pre = ctx.unifier.resolve(lhs);
     let r_pre = ctx.unifier.resolve(rhs);
     match (&l_pre, &r_pre) {
-        (Ty::Proxy(id), Ty::Nat) | (Ty::Nat, Ty::Proxy(id))
-            if ctx.unifier.is_numeric_proxy(*id) =>
-        {
+        (Ty::Proxy(id), Ty::Nat) | (Ty::Nat, Ty::Proxy(id)) => {
             ctx.unifier.unify(&Ty::Proxy(*id), &Ty::Int)
         }
         _ => ctx.unifier.unify(lhs, rhs),

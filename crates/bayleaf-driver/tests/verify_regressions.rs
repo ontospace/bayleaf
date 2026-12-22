@@ -3391,3 +3391,195 @@ lemma PushUpCastIntoLShift(v: bv64, idx: nat)
         start.elapsed()
     );
 }
+
+#[test]
+fn single_ghost_tuple_and_exported_synonym_verify_without_smt_errors() {
+    let src = r"
+module A {
+  export Spec provides T, f
+  type T = T2
+  datatype T2 = C(x: T2) | N
+  ghost function f(x: T, y: int): T { if y <= 0 then x else f(x, y - 1) }
+}
+module B {
+  import A`Spec
+  ghost function h(x: A.T): A.T { A.f(x, 1) }
+}
+method GhostTuple() {
+  var (y) := (ghost 123);
+  assert y == 123;
+}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        src,
+        "1-tuple ghost projection and abstractly exported synonym",
+    );
+}
+
+#[test]
+fn expression_bind_destructures_tuple_result() {
+    let src = r"
+datatype Result<T> = Success(value: T) | Failure {
+  predicate IsFailure() { Failure? }
+  function PropagateFailure<U>(): Result<U> requires Failure? { Failure }
+  function Extract(): T requires Success? { value }
+}
+function Pair(n: int): Result<(int, int)> { Success((n, n + 1)) }
+function UsePair(n: int): Result<int> {
+  var (a, b) :- Pair(n);
+  Success(a + b)
+}
+lemma Check() ensures UsePair(2) == Success(5) {}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        src,
+        "expression-level :- tuple destructuring",
+    );
+}
+
+#[test]
+fn proof_obligations_conversions_ordinals_rotates_and_for_bounds() {
+    for (name, src) in [
+        ("ord_to_int", "function F(o: ORDINAL): int { o as int }"),
+        ("int_to_ord", "function F(i: int): ORDINAL { i as ORDINAL }"),
+        ("real_to_int", "function F(r: real): int { r as int }"),
+        ("rotate_neg", "function F(b: bv2): bv2 { b.RotateLeft(-1) }"),
+        ("rotate_hi", "function F(b: bv2): bv2 { b.RotateLeft(3) }"),
+        ("for_bounds", "method M() { for _ := 1 to 0 {} }"),
+        ("arr_empty", "method M<T>() { var a := new T[1]; }"),
+        ("arr_init_len", "method M() { var a := new int[1] []; }"),
+        (
+            "dt_update",
+            "datatype D = D0(n: nat) | D1 method M(d: D) { var _ := d.(n := 0); }",
+        ),
+        (
+            "forall_uniq",
+            "method M(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[0] := i; } }",
+        ),
+        (
+            "expect_msg",
+            "datatype O = None | Some(get: int) method M(x: O) { expect x.Some?, x.get; }",
+        ),
+        (
+            "lambda_eq",
+            "lemma L() { var f: nat -> int := (x: nat) => x; var g: int -> int := (x: int) => x; assert f == g; }",
+        ),
+    ] {
+        let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("opts");
+        let mut buf = Vec::new();
+        let exit = run_with_options(&opts, Some(src.to_owned()), &mut buf);
+        assert_eq!(
+            exit,
+            ExitValue::VerificationError,
+            "{name} should fail verification; out={}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+}
+
+#[test]
+fn hide_reveal_constants_and_call_by_and_auto_reveal_depth() {
+    let hide_const = r"
+const someConst: nat := 10
+method Constant() {
+  hide *;
+  assert someConst >= 0;
+  assert someConst > 8;
+  reveal someConst;
+  assert someConst > 9;
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("opts");
+    let mut buf = Vec::new();
+    let exit = run_with_options(&opts, Some(hide_const.to_owned()), &mut buf);
+    assert_eq!(
+        exit,
+        ExitValue::VerificationError,
+        "hide * const should fail > 8; out={}",
+        String::from_utf8_lossy(&buf)
+    );
+
+    let call_by = r"
+predicate P() { true }
+method NeedsP() requires P() {}
+method M() ensures P() {
+  hide P;
+  NeedsP() by { reveal P(); }
+  assert P();
+}
+";
+    buf.clear();
+    let exit = run_with_options(&opts, Some(call_by.to_owned()), &mut buf);
+    assert_eq!(
+        exit,
+        ExitValue::VerificationError,
+        "call by reveal must not leak; out={}",
+        String::from_utf8_lossy(&buf)
+    );
+
+    let depth_fail = r"
+function f(): bool { true }
+function g(): bool { f() }
+function h(): bool { g() }
+function i(): bool { h() }
+function {:autoRevealDependencies 3} p(): (r: bool) ensures r { i() }
+";
+    let auto_opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--default-function-opacity",
+        "autoRevealDependencies",
+        "--stdin",
+    ])
+    .expect("auto opts");
+    buf.clear();
+    let exit = run_with_options(&auto_opts, Some(depth_fail.to_owned()), &mut buf);
+    assert_eq!(
+        exit,
+        ExitValue::VerificationError,
+        "autoRevealDependencies depth 3 must fail on depth-4 chain; out={}",
+        String::from_utf8_lossy(&buf)
+    );
+}
+
+#[test]
+fn unannotated_lambda_param_widens_nat_to_int() {
+    let src = r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+
+function length<T>(xs: List<T>): nat {
+  match xs
+  case Nil => 0
+  case Cons(_, tail) => 1 + length(tail)
+}
+
+function foldl<A, B>(f: (B, A) -> B, b: B, xs: List<A>): B {
+  match xs
+  case Nil => b
+  case Cons(head, tail) => foldl(f, f(b, head), tail)
+}
+
+lemma FoldL_Property_inv_f<A, B>(inv: (B, List<A>) -> bool, f: (B, A) -> B, b: B, xs: List<A>)
+  requires forall x, ys, acc :: inv(acc, Cons(x, ys)) ==> inv(f(acc, x), ys)
+  requires inv(b, xs)
+  ensures inv(foldl(f, b, xs), Nil)
+{
+}
+
+lemma FoldingIncL(xs: List<int>)
+  ensures foldl((b, _) => b + 1, 0, xs) == length(xs)
+{
+  var inv := (b, ys) => b + length(ys) == length(xs);
+  var inc := (b, _) => b + 1;
+  var _ := foldl(inc, 0, xs);
+  FoldL_Property_inv_f(inv, inc, 0, xs);
+}
+";
+    assert_verify_ok(
+        &["--no-cache", "--induction", "3"],
+        src,
+        "unannotated lambda binder b in b + length(ys) widens to int",
+    );
+}

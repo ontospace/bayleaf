@@ -442,6 +442,21 @@ fn extract_time_limit(attrs: &[Attribute], opts: &DafnyOptions) -> Option<u64> {
     None
 }
 
+fn extract_auto_reveal_depth(attrs: &[Attribute]) -> Option<usize> {
+    if let Some(attr) = attrs.iter().find(|a| a.name == "autoRevealDependencies") {
+        if let Some(Expr::IntLit(raw, _)) = attr.args.first()
+            && let Ok(n) = raw.replace('_', "").parse::<usize>()
+        {
+            return Some(n);
+        }
+        if let Some(Expr::BoolLit(false, _)) = attr.args.first() {
+            return Some(0);
+        }
+        return Some(1);
+    }
+    None
+}
+
 fn build_type_params(
     ctx: &mut ResolverCtx,
     params: &[TypeParam],
@@ -600,6 +615,7 @@ fn register_class(
         is_iterator: false,
         iterator_body: None,
         iterator_yields: Vec::new(),
+        yield_ensures: Vec::new(),
         span: c.span,
     });
     pending.classes.push(PendingClass {
@@ -784,6 +800,7 @@ fn build_iterator_valid_fn(
         fuel: None,
         resource_limit: None,
         time_limit: None,
+        auto_reveal_depth: None,
         type_params: Vec::new(),
         k_param: None,
         this_param: None,
@@ -833,6 +850,7 @@ fn build_iterator_ctor_method(
         induction_vars: Vec::new(),
         resource_limit: None,
         time_limit: None,
+        auto_reveal_depth: None,
         type_params: Vec::new(),
         k_param: None,
         this_param: None,
@@ -886,6 +904,7 @@ fn build_iterator_move_next_method(
         induction_vars: Vec::new(),
         resource_limit: None,
         time_limit: None,
+        auto_reveal_depth: None,
         type_params: Vec::new(),
         k_param: None,
         this_param: None,
@@ -955,6 +974,7 @@ fn register_iterator(
         is_iterator: true,
         iterator_body: None,
         iterator_yields: Vec::new(),
+        yield_ensures: Vec::new(),
         span: it.span,
     });
 
@@ -1800,6 +1820,7 @@ fn inherit_refined_class_members(
             fuel: orig_f_hir.fuel,
             resource_limit: orig_f_hir.resource_limit,
             time_limit: orig_f_hir.time_limit,
+            auto_reveal_depth: orig_f_hir.auto_reveal_depth,
             type_params: tp_hirs,
             k_param: None,
             this_param: None,
@@ -2346,6 +2367,7 @@ fn clone_inherited_module_functions(
             fuel: orig_f_hir.fuel,
             resource_limit: orig_f_hir.resource_limit,
             time_limit: orig_f_hir.time_limit,
+            auto_reveal_depth: orig_f_hir.auto_reveal_depth,
             type_params: tp_hirs,
             k_param: None,
             this_param: None,
@@ -2432,6 +2454,7 @@ fn clone_inherited_module_methods(
             induction_vars: Vec::new(),
             resource_limit: orig_m_hir.resource_limit,
             time_limit: orig_m_hir.time_limit,
+            auto_reveal_depth: orig_m_hir.auto_reveal_depth,
             type_params: tp_hirs,
             k_param: None,
             this_param: None,
@@ -4149,27 +4172,62 @@ fn resolve_type_synonyms_pass(
 }
 
 fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    let mut refiners_of: HashMap<usize, usize> = HashMap::new();
+    for &(_child_mod, parent_mod) in &pending.resolved_refinements {
+        *refiners_of.entry(parent_mod).or_insert(0) += 1;
+    }
+    let mut multi_refined_opaques: HashSet<DefId> = HashSet::new();
     let mut refined: HashMap<DefId, Option<Ty>> = HashMap::new();
     for &(child_mod, parent_mod) in &pending.resolved_refinements {
         for po in &pending.opaques {
             if po.mod_idx != parent_mod {
                 continue;
             }
-            let Some(TypeDef::Synonym { rhs, .. }) =
-                ctx.modules[child_mod].types.get(&po.decl.name.name)
-            else {
-                continue;
-            };
-            if matches!(rhs, Ty::Opaque { id, .. } if *id == po.id)
-                || matches!(rhs, Ty::Proxy(_) | Ty::Error)
-            {
+            if refiners_of.get(&parent_mod).copied().unwrap_or(0) > 1 {
+                multi_refined_opaques.insert(po.id);
+                refined.insert(po.id, None);
                 continue;
             }
+            let Some(td) = ctx.modules[child_mod].types.get(&po.decl.name.name) else {
+                continue;
+            };
+            let rhs_opt = match td {
+                TypeDef::Synonym { rhs, .. } => {
+                    if matches!(rhs, Ty::Opaque { id, .. } if *id == po.id)
+                        || matches!(rhs, Ty::Proxy(_) | Ty::Error)
+                    {
+                        continue;
+                    }
+                    Some(rhs.clone())
+                }
+                TypeDef::Opaque(oid) if *oid == po.id => continue,
+                TypeDef::Datatype(did) => ctx.datatype(*did).map(|d| Ty::Datatype {
+                    id: d.id,
+                    name: d.name.clone(),
+                    args: Vec::new(),
+                }),
+                TypeDef::Subset(sid) => ctx.subset(*sid).map(|s| Ty::Subset {
+                    id: s.id,
+                    name: s.name.clone(),
+                    base: Box::new(s.base.clone()),
+                    args: Vec::new(),
+                }),
+                TypeDef::Newtype { id, name, base } => Some(Ty::Newtype {
+                    id: *id,
+                    name: name.clone(),
+                    base: Box::new(base.clone()),
+                }),
+                _ => None,
+            };
+            let Some(rhs) = rhs_opt else {
+                refined.insert(po.id, None);
+                continue;
+            };
             match refined.get_mut(&po.id) {
                 None => {
-                    refined.insert(po.id, Some(rhs.clone()));
+                    refined.insert(po.id, Some(rhs));
                 }
-                Some(slot) if slot.as_ref() != Some(rhs) => {
+                Some(slot) if slot.as_ref() != Some(&rhs) => {
                     *slot = None;
                 }
                 Some(_) => {}
@@ -4179,6 +4237,32 @@ fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     for (orig_id, concrete) in refined {
         if let Some(rhs) = concrete {
             ctx.program.refined_opaque_tys.insert(orig_id, rhs);
+        }
+    }
+    let mut syn_map: HashMap<DefId, Option<Ty>> = HashMap::new();
+    for m in &ctx.modules {
+        for td in m.types.values() {
+            if let TypeDef::Synonym { id, rhs, .. } = td
+                && !matches!(rhs, Ty::Proxy(_) | Ty::Error)
+                && !matches!(rhs, Ty::Opaque { id: oid, .. } if oid == id)
+            {
+                match syn_map.get_mut(id) {
+                    None => {
+                        syn_map.insert(*id, Some(rhs.clone()));
+                    }
+                    Some(slot) if slot.as_ref() != Some(rhs) => {
+                        *slot = None;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    for (id, rhs) in syn_map {
+        if !multi_refined_opaques.contains(&id)
+            && let Some(ty) = rhs
+        {
+            ctx.program.synonym_tys.insert(id, ty);
         }
     }
 }
@@ -4682,6 +4766,7 @@ fn register_function(
     let verify_disabled = attr_bool(&f.attrs, "verify") == Some(false);
     let resource_limit = extract_resource_limit(&f.attrs, opts);
     let time_limit = extract_time_limit(&f.attrs, opts);
+    let auto_reveal_depth = extract_auto_reveal_depth(&f.attrs);
 
     ctx.push_function(FunctionHir {
         id,
@@ -4703,6 +4788,7 @@ fn register_function(
         fuel,
         resource_limit,
         time_limit,
+        auto_reveal_depth,
         type_params: tp_hirs,
         k_param: None,
         this_param: None,
@@ -4823,6 +4909,7 @@ fn register_method(
     let is_test = has_attr(&m.attrs, "test");
     let resource_limit = extract_resource_limit(&m.attrs, opts);
     let time_limit = extract_time_limit(&m.attrs, opts);
+    let auto_reveal_depth = extract_auto_reveal_depth(&m.attrs);
 
     ctx.push_method(MethodHir {
         id,
@@ -4845,6 +4932,7 @@ fn register_method(
         induction_vars: Vec::new(),
         resource_limit,
         time_limit,
+        auto_reveal_depth,
         type_params: tp_hirs,
         k_param: None,
         this_param: None,
@@ -7318,6 +7406,7 @@ fn collect_stmt_calls(
             collect_expr_slice_calls(values, funcs, methods);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
         _ => collect_control_stmt_calls(stmt, funcs, methods),

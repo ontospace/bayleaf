@@ -1166,6 +1166,7 @@ fn check_stmt_sem(
             prefix_k,
             args,
             outs,
+            by_block: _,
         } => {
             if let Some(m) = ctx.method(*method) {
                 check_def_type_args(
@@ -1540,6 +1541,7 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -1718,6 +1720,7 @@ fn stmt_is_ghost_only_with_locals(
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::While { body: None, .. }
         | TypedStmtKind::For { body: None, .. } => true,
         TypedStmtKind::Opaque { body, .. } | TypedStmtKind::Block(body) => {

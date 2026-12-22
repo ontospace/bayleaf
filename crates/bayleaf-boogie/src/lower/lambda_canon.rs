@@ -81,6 +81,13 @@ pub(crate) fn make_lambda_canon_key(
     enc.push_str(" | ");
     for p in params {
         enc.push_binder(p.id, &p.ty);
+        match p.ty {
+            Ty::Nat => enc.push_str(":N"),
+            Ty::Subset { id, .. } => {
+                let _ = write!(enc.buf, ":S{}", id.0);
+            }
+            _ => {}
+        }
     }
     enc.push_str(" req[");
     for r in requires {

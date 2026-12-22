@@ -398,6 +398,7 @@ fn max_local_in_stmt(stmt: &TypedStmt, max_id: &mut Option<u32>) {
             max_local_in_stmts(body, max_id);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -684,11 +685,12 @@ method CheckFor(s: seq<int>) returns (n: int)
         let TypedStmtKind::Block(stmts) = &body[0].kind else {
             panic!("expected Block for desugared for loop");
         };
-        // Non-trivial `|s|` bound must be hoisted into a fresh local before `While`.
-        assert_eq!(stmts.len(), 3);
-        assert!(matches!(stmts[0].kind, TypedStmtKind::VarDecl { .. }));
+        // Leading `assert start <= end`, hoisted bound local, loop var, and `While`.
+        assert_eq!(stmts.len(), 4);
+        assert!(matches!(stmts[0].kind, TypedStmtKind::Assert { .. }));
         assert!(matches!(stmts[1].kind, TypedStmtKind::VarDecl { .. }));
-        assert!(matches!(stmts[2].kind, TypedStmtKind::While { .. }));
+        assert!(matches!(stmts[2].kind, TypedStmtKind::VarDecl { .. }));
+        assert!(matches!(stmts[3].kind, TypedStmtKind::While { .. }));
     }
 
     #[test]
