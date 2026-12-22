@@ -3,6 +3,8 @@ export type WasmDiagnostic = { message: string; span: WasmSpan | null }
 export type WasmAssertion = { id: number; span: WasmSpan | null; message: string; related: WasmSpan | null; related_message: string | null }
 export type WasmVc = { index: number; name: string; member: string; kind: string; span: WasmSpan | null; smt2: string; flag_names: string[]; assertions: WasmAssertion[] }
 export type WasmCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[] }
+export type WasmBatch = { vc_indices: number[]; smt2: string }
+export type WasmBatchedCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[]; batches: WasmBatch[] }
 export type WasmVerdictInput = {
   member: string
   kind?: string
@@ -40,6 +42,7 @@ export type WasmSmtSolver = {
 export declare function version(): string
 export declare function resolveDafny(source: string, filename?: string): { ok: boolean; diagnostics: WasmDiagnostic[] }
 export declare function compileToVcs(source: string, filename?: string, timeoutSecs?: number): WasmCompileResult
+export declare function compileToVcsBatched(source: string, filename?: string, timeoutSecs?: number): WasmBatchedCompileResult
 export declare function finalizeReport(filename: string, verdicts: WasmVerdictInput[]): WasmJsonReport
 export declare function verifyDafnyWasm(
   source: string,

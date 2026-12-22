@@ -17,7 +17,7 @@ bun add @ontoapp/bayleaf
 ```
 
 ```ts
-import { resolveDafny, compileToVcs, verifyDafnyWasm } from "@ontoapp/bayleaf"
+import { resolveDafny, compileToVcs, compileToVcsBatched, verifyDafnyWasm } from "@ontoapp/bayleaf"
 
 const source = `
 method Inc(x: int) returns (y: int)
@@ -31,8 +31,9 @@ method Inc(x: int) returns (y: int)
 // 1. Parse and resolve in-memory (zero solver needed)
 const resolved = resolveDafny(source, "model.dfy")
 
-// 2. Compile to SMT-LIB2 verification conditions
+// 2. Compile to SMT-LIB2 verification conditions (or disjunctive batches with per-VC fallbacks)
 const compiled = compileToVcs(source, "model.dfy", 30)
+const batched = compileToVcsBatched(source, "model.dfy", 30)
 
 // 3. Verify end-to-end with any SMT solver backend (e.g. Z3 WASM or native Z3)
 const result = await verifyDafnyWasm(source, "model.dfy", mySmtSolver, {
