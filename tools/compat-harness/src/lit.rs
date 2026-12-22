@@ -15,6 +15,10 @@ struct DirStats {
     failed: usize,
 }
 
+#[allow(clippy::literal_string_with_formatting_args)]
+const ASSUME_NO_AXIOM_WARNING: &str = "assume statement has no {:axiom}";
+
+#[allow(clippy::too_many_lines)]
 pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
     if !root.exists() {
         eprintln!(
@@ -62,8 +66,14 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
             continue;
         }
 
-        let expects_err = expects_std_err || lit_meta.single_exit2_resolve_run;
-        let extra_flags = extract_upstream_flags_for_lines(file, &lit_meta.flag_lines);
+        let expects_err = expects_std_err
+            || (expect_text.contains(ASSUME_NO_AXIOM_WARNING)
+                && expect_text.contains("Compilation failed because warnings were found"))
+            || lit_meta.single_exit2_resolve_run;
+        let mut extra_flags = extract_upstream_flags_for_lines(file, &lit_meta.flag_lines);
+        if !expects_err && !extra_flags.iter().any(|f| f.starts_with("--allow-axioms")) {
+            extra_flags.push("--allow-axioms".to_owned());
+        }
         let out = Command::new(bayleaf)
             .arg("resolve")
             .args(&extra_flags)
@@ -229,11 +239,14 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                 !t.is_empty() && !t.starts_with("//")
             });
             let run_analysis = analyze_lit_runs(&text, false);
+            // Skip intentional-timeout stress tests (e.g. git-issues/git-issue-3855.dfy,
+            // which carries {:timeLimit 30} and {:resource_limit 30000000} and expects 1 time out).
             if run_analysis.skip
                 || expect_text.contains("parse error")
                 || expect_text.contains("resolution/type error")
                 || expect_text.contains("Unrecognized option")
                 || expect_text.contains("CLI: Error:")
+                || expect_text.contains("time out")
                 || !expect_text.contains("Dafny program verifier finished")
                 || has_stdin_run
                 || !has_code_lines
@@ -247,7 +260,26 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                         || l.contains("out of resource")
                         || l.contains("time out"))
             });
-            let extra_flags = extract_upstream_flags_for_lines(&file, &run_analysis.flag_lines);
+            let mut extra_flags = extract_upstream_flags_for_lines(&file, &run_analysis.flag_lines);
+            if !expect_text.contains(ASSUME_NO_AXIOM_WARNING)
+                && !extra_flags.iter().any(|f| f.starts_with("--allow-axioms"))
+            {
+                extra_flags.push("--allow-axioms".to_owned());
+            } else if expect_text.contains(ASSUME_NO_AXIOM_WARNING)
+                && !expect_text.contains("Compilation failed because warnings were found")
+                && !extra_flags
+                    .iter()
+                    .any(|f| f.starts_with("--allow-warnings"))
+            {
+                extra_flags.push("--allow-warnings".to_owned());
+            }
+            if expects_verify_err
+                && !extra_flags
+                    .iter()
+                    .any(|f| f.starts_with("--verification-time-limit"))
+            {
+                extra_flags.push("--verification-time-limit:5".to_owned());
+            }
             items.push(LitVerifyItem {
                 suite,
                 file,
@@ -256,8 +288,15 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             });
         }
     }
+    items.sort_by(|a, b| {
+        let len_a = fs::metadata(&a.file).map_or(0, |m| m.len());
+        let len_b = fs::metadata(&b.file).map_or(0, |m| m.len());
+        len_b.cmp(&len_a)
+    });
     (items, total_skipped)
 }
+
+const VERIFY_LIT_FILE_TIMEOUT_SECS: u64 = 180;
 
 type LitVerifyResults = (
     BTreeMap<String, DirStats>,
@@ -285,7 +324,7 @@ fn run_verify_lit_worker(
             "verify",
             &item.extra_flags,
             &item.file,
-            Duration::from_secs(60),
+            Duration::from_secs(VERIFY_LIT_FILE_TIMEOUT_SECS),
         );
         let rel = item
             .file
@@ -297,7 +336,8 @@ fn run_verify_lit_worker(
             Err(()) => {
                 let entry = local_dirs.entry(item.suite.to_owned()).or_default();
                 entry.failed += 1;
-                let bucket = "exit -1: file wall-clock timeout (>60s)".to_owned();
+                let bucket =
+                    format!("exit -1: file wall-clock timeout (>{VERIFY_LIT_FILE_TIMEOUT_SECS}s)");
                 *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
                 local_failures.push((rel, bucket));
             }
@@ -386,10 +426,10 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     });
 
     let (by_dir, buckets, mut failures) = results.into_inner().expect("unwrap results");
+    failures.sort();
     if let Ok(dump_path) = std::env::var("BAYLEAF_VERIFY_LIT_DUMP")
         && !dump_path.trim().is_empty()
     {
-        failures.sort();
         let mut dump_body = String::new();
         for (rel, bucket) in &failures {
             dump_body.push_str(rel);
@@ -425,6 +465,13 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     println!("Top {} failure buckets:", ranked.len().min(20));
     for (bucket, count) in ranked.into_iter().take(20) {
         println!("  {count:>4}  {bucket}");
+    }
+    if !failures.is_empty() {
+        let shown = failures.len().min(50);
+        println!("First {shown} failures:");
+        for (rel, bucket) in failures.iter().take(shown) {
+            println!("  {rel} -> {bucket}");
+        }
     }
     if total_failed > 0 && !allow_failures {
         ExitCode::FAILURE

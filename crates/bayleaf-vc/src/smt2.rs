@@ -243,6 +243,7 @@ fn write_header_options_inner(
             let _ = writeln!(out, "(set-option :smt.random_seed {seed})");
         }
     }
+    let mut has_arith_solver_opt = false;
     for raw_sopt in &opts.solver_options {
         let trimmed = raw_sopt.trim().trim_matches(|c| c == '"' || c == '\'');
         let sopt = trimmed.strip_prefix("O:").unwrap_or(trimmed);
@@ -255,12 +256,15 @@ fn write_header_options_inner(
             continue;
         }
         if let Some((k, v)) = sopt.split_once('=') {
+            if matches!(k, "smt.arith.solver" | "arith.solver") {
+                has_arith_solver_opt = true;
+            }
             let _ = writeln!(out, "(set-option :{k} {v})");
         } else {
             let _ = writeln!(out, "(set-option :{sopt} true)");
         }
     }
-    if uses_int_to_bv {
+    if uses_int_to_bv && !has_arith_solver_opt {
         out.push_str("(set-option :smt.arith.solver 2)\n");
     }
     out.push('\n');

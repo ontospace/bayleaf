@@ -211,6 +211,15 @@ impl<'a> Parser<'a> {
         self.diagnostics.push(Diagnostic::error(span, msg));
     }
 
+    pub(crate) fn check_declared_ident(&mut self, ident: &Ident, allow_wildcard: bool) {
+        if ident.name.starts_with('_') && !(allow_wildcard && ident.name == "_") {
+            self.error(
+                ident.span,
+                "cannot declare identifier beginning with underscore",
+            );
+        }
+    }
+
     pub(crate) fn parse_ident(&mut self, expected_msg: &str) -> Ident {
         let tok = self.current().clone();
         if let Some(name) = ident_name(&tok.kind) {

@@ -32,7 +32,7 @@ parity:
     ./target/release/compat-harness --mutation
     ./target/release/compat-harness --upstream-parse
     ./target/release/compat-harness --comp-lit
-    ./target/release/compat-harness --verify-lit --allow-failures
+    ./target/release/compat-harness --verify-lit
 
 fmt:
     cargo fmt --all

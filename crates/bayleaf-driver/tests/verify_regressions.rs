@@ -1646,7 +1646,7 @@ method MonotonicCopyFromBound(n: int) returns (b: int)
 #[allow(clippy::literal_string_with_formatting_args)]
 fn fdim_such_that_induction_autocontracts_and_refinement() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class HeapBox {
   var n: int
@@ -1736,7 +1736,7 @@ module M1 refines M0 {
 #[test]
 fn method_call_this_wrapper_fuel_ctor_refinement_and_widening() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class Receiver {
   var last: int
@@ -1845,7 +1845,7 @@ lemma AddRecLemma()
 #[test]
 fn lit_unroll_ref_multiset_update_refinement_import_stmtexpr_targs_and_such_that() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class ListNode<T> {
   ghost var repr: set<object>
@@ -1946,7 +1946,7 @@ class DigitField {
 #[test]
 fn calc_implies_opaque_multiset_prefix_targs_nonlit_ctor_and_rlimit() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 ghost predicate PredA(x: int)
 ghost predicate PredB(x: int)
@@ -2299,7 +2299,7 @@ method WalkSet(S: set<Node>, root: Node)
 #[test]
 fn multistage_skeleton_refinement() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 abstract module M0 {
   method CountDown(n: int) returns (r: int)
@@ -2458,7 +2458,7 @@ method TestDistinct()
 #[test]
 fn seq_index_no_matching_loop_field_trigger() {
     assert_verify_ok(
-        &[],
+        &["--allow-axioms"],
         r"
 class Node {
   var children: seq<Node>
@@ -3016,4 +3016,295 @@ lemma ChromaEnsures(colour: seq<real>)
     let out_s = String::from_utf8_lossy(&out);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
     assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+}
+
+#[test]
+fn pure_function_without_asserts_emits_no_spurious_wf_vc() {
+    let src = r"
+function MoneyAdd(a: int, b: int): int
+  requires a >= 0 && b >= 0
+{
+  a + b
+}
+
+method Check() {
+  var x := MoneyAdd(1, 2);
+  assert x == 999;
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
+    assert!(out_s.contains("0 verified, 1 error"), "out={out_s}");
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn assume_checks_definite_assignment_and_axiom_warnings() {
+    let uninit = r"
+method M() {
+  var order_id: int;
+  assume order_id == 1;
+}
+";
+    let opts = parse_cli_args(["verify", "--no-cache", "--allow-warnings", "--stdin"])
+        .expect("parse verify args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(uninit.to_owned()), &mut out);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
+    assert!(
+        out_s.contains("assume statement has no {:axiom} annotation"),
+        "out={out_s}"
+    );
+    assert!(out_s.contains("order_id"), "out={out_s}");
+    assert!(out_s.contains("definite-assignment"), "out={out_s}");
+
+    let bare = "method M() { assume true; }";
+    let (exit_def, out_def) = resolve_src(bare, &[]);
+    assert_eq!(exit_def, ExitValue::DafnyError, "out={out_def}");
+    assert!(
+        out_def.contains("assume statement has no {:axiom} annotation"),
+        "out={out_def}"
+    );
+
+    let (exit_allow_warn, out_allow_warn) = resolve_src(bare, &["--allow-warnings"]);
+    assert_eq!(exit_allow_warn, ExitValue::Success, "out={out_allow_warn}");
+    assert!(
+        out_allow_warn.contains("assume statement has no {:axiom} annotation"),
+        "out={out_allow_warn}"
+    );
+
+    let (exit_allow_ax, out_allow_ax) = resolve_src(bare, &["--allow-axioms"]);
+    assert_eq!(exit_allow_ax, ExitValue::Success, "out={out_allow_ax}");
+    assert!(
+        !out_allow_ax.contains("assume statement has no {:axiom} annotation"),
+        "out={out_allow_ax}"
+    );
+
+    let (exit_annot, out_annot) = resolve_src("method M() { assume {:axiom} true; }", &[]);
+    assert_eq!(exit_annot, ExitValue::Success, "out={out_annot}");
+    assert!(!out_annot.contains("Warning:"), "out={out_annot}");
+
+    let (exit_cap, out_cap) = resolve_src("method M() { assume {:Axiom} true; }", &[]);
+    assert_eq!(exit_cap, ExitValue::DafnyError, "out={out_cap}");
+    assert!(
+        out_cap.contains("assume statement has no {:axiom} annotation"),
+        "out={out_cap}"
+    );
+}
+
+#[test]
+fn large_seq_literal_const_verifies_and_checks_elements() {
+    use std::fmt::Write as _;
+    let mut entries = String::new();
+    for i in 0..200 {
+        if i > 0 {
+            entries.push_str(", ");
+        }
+        let _ = write!(entries, "Entry(\"k{i}\", {i})");
+    }
+    let ok_src = format!(
+        "datatype Entry = Entry(k: string, v: int)\nconst BIG: seq<Entry> := [{entries}]\n"
+    );
+    assert_verify_ok(&[], &ok_src, "large seq<Entry> literal");
+
+    let mut nats = String::new();
+    for i in 0..199 {
+        if i > 0 {
+            nats.push_str(", ");
+        }
+        nats.push_str(&i.to_string());
+    }
+    let ok_nat = format!("const BIG_NAT: seq<nat> := [{nats}, 199]\n");
+    assert_verify_ok(&[], &ok_nat, "large valid seq<nat> literal");
+
+    let bad_nat = format!("const BAD_NAT: seq<nat> := [{nats}, -1]\n");
+    assert_verify_err(&[], &bad_nat, "large invalid seq<nat> literal");
+}
+
+#[test]
+fn rejects_reserved_keywords_and_leading_underscore_declarations() {
+    for kw in [
+        "assigned",
+        "colemma",
+        "copredicate",
+        "inductive",
+        "nameonly",
+        "replaces",
+    ] {
+        let (exit, out) = resolve_src(&format!("method M() {{ var {kw} := 1; }}"), &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "kw={kw} out={out}");
+    }
+    let (exit_assigned, out_assigned) =
+        resolve_src("method M(a: array<int>) { assert assigned(a); }", &[]);
+    assert_eq!(exit_assigned, ExitValue::Success, "out={out_assigned}");
+
+    for bad in [
+        "method M() { var _x := 1; }",
+        "method M(_x: int) {}",
+        "method M(_: int) {}",
+        "datatype _D = A",
+        "const _c: int := 1",
+        "function _f(): int { 1 }",
+        "method _M() {}",
+        "module _M {}",
+        "datatype D<_T> = A(_T)",
+    ] {
+        let (exit, out) = resolve_src(bad, &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "src={bad} out={out}");
+        assert!(
+            out.contains("cannot declare identifier beginning with underscore"),
+            "src={bad} out={out}"
+        );
+    }
+
+    for ok in [
+        "method M() { var _ := 1; }",
+        "datatype D = A(_x: int) method M(d: D) { var y := d._x; }",
+        "function F(): int -> int { _ => 1 }",
+        "datatype D = A(int) function F(d: D): int { match d { case A(_) => 1 } }",
+    ] {
+        let (exit, out) = resolve_src(ok, &[]);
+        assert_eq!(exit, ExitValue::Success, "src={ok} out={out}");
+    }
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn recursive_option_datatype_does_not_loop_with_multi_trigger_disjunctivity() {
+    let src = r"
+datatype Option<T> = None | Some(value: T)
+datatype Node = Node(
+  a: Option<Node>, b: Option<Node>, c: Option<Node>, d: Option<Node>,
+  e: Option<Node>, f: Option<Node>, g: Option<Node>, h: Option<Node>
+)
+datatype Cursor = Cursor(words: seq<string>, index: int)
+function {:axiom} peek(c: Cursor, offset: int): string
+  requires 0 <= c.index && 0 <= offset
+  ensures c.index + offset < |c.words| ==> peek(c, offset) == c.words[c.index + offset]
+  ensures c.index + offset >= |c.words| ==> peek(c, offset) == []
+function next(c: Cursor): Cursor
+  requires 0 <= c.index <= |c.words|
+  ensures next(c).words == c.words
+  ensures c.index < |c.words| ==> next(c).index == c.index + 1
+{
+  Cursor(c.words, if c.index < |c.words| then c.index + 1 else c.index)
+}
+method Check(n: Node, c: Cursor) returns (r: Cursor)
+  requires 0 <= c.index <= |c.words|
+  ensures peek(c, 1) == [] ==> c.index + 2 <= |c.words| ==> r.index == c.index + 1
+{
+  r := next(c);
+}
+";
+    assert_verify_ok(
+        &["--verification-time-limit:10"],
+        src,
+        "recursive Option<Node> multi-trigger disjunctivity",
+    );
+}
+
+#[test]
+fn rejects_unknown_and_duplicate_datatype_update_members() {
+    let (exit, out) = resolve_src(
+        "datatype D = D(x: int)\nmethod M(d: D) { var d2 := d.(y := 1); }",
+        &[],
+    );
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(
+        out.contains("member 'y' does not exist in datatype 'D'"),
+        "out={out}"
+    );
+
+    let (exit, out) = resolve_src(
+        "datatype D = D(x: int)\nmethod M(d: D) { var d2 := d.(x := 1, x := 2); }",
+        &[],
+    );
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(out.contains("duplicate update member 'x'"), "out={out}");
+
+    let (exit, out) = resolve_src("method M(x: int) { var y := x.(a := 1); }", &[]);
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(
+        out.contains("datatype update expression requires a root expression of a datatype"),
+        "out={out}"
+    );
+}
+
+#[test]
+fn enforces_dafny_411_ordering_operand_rules() {
+    for bad in [
+        r#"method M() { var b := "a" >= "b"; }"#,
+        r#"method M() { var b := "a" > "b"; }"#,
+        "method M() { var b := [1] >= [2]; }",
+        "method M() { var b := true < false; }",
+        "datatype D = A(x: int) method M(a: D, b: D) { var r := a <= b; }",
+        "method M(a: (int, int), b: (int, int)) { var r := a <= b; }",
+    ] {
+        let (exit, out) = resolve_src(bad, &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "bad={bad} out={out}");
+        assert!(out.contains("arguments to"), "bad={bad} out={out}");
+    }
+
+    for ok in [
+        r#"method M() { var b := "a" < "b"; }"#,
+        r#"method M() { var b := "a" <= "b"; }"#,
+        "method M() { var b := [1] < [2]; }",
+        "datatype D = A(x: int) method M(a: D, b: D) { var r := a < b; }",
+        "method M(a: (int, int), b: (int, int)) { var r := a > b; }",
+    ] {
+        let (exit, out) = resolve_src(ok, &[]);
+        assert_eq!(exit, ExitValue::Success, "ok={ok} out={out}");
+    }
+}
+
+#[test]
+fn rejects_cardinality_on_non_finite_collection_types() {
+    for bad in [
+        "method M(x: int) { var n := |x|; }",
+        "method M(s: iset<int>) { var n := |s|; }",
+        "method M(m: imap<int, int>) { var n := |m|; }",
+        "method M(b: bool) { var n := |b|; }",
+    ] {
+        let (exit, out) = resolve_src(bad, &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "bad={bad} out={out}");
+        assert!(
+            out.contains("size operator expects a collection argument"),
+            "bad={bad} out={out}"
+        );
+    }
+
+    for ok in [
+        "method M(s: set<int>) { var n := |s|; }",
+        "method M(q: seq<int>) { var n := |q|; }",
+        r#"method M() { var n := |"hi"|; }"#,
+        "method M(ms: multiset<int>) { var n := |ms|; }",
+        "method M(m: map<int, int>) { var n := |m|; }",
+    ] {
+        let (exit, out) = resolve_src(ok, &[]);
+        assert_eq!(exit, ExitValue::Success, "ok={ok} out={out}");
+    }
+}
+
+#[test]
+fn inproc_z3_forwards_smt_prefixed_solver_option() {
+    let src = r"
+lemma PushUpCastIntoLShift(v: bv64, idx: nat)
+  requires idx <= 64
+  requires v as bv128 << idx < 1 << 64
+  ensures (v as bv128 << idx) as bv64 == v as bv64 << idx
+{}
+";
+    assert_verify_ok(
+        &[
+            "--verification-time-limit:15",
+            "--isolate-assertions",
+            "--solver-option=O:smt.arith.solver=6",
+        ],
+        src,
+        "smt.arith.solver=6 forwarded to in-process Z3",
+    );
 }

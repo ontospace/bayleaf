@@ -1296,7 +1296,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         }
     }
 
-    if !body.is_empty() {
+    if body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
         ctx.procs.push(BoogieProc {
             name: format!("CheckWellformed$${}", f.boogie_name),
@@ -6250,8 +6250,6 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             );
         }
         TypedStmtKind::Assume { expr, assume_wf } => {
-            let prev_ghost = pb.ctx.in_ghost_wf;
-            pb.ctx.in_ghost_wf = true;
             let is_synth_induction = matches!(
                 &expr.kind,
                 bayleaf_resolve::TypedExprKind::Quantifier { binders, .. }
@@ -6259,6 +6257,12 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                         .iter()
                         .any(|b| b.is_ghost && (b.name.starts_with("$ind_") || b.name.starts_with("_ind_")))
             );
+            if !is_synth_induction {
+                let empty = HashSet::new();
+                check_expr_defass(pb, expr, &empty, out);
+            }
+            let prev_ghost = pb.ctx.in_ghost_wf;
+            pb.ctx.in_ghost_wf = true;
             if *assume_wf {
                 pb.emit_wf_assumed(expr, out);
             } else if !is_synth_induction {

@@ -86,7 +86,17 @@ pub fn resolve_loaded(
     stdout: &mut impl io::Write,
 ) -> Result<ResolvedProgram, ExitValue> {
     match resolve_units(&program.loaded.units, opts) {
-        Ok(r) => Ok(r),
+        Ok(r) => {
+            for diag in &r.warnings {
+                let rendered = diag.render(
+                    &program.sources,
+                    opts.use_basename_for_filename,
+                    opts.show_snippets,
+                );
+                let _ = stdout.write_all(rendered.as_bytes());
+            }
+            Ok(r)
+        }
         Err(diags) => {
             for diag in &diags {
                 let rendered = diag.render(

@@ -31,7 +31,7 @@ codegen-units = 1
 strip = "none"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 authors = ["Eric Schoffstall"]
@@ -41,16 +41,16 @@ categories = ["compilers", "command-line-utilities", "development-tools"]
 readme = "README.md"
 
 [workspace.dependencies]
-bayleaf-core = { path = "crates/bayleaf-core", version = "0.3.1" }
-bayleaf-syntax = { path = "crates/bayleaf-syntax", version = "0.3.1" }
-bayleaf-resolve = { path = "crates/bayleaf-resolve", version = "0.3.1" }
-bayleaf-rewrite = { path = "crates/bayleaf-rewrite", version = "0.3.1" }
-bayleaf-boogie = { path = "crates/bayleaf-boogie", version = "0.3.1" }
-bayleaf-vc = { path = "crates/bayleaf-vc", version = "0.3.1" }
-bayleaf-smt = { path = "crates/bayleaf-smt", version = "0.3.1" }
-bayleaf-codegen = { path = "crates/bayleaf-codegen", version = "0.3.1" }
-bayleaf-lsp = { path = "crates/bayleaf-lsp", version = "0.3.1" }
-bayleaf-driver = { path = "crates/bayleaf-driver", version = "0.3.1" }
+bayleaf-core = { path = "crates/bayleaf-core", version = "0.3.2" }
+bayleaf-syntax = { path = "crates/bayleaf-syntax", version = "0.3.2" }
+bayleaf-resolve = { path = "crates/bayleaf-resolve", version = "0.3.2" }
+bayleaf-rewrite = { path = "crates/bayleaf-rewrite", version = "0.3.2" }
+bayleaf-boogie = { path = "crates/bayleaf-boogie", version = "0.3.2" }
+bayleaf-vc = { path = "crates/bayleaf-vc", version = "0.3.2" }
+bayleaf-smt = { path = "crates/bayleaf-smt", version = "0.3.2" }
+bayleaf-codegen = { path = "crates/bayleaf-codegen", version = "0.3.2" }
+bayleaf-lsp = { path = "crates/bayleaf-lsp", version = "0.3.2" }
+bayleaf-driver = { path = "crates/bayleaf-driver", version = "0.3.2" }
 z3 = { version = "0.25", features = ["vendored"] }
 
 [workspace.lints.rust]

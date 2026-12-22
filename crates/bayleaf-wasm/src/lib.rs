@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{
     DafnyOptions, Diagnostic, LogAssertionDetail, LogCounterexample, LogMemberOutcome,
-    LogMemberResult, LogSpan, SourceMap, Span, format_json_log, json_string,
+    LogMemberResult, LogSpan, Severity, SourceMap, Span, format_json_log, json_string,
 };
 use bayleaf_resolve::resolve_units;
 use bayleaf_rewrite::rewrite_program;
@@ -58,9 +58,14 @@ fn diagnostics_to_json(sources: &SourceMap, diags: &[Diagnostic]) -> String {
             out.push(',');
         }
         let sp = span_to_json(sources, d.span);
+        let sev = match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        };
         let _ = write!(
             out,
-            "{{\"message\":{},\"span\":{sp}}}",
+            "{{\"severity\":\"{sev}\",\"message\":{},\"span\":{sp}}}",
             json_string(&d.message)
         );
     }
@@ -109,7 +114,13 @@ fn parse_and_resolve(
 pub fn resolve_dafny(source: &str, filename: &str) -> String {
     let opts = default_opts(0);
     match parse_and_resolve(source, filename, &opts) {
-        Ok(_) => "{\"ok\":true,\"diagnostics\":[]}".to_owned(),
+        Ok((sources, resolved)) => {
+            let ok = resolved.warnings.is_empty() || opts.allow_warnings;
+            format!(
+                "{{\"ok\":{ok},\"diagnostics\":{}}}",
+                diagnostics_to_json(&sources, &resolved.warnings)
+            )
+        }
         Err(err_json) => err_json,
     }
 }
@@ -175,8 +186,10 @@ pub fn compile_to_vcs(source: &str, filename: &str, timeout_secs: u32) -> String
     let rewritten = rewrite_program(&resolved, &opts);
     let boogie = translate_to_boogie(&rewritten, &opts);
     let vcs = generate_vcs(&boogie, &opts, &sources);
+    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
     format!(
-        "{{\"ok\":true,\"diagnostics\":[],\"vcs\":{}}}",
+        "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{}}}",
+        diagnostics_to_json(&sources, &resolved.warnings),
         vcs_to_json(&sources, &vcs)
     )
 }
@@ -281,5 +294,80 @@ method Inc(x: int) returns (y: int)
         assert!(rep.contains("\"version\":1"), "rep={rep}");
         assert!(rep.contains("\"outcome\":\"Errors\""), "rep={rep}");
         assert!(rep.contains("\"name\":\"x\",\"value\":\"0\""), "rep={rep}");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn enforces_dafny_411_parity_rules_in_wasm() {
+        let uscore = resolve_dafny("method M() { var _x := 1; }", "u.dfy");
+        assert!(uscore.contains("\"ok\":false"), "uscore={uscore}");
+        assert!(
+            uscore.contains("cannot declare identifier beginning with underscore"),
+            "uscore={uscore}"
+        );
+
+        let ctor_param = resolve_dafny("datatype D = A(_x: int)", "c.dfy");
+        assert!(
+            ctor_param.contains("\"ok\":true"),
+            "ctor_param={ctor_param}"
+        );
+
+        let kw = resolve_dafny("method M() { var assigned := 1; }", "k.dfy");
+        assert!(kw.contains("\"ok\":false"), "kw={kw}");
+
+        let kw_expr = resolve_dafny("method M(a: array<int>) { assert assigned(a); }", "ke.dfy");
+        assert!(kw_expr.contains("\"ok\":true"), "kw_expr={kw_expr}");
+
+        let bare_assume = resolve_dafny("method M() { assume true; }", "a.dfy");
+        assert!(
+            bare_assume.contains("\"ok\":false"),
+            "bare_assume={bare_assume}"
+        );
+        assert!(
+            bare_assume.contains("\"severity\":\"warning\""),
+            "bare_assume={bare_assume}"
+        );
+        assert!(
+            bare_assume.contains("assume statement has no {:axiom} annotation"),
+            "bare_assume={bare_assume}"
+        );
+
+        let axiom_assume = resolve_dafny("method M() { assume {:axiom} true; }", "ax.dfy");
+        assert!(
+            axiom_assume.contains("\"ok\":true"),
+            "axiom_assume={axiom_assume}"
+        );
+
+        let pure_fn = compile_to_vcs(
+            "function Add(a: int, b: int): int requires a >= 0 { a + b }",
+            "pf.dfy",
+            10,
+        );
+        assert!(pure_fn.contains("\"ok\":true"), "pure_fn={pure_fn}");
+        assert!(
+            !pure_fn.contains("CheckWellformed"),
+            "pure_fn emitted spurious WF VC: {pure_fn}"
+        );
+
+        let bad_upd = resolve_dafny(
+            "datatype D = D(x: int)\nmethod M(d: D) { var d2 := d.(y := 1); }",
+            "upd.dfy",
+        );
+        assert!(bad_upd.contains("\"ok\":false"), "bad_upd={bad_upd}");
+        assert!(
+            bad_upd.contains("member 'y' does not exist in datatype 'D'"),
+            "bad_upd={bad_upd}"
+        );
+
+        let bad_ord = resolve_dafny(r#"method M() { var b := "a" >= "b"; }"#, "ord.dfy");
+        assert!(bad_ord.contains("\"ok\":false"), "bad_ord={bad_ord}");
+        assert!(bad_ord.contains("arguments to >="), "bad_ord={bad_ord}");
+
+        let bad_card = resolve_dafny("method M(x: int) { var n := |x|; }", "card.dfy");
+        assert!(bad_card.contains("\"ok\":false"), "bad_card={bad_card}");
+        assert!(
+            bad_card.contains("size operator expects a collection argument"),
+            "bad_card={bad_card}"
+        );
     }
 }

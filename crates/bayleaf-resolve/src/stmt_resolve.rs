@@ -2849,9 +2849,16 @@ fn resolve_spec_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) -> TypedStmt {
     match stmt {
-        Stmt::Assume { expr, span, .. } => {
+        Stmt::Assume {
+            attrs, expr, span, ..
+        } => {
+            if !ctx.allow_axioms && !attrs.iter().any(|a| !a.is_at_attr && a.name == "axiom") {
+                #[allow(clippy::literal_string_with_formatting_args)]
+                ctx.warning(*span, "assume statement has no {:axiom} annotation");
+            }
             let prev_ghost = scope.in_ghost_or_spec;
             scope.in_ghost_or_spec = true;
             let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
