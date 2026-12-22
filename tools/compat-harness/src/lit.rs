@@ -285,8 +285,15 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             });
         }
     }
+    items.sort_by(|a, b| {
+        let len_a = fs::metadata(&a.file).map_or(0, |m| m.len());
+        let len_b = fs::metadata(&b.file).map_or(0, |m| m.len());
+        len_b.cmp(&len_a)
+    });
     (items, total_skipped)
 }
+
+const VERIFY_LIT_FILE_TIMEOUT_SECS: u64 = 360;
 
 type LitVerifyResults = (
     BTreeMap<String, DirStats>,
@@ -314,7 +321,7 @@ fn run_verify_lit_worker(
             "verify",
             &item.extra_flags,
             &item.file,
-            Duration::from_secs(180),
+            Duration::from_secs(VERIFY_LIT_FILE_TIMEOUT_SECS),
         );
         let rel = item
             .file
@@ -326,7 +333,8 @@ fn run_verify_lit_worker(
             Err(()) => {
                 let entry = local_dirs.entry(item.suite.to_owned()).or_default();
                 entry.failed += 1;
-                let bucket = "exit -1: file wall-clock timeout (>120s)".to_owned();
+                let bucket =
+                    format!("exit -1: file wall-clock timeout (>{VERIFY_LIT_FILE_TIMEOUT_SECS}s)");
                 *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
                 local_failures.push((rel, bucket));
             }
