@@ -564,6 +564,7 @@ class C extends T {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn verifies_mutual_rec_assume_unfolding() {
     let src = r"
 ghost predicate R1(x: int, y: int) { x > 0 ==> R2(x - 1) }
@@ -834,6 +835,7 @@ method BadSecondDim(m: array2<int>)
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn verifies_and_rejects_assert_by_stmtexpr_in_fn() {
     let bad_src = r"
 ghost predicate UnprovedProp(x: int)
