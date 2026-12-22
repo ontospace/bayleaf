@@ -1,24 +1,65 @@
 # bayleaf
 
-A pure-Rust, drop-in replacement for Dafny `4.11.0`. It ships as a single native binary with `#![forbid(unsafe_code)]`, a statically bundled Z3 solver, and the Dafny `4.11.0` standard library built in. No separate Z3 or Dafny installation is required.
+A pure-Rust, drop-in replacement for Dafny `4.11.0` with `#![forbid(unsafe_code)]`. It runs in **Cloudflare Workers and any environment** via WebAssembly (`@ontoapp/bayleaf`), with single-binary native builds (statically bundled Z3 and the Dafny `4.11.0` standard library) when supported.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ## Install
 
-No external Z3 or Dafny installation is required. Both Z3 (`5.4.1`) and the Dafny `4.11.0` standard library are statically bundled inside `bayleaf`.
+### npm / WebAssembly (recommended — works anywhere)
 
-### Prebuilt binary (recommended)
+`@ontoapp/bayleaf` ships `bayleaf` compiled to WebAssembly with zero filesystem, OS thread, or subprocess dependencies. It runs on **Cloudflare Workers (`workerd`), browsers, Bun, Node, and any JS/WASM environment**, and pairs naturally with native binaries when supported.
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) and place `bayleaf` on your `PATH`:
+```bash
+npm install @ontoapp/bayleaf
+# or
+bun add @ontoapp/bayleaf
+```
+
+```ts
+import { resolveDafny, compileToVcs, verifyDafnyWasm } from "@ontoapp/bayleaf"
+
+const source = `
+method Inc(x: int) returns (y: int)
+  requires x >= 0
+  ensures y > x
+{
+  y := x + 1;
+}
+`
+
+// 1. Parse and resolve in-memory (zero solver needed)
+const resolved = resolveDafny(source, "model.dfy")
+
+// 2. Compile to SMT-LIB2 verification conditions
+const compiled = compileToVcs(source, "model.dfy", 30)
+
+// 3. Verify end-to-end with any SMT solver backend (e.g. Z3 WASM or native Z3)
+const result = await verifyDafnyWasm(source, "model.dfy", mySmtSolver, {
+  timeoutSecs: 30,
+  extractCounterexample: true,
+})
+```
+
+### Prebuilt native binary
+
+When native binaries are supported (CLI usage, CI, local development), download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) and place `bayleaf` on your `PATH`. No external Z3 or Dafny installation is required — both Z3 and the Dafny `4.11.0` standard library are statically bundled inside `bayleaf`.
 
 ```bash
 # macOS (Apple Silicon)
 curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-aarch64-apple-darwin.tar.gz \
   | tar -xz -C ~/.local/bin
 
+# macOS (Intel)
+curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-x86_64-apple-darwin.tar.gz \
+  | tar -xz -C ~/.local/bin
+
 # Linux (x86_64)
 curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-x86_64-unknown-linux-gnu.tar.gz \
+  | tar -xz -C ~/.local/bin
+
+# Linux (ARM64)
+curl -fsSL https://github.com/ontospace/bayleaf/releases/latest/download/bayleaf-aarch64-unknown-linux-gnu.tar.gz \
   | tar -xz -C ~/.local/bin
 ```
 
@@ -84,7 +125,8 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 
 - Drop-in CLI (`argv[0]` dispatch when symlinked as `dafny`), modern and legacy `/flag:val` options, exit codes `0..5`, UTF-16 diagnostic spans, and exact Dafny `4.11.0` diagnostics and related locations.
 - Full command surface: `verify`, `resolve`, `translate`, `build`, `run`, `test`, `format`, `audit`, `measure-complexity`, `server` (LSP), `doc`, `generate-tests`, `find-dead-code`, and `merge-coverage-reports`.
-- Bundled Dafny `4.11.0` standard library `.doo` archives and statically linked in-process Z3 solver.
+- Single-threaded, zero-filesystem WebAssembly build (`@ontoapp/bayleaf` / `bayleaf-wasm`) for Cloudflare Workers (`workerd`), browsers, Bun, and Node, with native binaries when supported.
+- Bundled Dafny `4.11.0` standard library `.doo` archives and statically linked in-process Z3 solver on native targets.
 - Code generation across all six Dafny targets: Rust (`rs`), JavaScript (`js`), Python (`py`), Go (`go`), C# (`cs`), and Java (`java`).
 - Verified against the pinned upstream Dafny `4.11.0` LitTest suite:
   - Parse and resolve: `1769/1769` (`100.0%`, `355` negative cases matched)
@@ -127,6 +169,7 @@ flowchart LR
     REW --> BOG["bayleaf-boogie<br/>Boogie 3.5.5 lowering"]
     BOG --> VC["bayleaf-vc<br/>DSA, WP VCGen, pruning, erasure"]
     VC --> SMT["bayleaf-smt<br/>In-process Z3 pool & SHA-256 cache"]
+    VC --> WASM["bayleaf-wasm (@ontoapp/bayleaf)<br/>CF Workers, browser, Bun, Node"]
     RES --> CG["bayleaf-codegen<br/>rs/js/py/go/cs/java"]
     CORE --> LSP["bayleaf-lsp<br/>stdio LSP server"]
 ```

@@ -25,5 +25,5 @@
       "default": "./wasm/index.mjs"
     }
   },
-  "files": ["wasm/index.mjs", "wasm/index.d.ts", "wasm/pkg"]
+  "files": ["README.md", "wasm/index.mjs", "wasm/index.d.ts", "wasm/pkg"]
 }
