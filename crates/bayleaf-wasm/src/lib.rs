@@ -348,5 +348,19 @@ method Inc(x: int) returns (y: int)
             !pure_fn.contains("CheckWellformed"),
             "pure_fn emitted spurious WF VC: {pure_fn}"
         );
+
+        let bad_upd = resolve_dafny(
+            "datatype D = D(x: int)\nmethod M(d: D) { var d2 := d.(y := 1); }",
+            "upd.dfy",
+        );
+        assert!(bad_upd.contains("\"ok\":false"), "bad_upd={bad_upd}");
+        assert!(
+            bad_upd.contains("member 'y' does not exist in datatype 'D'"),
+            "bad_upd={bad_upd}"
+        );
+
+        let bad_ord = resolve_dafny(r#"method M() { var b := "a" >= "b"; }"#, "ord.dfy");
+        assert!(bad_ord.contains("\"ok\":false"), "bad_ord={bad_ord}");
+        assert!(bad_ord.contains("arguments to >="), "bad_ord={bad_ord}");
     }
 }

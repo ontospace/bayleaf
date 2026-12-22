@@ -1826,6 +1826,94 @@ fn resolve_subseq_lengths_expr(
     }
 }
 
+fn resolve_tuple_update_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    rec: TypedExpr,
+    rec_ty: Ty,
+    elems: &[Ty],
+    updates: &[(Ident, Expr)],
+    span: Span,
+) -> TypedExpr {
+    let mut updates_map = std::collections::HashMap::with_capacity(updates.len());
+    let mut seen = std::collections::HashSet::with_capacity(updates.len());
+    for (field_ident, rhs) in updates {
+        if !seen.insert(field_ident.name.as_str()) {
+            ctx.error(
+                field_ident.span,
+                format!("duplicate update member '{}'", field_ident.name),
+            );
+        }
+        if let Ok(idx) = field_ident.name.parse::<usize>()
+            && idx < elems.len()
+        {
+            let exp_ty = match &elems[idx] {
+                Ty::Ghost(inner) => inner.as_ref(),
+                other => other,
+            };
+            let r_rhs = resolve_expr(ctx, scope, rhs, Some(exp_ty));
+            updates_map.insert(idx, r_rhs);
+        } else {
+            ctx.error(
+                field_ident.span,
+                format!(
+                    "member '{}' does not exist in tuple of arity {}",
+                    field_ident.name,
+                    elems.len()
+                ),
+            );
+            let _ = resolve_expr(ctx, scope, rhs, None);
+        }
+    }
+    let tmp_id = ctx.alloc_local();
+    let tmp_name = "_tup_upd".to_owned();
+    let tmp_var = VarDeclHir {
+        id: tmp_id,
+        name: tmp_name.clone(),
+        ty: rec_ty.clone(),
+        is_ghost: false,
+        is_assumption: false,
+        is_new: false,
+        is_older: false,
+        default: None,
+        span,
+    };
+    let mut new_elems = Vec::with_capacity(elems.len());
+    for (idx, elem_ty) in elems.iter().enumerate() {
+        if let Some(rhs_expr) = updates_map.remove(&idx) {
+            new_elems.push(rhs_expr);
+        } else {
+            new_elems.push(TypedExpr {
+                kind: TypedExprKind::TupleIndex {
+                    receiver: Box::new(TypedExpr {
+                        kind: TypedExprKind::Local(tmp_id, tmp_name.clone()),
+                        ty: rec_ty.clone(),
+                        span,
+                    }),
+                    index: idx,
+                },
+                ty: elem_ty.clone(),
+                span,
+            });
+        }
+    }
+    TypedExpr {
+        kind: TypedExprKind::Let {
+            is_ghost: false,
+            vars: vec![tmp_var],
+            is_such_that: false,
+            rhs: vec![rec],
+            body: Box::new(TypedExpr {
+                kind: TypedExprKind::Tuple(new_elems),
+                ty: rec_ty.clone(),
+                span,
+            }),
+        },
+        ty: rec_ty,
+        span,
+    }
+}
+
 fn resolve_datatype_update_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -1836,10 +1924,18 @@ fn resolve_datatype_update_expr(
 ) -> TypedExpr {
     let rec = resolve_expr(ctx, scope, receiver, expected);
     let rec_ty = ctx.unifier.resolve(&rec.ty);
-    let mut r_updates = Vec::with_capacity(updates.len());
-    if let Ty::Datatype { id, args, .. } = &rec_ty {
+    let rec_base = rec_ty.unwrap_subset_base().clone();
+    if let Ty::Datatype { id, args, .. } = &rec_base {
+        let mut r_updates = Vec::with_capacity(updates.len());
         let dt = ctx.datatype(*id).cloned();
+        let mut seen = std::collections::HashSet::with_capacity(updates.len());
         for (field_ident, rhs) in updates {
+            if !seen.insert(field_ident.name.as_str()) {
+                ctx.error(
+                    field_ident.span,
+                    format!("duplicate update member '{}'", field_ident.name),
+                );
+            }
             let field_ty = dt.as_ref().and_then(|d| {
                 let map: Vec<(u32, Ty)> = d
                     .type_params
@@ -1853,6 +1949,17 @@ fn resolve_datatype_update_expr(
                     .find(|p| p.name == field_ident.name)
                     .map(|p| p.ty.substitute_params(&map))
             });
+            if let Some(d) = dt.as_ref()
+                && field_ty.is_none()
+            {
+                ctx.error(
+                    field_ident.span,
+                    format!(
+                        "member '{}' does not exist in datatype '{}'",
+                        field_ident.name, d.name
+                    ),
+                );
+            }
             let r_rhs = resolve_expr(ctx, scope, rhs, field_ty.as_ref());
             r_updates.push((field_ident.name.clone(), r_rhs));
         }
@@ -1866,67 +1973,19 @@ fn resolve_datatype_update_expr(
             span,
         };
     }
-    if let Ty::Tuple(elems) = &rec_ty {
-        let mut updates_map = std::collections::HashMap::with_capacity(updates.len());
-        for (field_ident, rhs) in updates {
-            if let Ok(idx) = field_ident.name.parse::<usize>()
-                && idx < elems.len()
-            {
-                let exp_ty = match &elems[idx] {
-                    Ty::Ghost(inner) => inner.as_ref(),
-                    other => other,
-                };
-                let r_rhs = resolve_expr(ctx, scope, rhs, Some(exp_ty));
-                updates_map.insert(idx, r_rhs);
-            }
-        }
-        let tmp_id = ctx.alloc_local();
-        let tmp_name = "_tup_upd".to_owned();
-        let tmp_var = VarDeclHir {
-            id: tmp_id,
-            name: tmp_name.clone(),
-            ty: rec_ty.clone(),
-            is_ghost: false,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
+    if let Ty::Tuple(elems) = &rec_base {
+        return resolve_tuple_update_expr(ctx, scope, rec, rec_ty, elems, updates, span);
+    }
+    for (_, rhs) in updates {
+        let _ = resolve_expr(ctx, scope, rhs, None);
+    }
+    if !matches!(rec_base, Ty::Error | Ty::Proxy(_)) {
+        ctx.error(
             span,
-        };
-        let mut new_elems = Vec::with_capacity(elems.len());
-        for (idx, elem_ty) in elems.iter().enumerate() {
-            if let Some(rhs_expr) = updates_map.remove(&idx) {
-                new_elems.push(rhs_expr);
-            } else {
-                new_elems.push(TypedExpr {
-                    kind: TypedExprKind::TupleIndex {
-                        receiver: Box::new(TypedExpr {
-                            kind: TypedExprKind::Local(tmp_id, tmp_name.clone()),
-                            ty: rec_ty.clone(),
-                            span,
-                        }),
-                        index: idx,
-                    },
-                    ty: elem_ty.clone(),
-                    span,
-                });
-            }
-        }
-        return TypedExpr {
-            kind: TypedExprKind::Let {
-                is_ghost: false,
-                vars: vec![tmp_var],
-                is_such_that: false,
-                rhs: vec![rec],
-                body: Box::new(TypedExpr {
-                    kind: TypedExprKind::Tuple(new_elems),
-                    ty: rec_ty.clone(),
-                    span,
-                }),
-            },
-            ty: rec_ty,
-            span,
-        };
+            format!(
+                "datatype update expression requires a root expression of a datatype (got {rec_ty})"
+            ),
+        );
     }
     err_expr(span)
 }
@@ -6237,6 +6296,54 @@ fn is_non_codata_cmp_pair(ctx: &ResolverCtx, lt: &Ty, rt: &Ty) -> bool {
             ))
 }
 
+fn is_orderable_operand(ctx: &ResolverCtx, op: BinOp, ty: &Ty) -> bool {
+    match ty.unwrap_newtype_and_subset_base() {
+        Ty::Int
+        | Ty::Nat
+        | Ty::Real
+        | Ty::BitVec(_)
+        | Ty::Ordinal
+        | Ty::Char
+        | Ty::Set(_)
+        | Ty::ISet(_)
+        | Ty::MultiSet(_)
+        | Ty::Error
+        | Ty::Proxy(_) => true,
+        Ty::Seq(_) => matches!(op, BinOp::Lt | BinOp::Le),
+        Ty::Datatype { id, .. } => {
+            matches!(op, BinOp::Lt | BinOp::Gt)
+                && ctx.datatype(*id).is_some_and(|d| !d.is_codatatype)
+        }
+        Ty::Tuple(_) => matches!(op, BinOp::Lt | BinOp::Gt),
+        _ => false,
+    }
+}
+
+fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
+    let lt = ctx.unifier.resolve(lhs);
+    let rt = ctx.unifier.resolve(rhs);
+    if !is_orderable_operand(ctx, op, &lt) || !is_orderable_operand(ctx, op, &rt) {
+        let op_str = match op {
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            _ => "",
+        };
+        let seq_clause = if matches!(op, BinOp::Lt | BinOp::Le) {
+            "a sequence type, "
+        } else {
+            ""
+        };
+        ctx.error(
+            span,
+            format!(
+                "arguments to {op_str} must be of a numeric type, bitvector type, ORDINAL, char, {seq_clause}or a set-like type (instead got {lt} and {rt})"
+            ),
+        );
+    }
+}
+
 fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
     match op {
         BinOp::In | BinOp::NotIn => {
@@ -6262,7 +6369,7 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
                 }
             }
         }
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        BinOp::Lt | BinOp::Gt
             if is_non_codata_cmp_pair(
                 ctx,
                 &ctx.unifier.resolve(lhs),
@@ -6330,6 +6437,9 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
             {
                 ctx.error(span, format!("type mismatch: expected '{lt}', got '{rt}'"));
             }
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            check_ordering_operands(ctx, op, lhs, rhs, span);
         }
         _ => {}
     }

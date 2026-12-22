@@ -3206,3 +3206,57 @@ method Check(n: Node, c: Cursor) returns (r: Cursor)
         "recursive Option<Node> multi-trigger disjunctivity",
     );
 }
+
+#[test]
+fn rejects_unknown_and_duplicate_datatype_update_members() {
+    let (exit, out) = resolve_src(
+        "datatype D = D(x: int)\nmethod M(d: D) { var d2 := d.(y := 1); }",
+        &[],
+    );
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(
+        out.contains("member 'y' does not exist in datatype 'D'"),
+        "out={out}"
+    );
+
+    let (exit, out) = resolve_src(
+        "datatype D = D(x: int)\nmethod M(d: D) { var d2 := d.(x := 1, x := 2); }",
+        &[],
+    );
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(out.contains("duplicate update member 'x'"), "out={out}");
+
+    let (exit, out) = resolve_src("method M(x: int) { var y := x.(a := 1); }", &[]);
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(
+        out.contains("datatype update expression requires a root expression of a datatype"),
+        "out={out}"
+    );
+}
+
+#[test]
+fn enforces_dafny_411_ordering_operand_rules() {
+    for bad in [
+        r#"method M() { var b := "a" >= "b"; }"#,
+        r#"method M() { var b := "a" > "b"; }"#,
+        "method M() { var b := [1] >= [2]; }",
+        "method M() { var b := true < false; }",
+        "datatype D = A(x: int) method M(a: D, b: D) { var r := a <= b; }",
+        "method M(a: (int, int), b: (int, int)) { var r := a <= b; }",
+    ] {
+        let (exit, out) = resolve_src(bad, &[]);
+        assert_eq!(exit, ExitValue::DafnyError, "bad={bad} out={out}");
+        assert!(out.contains("arguments to"), "bad={bad} out={out}");
+    }
+
+    for ok in [
+        r#"method M() { var b := "a" < "b"; }"#,
+        r#"method M() { var b := "a" <= "b"; }"#,
+        "method M() { var b := [1] < [2]; }",
+        "datatype D = A(x: int) method M(a: D, b: D) { var r := a < b; }",
+        "method M(a: (int, int), b: (int, int)) { var r := a > b; }",
+    ] {
+        let (exit, out) = resolve_src(ok, &[]);
+        assert_eq!(exit, ExitValue::Success, "ok={ok} out={out}");
+    }
+}
