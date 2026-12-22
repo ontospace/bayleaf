@@ -12,10 +12,11 @@ assert.equal(pkg.exports["."].workerd, "./wasm/index.mjs")
 assert.equal(pkg.exports["."].default, "./wasm/index.mjs")
 assert.equal(pkg.exports["./wasm"].workerd, "./wasm/index.mjs")
 assert.equal(pkg.exports["./wasm"].default, "./wasm/index.mjs")
-assert.deepEqual(pkg.files, ["wasm/index.mjs", "wasm/index.d.ts", "wasm/pkg"])
+assert.deepEqual(pkg.files, ["README.md", "wasm/index.mjs", "wasm/index.d.ts", "wasm/pkg"])
 
 const wasmEntry = readFileSync(join(here, "../wasm/index.mjs"), "utf8")
 assert.ok(!wasmEntry.includes("WebAssembly.compile"), "wasm entry must not call WebAssembly.compile")
+assert.ok(wasmEntry.includes("export function compileToVcsBatched"), "wasm entry must export compileToVcsBatched")
 assert.ok(existsSync(join(here, "../wasm/pkg/bayleaf_wasm_bg.wasm")), "built bayleaf_wasm_bg.wasm must exist")
 
 console.log("resolve.test.js: PASS")

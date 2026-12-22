@@ -14,7 +14,7 @@ use bayleaf_core::{
 use bayleaf_resolve::resolve_units;
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::{LoadedUnit, lex, parse};
-use bayleaf_vc::{VerificationCondition, generate_vcs};
+use bayleaf_vc::{VcBatch, VerificationCondition, generate_vcs, prepare_vcs_batched};
 use wasm_bindgen::prelude::*;
 
 /// Return the Bayleaf crate version.
@@ -73,10 +73,25 @@ fn diagnostics_to_json(sources: &SourceMap, diags: &[Diagnostic]) -> String {
     out
 }
 
+fn parse_error_json(sources: &SourceMap, diags: &[Diagnostic], include_batches: bool) -> String {
+    if include_batches {
+        format!(
+            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[],\"batches\":[]}}",
+            diagnostics_to_json(sources, diags)
+        )
+    } else {
+        format!(
+            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]}}",
+            diagnostics_to_json(sources, diags)
+        )
+    }
+}
+
 fn parse_and_resolve(
     source: &str,
     filename: &str,
     opts: &DafnyOptions,
+    include_batches: bool,
 ) -> Result<(SourceMap, bayleaf_resolve::ResolvedProgram), String> {
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(filename, true, source.to_owned());
@@ -85,10 +100,7 @@ fn parse_and_resolve(
     let mut diags = lex_diags;
     diags.extend(parse_diags);
     if !diags.is_empty() {
-        return Err(format!(
-            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]}}",
-            diagnostics_to_json(&sources, &diags)
-        ));
+        return Err(parse_error_json(&sources, &diags, include_batches));
     }
     let unit = LoadedUnit {
         file_id,
@@ -99,10 +111,7 @@ fn parse_and_resolve(
     };
     match resolve_units(&[unit], opts) {
         Ok(resolved) => Ok((sources, resolved)),
-        Err(res_diags) => Err(format!(
-            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]}}",
-            diagnostics_to_json(&sources, &res_diags)
-        )),
+        Err(res_diags) => Err(parse_error_json(&sources, &res_diags, include_batches)),
     }
 }
 
@@ -113,7 +122,7 @@ fn parse_and_resolve(
 #[must_use]
 pub fn resolve_dafny(source: &str, filename: &str) -> String {
     let opts = default_opts(0);
-    match parse_and_resolve(source, filename, &opts) {
+    match parse_and_resolve(source, filename, &opts, false) {
         Ok((sources, resolved)) => {
             let ok = resolved.warnings.is_empty() || opts.allow_warnings;
             format!(
@@ -172,6 +181,25 @@ fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
     out
 }
 
+fn batches_to_json(batches: &[VcBatch]) -> String {
+    let mut out = String::from("[");
+    for (i, batch) in batches.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"vc_indices\":[");
+        for (vi, idx) in batch.vc_indices.iter().enumerate() {
+            if vi > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{idx}");
+        }
+        let _ = write!(out, "],\"smt2\":{}}}", json_string(&batch.smt2));
+    }
+    out.push(']');
+    out
+}
+
 /// Compile an in-memory Dafny source string all the way to SMT-LIB2 VCs.
 ///
 /// Returns JSON: `{"ok":bool,"diagnostics":[...],"vcs":[...]}`.
@@ -179,7 +207,7 @@ fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
 #[must_use]
 pub fn compile_to_vcs(source: &str, filename: &str, timeout_secs: u32) -> String {
     let opts = default_opts(timeout_secs);
-    let (sources, resolved) = match parse_and_resolve(source, filename, &opts) {
+    let (sources, resolved) = match parse_and_resolve(source, filename, &opts, false) {
         Ok(pair) => pair,
         Err(err_json) => return err_json,
     };
@@ -191,6 +219,33 @@ pub fn compile_to_vcs(source: &str, filename: &str, timeout_secs: u32) -> String
         "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{}}}",
         diagnostics_to_json(&sources, &resolved.warnings),
         vcs_to_json(&sources, &vcs)
+    )
+}
+
+/// Compile an in-memory Dafny source string into disjunctive SMT-LIB2 batches plus
+/// materialized per-VC fallback SMT-LIB2 queries.
+///
+/// Returns JSON: `{"ok":bool,"diagnostics":[...],"vcs":[...],"batches":[{"vc_indices":[...],"smt2":"..."}]}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_to_vcs_batched(source: &str, filename: &str, timeout_secs: u32) -> String {
+    let opts = default_opts(timeout_secs);
+    let (sources, resolved) = match parse_and_resolve(source, filename, &opts, true) {
+        Ok(pair) => pair,
+        Err(err_json) => return err_json,
+    };
+    let rewritten = rewrite_program(&resolved, &opts);
+    let boogie = translate_to_boogie(&rewritten, &opts);
+    let mut prepared = prepare_vcs_batched(&boogie, &opts, &sources);
+    for i in 0..prepared.vcs.len() {
+        prepared.materialize_vc_smt2(i, &opts);
+    }
+    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
+    format!(
+        "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{},\"batches\":{}}}",
+        diagnostics_to_json(&sources, &resolved.warnings),
+        vcs_to_json(&sources, &prepared.vcs),
+        batches_to_json(&prepared.batches)
     )
 }
 
@@ -369,5 +424,26 @@ method Inc(x: int) returns (y: int)
             bad_card.contains("size operator expects a collection argument"),
             "bad_card={bad_card}"
         );
+    }
+
+    #[test]
+    fn compiles_batched_vcs_with_materialized_fallbacks() {
+        let src = "\
+method M1(x: int) returns (y: int) ensures y == x + 1 { y := x + 1; }
+method M2(x: int) returns (y: int) ensures y == x + 2 { y := x + 2; }
+method M3(x: int) returns (y: int) ensures y == x + 3 { y := x + 3; }
+method M4(x: int) returns (y: int) ensures y == x + 4 { y := x + 4; }
+";
+        let out = compile_to_vcs_batched(src, "batch.dfy", 10);
+        assert!(out.contains("\"ok\":true"), "out={out}");
+        assert!(out.contains("\"batches\":[{\"vc_indices\":["), "out={out}");
+        assert!(
+            !out.contains("\"smt2\":\"\""),
+            "empty fallback smt2 in out={out}"
+        );
+
+        let bad = compile_to_vcs_batched("method Broken( { }", "bad.dfy", 10);
+        assert!(bad.contains("\"ok\":false"), "bad={bad}");
+        assert!(bad.contains("\"batches\":[]"), "bad={bad}");
     }
 }

@@ -17,6 +17,14 @@ export function compileToVcs(source, filename = "model.dfy", timeoutSecs = 10) {
   return JSON.parse(wasm.compile_to_vcs(source, filename, timeoutSecs))
 }
 
+/**
+ * Compile an in-memory Dafny file into disjunctive SMT-LIB2 batches plus
+ * materialized per-VC fallback queries.
+ */
+export function compileToVcsBatched(source, filename = "model.dfy", timeoutSecs = 10) {
+  return JSON.parse(wasm.compile_to_vcs_batched(source, filename, timeoutSecs))
+}
+
 /** Convert solver verdicts into the canonical `--log-format json` report. */
 export function finalizeReport(filename, verdicts) {
   const tsv = verdicts
