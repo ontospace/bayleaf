@@ -239,11 +239,14 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                 !t.is_empty() && !t.starts_with("//")
             });
             let run_analysis = analyze_lit_runs(&text, false);
+            // Skip intentional-timeout stress tests (e.g. git-issues/git-issue-3855.dfy,
+            // which carries {:timeLimit 30} and {:resource_limit 30000000} and expects 1 time out).
             if run_analysis.skip
                 || expect_text.contains("parse error")
                 || expect_text.contains("resolution/type error")
                 || expect_text.contains("Unrecognized option")
                 || expect_text.contains("CLI: Error:")
+                || expect_text.contains("time out")
                 || !expect_text.contains("Dafny program verifier finished")
                 || has_stdin_run
                 || !has_code_lines
@@ -293,7 +296,7 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
     (items, total_skipped)
 }
 
-const VERIFY_LIT_FILE_TIMEOUT_SECS: u64 = 360;
+const VERIFY_LIT_FILE_TIMEOUT_SECS: u64 = 180;
 
 type LitVerifyResults = (
     BTreeMap<String, DirStats>,
