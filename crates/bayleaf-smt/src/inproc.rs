@@ -201,10 +201,18 @@ fn build_solver_params(solver: &Solver, options: &[(&str, &str)]) -> Params {
     for &(key, val) in options {
         let candidate = if valid.is_empty() || valid.contains(key) {
             Cow::Borrowed(key)
+        } else if let Some(stripped) = key.strip_prefix("smt.")
+            && valid.contains(stripped)
+        {
+            Cow::Borrowed(stripped)
         } else {
             let key_norm = key.replace('-', "_");
             if valid.contains(key_norm.as_str()) {
                 Cow::Owned(key_norm)
+            } else if let Some(stripped) = key_norm.strip_prefix("smt.")
+                && valid.contains(stripped)
+            {
+                Cow::Owned(stripped.to_owned())
             } else {
                 continue;
             }
@@ -321,13 +329,11 @@ fn check_smt2_with_arith_solver_6(
     cfg.set_bool_param_value("auto_config", false);
     z3::with_z3_config(&cfg, || {
         let solver = make_smt_solver();
-        let mut params = build_solver_params(&solver, options);
+        let mut params =
+            build_solver_params_with_timeout(&solver, options, (cap_ms > 0).then_some(cap_ms));
         params.set_u32("arith.solver", 6);
         if solver.set_params(&params).is_err() {
             return false;
-        }
-        if cap_ms > 0 {
-            let _ = solver.set_params(&make_timeout_params(cap_ms));
         }
         if solver.load_smtlib2(body.as_bytes()).is_err() {
             return false;
@@ -339,9 +345,15 @@ fn check_smt2_with_arith_solver_6(
     })
 }
 
-fn make_timeout_params(timeout_ms: u64) -> Params {
-    let mut params = Params::new();
-    params.set_u32("timeout", u32::try_from(timeout_ms).unwrap_or(u32::MAX));
+fn build_solver_params_with_timeout(
+    solver: &Solver,
+    options: &[(&str, &str)],
+    timeout_override_ms: Option<u64>,
+) -> Params {
+    let mut params = build_solver_params(solver, options);
+    if let Some(ms) = timeout_override_ms {
+        params.set_u32("timeout", u32::try_from(ms).unwrap_or(u32::MAX));
+    }
     params
 }
 
@@ -422,17 +434,16 @@ impl InProcZ3Worker {
     pub fn check_batch(&mut self, smt2: &str, cap_ms: u64) -> (Z3Status, u64) {
         let parsed = split_smt2_for_inproc(smt2);
         let solver = make_smt_solver();
-        let params = build_solver_params(&solver, &parsed.options);
-        if solver.set_params(&params).is_err() {
-            return (Z3Status::Unknown, 0);
-        }
-        if parsed.rlimit == 0 {
-            let cap = if parsed.timeout_ms == 0 {
+        let timeout_override = (parsed.rlimit == 0).then(|| {
+            if parsed.timeout_ms == 0 {
                 cap_ms
             } else {
                 parsed.timeout_ms.min(cap_ms)
-            };
-            let _ = solver.set_params(&make_timeout_params(cap));
+            }
+        });
+        let params = build_solver_params_with_timeout(&solver, &parsed.options, timeout_override);
+        if solver.set_params(&params).is_err() {
+            return (Z3Status::Unknown, 0);
         }
         if !vc_tail_has_exists(&parsed.body) {
             solver.push();
@@ -468,7 +479,13 @@ impl InProcZ3Worker {
         let mut session = VcSolver {
             solver: make_smt_solver(),
         };
-        let params = build_solver_params(&session.solver, &parsed.options);
+        let fast_capped =
+            parsed.rlimit == 0 && (parsed.timeout_ms == 0 || parsed.timeout_ms >= 10_000);
+        let params = build_solver_params_with_timeout(
+            &session.solver,
+            &parsed.options,
+            fast_capped.then_some(2_000),
+        );
         if let Err(err) = session.solver.set_params(&params) {
             return Z3EvalOutput {
                 status: Z3Status::Unknown,
@@ -478,11 +495,6 @@ impl InProcZ3Worker {
                 counterexample: None,
                 from_incomplete: false,
             };
-        }
-        let fast_capped =
-            parsed.rlimit == 0 && (parsed.timeout_ms == 0 || parsed.timeout_ms >= 10_000);
-        if fast_capped {
-            let _ = session.solver.set_params(&make_timeout_params(2_000));
         }
         if let Err(err) = session.solver.load_smtlib2(parsed.body.as_bytes()) {
             return Z3EvalOutput {
@@ -522,22 +534,29 @@ impl InProcZ3Worker {
             }
             if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
                 && (parsed.timeout_ms > 0 || flag_names.len() <= 1)
-                && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
             {
-                if let Some((ni_status, ni_single)) =
-                    session.retry_whole_vc_non_incremental(&parsed, flag_names.len())
+                let split_reserve = if flag_names.len() > 1 && parsed.timeout_ms > 0 {
+                    (parsed.timeout_ms / 4)
+                        .clamp(1_500, 4_000)
+                        .min(parsed.timeout_ms / 2)
+                } else {
+                    0
+                };
+                let ni_cap =
+                    rem_budget_ms(parsed.timeout_ms).map(|r| r.saturating_sub(split_reserve));
+                if ni_cap.is_none_or(|c| c >= 200)
+                    && let Some((ni_status, ni_single)) =
+                        session.retry_whole_vc_non_incremental(&parsed, flag_names.len(), ni_cap)
                 {
                     status = ni_status;
                     incomplete_single = ni_single;
                 }
+                let inc_cap =
+                    rem_budget_ms(parsed.timeout_ms).map(|r| r.saturating_sub(split_reserve));
                 if (status == Z3Status::Unknown || incomplete_single)
-                    && !vc_tail_has_exists(&parsed.body)
-                    && rem_budget_ms(parsed.timeout_ms).is_none_or(|r| r >= 200)
-                    && let Some((inc_status, inc_single)) = session.retry_whole_vc_incremental(
-                        &parsed,
-                        flag_names.len(),
-                        rem_budget_ms(parsed.timeout_ms),
-                    )
+                    && inc_cap.is_none_or(|c| c >= 200)
+                    && let Some((inc_status, inc_single)) =
+                        session.retry_whole_vc_incremental(&parsed, flag_names.len(), inc_cap)
                 {
                     status = inc_status;
                     incomplete_single = inc_single;
@@ -676,9 +695,10 @@ impl VcSolver {
         &mut self,
         parsed: &ParsedSmt2<'_>,
         flag_count: usize,
+        cap_ms: Option<u64>,
     ) -> Option<(Z3Status, bool)> {
         self.solver = make_smt_solver();
-        let params = build_solver_params(&self.solver, &parsed.options);
+        let params = build_solver_params_with_timeout(&self.solver, &parsed.options, cap_ms);
         if self.solver.set_params(&params).is_err() {
             return None;
         }
@@ -699,12 +719,9 @@ impl VcSolver {
         cap_ms: Option<u64>,
     ) -> Option<(Z3Status, bool)> {
         self.solver = make_smt_solver();
-        let params = build_solver_params(&self.solver, &parsed.options);
+        let params = build_solver_params_with_timeout(&self.solver, &parsed.options, cap_ms);
         if self.solver.set_params(&params).is_err() {
             return None;
-        }
-        if let Some(cap) = cap_ms {
-            let _ = self.solver.set_params(&make_timeout_params(cap));
         }
         self.solver.push();
         if self.solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
@@ -820,7 +837,7 @@ impl VcSolver {
         } else {
             rem_ms.min(if large_vc { 400 } else { 1500 })
         };
-        let params = make_timeout_params(q_ms);
+        let params = build_solver_params_with_timeout(&self.solver, options, Some(q_ms));
         let _ = self.solver.set_params(&params);
         self.solver.push();
         self.solver.assert(make_flag_or_expr(slice));
@@ -901,12 +918,11 @@ impl VcSolver {
             return RangeEvalOutcome::err(Z3Status::TimedOut);
         }
         self.solver = make_smt_solver();
-        let params = build_solver_params(&self.solver, options);
+        let fresh_ms = budget.rem_ms();
+        let params = build_solver_params_with_timeout(&self.solver, options, Some(fresh_ms));
         if self.solver.set_params(&params).is_err() {
             return RangeEvalOutcome::err(warm_status);
         }
-        let fresh_ms = budget.rem_ms();
-        let _ = self.solver.set_params(&make_timeout_params(fresh_ms));
         if self.solver.load_smtlib2(base_body.as_bytes()).is_err() {
             return RangeEvalOutcome::err(warm_status);
         }

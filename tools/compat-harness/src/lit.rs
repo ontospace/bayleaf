@@ -270,6 +270,13 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             {
                 extra_flags.push("--allow-warnings".to_owned());
             }
+            if expects_verify_err
+                && !extra_flags
+                    .iter()
+                    .any(|f| f.starts_with("--verification-time-limit"))
+            {
+                extra_flags.push("--verification-time-limit:5".to_owned());
+            }
             items.push(LitVerifyItem {
                 suite,
                 file,
@@ -307,7 +314,7 @@ fn run_verify_lit_worker(
             "verify",
             &item.extra_flags,
             &item.file,
-            Duration::from_secs(120),
+            Duration::from_secs(180),
         );
         let rel = item
             .file

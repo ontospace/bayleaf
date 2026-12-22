@@ -3288,3 +3288,22 @@ fn rejects_cardinality_on_non_finite_collection_types() {
         assert_eq!(exit, ExitValue::Success, "ok={ok} out={out}");
     }
 }
+
+#[test]
+fn inproc_z3_forwards_smt_prefixed_solver_option() {
+    let src = r"
+lemma PushUpCastIntoLShift(v: bv64, idx: nat)
+  requires idx <= 64
+  requires v as bv128 << idx < 1 << 64
+  ensures (v as bv128 << idx) as bv64 == v as bv64 << idx
+{}
+";
+    assert_verify_ok(
+        &[
+            "--verification-time-limit:10",
+            "--solver-option=O:smt.arith.solver=6",
+        ],
+        src,
+        "smt.arith.solver=6 forwarded to in-process Z3",
+    );
+}
