@@ -109,6 +109,7 @@ pub struct DafnyOptions {
     pub enforce_determinism: bool,
     pub track_print_effects: bool,
     pub relax_definite_assignment: bool,
+    pub default_function_opacity: Option<String>,
     pub allow_axioms: bool,
     pub allow_external_contracts: bool,
     pub referrers: bool,
@@ -169,6 +170,7 @@ impl Default for DafnyOptions {
             enforce_determinism: false,
             track_print_effects: false,
             relax_definite_assignment: false,
+            default_function_opacity: None,
             allow_axioms: false,
             allow_external_contracts: false,
             referrers: false,
@@ -450,7 +452,8 @@ where
                         take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
                 }
                 "default-function-opacity" => {
-                    let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.default_function_opacity =
+                        Some(take_value(name.as_str(), inline_val, &raw, &mut idx)?);
                 }
                 "allow-axioms" => {
                     opts.allow_axioms = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;

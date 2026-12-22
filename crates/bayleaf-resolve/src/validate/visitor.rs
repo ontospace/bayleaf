@@ -502,6 +502,7 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             }
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }

@@ -49,6 +49,7 @@ pub struct ClassHir {
     pub is_iterator: bool,
     pub iterator_body: Option<Vec<TypedStmt>>,
     pub iterator_yields: Vec<String>,
+    pub yield_ensures: Vec<SpecClauseHir>,
     pub span: Span,
 }
 
@@ -216,6 +217,7 @@ pub struct FunctionHir {
     pub fuel: Option<usize>,
     pub resource_limit: Option<u64>,
     pub time_limit: Option<u64>,
+    pub auto_reveal_depth: Option<usize>,
     pub type_params: Vec<TypeParamHir>,
     pub k_param: Option<LocalId>,
     pub this_param: Option<VarDeclHir>,
@@ -258,6 +260,7 @@ pub struct MethodHir {
     pub induction_vars: Vec<LocalId>,
     pub resource_limit: Option<u64>,
     pub time_limit: Option<u64>,
+    pub auto_reveal_depth: Option<usize>,
     pub type_params: Vec<TypeParamHir>,
     pub k_param: Option<LocalId>,
     pub this_param: Option<VarDeclHir>,
@@ -608,6 +611,7 @@ pub enum TypedStmtKind {
         prefix_k: Option<Box<TypedExpr>>,
         args: Vec<TypedExpr>,
         outs: Vec<TypedAssignLhs>,
+        by_block: Option<Vec<TypedStmt>>,
     },
     ExprStmt(TypedExpr),
     If {
@@ -689,6 +693,10 @@ pub enum TypedStmtKind {
     },
     Print(Vec<TypedExpr>),
     Yield(Vec<TypedExpr>),
+    Hide {
+        targets: Vec<DefId>,
+        hide_all: bool,
+    },
     Opaque {
         ensures: Vec<SpecClauseHir>,
         body: Vec<TypedStmt>,
@@ -726,6 +734,7 @@ pub struct ResolvedProgram {
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
     pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
+    pub synonym_tys: std::collections::HashMap<DefId, Ty>,
     pub included_files: std::collections::HashSet<FileId>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,

@@ -1020,6 +1020,7 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
         TypedStmtKind::Forall { body, .. } => body
@@ -1387,6 +1388,7 @@ fn collect_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }

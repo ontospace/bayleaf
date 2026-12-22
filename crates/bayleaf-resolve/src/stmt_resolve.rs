@@ -337,6 +337,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             span: sp,
         });
 
+        let mut yield_ensures_raw = Vec::new();
         for spec in &it.decl.specs {
             match spec {
                 SpecClause::Requires {
@@ -366,6 +367,15 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     ..
                 } => {
                     let re = resolve_expr(ctx, &mut mn_scope, expr, Some(&Ty::Bool));
+                    if *is_yield {
+                        yield_ensures_raw.push(SpecClauseHir {
+                            kind: SpecKind::Ensures,
+                            is_free: *is_free,
+                            label: None,
+                            expr: re.clone(),
+                            span: *span,
+                        });
+                    }
                     let guard = if *is_yield {
                         more_expr.clone()
                     } else {
@@ -388,6 +398,9 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             mm.requires = mn_requires;
             mm.ensures = mn_ensures;
             mm.modifies = mn_modifies;
+        }
+        if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
+            ch.yield_ensures = yield_ensures_raw;
         }
         resolve_iterator_body(ctx, it);
     }
@@ -3179,6 +3192,7 @@ fn resolve_var_decl_method_call(
                     prefix_k,
                     args: r_args,
                     outs,
+                    by_block: None,
                 },
                 span,
             },
@@ -3657,6 +3671,7 @@ fn resolve_assign_method_call(
             prefix_k,
             args: r_args,
             outs,
+            by_block: None,
         },
         span,
     })
@@ -3851,7 +3866,7 @@ fn resolve_call_or_expr_stmt(
     span: Span,
 ) -> TypedStmt {
     if let Some(call) = try_resolve_method_call(ctx, scope, expr) {
-        let _ = by_block;
+        let r_by = by_block.map(|b| resolve_block(ctx, scope, b));
         return TypedStmt {
             kind: TypedStmtKind::MethodCall {
                 method: call.method,
@@ -3860,6 +3875,7 @@ fn resolve_call_or_expr_stmt(
                 prefix_k: call.prefix_k.map(Box::new),
                 args: call.args,
                 outs: Vec::new(),
+                by_block: r_by,
             },
             span,
         };
@@ -4141,17 +4157,22 @@ fn resolve_hide_or_reveal_stmt(
 ) -> TypedStmt {
     let mut ids = Vec::new();
     let mut labels = Vec::new();
+    let mut hide_all = false;
     let err_msg = if is_reveal {
         "only functions and constants can be revealed"
     } else {
         "only functions and constants can be hidden"
     };
     for t in targets {
+        if matches!(t, Expr::Wildcard(_)) {
+            if !is_reveal {
+                hide_all = true;
+            }
+            continue;
+        }
         match resolve_reveal_target(ctx, scope, t) {
             RevealLookup::Def(id) => {
-                if is_reveal {
-                    ids.push(id);
-                }
+                ids.push(id);
             }
             RevealLookup::MethodError(sp) => ctx.error(sp, err_msg),
             RevealLookup::Missing => {
@@ -4160,7 +4181,11 @@ fn resolve_hide_or_reveal_stmt(
                         if is_reveal {
                             labels.push(id.name.clone());
                         }
-                    } else if id.name != "*" && !ctx.included_files.contains(&span.file) {
+                    } else if id.name == "*" {
+                        if !is_reveal {
+                            hide_all = true;
+                        }
+                    } else if !ctx.included_files.contains(&span.file) {
                         ctx.error(id.span, format!("unresolved identifier: {}", id.name));
                     }
                 }
@@ -4173,7 +4198,10 @@ fn resolve_hide_or_reveal_stmt(
             labels,
         }
     } else {
-        TypedStmtKind::Block(Vec::new())
+        TypedStmtKind::Hide {
+            targets: ids,
+            hide_all,
+        }
     };
     TypedStmt { kind, span }
 }
@@ -4550,12 +4578,12 @@ fn check_bind_or_return_stmt(
     }
 }
 
-enum TmpMemberResolved {
+pub(crate) enum TmpMemberResolved {
     Expr(TypedExpr),
     Method(DefId, Vec<Ty>, Option<TypedExpr>, Vec<TypedExpr>),
 }
 
-fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bool {
+pub(crate) fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bool {
     let base = ty.unwrap_subset_base();
     if crate::pretype::lookup_member_type_on_ty(&ctx.program, base, member).is_some() {
         return true;
@@ -4564,7 +4592,7 @@ fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bool {
     lookup_method_on_ty(ctx, base, member, &mut visited).is_some()
 }
 
-fn resolve_tmp_member(
+pub(crate) fn resolve_tmp_member(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     tmp_name: &str,
@@ -4665,6 +4693,7 @@ fn resolve_is_failure_expr(
                         Ty::Bool,
                         tmp.span,
                     )],
+                    by_block: None,
                 },
                 span: tmp.span,
             });
@@ -4755,6 +4784,7 @@ fn append_bind_check_stmts(
                     prefix_k: None,
                     args,
                     outs: vec![ret0_lhs],
+                    by_block: None,
                 },
                 span: tmp.span,
             }),
@@ -4819,6 +4849,7 @@ fn resolve_extract_into_expr(
                         ety.clone(),
                         tmp.span,
                     )],
+                    by_block: None,
                 },
                 span: tmp.span,
             });
@@ -5117,6 +5148,7 @@ fn append_bind_method_assign_stmts(
                     prefix_k: None,
                     args,
                     outs: vec![lhs0],
+                    by_block: None,
                 },
                 span,
             }),
@@ -5189,6 +5221,7 @@ fn build_bind_or_return_method_stmts(
             prefix_k: call.prefix_k,
             args: call.args,
             outs: mc_outs,
+            by_block: None,
         },
         span,
     });

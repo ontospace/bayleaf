@@ -621,6 +621,7 @@ fn collect_rec_call_locals_stmt(
             found | collect_rec_call_locals_stmts(body, rec_fns, rec_fn_dec_indices, out_locals)
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => false,
     }
@@ -1191,6 +1192,7 @@ fn collect_all_locals_stmt(stmt: &TypedStmt, out: &mut HashSet<LocalId>) {
             collect_all_locals_stmts(body, out);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
     }
@@ -2877,6 +2879,7 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             false
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => false,
     }

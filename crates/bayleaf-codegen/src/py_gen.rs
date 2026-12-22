@@ -1256,6 +1256,7 @@ pub(crate) fn emit_stmt(
     emit_stmt_inner(g, stmt, all_returns, dafny_label)
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_stmt_inner(
     g: &mut PyGen<'_>,
     stmt: &TypedStmt,
@@ -1359,6 +1360,7 @@ fn emit_stmt_inner(
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => Ok(()),
     }

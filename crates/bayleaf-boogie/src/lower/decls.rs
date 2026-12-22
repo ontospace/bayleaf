@@ -9,7 +9,7 @@ use bayleaf_resolve::{
 use crate::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
-use crate::lower::stmt::{emit_proc_wf, lower_method_impl};
+use crate::lower::stmt::{emit_proc_wf, lower_iterator_body_proc, lower_method_impl};
 
 #[derive(Default)]
 struct ReachableDefs {
@@ -22,6 +22,7 @@ struct ReachableDefs {
     bv_widths: BTreeSet<u32>,
     subsets: HashSet<DefId>,
     opaques: HashSet<DefId>,
+    opaque_names: BTreeSet<String>,
     newtypes: HashSet<DefId>,
     classes: HashSet<DefId>,
     traits: HashSet<DefId>,
@@ -199,9 +200,28 @@ impl<'a> ReachBuilder<'a> {
                     self.visit_ty(a);
                 }
             }
-            Ty::Opaque { id, args, .. }
-            | Ty::Class { id, args, .. }
-            | Ty::Trait { id, args, .. } => {
+            Ty::Opaque { id, name, args } => {
+                if let Some(under) = self
+                    .prog
+                    .refined_opaque_tys
+                    .get(id)
+                    .or_else(|| self.prog.synonym_tys.get(id))
+                    .cloned()
+                {
+                    if matches!(under, Ty::Opaque { id: nid, .. } if nid == *id) {
+                        self.defs.opaque_names.insert(name.clone());
+                    } else {
+                        self.visit_ty(&under);
+                    }
+                } else {
+                    self.defs.opaque_names.insert(name.clone());
+                }
+                self.enqueue_def(*id);
+                for a in args {
+                    self.visit_ty(a);
+                }
+            }
+            Ty::Class { id, args, .. } | Ty::Trait { id, args, .. } => {
                 self.enqueue_def(*id);
                 for a in args {
                     self.visit_ty(a);
@@ -806,7 +826,7 @@ impl<'a> ReachBuilder<'a> {
                     self.visit_expr(v);
                 }
             }
-            TypedStmtKind::Reveal { targets, .. } => {
+            TypedStmtKind::Reveal { targets, .. } | TypedStmtKind::Hide { targets, .. } => {
                 for id in targets {
                     self.enqueue_def(*id);
                 }
@@ -1002,9 +1022,109 @@ impl<'a> ReachBuilder<'a> {
     }
 }
 
+fn collect_hidden_defs_stmt(stmt: &TypedStmt, out: &mut HashSet<DefId>, hide_all: &mut bool) {
+    match &stmt.kind {
+        TypedStmtKind::Hide {
+            targets,
+            hide_all: ha,
+        } => {
+            if *ha {
+                *hide_all = true;
+            }
+            for tid in targets {
+                out.insert(*tid);
+            }
+        }
+        TypedStmtKind::Block(ss)
+        | TypedStmtKind::While { body: Some(ss), .. }
+        | TypedStmtKind::For { body: Some(ss), .. }
+        | TypedStmtKind::Forall { body: Some(ss), .. }
+        | TypedStmtKind::Opaque { body: ss, .. } => {
+            for s in ss {
+                collect_hidden_defs_stmt(s, out, hide_all);
+            }
+        }
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            for s in then_branch {
+                collect_hidden_defs_stmt(s, out, hide_all);
+            }
+            if let Some(eb) = else_branch {
+                collect_hidden_defs_stmt(eb, out, hide_all);
+            }
+        }
+        TypedStmtKind::IfCase { cases } => {
+            for (_, b, _) in cases {
+                for s in b {
+                    collect_hidden_defs_stmt(s, out, hide_all);
+                }
+            }
+        }
+        TypedStmtKind::Match { cases, .. } => {
+            for c in cases {
+                for s in &c.body {
+                    collect_hidden_defs_stmt(s, out, hide_all);
+                }
+            }
+        }
+        TypedStmtKind::Assert {
+            by_block: Some(b), ..
+        }
+        | TypedStmtKind::MethodCall {
+            by_block: Some(b), ..
+        } => {
+            for s in b {
+                collect_hidden_defs_stmt(s, out, hide_all);
+            }
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => {
+            collect_hidden_defs_stmt(inner, out, hide_all);
+        }
+        _ => {}
+    }
+}
+
+fn collect_hidden_defs_expr(expr: &TypedExpr, out: &mut HashSet<DefId>, hide_all: &mut bool) {
+    let mut dummy = |e: &TypedExpr| {
+        if let TypedExprKind::StmtExpr { stmt, .. } = &e.kind {
+            collect_hidden_defs_stmt(stmt, out, hide_all);
+        }
+        false
+    };
+    let _ = crate::lower::expr::expr_any(expr, &mut dummy);
+}
+
+fn collect_hidden_defs(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
+    let mut hidden = HashSet::new();
+    let mut hide_all = false;
+    let prog = &ctx.prog.program;
+    for m in &prog.methods {
+        if reachable.methods.contains(&m.id)
+            && let Some(body) = &m.body
+        {
+            for s in body {
+                collect_hidden_defs_stmt(s, &mut hidden, &mut hide_all);
+            }
+        }
+    }
+    for f in &prog.functions {
+        if reachable.funcs.contains(&f.id)
+            && let Some(body) = &f.body
+        {
+            collect_hidden_defs_expr(body, &mut hidden, &mut hide_all);
+        }
+    }
+    ctx.hidden_defs = hidden;
+    ctx.has_hide_all = hide_all;
+}
+
 pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     let reachable = ReachBuilder::new(&ctx.prog.program, ctx.opts.verify_included_files).run();
     (ctx.heap_funcs, ctx.heap_methods) = compute_heap_usage(&ctx.prog.program);
+    collect_hidden_defs(ctx, &reachable);
     ctx.tuple_arities
         .extend(reachable.tuple_arities.iter().copied());
     ctx.bv_widths.extend(reachable.bv_widths.iter().copied());
@@ -1535,6 +1655,7 @@ fn stmt_uses_heap(
             .iter()
             .any(|v| expr_uses_heap(v, heap_funcs, heap_methods)),
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => false,
     }
@@ -1781,11 +1902,14 @@ fn emit_classes_and_traits(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
 }
 
 fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
+    let mut names = reachable.opaque_names.clone();
     for op in &ctx.prog.program.opaques {
-        if !reachable.opaques.contains(&op.id) {
-            continue;
+        if reachable.opaques.contains(&op.id) {
+            names.insert(op.name.clone());
         }
-        let sort_name = format!("Opaque.{}", op.name);
+    }
+    for op_name in names {
+        let sort_name = format!("Opaque.{op_name}");
         ctx.decls.push(BoogieDecl::Sort(sort_name.clone()));
         let sort = BoogieSort::Named(sort_name.clone());
         let box_fn = format!("Box_{sort_name}");
@@ -3618,12 +3742,28 @@ fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if let Some(init) = &c.init {
             let env = HashMap::new();
             let rhs = lower_expr(ctx, init, &env, None);
-            if !c.is_opaque
-                && !super::expr::boogie_expr_mentions_var(&rhs, "this")
+            let guarded = ctx.const_is_reveal_guarded(c);
+            let reveal_name = format!("reveal_{c_name}");
+            if guarded {
+                ctx.decls.push(BoogieDecl::Const {
+                    name: reveal_name.clone(),
+                    sort: BoogieSort::Bool,
+                    unique: false,
+                    uses: Vec::new(),
+                });
+            }
+            if !super::expr::boogie_expr_mentions_var(&rhs, "this")
                 && !super::expr::boogie_expr_mentions_var(&rhs, "$Heap")
             {
                 let eq = BoogieExpr::eq(c_var, rhs.clone());
-                ctx.decls.push(BoogieDecl::Axiom { expr: eq, uses });
+                let axiom = if guarded {
+                    BoogieExpr::implies(BoogieExpr::var(reveal_name), eq)
+                } else {
+                    eq
+                };
+                if !c.is_opaque || guarded {
+                    ctx.decls.push(BoogieDecl::Axiom { expr: axiom, uses });
+                }
             }
             if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
                 emit_const_wf_proc(ctx, c, owner_ty.as_ref(), init, &rhs);
@@ -4299,7 +4439,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         });
 
         let reveal_name = format!("reveal_{}", f.boogie_name);
-        if f.is_opaque {
+        if ctx.fn_is_reveal_guarded(f) {
             ctx.decls.push(BoogieDecl::Const {
                 name: reveal_name.clone(),
                 sort: BoogieSort::Bool,
@@ -4502,7 +4642,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
 
         // Definition axiom (for functions with a body)
         if let Some(body) = &f.body {
-            let reveal_guard = if f.is_opaque {
+            let reveal_guard = if ctx.fn_is_reveal_guarded(f) {
                 BoogieExpr::var(&reveal_name)
             } else {
                 BoogieExpr::BoolLit(true)
@@ -5133,6 +5273,7 @@ fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
         | TypedStmtKind::Yield(values) => any_expr_uses_local(values, set),
         TypedStmtKind::Label { stmt: inner, .. } => stmt_uses_any_local(inner, set),
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => false,
         TypedStmtKind::If { .. }
@@ -5504,6 +5645,11 @@ fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             && !m.is_axiom
         {
             lower_method_impl(ctx, m);
+        }
+    }
+    for cls in &prog.program.classes {
+        if reachable.classes.contains(&cls.id) && cls.is_iterator && cls.iterator_body.is_some() {
+            lower_iterator_body_proc(ctx, cls);
         }
     }
 }
