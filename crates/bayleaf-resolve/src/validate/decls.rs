@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{Attribute, Expr, MethodKind, Param, TopDecl};
 
-use crate::decl_resolve::PendingUnits;
-use crate::hir::{TypedExpr, TypedExprKind};
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, Ty};
+use crate::model::hir::{TypedExpr, TypedExprKind};
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, Ty};
+use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, is_inc};
 use super::types::{supports_auto_init_in_mod, supports_nonempty};

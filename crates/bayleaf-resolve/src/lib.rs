@@ -1,25 +1,21 @@
-pub mod decl_resolve;
-pub mod expr_resolve;
-pub mod hir;
-pub mod pretype;
-pub mod scope;
-pub mod stmt_resolve;
-pub mod types;
-pub mod unify;
+pub mod model;
+pub mod passes;
 pub mod validate;
 
 use bayleaf_core::{DafnyOptions, Diagnostic};
 use bayleaf_syntax::LoadedUnit;
 
-use crate::decl_resolve::{
+pub use model::hir::*;
+use model::scope::ResolverCtx;
+pub use model::types::{DefId, LocalId, Ty};
+pub use model::{hir, scope, types, unify};
+use passes::decl_resolve::{
     PendingUnits, check_extends_and_overrides, compute_recursion_sccs, populate_export_member_sigs,
     populate_signatures, refresh_cached_export_views, register_declarations,
     resolve_all_imports_and_exports, resolve_refinements, resolve_type_synonyms_and_subsets,
 };
-pub use crate::hir::*;
-use crate::scope::ResolverCtx;
-use crate::stmt_resolve::resolve_all_bodies;
-pub use crate::types::{DefId, LocalId, Ty};
+use passes::stmt_resolve::resolve_all_bodies;
+pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
 
 /// Resolve parsed Dafny compilation units into a typed HIR [`ResolvedProgram`].
 ///
@@ -62,7 +58,7 @@ pub fn resolve_units(
     populate_export_member_sigs(&mut ctx, &pending);
     check_extends_and_overrides(&mut ctx, &pending, opts);
     resolve_all_bodies(&mut ctx, &pending, opts);
-    crate::pretype::solve_deferred_members(&mut ctx);
+    passes::pretype::solve_deferred_members(&mut ctx);
     compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
@@ -263,13 +259,13 @@ fn default_proxy(ty: &Ty) -> Ty {
     default_proxy_except(ty, &std::collections::HashSet::new())
 }
 
-fn finalize_expr_types(unifier: &crate::unify::TypeUnifier, expr: &mut TypedExpr) {
+fn finalize_expr_types(unifier: &model::unify::TypeUnifier, expr: &mut TypedExpr) {
     finalize_expr_types_keep(unifier, &std::collections::HashSet::new(), expr);
 }
 
 #[allow(clippy::too_many_lines)]
 fn finalize_expr_types_keep(
-    unifier: &crate::unify::TypeUnifier,
+    unifier: &model::unify::TypeUnifier,
     keep: &std::collections::HashSet<u32>,
     expr: &mut TypedExpr,
 ) {
@@ -546,7 +542,7 @@ fn finalize_expr_types_keep(
 }
 
 fn finalize_pattern_types_keep(
-    unifier: &crate::unify::TypeUnifier,
+    unifier: &model::unify::TypeUnifier,
     keep: &std::collections::HashSet<u32>,
     pat: &mut TypedPattern,
 ) {
@@ -585,7 +581,7 @@ fn finalize_pattern_types_keep(
 }
 
 fn finalize_assign_lhs_types_keep(
-    unifier: &crate::unify::TypeUnifier,
+    unifier: &model::unify::TypeUnifier,
     keep: &std::collections::HashSet<u32>,
     lhs: &mut TypedAssignLhs,
 ) {
@@ -614,7 +610,7 @@ fn finalize_assign_lhs_types_keep(
 
 #[allow(clippy::too_many_lines)]
 fn finalize_stmt_types_keep(
-    unifier: &crate::unify::TypeUnifier,
+    unifier: &model::unify::TypeUnifier,
     keep: &std::collections::HashSet<u32>,
     stmt: &mut TypedStmt,
 ) {

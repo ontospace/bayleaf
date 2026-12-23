@@ -1,4 +1,4 @@
-use crate::hir::{
+use crate::model::hir::{
     TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };

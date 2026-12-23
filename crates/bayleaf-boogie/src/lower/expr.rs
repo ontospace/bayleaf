@@ -8,7 +8,7 @@ use bayleaf_resolve::{
 };
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
-use crate::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
 use crate::lower::LowerCtx;
 
 pub(crate) fn array_index_field(indices: &[BoogieExpr]) -> BoogieExpr {
@@ -6289,15 +6289,15 @@ impl WfItem {
 pub fn emit_wf_cmds(
     ctx: &mut LowerCtx<'_>,
     items: Vec<WfItem>,
-    out: &mut Vec<crate::ast::BoogieCmd>,
+    out: &mut Vec<crate::ir::ast::BoogieCmd>,
 ) {
     for item in items {
         match item {
             WfItem::Assert(sp, msg, g) => {
                 let meta = ctx.alloc_assert(sp, None, msg, "well-formedness");
-                out.push(crate::ast::BoogieCmd::Assert(meta, g));
+                out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
-            WfItem::Assume(g) => out.push(crate::ast::BoogieCmd::Assume(g)),
+            WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
         }
     }
 }

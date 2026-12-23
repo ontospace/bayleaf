@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
-use crate::hir::ResolvedProgram;
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, Ty};
+use crate::model::hir::ResolvedProgram;
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, Ty};
 
 /// Look up a field, const, or function member on a resolved type (walking parent `extends` traits).
 #[must_use]

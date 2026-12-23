@@ -9,13 +9,13 @@ use bayleaf_syntax::{
     TypeVariance,
 };
 
-use crate::hir::{
+use crate::model::hir::{
     ClassHir, ConstHir, DatatypeCtorHir, DatatypeFieldHir, DatatypeHir, FieldHir, FunctionHir,
     MethodHir, NewtypeHir, OpaqueTypeHir, ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir,
     TypedExpr, TypedExprKind, VarDeclHir,
 };
-use crate::scope::{LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
-use crate::types::{DefId, LocalId, Ty};
+use crate::model::scope::{LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
+use crate::model::types::{DefId, LocalId, Ty};
 
 /// Pending body/spec items paired with their AST sources for Pass 2 & Pass 3 resolution.
 #[derive(Debug)]
@@ -1151,7 +1151,7 @@ fn register_subset_type(
             ty: Ty::Bool,
             span: td.span,
         },
-        witness: crate::hir::TypedWitness::Default,
+        witness: crate::model::hir::TypedWitness::Default,
         file_id,
         span: td.span,
     });
@@ -1556,7 +1556,7 @@ fn refine_methods(
             }
         }
     }
-    let mut method_infos: Vec<(DefId, crate::scope::RefinedMethodInfo)> = Vec::new();
+    let mut method_infos: Vec<(DefId, crate::model::scope::RefinedMethodInfo)> = Vec::new();
     for pm in &mut pending.methods {
         if pm.mod_idx != child_mod {
             continue;
@@ -1645,7 +1645,7 @@ fn build_refined_method_info(
     owner_names: &HashMap<DefId, String>,
     classes: &[PendingClass],
     traits: &[PendingTrait],
-) -> crate::scope::RefinedMethodInfo {
+) -> crate::model::scope::RefinedMethodInfo {
     let mut inherited_var_names = HashSet::new();
     if block_has_skeleton(child_blk) {
         for r in &orig.returns {
@@ -1678,7 +1678,7 @@ fn build_refined_method_info(
             }
         }
     }
-    crate::scope::RefinedMethodInfo {
+    crate::model::scope::RefinedMethodInfo {
         child_own_body_span: child_blk.span,
         is_body_skeleton: orig.body.is_some() && block_has_skeleton(child_blk),
         parent_vars: inherited_var_names,
@@ -3318,7 +3318,7 @@ fn build_export_view_for_module(
 fn isolate_abstract_import_view(ctx: &mut ResolverCtx, source_idx: usize) -> usize {
     let cloned = ctx.modules[source_idx].clone();
     let new_idx = ctx.modules.len();
-    ctx.modules.push(crate::scope::ModuleScope {
+    ctx.modules.push(crate::model::scope::ModuleScope {
         is_export_view: true,
         export_source_mod: cloned.export_source_mod.or(Some(source_idx)),
         cached_export_views: HashMap::new(),
@@ -3391,7 +3391,7 @@ fn build_export_view_for_module_opt(
     }
     let view_idx = ctx.modules.len();
     let target_path = ctx.modules[target_mod].path.clone();
-    ctx.modules.push(crate::scope::ModuleScope {
+    ctx.modules.push(crate::model::scope::ModuleScope {
         path: target_path,
         parent: ctx.modules[target_mod].parent,
         is_export_view: true,
@@ -4565,7 +4565,7 @@ fn register_newtype(
         base: init_base,
         binder,
         constraint: None,
-        witness: crate::hir::TypedWitness::Default,
+        witness: crate::model::hir::TypedWitness::Default,
         file_id,
         consts: Vec::new(),
         functions: Vec::new(),
@@ -6117,7 +6117,7 @@ fn is_override_return_compat(ctx: &ResolverCtx, sub: &Ty, sup: &Ty) -> bool {
             },
         ) if i1 == i2 && a1 == a2 => !*n1 || *n2,
         _ => {
-            crate::expr_resolve::is_assignable_subtype(&ctx.program, sub, sup)
+            crate::passes::expr_resolve::is_assignable_subtype(&ctx.program, sub, sup)
                 && !matches!((sub, sup), (Ty::Int, Ty::Nat) | (_, Ty::Subset { .. }))
         }
     }
@@ -7141,7 +7141,7 @@ fn collect_expr_calls_with_skip(
 }
 
 fn collect_stmt_slice_calls(
-    stmts: &[crate::hir::TypedStmt],
+    stmts: &[crate::model::hir::TypedStmt],
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
 ) {
@@ -7272,17 +7272,17 @@ fn collect_binder_expr_calls(
 }
 
 fn collect_assign_lhs_calls(
-    lhs: &[crate::hir::TypedAssignLhs],
+    lhs: &[crate::model::hir::TypedAssignLhs],
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
 ) {
     for l in lhs {
         match l {
-            crate::hir::TypedAssignLhs::Local(..) => {}
-            crate::hir::TypedAssignLhs::Field { receiver, .. } => {
+            crate::model::hir::TypedAssignLhs::Local(..) => {}
+            crate::model::hir::TypedAssignLhs::Field { receiver, .. } => {
                 collect_expr_calls(receiver, funcs, methods.as_deref_mut());
             }
-            crate::hir::TypedAssignLhs::Index {
+            crate::model::hir::TypedAssignLhs::Index {
                 receiver, indices, ..
             } => {
                 collect_expr_calls(receiver, funcs, methods.as_deref_mut());
@@ -7293,20 +7293,20 @@ fn collect_assign_lhs_calls(
 }
 
 fn collect_assign_rhs_calls(
-    rhs: &[crate::hir::TypedAssignRhs],
+    rhs: &[crate::model::hir::TypedAssignRhs],
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
 ) {
     for r in rhs {
-        if let crate::hir::TypedAssignRhs::Expr(e) = r {
+        if let crate::model::hir::TypedAssignRhs::Expr(e) = r {
             collect_expr_calls(e, funcs, methods.as_deref_mut());
         }
     }
 }
 
 fn collect_loop_spec_calls(
-    invariants: &[crate::hir::SpecClauseHir],
-    decreases: &[crate::hir::TypedDecreases],
+    invariants: &[crate::model::hir::SpecClauseHir],
+    decreases: &[crate::model::hir::TypedDecreases],
     modifies: &[TypedExpr],
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
@@ -7315,7 +7315,7 @@ fn collect_loop_spec_calls(
         collect_expr_calls(&inv.expr, funcs, methods.as_deref_mut());
     }
     for d in decreases {
-        if let crate::hir::TypedDecreases::Expr(e) = d {
+        if let crate::model::hir::TypedDecreases::Expr(e) = d {
             collect_expr_calls(e, funcs, methods.as_deref_mut());
         }
     }
@@ -7323,11 +7323,11 @@ fn collect_loop_spec_calls(
 }
 
 fn collect_stmt_calls(
-    stmt: &crate::hir::TypedStmt,
+    stmt: &crate::model::hir::TypedStmt,
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
 ) {
-    use crate::hir::TypedStmtKind;
+    use crate::model::hir::TypedStmtKind;
     match &stmt.kind {
         TypedStmtKind::Block(xs) => {
             for s in xs {
@@ -7349,10 +7349,10 @@ fn collect_stmt_calls(
                 }
             }
             match init {
-                Some(crate::hir::TypedVarInit::Assign(rhs)) => {
+                Some(crate::model::hir::TypedVarInit::Assign(rhs)) => {
                     collect_assign_rhs_calls(rhs, funcs, methods);
                 }
-                Some(crate::hir::TypedVarInit::SuchThat { predicate: e, .. }) => {
+                Some(crate::model::hir::TypedVarInit::SuchThat { predicate: e, .. }) => {
                     collect_expr_calls(e, funcs, methods);
                 }
                 None => {}
@@ -7414,11 +7414,11 @@ fn collect_stmt_calls(
 }
 
 fn collect_control_stmt_calls(
-    stmt: &crate::hir::TypedStmt,
+    stmt: &crate::model::hir::TypedStmt,
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
 ) {
-    use crate::hir::TypedStmtKind;
+    use crate::model::hir::TypedStmtKind;
     match &stmt.kind {
         TypedStmtKind::If {
             cond,
@@ -7474,11 +7474,11 @@ fn collect_control_stmt_calls(
 }
 
 fn collect_loop_stmt_calls(
-    stmt: &crate::hir::TypedStmt,
+    stmt: &crate::model::hir::TypedStmt,
     funcs: &mut BTreeSet<DefId>,
     mut methods: Option<&mut BTreeSet<DefId>>,
 ) {
-    use crate::hir::TypedStmtKind;
+    use crate::model::hir::TypedStmtKind;
     match &stmt.kind {
         TypedStmtKind::While {
             cond,

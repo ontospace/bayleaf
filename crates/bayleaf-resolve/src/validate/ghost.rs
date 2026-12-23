@@ -3,13 +3,13 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{BinOp, CompKind, Expr, FunctionKind, MethodKind, QuantKind, Stmt, UnOp};
 
-use crate::decl_resolve::PendingUnits;
-use crate::hir::{
+use crate::model::hir::{
     MapMemberKind, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
     TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
 };
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, LocalId, Ty};
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, has_attr, is_inc};
 use super::types::{

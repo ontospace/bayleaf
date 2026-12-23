@@ -3,11 +3,13 @@ use std::collections::HashSet;
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{ArrowKind, BinOp, Expr, UnOp};
 
-use crate::decl_resolve::PendingUnits;
-use crate::hir::{NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind};
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, LocalId, Ty};
-use crate::unify::TypeUnifier;
+use crate::model::hir::{
+    NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
+};
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::unify::TypeUnifier;
+use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, WitnessKind, is_inc};
 use super::visitor::{HirVisitor, walk_expr, walk_pattern, walk_stmt};

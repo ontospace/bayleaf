@@ -6,7 +6,7 @@ use bayleaf_resolve::{
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
-use crate::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
+use crate::ir::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
 use crate::lower::stmt::{emit_proc_wf, lower_iterator_body_proc, lower_method_impl};

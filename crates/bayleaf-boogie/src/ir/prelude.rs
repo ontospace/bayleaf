@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use crate::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
+use crate::ir::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
 
-const EMBEDDED_PRELUDE: &str = include_str!("../assets/DafnyPrelude.bpl");
+const EMBEDDED_PRELUDE: &str = include_str!("../../assets/DafnyPrelude.bpl");
 
 /// Preprocess `DafnyPrelude.bpl` directives (`#if UNICODE_CHAR`, etc.) for `--bprint`.
 #[must_use]

@@ -7,7 +7,7 @@ use bayleaf_resolve::{
     VarDeclHir,
 };
 
-use crate::ast::BoogieExpr;
+use crate::ir::ast::BoogieExpr;
 use crate::lower::{LowerCtx, canonical_ty_key};
 
 /// Alpha-canonical structural key for lifted lambda handles.
