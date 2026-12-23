@@ -845,12 +845,15 @@ fn rewrite_matching_loop_arith(
     let mut sub_map: HashMap<String, TypedExpr> = HashMap::new();
     let mut eq_guards: Vec<TypedExpr> = Vec::new();
 
-    for (cand, _) in cands {
+    let mut ids = KeyIds::default();
+    let keys: Vec<CandKeys> = cands.iter().map(|(c, _)| ids.cand(c)).collect();
+
+    for ((cand, _), cand_keys) in cands.iter().zip(&keys) {
         let Some(cand_args) = call_or_apply_args(cand) else {
             continue;
         };
-        for (other, _) in cands {
-            if !is_looping_pair(cand, other, bound, false) {
+        for ((other, _), other_keys) in cands.iter().zip(&keys) {
+            if !is_looping_pair((cand, cand_keys), (other, other_keys), bound, false) {
                 continue;
             }
             let Some(other_args) = call_or_apply_args(other) else {
@@ -933,85 +936,77 @@ fn call_or_apply_args(expr: &TypedExpr) -> Option<&[TypedExpr]> {
 }
 
 fn is_looping_candidate(
-    cand: &TypedExpr,
+    cand: (&TypedExpr, &CandKeys),
     all_cands: &[(TypedExpr, HashSet<LocalId>)],
+    all_keys: &[CandKeys],
     bound: &HashSet<LocalId>,
     check_index_loops: bool,
 ) -> bool {
     all_cands
         .iter()
-        .any(|(other, _)| is_looping_pair(cand, other, bound, check_index_loops))
+        .zip(all_keys)
+        .any(|((other, _), keys)| is_looping_pair(cand, (other, keys), bound, check_index_loops))
 }
 
 fn is_looping_pair(
-    cand: &TypedExpr,
-    other: &TypedExpr,
+    (cand, cand_keys): (&TypedExpr, &CandKeys),
+    (other, other_keys): (&TypedExpr, &CandKeys),
     bound: &HashSet<LocalId>,
     check_index_loops: bool,
 ) -> bool {
-    let cand = strip_old(cand);
-    let other = strip_old(other);
-    match (&cand.kind, &other.kind) {
+    let same_head = match (&strip_old(cand).kind, &strip_old(other).kind) {
         (
-            TypedExprKind::FunctionCall {
-                func,
-                receiver,
-                args,
-                prefix_k,
-                ..
-            },
+            TypedExprKind::FunctionCall { func, args, .. },
             TypedExprKind::FunctionCall {
                 func: o_func,
-                receiver: o_recv,
                 args: o_args,
-                prefix_k: o_pk,
                 ..
             },
         ) => {
             func == o_func
                 && args.len() == o_args.len()
-                && receiver.as_deref().map(canonical_expr_key)
-                    == o_recv.as_deref().map(canonical_expr_key)
-                && prefix_k.as_deref().map(canonical_expr_key)
-                    == o_pk.as_deref().map(canonical_expr_key)
-                && canonical_expr_key(other) != canonical_expr_key(cand)
-                && args_cause_loop(args, o_args, bound)
+                && cand_keys.receiver == other_keys.receiver
+                && cand_keys.prefix_k == other_keys.prefix_k
+        }
+        (TypedExprKind::Apply { args, .. }, TypedExprKind::Apply { args: o_args, .. }) => {
+            args.len() == o_args.len() && cand_keys.receiver == other_keys.receiver
         }
         (
-            TypedExprKind::Apply { callee, args },
-            TypedExprKind::Apply {
-                callee: o_callee,
-                args: o_args,
-            },
-        ) => {
-            args.len() == o_args.len()
-                && canonical_expr_key(callee) == canonical_expr_key(o_callee)
-                && canonical_expr_key(other) != canonical_expr_key(cand)
-                && args_cause_loop(args, o_args, bound)
-        }
-        (
-            TypedExprKind::Index { receiver, indices },
+            TypedExprKind::Index { indices, .. },
             TypedExprKind::Index {
-                receiver: o_recv,
-                indices: o_indices,
+                indices: o_indices, ..
             },
         ) if check_index_loops => {
-            indices.len() == o_indices.len()
-                && canonical_expr_key(receiver) == canonical_expr_key(o_recv)
-                && canonical_expr_key(other) != canonical_expr_key(cand)
-                && args_cause_loop(indices, o_indices, bound)
+            indices.len() == o_indices.len() && cand_keys.receiver == other_keys.receiver
         }
         _ => false,
+    };
+    same_head
+        && cand_keys.stripped != other_keys.stripped
+        && args_cause_loop(
+            loop_args(cand),
+            loop_args(other),
+            (&cand_keys.args, &other_keys.args),
+            bound,
+        )
+}
+
+/// The call or application arguments, or the indices, of a candidate without its `old` wrappers.
+fn loop_args(expr: &TypedExpr) -> &[TypedExpr] {
+    match &strip_old(expr).kind {
+        TypedExprKind::Index { indices, .. } => indices,
+        _ => call_or_apply_args(expr).unwrap_or_default(),
     }
 }
 
 fn args_cause_loop(
     cand_args: &[TypedExpr],
     other_args: &[TypedExpr],
+    (cand_keys, other_keys): (&[u32], &[u32]),
     bound: &HashSet<LocalId>,
 ) -> bool {
     let mut has_expanded_bare = false;
-    for (c_arg, o_arg) in cand_args.iter().zip(other_args.iter()) {
+    for (i, (c_arg, o_arg)) in cand_args.iter().zip(other_args.iter()).enumerate() {
         if let TypedExprKind::Local(v, _) = &c_arg.kind
             && bound.contains(v)
         {
@@ -1024,7 +1019,7 @@ fn args_cause_loop(
             if !matches!(&o_arg.kind, TypedExprKind::Local(ov, _) if ov == v) {
                 has_expanded_bare = true;
             }
-        } else if canonical_expr_key(c_arg) != canonical_expr_key(o_arg) {
+        } else if cand_keys[i] != other_keys[i] {
             return false;
         }
     }
@@ -2125,31 +2120,75 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
     }
 }
 
-fn expr_strictly_contains(outer: &TypedExpr, inner: &TypedExpr) -> bool {
-    match (&outer.kind, &inner.kind) {
-        (
-            TypedExprKind::Old {
-                expr: oe,
-                at_label: ol,
-            },
-            TypedExprKind::Old {
-                expr: ie,
-                at_label: il,
-            },
-        ) => ol == il && expr_strictly_contains(oe, ie),
-        (TypedExprKind::Old { .. }, _) | (_, TypedExprKind::Old { .. }) => false,
-        _ => {
-            let inner_key = canonical_expr_key(inner);
-            contains_expr_key(outer, &inner_key, true)
+/// Canonical key IDs of one trigger candidate, built once so that the pairwise loops compare
+/// integers instead of serializing terms again. IDs are equal exactly when the keys are equal.
+struct CandKeys<'a> {
+    /// The whole candidate.
+    full: u32,
+    /// Labels of the leading `old` wrappers, outermost first.
+    old_labels: Vec<&'a Option<String>>,
+    /// The candidate without those wrappers.
+    stripped: u32,
+    /// Every strict subterm of the stripped candidate.
+    subterms: HashSet<u32>,
+    /// Function call receiver, applied callee or indexed receiver.
+    receiver: Option<u32>,
+    prefix_k: Option<u32>,
+    /// Keys of [`loop_args`].
+    args: Vec<u32>,
+}
+
+#[derive(Default)]
+struct KeyIds(HashMap<String, u32>);
+
+impl KeyIds {
+    fn id(&mut self, expr: &TypedExpr) -> u32 {
+        let next = u32::try_from(self.0.len()).unwrap_or(u32::MAX);
+        *self.0.entry(canonical_expr_key(expr)).or_insert(next)
+    }
+
+    fn cand<'a>(&mut self, expr: &'a TypedExpr) -> CandKeys<'a> {
+        let mut core = expr;
+        let mut old_labels = Vec::new();
+        while let TypedExprKind::Old { expr, at_label } = &core.kind {
+            old_labels.push(at_label);
+            core = expr;
         }
+        let mut subterms = HashSet::new();
+        for_each_subterm_child(core, &mut |c| self.collect_subterms(c, &mut subterms));
+        let (receiver, prefix_k) = match &core.kind {
+            TypedExprKind::FunctionCall {
+                receiver, prefix_k, ..
+            } => (receiver.as_deref(), prefix_k.as_deref()),
+            TypedExprKind::Apply { callee, .. } => (Some(&**callee), None),
+            TypedExprKind::Index { receiver, .. } => (Some(&**receiver), None),
+            _ => (None, None),
+        };
+        CandKeys {
+            full: self.id(expr),
+            old_labels,
+            stripped: self.id(core),
+            subterms,
+            receiver: receiver.map(|e| self.id(e)),
+            prefix_k: prefix_k.map(|e| self.id(e)),
+            args: loop_args(core).iter().map(|a| self.id(a)).collect(),
+        }
+    }
+
+    fn collect_subterms(&mut self, expr: &TypedExpr, out: &mut HashSet<u32>) {
+        out.insert(self.id(expr));
+        for_each_subterm_child(expr, &mut |c| self.collect_subterms(c, out));
     }
 }
 
+/// Whether `inner` is a strict subterm of `outer`. `old` wrappers must match layer by layer.
+fn strictly_contains(outer: &CandKeys, inner: &CandKeys) -> bool {
+    outer.old_labels == inner.old_labels && outer.subterms.contains(&inner.stripped)
+}
+
+/// Visit the direct children that subterm containment looks into.
 #[allow(clippy::too_many_lines)]
-fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool {
-    if !is_root && canonical_expr_key(expr) == needle_key {
-        return true;
-    }
+fn for_each_subterm_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
     match &expr.kind {
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cardinality(e)
@@ -2164,53 +2203,53 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
-        | TypedExprKind::ArrayLength { receiver: e, .. } => contains_expr_key(e, needle_key, false),
+        | TypedExprKind::ArrayLength { receiver: e, .. } => f(e),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
             init: right,
         } => {
-            contains_expr_key(left, needle_key, false)
-                || contains_expr_key(right, needle_key, false)
+            f(left);
+            f(right);
         }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
-            contains_expr_key(k, needle_key, false)
-                || contains_expr_key(left, needle_key, false)
-                || contains_expr_key(right, needle_key, false)
+            f(k);
+            f(left);
+            f(right);
         }
         TypedExprKind::ChainedRel { first, ops } => {
-            contains_expr_key(first, needle_key, false)
-                || ops
-                    .iter()
-                    .any(|(_, r)| contains_expr_key(r, needle_key, false))
+            f(first);
+            for (_, r) in ops {
+                f(r);
+            }
         }
         TypedExprKind::Index { receiver, indices } => {
-            contains_expr_key(receiver, needle_key, false)
-                || indices
-                    .iter()
-                    .any(|i| contains_expr_key(i, needle_key, false))
+            f(receiver);
+            for e in indices {
+                f(e);
+            }
         }
         TypedExprKind::IndexUpdate {
             receiver,
             index,
             value,
         } => {
-            contains_expr_key(receiver, needle_key, false)
-                || contains_expr_key(index, needle_key, false)
-                || contains_expr_key(value, needle_key, false)
+            f(receiver);
+            f(index);
+            f(value);
         }
         TypedExprKind::Slice {
             receiver,
             start,
             end,
         } => {
-            contains_expr_key(receiver, needle_key, false)
-                || start
-                    .as_ref()
-                    .is_some_and(|s| contains_expr_key(s, needle_key, false))
-                || end
-                    .as_ref()
-                    .is_some_and(|e| contains_expr_key(e, needle_key, false))
+            f(receiver);
+            if let Some(s) = start {
+                f(s);
+            }
+            if let Some(e) = end {
+                f(e);
+            }
         }
         TypedExprKind::FunctionCall {
             receiver,
@@ -2218,19 +2257,23 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
             prefix_k,
             ..
         } => {
-            prefix_k
-                .as_ref()
-                .is_some_and(|k| contains_expr_key(k, needle_key, false))
-                || receiver
-                    .as_ref()
-                    .is_some_and(|r| contains_expr_key(r, needle_key, false))
-                || args.iter().any(|a| contains_expr_key(a, needle_key, false))
+            if let Some(k) = prefix_k {
+                f(k);
+            }
+            if let Some(r) = receiver {
+                f(r);
+            }
+            for e in args {
+                f(e);
+            }
         }
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            contains_expr_key(callee, needle_key, false)
-                || args.iter().any(|a| contains_expr_key(a, needle_key, false))
+            f(callee);
+            for e in args {
+                f(e);
+            }
         }
         TypedExprKind::DatatypeCtor { args, .. }
         | TypedExprKind::Tuple(args)
@@ -2239,56 +2282,63 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         | TypedExprKind::MultiSetDisplay(args)
         | TypedExprKind::NewObject { args, .. }
         | TypedExprKind::Unchanged { exprs: args, .. } => {
-            args.iter().any(|a| contains_expr_key(a, needle_key, false))
+            for e in args {
+                f(e);
+            }
         }
-        TypedExprKind::MapDisplay { entries, .. } => entries.iter().any(|(k, v)| {
-            contains_expr_key(k, needle_key, false) || contains_expr_key(v, needle_key, false)
+        TypedExprKind::MapDisplay { entries, .. } => entries.iter().for_each(|(k, v)| {
+            f(k);
+            f(v);
         }),
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
-            contains_expr_key(receiver, needle_key, false)
-                || updates
-                    .iter()
-                    .any(|(_, v)| contains_expr_key(v, needle_key, false))
+            f(receiver);
+            for (_, v) in updates {
+                f(v);
+            }
         }
         TypedExprKind::Let { rhs, body, .. } => {
-            rhs.iter().any(|r| contains_expr_key(r, needle_key, false))
-                || contains_expr_key(body, needle_key, false)
+            for e in rhs {
+                f(e);
+            }
+            f(body);
         }
         TypedExprKind::Match { scrutinee, cases } => {
-            contains_expr_key(scrutinee, needle_key, false)
-                || cases
-                    .iter()
-                    .any(|c| contains_expr_key(&c.body, needle_key, false))
+            f(scrutinee);
+            for c in cases {
+                f(&c.body);
+            }
         }
         TypedExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            contains_expr_key(cond, needle_key, false)
-                || contains_expr_key(then_branch, needle_key, false)
-                || contains_expr_key(else_branch, needle_key, false)
+            f(cond);
+            f(then_branch);
+            f(else_branch);
         }
         TypedExprKind::MemLoc {
             receiver, indices, ..
         } => {
-            receiver
-                .as_ref()
-                .is_some_and(|r| contains_expr_key(r, needle_key, false))
-                || indices
-                    .iter()
-                    .any(|i| contains_expr_key(i, needle_key, false))
+            if let Some(r) = receiver {
+                f(r);
+            }
+            for e in indices {
+                f(e);
+            }
         }
         TypedExprKind::NewArray { dims, init, .. } => {
-            dims.iter().any(|d| contains_expr_key(d, needle_key, false))
-                || init
-                    .as_ref()
-                    .is_some_and(|i| contains_expr_key(i, needle_key, false))
+            for e in dims {
+                f(e);
+            }
+            if let Some(i) = init {
+                f(i);
+            }
         }
-        TypedExprKind::ConstRef(_, _, Some(r)) => contains_expr_key(r, needle_key, false),
-        _ => false,
+        TypedExprKind::ConstRef(_, _, Some(r)) => f(r),
+        _ => {}
     }
 }
 
@@ -3739,19 +3789,22 @@ fn select_trigger_groups(
     if bound.is_empty() || candidates.is_empty() {
         return Vec::new();
     }
+    let mut ids = KeyIds::default();
+    let keys: Vec<CandKeys> = candidates.iter().map(|(c, _)| ids.cand(c)).collect();
     let effective_index_loops = check_index_loops
         && !allow_matching_loop
-        && candidates.iter().any(|(c, vars)| {
+        && candidates.iter().zip(&keys).any(|((c, vars), k)| {
             bound.iter().all(|b| vars.contains(b))
                 && !uses_arith_on_bound(c, bound)
-                && !is_looping_candidate(c, candidates, bound, true)
+                && !is_looping_candidate((c, k), candidates, &keys, bound, true)
         });
     let prefer_field_triggers = keep_field_triggers || effective_index_loops;
     let looping: Vec<bool> = candidates
         .iter()
-        .map(|(c, _)| {
+        .zip(&keys)
+        .map(|((c, _), k)| {
             !allow_matching_loop
-                && is_looping_candidate(c, candidates, bound, effective_index_loops)
+                && is_looping_candidate((c, k), candidates, &keys, bound, effective_index_loops)
         })
         .collect();
     let indexed: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> =
@@ -3767,7 +3820,7 @@ fn select_trigger_groups(
             for (j, (sub, sv)) in &indexed {
                 if (looping[*i] || !looping[*j])
                     && (prefer_field_triggers || is_field_trigger(t) || !is_field_trigger(sub))
-                    && expr_strictly_contains(t, sub)
+                    && strictly_contains(&keys[*i], &keys[*j])
                     && !uses_arith_on_bound(sub, bound)
                 {
                     sub_cov.extend(sv.iter().copied());
@@ -3794,11 +3847,11 @@ fn select_trigger_groups(
     let pool = if non_card.is_empty() { full } else { non_card };
 
     if !pool.is_empty() {
-        let all_terms: Vec<&TypedExpr> = pool.iter().map(|(_, (t, _))| t).collect();
-        let no_arith: Vec<&TypedExpr> = all_terms
+        let all_terms: Vec<(usize, &TypedExpr)> = pool.iter().map(|(i, (t, _))| (*i, t)).collect();
+        let no_arith: Vec<(usize, &TypedExpr)> = all_terms
             .iter()
             .copied()
-            .filter(|t| !uses_arith_on_bound(t, bound))
+            .filter(|(_, t)| !uses_arith_on_bound(t, bound))
             .collect();
         let no_arith = if no_arith.is_empty() {
             all_terms
@@ -3808,10 +3861,10 @@ fn select_trigger_groups(
         let filtered = if prefer_field_triggers {
             no_arith
         } else {
-            let non_field: Vec<&TypedExpr> = no_arith
+            let non_field: Vec<(usize, &TypedExpr)> = no_arith
                 .iter()
                 .copied()
-                .filter(|t| !is_field_trigger(t))
+                .filter(|(_, t)| !is_field_trigger(t))
                 .collect();
             if non_field.is_empty() {
                 no_arith
@@ -3819,20 +3872,20 @@ fn select_trigger_groups(
                 non_field
             }
         };
-        let chosen: Vec<&TypedExpr> = filtered
+        let chosen: Vec<(usize, &TypedExpr)> = filtered
             .iter()
             .copied()
-            .filter(|t| {
+            .filter(|(i, _)| {
                 !filtered
                     .iter()
-                    .any(|other| expr_strictly_contains(t, other))
+                    .any(|(j, _)| strictly_contains(&keys[*i], &keys[*j]))
             })
             .collect();
 
         let mut seen = HashSet::new();
         let mut groups = Vec::new();
-        for term in chosen {
-            if seen.insert(canonical_expr_key(term)) {
+        for (i, term) in chosen {
+            if seen.insert(keys[i].full) {
                 groups.push(vec![term.clone()]);
                 if groups.len() >= 4 {
                     break;
@@ -3848,9 +3901,11 @@ fn select_trigger_groups(
     let minimal_cands: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> = cand_pool
         .iter()
         .copied()
-        .filter(|(i, (t, vars))| {
-            !cand_pool.iter().any(|(j, (other, ov))| {
-                (looping[*i] || !looping[*j]) && ov == vars && expr_strictly_contains(t, other)
+        .filter(|(i, (_, vars))| {
+            !cand_pool.iter().any(|(j, (_, ov))| {
+                (looping[*i] || !looping[*j])
+                    && ov == vars
+                    && strictly_contains(&keys[*i], &keys[*j])
             })
         })
         .collect();
@@ -3902,5 +3957,82 @@ fn greedy_trigger_cover(
         None
     } else {
         Some(vec![selected])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expr(kind: TypedExprKind) -> TypedExpr {
+        TypedExpr {
+            kind,
+            ty: Ty::Int,
+            span: Span::dummy(),
+        }
+    }
+
+    fn local(id: u32) -> TypedExpr {
+        expr(TypedExprKind::Local(LocalId(id), format!("x{id}")))
+    }
+
+    fn apply(f: u32, args: Vec<TypedExpr>) -> TypedExpr {
+        expr(TypedExprKind::Apply {
+            callee: Box::new(local(f)),
+            args,
+        })
+    }
+
+    fn old(label: Option<&str>, e: TypedExpr) -> TypedExpr {
+        expr(TypedExprKind::Old {
+            at_label: label.map(str::to_owned),
+            expr: Box::new(e),
+        })
+    }
+
+    #[test]
+    fn strict_containment_matches_old_wrappers_layer_by_layer() {
+        let inner = apply(1, vec![local(0)]);
+        let outer = apply(2, vec![inner.clone()]);
+        let terms = [
+            inner.clone(),
+            outer.clone(),
+            old(None, inner.clone()),
+            old(None, outer.clone()),
+            old(Some("L"), outer),
+            old(None, old(None, inner)),
+        ];
+        let mut ids = KeyIds::default();
+        let keys: Vec<CandKeys> = terms.iter().map(|t| ids.cand(t)).collect();
+        let mut pairs = Vec::new();
+        for (i, o) in keys.iter().enumerate() {
+            for (j, n) in keys.iter().enumerate() {
+                if strictly_contains(o, n) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        assert_eq!(pairs, [(1, 0), (3, 2)]);
+    }
+
+    #[test]
+    fn deeply_nested_candidates_select_the_innermost_term() {
+        let bound = HashSet::from([LocalId(0)]);
+        let mut term = local(0);
+        let mut candidates = Vec::new();
+        for _ in 0..120 {
+            term = apply(1, vec![term]);
+            candidates.push((term.clone(), bound.clone()));
+        }
+        // Outermost first, so that the result does not come from the candidate order.
+        candidates.reverse();
+        let groups =
+            select_trigger_groups(&bound, &candidates, true, &HashSet::new(), false, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 1);
+        assert_eq!(
+            canonical_expr_key(&groups[0][0]),
+            canonical_expr_key(&apply(1, vec![local(0)]))
+        );
     }
 }
