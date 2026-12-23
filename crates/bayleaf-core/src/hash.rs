@@ -179,15 +179,140 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(vh);
 }
 
-/// Compute lowercase hex SHA-256 digest of `data`.
+/// Incremental SHA-256 hasher that avoids materializing large byte buffers.
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: INITIAL_STATE,
+            buf: [0_u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            if let Some(dest) = self.buf.get_mut(self.buf_len..self.buf_len + take)
+                && let Some(src) = data.get(..take)
+            {
+                dest.copy_from_slice(src);
+            }
+            self.buf_len += take;
+            data = data.get(take..).unwrap_or(&[]);
+            if self.buf_len == 64 {
+                compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            compress_block(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            if let Some(dest) = self.buf.get_mut(..rem.len()) {
+                dest.copy_from_slice(rem);
+            }
+            self.buf_len = rem.len();
+        }
+    }
+
+    pub fn update_u8(&mut self, v: u8) {
+        self.update(&[v]);
+    }
+
+    pub fn update_bool(&mut self, v: bool) {
+        self.update_u8(u8::from(v));
+    }
+
+    pub fn update_u32(&mut self, v: u32) {
+        self.update(&v.to_le_bytes());
+    }
+
+    pub fn update_u64(&mut self, v: u64) {
+        self.update(&v.to_le_bytes());
+    }
+
+    pub fn update_usize(&mut self, v: usize) {
+        self.update_u64(v as u64);
+    }
+
+    pub fn update_str(&mut self, s: &str) {
+        self.update_usize(s.len());
+        self.update(s.as_bytes());
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        let mut tail = [0_u8; 128];
+        let rem_len = self.buf_len;
+        let tail_len = if rem_len + 9 <= 64 { 64 } else { 128 };
+        if let Some(dest) = tail.get_mut(..rem_len)
+            && let Some(src) = self.buf.get(..rem_len)
+        {
+            dest.copy_from_slice(src);
+        }
+        if let Some(marker) = tail.get_mut(rem_len) {
+            *marker = 0x80;
+        }
+        if let Some(len_dest) = tail.get_mut(tail_len - 8..tail_len) {
+            len_dest.copy_from_slice(&bit_len.to_be_bytes());
+        }
+        if let Some(tail_blocks) = tail.get(..tail_len) {
+            let (final_blocks, _) = tail_blocks.as_chunks::<64>();
+            for block in final_blocks {
+                compress_block(&mut self.state, block);
+            }
+        }
+        let mut out = [0_u8; 32];
+        for (idx, word) in self.state.iter().enumerate() {
+            let bytes = word.to_be_bytes();
+            let start = idx * 4;
+            if let Some(dest) = out.get_mut(start..start + 4) {
+                dest.copy_from_slice(&bytes);
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn finish_hex(self) -> String {
+        let digest = self.finish();
+        bytes_to_hex(&digest)
+    }
+}
+
+/// Format a 256-bit digest as lowercase hexadecimal.
 #[must_use]
-pub fn hash_hex(data: &[u8]) -> String {
-    let digest = hash_bytes(data);
+pub fn bytes_to_hex(digest: &[u8; 32]) -> String {
     let mut hex = String::with_capacity(64);
     for b in digest {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+/// Compute lowercase hex SHA-256 digest of `data`.
+#[must_use]
+pub fn hash_hex(data: &[u8]) -> String {
+    bytes_to_hex(&hash_bytes(data))
 }
 
 #[cfg(test)]
@@ -204,5 +329,23 @@ mod tests {
             hash_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn streaming_sha256_matches_one_shot_across_boundaries() {
+        let sizes = [0_usize, 1, 3, 55, 56, 63, 64, 65, 119, 120, 128, 257, 1024];
+        for n in sizes {
+            let data: Vec<u8> = (0..n)
+                .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap_or(0))
+                .collect();
+            let expected = hash_hex(&data);
+            for chunk in [1_usize, 7, 32, 64, 100] {
+                let mut h = Sha256::new();
+                for slice in data.chunks(chunk) {
+                    h.update(slice);
+                }
+                assert_eq!(h.finish_hex(), expected, "n={n}, chunk={chunk}");
+            }
+        }
     }
 }

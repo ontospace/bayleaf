@@ -15,7 +15,7 @@ pub use diagnostic::{
     format_verify_summary_full,
 };
 pub use exit::ExitValue;
-pub use hash::{hash_bytes, hash_hex};
+pub use hash::{Sha256, bytes_to_hex, hash_bytes, hash_hex};
 pub use log_format::{
     LogAssertionDetail, LogBinding, LogCounterexample, LogMemberOutcome, LogMemberResult, LogSpan,
     format_json_log, json_string, parse_counterexample_bindings, write_csv_log, write_json_log,
