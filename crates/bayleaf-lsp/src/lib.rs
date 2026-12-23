@@ -114,7 +114,7 @@ pub fn run_server_io(
                         "serverInfo",
                         Json::object(vec![
                             ("name", Json::Str("bayleaf-lsp".to_owned())),
-                            ("version", Json::Str("0.1.0".to_owned())),
+                            ("version", Json::Str(env!("CARGO_PKG_VERSION").to_owned())),
                         ]),
                     ),
                 ]);

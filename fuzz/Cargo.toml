@@ -13,7 +13,6 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 bayleaf-boogie = { path = "../crates/bayleaf-boogie" }
 bayleaf-core = { path = "../crates/bayleaf-core" }
-bayleaf-driver = { path = "../crates/bayleaf-driver" }
 bayleaf-resolve = { path = "../crates/bayleaf-resolve" }
 bayleaf-rewrite = { path = "../crates/bayleaf-rewrite" }
 bayleaf-syntax = { path = "../crates/bayleaf-syntax" }

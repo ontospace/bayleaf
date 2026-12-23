@@ -7,8 +7,6 @@ mod format;
 mod inc_cache;
 mod pipeline;
 
-pub use format::format_dafny_source;
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -39,10 +37,7 @@ use inc_cache::{
     MemberCache, ProgramCache, ProgramCacheEntry, can_use_member_cache, can_use_program_cache,
 };
 
-use pipeline::{
-    load_and_parse, resolve_loaded, validate_options, write_file_creating_parents,
-    write_log_formats,
-};
+use pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents, write_log_formats};
 
 const DAFNY_COMPAT_VERSION: &str = "4.11.0";
 
@@ -128,10 +123,9 @@ pub fn run_with_options(
             complexity::run_measure_complexity(opts, stdin_override, stdout)
         }
         Command::Server => {
-            if let Err(exit) = validate_options(opts, stdout) {
-                return exit;
-            }
-            bayleaf_lsp::run_stdio_server(opts)
+            let _ = stdout
+                .write_all(b"CLI: Error: 'server' must be invoked via the bayleaf CLI binary.\n");
+            ExitValue::PreprocessingError
         }
         Command::Doc => experimental::run_doc(opts, stdin_override, stdout),
         Command::GenerateTests => experimental::run_generate_tests(opts, stdin_override, stdout),
