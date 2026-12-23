@@ -1,0 +1,86 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "playground/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/build_playground_wasm.sh"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "playground/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/build_playground_wasm.sh"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust wasm32 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --target wasm32-unknown-unknown
+          rustup target add wasm32-unknown-unknown
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli and binaryen
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          sudo apt-get update && sudo apt-get install -y binaryen
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: playground/package-lock.json
+      - name: Build playground WASM modules
+        run: ./scripts/build_playground_wasm.sh
+      - name: Install playground dependencies
+        working-directory: playground
+        run: npm ci
+      - name: Typecheck playground
+        working-directory: playground
+        run: npm run typecheck
+      - name: Build playground for GitHub Pages
+        working-directory: playground
+        env:
+          VITE_BASE_PATH: "/bayleaf/"
+        run: npm run build
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: playground/dist
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

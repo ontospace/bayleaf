@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>bayleaf Playground — Dafny 4.11.0 in WebAssembly</title>
+    <meta
+      name="description"
+      content="Verify, inspect, format, translate, and run Dafny 4.11.0 directly in your browser using bayleaf WebAssembly and Z3."
+    />
+    <script>
+      window.coi = {
+        shouldRegister: function () {
+          return !window.crossOriginIsolated
+        },
+        quiet: true,
+      }
+    </script>
+    <script src="./coi-serviceworker.min.js"></script>
+  </head>
+  <body class="bg-stone-50 text-stone-900 dark:bg-stone-950 dark:text-stone-100 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

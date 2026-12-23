@@ -11,7 +11,7 @@ pub use doo::{
 };
 pub use format::format_dafny_source;
 pub use lexer::lex;
-pub use loader::{LoadResult, LoadedUnit, load_program_with_includes};
+pub use loader::{LoadResult, LoadedUnit, load_program_in_memory, load_program_with_includes};
 pub use model::ast::*;
 pub use model::token::{Token, TokenKind};
 pub use model::{ast, token};

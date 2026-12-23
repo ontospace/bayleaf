@@ -31,6 +31,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bayleaf-codegen-wasm"
+version = "0.5.0"
+dependencies = [
+ "bayleaf-codegen",
+ "bayleaf-core",
+ "bayleaf-resolve",
+ "bayleaf-syntax",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "bayleaf-core"
 version = "0.5.0"
 

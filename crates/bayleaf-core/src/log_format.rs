@@ -349,3 +349,232 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+
+fn is_internal_model_sym(raw_name: &str) -> bool {
+    const LIT_BUILTINS: [&str; 10] = [
+        "LitInt",
+        "LitBool",
+        "LitChar",
+        "LitReal",
+        "LitSeq",
+        "LitSet",
+        "LitMultiSet",
+        "LitMap",
+        "LitDt",
+        "LitBox",
+    ];
+    let has_digit_suffix = |prefix: &str| {
+        raw_name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    has_digit_suffix("bb_in_")
+        || has_digit_suffix("step_")
+        || has_digit_suffix("bayleaf_fail_")
+        || LIT_BUILTINS.contains(&raw_name)
+        || raw_name.starts_with('$')
+        || raw_name.starts_with("Seq#")
+        || raw_name.starts_with("Set#")
+        || raw_name.starts_with("Map#")
+        || raw_name.starts_with("MultiSet#")
+        || raw_name.starts_with("decr_init_")
+        || raw_name == "old_heap"
+        || raw_name.starts_with("old_heap_")
+        || raw_name.starts_with("heap_lbl")
+}
+
+fn find_matching_sexp_end(s: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut in_pipe = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_string {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_pipe {
+            if ch == '|' {
+                in_pipe = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '|' => in_pipe = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_define_fun_value(s: &str) -> Option<String> {
+    let after_ret = if s.starts_with('(') {
+        let end = find_matching_sexp_end(s)?;
+        s.get(end..)?
+    } else {
+        let end = s.find(char::is_whitespace).unwrap_or(s.len());
+        s.get(end..)?
+    };
+    let val_start = after_ret.trim_start();
+    if val_start.starts_with('(') {
+        let end = find_matching_sexp_end(val_start)?;
+        val_start.get(..end).map(str::to_owned)
+    } else if val_start.starts_with('"') {
+        let mut escaped = false;
+        for (i, ch) in val_start.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return val_start.get(..=i).map(str::to_owned);
+            }
+        }
+        None
+    } else {
+        let end = val_start
+            .find(|c: char| c.is_whitespace() || c == ')')
+            .unwrap_or(val_start.len());
+        let tok = val_start.get(..end)?;
+        (!tok.is_empty()).then(|| tok.to_owned())
+    }
+}
+
+/// Format a raw Z3 `(get-model)` response (as lines) into a readable counterexample block.
+#[must_use]
+pub fn format_counterexample_lines(lines: &[String]) -> Option<String> {
+    let joined = lines.join(" ");
+    let mut entries = Vec::new();
+    let mut rest = joined.as_str();
+    while let Some(pos) = rest.find("(define-fun ") {
+        let Some(next_rest) = rest.get(pos + "(define-fun ".len()..) else {
+            break;
+        };
+        rest = next_rest;
+        let trimmed = rest.trim_start();
+        let (raw_name, after_name) = if let Some(inner) = trimmed.strip_prefix('|') {
+            let Some(end_pipe) = inner.find('|') else {
+                continue;
+            };
+            let (Some(n), Some(after)) = (inner.get(..end_pipe), inner.get(end_pipe + 1..)) else {
+                continue;
+            };
+            (n, after)
+        } else {
+            let end_tok = trimmed
+                .find(|c: char| c.is_whitespace() || c == '(')
+                .unwrap_or(trimmed.len());
+            let (Some(n), Some(after)) = (trimmed.get(..end_tok), trimmed.get(end_tok..)) else {
+                continue;
+            };
+            (n, after)
+        };
+        let after_ws = after_name.trim_start();
+        let Some(body_area_raw) = after_ws.strip_prefix("()") else {
+            continue;
+        };
+        let body_area = body_area_raw.trim_start();
+        let Some(val) = extract_define_fun_value(body_area) else {
+            continue;
+        };
+        if is_internal_model_sym(raw_name) {
+            continue;
+        }
+        entries.push((raw_name.to_owned(), val));
+    }
+    if entries.is_empty() {
+        let mut brace_depth = 0_usize;
+        for line in lines {
+            let clean = line.trim().trim_matches('"').trim();
+            if brace_depth > 0 {
+                let opens = clean.matches('{').count();
+                let closes = clean.matches('}').count();
+                brace_depth = (brace_depth + opens).saturating_sub(closes);
+                continue;
+            }
+            if clean.ends_with('{') {
+                let opens = clean.matches('{').count();
+                let closes = clean.matches('}').count();
+                brace_depth = opens.saturating_sub(closes);
+                continue;
+            }
+            if let Some((raw_lhs, rhs)) = clean.split_once(" -> ") {
+                let raw_name = raw_lhs
+                    .trim()
+                    .strip_prefix('|')
+                    .and_then(|s| s.strip_suffix('|'))
+                    .unwrap_or_else(|| raw_lhs.trim());
+                let val = rhs.trim();
+                if !raw_name.is_empty() && !val.starts_with('{') && !is_internal_model_sym(raw_name)
+                {
+                    entries.push((raw_name.to_owned(), val.to_owned()));
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = String::from("Counterexample:\n");
+    for (k, v) in entries {
+        let _ = writeln!(out, "  {k} = {v}");
+    }
+    Some(out)
+}
+
+/// Format a raw Z3 `(get-model)` response string into a readable counterexample block.
+#[must_use]
+pub fn format_counterexample_text(model_text: &str) -> Option<String> {
+    let lines: Vec<String> = model_text.lines().map(str::to_owned).collect();
+    format_counterexample_lines(&lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_parser_handles_sexps_negatives_strings_and_filtering() {
+        let model = "\
+(model
+  (define-fun step_count () Int 42)
+  (define-fun neg () Int (- 5))
+  (define-fun msg () String \"a ) b\")
+  (define-fun step_0 () Bool true)
+  (define-fun bayleaf_fail_0 () Bool true)
+  (define-fun $heap () Int 0)
+  (define-fun Seq#Empty () Int 0)
+  (define-fun LitInt () Int 0)
+)
+";
+        let ce = format_counterexample_text(model).expect("counterexample parsed");
+        assert!(ce.contains("step_count = 42"), "ce={ce}");
+        assert!(ce.contains("neg = (- 5)"), "ce={ce}");
+        assert!(ce.contains("msg = \"a ) b\""), "ce={ce}");
+        assert!(!ce.contains("step_0"), "ce={ce}");
+        assert!(!ce.contains("bayleaf_fail_0"), "ce={ce}");
+        assert!(!ce.contains("$heap"), "ce={ce}");
+        assert!(!ce.contains("Seq#Empty"), "ce={ce}");
+        assert!(!ce.contains("LitInt"), "ce={ce}");
+        let bindings = parse_counterexample_bindings(&ce);
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0].name, "step_count");
+        assert_eq!(bindings[1].value, "(- 5)");
+    }
+}

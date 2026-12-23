@@ -35,6 +35,8 @@ extend-exclude = [
   "*.jsonl",
   # Vendored upstream Dafny assets (prelude, standard library archives).
   "crates/*/assets/",
+  "playground/package-lock.json",
+  "playground/public/",
 ]
 ignore-hidden = false
 ignore-vcs = true
