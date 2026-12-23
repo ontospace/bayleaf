@@ -1,5 +1,5 @@
 export type WasmSpan = { file: string; line: number; column: number }
-export type WasmDiagnostic = { message: string; span: WasmSpan | null }
+export type WasmDiagnostic = { severity: "error" | "warning" | "info"; message: string; span: WasmSpan | null }
 export type WasmAssertion = { id: number; span: WasmSpan | null; message: string; related: WasmSpan | null; related_message: string | null }
 export type WasmVc = { index: number; name: string; member: string; kind: string; span: WasmSpan | null; smt2: string; flag_names: string[]; assertions: WasmAssertion[] }
 export type WasmCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[] }
