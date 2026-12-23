@@ -413,7 +413,9 @@ def list_package_sources(pkg: Package) -> list[str]:
         if wasm_dir.is_dir():
             for dirpath, dirnames, filenames in os.walk(wasm_dir):
                 dirnames[:] = sorted(
-                    d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
+                    d
+                    for d in dirnames
+                    if d not in SKIP_DIRS and d != "pkg" and not d.startswith(".")
                 )
                 for fname in sorted(filenames):
                     if posixpath.splitext(fname)[1] in JS_EXTS:
