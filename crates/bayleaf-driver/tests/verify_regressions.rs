@@ -3750,3 +3750,61 @@ function MaxF<T(!new)>(f: T ~> int, ts: seq<T>, default: int): int
         "auto-init out-param on partial path and multi-binder set comprehension reads",
     );
 }
+
+#[test]
+fn plain_datatype_skips_redundant_type_asserts_but_refinements_still_checked() {
+    let ok_src = r"
+datatype Rec = Rec(a: int, b: string)
+datatype World = World(items: map<int, Rec>)
+method Update(w: World, k: int, r: Rec) returns (w2: World)
+  ensures k in w2.items
+{
+  var r2 := r;
+  var m := w.items[k := r2];
+  w2 := World(m);
+}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        ok_src,
+        "plain datatype assignment/call without redundant $Is_* checks",
+    );
+
+    let bad_nat_src = r"
+datatype WithNat = WithNat(n: nat)
+method Bad(x: int) returns (w: WithNat) {
+  w := WithNat(x);
+}
+";
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--verification-time-limit:10",
+        "--stdin",
+    ])
+    .expect("opts");
+    let mut buf = Vec::new();
+    let exit = run_with_options(&opts, Some(bad_nat_src.to_owned()), &mut buf);
+    let out = String::from_utf8_lossy(&buf);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(
+        out.contains("value might not satisfy") || out.contains("lower bound"),
+        "out={out}"
+    );
+
+    let bad_sub_src = r"
+type Pos = x: int | x > 0 witness 1
+datatype Boxed = Boxed(p: Pos)
+method Bad(x: int) returns (b: Boxed) {
+  b := Boxed(x);
+}
+";
+    buf.clear();
+    let exit = run_with_options(&opts, Some(bad_sub_src.to_owned()), &mut buf);
+    let out = String::from_utf8_lossy(&buf);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(
+        out.contains("might not satisfy") || out.contains("subset"),
+        "out={out}"
+    );
+}

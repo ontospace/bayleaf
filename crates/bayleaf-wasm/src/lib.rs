@@ -14,7 +14,9 @@ use bayleaf_core::{
 use bayleaf_resolve::resolve_units;
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::{LoadedUnit, lex, parse};
-use bayleaf_vc::{VcBatch, VerificationCondition, generate_vcs, prepare_vcs_batched};
+use bayleaf_vc::{
+    VcBatch, VerificationCondition, generate_vcs, prepare_vcs_batched, prepare_vcs_batched_filtered,
+};
 use wasm_bindgen::prelude::*;
 
 /// Return the Bayleaf crate version.
@@ -134,21 +136,42 @@ pub fn resolve_dafny(source: &str, filename: &str) -> String {
     }
 }
 
-fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
+fn vcs_to_json_mode(
+    sources: &SourceMap,
+    vcs: &[VerificationCondition],
+    session_mode: bool,
+) -> String {
     let mut out = String::from("[");
     for (i, vc) in vcs.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let sp = span_to_json(sources, vc.span);
-        let _ = write!(
-            out,
-            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"smt2\":{},\"flag_names\":[",
-            json_string(&vc.name),
-            json_string(&vc.member_name),
-            json_string(vc.kind),
-            json_string(&vc.smt2)
-        );
+        let smt2_body = if session_mode && vc.uses_shared {
+            vc.smt2_delta.as_str()
+        } else {
+            vc.smt2.as_str()
+        };
+        if session_mode {
+            let _ = write!(
+                out,
+                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"uses_shared\":{},\"smt2\":{},\"flag_names\":[",
+                json_string(&vc.name),
+                json_string(&vc.member_name),
+                json_string(vc.kind),
+                vc.uses_shared,
+                json_string(smt2_body)
+            );
+        } else {
+            let _ = write!(
+                out,
+                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"smt2\":{},\"flag_names\":[",
+                json_string(&vc.name),
+                json_string(&vc.member_name),
+                json_string(vc.kind),
+                json_string(smt2_body)
+            );
+        }
         for (fi, f) in vc.flag_names.iter().enumerate() {
             if fi > 0 {
                 out.push(',');
@@ -181,7 +204,11 @@ fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
     out
 }
 
-fn batches_to_json(batches: &[VcBatch]) -> String {
+fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
+    vcs_to_json_mode(sources, vcs, false)
+}
+
+fn batches_to_json_mode(batches: &[VcBatch], session_mode: bool) -> String {
     let mut out = String::from("[");
     for (i, batch) in batches.iter().enumerate() {
         if i > 0 {
@@ -194,10 +221,28 @@ fn batches_to_json(batches: &[VcBatch]) -> String {
             }
             let _ = write!(out, "{idx}");
         }
-        let _ = write!(out, "],\"smt2\":{}}}", json_string(&batch.smt2));
+        let body = if session_mode && batch.uses_shared {
+            batch.smt2_delta.as_str()
+        } else {
+            batch.smt2.as_str()
+        };
+        if session_mode {
+            let _ = write!(
+                out,
+                "],\"uses_shared\":{},\"smt2\":{}}}",
+                batch.uses_shared,
+                json_string(body)
+            );
+        } else {
+            let _ = write!(out, "],\"smt2\":{}}}", json_string(body));
+        }
     }
     out.push(']');
     out
+}
+
+fn batches_to_json(batches: &[VcBatch]) -> String {
+    batches_to_json_mode(batches, false)
 }
 
 /// Compile an in-memory Dafny source string all the way to SMT-LIB2 VCs.
@@ -246,6 +291,57 @@ pub fn compile_to_vcs_batched(source: &str, filename: &str, timeout_secs: u32) -
         diagnostics_to_json(&sources, &resolved.warnings),
         vcs_to_json(&sources, &prepared.vcs),
         batches_to_json(&prepared.batches)
+    )
+}
+
+/// Compile an in-memory Dafny source string into a shared preamble plus compact
+/// per-VC and per-batch SMT-LIB2 deltas for persistent solver sessions.
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_to_vcs_session(source: &str, filename: &str, timeout_secs: u32) -> String {
+    compile_to_vcs_session_filtered(source, filename, timeout_secs, "")
+}
+
+/// Compile an in-memory Dafny source into a shared preamble and deltas, filtered by prefix.
+///
+/// Filters procedures by comma-separated `member_name` prefixes (empty string includes all).
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_to_vcs_session_filtered(
+    source: &str,
+    filename: &str,
+    timeout_secs: u32,
+    member_prefixes_csv: &str,
+) -> String {
+    let opts = default_opts(timeout_secs);
+    let (sources, resolved) = match parse_and_resolve(source, filename, &opts, true) {
+        Ok(pair) => pair,
+        Err(err_json) => {
+            return err_json.replacen(
+                "{\"ok\":false,",
+                "{\"ok\":false,\"shared_preamble\":\"\",",
+                1,
+            );
+        }
+    };
+    let prefixes: Vec<&str> = member_prefixes_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let rewritten = rewrite_program(&resolved, &opts);
+    let boogie = translate_to_boogie(&rewritten, &opts);
+    let mut prepared = prepare_vcs_batched_filtered(&boogie, &opts, &sources, &prefixes);
+    for i in 0..prepared.vcs.len() {
+        prepared.materialize_vc_delta(i, &opts);
+    }
+    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
+    format!(
+        "{{\"ok\":{ok},\"diagnostics\":{},\"shared_preamble\":{},\"vcs\":{},\"batches\":{}}}",
+        diagnostics_to_json(&sources, &resolved.warnings),
+        json_string(&prepared.shared_preamble),
+        vcs_to_json_mode(&sources, &prepared.vcs, true),
+        batches_to_json_mode(&prepared.batches, true)
     )
 }
 
@@ -445,5 +541,41 @@ method M4(x: int) returns (y: int) ensures y == x + 4 { y := x + 4; }
         let bad = compile_to_vcs_batched("method Broken( { }", "bad.dfy", 10);
         assert!(bad.contains("\"ok\":false"), "bad={bad}");
         assert!(bad.contains("\"batches\":[]"), "bad={bad}");
+
+        let dt_src = "\
+datatype Rec = Rec(a: int, b: string)
+datatype World = World(items: map<int, Rec>)
+predicate Pre_ok(w: World, k: int) { k in w.items }
+method Check_A(w: World, k: int) returns (w2: World) requires k in w.items ensures k in w2.items { w2 := w; }
+method Check_B(w: World, k: int) returns (w2: World) requires k in w.items ensures k in w2.items { w2 := w; }
+method Check_C(w: World, k: int) returns (w2: World) requires k in w.items ensures k in w2.items { w2 := w; }
+method Pre_skip(w: World, k: int) returns (b: bool) { b := k in w.items; }
+";
+        let dt_batched = compile_to_vcs_batched(dt_src, "dt.dfy", 10);
+        let sess = compile_to_vcs_session(dt_src, "dt.dfy", 10);
+        assert!(sess.contains("\"ok\":true"), "sess={sess}");
+        assert!(sess.contains("\"uses_shared\":true"), "sess={sess}");
+        assert!(
+            sess.len() < dt_batched.len(),
+            "session JSON ({}) should be smaller than batched JSON ({})",
+            sess.len(),
+            dt_batched.len()
+        );
+        let filtered = compile_to_vcs_session_filtered(dt_src, "dt.dfy", 10, "Check_,Vacuity_");
+        assert!(filtered.contains("\"ok\":true"), "filtered={filtered}");
+        assert!(
+            filtered.contains("\"member\":\"Check_A\""),
+            "filtered={filtered}"
+        );
+        assert!(
+            !filtered.contains("\"member\":\"Pre_skip\""),
+            "filtered should exclude Pre_skip: {filtered}"
+        );
+        let sess_bad = compile_to_vcs_session("method Broken( { }", "bad.dfy", 10);
+        assert!(sess_bad.contains("\"ok\":false"), "sess_bad={sess_bad}");
+        assert!(
+            sess_bad.contains("\"shared_preamble\":\"\""),
+            "sess_bad={sess_bad}"
+        );
     }
 }

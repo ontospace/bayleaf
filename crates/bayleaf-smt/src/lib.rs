@@ -4,7 +4,10 @@ pub mod pool;
 pub mod solver;
 pub mod z3;
 
-pub use pool::{BatchSolveResult, SolveReport, solve_vc_batches, solve_vcs_detailed};
+pub use pool::{
+    BatchSolveResult, SolveReport, solve_vc_batches, solve_vc_batches_with_preamble,
+    solve_vcs_detailed,
+};
 pub use solver::SmtSolver;
 pub use z3::Z3Status;
 
@@ -47,6 +50,8 @@ mod tests {
             span: Span::dummy(),
             time_limit: None,
             smt2: "(declare-const x Int)\n(declare-const bayleaf_fail_0 Bool)\n(assert (= bayleaf_fail_0 (and (<= 0 x) (not (<= 0 (+ x 1))))))\n(assert bayleaf_fail_0)\n(check-sat)\n".to_owned(),
+            uses_shared: false,
+            smt2_delta: String::new(),
             assertions: vec![AssertMeta {
                 id: 0,
                 span: Span::dummy(),
@@ -67,6 +72,8 @@ mod tests {
             span: Span::dummy(),
             time_limit: None,
             smt2: "(declare-const x Int)\n(declare-const bayleaf_fail_0 Bool)\n(assert (= bayleaf_fail_0 (not (> x 0))))\n(assert bayleaf_fail_0)\n(check-sat)\n".to_owned(),
+            uses_shared: false,
+            smt2_delta: String::new(),
             assertions: vec![AssertMeta {
                 id: 0,
                 span: Span::dummy(),

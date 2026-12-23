@@ -389,22 +389,29 @@ impl SplitBudget {
 struct SplitEvalOutcome {
     result: Result<Vec<usize>, (Z3Status, Vec<usize>)>,
     rlimit: u64,
+    first_ce: Option<String>,
 }
 
 struct RangeEvalOutcome {
     failing: Vec<usize>,
     err: Option<Z3Status>,
+    first_ce: Option<String>,
 }
 
 impl RangeEvalOutcome {
-    const fn ok(failing: Vec<usize>) -> Self {
-        Self { failing, err: None }
+    const fn ok(failing: Vec<usize>, first_ce: Option<String>) -> Self {
+        Self {
+            failing,
+            err: None,
+            first_ce,
+        }
     }
 
     const fn err(err: Z3Status) -> Self {
         Self {
             failing: Vec::new(),
             err: Some(err),
+            first_ce: None,
         }
     }
 }
@@ -425,6 +432,55 @@ impl InProcZ3Worker {
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Load a shared SMT-LIB2 preamble into a reusable Z3 solver at assertion depth 0.
+    #[must_use]
+    pub fn load_shared_preamble(preamble: &str) -> Option<Solver> {
+        if preamble.is_empty() {
+            return None;
+        }
+        let parsed = split_smt2_for_inproc(preamble);
+        let solver = make_smt_solver();
+        let params = build_solver_params(&solver, &parsed.options);
+        if solver.set_params(&params).is_err() {
+            return None;
+        }
+        if solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
+            return None;
+        }
+        Some(solver)
+    }
+
+    /// Check a disjunctive batch delta on a solver pre-loaded with its shared preamble.
+    ///
+    /// Returns `None` if `push`, `load_smtlib2`, or `pop` fails so callers can respawn.
+    #[must_use]
+    pub fn check_batch_on_solver(
+        solver: &Solver,
+        delta: &str,
+        cap_ms: u64,
+    ) -> Option<(Z3Status, u64)> {
+        let params = build_solver_params_with_timeout(solver, &[], Some(cap_ms));
+        if solver.set_params(&params).is_err() {
+            return None;
+        }
+        solver.push();
+        let load_ok = solver.load_smtlib2(delta.as_bytes()).is_ok();
+        let out = if load_ok {
+            let status = match solver.check() {
+                SatResult::Unsat => Z3Status::Unsat,
+                SatResult::Sat => Z3Status::Sat,
+                SatResult::Unknown => Z3Status::Unknown,
+            };
+            Some((status, read_rlimit_count(solver)))
+        } else {
+            None
+        };
+        if solver.pop(1).is_err() {
+            return None;
+        }
+        out
     }
 
     /// Check a disjunctive VC batch once, capped at `cap_ms`.
@@ -559,7 +615,9 @@ impl InProcZ3Worker {
                 } else {
                     rem_budget_ms(parsed.timeout_ms).map(|r| r.saturating_sub(split_reserve))
                 };
-                if ni_cap.is_none_or(|c| c >= 200)
+                let skip_duplicate_ni = status != Z3Status::TimedOut && fast_elapsed_ms < 1_800;
+                if !skip_duplicate_ni
+                    && ni_cap.is_none_or(|c| c >= 200)
                     && let Some((ni_status, ni_single)) =
                         session.retry_whole_vc_non_incremental(&parsed, flag_names.len(), ni_cap)
                 {
@@ -605,6 +663,7 @@ impl InProcZ3Worker {
 
         let mut failing_flags = Vec::new();
         let mut split_rlimit = 0_u64;
+        let mut split_first_ce: Option<String> = None;
         if status == Z3Status::Sat && !flag_names.is_empty() {
             failing_flags = if incomplete_single {
                 vec![0]
@@ -620,9 +679,15 @@ impl InProcZ3Worker {
         {
             used_split = true;
             let split_cap_ms = rem_budget_ms(parsed.timeout_ms).unwrap_or(parsed.timeout_ms);
-            let split_out =
-                session.eval_split_flags(base_body, &parsed.options, split_cap_ms, flag_names);
+            let split_out = session.eval_split_flags(
+                base_body,
+                &parsed.options,
+                split_cap_ms,
+                flag_names,
+                extract_counterexample,
+            );
             split_rlimit = split_out.rlimit;
+            split_first_ce = split_out.first_ce;
             match split_out.result {
                 Ok(found) if found.is_empty() => status = Z3Status::Unsat,
                 Ok(found) => {
@@ -643,13 +708,15 @@ impl InProcZ3Worker {
         }
 
         let counterexample = if status == Z3Status::Sat && extract_counterexample {
-            session.extract_vc_counterexample(
-                &parsed,
-                flag_names,
-                incomplete_single,
-                used_split,
-                &failing_flags,
-            )
+            split_first_ce.or_else(|| {
+                session.extract_vc_counterexample(
+                    &parsed,
+                    flag_names,
+                    incomplete_single,
+                    used_split,
+                    &failing_flags,
+                )
+            })
         } else {
             None
         };
@@ -681,6 +748,9 @@ impl VcSolver {
         failing_flags: &[usize],
     ) -> Option<String> {
         if incomplete_single {
+            if let Some(ce) = extract_model_counterexample(&self.solver) {
+                return Some(ce);
+            }
             if self.load_base(&parsed.body, &parsed.options) {
                 self.solver.push();
                 let _ = self.solver.check();
@@ -757,6 +827,7 @@ impl VcSolver {
         options: &[(&str, &str)],
         timeout_ms: u64,
         flag_names: &[String],
+        extract_ce: bool,
     ) -> SplitEvalOutcome {
         let mut rlimit = read_rlimit_count(&self.solver);
         let mut base_loaded = self.load_base(base_body, options);
@@ -764,6 +835,7 @@ impl VcSolver {
             return SplitEvalOutcome {
                 result: Err((Z3Status::Unknown, Vec::new())),
                 rlimit,
+                first_ce: None,
             };
         }
         let per_vc_ms = if timeout_ms > 0 { timeout_ms } else { 5000 };
@@ -779,6 +851,7 @@ impl VcSolver {
         };
         let mut failing = Vec::new();
         let mut first_err: Option<Z3Status> = None;
+        let mut first_ce: Option<String> = None;
         let chunk_size = if flag_names.len() > 64 {
             16
         } else if flag_names.len() > 16 {
@@ -803,8 +876,12 @@ impl VcSolver {
                 end,
                 &mut base_loaded,
                 budget,
+                extract_ce && first_ce.is_none(),
             );
             failing.append(&mut sub.failing);
+            if first_ce.is_none() {
+                first_ce = sub.first_ce;
+            }
             if let Some(err) = sub.err {
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -820,7 +897,11 @@ impl VcSolver {
             Some(err_status) => Err((err_status, failing)),
             None => Ok(failing),
         };
-        SplitEvalOutcome { result, rlimit }
+        SplitEvalOutcome {
+            result,
+            rlimit,
+            first_ce,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -833,6 +914,7 @@ impl VcSolver {
         end: usize,
         base_loaded: &mut bool,
         budget: SplitBudget,
+        capture_ce: bool,
     ) -> RangeEvalOutcome {
         if budget.start.elapsed() >= budget.limit {
             return RangeEvalOutcome::err(Z3Status::TimedOut);
@@ -845,7 +927,7 @@ impl VcSolver {
         }
         let slice = flag_names.get(start..end).unwrap_or(&[]);
         if slice.is_empty() {
-            return RangeEvalOutcome::ok(Vec::new());
+            return RangeEvalOutcome::ok(Vec::new(), None);
         }
         let rem_ms = budget.rem_ms();
         let large_vc = flag_names.len() > 64;
@@ -870,13 +952,18 @@ impl VcSolver {
                 map_unknown_reason(&self.solver, eff_len, 0).0
             }
         };
+        let model_ce = if capture_ce && sub_status == Z3Status::Sat && slice.len() == 1 {
+            extract_model_counterexample(&self.solver)
+        } else {
+            None
+        };
         if self.solver.pop(1).is_err() {
             *base_loaded = false;
         }
 
         match sub_status {
-            Z3Status::Unsat => RangeEvalOutcome::ok(Vec::new()),
-            Z3Status::Sat if slice.len() == 1 => RangeEvalOutcome::ok(vec![start]),
+            Z3Status::Unsat => RangeEvalOutcome::ok(Vec::new(), None),
+            Z3Status::Sat if slice.len() == 1 => RangeEvalOutcome::ok(vec![start], model_ce),
             _ if slice.len() > 1 => {
                 if large_vc && !matches!(sub_status, Z3Status::Sat) {
                     *base_loaded = false;
@@ -884,6 +971,7 @@ impl VcSolver {
                 let mid = start + slice.len() / 2;
                 let mut found = Vec::new();
                 let mut first_err: Option<Z3Status> = None;
+                let mut first_ce: Option<String> = None;
                 for (lo, hi) in [(start, mid), (mid, end)] {
                     if budget.start.elapsed() >= budget.limit {
                         if first_err.is_none() {
@@ -899,8 +987,12 @@ impl VcSolver {
                         hi,
                         base_loaded,
                         budget,
+                        capture_ce && first_ce.is_none(),
                     );
                     found.append(&mut sub.failing);
+                    if first_ce.is_none() {
+                        first_ce = sub.first_ce;
+                    }
                     if let Some(err) = sub.err {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -913,15 +1005,19 @@ impl VcSolver {
                 RangeEvalOutcome {
                     failing: found,
                     err: first_err,
+                    first_ce,
                 }
             }
             other => {
                 *base_loaded = false;
-                self.eval_single_flag_fresh(base_body, options, slice, start, other, budget)
+                self.eval_single_flag_fresh(
+                    base_body, options, slice, start, other, budget, capture_ce,
+                )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_single_flag_fresh(
         &mut self,
         base_body: &str,
@@ -930,6 +1026,7 @@ impl VcSolver {
         flag_idx: usize,
         warm_status: Z3Status,
         budget: SplitBudget,
+        capture_ce: bool,
     ) -> RangeEvalOutcome {
         if budget.start.elapsed() >= budget.limit {
             return RangeEvalOutcome::err(Z3Status::TimedOut);
@@ -946,7 +1043,7 @@ impl VcSolver {
                 Some(slice[0].as_str()),
             )
         {
-            return RangeEvalOutcome::ok(Vec::new());
+            return RangeEvalOutcome::ok(Vec::new(), None);
         }
         self.solver = make_smt_solver();
         let params = build_solver_params_with_timeout(&self.solver, options, Some(fresh_ms));
@@ -958,8 +1055,15 @@ impl VcSolver {
         }
         self.solver.assert(make_flag_or_expr(slice));
         match self.solver.check() {
-            SatResult::Unsat => RangeEvalOutcome::ok(Vec::new()),
-            SatResult::Sat => RangeEvalOutcome::ok(vec![flag_idx]),
+            SatResult::Unsat => RangeEvalOutcome::ok(Vec::new(), None),
+            SatResult::Sat => {
+                let ce = if capture_ce {
+                    extract_model_counterexample(&self.solver)
+                } else {
+                    None
+                };
+                RangeEvalOutcome::ok(vec![flag_idx], ce)
+            }
             SatResult::Unknown => {
                 let reason = self.solver.get_reason_unknown().unwrap_or_default();
                 if reason.contains("incomplete") {
@@ -973,9 +1077,14 @@ impl VcSolver {
                             Some(slice[0].as_str()),
                         )
                     {
-                        return RangeEvalOutcome::ok(Vec::new());
+                        return RangeEvalOutcome::ok(Vec::new(), None);
                     }
-                    RangeEvalOutcome::ok(vec![flag_idx])
+                    let ce = if capture_ce {
+                        extract_model_counterexample(&self.solver)
+                    } else {
+                        None
+                    };
+                    RangeEvalOutcome::ok(vec![flag_idx], ce)
                 } else if reason.contains("timeout") || reason.contains("canceled") {
                     RangeEvalOutcome::err(Z3Status::TimedOut)
                 } else if reason.contains("rlimit") || reason.contains("resource") {

@@ -17,7 +17,10 @@ use bayleaf_core::{DafnyOptions, SourceMap, Span};
 use crate::cfg::build_cfg;
 use crate::dsa::passify_cfg;
 use crate::prune::{PrunedDecls, TriggerIndex, prune_decls_with_index};
-use crate::smt2::{DeclSmtCache, emit_batched_smt2, emit_smt2_cached};
+use crate::smt2::{
+    DeclSmtCache, emit_batched_smt2, emit_batched_smt2_delta, emit_shared_preamble,
+    emit_smt2_cached, emit_vc_delta_smt2,
+};
 use crate::wp::{VcPlan, generate_vc_plans};
 
 #[derive(Debug, Clone)]
@@ -29,6 +32,8 @@ pub struct VerificationCondition {
     pub span: Span,
     pub time_limit: Option<u64>,
     pub smt2: String,
+    pub uses_shared: bool,
+    pub smt2_delta: String,
     pub assertions: Vec<AssertMeta>,
     pub flag_names: Vec<String>,
 }
@@ -64,21 +69,36 @@ fn lower_proc_to_vcs<'a>(
             span: proc_decl.span,
             time_limit: plan.time_limit,
             smt2,
+            uses_shared: false,
+            smt2_delta: String::new(),
             assertions,
             flag_names,
         });
     }
 }
 
+struct BuiltBatch {
+    smt2: String,
+    smt2_delta: String,
+    uses_shared: bool,
+    is_solo: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct VcBatch {
     pub vc_indices: Vec<usize>,
     pub smt2: String,
+    pub uses_shared: bool,
+    pub smt2_delta: String,
 }
 
 pub struct PreparedVerification<'a> {
     pub vcs: Vec<VerificationCondition>,
     pub batches: Vec<VcBatch>,
+    pub shared_preamble: String,
+    shared_indices: Vec<usize>,
+    shared_set: HashSet<usize>,
+    eligible_shared: Vec<bool>,
     plans: Vec<(VcPlan, PrunedDecls<'a>)>,
     decl_cache: DeclSmtCache<'a>,
 }
@@ -93,15 +113,94 @@ impl PreparedVerification<'_> {
             vc.smt2 = emit_smt2_cached(plan, pruned, &self.decl_cache, opts);
         }
     }
+
+    /// Materialize a delta SMT-LIB2 query against `shared_preamble` when eligible,
+    /// falling back to full standalone `smt2` otherwise.
+    pub fn materialize_vc_delta(&mut self, vc_idx: usize, opts: &DafnyOptions) {
+        let Some(vc) = self.vcs.get_mut(vc_idx) else {
+            return;
+        };
+        let eligible = !self.shared_preamble.is_empty()
+            && self.eligible_shared.get(vc_idx).copied().unwrap_or(false);
+        if eligible && let Some((plan, pruned)) = self.plans.get(vc_idx) {
+            if vc.smt2_delta.is_empty() {
+                vc.smt2_delta = emit_vc_delta_smt2(
+                    plan,
+                    pruned,
+                    &self.shared_set,
+                    &self.shared_indices,
+                    &self.decl_cache,
+                );
+            }
+            vc.uses_shared = true;
+            return;
+        }
+        vc.uses_shared = false;
+        if vc.smt2.is_empty()
+            && let Some((plan, pruned)) = self.plans.get(vc_idx)
+        {
+            vc.smt2 = emit_smt2_cached(plan, pruned, &self.decl_cache, opts);
+        }
+    }
+}
+
+fn compute_shared_decls(
+    plans: &[(VcPlan, PrunedDecls<'_>)],
+    opts: &DafnyOptions,
+) -> (Vec<usize>, HashSet<usize>, Vec<bool>) {
+    let custom_opts = !opts.solver_options.is_empty()
+        || !opts.boogie_options.is_empty()
+        || opts.resource_limit.is_some();
+    if custom_opts || plans.len() < 2 {
+        return (Vec::new(), HashSet::new(), vec![false; plans.len()]);
+    }
+    let eligible: Vec<bool> = plans
+        .iter()
+        .map(|(p, pruned)| p.resource_limit.is_none() && pruned.indices.len() >= 16)
+        .collect();
+    let mut eligible_iter = eligible.iter().enumerate().filter(|&(_, &ok)| ok);
+    let Some((first_idx, _)) = eligible_iter.next() else {
+        return (Vec::new(), HashSet::new(), eligible);
+    };
+    let mut intersection: HashSet<usize> = plans[first_idx].1.indices.iter().copied().collect();
+    let mut eligible_count = 1_usize;
+    for (idx, _) in eligible_iter {
+        eligible_count += 1;
+        let cur: HashSet<usize> = plans[idx].1.indices.iter().copied().collect();
+        intersection.retain(|id| cur.contains(id));
+        if intersection.len() < 16 {
+            return (Vec::new(), HashSet::new(), eligible);
+        }
+    }
+    if eligible_count < 2 || intersection.len() < 16 {
+        return (Vec::new(), HashSet::new(), eligible);
+    }
+    let mut sorted: Vec<usize> = intersection.iter().copied().collect();
+    sorted.sort_unstable();
+    (sorted, intersection, eligible)
 }
 
 /// Prepare verification conditions and optional sound disjunctive batches for cold solving.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn prepare_vcs_batched<'a>(
     boogie: &'a BoogieProgram,
     opts: &DafnyOptions,
     sources: &SourceMap,
+) -> PreparedVerification<'a> {
+    prepare_vcs_batched_filtered(boogie, opts, sources, &[])
+}
+
+/// Prepare verification conditions and batches for cold solving, filtered by member prefix.
+///
+/// Restricts lowering, pruning, and SMT-LIB2 emission to procedures whose `member_name`
+/// starts with one of `member_prefixes` (empty slice includes all procedures).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn prepare_vcs_batched_filtered<'a>(
+    boogie: &'a BoogieProgram,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+    member_prefixes: &[&str],
 ) -> PreparedVerification<'a> {
     let split_every_assert = opts.isolate_assertions
         || opts
@@ -116,13 +215,23 @@ pub fn prepare_vcs_batched<'a>(
     let procs: Vec<&BoogieProc> = boogie
         .procs
         .iter()
-        .filter(|p| should_verify_proc(p, opts, sources))
+        .filter(|p| {
+            should_verify_proc(p, opts, sources)
+                && (member_prefixes.is_empty()
+                    || member_prefixes
+                        .iter()
+                        .any(|pref| p.member_name.starts_with(pref)))
+        })
         .collect();
     let decl_cache = DeclSmtCache::new(&boogie.decls);
     if procs.is_empty() {
         return PreparedVerification {
             vcs: Vec::new(),
             batches: Vec::new(),
+            shared_preamble: String::new(),
+            shared_indices: Vec::new(),
+            shared_set: HashSet::new(),
+            eligible_shared: Vec::new(),
             plans: Vec::new(),
             decl_cache,
         };
@@ -132,6 +241,10 @@ pub fn prepare_vcs_batched<'a>(
         return PreparedVerification {
             vcs,
             batches: Vec::new(),
+            shared_preamble: String::new(),
+            shared_indices: Vec::new(),
+            shared_set: HashSet::new(),
+            eligible_shared: Vec::new(),
             plans: Vec::new(),
             decl_cache,
         };
@@ -154,15 +267,33 @@ pub fn prepare_vcs_batched<'a>(
         return PreparedVerification {
             vcs,
             batches: Vec::new(),
+            shared_preamble: String::new(),
+            shared_indices: Vec::new(),
+            shared_set: HashSet::new(),
+            eligible_shared: Vec::new(),
             plans,
             decl_cache,
         };
     }
 
-    let mut groups: BTreeMap<(Option<u64>, Option<u64>), Vec<usize>> = BTreeMap::new();
+    let (shared_indices, shared_set, eligible_shared) = compute_shared_decls(&plans, opts);
+    let shared_preamble = if shared_indices.is_empty() {
+        String::new()
+    } else {
+        emit_shared_preamble(&shared_indices, &decl_cache, opts)
+    };
+
+    let mut groups: BTreeMap<(Option<u64>, Option<u64>, u8), Vec<usize>> = BTreeMap::new();
+    let mut batch_groups: Vec<Vec<usize>> = Vec::new();
     for (idx, (plan, _)) in plans.iter().enumerate() {
+        let vc = &vcs[idx];
+        if vc.member_name.starts_with("Vacuity_") {
+            batch_groups.push(vec![idx]);
+            continue;
+        }
+        let kind_bucket = u8::from(vc.kind != "well-formedness");
         groups
-            .entry((plan.time_limit, plan.resource_limit))
+            .entry((plan.time_limit, plan.resource_limit, kind_bucket))
             .or_default()
             .push(idx);
     }
@@ -203,10 +334,8 @@ pub fn prepare_vcs_batched<'a>(
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 8);
     #[cfg(target_arch = "wasm32")]
-    let max_batches = 1_usize;
-    let max_per_batch = 6_usize;
-    let mut batch_groups: Vec<Vec<usize>> = Vec::new();
-    for mut idxs in groups.into_values() {
+    let max_batches = 4_usize;
+    for ((_, _, kind_bucket), mut idxs) in groups {
         idxs.sort_by_key(|&i| {
             let p = &plans[i].0;
             std::cmp::Reverse(p.bool_defs.len() + p.assertions.len())
@@ -219,6 +348,12 @@ pub fn prepare_vcs_batched<'a>(
                 batch_groups.push(vec![idx]);
                 continue;
             }
+            let max_per_batch =
+                if kind_bucket == 0 && p.bool_defs.len() <= 6 && p.assertions.len() <= 3 {
+                    12_usize
+                } else {
+                    6_usize
+                };
             let bins_len = bins.len();
             if (bins_len >= max_batches || bins_len * max_per_batch >= plans.len())
                 && let Some(bin) = bins
@@ -243,7 +378,11 @@ pub fn prepare_vcs_batched<'a>(
     let mut batches: Vec<VcBatch> = Vec::with_capacity(batch_groups.len());
     let plans_ref = &plans;
     let cache_ref = &decl_cache;
-    let slots: Vec<Mutex<Option<(String, bool)>>> =
+    let shared_indices_ref = &shared_indices;
+    let shared_set_ref = &shared_set;
+    let eligible_ref = &eligible_shared;
+    let has_shared = !shared_preamble.is_empty();
+    let slots: Vec<Mutex<Option<BuiltBatch>>> =
         (0..batch_groups.len()).map(|_| Mutex::new(None)).collect();
     let slots_ref = &slots;
     let groups_ref = &batch_groups;
@@ -253,11 +392,28 @@ pub fn prepare_vcs_batched<'a>(
 
     let build_one = |bi: usize| {
         let members = &groups_ref[bi];
+        let all_shared = has_shared && members.iter().all(|&i| eligible_ref[i]);
         if members.len() == 1 {
             let i = members[0];
             let s = emit_smt2_cached(&plans_ref[i].0, &plans_ref[i].1, cache_ref, opts);
+            let delta = if all_shared {
+                emit_vc_delta_smt2(
+                    &plans_ref[i].0,
+                    &plans_ref[i].1,
+                    shared_set_ref,
+                    shared_indices_ref,
+                    cache_ref,
+                )
+            } else {
+                String::new()
+            };
             if let Ok(mut g) = slots_ref[bi].lock() {
-                *g = Some((s, true));
+                *g = Some(BuiltBatch {
+                    smt2: s,
+                    smt2_delta: delta,
+                    uses_shared: all_shared,
+                    is_solo: true,
+                });
             }
         } else {
             let items: Vec<(&VcPlan, &PrunedDecls<'a>)> = members
@@ -265,8 +421,24 @@ pub fn prepare_vcs_batched<'a>(
                 .map(|&i| (&plans_ref[i].0, &plans_ref[i].1))
                 .collect();
             let s = emit_batched_smt2(&items, cache_ref, core_decl_count, opts);
+            let delta = if all_shared {
+                emit_batched_smt2_delta(
+                    &items,
+                    shared_set_ref,
+                    shared_indices_ref,
+                    cache_ref,
+                    core_decl_count,
+                )
+            } else {
+                String::new()
+            };
             if let Ok(mut g) = slots_ref[bi].lock() {
-                *g = Some((s, false));
+                *g = Some(BuiltBatch {
+                    smt2: s,
+                    smt2_delta: delta,
+                    uses_shared: all_shared,
+                    is_solo: false,
+                });
             }
         }
     };
@@ -302,13 +474,26 @@ pub fn prepare_vcs_batched<'a>(
     }
 
     for (members, slot) in batch_groups.into_iter().zip(slots) {
-        if let Some((smt2, is_solo)) = slot.into_inner().ok().flatten() {
+        if let Some(BuiltBatch {
+            smt2,
+            smt2_delta,
+            uses_shared,
+            is_solo,
+        }) = slot.into_inner().ok().flatten()
+        {
             if is_solo && members.len() == 1 {
-                vcs[members[0]].smt2.clone_from(&smt2);
+                let vc = &mut vcs[members[0]];
+                vc.smt2.clone_from(&smt2);
+                if uses_shared {
+                    vc.uses_shared = true;
+                    vc.smt2_delta.clone_from(&smt2_delta);
+                }
             }
             batches.push(VcBatch {
                 vc_indices: members,
                 smt2,
+                uses_shared,
+                smt2_delta,
             });
         }
     }
@@ -316,6 +501,10 @@ pub fn prepare_vcs_batched<'a>(
     PreparedVerification {
         vcs,
         batches,
+        shared_preamble,
+        shared_indices,
+        shared_set,
+        eligible_shared,
         plans,
         decl_cache,
     }
@@ -351,6 +540,8 @@ fn lower_procs_plans<'a>(
                 span: proc_decl.span,
                 time_limit: plan.time_limit,
                 smt2: String::new(),
+                uses_shared: false,
+                smt2_delta: String::new(),
                 assertions,
                 flag_names,
             };

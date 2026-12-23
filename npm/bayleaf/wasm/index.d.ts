@@ -5,6 +5,15 @@ export type WasmVc = { index: number; name: string; member: string; kind: string
 export type WasmCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[] }
 export type WasmBatch = { vc_indices: number[]; smt2: string }
 export type WasmBatchedCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[]; batches: WasmBatch[] }
+export type WasmSessionVc = WasmVc & { uses_shared: boolean }
+export type WasmSessionBatch = WasmBatch & { uses_shared: boolean }
+export type WasmSessionCompileResult = {
+  ok: boolean
+  diagnostics: WasmDiagnostic[]
+  shared_preamble: string
+  vcs: WasmSessionVc[]
+  batches: WasmSessionBatch[]
+}
 export type WasmVerdictInput = {
   member: string
   kind?: string
@@ -43,6 +52,12 @@ export declare function version(): string
 export declare function resolveDafny(source: string, filename?: string): { ok: boolean; diagnostics: WasmDiagnostic[] }
 export declare function compileToVcs(source: string, filename?: string, timeoutSecs?: number): WasmCompileResult
 export declare function compileToVcsBatched(source: string, filename?: string, timeoutSecs?: number): WasmBatchedCompileResult
+export declare function compileToVcsSession(
+  source: string,
+  filename?: string,
+  timeoutSecs?: number,
+  memberPrefixes?: string[]
+): WasmSessionCompileResult
 export declare function finalizeReport(filename: string, verdicts: WasmVerdictInput[]): WasmJsonReport
 export declare function verifyDafnyWasm(
   source: string,

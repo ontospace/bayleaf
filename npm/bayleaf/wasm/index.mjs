@@ -25,6 +25,21 @@ export function compileToVcsBatched(source, filename = "model.dfy", timeoutSecs 
   return JSON.parse(wasm.compile_to_vcs_batched(source, filename, timeoutSecs))
 }
 
+/**
+ * Compile an in-memory Dafny file into a shared SMT-LIB2 preamble plus compact
+ * per-VC and per-batch deltas for persistent solver sessions.
+ *
+ * When `memberPrefixes` is non-empty, only procedures whose member name starts
+ * with one of the prefixes are lowered, pruned, and serialized.
+ */
+export function compileToVcsSession(source, filename = "model.dfy", timeoutSecs = 10, memberPrefixes = []) {
+  const raw =
+    memberPrefixes.length > 0
+      ? wasm.compile_to_vcs_session_filtered(source, filename, timeoutSecs, memberPrefixes.join(","))
+      : wasm.compile_to_vcs_session(source, filename, timeoutSecs)
+  return JSON.parse(raw)
+}
+
 /** Convert solver verdicts into the canonical `--log-format json` report. */
 export function finalizeReport(filename, verdicts) {
   const tsv = verdicts

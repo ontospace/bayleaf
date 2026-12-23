@@ -7529,7 +7529,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
         if let Some(r) = rhs.get(idx) {
             let lr = lower_expr(ctx, r, env, None);
             let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &v.ty);
-            if let Some(tc) = ctx.type_constraint(&coerced, &v.ty) {
+            if let Some(tc) = ctx.assert_type_constraint(&coerced, &r.ty, &v.ty) {
                 out.push(WfItem::Assert(
                     r.span,
                     format!("value might not satisfy type '{}'", v.ty),
@@ -8104,7 +8104,7 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
             la
         };
         if let Some(p) = callee.params.get(i)
-            && let Some(tc) = ctx.type_constraint(&coerced, &p.ty)
+            && let Some(tc) = ctx.assert_type_constraint(&coerced, &a.ty, &p.ty)
         {
             out.push(WfItem::Assert(
                 a.span,
