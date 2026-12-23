@@ -7,12 +7,12 @@ use bayleaf_core::{
     SourceMap, Span,
 };
 
-use crate::ast::Program;
 use crate::doo::{
     check_doo_compatibility, expand_project_includes, load_doo_bytes, load_doo_path,
     load_project_config,
 };
 use crate::lexer::lex;
+use crate::model::ast::Program;
 use crate::parser::parse;
 
 #[derive(Debug)]

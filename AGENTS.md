@@ -17,11 +17,14 @@
 - `crates/bayleaf-rewrite`: Post-resolve rewriters (`ForallStmt`, `Induction`, `QuantifierSplitter`, `AutoTriggers`, `NestedMatch`).
 - `crates/bayleaf-boogie`: Boogie `3.5.5` AST, `DafnyPrelude.bpl`, Dafny->Boogie lowering.
 - `crates/bayleaf-vc`: CFG, `ExpandLambdas`, DSA/WP VCGen, `uses {}` pruning, `VCExpr` type erasure, SMT-LIB2 emission, model localization.
+- `crates/bayleaf-prover`: Pure-Rust proof utilities and fast-path prover helpers (no external solver process I/O).
 - `crates/bayleaf-smt`: External Z3 pipe orchestration, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 `unsat` cache.
 - `crates/bayleaf-codegen`: Target-neutral DAST lowering and multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`).
 - `crates/bayleaf-lsp`: Zero-dependency JSON-RPC stdio LSP server and gutter status provider.
+- `crates/bayleaf-wasm`: `wasm32-unknown-unknown` bindings for in-memory parsing, resolution, VC compilation, and report formatting (isolated from `smt`/`driver`/`lsp`/`codegen`).
 - `crates/bayleaf-driver` & `crates/bayleaf-cli`: End-to-end command dispatch (drop-in compatible when invoked as `dafny` via symlink / `argv[0] == "dafny"`).
 - `tools/compat-harness`: Differential oracle against `dafny` and the upstream Dafny `4.11.0` `LitTest` suite (`.dafny-version`, `just setup-dafny-tests`, `just test-dafny`).
+- `layer-rules.json` & `docs/architecture/package-graph.md`: Declared package layer rules and auto-generated Mermaid dependency graph (`just graph` / `just graph-check`).
 
 ## Performance SLA
 
@@ -34,4 +37,4 @@
 1. `#![forbid(unsafe_code)]` workspace-wide.
 2. Zero `unwrap()` outside tests (`unwrap_used = "deny"`).
 3. Never slice `&str` directly (`string_slice = "deny"`).
-4. Always run `just ci` (`fmt-check`, `lint`, `test`, `deny`) before committing.
+4. Always run `just ci` (`fmt-check`, `lint`, `test`, `deny`, `graph-check`) before committing.

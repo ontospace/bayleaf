@@ -1,8 +1,8 @@
 use bayleaf_core::Span;
 
-use crate::ast::{BinOp, CompKind, Expr, Ident, MatchCaseExpr, QuantKind, Stmt, UnOp};
+use crate::model::ast::{BinOp, CompKind, Expr, Ident, MatchCaseExpr, QuantKind, Stmt, UnOp};
+use crate::model::token::TokenKind;
 use crate::parser::{Parser, ident_name, is_ident_like};
-use crate::token::TokenKind;
 
 impl Parser<'_> {
     pub(crate) fn parse_expr(&mut self) -> Expr {
@@ -76,7 +76,7 @@ impl Parser<'_> {
             let body = self.parse_expr();
             let sp = start.merge(expr_span(&body));
             return Some(Expr::Lambda {
-                params: vec![crate::ast::BoundVar {
+                params: vec![crate::model::ast::BoundVar {
                     attrs: Vec::new(),
                     name: id,
                     ty: None,
@@ -956,7 +956,7 @@ impl Parser<'_> {
             }
             TokenKind::KwAssigned if matches!(self.peek_kind(1), TokenKind::LParen) => {
                 self.advance();
-                Expr::Ident(crate::ast::Ident {
+                Expr::Ident(crate::model::ast::Ident {
                     name: "assigned".to_owned(),
                     span: start,
                 })
@@ -1125,7 +1125,7 @@ impl Parser<'_> {
                     None
                 };
                 self.check_declared_ident(&name, true);
-                params.push(crate::ast::BoundVar {
+                params.push(crate::model::ast::BoundVar {
                     attrs,
                     name,
                     ty,
@@ -1558,7 +1558,7 @@ impl Parser<'_> {
             let inner = self.parse_expr();
             let end = self.expect(&TokenKind::RParen, "')' expected after multiset argument");
             Expr::Call {
-                callee: Box::new(Expr::Ident(crate::ast::Ident {
+                callee: Box::new(Expr::Ident(crate::model::ast::Ident {
                     name: "multiset".to_owned(),
                     span: start,
                 })),
@@ -1728,7 +1728,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_optional_at_label(&mut self) -> Option<crate::ast::Ident> {
+    fn parse_optional_at_label(&mut self) -> Option<crate::model::ast::Ident> {
         if self.eat(&TokenKind::At) {
             Some(self.parse_ident_or_int("label expected after '@'"))
         } else {
@@ -1790,8 +1790,8 @@ enum HeapUnary {
 }
 
 pub(crate) struct NewParts {
-    pub(crate) attrs: Vec<crate::ast::Attribute>,
-    pub(crate) ty: Option<crate::ast::TypeExpr>,
+    pub(crate) attrs: Vec<crate::model::ast::Attribute>,
+    pub(crate) ty: Option<crate::model::ast::TypeExpr>,
     pub(crate) ctor: Option<Ident>,
     pub(crate) dims: Vec<Expr>,
     pub(crate) init: Option<Expr>,

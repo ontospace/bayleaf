@@ -78,4 +78,10 @@ fuzz-smoke:
 coverage:
     cargo llvm-cov --workspace --summary-only
 
-ci: fmt-check lint test deny
+graph:
+    python3 scripts/package_graph.py --write
+
+graph-check:
+    python3 scripts/package_graph.py --check
+
+ci: fmt-check lint test deny graph-check
