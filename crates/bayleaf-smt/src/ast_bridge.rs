@@ -1,7 +1,7 @@
 //! Direct translation from Bayleaf Boogie IR (`BoogieDecl` / `BoogieExpr` / `VcPlan`)
 //! into native Z3 AST nodes, bypassing SMT-LIB2 string serialization and Z3's parser.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
@@ -32,6 +32,25 @@ const fn canonical_core_sort_name(name: &str) -> Option<&'static str> {
         b"Field" | b"DafnyField" => Some("DafnyField"),
         _ => None,
     }
+}
+
+/// Escape a Boogie symbol name identically to `bayleaf_vc::smt2::write_smt_sym`
+/// so Z3 receives the same internal symbol strings on both the native AST and
+/// SMT-LIB2 paths (avoiding Z3 hash-table / E-matching order divergence).
+fn smt_symbol_name(raw: &str) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'$' | b'|' | b'\\')) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '$' => out.push_str("$$"),
+            '|' => out.push_str("$7c"),
+            '\\' => out.push_str("$5c"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn core_sort(env: &AstEnv<'_>, name: &'static str) -> Sort {
@@ -213,12 +232,12 @@ impl<'a> AstEnv<'a> {
             HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
         for (vname, vsort) in &plan.dsa_vars {
             let sort = self.translate_sort(vsort)?;
-            let val = Dynamic::new_const(Symbol::String(vname.clone()), &sort);
+            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(vname)), &sort);
             locals.insert(vname.as_str(), val);
         }
         let bool_sort = Sort::bool();
         for (bname, _) in &plan.bool_defs {
-            let val = Dynamic::new_const(Symbol::String(bname.clone()), &bool_sort);
+            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(bname)), &bool_sort);
             locals.insert(bname.as_str(), val);
         }
         let goal_bool = self
@@ -388,13 +407,13 @@ impl<'a> AstEnv<'a> {
             for (vname, vsort) in &plan.dsa_vars {
                 let sort = self.translate_sort(vsort)?;
                 let cname = format!("{prefix}{vname}");
-                let val = Dynamic::new_const(Symbol::String(cname), &sort);
+                let val = Dynamic::new_const(Symbol::String(smt_symbol_name(&cname)), &sort);
                 locals.insert(vname.as_str(), val);
             }
             let bool_sort = Sort::bool();
             for (bname, _) in &plan.bool_defs {
                 let cname = format!("{prefix}{bname}");
-                let val = Dynamic::new_const(Symbol::String(cname), &bool_sort);
+                let val = Dynamic::new_const(Symbol::String(smt_symbol_name(&cname)), &bool_sort);
                 locals.insert(bname.as_str(), val);
             }
             let empty_scope = HashMap::new();
@@ -454,7 +473,7 @@ impl<'a> AstEnv<'a> {
                     continue;
                 }
                 if !self.sorts.contains_key(name) {
-                    let s = Sort::uninterpreted(Symbol::String(name.clone()));
+                    let s = Sort::uninterpreted(Symbol::String(smt_symbol_name(name)));
                     self.sorts.insert(name.clone(), s);
                     if track_undo {
                         self.undo_sorts.push(name.clone());
@@ -464,7 +483,7 @@ impl<'a> AstEnv<'a> {
         }
 
         // 2. Constants + distinct groups (including shared unique consts of touched sorts).
-        let mut touched_unique_sorts: HashSet<String> = HashSet::new();
+        let mut touched_unique_sorts: BTreeSet<String> = BTreeSet::new();
         for &idx in indices {
             if let BoogieDecl::Const {
                 name, sort, unique, ..
@@ -474,7 +493,7 @@ impl<'a> AstEnv<'a> {
                     continue;
                 }
                 let z3_sort = self.translate_sort(sort)?;
-                let c = Dynamic::new_const(Symbol::String(name.clone()), &z3_sort);
+                let c = Dynamic::new_const(Symbol::String(smt_symbol_name(name)), &z3_sort);
                 self.consts.insert(name.clone(), c.clone());
                 if track_undo {
                     self.undo_consts.push(name.clone());
@@ -520,7 +539,11 @@ impl<'a> AstEnv<'a> {
                 }
                 let domain_refs: Vec<&Sort> = domain.iter().collect();
                 let ret_sort = self.translate_sort(ret)?;
-                let fd = FuncDecl::new(Symbol::String(name.clone()), &domain_refs, &ret_sort);
+                let fd = FuncDecl::new(
+                    Symbol::String(smt_symbol_name(name)),
+                    &domain_refs,
+                    &ret_sort,
+                );
                 self.funcs.insert(name.clone(), fd);
                 self.func_domains.insert(name.clone(), domain);
                 if track_undo {
@@ -554,12 +577,12 @@ impl<'a> AstEnv<'a> {
             HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
         for (vname, vsort) in &plan.dsa_vars {
             let sort = self.translate_sort(vsort)?;
-            let val = Dynamic::new_const(Symbol::String(vname.clone()), &sort);
+            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(vname)), &sort);
             locals.insert(vname.as_str(), val);
         }
         let bool_sort = Sort::bool();
         for (bname, _) in &plan.bool_defs {
-            let val = Dynamic::new_const(Symbol::String(bname.clone()), &bool_sort);
+            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(bname)), &bool_sort);
             locals.insert(bname.as_str(), val);
         }
         let empty_scope = HashMap::new();
@@ -576,12 +599,12 @@ impl<'a> AstEnv<'a> {
             HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
         for (vname, vsort) in &plan.dsa_vars {
             let sort = self.translate_sort(vsort)?;
-            let val = Dynamic::new_const(Symbol::String(vname.clone()), &sort);
+            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(vname)), &sort);
             locals.insert(vname.as_str(), val);
         }
         let bool_sort = Sort::bool();
         for (bname, _) in &plan.bool_defs {
-            let val = Dynamic::new_const(Symbol::String(bname.clone()), &bool_sort);
+            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(bname)), &bool_sort);
             locals.insert(bname.as_str(), val);
         }
         let empty_scope = HashMap::new();
@@ -626,7 +649,7 @@ impl<'a> AstEnv<'a> {
                 } else if let Some(found) = self.sorts.get(s) {
                     found.clone()
                 } else {
-                    Sort::uninterpreted(Symbol::String(s.clone()))
+                    Sort::uninterpreted(Symbol::String(smt_symbol_name(s)))
                 }
             }
         })
@@ -688,7 +711,7 @@ impl<'a> AstEnv<'a> {
                     .ok_or(AstBridgeFallback)?;
                 Ok(Dynamic::from_ast(&BV::from_int(&i, *w)))
             }
-            BoogieExpr::Var(name) => self.resolve_var(name, locals, scope),
+            BoogieExpr::Var(name) => self.resolve_var(name, locals, scope, depth),
             BoogieExpr::App(name, args) => self.translate_app(name, args, locals, scope, depth),
             BoogieExpr::Unary(op, inner) => {
                 let v = self.translate_expr(inner, locals, scope, depth)?;
@@ -785,6 +808,7 @@ impl<'a> AstEnv<'a> {
         name: &str,
         locals: &HashMap<&str, Dynamic>,
         scope: &HashMap<String, Dynamic>,
+        depth: usize,
     ) -> BridgeResult<Dynamic> {
         if let Some(v) = scope.get(name) {
             return Ok(v.clone());
@@ -794,6 +818,11 @@ impl<'a> AstEnv<'a> {
         }
         if let Some(c) = self.consts.get(name) {
             return Ok(c.clone());
+        }
+        if let Some(df) = self.define_funs.get(name)
+            && df.params.is_empty()
+        {
+            return self.translate_expr(df.body, &HashMap::new(), &HashMap::new(), depth + 1);
         }
         if let Some(fd) = self.funcs.get(name)
             && fd.arity() == 0
@@ -812,7 +841,7 @@ impl<'a> AstEnv<'a> {
         depth: usize,
     ) -> BridgeResult<Dynamic> {
         if args.is_empty()
-            && let Ok(v) = self.resolve_var(name, locals, scope)
+            && let Ok(v) = self.resolve_var(name, locals, scope, depth)
         {
             return Ok(v);
         }
@@ -887,7 +916,7 @@ impl<'a> AstEnv<'a> {
         let mut bounds: Vec<Dynamic> = Vec::with_capacity(vars.len());
         for (n, s) in vars {
             let z3_sort = self.translate_sort(s)?;
-            let bv = Dynamic::new_const(Symbol::String(n.clone()), &z3_sort);
+            let bv = Dynamic::new_const(Symbol::String(smt_symbol_name(n)), &z3_sort);
             inner_scope.insert(n.clone(), bv.clone());
             bounds.push(bv);
         }
@@ -1018,7 +1047,7 @@ fn translate_binary(op: BBinOp, l: &Dynamic, r: &Dynamic) -> BridgeResult<Dynami
             if l.get_sort() != r.get_sort() {
                 return Err(AstBridgeFallback);
             }
-            Dynamic::from_ast(&l.eq(r).not())
+            Dynamic::from_ast(&Dynamic::distinct(&[l, r]))
         }
         BBinOp::Implies => {
             let lb = l.as_bool().ok_or(AstBridgeFallback)?;
@@ -1201,5 +1230,157 @@ fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
         | BoogieExpr::RealLit(_)
         | BoogieExpr::BvLit(_, _)
         | BoogieExpr::Var(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inproc::with_dafny_z3_context;
+
+    #[test]
+    fn smt_symbol_name_matches_smt2_escaping() {
+        assert_eq!(smt_symbol_name("plain_var_1"), "plain_var_1");
+        assert_eq!(smt_symbol_name("$Heap__0"), "$$Heap__0");
+        assert_eq!(smt_symbol_name("$$LS"), "$$$$LS");
+        assert_eq!(smt_symbol_name(r"a|b\c$d"), "a$7cb$5cc$$d");
+    }
+
+    #[test]
+    fn neq_translates_to_distinct_node() {
+        with_dafny_z3_context(|| {
+            let decls = vec![
+                BoogieDecl::Const {
+                    name: "x".to_owned(),
+                    sort: BoogieSort::Int,
+                    unique: false,
+                    uses: Vec::new(),
+                },
+                BoogieDecl::Const {
+                    name: "y".to_owned(),
+                    sort: BoogieSort::Int,
+                    unique: false,
+                    uses: Vec::new(),
+                },
+            ];
+            let plan = VcPlan {
+                dsa_vars: Vec::new(),
+                bool_defs: Vec::new(),
+                goal_formula: BoogieExpr::bin(
+                    BBinOp::Neq,
+                    BoogieExpr::Var("x".to_owned()),
+                    BoogieExpr::Var("y".to_owned()),
+                ),
+                assertions: Vec::new(),
+                time_limit: None,
+                resource_limit: None,
+            };
+            let pruned = PrunedDecls {
+                decls: decls.iter().collect(),
+                indices: vec![0, 1],
+            };
+            let solver = Solver::new();
+            AstEnv::load_standalone_vc(&decls, &plan, &pruned, &solver).expect("load ast");
+            let dumped = solver.to_string();
+            assert!(
+                dumped.contains("distinct"),
+                "expected distinct in solver dump: {dumped}"
+            );
+            assert!(
+                !dumped.contains("(not (="),
+                "unexpected (not (= in solver dump: {dumped}"
+            );
+        });
+    }
+
+    #[test]
+    fn zero_arity_define_fun_resolves_via_var() {
+        with_dafny_z3_context(|| {
+            let decls = vec![BoogieDecl::Function {
+                name: "ZeroConst".to_owned(),
+                params: Vec::new(),
+                ret: BoogieSort::Int,
+                body: Some(BoogieExpr::int(42)),
+                uses: Vec::new(),
+            }];
+            let plan = VcPlan {
+                dsa_vars: Vec::new(),
+                bool_defs: Vec::new(),
+                goal_formula: BoogieExpr::bin(
+                    BBinOp::Neq,
+                    BoogieExpr::Var("ZeroConst".to_owned()),
+                    BoogieExpr::int(42),
+                ),
+                assertions: Vec::new(),
+                time_limit: None,
+                resource_limit: None,
+            };
+            let pruned = PrunedDecls {
+                decls: decls.iter().collect(),
+                indices: vec![0],
+            };
+            let solver = Solver::new();
+            AstEnv::load_standalone_vc(&decls, &plan, &pruned, &solver).expect("load ast");
+            assert_eq!(solver.check(), z3::SatResult::Unsat);
+        });
+    }
+
+    #[test]
+    fn unique_consts_emit_deterministic_sort_order() {
+        with_dafny_z3_context(|| {
+            let decls = vec![
+                BoogieDecl::Sort("ZSort".to_owned()),
+                BoogieDecl::Sort("ASort".to_owned()),
+                BoogieDecl::Const {
+                    name: "z1".to_owned(),
+                    sort: BoogieSort::Named("ZSort".to_owned()),
+                    unique: true,
+                    uses: Vec::new(),
+                },
+                BoogieDecl::Const {
+                    name: "z2".to_owned(),
+                    sort: BoogieSort::Named("ZSort".to_owned()),
+                    unique: true,
+                    uses: Vec::new(),
+                },
+                BoogieDecl::Const {
+                    name: "a1".to_owned(),
+                    sort: BoogieSort::Named("ASort".to_owned()),
+                    unique: true,
+                    uses: Vec::new(),
+                },
+                BoogieDecl::Const {
+                    name: "a2".to_owned(),
+                    sort: BoogieSort::Named("ASort".to_owned()),
+                    unique: true,
+                    uses: Vec::new(),
+                },
+            ];
+            let plan = VcPlan {
+                dsa_vars: Vec::new(),
+                bool_defs: Vec::new(),
+                goal_formula: BoogieExpr::BoolLit(true),
+                assertions: Vec::new(),
+                time_limit: None,
+                resource_limit: None,
+            };
+            let pruned = PrunedDecls {
+                decls: decls.iter().collect(),
+                indices: vec![0, 1, 2, 3, 4, 5],
+            };
+            let solver = Solver::new();
+            AstEnv::load_standalone_vc(&decls, &plan, &pruned, &solver).expect("load ast");
+            let dumped = solver.to_string();
+            let pos_a = dumped
+                .find("(distinct a1 a2)")
+                .expect("ASort distinct missing");
+            let pos_z = dumped
+                .find("(distinct z1 z2)")
+                .expect("ZSort distinct missing");
+            assert!(
+                pos_a < pos_z,
+                "expected ASort distinct before ZSort distinct:\n{dumped}"
+            );
+        });
     }
 }

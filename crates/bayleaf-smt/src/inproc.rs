@@ -689,7 +689,6 @@ impl InProcZ3Worker {
                 from_incomplete: false,
             };
         }
-
         let status = match session.solver.check() {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
@@ -904,7 +903,6 @@ impl InProcZ3Worker {
             return Err(AstBridgeFallback);
         }
         AstEnv::load_standalone_vc(all_decls, plan, pruned, &solver)?;
-
         let raw_status = match solver.check() {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
@@ -918,6 +916,9 @@ impl InProcZ3Worker {
         } else {
             (raw_status, false)
         };
+        if status == Z3Status::TimedOut {
+            return Err(AstBridgeFallback);
+        }
 
         let fast_unknown_multi =
             flag_names.len() > 1 && matches!(status, Z3Status::Unknown) && fast_elapsed_ms < 500;
@@ -1126,6 +1127,10 @@ impl InProcZ3Worker {
         } else {
             read_rlimit_count(&solver)
         };
+
+        if status == Z3Status::TimedOut {
+            return Err(AstBridgeFallback);
+        }
 
         Ok(Z3EvalOutput {
             status,
