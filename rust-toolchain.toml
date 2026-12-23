@@ -3,5 +3,5 @@
 channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
-# Release targets built in .github/workflows/release.yml.
+# Some of the release targets. .github/workflows/release.yml installs the one that it builds.
 targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
