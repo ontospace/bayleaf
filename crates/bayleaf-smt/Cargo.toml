@@ -11,6 +11,7 @@ readme.workspace = true
 description = "Bundled in-process Z3 orchestration (with optional external solver override), warm worker pool, LPT scheduling, and SHA-256 unsat cache."
 
 [dependencies]
+bayleaf-boogie.workspace = true
 bayleaf-core.workspace = true
 bayleaf-vc.workspace = true
 z3.workspace = true

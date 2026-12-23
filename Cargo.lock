@@ -81,6 +81,7 @@ dependencies = [
 name = "bayleaf-smt"
 version = "0.4.0"
 dependencies = [
+ "bayleaf-boogie",
  "bayleaf-core",
  "bayleaf-vc",
  "z3",

@@ -3,9 +3,13 @@ use std::collections::HashSet;
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use bayleaf_boogie::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
+use bayleaf_core::DafnyOptions;
+use bayleaf_vc::{PrunedDecls, VcPlan, plan_has_exists};
 use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
+use crate::ast_bridge::{AstBridgeFallback, AstEnv};
 use crate::z3::{Z3EvalOutput, Z3Status, format_counterexample};
 
 const GLOBAL_Z3_DEFAULTS: [(&str, &str); 12] = [
@@ -191,6 +195,35 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     }
 }
 
+const fn initial_ast_timeout_ms(fast_capped: bool, timeout_ms: u64) -> Option<u64> {
+    if fast_capped {
+        Some(2_000)
+    } else if timeout_ms > 0 {
+        Some(timeout_ms)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn build_ast_params(
+    timeout_ms: Option<u64>,
+    disable_nonlinear: bool,
+    random_seed: Option<u64>,
+) -> Params {
+    let mut params = Params::new();
+    params.set_u32("solver2_unknown", 0);
+    if disable_nonlinear {
+        params.set_bool("arith.nl", false);
+    }
+    if let Some(seed) = random_seed {
+        params.set_u32("random_seed", u32::try_from(seed).unwrap_or(u32::MAX));
+    }
+    if let Some(ms) = timeout_ms {
+        params.set_u32("timeout", u32::try_from(ms).unwrap_or(u32::MAX));
+    }
+    params
+}
+
 fn build_solver_params(solver: &Solver, options: &[(&str, &str)]) -> Params {
     let mut params = Params::new();
     params.set_u32("solver2_unknown", 0);
@@ -243,7 +276,7 @@ fn build_solver_params(solver: &Solver, options: &[(&str, &str)]) -> Params {
     params
 }
 
-fn read_rlimit_count(solver: &Solver) -> u64 {
+pub(crate) fn read_rlimit_count(solver: &Solver) -> u64 {
     let stats = solver.get_statistics();
     match stats.value("rlimit count") {
         Some(StatisticsValue::UInt(v)) => u64::from(v),
@@ -316,6 +349,100 @@ fn has_explicit_arith_solver(options: &[(&str, &str)]) -> bool {
     options
         .iter()
         .any(|(k, _)| matches!(*k, "smt.arith.solver" | "arith.solver"))
+}
+
+fn expr_uses_real(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::RealLit(_) => true,
+        BoogieExpr::App(name, args) => {
+            matches!(name.as_str(), "Real#FromInt" | "Real#Floor")
+                || args.iter().any(expr_uses_real)
+        }
+        BoogieExpr::Binary(op, l, r) => {
+            *op == BBinOp::RealDiv || expr_uses_real(l) || expr_uses_real(r)
+        }
+        BoogieExpr::Select(l, r) => expr_uses_real(l) || expr_uses_real(r),
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e) => expr_uses_real(e),
+        BoogieExpr::ConstArray(idx_s, val_s, e) => {
+            *idx_s == BoogieSort::Real || *val_s == BoogieSort::Real || expr_uses_real(e)
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            expr_uses_real(c) || expr_uses_real(t) || expr_uses_real(e)
+        }
+        BoogieExpr::Let(binds, body) => {
+            binds.iter().any(|(_, v)| expr_uses_real(v)) || expr_uses_real(body)
+        }
+        BoogieExpr::Quant {
+            vars,
+            triggers,
+            body,
+            ..
+        } => {
+            vars.iter().any(|(_, s)| *s == BoogieSort::Real)
+                || triggers.iter().flatten().any(expr_uses_real)
+                || expr_uses_real(body)
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::BvLit(_, _)
+        | BoogieExpr::Var(_) => false,
+    }
+}
+
+fn plan_uses_real(plan: &VcPlan, pruned: &PrunedDecls<'_>) -> bool {
+    plan.dsa_vars.iter().any(|(_, s)| *s == BoogieSort::Real)
+        || plan.bool_defs.iter().any(|(_, e)| expr_uses_real(e))
+        || expr_uses_real(&plan.goal_formula)
+        || pruned.decls.iter().any(|d| match d {
+            BoogieDecl::Const { sort, .. } => *sort == BoogieSort::Real,
+            BoogieDecl::Function {
+                params, ret, body, ..
+            } => {
+                *ret == BoogieSort::Real
+                    || params.iter().any(|(_, s)| *s == BoogieSort::Real)
+                    || body.as_ref().is_some_and(expr_uses_real)
+            }
+            BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
+                expr_uses_real(expr)
+            }
+            BoogieDecl::Sort(_) => false,
+        })
+}
+
+fn check_ast_with_arith_solver_6(
+    all_decls: &[BoogieDecl],
+    plan: &VcPlan,
+    pruned: &PrunedDecls<'_>,
+    opts: &DafnyOptions,
+    cap_ms: u64,
+    extra_flag: Option<&str>,
+) -> bool {
+    with_batch_z3_context(|| {
+        let solver = Solver::new();
+        let mut params = build_ast_params(
+            (cap_ms > 0).then_some(cap_ms),
+            opts.disable_nonlinear_arithmetic,
+            opts.random_seed,
+        );
+        params.set_u32("arith.solver", 6);
+        if solver.set_params(&params).is_err() {
+            return false;
+        }
+        let ok = extra_flag.map_or_else(
+            || AstEnv::load_standalone_vc(all_decls, plan, pruned, &solver).is_ok(),
+            |flag| {
+                AstEnv::load_vc_base(all_decls, plan, pruned, &solver).is_ok() && {
+                    solver.assert(Bool::new_const(flag));
+                    true
+                }
+            },
+        );
+        ok && matches!(solver.check(), SatResult::Unsat)
+    })
 }
 
 fn check_smt2_with_arith_solver_6(
@@ -562,7 +689,6 @@ impl InProcZ3Worker {
                 from_incomplete: false,
             };
         }
-
         let status = match session.solver.check() {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
@@ -736,6 +862,285 @@ impl InProcZ3Worker {
             from_incomplete: incomplete_single,
         }
     }
+
+    /// Evaluate a single verification condition directly via native Z3 AST construction.
+    ///
+    /// Mirrors [`Self::eval_vc`] semantics inside a fresh thread-local Z3 context.
+    ///
+    /// # Errors
+    /// Returns [`AstBridgeFallback`] if the VC uses an unsupported construct or triggers
+    /// the SMT-LIB2-only `Real` `arith.solver=6` fallback.
+    #[allow(clippy::too_many_lines)]
+    pub fn eval_vc_ast(
+        &mut self,
+        all_decls: &[BoogieDecl],
+        plan: &VcPlan,
+        pruned: &PrunedDecls<'_>,
+        flag_names: &[String],
+        opts: &DafnyOptions,
+    ) -> Result<Z3EvalOutput, AstBridgeFallback> {
+        let timeout_ms = plan
+            .time_limit
+            .or(opts.verification_time_limit)
+            .map_or(0, |secs| secs.saturating_mul(1000));
+        let has_exists = plan_has_exists(plan);
+        let vc_start = Instant::now();
+        let rem_budget_ms = |limit: u64| -> Option<u64> {
+            if limit == 0 {
+                return None;
+            }
+            let elapsed = u64::try_from(vc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Some(limit.saturating_sub(elapsed))
+        };
+        let mut solver = Solver::new();
+        let fast_capped = timeout_ms == 0 || timeout_ms >= 10_000;
+        let params = build_ast_params(
+            initial_ast_timeout_ms(fast_capped, timeout_ms),
+            opts.disable_nonlinear_arithmetic,
+            opts.random_seed,
+        );
+        if solver.set_params(&params).is_err() {
+            return Err(AstBridgeFallback);
+        }
+        AstEnv::load_standalone_vc(all_decls, plan, pruned, &solver)?;
+        let raw_status = match solver.check() {
+            SatResult::Unsat => Z3Status::Unsat,
+            SatResult::Sat => Z3Status::Sat,
+            SatResult::Unknown => Z3Status::Unknown,
+        };
+        let fast_elapsed_ms = u64::try_from(vc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut error_detail = None;
+        let mut used_split = false;
+        let (mut status, mut incomplete_single) = if raw_status == Z3Status::Unknown {
+            map_unknown_reason(&solver, flag_names.len(), 0)
+        } else {
+            (raw_status, false)
+        };
+        if status == Z3Status::TimedOut {
+            return Err(AstBridgeFallback);
+        }
+
+        let fast_unknown_multi =
+            flag_names.len() > 1 && matches!(status, Z3Status::Unknown) && fast_elapsed_ms < 500;
+        let large_multi_timeout = flag_names.len() > 8
+            && matches!(status, Z3Status::TimedOut | Z3Status::Unknown)
+            && !fast_unknown_multi;
+
+        let retry_ast = |incremental: bool, cap_ms: Option<u64>, s: &mut Solver| {
+            *s = Solver::new();
+            let p = build_ast_params(cap_ms, opts.disable_nonlinear_arithmetic, opts.random_seed);
+            if s.set_params(&p).is_err() {
+                return None;
+            }
+            if incremental {
+                s.push();
+            }
+            if AstEnv::load_standalone_vc(all_decls, plan, pruned, s).is_err() {
+                return None;
+            }
+            Some(match s.check() {
+                SatResult::Unsat => (Z3Status::Unsat, false),
+                SatResult::Sat => (Z3Status::Sat, false),
+                SatResult::Unknown => map_unknown_reason(s, flag_names.len(), 0),
+            })
+        };
+
+        if fast_capped && !large_multi_timeout {
+            if (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
+                && !has_exists
+                && rem_budget_ms(timeout_ms).is_none_or(|r| r >= 200)
+                && let Some((inc_status, inc_single)) = retry_ast(
+                    true,
+                    Some(rem_budget_ms(timeout_ms).map_or(2_000, |r| r.min(2_000))),
+                    &mut solver,
+                )
+            {
+                status = inc_status;
+                incomplete_single = inc_single;
+            }
+            if !fast_unknown_multi
+                && (matches!(status, Z3Status::Unknown | Z3Status::TimedOut) || incomplete_single)
+                && (timeout_ms > 0 || flag_names.len() <= 1)
+            {
+                let split_reserve = if flag_names.len() > 1 && timeout_ms > 0 {
+                    (timeout_ms / 4).clamp(1_500, 4_000).min(timeout_ms / 2)
+                } else {
+                    0
+                };
+                let ni_cap = if incomplete_single && fast_elapsed_ms < 500 {
+                    Some(rem_budget_ms(timeout_ms).map_or(1_500, |r| r.min(1_500)))
+                } else if flag_names.len() > 1 {
+                    Some(
+                        rem_budget_ms(timeout_ms)
+                            .map_or(2_000, |r| r.saturating_sub(split_reserve).min(2_000)),
+                    )
+                } else {
+                    rem_budget_ms(timeout_ms).map(|r| r.saturating_sub(split_reserve))
+                };
+                let skip_duplicate_ni = status != Z3Status::TimedOut && fast_elapsed_ms < 1_800;
+                if !skip_duplicate_ni
+                    && ni_cap.is_none_or(|c| c >= 200)
+                    && let Some((ni_status, ni_single)) = retry_ast(false, ni_cap, &mut solver)
+                {
+                    status = ni_status;
+                    incomplete_single = ni_single;
+                }
+                let inc_cap = rem_budget_ms(timeout_ms).map(|r| r.saturating_sub(split_reserve));
+                if (status == Z3Status::Unknown || incomplete_single)
+                    && !(incomplete_single && fast_elapsed_ms < 500)
+                    && inc_cap.is_none_or(|c| c >= 200)
+                    && let Some((inc_status, inc_single)) = retry_ast(true, inc_cap, &mut solver)
+                {
+                    status = inc_status;
+                    incomplete_single = inc_single;
+                }
+            }
+        } else if !fast_capped
+            && (status == Z3Status::Unknown || incomplete_single)
+            && rem_budget_ms(timeout_ms).is_none_or(|r| r >= 200)
+            && let Some((inc_status, inc_single)) =
+                retry_ast(true, rem_budget_ms(timeout_ms), &mut solver)
+        {
+            status = inc_status;
+            incomplete_single = inc_single;
+        }
+
+        if (status == Z3Status::Unknown || incomplete_single)
+            && plan_uses_real(plan, pruned)
+            && rem_budget_ms(timeout_ms).is_none_or(|r| r >= 200)
+        {
+            let cap = rem_budget_ms(timeout_ms).map_or(2_000, |r| r.min(2_000));
+            if check_ast_with_arith_solver_6(all_decls, plan, pruned, opts, cap, None) {
+                status = Z3Status::Unsat;
+                incomplete_single = false;
+            }
+        }
+
+        let mut failing_flags = Vec::new();
+        let mut split_rlimit = 0_u64;
+        let mut split_first_ce: Option<String> = None;
+        if status == Z3Status::Sat && !flag_names.is_empty() {
+            failing_flags =
+                if incomplete_single || (flag_names.len() == 1 && !opts.extract_counterexample) {
+                    vec![0]
+                } else {
+                    eval_model_failing_flags(&solver, flag_names)
+                };
+        } else if matches!(
+            status,
+            Z3Status::Unknown | Z3Status::TimedOut | Z3Status::OutOfResource
+        ) && flag_names.len() > 1
+            && rem_budget_ms(timeout_ms).is_none_or(|r| r >= 200)
+        {
+            used_split = true;
+            let split_cap_ms = rem_budget_ms(timeout_ms).unwrap_or(timeout_ms);
+            let mut session = VcSolver { solver };
+            let split_out = session.eval_split_flags_ast(
+                all_decls,
+                plan,
+                pruned,
+                opts,
+                split_cap_ms,
+                flag_names,
+                opts.extract_counterexample,
+            )?;
+            solver = session.solver;
+            split_rlimit = split_out.rlimit;
+            split_first_ce = split_out.first_ce;
+            match split_out.result {
+                Ok(found) if found.is_empty() => status = Z3Status::Unsat,
+                Ok(found) => {
+                    status = Z3Status::Sat;
+                    failing_flags = found;
+                }
+                Err((sub_status, partial_found)) => {
+                    if partial_found.is_empty() {
+                        status = sub_status;
+                    } else {
+                        status = Z3Status::Sat;
+                        failing_flags = partial_found;
+                        error_detail =
+                            Some("some assertions remained inconclusive during split".to_owned());
+                    }
+                }
+            }
+        }
+
+        let counterexample = if status == Z3Status::Sat && opts.extract_counterexample {
+            split_first_ce.or_else(|| {
+                if incomplete_single {
+                    if let Some(ce) = extract_model_counterexample(&solver) {
+                        return Some(ce);
+                    }
+                    let fresh = Solver::new();
+                    let ce_cap = Some(if timeout_ms > 0 {
+                        timeout_ms.min(2_000)
+                    } else {
+                        2_000
+                    });
+                    let p = build_ast_params(
+                        ce_cap,
+                        opts.disable_nonlinear_arithmetic,
+                        opts.random_seed,
+                    );
+                    if fresh.set_params(&p).is_ok()
+                        && AstEnv::load_standalone_vc(all_decls, plan, pruned, &fresh).is_ok()
+                    {
+                        fresh.push();
+                        let _ = fresh.check();
+                        return extract_model_counterexample(&fresh);
+                    }
+                    return None;
+                }
+                if used_split
+                    && let Some(&fidx) = failing_flags.first()
+                    && let Some(flag_name) = flag_names.get(fidx)
+                {
+                    let fresh = Solver::new();
+                    let ce_cap = Some(if timeout_ms > 0 {
+                        timeout_ms.min(2_000)
+                    } else {
+                        2_000
+                    });
+                    let p = build_ast_params(
+                        ce_cap,
+                        opts.disable_nonlinear_arithmetic,
+                        opts.random_seed,
+                    );
+                    if fresh.set_params(&p).is_ok()
+                        && AstEnv::load_vc_base(all_decls, plan, pruned, &fresh).is_ok()
+                    {
+                        fresh.push();
+                        fresh.assert(Bool::new_const(flag_name.as_str()));
+                        let _ = fresh.check();
+                        return extract_model_counterexample(&fresh);
+                    }
+                }
+                extract_model_counterexample(&solver)
+            })
+        } else {
+            None
+        };
+
+        let resource_count = if used_split {
+            split_rlimit
+        } else {
+            read_rlimit_count(&solver)
+        };
+
+        if status == Z3Status::TimedOut {
+            return Err(AstBridgeFallback);
+        }
+
+        Ok(Z3EvalOutput {
+            status,
+            failing_flags,
+            resource_count,
+            error_detail,
+            counterexample,
+            from_incomplete: incomplete_single,
+        })
+    }
 }
 
 impl VcSolver {
@@ -819,6 +1224,294 @@ impl VcSolver {
             SatResult::Sat => (Z3Status::Sat, false),
             SatResult::Unknown => map_unknown_reason(&self.solver, flag_count, parsed.rlimit),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_split_flags_ast(
+        &mut self,
+        all_decls: &[BoogieDecl],
+        plan: &VcPlan,
+        pruned: &PrunedDecls<'_>,
+        opts: &DafnyOptions,
+        timeout_ms: u64,
+        flag_names: &[String],
+        extract_ce: bool,
+    ) -> Result<SplitEvalOutcome, AstBridgeFallback> {
+        let mut rlimit = read_rlimit_count(&self.solver);
+        let load_ast_base = |s: &mut Solver| -> bool {
+            *s = Solver::new();
+            let p = build_ast_params(None, opts.disable_nonlinear_arithmetic, opts.random_seed);
+            if s.set_params(&p).is_err() {
+                return false;
+            }
+            s.push();
+            AstEnv::load_vc_base(all_decls, plan, pruned, s).is_ok()
+        };
+        let mut base_loaded = load_ast_base(&mut self.solver);
+        if !base_loaded {
+            return Err(AstBridgeFallback);
+        }
+        let per_vc_ms = if timeout_ms > 0 { timeout_ms } else { 5000 };
+        let split_budget_ms = if flag_names.len() > 64 {
+            per_vc_ms.saturating_mul(3).min(30_000)
+        } else {
+            per_vc_ms.saturating_mul(2).min(30_000)
+        };
+        let budget = SplitBudget {
+            start: Instant::now(),
+            limit: Duration::from_millis(split_budget_ms),
+            per_vc_ms,
+        };
+        let mut failing = Vec::new();
+        let mut first_err: Option<Z3Status> = None;
+        let mut first_ce: Option<String> = None;
+        let chunk_size = if flag_names.len() > 64 {
+            16
+        } else if flag_names.len() > 16 {
+            8
+        } else {
+            4
+        };
+        let mut start = 0_usize;
+        while start < flag_names.len() {
+            if budget.start.elapsed() >= budget.limit {
+                if first_err.is_none() {
+                    first_err = Some(Z3Status::TimedOut);
+                }
+                break;
+            }
+            let end = (start + chunk_size).min(flag_names.len());
+            let mut sub = self.eval_flag_range_ast(
+                all_decls,
+                plan,
+                pruned,
+                opts,
+                flag_names,
+                start,
+                end,
+                &mut base_loaded,
+                budget,
+                extract_ce && first_ce.is_none(),
+            );
+            failing.append(&mut sub.failing);
+            if first_ce.is_none() {
+                first_ce = sub.first_ce;
+            }
+            if let Some(err) = sub.err {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                if matches!(err, Z3Status::TimedOut | Z3Status::OutOfResource) {
+                    break;
+                }
+            }
+            start = end;
+        }
+        rlimit = rlimit.saturating_add(read_rlimit_count(&self.solver));
+        let result = match first_err {
+            Some(err_status) => Err((err_status, failing)),
+            None => Ok(failing),
+        };
+        Ok(SplitEvalOutcome {
+            result,
+            rlimit,
+            first_ce,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn eval_flag_range_ast(
+        &mut self,
+        all_decls: &[BoogieDecl],
+        plan: &VcPlan,
+        pruned: &PrunedDecls<'_>,
+        opts: &DafnyOptions,
+        flag_names: &[String],
+        start: usize,
+        end: usize,
+        base_loaded: &mut bool,
+        budget: SplitBudget,
+        capture_ce: bool,
+    ) -> RangeEvalOutcome {
+        if budget.start.elapsed() >= budget.limit {
+            return RangeEvalOutcome::err(Z3Status::TimedOut);
+        }
+        if !*base_loaded {
+            self.solver = Solver::new();
+            let p = build_ast_params(None, opts.disable_nonlinear_arithmetic, opts.random_seed);
+            if self.solver.set_params(&p).is_err() {
+                return RangeEvalOutcome::err(Z3Status::Unknown);
+            }
+            self.solver.push();
+            *base_loaded = AstEnv::load_vc_base(all_decls, plan, pruned, &self.solver).is_ok();
+            if !*base_loaded {
+                return RangeEvalOutcome::err(Z3Status::Unknown);
+            }
+        }
+        let slice = flag_names.get(start..end).unwrap_or(&[]);
+        if slice.is_empty() {
+            return RangeEvalOutcome::ok(Vec::new(), None);
+        }
+        let rem_ms = budget.rem_ms();
+        let large_vc = flag_names.len() > 64;
+        let q_ms = if slice.len() > 1 {
+            rem_ms.min(if large_vc { 350 } else { 1000 })
+        } else {
+            rem_ms.min(if large_vc { 400 } else { 1500 })
+        };
+        let params = build_ast_params(
+            Some(q_ms),
+            opts.disable_nonlinear_arithmetic,
+            opts.random_seed,
+        );
+        let _ = self.solver.set_params(&params);
+        self.solver.push();
+        self.solver.assert(make_flag_or_expr(slice));
+        let sub_status = match self.solver.check() {
+            SatResult::Unsat => Z3Status::Unsat,
+            SatResult::Sat => Z3Status::Sat,
+            SatResult::Unknown => {
+                let eff_len = if plan_uses_real(plan, pruned) {
+                    slice.len().max(2)
+                } else {
+                    slice.len()
+                };
+                map_unknown_reason(&self.solver, eff_len, 0).0
+            }
+        };
+        let model_ce = if capture_ce && sub_status == Z3Status::Sat && slice.len() == 1 {
+            extract_model_counterexample(&self.solver)
+        } else {
+            None
+        };
+        if self.solver.pop(1).is_err() {
+            *base_loaded = false;
+        }
+
+        match sub_status {
+            Z3Status::Unsat => RangeEvalOutcome::ok(Vec::new(), None),
+            Z3Status::Sat if slice.len() == 1 => RangeEvalOutcome::ok(vec![start], model_ce),
+            _ if slice.len() > 1 => {
+                if large_vc && !matches!(sub_status, Z3Status::Sat) {
+                    *base_loaded = false;
+                }
+                let mid = start + slice.len() / 2;
+                let mut found = Vec::new();
+                let mut first_err: Option<Z3Status> = None;
+                let mut first_ce: Option<String> = None;
+                for (lo, hi) in [(start, mid), (mid, end)] {
+                    if budget.start.elapsed() >= budget.limit {
+                        if first_err.is_none() {
+                            first_err = Some(Z3Status::TimedOut);
+                        }
+                        break;
+                    }
+                    let mut sub = self.eval_flag_range_ast(
+                        all_decls,
+                        plan,
+                        pruned,
+                        opts,
+                        flag_names,
+                        lo,
+                        hi,
+                        base_loaded,
+                        budget,
+                        capture_ce && first_ce.is_none(),
+                    );
+                    found.append(&mut sub.failing);
+                    if first_ce.is_none() {
+                        first_ce = sub.first_ce;
+                    }
+                    if let Some(err) = sub.err {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        if matches!(err, Z3Status::TimedOut | Z3Status::OutOfResource) {
+                            break;
+                        }
+                    }
+                }
+                RangeEvalOutcome {
+                    failing: found,
+                    err: first_err,
+                    first_ce,
+                }
+            }
+            other => {
+                *base_loaded = false;
+                if budget.start.elapsed() >= budget.limit {
+                    return RangeEvalOutcome::err(Z3Status::TimedOut);
+                }
+                let fresh_ms = budget.rem_ms();
+                if other == Z3Status::TimedOut
+                    && slice.len() == 1
+                    && plan_uses_real(plan, pruned)
+                    && check_ast_with_arith_solver_6(
+                        all_decls,
+                        plan,
+                        pruned,
+                        opts,
+                        fresh_ms.min(2_000),
+                        Some(slice[0].as_str()),
+                    )
+                {
+                    return RangeEvalOutcome::ok(Vec::new(), None);
+                }
+                self.solver = Solver::new();
+                let params = build_ast_params(
+                    Some(fresh_ms),
+                    opts.disable_nonlinear_arithmetic,
+                    opts.random_seed,
+                );
+                if self.solver.set_params(&params).is_err()
+                    || AstEnv::load_vc_base(all_decls, plan, pruned, &self.solver).is_err()
+                {
+                    return RangeEvalOutcome::err(other);
+                }
+                self.solver.assert(make_flag_or_expr(slice));
+                match self.solver.check() {
+                    SatResult::Unsat => RangeEvalOutcome::ok(Vec::new(), None),
+                    SatResult::Sat => {
+                        let ce = if capture_ce {
+                            extract_model_counterexample(&self.solver)
+                        } else {
+                            None
+                        };
+                        RangeEvalOutcome::ok(vec![start], ce)
+                    }
+                    SatResult::Unknown => {
+                        let reason = self.solver.get_reason_unknown().unwrap_or_default();
+                        if reason.contains("incomplete") {
+                            if slice.len() == 1
+                                && plan_uses_real(plan, pruned)
+                                && check_ast_with_arith_solver_6(
+                                    all_decls,
+                                    plan,
+                                    pruned,
+                                    opts,
+                                    fresh_ms.min(2_000),
+                                    Some(slice[0].as_str()),
+                                )
+                            {
+                                return RangeEvalOutcome::ok(Vec::new(), None);
+                            }
+                            let ce = if capture_ce {
+                                extract_model_counterexample(&self.solver)
+                            } else {
+                                None
+                            };
+                            RangeEvalOutcome::ok(vec![start], ce)
+                        } else if reason.contains("timeout") || reason.contains("canceled") {
+                            RangeEvalOutcome::err(Z3Status::TimedOut)
+                        } else if reason.contains("rlimit") || reason.contains("resource") {
+                            RangeEvalOutcome::err(Z3Status::OutOfResource)
+                        } else {
+                            RangeEvalOutcome::err(Z3Status::Unknown)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn eval_split_flags(
@@ -1150,6 +1843,14 @@ mod tests {
             assert!(rendered.contains("solver2_unknown 0"), "params={rendered}");
             assert!(rendered.contains("timeout 2000"), "params={rendered}");
         });
+    }
+
+    #[test]
+    fn initial_ast_timeout_preserves_short_time_limit() {
+        assert_eq!(initial_ast_timeout_ms(true, 0), Some(2_000));
+        assert_eq!(initial_ast_timeout_ms(true, 30_000), Some(2_000));
+        assert_eq!(initial_ast_timeout_ms(false, 5_000), Some(5_000));
+        assert_eq!(initial_ast_timeout_ms(false, 0), None);
     }
 
     #[test]

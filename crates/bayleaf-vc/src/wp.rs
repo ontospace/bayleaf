@@ -14,6 +14,45 @@ pub struct VcPlan {
     pub time_limit: Option<u64>,
 }
 
+/// Returns `true` when `plan`'s goal or any boolean definition contains an existential quantifier.
+#[must_use]
+pub fn plan_has_exists(plan: &VcPlan) -> bool {
+    expr_contains_exists(&plan.goal_formula)
+        || plan.bool_defs.iter().any(|(_, e)| expr_contains_exists(e))
+}
+
+fn expr_contains_exists(e: &BoogieExpr) -> bool {
+    match e {
+        BoogieExpr::Quant {
+            is_forall: false, ..
+        } => true,
+        BoogieExpr::Quant { triggers, body, .. } => {
+            expr_contains_exists(body) || triggers.iter().flatten().any(expr_contains_exists)
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(..)
+        | BoogieExpr::Var(_) => false,
+        BoogieExpr::BvZeroExtend(_, inner)
+        | BoogieExpr::BvExtract(_, _, inner)
+        | BoogieExpr::BvToInt(inner)
+        | BoogieExpr::IntToBv(_, inner)
+        | BoogieExpr::Unary(_, inner)
+        | BoogieExpr::ConstArray(_, _, inner) => expr_contains_exists(inner),
+        BoogieExpr::Binary(_, lhs, rhs) | BoogieExpr::Select(lhs, rhs) => {
+            expr_contains_exists(lhs) || expr_contains_exists(rhs)
+        }
+        BoogieExpr::Ite(a, b, c) | BoogieExpr::Store(a, b, c) => {
+            expr_contains_exists(a) || expr_contains_exists(b) || expr_contains_exists(c)
+        }
+        BoogieExpr::App(_, args) => args.iter().any(expr_contains_exists),
+        BoogieExpr::Let(bindings, body) => {
+            bindings.iter().any(|(_, v)| expr_contains_exists(v)) || expr_contains_exists(body)
+        }
+    }
+}
+
 fn expr_contains_quant(e: &BoogieExpr) -> bool {
     match e {
         BoogieExpr::Quant { .. } => true,
@@ -168,13 +207,13 @@ fn build_sliced_plan(
         .map(|(i, (name, _))| (name.as_str(), i))
         .collect();
     let mut needed_defs = vec![false; all_bool_defs.len()];
-    let mut referenced_vars: HashSet<String> = HashSet::new();
+    let mut referenced_vars: HashSet<&str> = HashSet::new();
     let mut worklist: VecDeque<usize> = VecDeque::new();
-    let mut bound: Vec<String> = Vec::new();
+    let mut bound: Vec<&str> = Vec::new();
 
     collect_expr_vars(&goal_formula, &mut bound, &mut referenced_vars);
-    for var in &referenced_vars {
-        if let Some(&idx) = def_idx.get(var.as_str())
+    for &var in &referenced_vars {
+        if let Some(&idx) = def_idx.get(var)
             && !needed_defs[idx]
         {
             needed_defs[idx] = true;
@@ -186,7 +225,7 @@ fn build_sliced_plan(
         let mut newly_seen = HashSet::new();
         collect_expr_vars(&all_bool_defs[idx].1, &mut bound, &mut newly_seen);
         for var in newly_seen {
-            if let Some(&next_idx) = def_idx.get(var.as_str())
+            if let Some(&next_idx) = def_idx.get(var)
                 && !needed_defs[next_idx]
             {
                 needed_defs[next_idx] = true;
@@ -204,7 +243,7 @@ fn build_sliced_plan(
         .collect();
     let dsa_vars: Vec<(String, BoogieSort)> = all_dsa_vars
         .iter()
-        .filter(|(name, _)| referenced_vars.contains(name))
+        .filter(|(name, _)| referenced_vars.contains(name.as_str()))
         .cloned()
         .collect();
 
@@ -218,11 +257,15 @@ fn build_sliced_plan(
     }
 }
 
-fn collect_expr_vars(expr: &BoogieExpr, bound: &mut Vec<String>, out: &mut HashSet<String>) {
+fn collect_expr_vars<'a>(
+    expr: &'a BoogieExpr,
+    bound: &mut Vec<&'a str>,
+    out: &mut HashSet<&'a str>,
+) {
     match expr {
         BoogieExpr::Var(name) => {
-            if !bound.iter().any(|b| b == name) {
-                out.insert(name.clone());
+            if !bound.contains(&name.as_str()) {
+                out.insert(name.as_str());
             }
         }
         BoogieExpr::App(_, args) => {
@@ -251,7 +294,7 @@ fn collect_expr_vars(expr: &BoogieExpr, bound: &mut Vec<String>, out: &mut HashS
             }
             let prev = bound.len();
             for (n, _) in binds {
-                bound.push(n.clone());
+                bound.push(n.as_str());
             }
             collect_expr_vars(body, bound, out);
             bound.truncate(prev);
@@ -264,7 +307,7 @@ fn collect_expr_vars(expr: &BoogieExpr, bound: &mut Vec<String>, out: &mut HashS
         } => {
             let prev = bound.len();
             for (n, _) in vars {
-                bound.push(n.clone());
+                bound.push(n.as_str());
             }
             for tg in triggers {
                 for t in tg {
