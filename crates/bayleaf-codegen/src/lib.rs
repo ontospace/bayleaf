@@ -83,8 +83,7 @@ pub struct GeneratedCode {
 /// Compile a resolved Dafny program to the requested target language.
 ///
 /// # Errors
-/// Returns a descriptive error string if code generation cannot produce a valid entry point or
-/// encounters an unsupported construct.
+/// Returns a descriptive error string if code generation encounters an unsupported construct.
 pub fn compile_program(
     program: &ResolvedProgram,
     opts: &CodegenOptions,
