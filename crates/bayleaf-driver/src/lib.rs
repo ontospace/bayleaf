@@ -509,35 +509,73 @@ fn verify_rewritten_program_profiled_captured(
     let mut ast_vc_fb = 0_usize;
     let mut vc_cache_hits = 0_usize;
     let mut vc_cache_misses = 0_usize;
+    let mut prover_unsat = 0_usize;
+    let mut prover_us = 0_u128;
     let fallback_count: usize;
     let mut batch_solve_us = 0_u128;
     let mut fallback_solve_us = 0_u128;
     let mut report = if prepared.batches.is_empty() {
         let t_fb = Instant::now();
         let r = if use_ast_prep && !prepared.vcs.is_empty() {
-            let all_idxs: Vec<usize> = (0..prepared.vcs.len()).collect();
-            let ast_out = solve_vcs_detailed_ast(&prepared, &all_idxs, opts);
-            ast_vc_ok = ast_out.ast_ok;
-            ast_vc_fb = ast_out.ast_fallback;
-            vc_cache_hits = ast_out.cache_hits;
-            vc_cache_misses = ast_out.cache_misses;
-            let mut results: Vec<Option<VcSolveResult>> = ast_out.results;
-            let mut smt_idxs: Vec<usize> = Vec::new();
-            for (idx, opt) in results.iter().enumerate() {
-                if opt.is_none() {
-                    prepared.materialize_vc_smt2(idx, opts);
-                    smt_idxs.push(idx);
+            let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
+            let mut prover_entries: Vec<(usize, u64)> = Vec::new();
+            let mut remaining_idxs: Vec<usize> = Vec::new();
+            for (vc_idx, slot) in results.iter_mut().enumerate() {
+                let proved = if let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) {
+                    let t_p = Instant::now();
+                    let ok = bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
+                        .is_some();
+                    if prof_hdr.is_some() {
+                        prover_us += t_p.elapsed().as_micros();
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if proved {
+                    prover_unsat += 1;
+                    prover_entries.push((vc_idx, 0));
+                    *slot = Some(VcSolveResult {
+                        vc_index: vc_idx,
+                        status: Z3Status::Unsat,
+                        failing_assertions: Vec::new(),
+                        duration_micros: 0,
+                        resource_count: 0,
+                        error_detail: None,
+                        counterexample: None,
+                    });
+                } else {
+                    remaining_idxs.push(vc_idx);
                 }
             }
-            if !smt_idxs.is_empty() {
-                let fallback_vcs: Vec<VerificationCondition> = smt_idxs
-                    .iter()
-                    .map(|&idx| prepared.vcs[idx].clone())
-                    .collect();
-                let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
-                for (orig_idx, mut res) in smt_idxs.into_iter().zip(fb_report.results) {
-                    res.vc_index = orig_idx;
-                    results[orig_idx] = Some(res);
+            if !prover_entries.is_empty() {
+                store_structural_vc_unsat(&prepared, &prover_entries, opts);
+            }
+            if !remaining_idxs.is_empty() {
+                let ast_out = solve_vcs_detailed_ast(&prepared, &remaining_idxs, opts);
+                ast_vc_ok = ast_out.ast_ok;
+                ast_vc_fb = ast_out.ast_fallback;
+                vc_cache_hits = ast_out.cache_hits;
+                vc_cache_misses = ast_out.cache_misses;
+                let mut smt_idxs: Vec<usize> = Vec::new();
+                for (orig_idx, opt) in remaining_idxs.into_iter().zip(ast_out.results) {
+                    if let Some(res) = opt {
+                        results[orig_idx] = Some(res);
+                    } else {
+                        prepared.materialize_vc_smt2(orig_idx, opts);
+                        smt_idxs.push(orig_idx);
+                    }
+                }
+                if !smt_idxs.is_empty() {
+                    let fallback_vcs: Vec<VerificationCondition> = smt_idxs
+                        .iter()
+                        .map(|&idx| prepared.vcs[idx].clone())
+                        .collect();
+                    let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
+                    for (orig_idx, mut res) in smt_idxs.into_iter().zip(fb_report.results) {
+                        res.vc_index = orig_idx;
+                        results[orig_idx] = Some(res);
+                    }
                 }
             }
             finalize_solve_report(results)
@@ -548,7 +586,7 @@ fn verify_rewritten_program_profiled_captured(
         fallback_count = num_vcs;
         r
     } else {
-        // Check Tier 3 structural VC cache before batching so cached VCs never enter Z3.
+        // Check Tier 3 structural VC cache before prover/batching so cached VCs skip everything.
         let all_idxs: Vec<usize> = (0..prepared.vcs.len()).collect();
         let cached_hits = if use_ast_prep {
             lookup_structural_vc_cache(&prepared, &all_idxs, opts)
@@ -557,12 +595,37 @@ fn verify_rewritten_program_profiled_captured(
         };
         let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
         let mut is_cached = vec![false; prepared.vcs.len()];
+        let mut prover_entries: Vec<(usize, u64)> = Vec::new();
         for (vc_idx, hit) in cached_hits.into_iter().enumerate() {
             if let Some(res) = hit {
                 is_cached[vc_idx] = true;
                 vc_cache_hits += 1;
                 results[vc_idx] = Some(res);
+            } else if use_ast_prep && let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) {
+                let t_p = Instant::now();
+                let proved = bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
+                    .is_some();
+                if prof_hdr.is_some() {
+                    prover_us += t_p.elapsed().as_micros();
+                }
+                if proved {
+                    is_cached[vc_idx] = true;
+                    prover_unsat += 1;
+                    prover_entries.push((vc_idx, 0));
+                    results[vc_idx] = Some(VcSolveResult {
+                        vc_index: vc_idx,
+                        status: Z3Status::Unsat,
+                        failing_assertions: Vec::new(),
+                        duration_micros: 0,
+                        resource_count: 0,
+                        error_detail: None,
+                        counterexample: None,
+                    });
+                }
             }
+        }
+        if !prover_entries.is_empty() {
+            store_structural_vc_unsat(&prepared, &prover_entries, opts);
         }
 
         // Partition out solo batches and batches containing cached hits.
@@ -689,7 +752,7 @@ fn verify_rewritten_program_profiled_captured(
             "solve"
         };
         eprintln!(
-            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"{cache_tier}\",\"load_parse_us\":{load_parse_us},\"resolve_us\":{resolve_us},\"rewrite_us\":{rewrite_us},\"boogie_us\":{boogie_us},\"vc_prepare_us\":{vc_prepare_us},\"batch_solve_us\":{batch_solve_us},\"fallback_solve_us\":{fallback_solve_us},\"total_us\":{total_us},\"procs\":{},\"vcs\":{num_vcs},\"batches\":{num_batches},\"batch_unsat\":{batch_unsat_count},\"fallback_vcs\":{fallback_count},\"shared_bytes\":{shared_bytes},\"shared_decls\":{shared_decls_count},\"ast_batch_ok\":{ast_batch_ok},\"ast_batch_fb\":{ast_batch_fb},\"ast_vc_ok\":{ast_vc_ok},\"ast_vc_fb\":{ast_vc_fb},\"inc_hits\":{inc_hits},\"inc_misses\":{inc_misses},\"vc_cache_hits\":{vc_cache_hits},\"vc_cache_misses\":{vc_cache_misses}}}",
+            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"{cache_tier}\",\"load_parse_us\":{load_parse_us},\"resolve_us\":{resolve_us},\"rewrite_us\":{rewrite_us},\"boogie_us\":{boogie_us},\"vc_prepare_us\":{vc_prepare_us},\"batch_solve_us\":{batch_solve_us},\"fallback_solve_us\":{fallback_solve_us},\"total_us\":{total_us},\"procs\":{},\"vcs\":{num_vcs},\"batches\":{num_batches},\"batch_unsat\":{batch_unsat_count},\"fallback_vcs\":{fallback_count},\"shared_bytes\":{shared_bytes},\"shared_decls\":{shared_decls_count},\"ast_batch_ok\":{ast_batch_ok},\"ast_batch_fb\":{ast_batch_fb},\"ast_vc_ok\":{ast_vc_ok},\"ast_vc_fb\":{ast_vc_fb},\"inc_hits\":{inc_hits},\"inc_misses\":{inc_misses},\"vc_cache_hits\":{vc_cache_hits},\"vc_cache_misses\":{vc_cache_misses},\"prover_unsat\":{prover_unsat},\"prover_us\":{prover_us}}}",
             boogie.procs.len()
         );
     }

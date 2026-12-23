@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bayleaf-boogie.workspace = true
 bayleaf-core.workspace = true
+bayleaf-prover.workspace = true
 bayleaf-resolve.workspace = true
 bayleaf-rewrite.workspace = true
 bayleaf-syntax.workspace = true
