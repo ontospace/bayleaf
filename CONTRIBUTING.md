@@ -19,14 +19,14 @@ All commands are defined in the [Justfile](Justfile):
 | `just lint` | Run clippy with workspace-strict lints. |
 | `just check` | Type-check the workspace. |
 | `just test` | Run workspace unit and integration tests. |
-| `just deny` | Check dependency license, bans, and sources. |
+| `just deny` | Check dependency advisories, licenses, bans, and sources (needs network). |
 | `just setup-dafny-tests` | Sparse-checkout Dafny 4.11.0's official upstream `LitTest` suite. |
 | `just compat` | Run differential oracle checks against Dafny 4.11.0 and a Dafny corpus. |
 | `just test-dafny` | Run `compat-harness --upstream-parse` across Dafny 4.11.0's `LitTest` suite. |
 | `just parity` | Run smoke, mutation, upstream parse, compile, and verify suites. |
 | `just sync-dafny` | Pull updated assets from a newer upstream Dafny release. |
 | `just test-all` | Run Rust tests, corpus checks, and upstream Dafny `LitTest` suite. |
-| `just ci` | Run formatting, lints, tests, and deny checks. |
+| `just ci` | Run formatting, lints, tests, deny, and package graph checks. |
 
 ## Code style and safety
 
