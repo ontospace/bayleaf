@@ -8,7 +8,7 @@ use bayleaf_core::DafnyOptions;
 use bayleaf_vc::{PrunedDecls, VcPlan, VerificationCondition};
 
 use crate::ast_bridge::AstEnv;
-use crate::cache::UnsatCache;
+use crate::cache::{CachedVcVerdict, DeclHashCache, UnsatCache};
 use crate::inproc::{
     InProcZ3Worker, build_ast_params, inproc_z3_version, read_rlimit_count, with_batch_z3_context,
     with_dafny_z3_context,
@@ -174,6 +174,15 @@ fn explicit_external_z3(opts: &DafnyOptions) -> Option<PathBuf> {
         return Some(p.clone());
     }
     std::env::var_os("BAYLEAF_Z3_PATH").map(PathBuf::from)
+}
+
+/// Return the Z3 version string matching the solver selected by `opts`.
+#[must_use]
+pub fn active_z3_version(opts: &DafnyOptions) -> String {
+    explicit_external_z3(opts)
+        .as_deref()
+        .filter(|p| p.exists())
+        .map_or_else(inproc_z3_version, query_z3_version)
 }
 
 /// Solve verification conditions in parallel (LPT longest-VC-first) using a warm Z3 worker pool
@@ -517,10 +526,81 @@ pub struct AstBatchOutcome {
 /// Summary returned by [`solve_vcs_detailed_ast`].
 #[derive(Debug, Clone)]
 pub struct AstVcDetailedOutcome {
-    /// `Some(res)` for VCs solved natively via Z3 AST; `None` for VCs requiring SMT-LIB2 fallback.
+    /// `Some(res)` for VCs solved natively via Z3 AST (or structural cache); `None` for VCs requiring SMT-LIB2 fallback.
     pub results: Vec<Option<VcSolveResult>>,
     pub ast_ok: usize,
     pub ast_fallback: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
+/// Look up Tier 3 structural cache entries for `vc_indices` without invoking Z3.
+#[must_use]
+pub fn lookup_structural_vc_cache(
+    prepared: &bayleaf_vc::PreparedVerification<'_>,
+    vc_indices: &[usize],
+    opts: &DafnyOptions,
+) -> Vec<Option<VcSolveResult>> {
+    let cache = UnsatCache::new(&inproc_z3_version(), opts);
+    if !cache.is_enabled() {
+        return vec![None; vc_indices.len()];
+    }
+    let decl_hashes = DeclHashCache::new(prepared.boogie_decls());
+    let allow_sat = !opts.extract_counterexample;
+    vc_indices
+        .iter()
+        .map(|&vc_idx| {
+            let (plan, pruned) = prepared.plan_and_pruned(vc_idx)?;
+            let key = cache.structural_key_for(plan, pruned, &decl_hashes);
+            match cache.lookup_cached(&key, allow_sat)? {
+                CachedVcVerdict::Unsat { resource_count } => Some(VcSolveResult {
+                    vc_index: vc_idx,
+                    status: Z3Status::Unsat,
+                    failing_assertions: Vec::new(),
+                    duration_micros: 0,
+                    resource_count,
+                    error_detail: None,
+                    counterexample: None,
+                }),
+                CachedVcVerdict::Sat {
+                    failing_assertions,
+                    resource_count,
+                } => Some(VcSolveResult {
+                    vc_index: vc_idx,
+                    status: Z3Status::Sat,
+                    failing_assertions,
+                    duration_micros: 0,
+                    resource_count,
+                    error_detail: None,
+                    counterexample: None,
+                }),
+            }
+        })
+        .collect()
+}
+
+/// Persist `Unsat` results discovered via disjunctive batching into the Tier 3 structural cache.
+pub fn store_structural_vc_unsat(
+    prepared: &bayleaf_vc::PreparedVerification<'_>,
+    entries: &[(usize, u64)],
+    opts: &DafnyOptions,
+) {
+    if entries.is_empty() || !can_use_ast_path(opts) {
+        return;
+    }
+    let cache = UnsatCache::new(&inproc_z3_version(), opts);
+    if !cache.is_enabled() {
+        return;
+    }
+    let decl_hashes = DeclHashCache::new(prepared.boogie_decls());
+    for &(vc_idx, rlimit) in entries {
+        if let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx)
+            && plan.resource_limit.is_none()
+        {
+            let key = cache.structural_key_for(plan, pruned, &decl_hashes);
+            cache.store_unsat(&key, rlimit);
+        }
+    }
 }
 
 /// Returns `true` when the options allow authoritative native Z3 AST solving.
@@ -751,6 +831,7 @@ pub fn solve_vc_batches_ast(
 /// `flag_names.len() <= 1 && !opts.extract_counterexample`, else `models=true`).
 /// Returns `None` for any VC that requires SMT-LIB2 fallback.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn solve_vcs_detailed_ast(
     prepared: &bayleaf_vc::PreparedVerification<'_>,
     vc_indices: &[usize],
@@ -761,9 +842,14 @@ pub fn solve_vcs_detailed_ast(
             results: vec![None; vc_indices.len()],
             ast_ok: 0,
             ast_fallback: vc_indices.len(),
+            cache_hits: 0,
+            cache_misses: 0,
         };
     }
     let all_decls = prepared.boogie_decls();
+    let cache = UnsatCache::new(&inproc_z3_version(), opts);
+    let decl_hashes = DeclHashCache::new(all_decls);
+    let allow_sat = !opts.extract_counterexample;
     let mut order: Vec<usize> = (0..vc_indices.len()).collect();
     order.sort_by(|&a, &b| {
         let wa = prepared
@@ -779,6 +865,8 @@ pub fn solve_vcs_detailed_ast(
     let next_pos = AtomicUsize::new(0);
     let ok_cnt = AtomicUsize::new(0);
     let fb_cnt = AtomicUsize::new(0);
+    let hit_cnt = AtomicUsize::new(0);
+    let miss_cnt = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<VcSolveResult>>> =
         (0..vc_indices.len()).map(|_| Mutex::new(None)).collect();
     let order_ref = &order;
@@ -786,6 +874,10 @@ pub fn solve_vcs_detailed_ast(
     let slots_ref = &slots;
     let ok_ref = &ok_cnt;
     let fb_ref = &fb_cnt;
+    let hit_ref = &hit_cnt;
+    let miss_ref = &miss_cnt;
+    let cache_ref = &cache;
+    let decl_hashes_ref = &decl_hashes;
 
     let run_worker = || loop {
         let pos = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -802,6 +894,44 @@ pub fn solve_vcs_detailed_ast(
             fb_ref.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        let cache_key = cache_ref
+            .is_enabled()
+            .then(|| cache_ref.structural_key_for(plan, pruned, decl_hashes_ref));
+        if let Some(ref k) = cache_key {
+            if let Some(cached) = cache_ref.lookup_cached(k, allow_sat) {
+                hit_ref.fetch_add(1, Ordering::Relaxed);
+                let res = match cached {
+                    CachedVcVerdict::Unsat { resource_count } => VcSolveResult {
+                        vc_index: vc_idx,
+                        status: Z3Status::Unsat,
+                        failing_assertions: Vec::new(),
+                        duration_micros: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                        resource_count,
+                        error_detail: None,
+                        counterexample: None,
+                    },
+                    CachedVcVerdict::Sat {
+                        failing_assertions,
+                        resource_count,
+                    } => VcSolveResult {
+                        vc_index: vc_idx,
+                        status: Z3Status::Sat,
+                        failing_assertions,
+                        duration_micros: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                        resource_count,
+                        error_detail: None,
+                        counterexample: None,
+                    },
+                };
+                if let Ok(mut guard) = slots_ref[local_idx].lock() {
+                    *guard = Some(res);
+                }
+                continue;
+            }
+            miss_ref.fetch_add(1, Ordering::Relaxed);
+        }
         let flag_names = &prepared.vcs[vc_idx].flag_names;
         let need_models = flag_names.len() > 1 || opts.extract_counterexample;
         let eval_res = if need_models {
@@ -816,6 +946,15 @@ pub fn solve_vcs_detailed_ast(
         match eval_res {
             Ok(eval) => {
                 ok_ref.fetch_add(1, Ordering::Relaxed);
+                if let Some(ref k) = cache_key
+                    && eval.error_detail.is_none()
+                {
+                    if eval.status == Z3Status::Unsat {
+                        cache_ref.store_unsat(k, eval.resource_count);
+                    } else if eval.status == Z3Status::Sat && allow_sat && !eval.from_incomplete {
+                        cache_ref.store_sat(k, &eval.failing_flags, eval.resource_count);
+                    }
+                }
                 let res = VcSolveResult {
                     vc_index: vc_idx,
                     status: eval.status,
@@ -854,5 +993,7 @@ pub fn solve_vcs_detailed_ast(
         results,
         ast_ok: ok_cnt.load(Ordering::Relaxed),
         ast_fallback: fb_cnt.load(Ordering::Relaxed),
+        cache_hits: hit_cnt.load(Ordering::Relaxed),
+        cache_misses: miss_cnt.load(Ordering::Relaxed),
     }
 }

@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 pub use bayleaf_boogie::AssertMeta;
-use bayleaf_boogie::{BoogieDecl, BoogieProc, BoogieProgram};
+use bayleaf_boogie::{BoogieCmd, BoogieDecl, BoogieProc, BoogieProgram};
 use bayleaf_core::{DafnyOptions, SourceMap, Span};
 
 use crate::cfg::build_cfg;
@@ -265,7 +265,14 @@ pub fn prepare_vcs_batched<'a>(
     opts: &DafnyOptions,
     sources: &SourceMap,
 ) -> PreparedVerification<'a> {
-    prepare_vcs_batched_inner(boogie, opts, sources, &[], false)
+    prepare_vcs_batched_inner::<std::collections::hash_map::RandomState>(
+        boogie,
+        opts,
+        sources,
+        &[],
+        false,
+        None,
+    )
 }
 
 /// Prepare verification conditions and batches for native AST solving, deferring SMT-LIB2
@@ -276,7 +283,29 @@ pub fn prepare_vcs_batched_for_ast<'a>(
     opts: &DafnyOptions,
     sources: &SourceMap,
 ) -> PreparedVerification<'a> {
-    prepare_vcs_batched_inner(boogie, opts, sources, &[], true)
+    prepare_vcs_batched_inner::<std::collections::hash_map::RandomState>(
+        boogie,
+        opts,
+        sources,
+        &[],
+        true,
+        None,
+    )
+}
+
+/// Prepare verification conditions and batches for native AST solving while skipping
+/// procedures satisfied by an incremental member cache.
+///
+/// Always retains `(VcPlan, PrunedDecls)` and defers SMT-LIB2 formatting even when
+/// caching is enabled.
+#[must_use]
+pub fn prepare_vcs_for_ast_subset<'a, S: std::hash::BuildHasher>(
+    boogie: &'a BoogieProgram,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+    skip_proc_names: &HashSet<String, S>,
+) -> PreparedVerification<'a> {
+    prepare_vcs_batched_inner(boogie, opts, sources, &[], true, Some(skip_proc_names))
 }
 
 /// Prepare verification conditions and batches for cold solving, filtered by member prefix.
@@ -290,32 +319,42 @@ pub fn prepare_vcs_batched_filtered<'a>(
     sources: &SourceMap,
     member_prefixes: &[&str],
 ) -> PreparedVerification<'a> {
-    prepare_vcs_batched_inner(boogie, opts, sources, member_prefixes, false)
+    prepare_vcs_batched_inner::<std::collections::hash_map::RandomState>(
+        boogie,
+        opts,
+        sources,
+        member_prefixes,
+        false,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
-fn prepare_vcs_batched_inner<'a>(
+fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     boogie: &'a BoogieProgram,
     opts: &DafnyOptions,
     sources: &SourceMap,
     member_prefixes: &[&str],
     skip_eager_smt2: bool,
+    skip_proc_names: Option<&HashSet<String, S>>,
 ) -> PreparedVerification<'a> {
     let split_every_assert = opts.isolate_assertions
         || opts
             .boogie_options
             .iter()
             .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
-    let allow_batching = opts.no_cache
-        && !opts.strict_fresh_solver
+    let retain_ast_plans = skip_proc_names.is_some();
+    let allow_batching = !opts.strict_fresh_solver
         && opts.solver_log.is_none()
-        && !split_every_assert;
+        && !split_every_assert
+        && (opts.no_cache || retain_ast_plans);
 
     let procs: Vec<&BoogieProc> = boogie
         .procs
         .iter()
         .filter(|p| {
             should_verify_proc(p, opts, sources)
+                && skip_proc_names.is_none_or(|skip| !skip.contains(&p.name))
                 && (member_prefixes.is_empty()
                     || member_prefixes
                         .iter()
@@ -337,7 +376,7 @@ fn prepare_vcs_batched_inner<'a>(
             decl_cache,
         };
     }
-    if !allow_batching {
+    if !allow_batching && !retain_ast_plans {
         let vcs = generate_vcs(boogie, opts, sources);
         return PreparedVerification {
             vcs,
@@ -363,7 +402,7 @@ fn prepare_vcs_batched_inner<'a>(
         plans.push((plan, pruned));
     }
 
-    if vcs.len() < 2 {
+    if vcs.len() < 2 || !allow_batching {
         if !skip_eager_smt2 {
             for idx in 0..vcs.len() {
                 vcs[idx].smt2 = emit_smt2_cached(&plans[idx].0, &plans[idx].1, &decl_cache, opts);
@@ -854,6 +893,40 @@ pub fn generate_isolated_vcs_for_proc(
         );
     }
     out
+}
+
+/// Check whether `proc_decl` passes the current include/symbol/position filters.
+#[must_use]
+pub fn proc_matches_filters(
+    proc_decl: &BoogieProc,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+) -> bool {
+    should_verify_proc(proc_decl, opts, sources)
+}
+
+/// Check whether `body` contains any `split_here` or `focus` assertion marker.
+#[must_use]
+pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
+    body.iter().any(|cmd| match cmd {
+        BoogieCmd::Assert(meta, _) => meta.is_split_here || meta.is_focus,
+        BoogieCmd::If {
+            then_cmds,
+            else_cmds,
+            ..
+        } => proc_has_split_or_focus(then_cmds) || proc_has_split_or_focus(else_cmds),
+        BoogieCmd::Block(cmds) | BoogieCmd::LoopScope { body: cmds, .. } => {
+            proc_has_split_or_focus(cmds)
+        }
+        BoogieCmd::Label(_, inner) => proc_has_split_or_focus(std::slice::from_ref(inner.as_ref())),
+        BoogieCmd::Assume(_)
+        | BoogieCmd::Assign(_)
+        | BoogieCmd::Havoc(_)
+        | BoogieCmd::Return
+        | BoogieCmd::Break(_)
+        | BoogieCmd::Continue(_)
+        | BoogieCmd::ContinueTarget => false,
+    })
 }
 
 fn should_verify_proc(proc_decl: &BoogieProc, opts: &DafnyOptions, sources: &SourceMap) -> bool {
