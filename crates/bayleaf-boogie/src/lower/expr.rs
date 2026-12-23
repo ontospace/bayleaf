@@ -2288,7 +2288,7 @@ fn lower_binary<S: BuildHasher + Clone>(
 }
 
 /// Applies `op` to operands that are already lowered.
-fn combine_binary(
+pub(super) fn combine_binary(
     ctx: &LowerCtx<'_>,
     op: BinOp,
     ll: BoogieExpr,
@@ -6829,16 +6829,16 @@ const fn connective_operands<'e>(
 
 /// A lowered expression. `is_repeatable` means that lowering the expression again gives the same
 /// result and leaves `LowerCtx` unchanged.
-struct LoweredOperand {
-    expr: BoogieExpr,
-    is_repeatable: bool,
+pub(super) struct LoweredOperand {
+    pub(super) expr: BoogieExpr,
+    pub(super) is_repeatable: bool,
 }
 
 /// Runs `lower` and records whether it took a fresh name or emitted a declaration.
 ///
 /// All other `LowerCtx` state that `lower_expr` writes is restored before it returns, or is a
 /// table that returns the same entry on the next lookup.
-fn lower_observed(
+pub(super) fn lower_observed(
     ctx: &mut LowerCtx<'_>,
     lower: impl FnOnce(&mut LowerCtx<'_>) -> BoogieExpr,
 ) -> LoweredOperand {

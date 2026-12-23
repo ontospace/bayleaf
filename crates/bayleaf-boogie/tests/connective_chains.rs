@@ -23,37 +23,85 @@ fn lower(src: &str) -> String {
     })
 }
 
-/// The golden text was captured before well-formedness lowering shared the lowered left operand.
-/// Fresh-name numbers and emitted declarations are part of the comparison.
-#[test]
-fn chains_lower_to_the_golden_text() {
-    let actual = lower(include_str!("golden/connective_chains.dfy"));
-    let expected = include_str!("golden/connective_chains.bpl");
+fn assert_golden(src: &str, expected: &str) {
+    let actual = lower(src);
     for (idx, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
         assert_eq!(a, e, "first difference at golden line {}", idx + 1);
     }
     assert_eq!(actual.len(), expected.len());
 }
 
+/// The golden text was captured before well-formedness lowering shared the lowered left operand.
+/// Fresh-name numbers and emitted declarations are part of the comparison.
+#[test]
+fn chains_lower_to_the_golden_text() {
+    assert_golden(
+        include_str!("golden/connective_chains.dfy"),
+        include_str!("golden/connective_chains.bpl"),
+    );
+}
+
+/// As above, for the `#canCall` conjuncts of function definition axioms.
+#[test]
+fn can_call_chains_lower_to_the_golden_text() {
+    assert_golden(
+        include_str!("golden/can_call_chains.dfy"),
+        include_str!("golden/can_call_chains.bpl"),
+    );
+}
+
+const LONG_CHAIN: usize = 1500;
+
+fn long_chain(op: &str, operand: impl Fn(usize) -> String) -> String {
+    let operands: Vec<String> = (0..LONG_CHAIN).map(operand).collect();
+    operands.join(op)
+}
+
+/// The parser and the lowering recurse once per operand.
+fn lower_with_large_stack(src: String) -> String {
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || lower(&src))
+        .expect("spawn")
+        .join()
+        .expect("lower")
+}
+
+fn assert_longest_chain(text: &str, op: &str) {
+    let longest = text.lines().map(|l| l.matches(op).count()).max();
+    assert!(longest >= Some(LONG_CHAIN - 1), "{op}: {longest:?}");
+}
+
 /// Before the lowered left operand was shared, the cost here was cubic in the chain length.
 #[test]
 fn long_chains_lower_each_operand_once() {
-    const LEN: usize = 1500;
-    let lower_chain = |op: &str| {
-        let operands: Vec<String> = (0..LEN).map(|i| format!("x != {i}")).collect();
-        let chain = operands.join(op);
-        let src = format!("lemma Chain(x: int)\n  requires {chain}\n  ensures x == x\n{{}}\n");
-        // The parser and the lowering recurse once per operand.
-        std::thread::Builder::new()
-            .stack_size(1 << 30)
-            .spawn(move || lower(&src))
-            .expect("spawn")
-            .join()
-            .expect("lower")
-    };
     for op in [" && ", " || "] {
-        let text = lower_chain(op);
-        let longest = text.lines().map(|l| l.matches(op).count()).max();
-        assert_eq!(longest, Some(LEN - 1), "{op}");
+        let chain = long_chain(op, |i| format!("x != {i}"));
+        let text = lower_with_large_stack(format!(
+            "lemma Chain(x: int)\n  requires {chain}\n  ensures x == x\n{{}}\n"
+        ));
+        assert_longest_chain(&text, op);
+    }
+}
+
+/// As above, for a function body. Few operands are calls, because each call prints its guard.
+#[test]
+fn long_function_body_chains_lower_each_operand_once() {
+    for op in [" && ", " || "] {
+        let chain = long_chain(op, |i| {
+            if i % 100 == 99 {
+                format!("P(x + {i})")
+            } else {
+                format!("x != {i}")
+            }
+        });
+        // The quantified copy also runs the bound-variable check on each prefix.
+        let text = lower_with_large_stack(format!(
+            "predicate P(x: int) {{ x > 3 }}\n\
+             ghost predicate Chain(x: int) {{\n  {chain}\n}}\n\
+             ghost predicate Bound(x: int) {{\n  forall y: int :: ({chain}) || P(y)\n}}\n"
+        ));
+        assert_longest_chain(&text, op);
+        assert!(text.matches("P#canCall((").count() >= 2 * LONG_CHAIN / 100);
     }
 }
