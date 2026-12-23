@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
 
 use bayleaf_boogie::{BoogieDecl, BoogieExpr, BoogieSort};
 
@@ -98,6 +99,9 @@ pub struct TriggerIndex<'a> {
     decl_uses: Vec<Vec<u32>>,
     decl_gate: Vec<Option<u32>>,
     decl_name: Vec<Option<u32>>,
+    /// Symbols referenced by each declaration's sorts and body, in first-reference order.
+    /// Filled on first use: the set does not depend on the VC, and lowering workers share it.
+    decl_syms: Vec<OnceLock<Box<[u32]>>>,
     well_known: WellKnownSyms,
 }
 
@@ -152,8 +156,18 @@ impl<'a> TriggerIndex<'a> {
             decl_uses,
             decl_gate,
             decl_name,
+            decl_syms: all_decls.iter().map(|_| OnceLock::new()).collect(),
             well_known,
         }
+    }
+
+    fn decl_syms(&self, idx: usize, decl: &BoogieDecl) -> &[u32] {
+        self.decl_syms[idx].get_or_init(|| {
+            // A fresh state, so that the result is independent of any VC.
+            let mut state = PruneState::new(self);
+            state.walk_decl(decl);
+            state.worklist.into_iter().collect()
+        })
     }
 }
 
@@ -332,6 +346,29 @@ impl<'a, 'b> PruneState<'a, 'b> {
             | BoogieExpr::BvLit(_, _) => {}
         }
     }
+
+    /// Mark every symbol referenced by the sorts and body of `decl`.
+    fn walk_decl(&mut self, decl: &BoogieDecl) {
+        let mut bound = Vec::new();
+        match decl {
+            BoogieDecl::Sort(_) => {}
+            BoogieDecl::Const { sort, .. } => self.collect_sort(sort),
+            BoogieDecl::Function {
+                params, ret, body, ..
+            } => {
+                for (_, s) in params {
+                    self.collect_sort(s);
+                }
+                self.collect_sort(ret);
+                if let Some(b) = body {
+                    self.collect_expr(b, &mut bound);
+                }
+            }
+            BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
+                self.collect_expr(expr, &mut bound);
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -372,25 +409,8 @@ pub fn prune_decls_with_index<'a>(
             for &u in &index.decl_uses[idx] {
                 state.push_id(u);
             }
-            match &all_decls[idx] {
-                BoogieDecl::Sort(_) => {}
-                BoogieDecl::Const { sort, .. } => {
-                    state.collect_sort(sort);
-                }
-                BoogieDecl::Function {
-                    params, ret, body, ..
-                } => {
-                    for (_, s) in params {
-                        state.collect_sort(s);
-                    }
-                    state.collect_sort(ret);
-                    if let Some(b) = body {
-                        state.collect_expr(b, &mut bound);
-                    }
-                }
-                BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
-                    state.collect_expr(expr, &mut bound);
-                }
+            for &id in index.decl_syms(idx, &all_decls[idx]) {
+                state.push_id(id);
             }
         }
     }
@@ -485,5 +505,94 @@ mod tests {
             BoogieExpr::app("dt_ctor", vec![BoogieExpr::int(0)]),
         );
         assert!(prune_decls(&decls, &both_gate_first).indices.contains(&2));
+    }
+
+    /// Pruning as it was before the per-declaration cache: walk each declaration when reached.
+    fn prune_uncached(all_decls: &[BoogieDecl], plan: &VcPlan) -> Vec<usize> {
+        let index = TriggerIndex::build(all_decls);
+        let mut state = PruneState::new(&index);
+        let mut bound = Vec::new();
+        for (_, sort) in &plan.dsa_vars {
+            state.collect_sort(sort);
+        }
+        for (_, def) in &plan.bool_defs {
+            state.collect_expr(def, &mut bound);
+        }
+        state.collect_expr(&plan.goal_formula, &mut bound);
+
+        let mut included = BitSet::new(all_decls.len());
+        while let Some(sym) = state.worklist.pop_front() {
+            for &idx in &index.by_sym[sym as usize] {
+                let gated_out = index.decl_gate[idx].is_some_and(|gate| {
+                    !state.seen_keys.contains(gate as usize)
+                        || !index.decl_uses[idx]
+                            .iter()
+                            .any(|&u| state.seen_keys.contains(u as usize))
+                });
+                if included.contains(idx) || gated_out {
+                    continue;
+                }
+                included.insert(idx);
+                state.push_opt(index.decl_name[idx]);
+                for &u in &index.decl_uses[idx] {
+                    state.push_id(u);
+                }
+                state.walk_decl(&all_decls[idx]);
+            }
+        }
+        (0..all_decls.len())
+            .filter(|&i| included.contains(i))
+            .collect()
+    }
+
+    #[test]
+    fn cached_pruning_matches_uncached_walk_across_procedures() {
+        let mut decls = bayleaf_boogie::build_core_theory(true);
+        // The bound variable shadows a declared symbol, which must not be marked.
+        decls.push(BoogieDecl::Function {
+            name: "shadowed".to_owned(),
+            params: Vec::new(),
+            ret: BoogieSort::Int,
+            body: None,
+            uses: Vec::new(),
+        });
+        decls.push(BoogieDecl::Function {
+            name: "binder_user".to_owned(),
+            params: vec![("x".to_owned(), BoogieSort::Int)],
+            ret: BoogieSort::Int,
+            body: Some(BoogieExpr::Let(
+                vec![("shadowed".to_owned(), BoogieExpr::int(1))],
+                Box::new(BoogieExpr::var("shadowed")),
+            )),
+            uses: Vec::new(),
+        });
+
+        let mut plans: Vec<VcPlan> = [
+            "binder_user",
+            "Seq#Length",
+            "Set#Union",
+            "MultiSet#Card",
+            "Map#Domain",
+            "$IsGoodHeap",
+            "DtRank",
+            "shadowed",
+        ]
+        .iter()
+        .map(|sym| plan_referencing(sym))
+        .collect();
+        for sort in [BoogieSort::Seq, BoogieSort::Heap, BoogieSort::Char] {
+            let mut plan = plan_referencing("LitInt");
+            plan.dsa_vars.push(("v".to_owned(), sort));
+            plans.push(plan);
+        }
+
+        // One shared index, so later plans and the second pass read a warm cache.
+        let index = TriggerIndex::build(&decls);
+        for plan in plans.iter().chain(plans.iter().rev()) {
+            let pruned = prune_decls_with_index(&decls, &index, plan);
+            assert_eq!(pruned.indices, prune_uncached(&decls, plan));
+        }
+        let binder_only = prune_decls_with_index(&decls, &index, &plans[0]);
+        assert!(!binder_only.indices.contains(&(decls.len() - 2)));
     }
 }
