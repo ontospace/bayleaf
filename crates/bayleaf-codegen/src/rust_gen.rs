@@ -4529,21 +4529,28 @@ fn rust_call_and_heap_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<Stri
     }
 }
 
+/// Lowered call arguments with the type substitution used to coerce them.
+struct CoercedCallArgs<'a> {
+    lowered: Vec<String>,
+    pat_pairs: Vec<(&'a Ty, &'a Ty)>,
+    tp_map: HashMap<u32, Ty>,
+}
+
 /// Lowers the non-ghost arguments of a function call, coerced to the
 /// instantiated parameter types.
-fn rust_coerced_call_args(
+fn rust_coerced_call_args<'a>(
     g: &mut RustGen<'_>,
-    f_hir: Option<&FunctionHir>,
+    f_hir: Option<&'a FunctionHir>,
     receiver: Option<&TypedExpr>,
-    args: &[TypedExpr],
+    args: &'a [TypedExpr],
     resolved_targs: &[Ty],
-    expr_ty: &Ty,
-) -> Result<Vec<String>, String> {
+    expr_ty: &'a Ty,
+) -> Result<CoercedCallArgs<'a>, String> {
     let exec_f_params: Vec<&VarDeclHir> =
         f_hir.map_or_default(|f| f.params.iter().filter(|p| !p.is_ghost).collect());
     let exec_args = exec_call_args(f_hir.map(|f| f.params.as_slice()), args);
-    let mut fn_pat_pairs: Vec<(&Ty, &Ty)> = f_hir.map_or_default(|f| vec![(&f.return_ty, expr_ty)]);
-    fn_pat_pairs.extend(
+    let mut pat_pairs: Vec<(&Ty, &Ty)> = f_hir.map_or_default(|f| vec![(&f.return_ty, expr_ty)]);
+    pat_pairs.extend(
         exec_f_params
             .iter()
             .zip(exec_args.iter())
@@ -4555,7 +4562,7 @@ fn rust_coerced_call_args(
         receiver,
         f_hir.map_or(&[][..], |f| f.type_params.as_slice()),
         resolved_targs,
-        &fn_pat_pairs,
+        &pat_pairs,
     );
     let mut lowered = Vec::with_capacity(exec_args.len());
     for (idx, a) in exec_args.into_iter().enumerate() {
@@ -4565,7 +4572,11 @@ fn rust_coerced_call_args(
         }
         lowered.push(a_s);
     }
-    Ok(lowered)
+    Ok(CoercedCallArgs {
+        lowered,
+        pat_pairs,
+        tp_map,
+    })
 }
 
 fn rust_fn_call_expr(
@@ -4593,14 +4604,12 @@ fn rust_fn_call_expr(
     {
         return rust_fn_value(g, f, expr_ty, receiver, &resolved_targs, cargs);
     }
-    cargs.extend(rust_coerced_call_args(
-        g,
-        f_hir,
-        receiver,
-        args,
-        &resolved_targs,
-        expr_ty,
-    )?);
+    let CoercedCallArgs {
+        lowered,
+        pat_pairs,
+        tp_map,
+    } = rust_coerced_call_args(g, f_hir, receiver, args, &resolved_targs, expr_ty)?;
+    cargs.extend(lowered);
     let targs = if cargs.is_empty() && f_hir.is_some_and(|f| !f.type_params.is_empty()) {
         turbofish_suffix_force(g, f_hir.map_or(0, |f| f.type_params.len()), &resolved_targs)
     } else {
@@ -4637,8 +4646,7 @@ fn rust_fn_call_expr(
             Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
         }
     } else if let Some(oid) = owner_id {
-        let enc_targs =
-            crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, &fn_pat_pairs);
+        let enc_targs = crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, &pat_pairs);
         let raw = format!(
             "{}{enc_targs}::{fname}{targs}({})",
             g.ctx.ty_name(oid),
@@ -5440,7 +5448,8 @@ fn emit_rust_tail_fn_expr(
                 args,
                 &resolved_targs,
                 &expr.ty,
-            )?;
+            )?
+            .lowered;
             emit_rust_tail_continue(g, tt, receiver.as_deref(), &new_vals)?;
             Ok(())
         }

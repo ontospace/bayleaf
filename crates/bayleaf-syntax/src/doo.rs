@@ -362,12 +362,12 @@ fn simple_glob_match(pattern: &str, rel: &str) -> bool {
 fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
     match (pat, path) {
         ([], []) => true,
-        (["**", pat_rest @ ..], _) => {
-            glob_match_segments(pat_rest, path)
-                || matches!(path, [_, path_rest @ ..] if glob_match_segments(pat, path_rest))
+        (["**", globs @ ..], _) => {
+            glob_match_segments(globs, path)
+                || matches!(path, [_, tail @ ..] if glob_match_segments(pat, tail))
         }
-        ([p, pat_rest @ ..], [s, path_rest @ ..]) => {
-            glob_match_segment_chars(p, s) && glob_match_segments(pat_rest, path_rest)
+        ([glob, globs @ ..], [segment, tail @ ..]) => {
+            glob_match_segment_chars(glob, segment) && glob_match_segments(globs, tail)
         }
         _ => false,
     }

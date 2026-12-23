@@ -743,16 +743,19 @@ fn lower_index_expr<S: BuildHasher + Clone>(
     }
 }
 
-/// Binds `vars` to the projections of the tuple variable `tup_name`.
-fn bind_let_tuple<S: BuildHasher + Clone>(
-    ctx: &mut LowerCtx<'_>,
-    vars: &[VarDeclHir],
-    env: &HashMap<LocalId, BoogieExpr, S>,
-) -> (
+/// Tuple variable name, element bindings, and the environment extended with them.
+type LetTupleBinding<S> = (
     String,
     Vec<(String, BoogieExpr)>,
     HashMap<LocalId, BoogieExpr, S>,
-) {
+);
+
+/// Binds `vars` to the projections of a tuple variable.
+fn bind_let_tuple<S: BuildHasher + Clone>(
+    ctx: &LowerCtx<'_>,
+    vars: &[VarDeclHir],
+    env: &HashMap<LocalId, BoogieExpr, S>,
+) -> LetTupleBinding<S> {
     let tup_name = format!("let_tup_{}", vars[0].id.0);
     let tup_expr = BoogieExpr::var(&tup_name);
     let mut inner_env = env.clone();

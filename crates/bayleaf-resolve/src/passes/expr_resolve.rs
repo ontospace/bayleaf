@@ -401,7 +401,7 @@ fn find_common_trait_join(program: &ResolvedProgram, a: &Ty, b: &Ty) -> CommonTr
     if common.is_empty() {
         return CommonTraitJoin::None;
     }
-    let minimal: Vec<(DefId, String, Vec<Ty>)> = common
+    let mut minimal = common
         .iter()
         .filter(|(tid, _, _)| {
             !common.iter().any(|(other_id, other_name, other_args)| {
@@ -418,10 +418,8 @@ fn find_common_trait_join(program: &ResolvedProgram, a: &Ty, b: &Ty) -> CommonTr
                     )
             })
         })
-        .cloned()
-        .collect();
-    let mut it = minimal.into_iter();
-    match (it.next(), it.next()) {
+        .cloned();
+    match (minimal.next(), minimal.next()) {
         (Some((tid, name, args)), None) => CommonTraitJoin::Unique(tid, name, args, n1),
         (Some(_), Some(_)) => CommonTraitJoin::Ambiguous,
         (None, _) => CommonTraitJoin::None,

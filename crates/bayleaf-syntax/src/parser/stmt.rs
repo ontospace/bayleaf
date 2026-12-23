@@ -498,9 +498,8 @@ impl Parser<'_> {
         let _attrs = self.parse_attributes();
         let is_alt_braced =
             self.at(&TokenKind::LBrace) && matches!(self.peek_kind(1), TokenKind::KwCase);
-        let cond = if self.eat_star_guard() {
-            None
-        } else if is_alt_braced
+        let cond = if self.eat_star_guard()
+            || is_alt_braced
             || self.eat(&TokenKind::Ellipsis)
             || self.at(&TokenKind::KwInvariant)
             || self.at(&TokenKind::KwDecreases)

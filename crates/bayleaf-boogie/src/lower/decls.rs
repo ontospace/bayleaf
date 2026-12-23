@@ -4612,33 +4612,28 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             } else if !f.is_recursive
                 && !value_params.is_empty()
                 && expr_calls_any_recursive(body, ctx)
+                && let Some((lit_args, lit_env)) = lit_param_env(ctx, f, |_| true)
             {
-                if let Some((lit_args, lit_env)) = lit_param_env(ctx, f, |_| true) {
-                    let lit_lhs = f_call_with_ly(None, lit_args.clone());
-                    let lit_can_call = lit_can_call_app(lit_args);
-                    ctx.cur_this = f
-                        .this_param
-                        .as_ref()
-                        .and_then(|tp| lit_env.get(&tp.id).cloned());
-                    ctx.lit_unroll_all_rec = true;
-                    let raw_lit_body = lower_expr(ctx, body, &lit_env, None);
-                    let lit_body =
-                        ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
-                    ctx.lit_unroll_all_rec = false;
-                    let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
-                    ctx.decls.push(BoogieDecl::Axiom {
-                        expr: BoogieExpr::forall(
-                            req_params,
-                            vec![vec![lit_lhs]],
-                            Some(3),
-                            BoogieExpr::implies(
-                                BoogieExpr::and(reveal_guard, lit_can_call),
-                                lit_eq,
-                            ),
-                        ),
-                        uses,
-                    });
-                }
+                let lit_lhs = f_call_with_ly(None, lit_args.clone());
+                let lit_can_call = lit_can_call_app(lit_args);
+                ctx.cur_this = f
+                    .this_param
+                    .as_ref()
+                    .and_then(|tp| lit_env.get(&tp.id).cloned());
+                ctx.lit_unroll_all_rec = true;
+                let raw_lit_body = lower_expr(ctx, body, &lit_env, None);
+                let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
+                ctx.lit_unroll_all_rec = false;
+                let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
+                ctx.decls.push(BoogieDecl::Axiom {
+                    expr: BoogieExpr::forall(
+                        req_params,
+                        vec![vec![lit_lhs]],
+                        Some(3),
+                        BoogieExpr::implies(BoogieExpr::and(reveal_guard, lit_can_call), lit_eq),
+                    ),
+                    uses,
+                });
             }
         }
         emit_older_consequence_axiom(ctx, f, uses_heap, &type_tag_vars);

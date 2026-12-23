@@ -1974,14 +1974,18 @@ fn js_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("Array.isArray({scrut})")];
-            let compiled: Vec<(usize, &TypedPattern)> = match compiled_tuple_indices(g.ctx.cp, ty) {
-                Some(ids) => ids
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(c_idx, orig_idx)| elems.get(orig_idx).map(|sub| (c_idx, sub)))
-                    .collect(),
-                None => elems.iter().enumerate().collect(),
-            };
+            let compiled: Vec<(usize, &TypedPattern)> = compiled_tuple_indices(g.ctx.cp, ty)
+                .map_or_else(
+                    || elems.iter().enumerate().collect(),
+                    |ids| {
+                        ids.into_iter()
+                            .enumerate()
+                            .filter_map(|(c_idx, orig_idx)| {
+                                elems.get(orig_idx).map(|sub| (c_idx, sub))
+                            })
+                            .collect()
+                    },
+                );
             for (idx, subpat) in compiled {
                 let elem_access = format!("{scrut}[{idx}]");
                 conds.push(js_pattern_cond(g, &elem_access, subpat, bindings)?);

@@ -2067,7 +2067,7 @@ impl ProcBuilder<'_, '_> {
         name
     }
 
-    fn havoc_locals(&mut self, vars: Vec<(String, Ty)>, out: &mut Vec<BoogieCmd>) {
+    fn havoc_locals(&self, vars: Vec<(String, Ty)>, out: &mut Vec<BoogieCmd>) {
         if vars.is_empty() {
             return;
         }
