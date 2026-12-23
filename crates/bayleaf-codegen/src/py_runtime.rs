@@ -265,6 +265,12 @@ class _DafnySet:
                 if not any(_dafny_eq(x, e) for x in arr):
                     arr.append(e)
         self._elems = arr
+    # Takes ownership of a fresh list that has no duplicates under _dafny_eq.
+    @classmethod
+    def _from_unique(cls, arr):
+        s = cls.__new__(cls)
+        s._elems = arr
+        return s
     @classmethod
     def from_iter(cls, it):
         return cls(it)
@@ -275,11 +281,15 @@ class _DafnySet:
     def __iter__(self):
         return iter(self._elems)
     def union(self, other):
-        return _DafnySet(self._elems + other._elems)
+        arr = list(self._elems)
+        for e in other._elems:
+            if not any(_dafny_eq(x, e) for x in arr):
+                arr.append(e)
+        return _DafnySet._from_unique(arr)
     def inter(self, other):
-        return _DafnySet(e for e in self._elems if e in other)
+        return _DafnySet._from_unique([e for e in self._elems if e in other])
     def diff(self, other):
-        return _DafnySet(e for e in self._elems if e not in other)
+        return _DafnySet._from_unique([e for e in self._elems if e not in other])
     def issubset(self, other, strict=False):
         if strict and len(self._elems) >= len(other._elems):
             return False
@@ -307,17 +317,22 @@ class _DafnyMultiSet:
         arr = []
         if pairs is not None:
             for k, c in pairs:
-                if c <= 0:
-                    continue
-                found = False
-                for idx, (ek, ec) in enumerate(arr):
-                    if _dafny_eq(ek, k):
-                        arr[idx] = (ek, ec + c)
-                        found = True
-                        break
-                if not found:
-                    arr.append((k, c))
+                if c > 0:
+                    _DafnyMultiSet._add_pair(arr, k, c)
         self._pairs = arr
+    @staticmethod
+    def _add_pair(arr, k, c):
+        for idx, (ek, ec) in enumerate(arr):
+            if _dafny_eq(ek, k):
+                arr[idx] = (ek, ec + c)
+                return
+        arr.append((k, c))
+    # Takes ownership of a fresh list with unique keys and positive counts.
+    @classmethod
+    def _from_unique(cls, arr):
+        m = cls.__new__(cls)
+        m._pairs = arr
+        return m
     @classmethod
     def from_iter(cls, it):
         return cls((x, 1) for x in it)
@@ -330,7 +345,7 @@ class _DafnyMultiSet:
         arr = [(ek, ec) for ek, ec in self._pairs if not _dafny_eq(ek, k)]
         if n > 0:
             arr.append((k, n))
-        return _DafnyMultiSet(arr)
+        return _DafnyMultiSet._from_unique(arr)
     def __len__(self):
         return sum(c for _, c in self._pairs)
     def __contains__(self, k):
@@ -342,11 +357,16 @@ class _DafnyMultiSet:
             for _ in range(c):
                 yield k
     def union(self, other):
-        return _DafnyMultiSet(self._pairs + other._pairs)
+        arr = list(self._pairs)
+        for k, c in other._pairs:
+            _DafnyMultiSet._add_pair(arr, k, c)
+        return _DafnyMultiSet._from_unique(arr)
     def diff(self, other):
-        return _DafnyMultiSet((k, c - other.count(k)) for k, c in self._pairs)
+        pairs = ((k, c - other.count(k)) for k, c in self._pairs)
+        return _DafnyMultiSet._from_unique([(k, c) for k, c in pairs if c > 0])
     def inter(self, other):
-        return _DafnyMultiSet((k, min(c, other.count(k))) for k, c in self._pairs)
+        pairs = ((k, min(c, other.count(k))) for k, c in self._pairs)
+        return _DafnyMultiSet._from_unique([(k, c) for k, c in pairs if c > 0])
     def issubset(self, other, strict=False):
         if not all(c <= other.count(k) for k, c in self._pairs):
             return False
@@ -372,15 +392,22 @@ class _DafnyMap:
         arr = []
         if entries is not None:
             for k, v in entries:
-                found = False
-                for idx, (ek, _) in enumerate(arr):
-                    if _dafny_eq(ek, k):
-                        arr[idx] = (k, v)
-                        found = True
-                        break
-                if not found:
-                    arr.append((k, v))
+                _DafnyMap._put(arr, k, v)
         self._entries = arr
+    # A later equal key replaces both the key and the value, in place.
+    @staticmethod
+    def _put(arr, k, v):
+        for idx, (ek, _) in enumerate(arr):
+            if _dafny_eq(ek, k):
+                arr[idx] = (k, v)
+                return
+        arr.append((k, v))
+    # Takes ownership of a fresh list with unique keys.
+    @classmethod
+    def _from_unique(cls, arr):
+        m = cls.__new__(cls)
+        m._entries = arr
+        return m
     @classmethod
     def from_pairs(cls, it):
         return cls(it)
@@ -397,17 +424,22 @@ class _DafnyMap:
         for ek, _ in self._entries:
             yield ek
     def keys(self):
-        return _DafnySet(ek for ek, _ in self._entries)
+        return _DafnySet._from_unique([ek for ek, _ in self._entries])
     def values(self):
         return _DafnySet(ev for _, ev in self._entries)
     def items(self):
-        return _DafnySet(_DafnyTuple((ek, ev)) for ek, ev in self._entries)
+        return _DafnySet._from_unique([_DafnyTuple((ek, ev)) for ek, ev in self._entries])
     def update(self, k, v):
-        return _DafnyMap(self._entries + [(k, v)])
+        arr = list(self._entries)
+        _DafnyMap._put(arr, k, v)
+        return _DafnyMap._from_unique(arr)
     def union(self, other):
-        return _DafnyMap(self._entries + other._entries)
+        arr = list(self._entries)
+        for k, v in other._entries:
+            _DafnyMap._put(arr, k, v)
+        return _DafnyMap._from_unique(arr)
     def diff(self, keys):
-        return _DafnyMap((ek, ev) for ek, ev in self._entries if ek not in keys)
+        return _DafnyMap._from_unique([(ek, ev) for ek, ev in self._entries if ek not in keys])
     def __eq__(self, other):
         if not isinstance(other, _DafnyMap) or len(self._entries) != len(other._entries):
             return False
@@ -692,5 +724,5 @@ def _dafny_subsets(sup, strict=False):
     if strict:
         lim -= 1
     for mask in range(lim):
-        yield _DafnySet([e for i, e in enumerate(elems) if (mask >> i) & 1])
+        yield _DafnySet._from_unique([e for i, e in enumerate(elems) if (mask >> i) & 1])
 "#;

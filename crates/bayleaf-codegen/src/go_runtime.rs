@@ -637,22 +637,22 @@ func NewDafnyMultiSet(pairs []DafnyPair) DafnyMultiSet {
 	out := make([]DafnyPair, 0, len(pairs))
 	for _, p := range pairs {
 		c := p.Val.(*big.Int)
-		if c.Sign() <= 0 {
-			continue
-		}
-		found := false
-		for i := range out {
-			if DafnyEq(out[i].Key, p.Key) {
-				out[i].Val = new(big.Int).Add(out[i].Val.(*big.Int), c)
-				found = true
-				break
-			}
-		}
-		if !found {
-			out = append(out, DafnyPair{Key: p.Key, Val: new(big.Int).Set(c)})
+		if c.Sign() > 0 {
+			out = dafnyAddCount(out, p.Key, c)
 		}
 	}
 	return DafnyMultiSet{Pairs: out}
+}
+
+// Never mutates a stored *big.Int, so counts can be shared between multisets.
+func dafnyAddCount(out []DafnyPair, k any, c *big.Int) []DafnyPair {
+	for i := range out {
+		if DafnyEq(out[i].Key, k) {
+			out[i].Val = new(big.Int).Add(out[i].Val.(*big.Int), c)
+			return out
+		}
+	}
+	return append(out, DafnyPair{Key: k, Val: new(big.Int).Set(c)})
 }
 func DafnyMultiSetFromItems(items ...any) DafnyMultiSet { return DafnyMultiSetFromIter(items) }
 func DafnyMultiSetFromIter(items []any) DafnyMultiSet {
@@ -688,32 +688,39 @@ func (m DafnyMultiSet) Update(k any, n *big.Int) DafnyMultiSet {
 	if n.Sign() > 0 {
 		ps = append(ps, DafnyPair{Key: k, Val: new(big.Int).Set(n)})
 	}
-	return NewDafnyMultiSet(ps)
+	return DafnyMultiSet{Pairs: ps}
 }
 func (m DafnyMultiSet) Union(other DafnyMultiSet) DafnyMultiSet {
 	ps := make([]DafnyPair, 0, len(m.Pairs)+len(other.Pairs))
 	ps = append(ps, m.Pairs...)
-	ps = append(ps, other.Pairs...)
-	return NewDafnyMultiSet(ps)
+	for _, p := range other.Pairs {
+		ps = dafnyAddCount(ps, p.Key, p.Val.(*big.Int))
+	}
+	return DafnyMultiSet{Pairs: ps}
 }
 func (m DafnyMultiSet) Diff(other DafnyMultiSet) DafnyMultiSet {
-	ps := make([]DafnyPair, len(m.Pairs))
-	for i, p := range m.Pairs {
-		ps[i] = DafnyPair{Key: p.Key, Val: new(big.Int).Sub(p.Val.(*big.Int), other.CountOf(p.Key))}
+	ps := make([]DafnyPair, 0, len(m.Pairs))
+	for _, p := range m.Pairs {
+		c := new(big.Int).Sub(p.Val.(*big.Int), other.CountOf(p.Key))
+		if c.Sign() > 0 {
+			ps = append(ps, DafnyPair{Key: p.Key, Val: c})
+		}
 	}
-	return NewDafnyMultiSet(ps)
+	return DafnyMultiSet{Pairs: ps}
 }
 func (m DafnyMultiSet) Inter(other DafnyMultiSet) DafnyMultiSet {
-	ps := make([]DafnyPair, len(m.Pairs))
-	for i, p := range m.Pairs {
+	ps := make([]DafnyPair, 0, len(m.Pairs))
+	for _, p := range m.Pairs {
 		a := p.Val.(*big.Int)
 		b := other.CountOf(p.Key)
 		if b.Cmp(a) < 0 {
 			a = b
 		}
-		ps[i] = DafnyPair{Key: p.Key, Val: a}
+		if a.Sign() > 0 {
+			ps = append(ps, DafnyPair{Key: p.Key, Val: a})
+		}
 	}
-	return NewDafnyMultiSet(ps)
+	return DafnyMultiSet{Pairs: ps}
 }
 func (m DafnyMultiSet) IsSubset(other DafnyMultiSet, strict bool) bool {
 	for _, p := range m.Pairs {
@@ -739,19 +746,20 @@ type DafnyMap struct {
 func NewDafnyMap(entries []DafnyPair) DafnyMap {
 	out := make([]DafnyPair, 0, len(entries))
 	for _, p := range entries {
-		found := false
-		for i := range out {
-			if DafnyEq(out[i].Key, p.Key) {
-				out[i].Val = p.Val
-				found = true
-				break
-			}
-		}
-		if !found {
-			out = append(out, p)
-		}
+		out = dafnyPut(out, p)
 	}
 	return DafnyMap{Entries: out}
+}
+
+// A later equal key replaces the value and keeps the earlier key.
+func dafnyPut(out []DafnyPair, p DafnyPair) []DafnyPair {
+	for i := range out {
+		if DafnyEq(out[i].Key, p.Key) {
+			out[i].Val = p.Val
+			return out
+		}
+	}
+	return append(out, p)
 }
 func DafnyMapFromPairs(pairs ...DafnyPair) DafnyMap { return NewDafnyMap(pairs) }
 func (m DafnyMap) Count() int { return len(m.Entries) }
@@ -772,16 +780,17 @@ func (m DafnyMap) Get(k any) any {
 	panic("key not found in map")
 }
 func (m DafnyMap) Update(k any, v any) DafnyMap {
-	es := make([]DafnyPair, len(m.Entries)+1)
+	es := make([]DafnyPair, len(m.Entries), len(m.Entries)+1)
 	copy(es, m.Entries)
-	es[len(m.Entries)] = DafnyPair{Key: k, Val: v}
-	return NewDafnyMap(es)
+	return DafnyMap{Entries: dafnyPut(es, DafnyPair{Key: k, Val: v})}
 }
 func (m DafnyMap) Union(other DafnyMap) DafnyMap {
 	es := make([]DafnyPair, 0, len(m.Entries)+len(other.Entries))
 	es = append(es, m.Entries...)
-	es = append(es, other.Entries...)
-	return NewDafnyMap(es)
+	for _, p := range other.Entries {
+		es = dafnyPut(es, p)
+	}
+	return DafnyMap{Entries: es}
 }
 func (m DafnyMap) Diff(keys DafnySet) DafnyMap {
 	es := make([]DafnyPair, 0)
@@ -790,14 +799,14 @@ func (m DafnyMap) Diff(keys DafnySet) DafnyMap {
 			es = append(es, p)
 		}
 	}
-	return NewDafnyMap(es)
+	return DafnyMap{Entries: es}
 }
 func (m DafnyMap) Keys() DafnySet {
 	ks := make([]any, len(m.Entries))
 	for i, p := range m.Entries {
 		ks[i] = p.Key
 	}
-	return NewDafnySet(ks)
+	return DafnySet{Elems: ks}
 }
 func (m DafnyMap) Values() DafnySet {
 	vs := make([]any, len(m.Entries))
@@ -811,7 +820,7 @@ func (m DafnyMap) Items() DafnySet {
 	for i, p := range m.Entries {
 		its[i] = DafnyTuple{Elems: []any{p.Key, p.Val}}
 	}
-	return NewDafnySet(its)
+	return DafnySet{Elems: its}
 }
 
 type DafnyTuple struct {
