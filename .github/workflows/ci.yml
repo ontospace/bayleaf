@@ -47,3 +47,5 @@ jobs:
         uses: taiki-e/install-action@cargo-deny
       - name: Cargo deny
         run: cargo deny check
+      - name: Package layer graph check
+        run: python3 scripts/package_graph.py --check

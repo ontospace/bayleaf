@@ -1,8 +1,8 @@
 use bayleaf_core::Span;
 
-use crate::ast::{ArrowKind, TypeCharacteristic, TypeExpr, TypeParam, TypeVariance};
+use crate::model::ast::{ArrowKind, TypeCharacteristic, TypeExpr, TypeParam, TypeVariance};
+use crate::model::token::TokenKind;
 use crate::parser::{Parser, ident_name, is_ident_like};
-use crate::token::TokenKind;
 
 impl Parser<'_> {
     pub(crate) fn parse_type_params(&mut self) -> Vec<TypeParam> {
@@ -209,7 +209,7 @@ impl Parser<'_> {
             };
             let end = args.last().map_or(ident_sp, type_span);
             return TypeExpr::Named {
-                path: vec![crate::ast::Ident {
+                path: vec![crate::model::ast::Ident {
                     name: name.to_owned(),
                     span: ident_sp,
                 }],

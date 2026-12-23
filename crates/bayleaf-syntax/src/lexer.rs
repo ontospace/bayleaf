@@ -1,6 +1,6 @@
 use bayleaf_core::{Diagnostic, FileId, Span};
 
-use crate::token::{Token, TokenKind};
+use crate::model::token::{Token, TokenKind};
 
 /// Lex a Dafny source string into tokens and diagnostics.
 #[must_use]

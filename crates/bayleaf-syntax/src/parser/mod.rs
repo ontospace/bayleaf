@@ -5,8 +5,8 @@ pub mod ty;
 
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
-use crate::ast::{Attribute, Ident, Include, Program};
-use crate::token::{Token, TokenKind};
+use crate::model::ast::{Attribute, Ident, Include, Program};
+use crate::model::token::{Token, TokenKind};
 
 const MAX_PARSER_DEPTH: usize = 256;
 
@@ -332,7 +332,7 @@ impl<'a> Parser<'a> {
                             self.advance(); // :=
                             let val = self.parse_expr();
                             let sp = n_start.merge(crate::parser::expr::expr_span(&val));
-                            args.push(crate::ast::Expr::NamedArg {
+                            args.push(crate::model::ast::Expr::NamedArg {
                                 name: arg_name,
                                 value: Box::new(val),
                                 span: sp,

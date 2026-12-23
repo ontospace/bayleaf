@@ -1,11 +1,11 @@
 use bayleaf_core::Span;
 
-use crate::ast::{
+use crate::model::ast::{
     AssignRhs, BinOp, BlockStmt, BoundVar, CalcLine, ExpectKind, Expr, ForDir, MatchCaseStmt,
     Pattern, QuantKind, SpecClause, Stmt, VarInit,
 };
+use crate::model::token::TokenKind;
 use crate::parser::{Parser, is_ident_like};
-use crate::token::TokenKind;
 
 impl Parser<'_> {
     pub(crate) fn parse_block_stmt(&mut self) -> BlockStmt {
@@ -910,12 +910,12 @@ impl Parser<'_> {
     fn parse_bound_var_list_inner(
         &mut self,
         allow_domain: bool,
-        root: Option<(usize, Option<&str>, &[crate::ast::DestructStep])>,
+        root: Option<(usize, Option<&str>, &[crate::model::ast::DestructStep])>,
     ) -> Vec<BoundVar> {
         let mut vars = Vec::new();
         let mut elem_idx = 0_usize;
         loop {
-            let (cur_rhs, cur_path): (usize, Vec<crate::ast::DestructStep>) = match root {
+            let (cur_rhs, cur_path): (usize, Vec<crate::model::ast::DestructStep>) = match root {
                 None => (elem_idx, Vec::new()),
                 Some((r, ctor, prefix)) => {
                     let mut p = prefix.to_vec();

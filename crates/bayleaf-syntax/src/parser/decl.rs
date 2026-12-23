@@ -1,13 +1,13 @@
 use bayleaf_core::{FunctionSyntax, GeneralTraits, QuantifierSyntax};
 
-use crate::ast::{
+use crate::model::ast::{
     Attribute, ClassDecl, ConstDecl, DatatypeCtor, DatatypeDecl, DecreasesItem, ExportDecl,
     ExportItem, Expr, FieldDecl, FrameExpr, FunctionDecl, FunctionKind, ImportDecl, IteratorDecl,
     MethodDecl, MethodKind, ModuleDecl, NewtypeDecl, Param, SpecClause, TopDecl, TraitDecl,
     TypeDecl, TypeSynonymRhs, Witness,
 };
+use crate::model::token::TokenKind;
 use crate::parser::{Parser, is_ident_like};
-use crate::token::TokenKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclFixity {
@@ -428,7 +428,7 @@ impl Parser<'_> {
                 let ctor_start = self.current().span;
                 let ctor_name = if let TokenKind::IntLit(s) = self.peek_kind(0).clone() {
                     let sp = self.advance().span;
-                    crate::ast::Ident { name: s, span: sp }
+                    crate::model::ast::Ident { name: s, span: sp }
                 } else {
                     let id = self.parse_ident("datatype constructor name expected");
                     self.check_declared_ident(&id, false);
@@ -516,7 +516,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_extends(&mut self) -> Vec<crate::ast::TypeExpr> {
+    fn parse_extends(&mut self) -> Vec<crate::model::ast::TypeExpr> {
         let mut out = Vec::new();
         if self.eat(&TokenKind::KwExtends) {
             out.push(self.parse_type());
@@ -826,10 +826,10 @@ impl Parser<'_> {
             };
             if is_predicate
                 && let Some(ref rt) = ret.1
-                && !matches!(rt, crate::ast::TypeExpr::Primitive(s, _) if s == "bool")
+                && !matches!(rt, crate::model::ast::TypeExpr::Primitive(s, _) if s == "bool")
                 && !matches!(
                     rt,
-                    crate::ast::TypeExpr::Named { path, args, .. }
+                    crate::model::ast::TypeExpr::Named { path, args, .. }
                         if args.is_empty() && path.len() == 1 && path[0].name == "bool"
                 )
             {
@@ -841,7 +841,7 @@ impl Parser<'_> {
         for sp in &specs {
             if let SpecClause::Decreases { items, .. } = sp {
                 for it in items {
-                    if let crate::ast::DecreasesItem::Star(s_sp) = it {
+                    if let crate::model::ast::DecreasesItem::Star(s_sp) = it {
                         self.error(*s_sp, "A '*' expression is not allowed here");
                     }
                 }
@@ -1012,7 +1012,7 @@ impl Parser<'_> {
         ok
     }
 
-    fn parse_optional_k_type(&mut self) -> Option<crate::ast::TypeExpr> {
+    fn parse_optional_k_type(&mut self) -> Option<crate::model::ast::TypeExpr> {
         if !self.eat(&TokenKind::LBracket) {
             return None;
         }
@@ -1055,7 +1055,7 @@ impl Parser<'_> {
                 let TokenKind::IntLit(num_name) = self.advance().kind else {
                     unreachable!()
                 };
-                let n = crate::ast::Ident {
+                let n = crate::model::ast::Ident {
                     name: num_name,
                     span: p_start,
                 };
