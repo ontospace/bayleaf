@@ -3,6 +3,7 @@
 //! Designed for Cloudflare Workers (`workerd`) and browser environments with
 //! zero filesystem, OS thread, or subprocess access.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use bayleaf_boogie::{format_boogie_program, translate_to_boogie};
@@ -886,7 +887,7 @@ pub fn compile_project_to_vcs_session(
         diagnostics_to_rich_json(&sources, &resolved.warnings),
         json_string(&prepared.shared_preamble),
         vcs_to_rich_session_json(&sources, &prepared.vcs, &proved_info),
-        batches_to_json_mode(&prepared.batches, true)
+        batches_to_json(&prepared.batches, true)
     )
 }
 
