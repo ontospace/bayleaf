@@ -277,7 +277,9 @@ pub fn check_doo_compatibility(
 /// Parse a `dfyconfig.toml` project configuration file.
 ///
 /// # Errors
-/// Returns [`DooError`] if the file cannot be read or contains an unknown top-level key or option.
+/// Returns [`DooError`] if the file cannot be read, or contains an unknown top-level key or section,
+/// an unterminated array, or a non-array `includes`/`excludes` value. Unknown `[options]` keys are
+/// not rejected.
 pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, DooError> {
     let text = fs::read_to_string(path).map_err(|err| {
         DooError::new(format!(

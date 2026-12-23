@@ -809,7 +809,7 @@ fn dafny_map_update<K: Ord + Clone, V: Clone>(mut m: BTreeMap<K, V>, k: K, v: V)
 /// Emit a complete self-contained Rust source file for a resolved Dafny program.
 ///
 /// # Errors
-/// Returns an error if an unsupported target construct or missing entry point is encountered.
+/// Returns an error if an unsupported target construct is encountered.
 pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String, String> {
     let mut g = RustGen {
         ctx: CodegenCtx::new(cp, RUST_CFG),

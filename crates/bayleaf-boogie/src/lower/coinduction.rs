@@ -8,7 +8,7 @@ use crate::lower::decls::is_twostate_fn;
 use crate::lower::expr::lower_expr;
 use crate::lower::{LowerCtx, conjunction};
 
-/// Returns true if an unguarded call from `caller_id` to `callee_id` lies on an
+/// Returns true if an unguarded call from `caller_id` to `target_id` lies on an
 /// unguarded cycle within `caller_id`'s SCC without decreasing termination guarantees.
 #[must_use]
 pub fn has_unguarded_co_cycle(ctx: &LowerCtx<'_>, caller_id: DefId, target_id: DefId) -> bool {
@@ -1141,7 +1141,7 @@ fn synthesize_boogie_triggers(expr: &BoogieExpr, bound: &HashSet<String>) -> Vec
     collect_boogie_trigger_cands(expr, bound, &mut cands);
     let mut groups: Vec<Vec<BoogieExpr>> = Vec::new();
 
-    // Pick single-term full-coverage triggers first (preferring EqualPrefix / prefix predicates / user fns)
+    // Pick up to 3 distinct single-term full-coverage triggers first, in traversal order
     for (term, cov) in &cands {
         if cov.len() == bound.len() && groups.len() < 3 {
             let key = format!("{term:?}");

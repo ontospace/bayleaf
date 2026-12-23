@@ -756,7 +756,7 @@ impl InProcZ3Worker {
         out
     }
 
-    /// Check a disjunctive VC batch once, capped at `cap_ms`.
+    /// Check a disjunctive VC batch once, capped at `cap_ms` unless the batch sets a nonzero `:rlimit`.
     ///
     /// Returns the raw status and the resource count. Callers treat anything
     /// other than `Unsat` as "solve the members one by one".
@@ -904,8 +904,8 @@ impl InProcZ3Worker {
     /// Mirrors [`Self::eval_vc`] semantics inside a fresh thread-local Z3 context.
     ///
     /// # Errors
-    /// Returns [`AstBridgeFallback`] if the VC uses an unsupported construct or triggers
-    /// the SMT-LIB2-only `Real` `arith.solver=6` fallback.
+    /// Returns [`AstBridgeFallback`] if solver parameter setup fails, the VC uses an unsupported
+    /// construct, or the check times out.
     #[allow(clippy::too_many_lines)]
     pub fn eval_vc_ast(
         &mut self,

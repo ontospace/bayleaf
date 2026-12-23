@@ -189,7 +189,7 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Identifier or keyword (letters, `_`, `?` when standalone-? doesn't happen; Dafny idents start with letter or `_`)
+            // Identifier or keyword (starts with an ASCII letter, `_`, or `?`)
             if is_ident_start(b) {
                 self.lex_ident_or_keyword();
                 continue;

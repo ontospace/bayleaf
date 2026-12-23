@@ -1498,7 +1498,7 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
         }
     }
 
-    // Small fixed-point congruence closure adding derived equalities directly into facts/steps.
+    // Small single-pass congruence closure adding derived equalities directly into facts/steps.
     let mut by_fn: HashMap<String, Vec<Vec<BoogieExpr>>> = HashMap::new();
     let mut seen_app_keys: HashSet<u64> = HashSet::new();
     for (name, args) in apps {

@@ -2021,7 +2021,7 @@ pub fn collect_transitive_traits<'a>(
     out
 }
 
-/// Pairwise [`extract_ty_param_map`] over two type lists.
+/// Matches each type in `pats` against the corresponding type in `concretes` to populate a type-parameter mapping.
 fn extract_ty_param_slice<S: std::hash::BuildHasher>(
     cp: &CompiledProgram<'_>,
     pats: &[Ty],
