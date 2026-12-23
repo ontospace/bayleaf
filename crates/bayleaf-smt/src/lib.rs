@@ -1,3 +1,4 @@
+pub mod ast_bridge;
 pub mod cache;
 pub mod inproc;
 pub mod pool;
@@ -5,8 +6,9 @@ pub mod solver;
 pub mod z3;
 
 pub use pool::{
-    BatchSolveResult, SolveReport, solve_vc_batches, solve_vc_batches_with_preamble,
-    solve_vcs_detailed,
+    AstBatchOutcome, AstVcDetailedOutcome, BatchSolveResult, SolveReport, can_use_ast_path,
+    solve_vc_batches, solve_vc_batches_ast, solve_vc_batches_with_preamble, solve_vcs_detailed,
+    solve_vcs_detailed_ast,
 };
 pub use solver::SmtSolver;
 pub use z3::Z3Status;
