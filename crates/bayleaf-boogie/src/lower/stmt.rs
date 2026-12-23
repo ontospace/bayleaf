@@ -1720,7 +1720,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             }
         }
 
-        if let Some(tc) = ctx.type_constraint(&BoogieExpr::var(&ret_var), &f.return_ty) {
+        if let Some(tc) =
+            ctx.assert_type_constraint(&BoogieExpr::var(&ret_var), &fbody.ty, &f.return_ty)
+        {
             let meta = ctx.alloc_assert(
                 fbody.span,
                 None,
@@ -2281,7 +2283,9 @@ impl ProcBuilder<'_, '_> {
             out.push(BoogieCmd::Assert(meta, cond));
         }
         for (rname, rty) in &self.return_vars {
-            if let Some(tc) = self.ctx.type_constraint(&BoogieExpr::var(rname), rty) {
+            if self.ctx.ty_has_refinement_constraint(rty)
+                && let Some(tc) = self.ctx.type_constraint(&BoogieExpr::var(rname), rty)
+            {
                 let meta = self.ctx.alloc_assert(
                     return_span,
                     None,
@@ -3925,7 +3929,7 @@ fn lower_rhs_with_alloc(
                 }
                 for (p, a) in callee.params.iter().zip(args.iter()) {
                     let la = lower_expr(pb.ctx, a, &pb.env, fuel.clone());
-                    if let Some(tc) = pb.ctx.type_constraint(&la, &p.ty) {
+                    if let Some(tc) = pb.ctx.assert_type_constraint(&la, &a.ty, &p.ty) {
                         let meta = pb.ctx.alloc_assert(
                             a.span,
                             Some(p.span),
@@ -4715,8 +4719,8 @@ fn eval_parallel_rhs(
         if !matches!(prepared[idx], PreparedLhs::Other) {
             emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, &target_ty, e.span, rel_span, out);
         }
-        if let Some(tc) = pb.ctx.type_constraint(&coerced, &target_ty)
-            && !matches!(prepared[idx], PreparedLhs::Other)
+        if !matches!(prepared[idx], PreparedLhs::Other)
+            && let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, &target_ty)
         {
             let meta = pb.ctx.alloc_assert(
                 e.span,
@@ -4984,7 +4988,7 @@ fn lower_var_decl_assign_init(
                         Some(*vsp),
                         out,
                     );
-                    if let Some(tc) = pb.ctx.type_constraint(&coerced, vty) {
+                    if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, vty) {
                         let meta = pb.ctx.alloc_assert(
                             e.span,
                             Some(*vsp),
@@ -5165,22 +5169,30 @@ fn lower_assign_single_rhs_expr(
     out: &mut Vec<BoogieCmd>,
 ) -> BoogieExpr {
     let fuel = Some(default_fuel());
-    let (lv, rspan) = if let Some((tup_var, rhs_sp)) = unpack.tup {
+    let (lv, rspan, src_ty) = if let Some((tup_var, rhs_sp)) = unpack.tup {
         let proj = BoogieExpr::app(
             format!("_System.Tuple{}._{}", unpack.lhs_len, unpack.idx),
             vec![BoogieExpr::var(tup_var)],
         );
-        (pb.ctx.unbox_expr(proj, ty), *rhs_sp)
+        (pb.ctx.unbox_expr(proj, ty), *rhs_sp, None)
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
         let raw = lower_rhs_with_alloc(pb, e, fuel, out);
-        (pb.ctx.coerce_to_expected_sort(raw, &e.ty, ty), e.span)
+        (
+            pb.ctx.coerce_to_expected_sort(raw, &e.ty, ty),
+            e.span,
+            Some(&e.ty),
+        )
     } else {
         let tmp = pb.ctx.fresh_var(prefix);
         pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(ty)));
         out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
-        (BoogieExpr::var(tmp), sp)
+        (BoogieExpr::var(tmp), sp, None)
     };
-    if let Some(tc) = pb.ctx.type_constraint(&lv, ty) {
+    let tc_opt = match src_ty {
+        Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty),
+        None => pb.ctx.type_constraint(&lv, ty),
+    };
+    if let Some(tc) = tc_opt {
         let meta = pb.ctx.alloc_assert(
             rspan,
             None,
@@ -5638,7 +5650,7 @@ fn lower_assign_local_item(
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
         emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, lty, e.span, Some(lsp), out);
-        if let Some(tc) = pb.ctx.type_constraint(&coerced, lty) {
+        if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
                 Some(lsp),
@@ -6702,7 +6714,7 @@ fn bind_method_call_arg(
             out.push(BoogieCmd::Assert(meta, old_alloc));
         }
         let coerced = pb.ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
-        if let Some(tc) = pb.ctx.type_constraint(&coerced, &p.ty) {
+        if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &a.ty, &p.ty) {
             let meta = pb.ctx.alloc_assert(
                 a.span,
                 Some(p.span),

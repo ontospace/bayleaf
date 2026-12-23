@@ -19,7 +19,8 @@ use bayleaf_core::{
 };
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
-    SolveReport, SolverVerdict, VcSolveResult, Z3Status, solve_vc_batches, solve_vcs_detailed,
+    SolveReport, SolverVerdict, VcSolveResult, Z3Status, solve_vc_batches_with_preamble,
+    solve_vcs_detailed,
 };
 use bayleaf_vc::{VerificationCondition, generate_isolated_vcs_for_proc, prepare_vcs_batched};
 
@@ -124,19 +125,43 @@ pub fn run_with_options(
     }
 }
 
+use std::sync::OnceLock;
+use std::time::Instant;
+
+static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn profile_enabled() -> bool {
+    *PROFILE_ENABLED.get_or_init(|| {
+        std::env::var("BAYLEAF_PROFILE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 fn run_resolve_or_verify(
     opts: &DafnyOptions,
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
+    let prof = profile_enabled();
+    let t_total = Instant::now();
     let program = match load_and_parse(opts, stdin_override, stdout, "<input>") {
         Ok(p) => p,
         Err(exit) => return exit,
     };
+    let load_parse_us = if prof {
+        t_total.elapsed().as_micros()
+    } else {
+        0
+    };
 
+    let t_resolve = Instant::now();
     let resolved = match resolve_loaded(&program, opts, stdout) {
         Ok(r) => r,
         Err(exit) => return exit,
+    };
+    let resolve_us = if prof {
+        t_resolve.elapsed().as_micros()
+    } else {
+        0
     };
 
     let has_warnings = !resolved.warnings.is_empty();
@@ -163,15 +188,22 @@ fn run_resolve_or_verify(
         return ExitValue::Success;
     }
 
+    let t_rewrite = Instant::now();
     let rewritten = rewrite_program(&resolved, opts);
+    let rewrite_us = if prof {
+        t_rewrite.elapsed().as_micros()
+    } else {
+        0
+    };
 
-    let exit = verify_rewritten_program(
+    let exit = verify_rewritten_program_profiled(
         &rewritten,
         &program.sources,
         &program.primary_basename,
         opts,
         stdout,
         false,
+        prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
     );
     let final_exit = if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
         let _ = stdout.write_all(
@@ -188,7 +220,6 @@ fn run_resolve_or_verify(
     final_exit
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn verify_rewritten_program(
     rewritten: &bayleaf_rewrite::RewrittenProgram,
     sources: &SourceMap,
@@ -197,7 +228,30 @@ pub(crate) fn verify_rewritten_program(
     stdout: &mut impl io::Write,
     exit_when_done: bool,
 ) -> ExitValue {
+    verify_rewritten_program_profiled(
+        rewritten,
+        sources,
+        primary_basename,
+        opts,
+        stdout,
+        exit_when_done,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn verify_rewritten_program_profiled(
+    rewritten: &bayleaf_rewrite::RewrittenProgram,
+    sources: &SourceMap,
+    primary_basename: &str,
+    opts: &DafnyOptions,
+    stdout: &mut impl io::Write,
+    exit_when_done: bool,
+    prof_hdr: Option<(Instant, u128, u128, u128)>,
+) -> ExitValue {
+    let t_boogie = Instant::now();
     let boogie = translate_to_boogie(rewritten, opts);
+    let boogie_us = prof_hdr.map_or(0, |_| t_boogie.elapsed().as_micros());
     if let Some(bprint_path) = &opts.bprint
         && let Err(err) = write_file_creating_parents(bprint_path, &format_boogie_program(&boogie))
     {
@@ -209,16 +263,33 @@ pub(crate) fn verify_rewritten_program(
         return ExitValue::PreprocessingError;
     }
 
+    let t_vc = Instant::now();
     let mut prepared = prepare_vcs_batched(&boogie, opts, sources);
+    let vc_prepare_us = prof_hdr.map_or(0, |_| t_vc.elapsed().as_micros());
+    let num_vcs = prepared.vcs.len();
+    let num_batches = prepared.batches.len();
+    let shared_bytes = prepared.shared_preamble.len();
+    let mut batch_unsat_count = 0_usize;
+    let fallback_count: usize;
+    let mut batch_solve_us = 0_u128;
+    let mut fallback_solve_us = 0_u128;
     let mut report = if prepared.batches.is_empty() {
-        solve_vcs_detailed(&prepared.vcs, opts)
+        let t_fb = Instant::now();
+        let r = solve_vcs_detailed(&prepared.vcs, opts);
+        fallback_solve_us = prof_hdr.map_or(0, |_| t_fb.elapsed().as_micros());
+        fallback_count = num_vcs;
+        r
     } else {
-        let batch_results = solve_vc_batches(&prepared.batches, opts);
+        let t_b = Instant::now();
+        let batch_results =
+            solve_vc_batches_with_preamble(&prepared.batches, &prepared.shared_preamble, opts);
+        batch_solve_us = prof_hdr.map_or(0, |_| t_b.elapsed().as_micros());
         let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
         let mut fallback_indices: Vec<usize> = Vec::new();
         let batches = std::mem::take(&mut prepared.batches);
         for (batch, bres) in batches.iter().zip(batch_results) {
             if bres.status == Z3Status::Unsat {
+                batch_unsat_count += 1;
                 let n = u64::try_from(batch.vc_indices.len().max(1)).unwrap_or(1);
                 for &vc_idx in &batch.vc_indices {
                     results[vc_idx] = Some(VcSolveResult {
@@ -238,12 +309,15 @@ pub(crate) fn verify_rewritten_program(
                 }
             }
         }
+        fallback_count = fallback_indices.len();
         if !fallback_indices.is_empty() {
+            let t_fallback = Instant::now();
             let fallback_vcs: Vec<VerificationCondition> = fallback_indices
                 .iter()
                 .map(|&idx| prepared.vcs[idx].clone())
                 .collect();
             let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
+            fallback_solve_us = prof_hdr.map_or(0, |_| t_fallback.elapsed().as_micros());
             for (orig_idx, mut res) in fallback_indices.into_iter().zip(fb_report.results) {
                 res.vc_index = orig_idx;
                 results[orig_idx] = Some(res);
@@ -282,6 +356,13 @@ pub(crate) fn verify_rewritten_program(
     };
     let vcs = prepared.vcs;
     retry_timed_out_large_vcs_isolated(&boogie, &vcs, &mut report.results, opts);
+    if let Some((t_total, load_parse_us, resolve_us, rewrite_us)) = prof_hdr {
+        let total_us = t_total.elapsed().as_micros();
+        eprintln!(
+            "{{\"profile\":\"bayleaf\",\"load_parse_us\":{load_parse_us},\"resolve_us\":{resolve_us},\"rewrite_us\":{rewrite_us},\"boogie_us\":{boogie_us},\"vc_prepare_us\":{vc_prepare_us},\"batch_solve_us\":{batch_solve_us},\"fallback_solve_us\":{fallback_solve_us},\"total_us\":{total_us},\"procs\":{},\"vcs\":{num_vcs},\"batches\":{num_batches},\"batch_unsat\":{batch_unsat_count},\"fallback_vcs\":{fallback_count},\"shared_bytes\":{shared_bytes}}}",
+            boogie.procs.len()
+        );
+    }
 
     let mut verified_count = 0_usize;
     let mut error_count = 0_usize;

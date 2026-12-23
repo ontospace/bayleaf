@@ -868,6 +868,94 @@ impl<'a> LowerCtx<'a> {
         self.type_constraint_at(expr, ty, 0)
     }
 
+    #[must_use]
+    pub fn ty_has_refinement_constraint(&self, ty: &Ty) -> bool {
+        let mut visited = HashSet::new();
+        self.ty_has_refinement_rec(ty, &mut visited)
+    }
+
+    fn ty_has_refinement_rec(&self, ty: &Ty, visited: &mut HashSet<(DefId, String)>) -> bool {
+        match ty {
+            Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::Ordinal | Ty::Field => false,
+            Ty::BitVec(w) => *w == 0,
+            Ty::Nat
+            | Ty::Subset { .. }
+            | Ty::Arrow { .. }
+            | Ty::Class { .. }
+            | Ty::Trait { .. }
+            | Ty::Array { .. }
+            | Ty::Object { .. }
+            | Ty::Opaque { .. }
+            | Ty::TypeParam { .. }
+            | Ty::Proxy(_)
+            | Ty::Error => true,
+            Ty::Newtype { id, base, .. } => {
+                self.newtypes_by_id
+                    .get(id)
+                    .is_some_and(|nt| nt.constraint.is_some())
+                    || self.ty_has_refinement_rec(base, visited)
+            }
+            Ty::Seq(inner)
+            | Ty::Set(inner)
+            | Ty::ISet(inner)
+            | Ty::MultiSet(inner)
+            | Ty::Ghost(inner) => self.ty_has_refinement_rec(inner, visited),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                self.ty_has_refinement_rec(k, visited) || self.ty_has_refinement_rec(v, visited)
+            }
+            Ty::Tuple(elems) => elems.iter().any(|e| self.ty_has_refinement_rec(e, visited)),
+            Ty::Datatype { id, args, .. } => {
+                if args.iter().any(|a| self.ty_has_refinement_rec(a, visited)) {
+                    return true;
+                }
+                let key = (*id, canonical_ty_list_key(args));
+                if !visited.insert(key) {
+                    return false;
+                }
+                let Some(dt) = self.datatypes_by_id.get(id) else {
+                    return true;
+                };
+                if dt.type_params.len() != args.len() {
+                    return true;
+                }
+                let mapping: Vec<(u32, Ty)> = dt
+                    .type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(tp, arg)| (tp.id, arg.clone()))
+                    .collect();
+                for ctor in &dt.ctors {
+                    for field in &ctor.params {
+                        let inst_ty = if mapping.is_empty() {
+                            field.ty.clone()
+                        } else {
+                            field.ty.substitute_params(&mapping)
+                        };
+                        if self.ty_has_refinement_rec(&inst_ty, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn assert_type_constraint(
+        &self,
+        expr: &BoogieExpr,
+        src_ty: &Ty,
+        dst_ty: &Ty,
+    ) -> Option<BoogieExpr> {
+        let src = unwrap_ghost_ty(src_ty);
+        let dst = unwrap_ghost_ty(dst_ty);
+        if !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst) {
+            return None;
+        }
+        self.type_constraint(expr, dst_ty)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn type_constraint_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
         match ty {
@@ -1815,4 +1903,66 @@ fn dt_is_self_recursive(dt: &DatatypeHir) -> bool {
     dt.ctors
         .iter()
         .any(|ctor| ctor.params.iter().any(|f| ty_mentions_def(&f.ty, dt.id)))
+}
+
+fn unwrap_ghost_ty(ty: &Ty) -> &Ty {
+    let mut cur = ty;
+    while let Ty::Ghost(inner) = cur {
+        cur = inner;
+    }
+    cur
+}
+
+fn ty_is_concrete_without_opaque(ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam { .. } | Ty::Error | Ty::Opaque { .. } | Ty::Proxy(_) => false,
+        Ty::Datatype { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => {
+            args.iter().all(ty_is_concrete_without_opaque)
+        }
+        Ty::Subset { base, args, .. } => {
+            ty_is_concrete_without_opaque(base) && args.iter().all(ty_is_concrete_without_opaque)
+        }
+        Ty::Newtype { base, .. }
+        | Ty::Seq(base)
+        | Ty::Set(base)
+        | Ty::ISet(base)
+        | Ty::MultiSet(base)
+        | Ty::Ghost(base)
+        | Ty::Array { elem: base, .. } => ty_is_concrete_without_opaque(base),
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            ty_is_concrete_without_opaque(k) && ty_is_concrete_without_opaque(v)
+        }
+        Ty::Tuple(elems) => elems.iter().all(ty_is_concrete_without_opaque),
+        Ty::Arrow { params, ret, .. } => {
+            params.iter().all(ty_is_concrete_without_opaque) && ty_is_concrete_without_opaque(ret)
+        }
+        _ => true,
+    }
+}
+
+fn same_plain_concrete_ty(src: &Ty, dst: &Ty) -> bool {
+    match (src, dst) {
+        (
+            Ty::Datatype {
+                id: id1, args: a1, ..
+            },
+            Ty::Datatype {
+                id: id2, args: a2, ..
+            },
+        ) => id1 == id2 && a1 == a2 && a1.iter().all(ty_is_concrete_without_opaque),
+        (Ty::Tuple(e1), Ty::Tuple(e2)) => {
+            e1.len() == e2.len() && e1 == e2 && e1.iter().all(ty_is_concrete_without_opaque)
+        }
+        (Ty::Seq(a), Ty::Seq(b))
+        | (Ty::Set(a), Ty::Set(b))
+        | (Ty::ISet(a), Ty::ISet(b))
+        | (Ty::MultiSet(a), Ty::MultiSet(b)) => a == b && ty_is_concrete_without_opaque(a),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) | (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => {
+            k1 == k2
+                && v1 == v2
+                && ty_is_concrete_without_opaque(k1)
+                && ty_is_concrete_without_opaque(v1)
+        }
+        _ => false,
+    }
 }

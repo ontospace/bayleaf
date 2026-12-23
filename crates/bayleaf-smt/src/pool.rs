@@ -14,7 +14,7 @@ use crate::inproc::{
 
 /// Time cap for one disjunctive batch check. A batch that needs longer is
 /// cheaper to split into its members than to keep searching.
-const BATCH_CHECK_CAP_MS: u64 = 250;
+const BATCH_CHECK_CAP_MS: u64 = 400;
 use crate::z3::{Z3Status, Z3Worker, query_z3_version};
 use crate::{SolverVerdict, VcSolveResult};
 
@@ -35,6 +35,18 @@ pub struct BatchSolveResult {
 #[must_use]
 pub fn solve_vc_batches(
     batches: &[bayleaf_vc::VcBatch],
+    opts: &DafnyOptions,
+) -> Vec<BatchSolveResult> {
+    solve_vc_batches_with_preamble(batches, "", opts)
+}
+
+/// Solve disjunctive VC batches in parallel, reusing a pre-loaded `shared_preamble`
+/// solver per worker thread via `push`/`pop` for every batch with `uses_shared`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn solve_vc_batches_with_preamble(
+    batches: &[bayleaf_vc::VcBatch],
+    shared_preamble: &str,
     opts: &DafnyOptions,
 ) -> Vec<BatchSolveResult> {
     if batches.is_empty() {
@@ -94,27 +106,41 @@ pub fn solve_vc_batches(
                 }
             }
         } else {
-            loop {
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                let Some(batch) = batches.get(idx) else {
-                    break;
-                };
-                let started = Instant::now();
-                // Fresh context per batch keeps Z3 search deterministic regardless of
-                // which worker thread picks the batch up.
-                let (status, resource_count) = with_batch_z3_context(|| {
-                    InProcZ3Worker::new().check_batch(&batch.smt2, BATCH_CHECK_CAP_MS)
-                });
-                let res = BatchSolveResult {
-                    status,
-                    duration_micros: u64::try_from(started.elapsed().as_micros())
-                        .unwrap_or(u64::MAX),
-                    resource_count,
-                };
-                if let Ok(mut guard) = slots_ref[idx].lock() {
-                    *guard = Some(res);
+            with_batch_z3_context(|| {
+                let mut shared_solver = InProcZ3Worker::load_shared_preamble(shared_preamble);
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(batch) = batches.get(idx) else {
+                        break;
+                    };
+                    let started = Instant::now();
+                    let (status, resource_count) = if batch.uses_shared
+                        && !batch.smt2_delta.is_empty()
+                        && let Some(ref solver) = shared_solver
+                    {
+                        InProcZ3Worker::check_batch_on_solver(
+                            solver,
+                            &batch.smt2_delta,
+                            BATCH_CHECK_CAP_MS,
+                        )
+                        .unwrap_or_else(|| {
+                            shared_solver = InProcZ3Worker::load_shared_preamble(shared_preamble);
+                            InProcZ3Worker::new().check_batch(&batch.smt2, BATCH_CHECK_CAP_MS)
+                        })
+                    } else {
+                        InProcZ3Worker::new().check_batch(&batch.smt2, BATCH_CHECK_CAP_MS)
+                    };
+                    let res = BatchSolveResult {
+                        status,
+                        duration_micros: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                        resource_count,
+                    };
+                    if let Ok(mut guard) = slots_ref[idx].lock() {
+                        *guard = Some(res);
+                    }
                 }
-            }
+            });
         }
     };
 

@@ -296,6 +296,315 @@ fn write_plan_tail(out: &mut String, plan: &VcPlan) {
     out.push_str(")\n(check-sat)\n");
 }
 
+fn write_distinct_groups(out: &mut String, distinct_by_sort: &BTreeMap<String, Vec<String>>) {
+    for syms in distinct_by_sort.values() {
+        if syms.len() >= 2 {
+            out.push_str("(assert (distinct ");
+            for (i, sym) in syms.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(sym);
+            }
+            out.push_str("))\n");
+        }
+    }
+}
+
+/// Emit a reusable SMT-LIB2 preamble for the declarations shared across a file's VCs.
+///
+/// Omits `:timeout` and `:rlimit` so callers apply per-check limits before pushing frames.
+#[must_use]
+pub fn emit_shared_preamble(
+    shared_indices: &[usize],
+    cache: &DeclSmtCache<'_>,
+    opts: &DafnyOptions,
+) -> String {
+    let mut out = String::with_capacity(65_536);
+    out.push_str(BASE_Z3_BATCH_OPTIONS);
+    if opts.disable_nonlinear_arithmetic {
+        out.push_str("(set-option :smt.arith.nl false)\n");
+    }
+    out.push('\n');
+    out.push_str(CORE_SORTS_HEADER);
+
+    let mut declared_sorts: HashSet<&str> = HashSet::new();
+    for &idx in shared_indices {
+        if let BoogieDecl::Sort(name) = &cache.decls[idx]
+            && !is_core_sort_name(name)
+            && declared_sorts.insert(name.as_str())
+        {
+            out.push_str(cache.get(idx));
+        }
+    }
+
+    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &idx in shared_indices {
+        if let BoogieDecl::Const {
+            name, sort, unique, ..
+        } = &cache.decls[idx]
+        {
+            out.push_str(cache.get(idx));
+            if *unique {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                distinct_by_sort
+                    .entry(sname)
+                    .or_default()
+                    .push(smt_sym(name));
+            }
+        }
+    }
+    write_distinct_groups(&mut out, &distinct_by_sort);
+
+    for &idx in shared_indices {
+        if matches!(cache.decls[idx], BoogieDecl::Function { body: None, .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    for &idx in shared_indices {
+        if matches!(cache.decls[idx], BoogieDecl::Function { body: Some(_), .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    for &idx in shared_indices {
+        if matches!(
+            cache.decls[idx],
+            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+        ) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    out
+}
+
+fn write_delta_decls<S: std::hash::BuildHasher>(
+    out: &mut String,
+    items: &[(&VcPlan, &PrunedDecls<'_>)],
+    shared_set: &HashSet<usize, S>,
+    shared_indices: &[usize],
+    cache: &DeclSmtCache<'_>,
+    core_decl_count: usize,
+) {
+    let mut decl_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (k, (_, pruned)) in items.iter().enumerate() {
+        for &idx in &pruned.indices {
+            if !shared_set.contains(&idx) {
+                decl_members.entry(idx).or_default().push(k);
+            }
+        }
+    }
+    let delta_indices: Vec<usize> = decl_members.keys().copied().collect();
+
+    let mut declared_sorts: HashSet<&str> = HashSet::new();
+    for &idx in &delta_indices {
+        if let BoogieDecl::Sort(name) = &cache.decls[idx]
+            && !is_core_sort_name(name)
+            && declared_sorts.insert(name.as_str())
+        {
+            out.push_str(cache.get(idx));
+        }
+    }
+
+    let mut delta_unique_sorts: HashSet<String> = HashSet::new();
+    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &idx in &delta_indices {
+        if let BoogieDecl::Const {
+            name, sort, unique, ..
+        } = &cache.decls[idx]
+        {
+            out.push_str(cache.get(idx));
+            if *unique {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                delta_unique_sorts.insert(sname.clone());
+                distinct_by_sort
+                    .entry(sname)
+                    .or_default()
+                    .push(smt_sym(name));
+            }
+        }
+    }
+    if !delta_unique_sorts.is_empty() {
+        for &idx in shared_indices {
+            if let BoogieDecl::Const {
+                name,
+                sort,
+                unique: true,
+                ..
+            } = &cache.decls[idx]
+            {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                if delta_unique_sorts.contains(&sname) {
+                    distinct_by_sort
+                        .entry(sname)
+                        .or_default()
+                        .push(smt_sym(name));
+                }
+            }
+        }
+        write_distinct_groups(out, &distinct_by_sort);
+    }
+
+    for &idx in &delta_indices {
+        if matches!(cache.decls[idx], BoogieDecl::Function { body: None, .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    for &idx in &delta_indices {
+        if matches!(cache.decls[idx], BoogieDecl::Function { body: Some(_), .. }) {
+            out.push_str(cache.get(idx));
+        }
+    }
+    for &idx in &delta_indices {
+        if matches!(
+            cache.decls[idx],
+            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+        ) {
+            let rendered = cache.get(idx);
+            let members = decl_members.get(&idx).map_or(&[][..], Vec::as_slice);
+            if items.len() == 1 || idx < core_decl_count || members.len() == items.len() {
+                out.push_str(rendered);
+            } else if let Some(inner) = rendered
+                .strip_prefix("(assert ")
+                .and_then(|s| s.strip_suffix(")\n"))
+            {
+                if members.len() == 1 {
+                    let _ = writeln!(out, "(assert (=> bayleaf_batch_{} {inner}))", members[0]);
+                } else {
+                    out.push_str("(assert (=> (or");
+                    for &k in members {
+                        let _ = write!(out, " bayleaf_batch_{k}");
+                    }
+                    let _ = writeln!(out, ") {inner}))");
+                }
+            } else {
+                out.push_str(rendered);
+            }
+        }
+    }
+}
+
+/// Emit a batched SMT-LIB2 delta containing only declarations absent from `shared_indices`.
+#[must_use]
+pub fn emit_batched_smt2_delta<S: std::hash::BuildHasher>(
+    items: &[(&VcPlan, &PrunedDecls<'_>)],
+    shared_set: &HashSet<usize, S>,
+    shared_indices: &[usize],
+    cache: &DeclSmtCache<'_>,
+    core_decl_count: usize,
+) -> String {
+    debug_assert!(!items.is_empty());
+    let mut out = String::with_capacity(8_192);
+    if items.len() > 1 {
+        for k in 0..items.len() {
+            let _ = writeln!(out, "(declare-const bayleaf_batch_{k} Bool)");
+        }
+        out.push_str("(assert (or");
+        for k in 0..items.len() {
+            let _ = write!(out, " bayleaf_batch_{k}");
+        }
+        out.push_str("))\n");
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                let _ = writeln!(
+                    out,
+                    "(assert (not (and bayleaf_batch_{i} bayleaf_batch_{j})))"
+                );
+            }
+        }
+    }
+
+    write_delta_decls(
+        &mut out,
+        items,
+        shared_set,
+        shared_indices,
+        cache,
+        core_decl_count,
+    );
+
+    let mut prefixes = Vec::with_capacity(items.len());
+    let mut local_sets = Vec::with_capacity(items.len());
+    for (k, (plan, _)) in items.iter().enumerate() {
+        let prefix = format!("b{k}_");
+        let mut locals: HashSet<&str> =
+            HashSet::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
+        for (vname, _) in &plan.dsa_vars {
+            locals.insert(vname.as_str());
+        }
+        for (bname, _) in &plan.bool_defs {
+            locals.insert(bname.as_str());
+        }
+        for (vname, vsort) in &plan.dsa_vars {
+            out.push_str("(declare-const ");
+            write_smt_sym_prefixed(&mut out, &prefix, vname);
+            out.push(' ');
+            write_smt_sort(&mut out, vsort);
+            out.push_str(")\n");
+        }
+        for (bname, _) in &plan.bool_defs {
+            out.push_str("(declare-const ");
+            write_smt_sym_prefixed(&mut out, &prefix, bname);
+            out.push_str(" Bool)\n");
+        }
+        let mut shadowed = Vec::new();
+        for (bname, bdef) in &plan.bool_defs {
+            out.push_str("(assert (= ");
+            write_smt_sym_prefixed(&mut out, &prefix, bname);
+            out.push(' ');
+            write_smt_expr_prefixed(&mut out, bdef, &prefix, &locals, &mut shadowed);
+            out.push_str("))\n");
+        }
+        prefixes.push(prefix);
+        local_sets.push(locals);
+    }
+
+    let mut shadowed = Vec::new();
+    if items.len() == 1 {
+        out.push_str("(assert ");
+        write_smt_expr_prefixed(
+            &mut out,
+            &items[0].0.goal_formula,
+            &prefixes[0],
+            &local_sets[0],
+            &mut shadowed,
+        );
+        out.push_str(")\n(check-sat)\n");
+    } else {
+        for (k, (plan, _)) in items.iter().enumerate() {
+            let _ = write!(out, "(assert (=> bayleaf_batch_{k} ");
+            write_smt_expr_prefixed(
+                &mut out,
+                &plan.goal_formula,
+                &prefixes[k],
+                &local_sets[k],
+                &mut shadowed,
+            );
+            out.push_str("))\n");
+        }
+        out.push_str("(check-sat)\n");
+    }
+    out
+}
+
+/// Emit a single-VC SMT-LIB2 delta containing only declarations absent from `shared_indices`.
+#[must_use]
+pub fn emit_vc_delta_smt2<S: std::hash::BuildHasher>(
+    plan: &VcPlan,
+    pruned: &PrunedDecls<'_>,
+    shared_set: &HashSet<usize, S>,
+    shared_indices: &[usize],
+    cache: &DeclSmtCache<'_>,
+) -> String {
+    let mut out = String::with_capacity(8_192);
+    let items = [(plan, pruned)];
+    write_delta_decls(&mut out, &items, shared_set, shared_indices, cache, 0);
+    write_plan_tail(&mut out, plan);
+    out
+}
+
 #[must_use]
 pub fn emit_smt2_cached(
     plan: &VcPlan,
