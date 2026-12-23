@@ -3,13 +3,15 @@ use std::collections::HashSet;
 use bayleaf_core::Span;
 use bayleaf_syntax::{BinOp, CompKind, Expr, Ident, Pattern, QuantKind, TypeExpr, UnOp};
 
-use crate::decl_resolve::resolve_type_expr;
-use crate::hir::{
+use crate::model::hir::{
     MapMemberKind, ResolvedProgram, TypeParamHir, TypedExpr, TypedExprKind, TypedMatchCaseExpr,
     TypedPattern, VarDeclHir,
 };
-use crate::scope::{DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
-use crate::types::{DefId, LocalId, Ty};
+use crate::model::scope::{
+    DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+};
+use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::decl_resolve::resolve_type_expr;
 
 fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     let m = &ctx.modules[mod_idx];
@@ -91,7 +93,7 @@ fn is_assignable_subtype_opts(
                 return true;
             }
             (Ty::Trait { id, .. }, Ty::Class { .. }) => {
-                return crate::pretype::implements_trait(program, want, *id);
+                return crate::passes::pretype::implements_trait(program, want, *id);
             }
             (Ty::Seq(a), Ty::Seq(b))
             | (Ty::Set(a), Ty::Set(b))
@@ -304,7 +306,7 @@ pub fn is_assignable_subtype(program: &ResolvedProgram, got: &Ty, want: &Ty) -> 
                 .iter()
                 .any(|b| is_assignable_subtype(program, b, want))
         }),
-        (_, Ty::Trait { id, .. }) => crate::pretype::implements_trait(program, got, *id),
+        (_, Ty::Trait { id, .. }) => crate::passes::pretype::implements_trait(program, got, *id),
         (_, Ty::Object { .. }) => matches!(
             got,
             Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. }
@@ -408,7 +410,7 @@ fn find_common_trait_join(program: &ResolvedProgram, a: &Ty, b: &Ty) -> CommonTr
     let (traits_a, n1) = collect_implemented_traits(program, a);
     let common: Vec<(DefId, String, Vec<Ty>)> = traits_a
         .into_iter()
-        .filter(|(tid, _, _)| crate::pretype::implements_trait(program, b, *tid))
+        .filter(|(tid, _, _)| crate::passes::pretype::implements_trait(program, b, *tid))
         .collect();
     if common.is_empty() {
         return CommonTraitJoin::None;
@@ -418,7 +420,7 @@ fn find_common_trait_join(program: &ResolvedProgram, a: &Ty, b: &Ty) -> CommonTr
         .filter(|(tid, _, _)| {
             !common.iter().any(|(other_id, other_name, other_args)| {
                 other_id != tid
-                    && crate::pretype::implements_trait(
+                    && crate::passes::pretype::implements_trait(
                         program,
                         &Ty::Trait {
                             id: *other_id,
@@ -507,7 +509,7 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
     }
 }
 
-fn coerce_int_lit_ty(expected: Option<&Ty>, unifier: &mut crate::unify::TypeUnifier) -> Ty {
+fn coerce_int_lit_ty(expected: Option<&Ty>, unifier: &mut crate::model::unify::TypeUnifier) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
         Some(Ty::Proxy(_)) | None => unifier.fresh_int_proxy(),
         Some(Ty::BitVec(w)) => Ty::BitVec(w),
@@ -533,7 +535,7 @@ fn coerce_int_lit_ty(expected: Option<&Ty>, unifier: &mut crate::unify::TypeUnif
     }
 }
 
-fn coerce_real_lit_ty(expected: Option<&Ty>, unifier: &crate::unify::TypeUnifier) -> Ty {
+fn coerce_real_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
         Some(ref nt @ Ty::Newtype { ref base, .. })
             if matches!(base.unwrap_newtype_and_subset_base(), Ty::Real) =>
@@ -549,7 +551,7 @@ fn coerce_real_lit_ty(expected: Option<&Ty>, unifier: &crate::unify::TypeUnifier
     }
 }
 
-fn coerce_bool_lit_ty(expected: Option<&Ty>, unifier: &crate::unify::TypeUnifier) -> Ty {
+fn coerce_bool_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
         Some(ref nt @ Ty::Newtype { ref base, .. })
             if matches!(base.unwrap_newtype_and_subset_base(), Ty::Bool) =>
@@ -565,7 +567,7 @@ fn coerce_bool_lit_ty(expected: Option<&Ty>, unifier: &crate::unify::TypeUnifier
     }
 }
 
-fn coerce_char_lit_ty(expected: Option<&Ty>, unifier: &crate::unify::TypeUnifier) -> Ty {
+fn coerce_char_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
         Some(ref nt @ Ty::Newtype { ref base, .. })
             if matches!(base.unwrap_newtype_and_subset_base(), Ty::Char) =>
@@ -1048,7 +1050,7 @@ fn resolve_spec_expr(
             }
         }
         Expr::StmtExpr { stmt, expr, span } => {
-            let r_stmt = crate::stmt_resolve::resolve_stmt(ctx, scope, stmt);
+            let r_stmt = crate::passes::stmt_resolve::resolve_stmt(ctx, scope, stmt);
             let r_expr = resolve_expr(ctx, scope, expr, expected);
             let ty = r_expr.ty.clone();
             TypedExpr {
@@ -2179,8 +2181,11 @@ fn resolve_let_var_ty(
                 r_rhs.get(ridx).map(|e| {
                     let rt = ctx.unifier.resolve(&e.ty);
                     if spec.is_bind
-                        && let Some(ext_ty) =
-                            crate::pretype::lookup_member_type_on_ty(&ctx.program, &rt, "Extract")
+                        && let Some(ext_ty) = crate::passes::pretype::lookup_member_type_on_ty(
+                            &ctx.program,
+                            &rt,
+                            "Extract",
+                        )
                     {
                         match ext_ty {
                             Ty::Arrow { ret, .. } => *ret,
@@ -2193,12 +2198,18 @@ fn resolve_let_var_ty(
             };
             if let Some((rhs_idx, path)) = &bv.destruct_path {
                 base_rhs(*rhs_idx)
-                    .and_then(|t| crate::stmt_resolve::resolve_destructured_ty(ctx, &t, path))
+                    .and_then(|t| {
+                        crate::passes::stmt_resolve::resolve_destructured_ty(ctx, &t, path)
+                    })
                     .unwrap_or_else(|| ctx.unifier.fresh_proxy())
             } else if spec.vars.len() > 1 && r_rhs.len() == 1 {
                 base_rhs(0)
                     .and_then(|bt| {
-                        crate::stmt_resolve::resolve_destructured_ty(ctx, &bt, &[(None, idx)])
+                        crate::passes::stmt_resolve::resolve_destructured_ty(
+                            ctx,
+                            &bt,
+                            &[(None, idx)],
+                        )
                     })
                     .unwrap_or_else(|| ctx.unifier.fresh_proxy())
             } else {
@@ -2221,11 +2232,15 @@ fn is_let_var_field_ghost(
     }
     if let Some((rhs_idx, path)) = &bv.destruct_path {
         r_rhs.get(*rhs_idx).is_some_and(|re| {
-            crate::stmt_resolve::is_destructured_ghost(ctx, &ctx.unifier.resolve(&re.ty), path)
+            crate::passes::stmt_resolve::is_destructured_ghost(
+                ctx,
+                &ctx.unifier.resolve(&re.ty),
+                path,
+            )
         })
     } else if spec.vars.len() > 1 && r_rhs.len() == 1 {
         r_rhs.first().is_some_and(|re| {
-            crate::stmt_resolve::is_destructured_ghost(
+            crate::passes::stmt_resolve::is_destructured_ghost(
                 ctx,
                 &ctx.unifier.resolve(&re.ty),
                 &[(None, idx)],
@@ -2259,8 +2274,8 @@ fn resolve_let_expr(
     }
     if spec.is_bind && !spec.is_such_that && r_rhs.len() == 1 && {
         let rhs0_ty = ctx.unifier.resolve(&r_rhs[0].ty);
-        crate::stmt_resolve::has_failure_member(ctx, &rhs0_ty, "IsFailure")
-            && crate::stmt_resolve::has_failure_member(ctx, &rhs0_ty, "PropagateFailure")
+        crate::passes::stmt_resolve::has_failure_member(ctx, &rhs0_ty, "IsFailure")
+            && crate::passes::stmt_resolve::has_failure_member(ctx, &rhs0_ty, "PropagateFailure")
     } {
         return resolve_bind_let_expr(ctx, scope, spec, r_rhs.remove(0), expected);
     }
@@ -2272,7 +2287,7 @@ fn resolve_let_expr(
         let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, &spec, bv, idx, &r_rhs);
         let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
             let rty = ctx.unifier.resolve(&ty);
-            crate::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
+            crate::passes::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
         } else {
             None
         };
@@ -2351,7 +2366,7 @@ fn resolve_bind_let_expr(
         ty,
         span: spec.span,
     };
-    let fail_expr = match crate::stmt_resolve::resolve_tmp_member(
+    let fail_expr = match crate::passes::stmt_resolve::resolve_tmp_member(
         ctx,
         scope,
         &tmp_name,
@@ -2360,10 +2375,10 @@ fn resolve_bind_let_expr(
         Some(&Ty::Bool),
         spec.span,
     ) {
-        crate::stmt_resolve::TmpMemberResolved::Expr(e) => e,
-        crate::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Bool),
+        crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
+        crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Bool),
     };
-    let prop_expr = match crate::stmt_resolve::resolve_tmp_member(
+    let prop_expr = match crate::passes::stmt_resolve::resolve_tmp_member(
         ctx,
         scope,
         &tmp_name,
@@ -2372,17 +2387,17 @@ fn resolve_bind_let_expr(
         expected,
         spec.span,
     ) {
-        crate::stmt_resolve::TmpMemberResolved::Expr(e) => e,
-        crate::stmt_resolve::TmpMemberResolved::Method(..) => {
+        crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
+        crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => {
             err_expr(expected.cloned().unwrap_or(Ty::Error))
         }
     };
-    let else_expr = if crate::stmt_resolve::has_failure_member(ctx, &tmp_ty, "Extract") {
-        let ext_expr = match crate::stmt_resolve::resolve_tmp_member(
+    let else_expr = if crate::passes::stmt_resolve::has_failure_member(ctx, &tmp_ty, "Extract") {
+        let ext_expr = match crate::passes::stmt_resolve::resolve_tmp_member(
             ctx, scope, &tmp_name, &tmp_ty, "Extract", None, spec.span,
         ) {
-            crate::stmt_resolve::TmpMemberResolved::Expr(e) => e,
-            crate::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Error),
+            crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
+            crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Error),
         };
         let else_rhs = vec![ext_expr];
         let inner_spec = LetExprSpec {
@@ -2398,7 +2413,7 @@ fn resolve_bind_let_expr(
                 spec.is_ghost || is_let_var_field_ghost(ctx, &inner_spec, bv, idx, &else_rhs);
             let zero_ctor = if bv.destruct_path.is_some() && bv.ty.is_none() {
                 let rty = ctx.unifier.resolve(&ty);
-                crate::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
+                crate::passes::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
             } else {
                 None
             };
@@ -2540,7 +2555,7 @@ fn wrap_destructured_let(
 
 pub(crate) struct DestructuredBindings {
     pub(crate) tmp_vars: Vec<VarDeclHir>,
-    pub(crate) ctor_asserts: Vec<crate::hir::TypedStmt>,
+    pub(crate) ctor_asserts: Vec<crate::model::hir::TypedStmt>,
     pub(crate) kept_vars: Vec<VarDeclHir>,
     pub(crate) extracted_rhs: Vec<TypedExpr>,
 }
@@ -2597,10 +2612,10 @@ pub(crate) fn build_destruct_bindings(
         if bv.destruct_path.is_some()
             && bv.ty.is_none()
             && let Some((dt_id, ctor_idx)) =
-                crate::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &ext.ty, &bv.name.name)
+                crate::passes::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &ext.ty, &bv.name.name)
         {
-            ctor_asserts.push(crate::hir::TypedStmt {
-                kind: crate::hir::TypedStmtKind::Assert {
+            ctor_asserts.push(crate::model::hir::TypedStmt {
+                kind: crate::model::hir::TypedStmtKind::Assert {
                     label: None,
                     expr: TypedExpr {
                         kind: TypedExprKind::DatatypeDiscriminator {
@@ -3234,7 +3249,9 @@ fn resolve_ident_on_this(
     if let Some(resolved) = resolve_non_heap_member(ctx, &this_expr, this_ty, name, span) {
         return Some(resolved);
     }
-    if let Some(member_ty) = crate::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, name) {
+    if let Some(member_ty) =
+        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, name)
+    {
         let owner = lookup_field_owner_on_ty(ctx, this_ty, name);
         return Some(TypedExpr {
             kind: TypedExprKind::FieldRead {
@@ -3277,10 +3294,13 @@ fn resolve_ident_expr(
         if let Some(cid) = lookup_const_by_owner(ctx, owner_id, name)
             && let Some(c) = ctx.const_decl(cid)
         {
-            let owner_ty = crate::stmt_resolve::owner_self_ty_public(&ctx.program, owner_id);
+            let owner_ty =
+                crate::passes::stmt_resolve::owner_self_ty_public(&ctx.program, owner_id);
             let ty = owner_ty
                 .as_ref()
-                .and_then(|ot| crate::pretype::lookup_member_type_on_ty(&ctx.program, ot, name))
+                .and_then(|ot| {
+                    crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, ot, name)
+                })
                 .unwrap_or_else(|| c.ty.clone());
             return TypedExpr {
                 kind: TypedExprKind::ConstRef(cid, c.name.clone(), None),
@@ -3522,7 +3542,7 @@ fn resolve_value_def_in_mod(
 
 fn choose_ctor_type_args(
     ctx: &mut ResolverCtx,
-    dt: &crate::hir::DatatypeHir,
+    dt: &crate::model::hir::DatatypeHir,
     explicit: &[Ty],
     expected: Option<&Ty>,
 ) -> Vec<Ty> {
@@ -3544,7 +3564,7 @@ fn choose_ctor_type_args(
 
 fn instantiate_ctor(
     ctx: &ResolverCtx,
-    dt: &crate::hir::DatatypeHir,
+    dt: &crate::model::hir::DatatypeHir,
     ctor_idx: usize,
     type_args: &[Ty],
     args: Vec<TypedExpr>,
@@ -3813,7 +3833,7 @@ struct MemberLookupSpec<'a> {
 fn resolve_typedef_const_ty(
     ctx: &mut ResolverCtx,
     tdef: &TypeDef,
-    c: &crate::hir::ConstHir,
+    c: &crate::model::hir::ConstHir,
     receiver_ta: &[Ty],
     span: Span,
 ) -> Ty {
@@ -3864,7 +3884,9 @@ fn resolve_typedef_const_ty(
         _ => None,
     };
     owner_ty
-        .and_then(|oty| crate::pretype::lookup_member_type_on_ty(&ctx.program, &oty, &c.name))
+        .and_then(|oty| {
+            crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &oty, &c.name)
+        })
         .unwrap_or_else(|| c.ty.substitute_params(&mapping))
 }
 
@@ -3979,7 +4001,7 @@ fn resolve_module_member(
     None
 }
 
-fn fn_arrow_kind(f: &crate::hir::FunctionHir) -> bayleaf_syntax::ArrowKind {
+fn fn_arrow_kind(f: &crate::model::hir::FunctionHir) -> bayleaf_syntax::ArrowKind {
     if !f.reads.is_empty() {
         bayleaf_syntax::ArrowKind::Total
     } else if !f.requires.is_empty() {
@@ -4110,7 +4132,7 @@ fn resolve_member_on_resolved_rec(
         && let Some(c) = ctx.const_decl(cid)
     {
         let member_ty =
-            crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
+            crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
                 .unwrap_or_else(|| c.ty.clone());
         return TypedExpr {
             kind: TypedExprKind::ConstRef(
@@ -4133,7 +4155,7 @@ fn resolve_member_on_resolved_rec(
         return resolved;
     }
     if let Some(member_ty) =
-        crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
+        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
     {
         let owner = lookup_field_owner_on_ty(ctx, &rec_ty, member_name);
         return TypedExpr {
@@ -4885,7 +4907,7 @@ fn resolve_this_ident_call(
         ));
     }
     if let Some(raw_member_ty) =
-        crate::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, &id.name)
+        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, &id.name)
     {
         let member_ty =
             apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(&raw_member_ty));
@@ -5120,7 +5142,7 @@ fn resolve_member_call_on_resolved_rec(
         );
     }
     if let Some(raw_member_ty) =
-        crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, &member.name)
+        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, &member.name)
     {
         let member_ty =
             apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(&raw_member_ty));
@@ -5321,7 +5343,7 @@ fn collect_mod_opaque_substs(
 
 fn build_fn_call_type_mapping(
     ctx: &mut ResolverCtx,
-    f: &crate::hir::FunctionHir,
+    f: &crate::model::hir::FunctionHir,
     receiver: Option<&TypedExpr>,
     targs: &[Ty],
 ) -> Vec<(u32, Ty)> {
@@ -7002,7 +7024,8 @@ pub(crate) fn build_destructured_expr(
                 let Some(dt) = ctx.datatype(dt_id).cloned() else {
                     break;
                 };
-                let Some(ctor) = crate::stmt_resolve::find_destruct_ctor(&dt, ctor_opt.as_deref())
+                let Some(ctor) =
+                    crate::passes::stmt_resolve::find_destruct_ctor(&dt, ctor_opt.as_deref())
                 else {
                     break;
                 };
@@ -7366,7 +7389,7 @@ fn resolve_ident_pattern(
             span: ident.span,
         };
     }
-    if let Some(crate::scope::ValueDef::Const(cid)) =
+    if let Some(crate::model::scope::ValueDef::Const(cid)) =
         ctx.lookup_value_in_mod(scope.mod_idx, &ident.name)
     {
         let (ty, valid_init) = ctx.const_decl(cid).map_or_else(

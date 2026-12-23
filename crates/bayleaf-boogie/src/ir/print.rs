@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProgram, BoogieSort};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProgram, BoogieSort};
 
 /// Format a [`BoogieProgram`] as Boogie 3.5.5 source text for `--bprint`.
 #[must_use]

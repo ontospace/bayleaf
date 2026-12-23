@@ -6,13 +6,13 @@ use bayleaf_syntax::{
     TypeCharacteristic, TypeParam, TypeSynonymRhs, UnOp, VarInit, Witness,
 };
 
-use crate::decl_resolve::PendingUnits;
-use crate::hir::{
+use crate::model::hir::{
     FunctionHir, MethodHir, TypeParamHir, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
     TypedVarInit,
 };
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, LocalId, Ty};
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::decl_resolve::PendingUnits;
 
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 
@@ -1515,7 +1515,7 @@ impl HirVisitor for SuchThatEqCollector {
                 let ids: Vec<LocalId> = lhs
                     .iter()
                     .filter_map(|l| match l {
-                        crate::hir::TypedAssignLhs::Local(id, ..) => Some(*id),
+                        crate::model::hir::TypedAssignLhs::Local(id, ..) => Some(*id),
                         _ => None,
                     })
                     .collect();

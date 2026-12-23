@@ -3,12 +3,12 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::ExportDecl;
 
-use crate::hir::{
+use crate::model::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, OpaqueTypeHir,
     ResolvedProgram, SubsetTypeHir, TraitHir,
 };
-use crate::types::{DefId, LocalId, Ty};
-use crate::unify::TypeUnifier;
+use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::unify::TypeUnifier;
 
 #[derive(Debug, Clone)]
 pub enum TypeDef {
@@ -17,7 +17,7 @@ pub enum TypeDef {
     Opaque(DefId),
     Synonym {
         id: DefId,
-        params: Vec<crate::hir::TypeParamHir>,
+        params: Vec<crate::model::hir::TypeParamHir>,
         rhs: Ty,
     },
     Newtype {
@@ -122,7 +122,7 @@ pub struct RefinedMethodInfo {
 }
 
 pub type SynonymAstEntry = (
-    Vec<crate::hir::TypeParamHir>,
+    Vec<crate::model::hir::TypeParamHir>,
     HashMap<String, u32>,
     bayleaf_syntax::TypeExpr,
 );
@@ -140,7 +140,7 @@ pub struct ResolverCtx {
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
     pub export_const_tys: HashMap<(usize, DefId), Ty>,
-    pub synonym_tps: HashMap<DefId, Vec<crate::hir::TypeParamHir>>,
+    pub synonym_tps: HashMap<DefId, Vec<crate::model::hir::TypeParamHir>>,
     pub synonym_ast: HashMap<DefId, SynonymAstEntry>,
     pub datatype_owner_mod: HashMap<DefId, usize>,
     pub type_system_refresh: bool,

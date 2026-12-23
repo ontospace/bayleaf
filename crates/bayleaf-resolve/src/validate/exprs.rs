@@ -3,10 +3,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bayleaf_core::Span;
 use bayleaf_syntax::{BinOp, FunctionKind, QuantKind, UnOp};
 
-use crate::decl_resolve::PendingUnits;
-use crate::hir::{TypedDecreases, TypedExpr, TypedExprKind, TypedPattern};
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, Ty};
+use crate::model::hir::{TypedDecreases, TypedExpr, TypedExprKind, TypedPattern};
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, Ty};
+use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, is_inc};
 use super::types::{is_cast_or_is_compatible, is_static_subset_of};

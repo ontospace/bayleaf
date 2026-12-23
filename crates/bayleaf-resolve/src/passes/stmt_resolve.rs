@@ -7,21 +7,23 @@ use bayleaf_syntax::{
     TypeSynonymRhs, UnOp, VarInit,
 };
 
-use crate::decl_resolve::{
-    PendingUnits, attr_bool, has_attr, make_local_scope_for_callable, resolve_type_expr,
-};
-use crate::expr_resolve::{
-    conjoin_binder_ranges, fill_default_arg_slots, resolve_bound_vars,
-    resolve_bound_vars_with_domains, resolve_expr, resolve_new_expr, resolve_pattern,
-    try_extract_module_path,
-};
-use crate::hir::{
+use crate::model::hir::{
     ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
     TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedStmt,
     TypedStmtKind, TypedVarInit, VarDeclHir,
 };
-use crate::scope::{DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
-use crate::types::{DefId, LocalId, Ty};
+use crate::model::scope::{
+    DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+};
+use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::decl_resolve::{
+    PendingUnits, attr_bool, has_attr, make_local_scope_for_callable, resolve_type_expr,
+};
+use crate::passes::expr_resolve::{
+    conjoin_binder_ranges, fill_default_arg_slots, resolve_bound_vars,
+    resolve_bound_vars_with_domains, resolve_expr, resolve_new_expr, resolve_pattern,
+    try_extract_module_path,
+};
 
 pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
     resolve_newtype_constraints(ctx, pending);
@@ -406,7 +408,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
 }
 
-fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::decl_resolve::PendingIterator) {
+fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve::PendingIterator) {
     let body_this = ctx
         .method(it.move_next_id)
         .and_then(|m| m.this_param.clone());
@@ -560,7 +562,7 @@ fn find_owner_valid_fn(ctx: &ResolverCtx, owner: DefId) -> Option<DefId> {
     })
 }
 
-fn owner_fields(ctx: &ResolverCtx, owner: DefId) -> Vec<crate::hir::FieldHir> {
+fn owner_fields(ctx: &ResolverCtx, owner: DefId) -> Vec<crate::model::hir::FieldHir> {
     ctx.class_decl(owner)
         .map(|c| c.fields.clone())
         .or_else(|| ctx.trait_decl(owner).map(|t| t.fields.clone()))
@@ -674,7 +676,7 @@ fn build_valid_field_conjunct(
     owner: DefId,
     this_expr: &TypedExpr,
     this_repr: &TypedExpr,
-    fld: &crate::hir::FieldHir,
+    fld: &crate::model::hir::FieldHir,
     span: Span,
 ) -> Option<TypedExpr> {
     let f_expr = TypedExpr {
@@ -978,13 +980,13 @@ fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         );
         let r_constraint = resolve_expr(ctx, &mut scope, constraint, Some(&Ty::Bool));
         let r_witness = match witness.as_ref() {
-            Some(bayleaf_syntax::Witness::Star) => crate::hir::TypedWitness::Star,
+            Some(bayleaf_syntax::Witness::Star) => crate::model::hir::TypedWitness::Star,
             Some(bayleaf_syntax::Witness::Expr { expr: w_expr, .. }) => {
                 let rw = resolve_expr(ctx, &mut scope, w_expr, Some(&sub.base));
                 let _ = ctx.unifier.unify(&sub.base, &rw.ty);
-                crate::hir::TypedWitness::Expr(rw)
+                crate::model::hir::TypedWitness::Expr(rw)
             }
-            None => crate::hir::TypedWitness::Default,
+            None => crate::model::hir::TypedWitness::Default,
         };
         let resolved_base = ctx.unifier.resolve(&sub.base);
         let _ = ctx.unifier.unify(&sub.base, &resolved_base);
@@ -1022,13 +1024,13 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             .as_ref()
             .map(|c| resolve_expr(ctx, &mut scope, c, Some(&Ty::Bool)));
         let r_witness = match &pn.decl.witness {
-            Some(bayleaf_syntax::Witness::Star) => crate::hir::TypedWitness::Star,
+            Some(bayleaf_syntax::Witness::Star) => crate::model::hir::TypedWitness::Star,
             Some(bayleaf_syntax::Witness::Expr { expr: w_expr, .. }) => {
                 let rw = resolve_expr(ctx, &mut scope, w_expr, Some(&nt.base));
                 let _ = ctx.unifier.unify(&nt.base, &rw.ty);
-                crate::hir::TypedWitness::Expr(rw)
+                crate::model::hir::TypedWitness::Expr(rw)
             }
-            None => crate::hir::TypedWitness::Default,
+            None => crate::model::hir::TypedWitness::Default,
         };
         let unresolved_base = pn.decl.base.is_none()
             && !pn.decl.is_refining
@@ -1919,7 +1921,7 @@ fn apply_autocontracts_to_fn(
     ctx: &ResolverCtx,
     scope: &LocalScope,
     autocontracts: &HashSet<DefId>,
-    pf: &crate::decl_resolve::PendingFunction,
+    pf: &crate::passes::decl_resolve::PendingFunction,
     fn_name: &str,
     is_static: bool,
     reads_star: bool,
@@ -2020,7 +2022,7 @@ fn apply_autocontracts_to_one_method(
     ctx: &mut ResolverCtx,
     autocontracts: &HashSet<DefId>,
     read_only: &HashSet<DefId>,
-    pm: &crate::decl_resolve::PendingMethod,
+    pm: &crate::passes::decl_resolve::PendingMethod,
 ) {
     if pm.decl.is_ghost || has_autocontracts_false(&pm.decl.attrs) {
         return;
@@ -3413,7 +3415,7 @@ fn resolve_var_decl_exprs(
             }
         }
     });
-    crate::expr_resolve::flush_deferred_in_bounds(ctx, in_start);
+    crate::passes::expr_resolve::flush_deferred_in_bounds(ctx, in_start);
     for v in &mut r_vars {
         v.ty = ctx.unifier.resolve(&v.ty);
     }
@@ -3488,7 +3490,7 @@ fn wrap_destructured_var_decl(
     is_ghost: bool,
     span: Span,
 ) -> TypedStmt {
-    let destruct = crate::expr_resolve::build_destruct_bindings(
+    let destruct = crate::passes::expr_resolve::build_destruct_bindings(
         ctx,
         vars,
         r_vars,
@@ -3749,9 +3751,9 @@ fn try_resolve_unannotated_local_rhs(
     } else if let Some(w) = widen_nullable_ref(&ctx.program, &lt, &rt) {
         Some(w)
     } else if !ctx.unifier.unify(&lt, &rt)
-        && !crate::expr_resolve::is_assignable_subtype(&ctx.program, &rt, &lt)
+        && !crate::passes::expr_resolve::is_assignable_subtype(&ctx.program, &rt, &lt)
     {
-        crate::expr_resolve::common_supertype(&ctx.program, &lt, &rt)
+        crate::passes::expr_resolve::common_supertype(&ctx.program, &lt, &rt)
     } else {
         None
     };
@@ -3804,8 +3806,8 @@ fn resolve_assign_exprs(
                 dims: d2, elem: e2, ..
             } = ctx.unifier.resolve(&rb.ty)
             && d1 == d2
-            && crate::expr_resolve::is_assignable_subtype(&ctx.program, &e2, &e1)
-            && crate::expr_resolve::is_assignable_subtype(&ctx.program, &e1, &e2)
+            && crate::passes::expr_resolve::is_assignable_subtype(&ctx.program, &e2, &e1)
+            && crate::passes::expr_resolve::is_assignable_subtype(&ctx.program, &e1, &e2)
         {
             r_rhs.push(TypedAssignRhs::Expr(resolve_expr(ctx, scope, e, None)));
             continue;
@@ -3924,7 +3926,7 @@ fn resolve_if_stmt(
     let in_start = ctx.deferred_in_bounds.len();
     let r_binders = resolve_guard_vars(ctx, scope, guard_vars);
     let r_cond = cond.map(|c| resolve_expr(ctx, scope, c, Some(&Ty::Bool)));
-    crate::expr_resolve::flush_deferred_in_bounds(ctx, in_start);
+    crate::passes::expr_resolve::flush_deferred_in_bounds(ctx, in_start);
     let mut r_then = resolve_block(ctx, scope, then_branch);
     if !r_binders.is_empty() {
         scope.pop_frame();
@@ -4328,10 +4330,14 @@ fn resolve_assign_lhs(
                 return Some(TypedAssignLhs::Local(b.id, id.name.clone(), b.ty, id.span));
             }
             if let Some((this_ty, _)) = scope.this_binding.clone()
-                && let Some(field_ty) =
-                    crate::pretype::lookup_member_type_on_ty(&ctx.program, &this_ty, &id.name)
+                && let Some(field_ty) = crate::passes::pretype::lookup_member_type_on_ty(
+                    &ctx.program,
+                    &this_ty,
+                    &id.name,
+                )
             {
-                let owner = crate::expr_resolve::lookup_field_owner_on_ty(ctx, &this_ty, &id.name);
+                let owner =
+                    crate::passes::expr_resolve::lookup_field_owner_on_ty(ctx, &this_ty, &id.name);
                 return Some(TypedAssignLhs::Field {
                     receiver: Box::new(TypedExpr {
                         kind: TypedExprKind::This,
@@ -4418,7 +4424,7 @@ fn resolve_assign_field_lhs(
 ) -> Option<TypedAssignLhs> {
     let rec = resolve_expr(ctx, scope, receiver, None);
     let rec_ty = ctx.unifier.resolve(&rec.ty);
-    let owner = crate::expr_resolve::lookup_field_owner_on_ty(ctx, &rec_ty, field_name);
+    let owner = crate::passes::expr_resolve::lookup_field_owner_on_ty(ctx, &rec_ty, field_name);
     let ty = if matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
         let res = ctx.unifier.fresh_proxy();
         if matches!(rec_ty, Ty::Proxy(_)) {
@@ -4432,7 +4438,7 @@ fn resolve_assign_field_lhs(
         }
         res
     } else if let Some(ft) =
-        crate::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, field_name)
+        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, field_name)
     {
         ft
     } else {
@@ -4516,7 +4522,7 @@ fn owner_type_param_ids(ctx: &ResolverCtx, owner_id: DefId) -> Vec<u32> {
 fn resolve_extract_ty(ctx: &ResolverCtx, rhs_ty: &Ty) -> Option<Ty> {
     let resolved = ctx.unifier.resolve(rhs_ty);
     let ext_ty = if let Some(ext_ty) =
-        crate::pretype::lookup_member_type_on_ty(&ctx.program, &resolved, "Extract")
+        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &resolved, "Extract")
     {
         match ext_ty {
             Ty::Arrow { ret, .. } => *ret,
@@ -4559,7 +4565,9 @@ fn check_bind_or_return_stmt(
     if matches!(resolved, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. }) {
         return;
     }
-    if crate::pretype::lookup_member_type_on_ty(&ctx.program, resolved, "IsFailure").is_none() {
+    if crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, resolved, "IsFailure")
+        .is_none()
+    {
         ctx.error(
             span,
             format!("member 'IsFailure' does not exist in type '{rhs0_ty}'"),
@@ -4585,7 +4593,7 @@ pub(crate) enum TmpMemberResolved {
 
 pub(crate) fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bool {
     let base = ty.unwrap_subset_base();
-    if crate::pretype::lookup_member_type_on_ty(&ctx.program, base, member).is_some() {
+    if crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, base, member).is_some() {
         return true;
     }
     let mut visited = HashSet::new();
@@ -4627,7 +4635,11 @@ pub(crate) fn resolve_tmp_member(
         return TmpMemberResolved::Method(call.method, call.type_args, call.receiver, call.args);
     }
     if matches!(
-        crate::pretype::lookup_member_type_on_ty(&ctx.program, tmp_ty.unwrap_subset_base(), member),
+        crate::passes::pretype::lookup_member_type_on_ty(
+            &ctx.program,
+            tmp_ty.unwrap_subset_base(),
+            member
+        ),
         Some(Ty::Arrow { .. })
     ) {
         TmpMemberResolved::Expr(resolve_expr(ctx, scope, &call_ast, expected))
@@ -5629,7 +5641,7 @@ fn resolve_method_callee(
 fn build_method_type_substs(
     ctx: &ResolverCtx,
     scope: &LocalScope,
-    m: &crate::hir::MethodHir,
+    m: &crate::model::hir::MethodHir,
     receiver: Option<&TypedExpr>,
     target_mod: Option<usize>,
     targs: &[Ty],
@@ -5642,7 +5654,7 @@ fn build_method_type_substs(
             || extra_type_args.to_vec(),
             |rec| {
                 let rty = ctx.unifier.resolve(&rec.ty);
-                crate::expr_resolve::project_owner_type_args(ctx, &rty, owner_id)
+                crate::passes::expr_resolve::project_owner_type_args(ctx, &rty, owner_id)
                     .unwrap_or_else(|| extra_type_args.to_vec())
             },
         );
@@ -5707,7 +5719,7 @@ fn freshen_raw_proxies(ctx: &mut ResolverCtx, ty: &Ty, cache: &mut HashMap<u32, 
 
 fn method_param_expected(
     ctx: &mut ResolverCtx,
-    m: &crate::hir::MethodHir,
+    m: &crate::model::hir::MethodHir,
     substs: &MethodCallSubsts,
     pidx: usize,
     proxy_cache: &mut HashMap<u32, Ty>,
@@ -5724,7 +5736,7 @@ fn method_param_expected(
 fn resolve_named_method_args(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
-    m: &crate::hir::MethodHir,
+    m: &crate::model::hir::MethodHir,
     target_mod: Option<usize>,
     clean_receiver: Option<&TypedExpr>,
     substs: &MethodCallSubsts,
@@ -5788,7 +5800,7 @@ fn resolve_named_method_args(
 fn resolve_method_call_args(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
-    m: &crate::hir::MethodHir,
+    m: &crate::model::hir::MethodHir,
     target_mod: Option<usize>,
     clean_receiver: Option<&TypedExpr>,
     substs: &MethodCallSubsts,
@@ -6042,10 +6054,10 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
     if segs.len() >= 2
         && let Some(tdef) = ctx.lookup_type_def(scope.mod_idx, &segs[..segs.len() - 1])
     {
-        if let Some(fid) = crate::expr_resolve::lookup_fn_in_typedef(ctx, &tdef, last) {
+        if let Some(fid) = crate::passes::expr_resolve::lookup_fn_in_typedef(ctx, &tdef, last) {
             return RevealLookup::Def(fid);
         }
-        if let Some(cid) = crate::expr_resolve::lookup_const_in_typedef(ctx, &tdef, last) {
+        if let Some(cid) = crate::passes::expr_resolve::lookup_const_in_typedef(ctx, &tdef, last) {
             return RevealLookup::Def(cid);
         }
     }
@@ -6060,7 +6072,7 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
     match ctx.lookup_value_in_mod(target_mod, last) {
         Some(ValueDef::Function(fid) | ValueDef::Const(fid)) => RevealLookup::Def(fid),
         Some(ValueDef::Method(_)) => {
-            RevealLookup::MethodError(crate::stmt_resolve::reveal_expr_span(expr))
+            RevealLookup::MethodError(crate::passes::stmt_resolve::reveal_expr_span(expr))
         }
         Some(ValueDef::Overloaded(candidates)) => candidates
             .into_iter()
@@ -6110,9 +6122,9 @@ fn reveal_expr_span(expr: &Expr) -> bayleaf_core::Span {
 
 #[must_use]
 pub(crate) fn find_destruct_ctor<'a>(
-    dt: &'a crate::hir::DatatypeHir,
+    dt: &'a crate::model::hir::DatatypeHir,
     ctor_opt: Option<&str>,
-) -> Option<&'a crate::hir::DatatypeCtorHir> {
+) -> Option<&'a crate::model::hir::DatatypeCtorHir> {
     ctor_opt.map_or_else(
         || (dt.ctors.len() == 1).then(|| &dt.ctors[0]),
         |cname| dt.ctors.iter().find(|c| c.name == cname),
@@ -6310,7 +6322,7 @@ fn widen_nullable_ref(program: &ResolvedProgram, lt: &Ty, rt: &Ty) -> Option<Ty>
         return None;
     }
     let compatible = matches!(rt, Ty::Object { nullable: true })
-        || crate::expr_resolve::is_assignable_subtype(program, rt, lt);
+        || crate::passes::expr_resolve::is_assignable_subtype(program, rt, lt);
     if !compatible {
         return None;
     }

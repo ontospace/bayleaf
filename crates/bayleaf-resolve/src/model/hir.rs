@@ -1,7 +1,7 @@
 use bayleaf_core::{FileId, Span};
 use bayleaf_syntax::{BinOp, CompKind, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
-use crate::types::{DefId, LocalId, Ty};
+use crate::model::types::{DefId, LocalId, Ty};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeParamHir {

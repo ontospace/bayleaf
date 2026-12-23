@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::types::Ty;
+use crate::model::types::Ty;
 
 /// Union-find type unification engine matching Dafny's legacy `TypeProxy` semantics.
 #[derive(Debug, Default, Clone)]

@@ -1,15 +1,14 @@
-pub mod ast;
+pub mod ir;
 pub mod lower;
-pub mod prelude;
-pub mod print;
 
-pub use ast::{
+pub use ir::ast::{
     AssertMeta, BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram,
     BoogieSort,
 };
+pub use ir::prelude::{build_core_theory, preprocess_prelude};
+pub use ir::print::format_boogie_program;
+pub use ir::{ast, prelude, print};
 pub use lower::translate_to_boogie;
-pub use prelude::{build_core_theory, preprocess_prelude};
-pub use print::format_boogie_program;
 
 #[cfg(test)]
 mod tests {

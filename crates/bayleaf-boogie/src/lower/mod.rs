@@ -13,10 +13,10 @@ use bayleaf_resolve::{
 };
 use bayleaf_rewrite::RewrittenProgram;
 
-use crate::ast::{
+use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram, BoogieSort,
 };
-use crate::prelude::{build_core_theory, preprocess_prelude};
+use crate::ir::prelude::{build_core_theory, preprocess_prelude};
 
 pub type LambdaCaptureKey = lambda_canon::LambdaCanonKey;
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);

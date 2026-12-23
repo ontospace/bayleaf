@@ -9,8 +9,8 @@ mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
 
-use crate::decl_resolve::PendingUnits;
-use crate::scope::ResolverCtx;
+use crate::model::scope::ResolverCtx;
+use crate::passes::decl_resolve::PendingUnits;
 
 pub use types::validate_pre_finalize;
 

@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bayleaf_core::{DafnyOptions, GeneralTraits, Span};
 use bayleaf_syntax::Expr;
 
-use crate::decl_resolve::PendingUnits;
-use crate::hir::{FieldHir, TypedDecreases};
-use crate::scope::ResolverCtx;
-use crate::types::{DefId, Ty};
+use crate::model::hir::{FieldHir, TypedDecreases};
+use crate::model::scope::ResolverCtx;
+use crate::model::types::{DefId, Ty};
+use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{has_attr, is_inc};
 
@@ -602,7 +602,7 @@ fn check_traits_and_overrides(
 
 fn check_newtype_parent_member_redecl(
     ctx: &ResolverCtx,
-    nt: &crate::hir::NewtypeHir,
+    nt: &crate::model::hir::NewtypeHir,
     diags: &mut Vec<(Span, String)>,
 ) {
     let mut parent_members: HashMap<&str, &str> = HashMap::new();

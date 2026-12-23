@@ -8,7 +8,7 @@ use bayleaf_resolve::{
     TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
-use crate::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
+use crate::ir::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
@@ -7748,7 +7748,7 @@ fn build_quant_ind_lt(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> Opt
         Ty::Set(_) => Some(BoogieExpr::and(
             BoogieExpr::app("Set#Subset", vec![smaller.clone(), larger.clone()]),
             BoogieExpr::Unary(
-                crate::ast::BUnOp::Not,
+                crate::ir::ast::BUnOp::Not,
                 Box::new(BoogieExpr::app(
                     "Set#Equal",
                     vec![smaller.clone(), larger.clone()],
@@ -7758,7 +7758,7 @@ fn build_quant_ind_lt(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> Opt
         Ty::MultiSet(_) => Some(BoogieExpr::and(
             BoogieExpr::app("MultiSet#Subset", vec![smaller.clone(), larger.clone()]),
             BoogieExpr::Unary(
-                crate::ast::BUnOp::Not,
+                crate::ir::ast::BUnOp::Not,
                 Box::new(BoogieExpr::app(
                     "MultiSet#Equal",
                     vec![smaller.clone(), larger.clone()],
@@ -7771,7 +7771,7 @@ fn build_quant_ind_lt(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> Opt
             Some(BoogieExpr::and(
                 BoogieExpr::app("Set#Subset", vec![ds.clone(), dl.clone()]),
                 BoogieExpr::Unary(
-                    crate::ast::BUnOp::Not,
+                    crate::ir::ast::BUnOp::Not,
                     Box::new(BoogieExpr::app("Set#Equal", vec![ds, dl])),
                 ),
             ))
@@ -8539,7 +8539,7 @@ fn lower_aggregate_assign_forall(
         BoogieExpr::neq(vo, BoogieExpr::var("null")),
         BoogieExpr::and(
             alloc_pre,
-            BoogieExpr::Unary(crate::ast::BUnOp::Not, Box::new(written)),
+            BoogieExpr::Unary(crate::ir::ast::BUnOp::Not, Box::new(written)),
         ),
     );
     out.push(BoogieCmd::Assume(BoogieExpr::Quant {

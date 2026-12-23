@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use bayleaf_resolve::{DatatypeHir, DefId, FunctionHir, LocalId, Ty, TypedExpr, TypedExprKind};
 use bayleaf_syntax::{BinOp, FunctionKind, UnOp};
 
-use crate::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
+use crate::ir::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
 use crate::lower::LowerCtx;
 use crate::lower::decls::is_twostate_fn;
 use crate::lower::expr::lower_expr;
@@ -1027,7 +1027,7 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
     k_ref: &TypedExpr,
     uses_heap: bool,
     base_env: &std::collections::HashMap<LocalId, BoogieExpr, S>,
-    out: &mut Vec<crate::ast::BoogieCmd>,
+    out: &mut Vec<crate::ir::ast::BoogieCmd>,
 ) {
     if m.induction_disabled || m.ensures.is_empty() || !m.modifies.is_empty() {
         return;
@@ -1185,11 +1185,11 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
     };
 
     if primary_qvars.is_empty() {
-        out.push(crate::ast::BoogieCmd::Assume(ih_formula));
+        out.push(crate::ir::ast::BoogieCmd::Assume(ih_formula));
     } else {
         let triggers = primary_triggers
             .unwrap_or_else(|| synthesize_boogie_triggers(&ih_formula, &primary_bound));
-        out.push(crate::ast::BoogieCmd::Assume(BoogieExpr::forall(
+        out.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::forall(
             primary_qvars,
             triggers,
             None,
@@ -1248,7 +1248,7 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
                     .unwrap_or(BoogieExpr::BoolLit(true));
                 let sec_formula = BoogieExpr::implies(lhs, rhs);
                 let sec_triggers = synthesize_boogie_triggers(&sec_formula, &bound_names);
-                out.push(crate::ast::BoogieCmd::Assume(BoogieExpr::forall(
+                out.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::forall(
                     qvars,
                     sec_triggers,
                     None,
