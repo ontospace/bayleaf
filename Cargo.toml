@@ -6,6 +6,7 @@ members = [
   "crates/bayleaf-rewrite",
   "crates/bayleaf-boogie",
   "crates/bayleaf-vc",
+  "crates/bayleaf-prover",
   "crates/bayleaf-smt",
   "crates/bayleaf-codegen",
   "crates/bayleaf-lsp",
@@ -47,6 +48,7 @@ bayleaf-resolve = { path = "crates/bayleaf-resolve", version = "0.4.0" }
 bayleaf-rewrite = { path = "crates/bayleaf-rewrite", version = "0.4.0" }
 bayleaf-boogie = { path = "crates/bayleaf-boogie", version = "0.4.0" }
 bayleaf-vc = { path = "crates/bayleaf-vc", version = "0.4.0" }
+bayleaf-prover = { path = "crates/bayleaf-prover", version = "0.4.0" }
 bayleaf-smt = { path = "crates/bayleaf-smt", version = "0.4.0" }
 bayleaf-codegen = { path = "crates/bayleaf-codegen", version = "0.4.0" }
 bayleaf-lsp = { path = "crates/bayleaf-lsp", version = "0.4.0" }

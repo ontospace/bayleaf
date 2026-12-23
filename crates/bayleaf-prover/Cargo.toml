@@ -1,0 +1,18 @@
+[package]
+name = "bayleaf-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Pure-Rust proof-producing fast-path prover with an independent proof checker."
+
+[dependencies]
+bayleaf-boogie.workspace = true
+bayleaf-vc.workspace = true
+
+[lints]
+workspace = true

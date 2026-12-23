@@ -140,6 +140,7 @@ fn vcs_to_json_mode(
     sources: &SourceMap,
     vcs: &[VerificationCondition],
     session_mode: bool,
+    proved_flags: Option<&[bool]>,
 ) -> String {
     let mut out = String::from("[");
     for (i, vc) in vcs.iter().enumerate() {
@@ -153,9 +154,12 @@ fn vcs_to_json_mode(
             vc.smt2.as_str()
         };
         if session_mode {
+            let proved = proved_flags
+                .and_then(|flags| flags.get(i).copied())
+                .unwrap_or(false);
             let _ = write!(
                 out,
-                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"uses_shared\":{},\"smt2\":{},\"flag_names\":[",
+                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"uses_shared\":{},\"proved_by_fast_path\":{proved},\"smt2\":{},\"flag_names\":[",
                 json_string(&vc.name),
                 json_string(&vc.member_name),
                 json_string(vc.kind),
@@ -205,7 +209,7 @@ fn vcs_to_json_mode(
 }
 
 fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
-    vcs_to_json_mode(sources, vcs, false)
+    vcs_to_json_mode(sources, vcs, false, None)
 }
 
 fn batches_to_json_mode(batches: &[VcBatch], session_mode: bool) -> String {
@@ -332,6 +336,13 @@ pub fn compile_to_vcs_session_filtered(
     let rewritten = rewrite_program(&resolved, &opts);
     let boogie = translate_to_boogie(&rewritten, &opts);
     let mut prepared = prepare_vcs_batched_filtered(&boogie, &opts, &sources, &prefixes);
+    let proved_flags: Vec<bool> = (0..prepared.vcs.len())
+        .map(|i| {
+            prepared.plan_and_pruned(i).is_some_and(|(plan, pruned)| {
+                bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned).is_some()
+            })
+        })
+        .collect();
     for i in 0..prepared.vcs.len() {
         prepared.materialize_vc_delta(i, &opts);
     }
@@ -340,7 +351,7 @@ pub fn compile_to_vcs_session_filtered(
         "{{\"ok\":{ok},\"diagnostics\":{},\"shared_preamble\":{},\"vcs\":{},\"batches\":{}}}",
         diagnostics_to_json(&sources, &resolved.warnings),
         json_string(&prepared.shared_preamble),
-        vcs_to_json_mode(&sources, &prepared.vcs, true),
+        vcs_to_json_mode(&sources, &prepared.vcs, true, Some(&proved_flags)),
         batches_to_json_mode(&prepared.batches, true)
     )
 }
@@ -576,6 +587,36 @@ method Pre_skip(w: World, k: int) returns (b: bool) { b := k in w.items; }
         assert!(
             sess_bad.contains("\"shared_preamble\":\"\""),
             "sess_bad={sess_bad}"
+        );
+
+        let provable = "\
+method Simple(x: int) returns (y: int)
+  requires x >= 0
+  ensures y >= 1
+{
+  y := x + 1;
+}
+";
+        let sp = compile_to_vcs_session(provable, "sp.dfy", 10);
+        assert!(sp.contains("\"ok\":true"), "sp={sp}");
+        assert!(
+            sp.contains("\"proved_by_fast_path\":true"),
+            "expected fast path proof on Simple: sp={sp}"
+        );
+
+        let invalid = "\
+method Bad(x: int) returns (y: int)
+  requires x >= 0
+  ensures y > 10
+{
+  y := x;
+}
+";
+        let si = compile_to_vcs_session(invalid, "si.dfy", 10);
+        assert!(si.contains("\"ok\":true"), "si={si}");
+        assert!(
+            si.contains("\"proved_by_fast_path\":false"),
+            "invalid method must not be proved by fast path: si={si}"
         );
     }
 }

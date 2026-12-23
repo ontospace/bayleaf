@@ -15,6 +15,7 @@ bayleaf-boogie.workspace = true
 bayleaf-codegen.workspace = true
 bayleaf-core.workspace = true
 bayleaf-lsp.workspace = true
+bayleaf-prover.workspace = true
 bayleaf-resolve.workspace = true
 bayleaf-rewrite.workspace = true
 bayleaf-smt.workspace = true

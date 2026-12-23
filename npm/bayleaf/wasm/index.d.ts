@@ -5,7 +5,7 @@ export type WasmVc = { index: number; name: string; member: string; kind: string
 export type WasmCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[] }
 export type WasmBatch = { vc_indices: number[]; smt2: string }
 export type WasmBatchedCompileResult = { ok: boolean; diagnostics: WasmDiagnostic[]; vcs: WasmVc[]; batches: WasmBatch[] }
-export type WasmSessionVc = WasmVc & { uses_shared: boolean }
+export type WasmSessionVc = WasmVc & { uses_shared: boolean; proved_by_fast_path?: boolean }
 export type WasmSessionBatch = WasmBatch & { uses_shared: boolean }
 export type WasmSessionCompileResult = {
   ok: boolean
