@@ -6,9 +6,7 @@ use std::str::FromStr;
 
 use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
 use bayleaf_vc::{PrunedDecls, VcPlan};
-use z3::ast::{
-    Array, Ast as _, BV, Bool, Dynamic, Int, Real, exists_const, forall_const, quantifier_const,
-};
+use z3::ast::{Array, Ast as _, BV, Bool, Dynamic, Int, Real, quantifier_const};
 use z3::{FuncDecl, Pattern, Solver, Sort, Symbol};
 
 /// Sentinel returned when a declaration or expression requires SMT-LIB2 fallback.
@@ -101,6 +99,7 @@ pub struct AstEnv<'a> {
     consts: HashMap<String, Dynamic>,
     unique_consts: BTreeMap<String, Vec<Dynamic>>,
     funcs: HashMap<String, FuncDecl>,
+    func_domains: HashMap<String, Vec<Sort>>,
     define_funs: HashMap<String, DefineFun<'a>>,
     shared_set: HashSet<usize>,
     /// Tracks delta entries inserted during the current frame for rollback on `pop`.
@@ -157,6 +156,7 @@ impl<'a> AstEnv<'a> {
             consts: HashMap::new(),
             unique_consts: BTreeMap::new(),
             funcs: HashMap::new(),
+            func_domains: HashMap::new(),
             define_funs: HashMap::new(),
             shared_set: shared_indices.iter().copied().collect(),
             undo_sorts: Vec::new(),
@@ -254,6 +254,7 @@ impl<'a> AstEnv<'a> {
         }
         for k in self.undo_funcs.drain(..) {
             self.funcs.remove(&k);
+            self.func_domains.remove(&k);
         }
         for k in self.undo_define_funs.drain(..) {
             self.define_funs.remove(&k);
@@ -521,6 +522,7 @@ impl<'a> AstEnv<'a> {
                 let ret_sort = self.translate_sort(ret)?;
                 let fd = FuncDecl::new(Symbol::String(name.clone()), &domain_refs, &ret_sort);
                 self.funcs.insert(name.clone(), fd);
+                self.func_domains.insert(name.clone(), domain);
                 if track_undo {
                     self.undo_funcs.push(name.clone());
                 }
@@ -733,6 +735,9 @@ impl<'a> AstEnv<'a> {
                     .as_array()
                     .ok_or(AstBridgeFallback)?;
                 let iv = self.translate_expr(idx, locals, scope, depth)?;
+                if av.get_sort().array_domain().as_ref() != Some(&iv.get_sort()) {
+                    return Err(AstBridgeFallback);
+                }
                 Ok(av.select(&iv))
             }
             BoogieExpr::Store(arr, idx, val) => {
@@ -742,6 +747,12 @@ impl<'a> AstEnv<'a> {
                     .ok_or(AstBridgeFallback)?;
                 let iv = self.translate_expr(idx, locals, scope, depth)?;
                 let vv = self.translate_expr(val, locals, scope, depth)?;
+                let sort = av.get_sort();
+                if sort.array_domain().as_ref() != Some(&iv.get_sort())
+                    || sort.array_range().as_ref() != Some(&vv.get_sort())
+                {
+                    return Err(AstBridgeFallback);
+                }
                 Ok(Dynamic::from_ast(&av.store(&iv, &vv)))
             }
             BoogieExpr::ConstArray(idx_sort, _val_sort, val) => {
@@ -837,6 +848,16 @@ impl<'a> AstEnv<'a> {
         for a in args {
             ev_args.push(self.translate_expr(a, locals, scope, depth)?);
         }
+        if let Some(domains) = self.func_domains.get(name) {
+            if domains.len() != ev_args.len() {
+                return Err(AstBridgeFallback);
+            }
+            for (expected, actual) in domains.iter().zip(&ev_args) {
+                if *expected != actual.get_sort() {
+                    return Err(AstBridgeFallback);
+                }
+            }
+        }
         let refs: Vec<&dyn z3::ast::Ast> = ev_args.iter().map(|a| a as &dyn z3::ast::Ast).collect();
         Ok(fd.apply(&refs))
     }
@@ -858,8 +879,9 @@ impl<'a> AstEnv<'a> {
         }
         let w = match weight {
             Some(v) if v < 0 => return Err(AstBridgeFallback),
-            Some(v) => u32::try_from(v).unwrap_or(0),
-            None => 0,
+            Some(v) => u32::try_from(v).unwrap_or(1),
+            // Match Z3 SMT-LIB2 parser default quantifier weight (1) rather than 0.
+            None => 1,
         };
         let mut inner_scope = scope.clone();
         let mut bounds: Vec<Dynamic> = Vec::with_capacity(vars.len());
@@ -873,6 +895,11 @@ impl<'a> AstEnv<'a> {
         for tg in triggers {
             if tg.is_empty() || !tg.iter().all(is_valid_smt_pattern) {
                 continue;
+            }
+            // Z3's C API rejects/panics on patterns that omit any bound variable.
+            // Fall back to SMT-LIB2 so Z3 applies its exact warning/handling semantics.
+            if !trigger_covers_all_vars(tg, vars) {
+                return Err(AstBridgeFallback);
             }
             let mut terms: Vec<Dynamic> = Vec::with_capacity(tg.len());
             for t in tg {
@@ -889,25 +916,69 @@ impl<'a> AstEnv<'a> {
         let bound_refs: Vec<&dyn z3::ast::Ast> =
             bounds.iter().map(|a| a as &dyn z3::ast::Ast).collect();
         let pat_refs: Vec<&Pattern> = patterns.iter().collect();
-        let q = if w == 0 {
-            if is_forall {
-                forall_const(&bound_refs, &pat_refs, &body_bool)
-            } else {
-                exists_const(&bound_refs, &pat_refs, &body_bool)
-            }
-        } else {
-            quantifier_const(
-                is_forall,
-                w,
-                Symbol::Int(0),
-                Symbol::Int(0),
-                &bound_refs,
-                &pat_refs,
-                &[],
-                &body_bool,
-            )
-        };
+        let q = quantifier_const(
+            is_forall,
+            w,
+            Symbol::Int(0),
+            Symbol::Int(0),
+            &bound_refs,
+            &pat_refs,
+            &[],
+            &body_bool,
+        );
         Ok(Dynamic::from_ast(&q))
+    }
+}
+
+fn trigger_covers_all_vars(tg: &[BoogieExpr], vars: &[(String, BoogieSort)]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for term in tg {
+        collect_free_vars(term, &mut seen);
+    }
+    vars.iter().all(|(name, _)| seen.contains(name.as_str()))
+}
+
+fn collect_free_vars<'a>(expr: &'a BoogieExpr, out: &mut HashSet<&'a str>) {
+    match expr {
+        BoogieExpr::Var(name) => {
+            out.insert(name.as_str());
+        }
+        BoogieExpr::App(_, args) => {
+            for a in args {
+                collect_free_vars(a, out);
+            }
+        }
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e)
+        | BoogieExpr::ConstArray(_, _, e) => collect_free_vars(e, out),
+        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+            collect_free_vars(l, out);
+            collect_free_vars(r, out);
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            collect_free_vars(c, out);
+            collect_free_vars(t, out);
+            collect_free_vars(e, out);
+        }
+        BoogieExpr::Let(binds, body) => {
+            for (_, v) in binds {
+                collect_free_vars(v, out);
+            }
+            collect_free_vars(body, out);
+        }
+        BoogieExpr::Quant { triggers, body, .. } => {
+            for t in triggers.iter().flatten() {
+                collect_free_vars(t, out);
+            }
+            collect_free_vars(body, out);
+        }
+        BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _) => {}
     }
 }
 
