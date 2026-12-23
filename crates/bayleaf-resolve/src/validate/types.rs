@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{ArrowKind, BinOp, Expr, UnOp};
@@ -825,13 +826,75 @@ fn type_param_mapping(dt: &DatatypeHir, args: &[Ty]) -> Vec<(u32, Ty)> {
         .collect()
 }
 
+/// State of one equality-support query.
+///
+/// The defining walk (`every_path`) follows each path on which no datatype id repeats, and accepts
+/// a repeated id without a look at its arguments. A query is false if and only if such a path ends
+/// at a type without equality. That walk is exponential, so `once_per_type` runs first and expands
+/// each `(id, args)` once:
+/// - If it finds a type without equality, the current path has no repeated id, so the query is
+///   false.
+/// - If an id repeats on the path with arguments that were not expanded, the type goes to
+///   `deferred`. If all deferred types also hold, no reachable type is without equality, so the
+///   query is true.
+/// - Otherwise the repeated id hides the failure on some paths, or the types grow without end.
+///   Only then `every_path` decides.
+#[derive(Default)]
+struct EqualityWalk {
+    on_path: HashSet<DefId>,
+    /// Argument lists already expanded for each id, or `None` to follow every path.
+    done: Option<HashMap<DefId, Vec<Vec<Ty>>>>,
+    deferred: Vec<Ty>,
+    expanded: usize,
+}
+
+impl EqualityWalk {
+    /// Limits for non-regular recursion such as `D<T> = Node(D<(T, T)>)`.
+    const MAX_EXPANDED: usize = 10_000;
+    const MAX_DEFERRED_LEN: usize = 1024;
+
+    fn once_per_type() -> Self {
+        Self {
+            done: Some(HashMap::new()),
+            ..Self::default()
+        }
+    }
+
+    fn every_path() -> Self {
+        Self::default()
+    }
+
+    /// Whether the constructors of datatype `ty`, with this `id` and `args`, need a visit now.
+    /// If so, the caller must remove `id` from `on_path` after the visit.
+    fn enter(&mut self, id: DefId, args: &[Ty], ty: &Ty) -> bool {
+        let on_path = self.on_path.contains(&id);
+        if let Some(done) = &mut self.done {
+            let seen = done.entry(id).or_default();
+            if seen.iter().any(|a| a == args) {
+                return false;
+            }
+            if on_path {
+                self.deferred.push(ty.clone());
+                return false;
+            }
+            seen.push(args.to_vec());
+            self.expanded += 1;
+        }
+        if on_path {
+            return false;
+        }
+        self.on_path.insert(id);
+        true
+    }
+}
+
 fn supports_equality_rec(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ty: &Ty,
     allow_unbounded_tp: bool,
     allow_iset_imap: bool,
-    visited: &mut HashSet<DefId>,
+    walk: &mut EqualityWalk,
 ) -> bool {
     match ty {
         Ty::Bool
@@ -851,23 +914,18 @@ fn supports_equality_rec(
         Ty::Arrow { .. } | Ty::Ghost(_) => false,
         Ty::ISet(_) | Ty::IMap(_, _) => allow_iset_imap,
         Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => {
-            supports_equality_rec(ctx, meta, t, allow_unbounded_tp, allow_iset_imap, visited)
+            supports_equality_rec(ctx, meta, t, allow_unbounded_tp, allow_iset_imap, walk)
         }
         Ty::Map(k, v) => {
-            supports_equality_rec(ctx, meta, k, allow_unbounded_tp, allow_iset_imap, visited)
-                && supports_equality_rec(ctx, meta, v, allow_unbounded_tp, allow_iset_imap, visited)
+            supports_equality_rec(ctx, meta, k, allow_unbounded_tp, allow_iset_imap, walk)
+                && supports_equality_rec(ctx, meta, v, allow_unbounded_tp, allow_iset_imap, walk)
         }
         Ty::Tuple(es) => es.iter().all(|e| {
-            supports_equality_rec(ctx, meta, e, allow_unbounded_tp, allow_iset_imap, visited)
+            supports_equality_rec(ctx, meta, e, allow_unbounded_tp, allow_iset_imap, walk)
         }),
-        Ty::Newtype { base, .. } | Ty::Subset { base, .. } => supports_equality_rec(
-            ctx,
-            meta,
-            base,
-            allow_unbounded_tp,
-            allow_iset_imap,
-            visited,
-        ),
+        Ty::Newtype { base, .. } | Ty::Subset { base, .. } => {
+            supports_equality_rec(ctx, meta, base, allow_unbounded_tp, allow_iset_imap, walk)
+        }
         Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.eq),
         Ty::TypeParam { id, name } => {
             allow_unbounded_tp
@@ -888,7 +946,7 @@ fn supports_equality_rec(
             {
                 return false;
             }
-            if !visited.insert(*id) {
+            if !walk.enter(*id, args, ty) {
                 return true;
             }
             let mapping = type_param_mapping(dt, args);
@@ -901,24 +959,46 @@ fn supports_equality_rec(
                         &concrete,
                         allow_unbounded_tp,
                         allow_iset_imap,
-                        visited,
+                        walk,
                     )
                 })
             });
-            visited.remove(id);
+            walk.on_path.remove(id);
             ok
         }
     }
 }
 
+fn supports_equality_with(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    ty: &Ty,
+    allow_unbounded_tp: bool,
+    allow_iset_imap: bool,
+) -> bool {
+    let holds = |ty: &Ty, walk: &mut EqualityWalk| {
+        supports_equality_rec(ctx, meta, ty, allow_unbounded_tp, allow_iset_imap, walk)
+    };
+    let mut walk = EqualityWalk::once_per_type();
+    if !holds(ty, &mut walk) {
+        return false;
+    }
+    while let Some(next) = walk.deferred.pop() {
+        let is_bounded = walk.expanded <= EqualityWalk::MAX_EXPANDED
+            && next.to_string().len() <= EqualityWalk::MAX_DEFERRED_LEN;
+        if !is_bounded || !holds(&next, &mut walk) {
+            return holds(ty, &mut EqualityWalk::every_path());
+        }
+    }
+    true
+}
+
 pub(super) fn supports_equality(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    let mut visited = HashSet::new();
-    supports_equality_rec(ctx, meta, ty, false, false, &mut visited)
+    supports_equality_with(ctx, meta, ty, false, false)
 }
 
 pub(super) fn supports_equality_tp_arg(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    let mut visited = HashSet::new();
-    supports_equality_rec(ctx, meta, ty, false, true, &mut visited)
+    supports_equality_with(ctx, meta, ty, false, true)
 }
 
 pub(super) fn supports_equality_concrete(
@@ -926,13 +1006,113 @@ pub(super) fn supports_equality_concrete(
     meta: &ValidationMeta,
     ty: &Ty,
 ) -> bool {
-    let mut visited = HashSet::new();
-    supports_equality_rec(ctx, meta, ty, true, false, &mut visited)
+    supports_equality_with(ctx, meta, ty, true, false)
+}
+
+/// Path of datatype instances for the auto-init and nonempty walks, with a memo of verdicts.
+///
+/// The verdict of an instance can depend on the path above it: the walks stop at
+/// [`PathWalk::MAX_DEPTH`] and at an instance that is already on the path. A verdict is kept only
+/// if neither stop applied, and is used again only where neither can apply. In that case a new
+/// visit would do exactly the same steps, so the verdict is the same.
+#[derive(Default)]
+struct PathWalk {
+    frames: Vec<PathFrame>,
+    memo: HashMap<Rc<str>, PathSubtree>,
+}
+
+struct PathFrame {
+    key: Rc<str>,
+    subtree: PathSubtree,
+    depends_on_path: bool,
+}
+
+/// What a visit to an instance found below it.
+struct PathSubtree {
+    verdict: bool,
+    /// Largest number of instances between this one and an instance reached from it.
+    height: usize,
+    /// All instances reached, this one included.
+    reached: HashSet<Rc<str>>,
+}
+
+enum PathEntry {
+    New,
+    OnPath,
+    TooDeep,
+}
+
+impl PathWalk {
+    const MAX_DEPTH: usize = 16;
+
+    fn recall(&mut self, key: &str) -> Option<bool> {
+        let known = self.memo.get(key)?;
+        if self.frames.len() + known.height >= Self::MAX_DEPTH
+            || self.frames.iter().any(|f| known.reached.contains(&f.key))
+        {
+            return None;
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            parent.subtree.absorb(known);
+        }
+        Some(known.verdict)
+    }
+
+    /// Put an instance on the path. After [`PathEntry::New`] the caller must call `leave`.
+    fn enter(&mut self, key: String) -> PathEntry {
+        if self.frames.len() >= Self::MAX_DEPTH {
+            for f in &mut self.frames {
+                f.depends_on_path = true;
+            }
+            return PathEntry::TooDeep;
+        }
+        if let Some(pos) = self.frames.iter().position(|f| *f.key == *key) {
+            // The repeat is internal to the visits that started at or above `pos`.
+            for f in self.frames.iter_mut().skip(pos + 1) {
+                f.depends_on_path = true;
+            }
+            if let Some(top) = self.frames.last_mut() {
+                top.subtree.height = top.subtree.height.max(1);
+            }
+            return PathEntry::OnPath;
+        }
+        let key: Rc<str> = key.into();
+        self.frames.push(PathFrame {
+            subtree: PathSubtree {
+                verdict: false,
+                height: 0,
+                reached: HashSet::from([Rc::clone(&key)]),
+            },
+            key,
+            depends_on_path: false,
+        });
+        PathEntry::New
+    }
+
+    fn leave(&mut self, verdict: bool) {
+        let Some(mut frame) = self.frames.pop() else {
+            return;
+        };
+        frame.subtree.verdict = verdict;
+        if let Some(parent) = self.frames.last_mut() {
+            parent.subtree.absorb(&frame.subtree);
+        }
+        if !frame.depends_on_path {
+            self.memo.insert(frame.key, frame.subtree);
+        }
+    }
+}
+
+impl PathSubtree {
+    fn absorb(&mut self, child: &Self) {
+        self.height = self.height.max(child.height + 1);
+        self.reached.extend(child.reached.iter().cloned());
+    }
 }
 
 pub(super) fn supports_auto_init(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    let mut visited = HashSet::new();
-    supports_auto_init_rec(ctx, meta, None, ty, &mut visited)
+    let mut walk = PathWalk::default();
+    supports_auto_init_rec(ctx, meta, None, ty, &mut walk)
 }
 
 pub(super) fn supports_auto_init_in_mod(
@@ -941,8 +1121,8 @@ pub(super) fn supports_auto_init_in_mod(
     viewer_mod: Option<usize>,
     ty: &Ty,
 ) -> bool {
-    let mut visited = HashSet::new();
-    supports_auto_init_rec(ctx, meta, viewer_mod, ty, &mut visited)
+    let mut walk = PathWalk::default();
+    supports_auto_init_rec(ctx, meta, viewer_mod, ty, &mut walk)
 }
 
 fn supports_auto_init_rec(
@@ -950,7 +1130,7 @@ fn supports_auto_init_rec(
     meta: &ValidationMeta,
     viewer_mod: Option<usize>,
     ty: &Ty,
-    visited: &mut HashSet<String>,
+    walk: &mut PathWalk,
 ) -> bool {
     match ty {
         Ty::Bool
@@ -975,23 +1155,19 @@ fn supports_auto_init_rec(
         | Ty::Object { nullable } => *nullable,
         Ty::Tuple(es) => es
             .iter()
-            .all(|e| supports_auto_init_rec(ctx, meta, viewer_mod, e, visited)),
+            .all(|e| supports_auto_init_rec(ctx, meta, viewer_mod, e, walk)),
         Ty::Subset { id, base, .. } => {
             match meta.subset_witness.get(id).copied().unwrap_or_default() {
                 WitnessKind::Star | WitnessKind::Ghost => false,
                 WitnessKind::Compiled => true,
-                WitnessKind::Default => {
-                    supports_auto_init_rec(ctx, meta, viewer_mod, base, visited)
-                }
+                WitnessKind::Default => supports_auto_init_rec(ctx, meta, viewer_mod, base, walk),
             }
         }
         Ty::Newtype { id, base, .. } => {
             match meta.newtype_witness.get(id).copied().unwrap_or_default() {
                 WitnessKind::Star | WitnessKind::Ghost => false,
                 WitnessKind::Compiled => true,
-                WitnessKind::Default => {
-                    supports_auto_init_rec(ctx, meta, viewer_mod, base, visited)
-                }
+                WitnessKind::Default => supports_auto_init_rec(ctx, meta, viewer_mod, base, walk),
             }
         }
         Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.auto_init),
@@ -1009,11 +1185,13 @@ fn supports_auto_init_rec(
                 return false;
             }
             let key = format!("{id:?}:{args:?}");
-            if visited.len() >= 16 {
-                return false;
+            if let Some(verdict) = walk.recall(&key) {
+                return verdict;
             }
-            if !visited.insert(key.clone()) {
-                return dt.is_codatatype;
+            match walk.enter(key) {
+                PathEntry::New => {}
+                PathEntry::TooDeep => return false,
+                PathEntry::OnPath => return dt.is_codatatype,
             }
             let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().any(|c| {
@@ -1023,30 +1201,30 @@ fn supports_auto_init_rec(
                         meta,
                         viewer_mod,
                         &p.ty.substitute_params(&mapping),
-                        visited,
+                        walk,
                     )
                 })
             });
-            visited.remove(&key);
+            walk.leave(ok);
             ok
         }
         Ty::Arrow { kind, ret, .. } => {
-            *kind != ArrowKind::Pure || supports_auto_init_rec(ctx, meta, viewer_mod, ret, visited)
+            *kind != ArrowKind::Pure || supports_auto_init_rec(ctx, meta, viewer_mod, ret, walk)
         }
-        Ty::Ghost(t) => supports_auto_init_rec(ctx, meta, viewer_mod, t, visited),
+        Ty::Ghost(t) => supports_auto_init_rec(ctx, meta, viewer_mod, t, walk),
     }
 }
 
 pub(super) fn supports_nonempty(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    let mut visited = HashSet::new();
-    supports_nonempty_rec(ctx, meta, ty, &mut visited)
+    let mut walk = PathWalk::default();
+    supports_nonempty_rec(ctx, meta, ty, &mut walk)
 }
 
 fn supports_nonempty_rec(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ty: &Ty,
-    visited: &mut HashSet<String>,
+    walk: &mut PathWalk,
 ) -> bool {
     match ty {
         Ty::Opaque { id, .. } => meta
@@ -1058,19 +1236,17 @@ fn supports_nonempty_rec(
             match meta.subset_witness.get(id).copied().unwrap_or_default() {
                 WitnessKind::Star => false,
                 WitnessKind::Compiled | WitnessKind::Ghost => true,
-                WitnessKind::Default => supports_nonempty_rec(ctx, meta, base, visited),
+                WitnessKind::Default => supports_nonempty_rec(ctx, meta, base, walk),
             }
         }
         Ty::Newtype { id, base, .. } => {
             match meta.newtype_witness.get(id).copied().unwrap_or_default() {
                 WitnessKind::Star => false,
                 WitnessKind::Compiled | WitnessKind::Ghost => true,
-                WitnessKind::Default => supports_nonempty_rec(ctx, meta, base, visited),
+                WitnessKind::Default => supports_nonempty_rec(ctx, meta, base, walk),
             }
         }
-        Ty::Tuple(es) => es
-            .iter()
-            .all(|e| supports_nonempty_rec(ctx, meta, e, visited)),
+        Ty::Tuple(es) => es.iter().all(|e| supports_nonempty_rec(ctx, meta, e, walk)),
         Ty::Datatype { id, args, .. } => {
             let Some(dt) = ctx.datatype(*id) else {
                 return true;
@@ -1079,16 +1255,19 @@ fn supports_nonempty_rec(
                 return false;
             }
             let key = format!("{id:?}:{args:?}");
-            if visited.len() >= 16 || !visited.insert(key.clone()) {
+            if let Some(verdict) = walk.recall(&key) {
+                return verdict;
+            }
+            if !matches!(walk.enter(key), PathEntry::New) {
                 return dt.is_codatatype;
             }
             let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().any(|c| {
                 c.params.iter().all(|p| {
-                    supports_nonempty_rec(ctx, meta, &p.ty.substitute_params(&mapping), visited)
+                    supports_nonempty_rec(ctx, meta, &p.ty.substitute_params(&mapping), walk)
                 })
             });
-            visited.remove(&key);
+            walk.leave(ok);
             ok
         }
         _ => true,
@@ -1312,12 +1491,10 @@ pub(super) fn check_def_type_args(
         if matches!(arg, Ty::Proxy(_) | Ty::Error) {
             continue;
         }
-        let eq_ok = if in_ghost && matches!(arg, Ty::TypeParam { .. }) {
-            true
-        } else {
-            supports_equality_tp_arg(ctx, meta, arg)
-        };
-        if req.eq && !eq_ok {
+        if req.eq
+            && !(in_ghost && matches!(arg, Ty::TypeParam { .. }))
+            && !supports_equality_tp_arg(ctx, meta, arg)
+        {
             diags.push((
                 span,
                 format!(
@@ -1455,4 +1632,223 @@ fn same_class_type_args_compatible(ctx: &ResolverCtx, a: &Ty, b: &Ty) -> bool {
                 .all(|(x, y)| same_class_type_args_compatible(ctx, x, y));
     }
     is_cast_or_is_compatible(ctx, a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use bayleaf_core::SourceMap;
+    use bayleaf_syntax::load_program_with_includes;
+
+    use super::*;
+    use crate::passes::decl_resolve::{
+        populate_signatures, register_declarations, resolve_type_synonyms_and_subsets,
+    };
+
+    fn with_types(src: &str, check: impl FnOnce(&ResolverCtx, &ValidationMeta)) {
+        let opts = DafnyOptions::default();
+        let mut sm = SourceMap::new();
+        let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+        assert_eq!(loaded.diagnostics, Vec::new());
+        let mut ctx = ResolverCtx::new();
+        let mut pending = PendingUnits::new();
+        for unit in &loaded.units {
+            register_declarations(
+                &mut ctx,
+                &unit.program.decls,
+                0,
+                unit.file_id,
+                false,
+                &opts,
+                &mut pending,
+            );
+        }
+        resolve_type_synonyms_and_subsets(&mut ctx, &pending);
+        populate_signatures(&mut ctx, &pending);
+        assert_eq!(ctx.diagnostics, Vec::new());
+        let meta = ValidationMeta::collect(&ctx, &pending, &opts);
+        check(&ctx, &meta);
+    }
+
+    fn datatype_ty(ctx: &ResolverCtx, name: &str, args: Vec<Ty>) -> Ty {
+        let dt = ctx.program.datatypes.iter().find(|d| d.name == name);
+        Ty::Datatype {
+            id: dt.expect("datatype must exist").id,
+            name: name.to_owned(),
+            args,
+        }
+    }
+
+    /// `layers` datatypes that each have eight fields of the next one; the last has `leaf`.
+    fn layered(layers: usize, wrap: &str, leaf: &str) -> String {
+        let mut src = "datatype Box<T> = Box(t: T) | NoBox\n".to_owned();
+        for l in 0..layers {
+            let next = if l + 1 == layers {
+                leaf.to_owned()
+            } else if wrap.is_empty() {
+                format!("L{}", l + 1)
+            } else {
+                format!("{wrap}<L{}>", l + 1)
+            };
+            let fields: Vec<String> = (0..8).map(|i| format!("f{l}_{i}: {next}")).collect();
+            let _ = writeln!(src, "datatype L{l} = C{l}({})", fields.join(", "));
+        }
+        src
+    }
+
+    /// Every datatype has a field of every datatype.
+    fn dense(n: usize, leaf: &str) -> String {
+        let mut src = String::new();
+        for d in 0..n {
+            let fields: Vec<String> = (0..n).map(|i| format!("g{d}_{i}: E{i}")).collect();
+            let _ = writeln!(
+                src,
+                "datatype E{d} = N{d}(v{d}: {leaf}) | M{d}({})",
+                fields.join(", ")
+            );
+        }
+        src
+    }
+
+    #[test]
+    fn equality_walk_ends_on_layered_and_dense_types() {
+        for (leaf, expected) in [("int", true), ("int -> int", false)] {
+            for wrap in ["", "seq"] {
+                with_types(&layered(40, wrap, leaf), |ctx, meta| {
+                    let ty = datatype_ty(ctx, "L0", Vec::new());
+                    assert_eq!(supports_equality(ctx, meta, &ty), expected);
+                    assert_eq!(supports_equality_tp_arg(ctx, meta, &ty), expected);
+                    assert_eq!(supports_equality_concrete(ctx, meta, &ty), expected);
+                });
+            }
+            with_types(&dense(40, leaf), |ctx, meta| {
+                let ty = datatype_ty(ctx, "E0", Vec::new());
+                assert_eq!(supports_equality(ctx, meta, &ty), expected);
+            });
+        }
+        // Each layer meets `Box` again with other arguments.
+        with_types(&layered(40, "Box", "int"), |ctx, meta| {
+            let ty = datatype_ty(ctx, "L0", Vec::new());
+            assert!(supports_equality(ctx, meta, &ty));
+        });
+    }
+
+    #[test]
+    fn equality_walk_keeps_the_verdict_of_a_repeated_generic_id() {
+        let src = "
+datatype Box<T> = Box(t: T)
+datatype A = A(b: Box<B>)
+datatype B = B(c: Box<C>)
+datatype C = C(f: int -> int)
+datatype D = D(b: Box<B>, c: C)
+datatype Pair<T> = Leaf(T) | Node(Pair<(T, T)>)
+datatype Grow<T> = GLeaf(T) | GNode(Grow<Box<T>>)
+datatype Odd<T> = OLeaf | ONode(Odd<int -> int>, T)
+";
+        with_types(src, |ctx, meta| {
+            let dt = |name: &str, args| datatype_ty(ctx, name, args);
+            let eq = |ty: &Ty| supports_equality(ctx, meta, ty);
+            // `Box<C>` is below `Box<B>` on the path, so its content is not examined.
+            assert!(eq(&dt("A", vec![])));
+            assert!(!eq(&dt("B", vec![])));
+            // The same function type is also reachable without a repeated id.
+            assert!(!eq(&dt("D", vec![])));
+            // Non-regular recursion must end.
+            for name in ["Pair", "Grow"] {
+                assert!(eq(&dt(name, vec![Ty::Int])));
+                assert!(!eq(&dt(name, vec![dt("C", vec![])])));
+            }
+            assert!(eq(&dt("Odd", vec![Ty::Int])));
+        });
+    }
+
+    #[test]
+    fn auto_init_and_nonempty_end_on_layered_types() {
+        for (leaf, expected) in [("int", true), ("object", false)] {
+            with_types(&layered(14, "", leaf), |ctx, meta| {
+                let ty = datatype_ty(ctx, "L0", Vec::new());
+                assert_eq!(supports_auto_init(ctx, meta, &ty), expected);
+                assert!(supports_nonempty(ctx, meta, &ty));
+            });
+        }
+    }
+
+    /// The auto-init walk without a memo, for datatypes with only `int` and datatype fields.
+    fn plain_auto_init(ctx: &ResolverCtx, ty: &Ty, path: &mut Vec<DefId>) -> bool {
+        let Ty::Datatype { id, .. } = ty else {
+            return true;
+        };
+        let dt = ctx.datatype(*id).expect("datatype must exist");
+        if path.len() >= 16 {
+            return false;
+        }
+        if path.contains(id) {
+            return dt.is_codatatype;
+        }
+        path.push(*id);
+        let ok = dt
+            .ctors
+            .iter()
+            .any(|c| c.params.iter().all(|p| plain_auto_init(ctx, &p.ty, path)));
+        path.pop();
+        ok
+    }
+
+    #[test]
+    fn auto_init_memo_agrees_with_the_plain_walk() {
+        let mut seed = 7_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        let mut verdicts = [0_usize; 2];
+        for round in 0..60 {
+            // The chain makes some paths reach the depth limit.
+            let n = 20_u32;
+            let mut src = String::new();
+            for d in 0..n {
+                let kind = if next(6) == 0 {
+                    "codatatype"
+                } else {
+                    "datatype"
+                };
+                let mut ctors = Vec::new();
+                for c in 0..=next(2) {
+                    let mut fields = Vec::new();
+                    if c == 0 && d + 1 < n {
+                        fields.push(format!("h{d}_{c}: T{}", d + 1));
+                    }
+                    if next(3) == 0 {
+                        // Mostly forward edges, and sometimes a back edge.
+                        let to = if next(4) == 0 {
+                            next(n)
+                        } else {
+                            (d + 1 + next(4)).min(n - 1)
+                        };
+                        fields.push(format!("k{d}_{c}: T{to}"));
+                    }
+                    if d + 1 == n {
+                        fields.clear();
+                    }
+                    fields.push(format!("i{d}_{c}: int"));
+                    ctors.push(format!("K{d}_{c}({})", fields.join(", ")));
+                }
+                let _ = writeln!(src, "{kind} T{d} = {}", ctors.join(" | "));
+            }
+            with_types(&src, |ctx, meta| {
+                for d in 0..n {
+                    let ty = datatype_ty(ctx, &format!("T{d}"), Vec::new());
+                    let expected = plain_auto_init(ctx, &ty, &mut Vec::new());
+                    assert_eq!(
+                        supports_auto_init(ctx, meta, &ty),
+                        expected,
+                        "round {round}, T{d}:\n{src}"
+                    );
+                    verdicts[usize::from(expected)] += 1;
+                }
+            });
+        }
+        assert!(verdicts[0] > 0 && verdicts[1] > 0);
+    }
 }

@@ -2078,11 +2078,8 @@ fn resolve_let_var_ty(
                 r_rhs.get(ridx).map(|e| {
                     let rt = ctx.unifier.resolve(&e.ty);
                     if spec.is_bind
-                        && let Some(ext_ty) = crate::passes::pretype::lookup_member_type_on_ty(
-                            &ctx.program,
-                            &rt,
-                            "Extract",
-                        )
+                        && let Some(ext_ty) =
+                            crate::passes::pretype::lookup_member_type_on_ty(ctx, &rt, "Extract")
                     {
                         match ext_ty {
                             Ty::Arrow { ret, .. } => *ret,
@@ -3071,9 +3068,7 @@ fn resolve_ident_on_this(
     if let Some(resolved) = resolve_non_heap_member(ctx, &this_expr, this_ty, name, span) {
         return Some(resolved);
     }
-    if let Some(member_ty) =
-        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, name)
-    {
+    if let Some(member_ty) = crate::passes::pretype::lookup_member_type_on_ty(ctx, this_ty, name) {
         let owner = lookup_field_owner_on_ty(ctx, this_ty, name);
         return Some(TypedExpr {
             kind: TypedExprKind::FieldRead {
@@ -3120,9 +3115,7 @@ fn resolve_ident_expr(
                 crate::passes::stmt_resolve::owner_self_ty_public(&ctx.program, owner_id);
             let ty = owner_ty
                 .as_ref()
-                .and_then(|ot| {
-                    crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, ot, name)
-                })
+                .and_then(|ot| crate::passes::pretype::lookup_member_type_on_ty(ctx, ot, name))
                 .unwrap_or_else(|| c.ty.clone());
             return TypedExpr {
                 kind: TypedExprKind::ConstRef(cid, c.name.clone(), None),
@@ -3133,23 +3126,23 @@ fn resolve_ident_expr(
         if let Some(fid) = lookup_fn_by_owner(ctx, owner_id, name) {
             return resolve_value_def(ctx, &ValueDef::Function(fid), type_args, span, expected);
         }
-        if let Some(dt) = ctx.datatype(owner_id).cloned()
+        if let Some(dt) = ctx.datatype(owner_id)
             && let Some(cidx) = dt.ctors.iter().position(|c| c.name == name)
             && dt.ctors[cidx].params.is_empty()
         {
-            let targs = choose_ctor_type_args(ctx, &dt, type_args, expected);
-            return instantiate_ctor(ctx, &dt, cidx, &targs, Vec::new(), span);
+            let targs = choose_ctor_type_args(ctx, owner_id, type_args, expected);
+            return instantiate_ctor(ctx, owner_id, cidx, &targs, Vec::new(), span);
         }
     }
     if let Some(exp) = expected
         && let Ty::Datatype { id, args, .. } = ctx.unifier.resolve(exp)
         && (ctx.module_reveals_datatype(scope.mod_idx, id)
             || ctx.included_files.contains(&span.file))
-        && let Some(dt) = ctx.datatype(id).cloned()
+        && let Some(dt) = ctx.datatype(id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == name)
         && dt.ctors[cidx].params.is_empty()
     {
-        return instantiate_ctor(ctx, &dt, cidx, &args, Vec::new(), span);
+        return instantiate_ctor(ctx, id, cidx, &args, Vec::new(), span);
     }
     if name == "locals" && ctx.referrers && scope.in_method {
         return TypedExpr {
@@ -3223,29 +3216,34 @@ fn resolve_fn_value_def_in_mod(
     type_args: &[Ty],
     span: Span,
 ) -> TypedExpr {
-    let Some(f) = ctx.function(fid).cloned() else {
+    let Some(f) = ctx.function(fid) else {
         return err_expr(span);
     };
+    // Copy only the signature: `f` also owns the specs and the body.
+    let kind = fn_arrow_kind(f);
+    let enclosing_datatype = f.enclosing_datatype;
+    let tp_ids: Vec<u32> = f.type_params.iter().map(|tp| tp.id).collect();
+    let (raw_params, raw_ret): (Vec<Ty>, Ty) = target_mod
+        .and_then(|tm| ctx.export_fn_sigs.get(&(tm, fid)).cloned())
+        .unwrap_or_else(|| {
+            (
+                f.params.iter().map(|p| p.ty.clone()).collect(),
+                f.return_ty.clone(),
+            )
+        });
     let mut mapping: Vec<(u32, Ty)> = Vec::new();
-    if let Some(owner_id) = f.enclosing_datatype {
+    if let Some(owner_id) = enclosing_datatype {
         let owner_tps = owner_type_param_ids(ctx, owner_id);
         for tp_id in owner_tps {
             mapping.push((tp_id, ctx.unifier.fresh_proxy()));
         }
     }
     let targs = if type_args.is_empty() {
-        f.type_params
-            .iter()
-            .map(|_| ctx.unifier.fresh_proxy())
-            .collect()
+        tp_ids.iter().map(|_| ctx.unifier.fresh_proxy()).collect()
     } else {
         type_args.to_vec()
     };
-    mapping.extend(f.type_params.iter().map(|tp| tp.id).zip(targs.clone()));
-    let kind = fn_arrow_kind(&f);
-    let export_sig = target_mod.and_then(|tm| ctx.export_fn_sigs.get(&(tm, fid)).cloned());
-    let (raw_params, raw_ret): (Vec<Ty>, Ty) = export_sig
-        .unwrap_or_else(|| (f.params.iter().map(|p| p.ty.clone()).collect(), f.return_ty));
+    mapping.extend(tp_ids.into_iter().zip(targs.clone()));
     let arrow = Ty::Arrow {
         kind,
         params: raw_params
@@ -3293,11 +3291,11 @@ fn resolve_value_def_in_mod(
         ValueDef::DatatypeCtor {
             datatype, ctor_idx, ..
         } => {
-            let Some(dt) = ctx.datatype(*datatype).cloned() else {
+            if ctx.datatype(*datatype).is_none() {
                 return err_expr(span);
-            };
-            let targs = choose_ctor_type_args(ctx, &dt, type_args, expected);
-            instantiate_ctor(ctx, &dt, *ctor_idx, &targs, Vec::new(), span)
+            }
+            let targs = choose_ctor_type_args(ctx, *datatype, type_args, expected);
+            instantiate_ctor(ctx, *datatype, *ctor_idx, &targs, Vec::new(), span)
         }
         ValueDef::Function(fid) => {
             resolve_fn_value_def_in_mod(ctx, target_mod, *fid, type_args, span)
@@ -3331,29 +3329,27 @@ fn resolve_value_def_in_mod(
 
 fn choose_ctor_type_args(
     ctx: &mut ResolverCtx,
-    dt: &crate::model::hir::DatatypeHir,
+    datatype: DefId,
     explicit: &[Ty],
     expected: Option<&Ty>,
 ) -> Vec<Ty> {
     if !explicit.is_empty() {
         return explicit.to_vec();
     }
+    let arity = ctx.datatype(datatype).map_or(0, |d| d.type_params.len());
     if let Some(exp) = expected
         && let Ty::Datatype { id, args, .. } = ctx.unifier.resolve(exp)
-        && id == dt.id
-        && args.len() == dt.type_params.len()
+        && id == datatype
+        && args.len() == arity
     {
         return args;
     }
-    dt.type_params
-        .iter()
-        .map(|_| ctx.unifier.fresh_proxy())
-        .collect()
+    (0..arity).map(|_| ctx.unifier.fresh_proxy()).collect()
 }
 
 fn instantiate_ctor(
     ctx: &ResolverCtx,
-    dt: &crate::model::hir::DatatypeHir,
+    datatype: DefId,
     ctor_idx: usize,
     type_args: &[Ty],
     args: Vec<TypedExpr>,
@@ -3362,14 +3358,16 @@ fn instantiate_ctor(
     let resolved_targs: Vec<Ty> = type_args.iter().map(|t| ctx.unifier.resolve(t)).collect();
     TypedExpr {
         kind: TypedExprKind::DatatypeCtor {
-            datatype: dt.id,
+            datatype,
             ctor_idx,
             type_args: resolved_targs.clone(),
             args,
         },
         ty: Ty::Datatype {
-            id: dt.id,
-            name: dt.name.clone(),
+            id: datatype,
+            name: ctx
+                .datatype(datatype)
+                .map_or_else(String::new, |d| d.name.clone()),
             args: resolved_targs,
         },
         span,
@@ -3627,9 +3625,7 @@ fn resolve_typedef_const_ty(
         _ => None,
     };
     owner_ty
-        .and_then(|oty| {
-            crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &oty, &c.name)
-        })
+        .and_then(|oty| crate::passes::pretype::lookup_member_type_on_ty(ctx, &oty, &c.name))
         .unwrap_or_else(|| c.ty.substitute_params(&mapping))
 }
 
@@ -3642,17 +3638,18 @@ fn resolve_typedef_member(
     if let Some(dt_id) = typedef_datatype_id(ctx, tdef)
         && (ctx.module_reveals_datatype(scope.mod_idx, dt_id)
             || ctx.included_files.contains(&spec.span.file))
-        && let Some(dt) = ctx.datatype(dt_id).cloned()
+        && let Some(dt) = ctx.datatype(dt_id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == spec.member_name)
     {
+        let type_params = dt.type_params.clone();
+        let ctor_params = dt.ctors[cidx].params.clone();
         let mut resolved_ta = resolve_type_args(ctx, scope, spec.type_args);
         if resolved_ta.is_empty() && !spec.receiver_ta.is_empty() {
             resolved_ta = spec.receiver_ta.to_vec();
         }
-        let targs = choose_ctor_type_args(ctx, &dt, &resolved_ta, spec.expected);
-        let mapping = type_param_mapping(&dt.type_params, &targs);
-        let params_info: Vec<(LocalId, Option<&TypedExpr>)> = dt.ctors[cidx]
-            .params
+        let targs = choose_ctor_type_args(ctx, dt_id, &resolved_ta, spec.expected);
+        let mapping = type_param_mapping(&type_params, &targs);
+        let params_info: Vec<(LocalId, Option<&TypedExpr>)> = ctor_params
             .iter()
             .map(|p| (p.id, p.default.as_deref()))
             .collect();
@@ -3660,7 +3657,7 @@ fn resolve_typedef_member(
         fill_default_arg_slots(ctx, None, None, &params_info, &mapping, &mut slots);
         let ctor_args: Vec<TypedExpr> = slots.into_iter().map_while(|s| s).collect();
         return Some(instantiate_ctor(
-            ctx, &dt, cidx, &targs, ctor_args, spec.span,
+            ctx, dt_id, cidx, &targs, ctor_args, spec.span,
         ));
     }
     if let Some(cid) = lookup_const_in_typedef(ctx, tdef, spec.member_name)
@@ -3770,7 +3767,8 @@ fn resolve_fn_member_on_rec(
     rec_ta: &[Ty],
     span: Span,
 ) -> Option<TypedExpr> {
-    let f = ctx.function(fid).cloned()?;
+    let f = ctx.function(fid)?;
+    let tp_ids: Vec<u32> = f.type_params.iter().map(|tp| tp.id).collect();
     let mut mapping: Vec<(u32, Ty)> = Vec::new();
     if let Some(owner_id) = f.enclosing_datatype {
         let owner_tps = owner_type_param_ids(ctx, owner_id);
@@ -3782,11 +3780,12 @@ fn resolve_fn_member_on_rec(
             mapping.push((tp_id, arg));
         }
     }
-    for tp in &f.type_params {
-        mapping.push((tp.id, ctx.unifier.fresh_proxy()));
+    for tp_id in tp_ids {
+        mapping.push((tp_id, ctx.unifier.fresh_proxy()));
     }
+    let f = ctx.function(fid)?;
     let arrow = Ty::Arrow {
-        kind: fn_arrow_kind(&f),
+        kind: fn_arrow_kind(f),
         params: f
             .params
             .iter()
@@ -3883,9 +3882,8 @@ fn resolve_member_on_resolved_rec(
     if let Some(cid) = lookup_const_on_ty(ctx, &rec_ty, member_name)
         && let Some(c) = ctx.const_decl(cid)
     {
-        let member_ty =
-            crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
-                .unwrap_or_else(|| c.ty.clone());
+        let member_ty = crate::passes::pretype::lookup_member_type_on_ty(ctx, &rec_ty, member_name)
+            .unwrap_or_else(|| c.ty.clone());
         return TypedExpr {
             kind: TypedExprKind::ConstRef(
                 cid,
@@ -3907,7 +3905,7 @@ fn resolve_member_on_resolved_rec(
         return resolved;
     }
     if let Some(member_ty) =
-        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, member_name)
+        crate::passes::pretype::lookup_member_type_on_ty(ctx, &rec_ty, member_name)
     {
         let owner = lookup_field_owner_on_ty(ctx, &rec_ty, member_name);
         return TypedExpr {
@@ -4606,7 +4604,7 @@ fn resolve_this_ident_call(
         ));
     }
     if let Some(raw_member_ty) =
-        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, this_ty, &id.name)
+        crate::passes::pretype::lookup_member_type_on_ty(ctx, this_ty, &id.name)
     {
         let member_ty =
             apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(&raw_member_ty));
@@ -4648,7 +4646,7 @@ fn resolve_member_call_expr(
         let shadowed_by_local = mod_path.len() == 1 && scope.lookup(&mod_path[0]).is_some();
         if !shadowed_by_local && let Some(tdef) = ctx.lookup_type_def(scope.mod_idx, &mod_path) {
             if let Some(dt_id) = typedef_datatype_id(ctx, &tdef)
-                && let Some(dt) = ctx.datatype(dt_id).cloned()
+                && let Some(dt) = ctx.datatype(dt_id)
                 && let Some(cidx) = dt.ctors.iter().position(|c| c.name == member.name)
             {
                 let val = ValueDef::DatatypeCtor {
@@ -4823,7 +4821,7 @@ fn resolve_member_call_on_resolved_rec(
         );
     }
     if let Some(raw_member_ty) =
-        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, &member.name)
+        crate::passes::pretype::lookup_member_type_on_ty(ctx, &rec_ty, &member.name)
     {
         let member_ty =
             apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(&raw_member_ty));
@@ -5014,12 +5012,13 @@ fn collect_mod_opaque_substs(
 
 fn build_fn_call_type_mapping(
     ctx: &mut ResolverCtx,
-    f: &crate::model::hir::FunctionHir,
+    enclosing_datatype: Option<DefId>,
+    tp_ids: &[u32],
     receiver: Option<&TypedExpr>,
     targs: &[Ty],
 ) -> Vec<(u32, Ty)> {
     let mut mapping: Vec<(u32, Ty)> = Vec::new();
-    if let Some(owner_id) = f.enclosing_datatype {
+    if let Some(owner_id) = enclosing_datatype {
         let owner_tps = owner_type_param_ids(ctx, owner_id);
         let rec_args: Vec<Ty> = receiver.map_or_else(Vec::new, |rec| {
             let rty = ctx.unifier.resolve(&rec.ty);
@@ -5033,12 +5032,7 @@ fn build_fn_call_type_mapping(
             mapping.push((tp_id, arg_ty));
         }
     }
-    mapping.extend(
-        f.type_params
-            .iter()
-            .map(|tp| tp.id)
-            .zip(targs.iter().cloned()),
-    );
+    mapping.extend(tp_ids.iter().copied().zip(targs.iter().cloned()));
     mapping
 }
 
@@ -5048,27 +5042,33 @@ fn resolve_fn_call_target_in_mod(
     fid: DefId,
     spec: CallTargetSpec<'_>,
 ) -> TypedExpr {
-    let Some(f) = ctx.function(fid).cloned() else {
+    let Some(f) = ctx.function(fid) else {
         return err_expr(spec.span);
     };
+    // Copy only the signature: `f` also owns the specs and the body.
+    let enclosing_datatype = f.enclosing_datatype;
+    let tp_ids: Vec<u32> = f.type_params.iter().map(|tp| tp.id).collect();
+    let params = f.params.clone();
+    let return_ty = f.return_ty.clone();
     let targs: Vec<Ty> = if spec.type_args.is_empty() {
-        f.type_params
-            .iter()
-            .map(|_| ctx.unifier.fresh_proxy())
-            .collect()
+        tp_ids.iter().map(|_| ctx.unifier.fresh_proxy()).collect()
     } else {
         spec.type_args.to_vec()
     };
-    let mapping = build_fn_call_type_mapping(ctx, &f, spec.receiver.as_ref(), &targs);
+    let mapping = build_fn_call_type_mapping(
+        ctx,
+        enclosing_datatype,
+        &tp_ids,
+        spec.receiver.as_ref(),
+        &targs,
+    );
     let (osubst, p_osubst) = collect_mod_opaque_substs(ctx, spec.target_mod, scope.mod_idx);
     let sig_mod = spec.target_mod.unwrap_or(scope.mod_idx);
     let export_sig = ctx.export_fn_sigs.get(&(sig_mod, fid)).cloned();
-    let subst_params: Vec<VarDeclHir> = f
-        .params
-        .iter()
+    let subst_params: Vec<VarDeclHir> = params
+        .into_iter()
         .enumerate()
-        .map(|(i, p)| {
-            let mut cp = p.clone();
+        .map(|(i, mut cp)| {
             if let Some((ep, _)) = &export_sig
                 && let Some(et) = ep.get(i)
             {
@@ -5084,7 +5084,7 @@ fn resolve_fn_call_target_in_mod(
             cp
         })
         .collect();
-    let raw_ret = export_sig.map_or(f.return_ty, |(_, er)| er);
+    let raw_ret = export_sig.map_or(return_ty, |(_, er)| er);
     let mut ret_ty = ctx.unifier.resolve(&raw_ret).substitute_params(&mapping);
     if !osubst.is_empty() {
         ret_ty = ret_ty.substitute_opaques(&osubst);
@@ -5148,9 +5148,18 @@ fn resolve_ctor_call_target(
     ctor_idx: usize,
     spec: &CallTargetSpec<'_>,
 ) -> TypedExpr {
-    let Some(dt) = ctx.datatype(datatype).cloned() else {
+    let Some(dt) = ctx.datatype(datatype) else {
         return err_expr(spec.span);
     };
+    let type_params = dt.type_params.clone();
+    let ctor_params: Vec<VarDeclHir> = dt.ctors[ctor_idx]
+        .params
+        .iter()
+        .map(|p| VarDeclHir {
+            default: p.default.clone(),
+            ..plain_var(p.id, p.name.clone(), p.ty.clone(), false, p.span)
+        })
+        .collect();
     let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
         || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
     let exp_subst_owned;
@@ -5161,21 +5170,13 @@ fn resolve_ctor_call_target(
         }
         other => other,
     };
-    let mut targs = choose_ctor_type_args(ctx, &dt, spec.type_args, eff_expected);
+    let mut targs = choose_ctor_type_args(ctx, datatype, spec.type_args, eff_expected);
     if has_opaque {
         for ta in &mut targs {
             *ta = apply_mod_opaque_substs(ctx, scope.mod_idx, ta);
         }
     }
-    let mapping = type_param_mapping(&dt.type_params, &targs);
-    let ctor_params: Vec<VarDeclHir> = dt.ctors[ctor_idx]
-        .params
-        .iter()
-        .map(|p| VarDeclHir {
-            default: p.default.clone(),
-            ..plain_var(p.id, p.name.clone(), p.ty.clone(), false, p.span)
-        })
-        .collect();
+    let mapping = type_param_mapping(&type_params, &targs);
     let r_args = resolve_positional_or_named_args_in_mod(
         ctx,
         scope,
@@ -5186,7 +5187,7 @@ fn resolve_ctor_call_target(
         spec.args,
     );
     let final_targs: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
-    instantiate_ctor(ctx, &dt, ctor_idx, &final_targs, r_args, spec.span)
+    instantiate_ctor(ctx, datatype, ctor_idx, &final_targs, r_args, spec.span)
 }
 
 fn resolve_overloaded_call_target(
@@ -6618,11 +6619,11 @@ pub(crate) fn build_destructured_expr(
             Ty::Datatype {
                 id: dt_id, args, ..
             } => {
-                let Some(dt) = ctx.datatype(dt_id).cloned() else {
+                let Some(dt) = ctx.datatype(dt_id) else {
                     break;
                 };
                 let Some(ctor) =
-                    crate::passes::stmt_resolve::find_destruct_ctor(&dt, ctor_opt.as_deref())
+                    crate::passes::stmt_resolve::find_destruct_ctor(dt, ctor_opt.as_deref())
                 else {
                     break;
                 };
@@ -6951,7 +6952,7 @@ fn resolve_ident_pattern(
     } = exp
         && (ctx.module_reveals_datatype(scope.mod_idx, *dt_id)
             || ctx.included_files.contains(&ident.span.file))
-        && let Some(dt) = ctx.datatype(*dt_id).cloned()
+        && let Some(dt) = ctx.datatype(*dt_id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ident.name)
     {
         return TypedPattern::Ctor {
@@ -7018,11 +7019,10 @@ fn resolve_ctor_pattern(
 ) -> TypedPattern {
     let ctor_name = path.last().map_or("", |i| i.name.as_str());
     if let Some((dt_id, cidx, dt_targs)) = resolve_pattern_ctor(ctx, scope, path, ctor_name, exp) {
-        let dt = ctx.datatype(dt_id).cloned();
         let mut r_args = Vec::with_capacity(args.len());
-        if let Some(d) = dt {
+        if let Some(d) = ctx.datatype(dt_id) {
             let map = type_param_mapping(&d.type_params, &dt_targs);
-            let ctor_params = &d.ctors[cidx].params;
+            let ctor_params = d.ctors[cidx].params.clone();
             for (idx, sub) in args.iter().enumerate() {
                 let base_sub_ty = ctor_params.get(idx).map_or_else(
                     || ctx.unifier.fresh_proxy(),

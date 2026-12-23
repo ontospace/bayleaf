@@ -156,6 +156,7 @@ pub struct ResolverCtx {
     const_idx: HashMap<DefId, usize>,
     function_idx: HashMap<DefId, usize>,
     method_idx: HashMap<DefId, usize>,
+    method_names: HashSet<String>,
     next_def_id: u32,
     next_local_id: u32,
     next_type_param_id: u32,
@@ -201,6 +202,7 @@ impl ResolverCtx {
             const_idx: HashMap::new(),
             function_idx: HashMap::new(),
             method_idx: HashMap::new(),
+            method_names: HashSet::new(),
             next_def_id: 0,
             next_local_id: 0,
             next_type_param_id: 0,
@@ -263,6 +265,7 @@ impl ResolverCtx {
     pub fn push_method(&mut self, item: MethodHir) {
         let idx = self.program.methods.len();
         self.method_idx.insert(item.id, idx);
+        self.method_names.insert(item.name.clone());
         self.program.methods.push(item);
     }
 
@@ -658,6 +661,12 @@ impl ResolverCtx {
             return self.program.functions.get_mut(i);
         }
         self.program.functions.iter_mut().find(|f| f.id == id)
+    }
+
+    /// Whether any method in the program has this name.
+    #[must_use]
+    pub fn has_method_named(&self, name: &str) -> bool {
+        self.method_names.contains(name)
     }
 
     pub fn method_mut(&mut self, id: DefId) -> Option<&mut MethodHir> {

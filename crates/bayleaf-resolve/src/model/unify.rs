@@ -7,6 +7,23 @@ use crate::model::types::Ty;
 pub struct TypeUnifier {
     bindings: Vec<Option<Ty>>,
     numeric_proxies: HashSet<u32>,
+    /// Changes made while a checkpoint is open, oldest first.
+    trail: Vec<UndoStep>,
+    open_checkpoints: usize,
+}
+
+#[derive(Debug, Clone)]
+enum UndoStep {
+    Binding { id: u32, previous: Option<Ty> },
+    NumericMark(u32),
+}
+
+/// A state that [`TypeUnifier::rollback`] can restore. Checkpoints must close in LIFO order.
+#[derive(Debug)]
+#[must_use = "a checkpoint stays open until it is committed or rolled back"]
+pub struct UnifierCheckpoint {
+    trail_len: usize,
+    bindings_len: usize,
 }
 
 impl TypeUnifier {
@@ -24,9 +41,70 @@ impl TypeUnifier {
     pub fn fresh_int_proxy(&mut self) -> Ty {
         let proxy = self.fresh_proxy();
         if let Ty::Proxy(id) = proxy {
-            self.numeric_proxies.insert(id);
+            self.mark_numeric(id);
         }
         proxy
+    }
+
+    /// Start recording changes so that they can be undone.
+    pub fn checkpoint(&mut self) -> UnifierCheckpoint {
+        self.open_checkpoints += 1;
+        UnifierCheckpoint {
+            trail_len: self.trail.len(),
+            bindings_len: self.bindings.len(),
+        }
+    }
+
+    /// Keep all changes made since `checkpoint`.
+    #[allow(clippy::needless_pass_by_value)] // A checkpoint closes only once.
+    pub fn commit(&mut self, checkpoint: UnifierCheckpoint) {
+        let UnifierCheckpoint { trail_len, .. } = checkpoint;
+        debug_assert!(self.trail.len() >= trail_len);
+        self.open_checkpoints -= 1;
+        // An enclosing checkpoint still needs the recorded changes.
+        if self.open_checkpoints == 0 {
+            self.trail.clear();
+        }
+    }
+
+    /// Undo all changes made since `checkpoint`, including the proxies it created.
+    #[allow(clippy::needless_pass_by_value)] // A checkpoint closes only once.
+    pub fn rollback(&mut self, checkpoint: UnifierCheckpoint) {
+        let UnifierCheckpoint {
+            trail_len,
+            bindings_len,
+        } = checkpoint;
+        for step in self.trail.drain(trail_len..).rev() {
+            match step {
+                UndoStep::Binding { id, previous } => {
+                    if let Some(slot) = self.bindings.get_mut(id as usize) {
+                        *slot = previous;
+                    }
+                }
+                UndoStep::NumericMark(id) => {
+                    self.numeric_proxies.remove(&id);
+                }
+            }
+        }
+        self.bindings.truncate(bindings_len);
+        self.open_checkpoints -= 1;
+    }
+
+    fn mark_numeric(&mut self, id: u32) {
+        if self.numeric_proxies.insert(id) && self.open_checkpoints > 0 {
+            self.trail.push(UndoStep::NumericMark(id));
+        }
+    }
+
+    fn set_binding(&mut self, id: u32, ty: Ty) -> bool {
+        let Some(slot) = self.bindings.get_mut(id as usize) else {
+            return false;
+        };
+        let previous = slot.replace(ty);
+        if self.open_checkpoints > 0 {
+            self.trail.push(UndoStep::Binding { id, previous });
+        }
+        true
     }
 
     #[must_use]
@@ -57,7 +135,7 @@ impl TypeUnifier {
         if self.numeric_proxies.contains(&id) {
             match resolved_target.unwrap_ghost() {
                 Ty::Proxy(tid) => {
-                    self.numeric_proxies.insert(*tid);
+                    self.mark_numeric(*tid);
                 }
                 t if t.is_int_family()
                     || matches!(
@@ -67,10 +145,7 @@ impl TypeUnifier {
                 _ => return false,
             }
         }
-        self.bindings.get_mut(id as usize).is_some_and(|slot| {
-            *slot = Some(resolved_target);
-            true
-        })
+        self.set_binding(id, resolved_target)
     }
 
     fn widen_proxy_binding(&mut self, orig: &Ty, other_resolved: &Ty) {
@@ -82,7 +157,7 @@ impl TypeUnifier {
             _ => false,
         };
         if widen {
-            self.bindings[root as usize] = Some(other_resolved.clone());
+            self.set_binding(root, other_resolved.clone());
         }
     }
 
@@ -374,5 +449,94 @@ fn contains_proxy(ty: &Ty, target: u32) -> bool {
             params.iter().any(|p| contains_proxy(p, target)) || contains_proxy(ret, target)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type State = (Vec<Option<Ty>>, HashSet<u32>);
+
+    fn state(u: &TypeUnifier) -> State {
+        (u.bindings.clone(), u.numeric_proxies.clone())
+    }
+
+    fn seq(ty: &Ty) -> Ty {
+        Ty::Seq(Box::new(ty.clone()))
+    }
+
+    /// Changes old bindings, old numeric marks and new proxies.
+    fn mutate(u: &mut TypeUnifier, old: &[Ty]) {
+        let fresh = u.fresh_int_proxy();
+        assert!(u.unify(&old[0], &seq(&fresh)));
+        assert!(u.unify(&fresh, &Ty::Int));
+        // A numeric proxy passes its mark on to the older proxy that it is bound to.
+        assert!(u.unify(&old[1], &old[2]));
+        // `nat` widens to `int` in a slot that was bound before the checkpoint.
+        assert!(u.unify(&old[3], &Ty::Int));
+        let _ = u.fresh_proxy();
+    }
+
+    fn unifier_with_old_proxies() -> (TypeUnifier, Vec<Ty>) {
+        let mut u = TypeUnifier::new();
+        let old = vec![
+            u.fresh_proxy(),
+            u.fresh_int_proxy(),
+            u.fresh_proxy(),
+            u.fresh_proxy(),
+        ];
+        assert!(u.unify(&old[3], &Ty::Nat));
+        (u, old)
+    }
+
+    #[test]
+    fn rollback_restores_the_exact_state() {
+        let (mut u, old) = unifier_with_old_proxies();
+        let before = state(&u);
+        let cp = u.checkpoint();
+        mutate(&mut u, &old);
+        let after = state(&u);
+        assert_ne!(after.0[..4], before.0[..]);
+        assert_ne!(after.1, before.1);
+        u.rollback(cp);
+        assert_eq!(state(&u), before);
+        assert!(u.trail.is_empty());
+        // The same operations give the same proxies again.
+        mutate(&mut u, &old);
+        assert_eq!(state(&u), after);
+        assert!(u.trail.is_empty());
+    }
+
+    #[test]
+    fn nested_checkpoints_undo_only_their_own_changes() {
+        let (mut u, old) = unifier_with_old_proxies();
+        let before = state(&u);
+        let outer = u.checkpoint();
+        assert!(u.unify(&old[3], &Ty::Int));
+        let middle = state(&u);
+
+        let inner = u.checkpoint();
+        mutate(&mut u, &old);
+        u.rollback(inner);
+        assert_eq!(state(&u), middle);
+
+        let inner = u.checkpoint();
+        mutate(&mut u, &old);
+        u.commit(inner);
+        assert_ne!(state(&u), middle);
+        u.rollback(outer);
+        assert_eq!(state(&u), before);
+    }
+
+    #[test]
+    fn commit_keeps_changes_and_clears_the_trail() {
+        let (mut u, old) = unifier_with_old_proxies();
+        let cp = u.checkpoint();
+        mutate(&mut u, &old);
+        let after = state(&u);
+        u.commit(cp);
+        assert_eq!(state(&u), after);
+        assert!(u.trail.is_empty());
     }
 }
