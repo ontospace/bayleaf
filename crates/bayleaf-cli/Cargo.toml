@@ -15,7 +15,9 @@ name = "bayleaf"
 path = "src/main.rs"
 
 [dependencies]
+bayleaf-core.workspace = true
 bayleaf-driver.workspace = true
+bayleaf-lsp.workspace = true
 
 [lints]
 workspace = true

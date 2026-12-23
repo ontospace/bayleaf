@@ -16,7 +16,9 @@ dependencies = [
 name = "bayleaf-cli"
 version = "0.5.0"
 dependencies = [
+ "bayleaf-core",
  "bayleaf-driver",
+ "bayleaf-lsp",
 ]
 
 [[package]]
@@ -39,7 +41,6 @@ dependencies = [
  "bayleaf-boogie",
  "bayleaf-codegen",
  "bayleaf-core",
- "bayleaf-lsp",
  "bayleaf-prover",
  "bayleaf-resolve",
  "bayleaf-rewrite",

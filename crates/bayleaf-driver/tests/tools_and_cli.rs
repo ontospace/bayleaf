@@ -3,9 +3,10 @@ use std::path::PathBuf;
 
 use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{DafnyOptions, ExitValue, SourceMap, parse_cli_args};
-use bayleaf_driver::{format_dafny_source, run_with_options};
+use bayleaf_driver::run_with_options;
 use bayleaf_resolve::resolve_units;
 use bayleaf_rewrite::rewrite_program;
+use bayleaf_syntax::format_dafny_source;
 use bayleaf_vc::generate_vcs;
 
 #[test]

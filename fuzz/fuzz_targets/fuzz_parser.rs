@@ -1,8 +1,7 @@
 #![no_main]
 
 use bayleaf_core::{DafnyOptions, FileId};
-use bayleaf_driver::format_dafny_source;
-use bayleaf_syntax::{lex, parse};
+use bayleaf_syntax::{format_dafny_source, lex, parse};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
