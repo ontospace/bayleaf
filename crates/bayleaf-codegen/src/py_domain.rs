@@ -8,7 +8,10 @@ use crate::dast::{
     BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
     expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
 };
-use crate::py_gen::{PyGen, emit_stmt, py_default, py_expr, py_is_type_expr};
+use crate::py_gen::{
+    PyGen, emit_py_block_body, emit_py_except, py_bool, py_default, py_expr, py_exprs,
+    py_is_type_expr,
+};
 use crate::py_runtime::py_ident;
 
 struct DomainStep {
@@ -23,7 +26,7 @@ fn py_domain_iter(
     dom: &BinderDomain<'_>,
     bty: &Ty,
     cand_var: &str,
-) -> Result<Option<(String, Vec<String>)>, String> {
+) -> Result<(String, Vec<String>), String> {
     match dom {
         BinderDomain::Collection(coll) => {
             let cs = py_expr(g, coll)?;
@@ -41,12 +44,12 @@ fn py_domain_iter(
             ) {
                 filters.push(py_is_type_expr(g, cand_var, bty, bty)?);
             }
-            Ok(Some((iter_e, filters)))
+            Ok((iter_e, filters))
         }
         BinderDomain::Subsets { superset, strict } => {
             let ss = py_expr(g, superset)?;
-            let st = if *strict { "True" } else { "False" };
-            Ok(Some((format!("_dafny_subsets({ss}, {st})"), Vec::new())))
+            let st = py_bool(*strict);
+            Ok((format!("_dafny_subsets({ss}, {st})"), Vec::new()))
         }
         BinderDomain::IntRange {
             lo,
@@ -66,7 +69,7 @@ fn py_domain_iter(
             } else {
                 hi_s
             };
-            Ok(Some((format!("range({start_s}, {stop_s})"), Vec::new())))
+            Ok((format!("range({start_s}, {stop_s})"), Vec::new()))
         }
         BinderDomain::IntFrom { lo, lo_inc } => {
             let lo_s = py_expr(g, lo)?;
@@ -75,7 +78,7 @@ fn py_domain_iter(
             } else {
                 format!("(({lo_s}) + 1)")
             };
-            Ok(Some((format!("_dafny_int_up({start_s})"), Vec::new())))
+            Ok((format!("_dafny_int_up({start_s})"), Vec::new()))
         }
         BinderDomain::IntUpTo { hi, hi_inc } => {
             let hi_s = py_expr(g, hi)?;
@@ -84,19 +87,19 @@ fn py_domain_iter(
             } else {
                 format!("(({hi_s}) - 1)")
             };
-            Ok(Some((format!("_dafny_int_down({end_s})"), Vec::new())))
+            Ok((format!("_dafny_int_down({end_s})"), Vec::new()))
         }
-        BinderDomain::IntUnbounded => Ok(Some(("_dafny_int_all()".to_owned(), Vec::new()))),
-        BinderDomain::Bool => Ok(Some(("(False, True)".to_owned(), Vec::new()))),
+        BinderDomain::IntUnbounded => Ok(("_dafny_int_all()".to_owned(), Vec::new())),
+        BinderDomain::Bool => Ok(("(False, True)".to_owned(), Vec::new())),
         BinderDomain::Char => {
             let iter_e = if g.unicode_char {
                 "(_DafnyChar(_cp) for _r in ((0, 0xD800), (0xE000, 0x110000)) for _cp in range(_r[0], _r[1]))"
             } else {
                 "(_DafnyChar(_cp) for _cp in range(0, 0x10000))"
             };
-            Ok(Some((iter_e.to_owned(), Vec::new())))
+            Ok((iter_e.to_owned(), Vec::new()))
         }
-        BinderDomain::BitVec(w) => Ok(Some((format!("range(0, 1 << {w})"), Vec::new()))),
+        BinderDomain::BitVec(w) => Ok((format!("range(0, 1 << {w})"), Vec::new())),
         BinderDomain::NullaryDatatype(dt_id) => {
             let dt_name = g.ctx.ty_name(*dt_id);
             let mut items: Vec<String> = g.ctx.cp.datatypes.get(dt_id).map_or_default(|dt| {
@@ -117,7 +120,7 @@ fn py_domain_iter(
                 )?;
                 items.push(def);
             }
-            Ok(Some((format!("[{}]", items.join(", ")), Vec::new())))
+            Ok((format!("[{}]", items.join(", ")), Vec::new()))
         }
     }
 }
@@ -152,9 +155,7 @@ fn build_py_domain_steps(
         } else {
             bname.clone()
         };
-        let Some((iter_expr, mut filters)) = py_domain_iter(g, &dom, bty, &cand_var)? else {
-            return Ok(None);
-        };
+        let (iter_expr, mut filters) = py_domain_iter(g, &dom, bty, &cand_var)?;
         let mut early = Vec::new();
         let mut later = Vec::new();
         for c in next_rem {
@@ -187,6 +188,13 @@ fn build_py_domain_steps(
     Ok(Some((steps, rem_strs)))
 }
 
+fn py_binder_info(g: &mut PyGen<'_>, binders: &[VarDeclHir]) -> Vec<(LocalId, String, Ty)> {
+    binders
+        .iter()
+        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
+        .collect()
+}
+
 fn gen_clauses(steps: &[DomainStep], rem: &[String]) -> String {
     let mut parts = Vec::new();
     for s in steps {
@@ -208,10 +216,7 @@ pub fn py_quantifier(
     range: Option<&TypedExpr>,
     body: &TypedExpr,
 ) -> Result<String, String> {
-    let exec_binders: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let exec_binders = py_binder_info(g, binders);
     if exec_binders.is_empty() {
         return py_expr(g, body);
     }
@@ -252,10 +257,7 @@ pub fn py_comprehension(
     if matches!(kind, CompKind::Iset | CompKind::Imap) {
         return Err("infinite comprehension is not supported in Python codegen".to_owned());
     }
-    let exec_binders: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let exec_binders = py_binder_info(g, binders);
     let is_map = matches!(kind, CompKind::Map);
     if exec_binders.is_empty() {
         return Ok(if is_map {
@@ -282,21 +284,17 @@ pub fn py_comprehension(
         }
     };
     let clauses = gen_clauses(&steps, &rem);
+    let elem = match term {
+        Some(t) => py_expr(g, t)?,
+        None => binder_key(),
+    };
     if is_map {
-        let k = match term {
-            Some(t) => py_expr(g, t)?,
-            None => binder_key(),
-        };
         let v = match map_val {
             Some(e) => py_expr(g, e)?,
             None => "None".to_owned(),
         };
-        Ok(format!("_DafnyMap.from_pairs((({k}, {v}) {clauses}))"))
+        Ok(format!("_DafnyMap.from_pairs((({elem}, {v}) {clauses}))"))
     } else {
-        let elem = match term {
-            Some(t) => py_expr(g, t)?,
-            None => binder_key(),
-        };
         Ok(format!("_DafnySet.from_iter(({elem}) {clauses})"))
     }
 }
@@ -396,11 +394,7 @@ pub fn emit_py_such_that_stmt(
     let depth = open_py_steps(g, &steps, &rem);
     g.ctx.line(&format!("raise _PyBreak(\"{lbl}\")"));
     close_py_steps(g, depth);
-    g.ctx.dedent();
-    g.ctx.line("except _PyBreak as _b:");
-    g.ctx.indent();
-    g.ctx.line(&format!("if _b.target != \"{lbl}\": raise"));
-    g.ctx.dedent();
+    emit_py_except(g, "_PyBreak", "_b", &lbl);
     Ok(())
 }
 
@@ -411,35 +405,31 @@ pub fn emit_py_forall(
     body: &[TypedStmt],
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let binder_info: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let binder_info = py_binder_info(g, binders);
     let mut conjs = Vec::new();
     if let Some(r) = range {
         collect_conjuncts(r, &mut conjs);
     }
-    if let Some((lhs, rhs)) = unwrap_single_assign(body)
-        && lhs.len() == 1
-        && rhs.len() == 1
-        && let TypedAssignRhs::Expr(rhs_e) = &rhs[0]
-    {
-        match &lhs[0] {
+    // A single field or array-element assignment collects every update before applying any.
+    let bulk = unwrap_single_assign(body).and_then(|assign| match assign {
+        (
+            [target @ (TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. })],
+            [TypedAssignRhs::Expr(value)],
+        ) => Some((target, value, g.ctx.fresh_tmp("_fa"))),
+        _ => None,
+    });
+    let Some((steps, rem)) = build_py_domain_steps(g, &binder_info, conjs, false)? else {
+        return Err("unbounded `forall` statement is not supported in Python codegen".to_owned());
+    };
+    if let Some((target, value, fa)) = bulk {
+        match target {
             TypedAssignLhs::Field {
                 receiver, field, ..
             } => {
-                let fa = g.ctx.fresh_tmp("_fa");
-                let Some((steps, rem)) = build_py_domain_steps(g, &binder_info, conjs, false)?
-                else {
-                    return Err(
-                        "unbounded `forall` statement is not supported in Python codegen"
-                            .to_owned(),
-                    );
-                };
                 g.ctx.line(&format!("{fa} = []"));
                 let depth = open_py_steps(g, &steps, &rem);
                 let rs = py_expr(g, receiver)?;
-                let vs = py_expr(g, rhs_e)?;
+                let vs = py_expr(g, value)?;
                 g.ctx.line(&format!("{fa}.append(({rs}, {vs}))"));
                 close_py_steps(g, depth);
                 let fname = py_ident(field);
@@ -452,26 +442,15 @@ pub fn emit_py_forall(
             TypedAssignLhs::Index {
                 receiver, indices, ..
             } => {
-                let fa = g.ctx.fresh_tmp("_fa");
-                let Some((steps, rem)) = build_py_domain_steps(g, &binder_info, conjs, false)?
-                else {
-                    return Err(
-                        "unbounded `forall` statement is not supported in Python codegen"
-                            .to_owned(),
-                    );
-                };
                 g.ctx.line(&format!("{fa} = []"));
                 let depth = open_py_steps(g, &steps, &rem);
                 let rs = py_expr(g, receiver)?;
-                let idxs: Vec<String> = if indices.is_empty() {
+                let idxs = if indices.is_empty() {
                     vec!["0".to_owned()]
                 } else {
-                    indices
-                        .iter()
-                        .map(|i| py_expr(g, i))
-                        .collect::<Result<_, _>>()?
+                    py_exprs(g, indices)?
                 };
-                let vs = py_expr(g, rhs_e)?;
+                let vs = py_expr(g, value)?;
                 g.ctx
                     .line(&format!("{fa}.append(({rs}, {}, {vs}))", idxs.join(", ")));
                 close_py_steps(g, depth);
@@ -490,17 +469,8 @@ pub fn emit_py_forall(
             TypedAssignLhs::Local(..) => {}
         }
     }
-    let Some((steps, rem)) = build_py_domain_steps(g, &binder_info, conjs, false)? else {
-        return Err("unbounded `forall` statement is not supported in Python codegen".to_owned());
-    };
     let depth = open_py_steps(g, &steps, &rem);
-    let before = g.ctx.writer.len();
-    for s in body {
-        emit_stmt(g, s, all_returns, None)?;
-    }
-    if g.ctx.writer.len() == before {
-        g.ctx.line("pass");
-    }
+    emit_py_block_body(g, body, all_returns)?;
     close_py_steps(g, depth);
     Ok(())
 }

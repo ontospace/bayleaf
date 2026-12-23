@@ -111,10 +111,10 @@ pub fn run_mutation_checks(bayleaf: &Path, files: &[PathBuf]) -> ExitCode {
     let mut false_accepts = 0_usize;
     let pid = std::process::id();
     for (idx, (file, mutated)) in candidates.iter().enumerate() {
-        let tmp = file.parent().map_or_else(
-            || std::env::temp_dir().join(format!(".bayleaf-mut-{pid}-{idx}.dfy")),
-            |dir| dir.join(format!(".bayleaf-mut-{pid}-{idx}.dfy")),
-        );
+        let tmp = file
+            .parent()
+            .map_or_else(std::env::temp_dir, Path::to_path_buf)
+            .join(format!(".bayleaf-mut-{pid}-{idx}.dfy"));
         if fs::write(&tmp, mutated).is_err() {
             continue;
         }
@@ -236,6 +236,11 @@ pub fn run_seed_parity(bayleaf: &Path, files: &[PathBuf], n_seeds: usize) -> Exi
 }
 
 pub fn collect_dfy_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_dfy_files_excluding(dir, &[], out);
+}
+
+/// Like [`collect_dfy_files`], also skipping directories named in `excluded`.
+pub fn collect_dfy_files_excluding(dir: &Path, excluded: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -245,9 +250,12 @@ pub fn collect_dfy_files(dir: &Path, out: &mut Vec<PathBuf>) {
             let skip = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| matches!(n, "worktrees" | ".git" | "node_modules" | "target"));
+                .is_some_and(|n| {
+                    matches!(n, "worktrees" | ".git" | "node_modules" | "target")
+                        || excluded.contains(&n)
+                });
             if !skip {
-                collect_dfy_files(&p, out);
+                collect_dfy_files_excluding(&p, excluded, out);
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("dfy") {
             out.push(p);

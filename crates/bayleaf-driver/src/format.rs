@@ -1,11 +1,11 @@
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::Path;
 
 use bayleaf_core::{DafnyOptions, ExitValue, SourceMap};
 use bayleaf_syntax::{format_dafny_source, lex, parse};
 
-use crate::pipeline::validate_options;
+use crate::pipeline::{read_stdin_if_requested, validate_options, write_diagnostic};
 
 /// Run the `bayleaf format` command.
 pub fn run_format(
@@ -22,11 +22,10 @@ pub fn run_format(
         return ExitValue::PreprocessingError;
     }
 
-    if let Some(src) = read_stdin_if_requested(opts, stdin_override, stdout) {
-        return match src {
-            Ok(text) => format_stdin_text(&text, opts, stdout),
-            Err(exit) => exit,
-        };
+    match read_stdin_if_requested(opts, stdin_override, stdout) {
+        Ok(Some(text)) => return format_stdin_text(&text, opts, stdout),
+        Ok(None) => {}
+        Err(exit) => return exit,
     }
 
     let mut needs_formatting = false;
@@ -67,25 +66,6 @@ pub fn run_format(
     }
 }
 
-fn read_stdin_if_requested(
-    opts: &DafnyOptions,
-    stdin_override: Option<String>,
-    stdout: &mut impl io::Write,
-) -> Option<Result<String, ExitValue>> {
-    if let Some(s) = stdin_override {
-        return Some(Ok(s));
-    }
-    if opts.stdin {
-        let mut buf = String::new();
-        if let Err(err) = io::stdin().read_to_string(&mut buf) {
-            let _ = writeln!(stdout, "Error reading stdin: {err}");
-            return Some(Err(ExitValue::PreprocessingError));
-        }
-        return Some(Ok(buf));
-    }
-    None
-}
-
 fn format_stdin_text(src: &str, opts: &DafnyOptions, stdout: &mut impl io::Write) -> ExitValue {
     if !validate_parses(Path::new("<stdin>"), true, src, opts, stdout) {
         return ExitValue::DafnyError;
@@ -116,12 +96,8 @@ fn validate_parses(
     let (tokens, mut diags) = lex(file_id, src, opts.unicode_char);
     let (_, parse_diags) = parse(&tokens, opts);
     diags.extend(parse_diags);
-    if diags.is_empty() {
-        return true;
-    }
     for diag in &diags {
-        let rendered = diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-        let _ = stdout.write_all(rendered.as_bytes());
+        write_diagnostic(diag, &sources, opts, stdout);
     }
-    false
+    diags.is_empty()
 }

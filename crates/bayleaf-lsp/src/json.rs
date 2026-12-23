@@ -18,11 +18,7 @@ pub enum Json {
 impl Json {
     #[must_use]
     pub fn object(entries: Vec<(&str, Self)>) -> Self {
-        let mut map = BTreeMap::new();
-        for (k, v) in entries {
-            map.insert(k.to_owned(), v);
-        }
-        Self::Object(map)
+        Self::Object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
     }
 
     #[must_use]
@@ -159,12 +155,8 @@ impl JsonParser<'_> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(c) = self.peek() {
-            if is_rfc8259_ws(c) {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        while self.peek().is_some_and(is_rfc8259_ws) {
+            self.pos += 1;
         }
     }
 
@@ -185,8 +177,8 @@ impl JsonParser<'_> {
             Some('n') => self.parse_null(),
             Some('t' | 'f') => self.parse_bool(),
             Some('"') => self.parse_string().map(Json::Str),
-            Some('[') => self.parse_array(),
-            Some('{') => self.parse_object(),
+            Some('[') => self.parse_nested('[', Self::parse_array_inner),
+            Some('{') => self.parse_nested('{', Self::parse_object_inner),
             Some(c) if c == '-' || c.is_ascii_digit() => self.parse_number(),
             other => Err(format!("unexpected JSON token {other:?}")),
         }
@@ -223,6 +215,16 @@ impl JsonParser<'_> {
         }
     }
 
+    /// Append the run of ASCII digits at the cursor to `buf`, returning its length.
+    fn take_digits(&mut self, buf: &mut String) -> usize {
+        let start = buf.len();
+        while let Some(d) = self.peek().filter(char::is_ascii_digit) {
+            buf.push(d);
+            self.pos += 1;
+        }
+        buf.len() - start
+    }
+
     fn parse_number(&mut self) -> Result<Json, String> {
         let mut buf = String::new();
         if self.peek() == Some('-') {
@@ -238,14 +240,7 @@ impl JsonParser<'_> {
                 }
             }
             Some(c) if c.is_ascii_digit() => {
-                while let Some(d) = self.peek() {
-                    if d.is_ascii_digit() {
-                        buf.push(d);
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
+                self.take_digits(&mut buf);
             }
             _ => return Err(format!("invalid number '{buf}'")),
         }
@@ -255,17 +250,7 @@ impl JsonParser<'_> {
             is_float = true;
             buf.push('.');
             self.pos += 1;
-            let mut frac_digits = 0_usize;
-            while let Some(d) = self.peek() {
-                if d.is_ascii_digit() {
-                    buf.push(d);
-                    self.pos += 1;
-                    frac_digits += 1;
-                } else {
-                    break;
-                }
-            }
-            if frac_digits == 0 {
+            if self.take_digits(&mut buf) == 0 {
                 return Err(format!("missing fraction digits in number '{buf}'"));
             }
         }
@@ -278,40 +263,23 @@ impl JsonParser<'_> {
                 buf.push(sign);
                 self.pos += 1;
             }
-            let mut exp_digits = 0_usize;
-            while let Some(d) = self.peek() {
-                if d.is_ascii_digit() {
-                    buf.push(d);
-                    self.pos += 1;
-                    exp_digits += 1;
-                } else {
-                    break;
-                }
-            }
-            if exp_digits == 0 {
+            if self.take_digits(&mut buf) == 0 {
                 return Err(format!("missing exponent digits in number '{buf}'"));
             }
         }
 
-        if is_float {
-            let f = buf
-                .parse::<f64>()
-                .map_err(|_| format!("invalid number '{buf}'"))?;
-            if !f.is_finite() {
-                return Err(format!("non-finite number '{buf}'"));
-            }
-            Ok(Json::Float(f))
-        } else if let Ok(n) = buf.parse::<i64>() {
-            Ok(Json::Int(n))
-        } else {
-            let f = buf
-                .parse::<f64>()
-                .map_err(|_| format!("invalid integer '{buf}'"))?;
-            if !f.is_finite() {
-                return Err(format!("non-finite integer '{buf}'"));
-            }
-            Ok(Json::Float(f))
+        if !is_float && let Ok(n) = buf.parse::<i64>() {
+            return Ok(Json::Int(n));
         }
+        // Integers outside the i64 range fall back to a float.
+        let kind = if is_float { "number" } else { "integer" };
+        let f = buf
+            .parse::<f64>()
+            .map_err(|_| format!("invalid {kind} '{buf}'"))?;
+        if !f.is_finite() {
+            return Err(format!("non-finite {kind} '{buf}'"));
+        }
+        Ok(Json::Float(f))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
@@ -325,6 +293,25 @@ impl JsonParser<'_> {
             hex.push(h);
         }
         u16::from_str_radix(&hex, 16).map_err(|_| format!("invalid unicode escape \\u{hex}"))
+    }
+
+    /// Decode the code point following `\u`; unpaired surrogates become U+FFFD.
+    fn parse_unicode_escape(&mut self) -> Result<char, String> {
+        let code = u32::from(self.parse_hex4()?);
+        if (0xD800..=0xDBFF).contains(&code)
+            && self.chars.get(self.pos) == Some(&'\\')
+            && self.chars.get(self.pos + 1) == Some(&'u')
+        {
+            let saved = self.pos;
+            self.pos += 2;
+            let low = u32::from(self.parse_hex4()?);
+            if (0xDC00..=0xDFFF).contains(&low) {
+                let scalar = 0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                return Ok(char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            self.pos = saved;
+        }
+        Ok(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER))
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
@@ -350,39 +337,7 @@ impl JsonParser<'_> {
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
-                    'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.chars.get(self.pos) == Some(&'\\')
-                                && self.chars.get(self.pos + 1) == Some(&'u')
-                            {
-                                let saved = self.pos;
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let scalar = 0x1_0000
-                                        + ((u32::from(code) - 0xD800) << 10)
-                                        + (u32::from(low) - 0xDC00);
-                                    out.push(
-                                        char::from_u32(scalar)
-                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
-                                    );
-                                } else {
-                                    self.pos = saved;
-                                    out.push(char::REPLACEMENT_CHARACTER);
-                                }
-                            } else {
-                                out.push(char::REPLACEMENT_CHARACTER);
-                            }
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            out.push(char::REPLACEMENT_CHARACTER);
-                        } else {
-                            out.push(
-                                char::from_u32(u32::from(code))
-                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
-                            );
-                        }
-                    }
+                    'u' => out.push(self.parse_unicode_escape()?),
                     other => return Err(format!("invalid JSON escape '\\{other}'")),
                 }
             } else {
@@ -392,15 +347,20 @@ impl JsonParser<'_> {
         Err("unterminated JSON string".to_owned())
     }
 
-    fn parse_array(&mut self) -> Result<Json, String> {
+    /// Consume `open` and run `inner` one nesting level deeper.
+    fn parse_nested(
+        &mut self,
+        open: char,
+        inner: fn(&mut Self) -> Result<Json, String>,
+    ) -> Result<Json, String> {
         if self.depth >= MAX_JSON_DEPTH {
             return Err(format!(
                 "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
             ));
         }
-        self.expect_char('[')?;
+        self.expect_char(open)?;
         self.depth += 1;
-        let res = self.parse_array_inner();
+        let res = inner(self);
         self.depth -= 1;
         res
     }
@@ -424,19 +384,6 @@ impl JsonParser<'_> {
                 other => return Err(format!("expected ',' or ']' in array, found {other:?}")),
             }
         }
-    }
-
-    fn parse_object(&mut self) -> Result<Json, String> {
-        if self.depth >= MAX_JSON_DEPTH {
-            return Err(format!(
-                "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
-            ));
-        }
-        self.expect_char('{')?;
-        self.depth += 1;
-        let res = self.parse_object_inner();
-        self.depth -= 1;
-        res
     }
 
     fn parse_object_inner(&mut self) -> Result<Json, String> {

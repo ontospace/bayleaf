@@ -202,11 +202,7 @@ impl Parser<'_> {
         };
         if let Some(name) = coll {
             let ident_sp = self.advance().span;
-            let args = if !in_cast || self.looks_like_balanced_type_args() {
-                self.parse_optional_type_args()
-            } else {
-                Vec::new()
-            };
+            let args = self.parse_named_type_args(in_cast);
             let end = args.last().map_or(ident_sp, type_span);
             return TypeExpr::Named {
                 path: vec![crate::model::ast::Ident {
@@ -220,11 +216,7 @@ impl Parser<'_> {
 
         if is_ident_like(self.peek_kind(0)) {
             let path = self.parse_qualified_ident("type name expected");
-            let args = if !in_cast || self.looks_like_balanced_type_args() {
-                self.parse_optional_type_args()
-            } else {
-                Vec::new()
-            };
+            let args = self.parse_named_type_args(in_cast);
             let end = args
                 .last()
                 .map_or_else(|| path.last().map_or(start, |i| i.span), type_span);
@@ -240,8 +232,13 @@ impl Parser<'_> {
         TypeExpr::Infer(sp)
     }
 
-    fn looks_like_balanced_type_args(&self) -> bool {
-        self.scan_type_args_end().is_some()
+    /// After `as`/`is`, a `<` opens type arguments only if a matching `>` follows.
+    fn parse_named_type_args(&mut self, in_cast: bool) -> Vec<TypeExpr> {
+        if !in_cast || self.scan_type_args_end().is_some() {
+            self.parse_optional_type_args()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(crate) fn parse_optional_type_args(&mut self) -> Vec<TypeExpr> {

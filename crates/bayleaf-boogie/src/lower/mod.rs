@@ -4,12 +4,13 @@ pub mod expr;
 pub mod lambda_canon;
 pub mod stmt;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::{
     ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
-    TraitHir, Ty,
+    TraitHir, Ty, TypeParamHir,
 };
 use bayleaf_rewrite::RewrittenProgram;
 
@@ -106,6 +107,78 @@ pub(super) fn dt_destructor_name(dt: &DatatypeHir, field_name: &str) -> String {
     } else {
         format!("{}.{field_name}", dt.boogie_name)
     }
+}
+
+/// Left-folds `parts` with `&&`; `true` when empty.
+pub(super) fn conjunction(parts: impl IntoIterator<Item = BoogieExpr>) -> BoogieExpr {
+    parts
+        .into_iter()
+        .reduce(BoogieExpr::and)
+        .unwrap_or(BoogieExpr::BoolLit(true))
+}
+
+/// Appends `next` to an optional conjunction.
+pub(super) fn conjoin(acc: &mut Option<BoogieExpr>, next: BoogieExpr) {
+    *acc = Some(match acc.take() {
+        None => next,
+        Some(prev) => BoogieExpr::and(prev, next),
+    });
+}
+
+/// `Unbox_Bool(read(heap, r, alloc))`
+pub(super) fn read_alloc(heap: BoogieExpr, r: BoogieExpr) -> BoogieExpr {
+    BoogieExpr::app(
+        "Unbox_Bool",
+        vec![BoogieExpr::app(
+            "read",
+            vec![heap, r, BoogieExpr::var("alloc")],
+        )],
+    )
+}
+
+/// `r == null || read(heap, r, alloc)`
+pub(super) fn ref_is_alloc_expr(heap: &BoogieExpr, r: BoogieExpr) -> BoogieExpr {
+    BoogieExpr::or(
+        BoogieExpr::eq(r.clone(), BoogieExpr::var("null")),
+        read_alloc(heap.clone(), r),
+    )
+}
+
+/// `forall h, k, x :: $HeapSucc(h, k) && F(h, x) ==> F(k, x)`
+pub(super) fn heap_monotonic_axiom(
+    fn_name: &str,
+    binder: &str,
+    sort: BoogieSort,
+    uses: Vec<String>,
+) -> BoogieDecl {
+    let h = BoogieExpr::var("h");
+    let k = BoogieExpr::var("k");
+    let x = BoogieExpr::var(binder);
+    let heap_succ = BoogieExpr::app("$HeapSucc", vec![h.clone(), k.clone()]);
+    let at_h = BoogieExpr::app(fn_name, vec![h, x.clone()]);
+    let at_k = BoogieExpr::app(fn_name, vec![k, x]);
+    BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("k".to_owned(), BoogieSort::Heap),
+                (binder.to_owned(), sort),
+            ],
+            vec![vec![heap_succ.clone(), at_h.clone()]],
+            None,
+            BoogieExpr::implies(BoogieExpr::and(heap_succ, at_h), at_k),
+        ),
+        uses,
+    }
+}
+
+/// Substitution pairing each declared type parameter with its argument.
+pub(super) fn type_param_mapping(params: &[TypeParamHir], args: &[Ty]) -> Vec<(u32, Ty)> {
+    params
+        .iter()
+        .map(|tp| tp.id)
+        .zip(args.iter().cloned())
+        .collect()
 }
 
 #[must_use]
@@ -466,30 +539,19 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub fn type_tag_expr(&mut self, ty: &Ty) -> BoogieExpr {
-        let substituted;
-        let eff_ty = if self.active_type_param_tys.is_empty() {
-            ty
-        } else {
-            let mapping: Vec<(u32, Ty)> = self
-                .active_type_param_tys
-                .iter()
-                .map(|(&id, t)| (id, t.clone()))
-                .collect();
-            substituted = ty.substitute_params(&mapping);
-            &substituted
-        };
-        if let Ty::TypeParam { id, .. } = eff_ty
+        let eff_ty = self.substitute_active_tys(ty);
+        if let Ty::TypeParam { id, .. } = &*eff_ty
             && let Some(e) = self.active_type_param_tags.get(id)
         {
             return e.clone();
         }
-        if matches!(eff_ty, Ty::Nat) {
+        if matches!(*eff_ty, Ty::Nat) {
             return self.type_tag_expr(&Ty::Int);
         }
-        if let Some(ctor_tag) = self.try_compound_type_tag(eff_ty) {
+        if let Some(ctor_tag) = self.try_compound_type_tag(&eff_ty) {
             return ctor_tag;
         }
-        let key = canonical_ty_key(eff_ty);
+        let key = canonical_ty_key(&eff_ty);
         if let Some(&tag) = self.type_tags.get(&key) {
             BoogieExpr::int(tag)
         } else {
@@ -497,6 +559,19 @@ impl<'a> LowerCtx<'a> {
             self.type_tags.insert(key, tag);
             BoogieExpr::int(tag)
         }
+    }
+
+    /// Applies the active type-parameter instantiation to `ty`.
+    pub(super) fn substitute_active_tys<'t>(&self, ty: &'t Ty) -> Cow<'t, Ty> {
+        if self.active_type_param_tys.is_empty() {
+            return Cow::Borrowed(ty);
+        }
+        let mapping: Vec<(u32, Ty)> = self
+            .active_type_param_tys
+            .iter()
+            .map(|(&id, t)| (id, t.clone()))
+            .collect();
+        Cow::Owned(ty.substitute_params(&mapping))
     }
 
     #[must_use]
@@ -591,20 +666,10 @@ impl<'a> LowerCtx<'a> {
                     return false;
                 }
                 let ok = self.datatypes_by_id.get(id).is_some_and(|dt| {
-                    let mapping: Vec<(u32, Ty)> = dt
-                        .type_params
-                        .iter()
-                        .map(|tp| tp.id)
-                        .zip(args.iter().cloned())
-                        .collect();
+                    let mapping = type_param_mapping(&dt.type_params, args);
                     dt.ctors.iter().any(|c| {
                         c.params.iter().all(|p| {
-                            let fty = if mapping.is_empty() {
-                                p.ty.clone()
-                            } else {
-                                p.ty.substitute_params(&mapping)
-                            };
-                            self.is_auto_init_ty_rec(&fty, visited)
+                            self.is_auto_init_ty_rec(&p.ty.substitute_params(&mapping), visited)
                         })
                     })
                 });
@@ -700,23 +765,31 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Suffix of the `Box_*`/`Unbox_*` pair for `ty`; `None` when it is already boxed.
+    fn box_suffix(&self, ty: &Ty) -> Option<Cow<'static, str>> {
+        Some(match self.sort_of_ty(ty) {
+            BoogieSort::Bool => "Bool".into(),
+            BoogieSort::Char => "Char".into(),
+            BoogieSort::Real => "Real".into(),
+            BoogieSort::Seq => "Seq".into(),
+            BoogieSort::Set => "Set".into(),
+            BoogieSort::MultiSet => "MultiSet".into(),
+            BoogieSort::Map => "Map".into(),
+            BoogieSort::Datatype => "Dt".into(),
+            BoogieSort::Handle => "Handle".into(),
+            BoogieSort::Ref => "Ref".into(),
+            BoogieSort::BitVec(w) => format!("Bv{w}").into(),
+            BoogieSort::Box => return None,
+            BoogieSort::Named(n) => n.into(),
+            _ => "Int".into(),
+        })
+    }
+
     #[must_use]
     pub fn box_expr(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
-        match self.sort_of_ty(ty) {
-            BoogieSort::Bool => BoogieExpr::app("Box_Bool", vec![expr]),
-            BoogieSort::Char => BoogieExpr::app("Box_Char", vec![expr]),
-            BoogieSort::Real => BoogieExpr::app("Box_Real", vec![expr]),
-            BoogieSort::Seq => BoogieExpr::app("Box_Seq", vec![expr]),
-            BoogieSort::Set => BoogieExpr::app("Box_Set", vec![expr]),
-            BoogieSort::MultiSet => BoogieExpr::app("Box_MultiSet", vec![expr]),
-            BoogieSort::Map => BoogieExpr::app("Box_Map", vec![expr]),
-            BoogieSort::Datatype => BoogieExpr::app("Box_Dt", vec![expr]),
-            BoogieSort::Handle => BoogieExpr::app("Box_Handle", vec![expr]),
-            BoogieSort::Ref => BoogieExpr::app("Box_Ref", vec![expr]),
-            BoogieSort::BitVec(w) => BoogieExpr::app(format!("Box_Bv{w}"), vec![expr]),
-            BoogieSort::Box => expr,
-            BoogieSort::Named(n) => BoogieExpr::app(format!("Box_{n}"), vec![expr]),
-            _ => BoogieExpr::app("Box_Int", vec![expr]),
+        match self.box_suffix(ty) {
+            Some(suffix) => BoogieExpr::app(format!("Box_{suffix}"), vec![expr]),
+            None => expr,
         }
     }
 
@@ -737,27 +810,14 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn unbox_expr(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
-        match self.sort_of_ty(ty) {
-            BoogieSort::Bool => BoogieExpr::app("Unbox_Bool", vec![expr]),
-            BoogieSort::Char => BoogieExpr::app("Unbox_Char", vec![expr]),
-            BoogieSort::Real => BoogieExpr::app("Unbox_Real", vec![expr]),
-            BoogieSort::Seq => BoogieExpr::app("Unbox_Seq", vec![expr]),
-            BoogieSort::Set => BoogieExpr::app("Unbox_Set", vec![expr]),
-            BoogieSort::MultiSet => BoogieExpr::app("Unbox_MultiSet", vec![expr]),
-            BoogieSort::Map => BoogieExpr::app("Unbox_Map", vec![expr]),
-            BoogieSort::Datatype => BoogieExpr::app("Unbox_Dt", vec![expr]),
-            BoogieSort::Handle => BoogieExpr::app("Unbox_Handle", vec![expr]),
-            BoogieSort::Ref => BoogieExpr::app("Unbox_Ref", vec![expr]),
-            BoogieSort::BitVec(w) => BoogieExpr::app(format!("Unbox_Bv{w}"), vec![expr]),
-            BoogieSort::Box => expr,
-            BoogieSort::Named(n) => BoogieExpr::app(format!("Unbox_{n}"), vec![expr]),
-            _ => BoogieExpr::app("Unbox_Int", vec![expr]),
+        match self.box_suffix(ty) {
+            Some(suffix) => BoogieExpr::app(format!("Unbox_{suffix}"), vec![expr]),
+            None => expr,
         }
     }
 
-    #[must_use]
-    pub fn lit_wrap(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
-        let wrapper = match self.sort_of_ty(ty) {
+    fn lit_wrapper(&self, ty: &Ty) -> Option<&'static str> {
+        Some(match self.sort_of_ty(ty) {
             BoogieSort::Bool => "LitBool",
             BoogieSort::Int => "LitInt",
             BoogieSort::Char => "LitChar",
@@ -768,7 +828,14 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Map => "LitMap",
             BoogieSort::Datatype => "LitDt",
             BoogieSort::Box => "LitBox",
-            _ => return expr,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub fn lit_wrap(&self, expr: BoogieExpr, ty: &Ty) -> BoogieExpr {
+        let Some(wrapper) = self.lit_wrapper(ty) else {
+            return expr;
         };
         if matches!(&expr, BoogieExpr::App(func, _) if func == wrapper) {
             return expr;
@@ -778,19 +845,7 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn has_lit_wrap(&self, ty: &Ty) -> bool {
-        matches!(
-            self.sort_of_ty(ty),
-            BoogieSort::Bool
-                | BoogieSort::Int
-                | BoogieSort::Char
-                | BoogieSort::Real
-                | BoogieSort::Seq
-                | BoogieSort::Set
-                | BoogieSort::MultiSet
-                | BoogieSort::Map
-                | BoogieSort::Datatype
-                | BoogieSort::Box
-        )
+        self.lit_wrapper(ty).is_some()
     }
 
     #[must_use]
@@ -918,19 +973,10 @@ impl<'a> LowerCtx<'a> {
                 if dt.type_params.len() != args.len() {
                     return true;
                 }
-                let mapping: Vec<(u32, Ty)> = dt
-                    .type_params
-                    .iter()
-                    .zip(args.iter())
-                    .map(|(tp, arg)| (tp.id, arg.clone()))
-                    .collect();
+                let mapping = type_param_mapping(&dt.type_params, args);
                 for ctor in &dt.ctors {
                     for field in &ctor.params {
-                        let inst_ty = if mapping.is_empty() {
-                            field.ty.clone()
-                        } else {
-                            field.ty.substitute_params(&mapping)
-                        };
+                        let inst_ty = field.ty.substitute_params(&mapping);
                         if self.ty_has_refinement_rec(&inst_ty, visited) {
                             return true;
                         }
@@ -972,10 +1018,7 @@ impl<'a> LowerCtx<'a> {
                         format!("Subset#{}.pred", sub.boogie_name),
                         vec![expr.clone()],
                     );
-                    acc = Some(match acc {
-                        None => p,
-                        Some(prev) => BoogieExpr::and(prev, p),
-                    });
+                    conjoin(&mut acc, p);
                 }
                 acc
             }
@@ -988,10 +1031,7 @@ impl<'a> LowerCtx<'a> {
                         format!("Newtype#{}.pred", nt.boogie_name),
                         vec![expr.clone()],
                     );
-                    acc = Some(match acc {
-                        None => p,
-                        Some(prev) => BoogieExpr::and(prev, p),
-                    });
+                    conjoin(&mut acc, p);
                 }
                 acc
             }
@@ -1045,12 +1085,7 @@ impl<'a> LowerCtx<'a> {
                     && dt.type_params.len() == args.len()
                     && !dt_is_self_recursive(dt)
                 {
-                    let mapping: Vec<(u32, Ty)> = dt
-                        .type_params
-                        .iter()
-                        .zip(args.iter())
-                        .map(|(tp, arg)| (tp.id, arg.clone()))
-                        .collect();
+                    let mapping = type_param_mapping(&dt.type_params, args);
                     for ctor in &dt.ctors {
                         let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
                         for field in &ctor.params {
@@ -1145,19 +1180,18 @@ impl<'a> LowerCtx<'a> {
                 let kc = self.type_constraint_at(&self.unbox_expr(bx_v, k), k, depth + 1);
                 let vc =
                     self.type_constraint_at(&self.unbox_expr(val_sel.clone(), v), v, depth + 1);
-                let conj = match (kc, vc) {
-                    (Some(a), Some(b)) => Some(BoogieExpr::and(a, b)),
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
-                };
-                conj.map(|c| {
-                    BoogieExpr::forall(
-                        vec![(bx_name, BoogieSort::Box)],
-                        vec![vec![val_sel], vec![dom_mem.clone()]],
-                        None,
-                        BoogieExpr::implies(dom_mem, c),
-                    )
-                })
+                [kc, vc]
+                    .into_iter()
+                    .flatten()
+                    .reduce(BoogieExpr::and)
+                    .map(|c| {
+                        BoogieExpr::forall(
+                            vec![(bx_name, BoogieSort::Box)],
+                            vec![vec![val_sel], vec![dom_mem.clone()]],
+                            None,
+                            BoogieExpr::implies(dom_mem, c),
+                        )
+                    })
             }
             Ty::Arrow { params, ret, .. } if depth < 4 && params.len() <= 6 => {
                 let mut qvars = Vec::with_capacity(params.len());
@@ -1309,61 +1343,40 @@ impl<'a> LowerCtx<'a> {
             Ty::Array { dims, elem, .. } => {
                 format!("Arr({dims},{})", self.norm_ref_ty_key(elem, depth + 1))
             }
-            Ty::Tuple(es) => format!(
-                "Tup({})",
-                es.iter()
-                    .map(|e| self.norm_ref_ty_key(e, depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Ty::Class { id, args, .. } => format!(
-                "Cls({},{})",
-                id.0,
-                args.iter()
-                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Ty::Trait { id, args, .. } => format!(
-                "Tr({},{})",
-                id.0,
-                args.iter()
-                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            Ty::Tuple(es) => format!("Tup({})", self.norm_ref_ty_list(es, depth + 1)),
+            Ty::Class { id, args, .. } => {
+                format!("Cls({},{})", id.0, self.norm_ref_ty_list(args, depth + 1))
+            }
+            Ty::Trait { id, args, .. } => {
+                format!("Tr({},{})", id.0, self.norm_ref_ty_list(args, depth + 1))
+            }
             Ty::Object { .. } => "Obj".to_owned(),
-            Ty::Datatype { id, args, .. } => format!(
-                "Dt({},{})",
-                id.0,
-                args.iter()
-                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            Ty::Datatype { id, args, .. } => {
+                format!("Dt({},{})", id.0, self.norm_ref_ty_list(args, depth + 1))
+            }
             Ty::Subset { id, base, args, .. } => format!(
                 "Sub({},{},{})",
                 id.0,
                 self.norm_ref_ty_key(base, depth + 1),
-                args.iter()
-                    .map(|a| self.norm_ref_ty_key(a, depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(",")
+                self.norm_ref_ty_list(args, depth + 1)
             ),
             Ty::Newtype { id, base, .. } => {
                 format!("Nt({},{})", id.0, self.norm_ref_ty_key(base, depth + 1))
             }
             Ty::Arrow { kind, params, ret } => format!(
                 "Arrow({kind:?},{}->{})",
-                params
-                    .iter()
-                    .map(|p| self.norm_ref_ty_key(p, depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(","),
+                self.norm_ref_ty_list(params, depth + 1),
                 self.norm_ref_ty_key(ret, depth + 1)
             ),
             _ => canonical_ty_key(ty),
         }
+    }
+
+    fn norm_ref_ty_list(&self, tys: &[Ty], depth: usize) -> String {
+        tys.iter()
+            .map(|t| self.norm_ref_ty_key(t, depth))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     #[must_use]
@@ -1376,12 +1389,7 @@ impl<'a> LowerCtx<'a> {
                 if !args.is_empty()
                     && args.iter().all(|a| self.ty_is_concrete_runtime_rec(a, 0)) =>
             {
-                let args_k = args
-                    .iter()
-                    .map(|a| self.norm_ref_ty_key(a, 0))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("Cls:{}:{args_k}", id.0)
+                format!("Cls:{}:{}", id.0, self.norm_ref_ty_list(args, 0))
             }
             _ => return None,
         };
@@ -1401,7 +1409,7 @@ impl<'a> LowerCtx<'a> {
 
     fn dtype_assumption_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
         let base_ty = ty.unwrap_subset_base();
-        match base_ty {
+        let (dtype, nullable) = match base_ty {
             Ty::Set(elem) | Ty::ISet(elem) if depth < 3 => {
                 let bx_name = format!("$bx_d_{depth}");
                 let bx_v = BoogieExpr::var(&bx_name);
@@ -1413,60 +1421,39 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     vec![vec![mem.clone(), BoogieExpr::app("dtype", vec![elem_e])]]
                 };
-                Some(BoogieExpr::forall(
+                return Some(BoogieExpr::forall(
                     vec![(bx_name, BoogieSort::Box)],
                     triggers,
                     Some(10),
                     BoogieExpr::implies(mem, da),
-                ))
+                ));
             }
-            Ty::Class { id, nullable, .. } => {
-                let mut eq = BoogieExpr::eq(
-                    BoogieExpr::app("dtype", vec![expr.clone()]),
-                    BoogieExpr::int(i64::from(id.0)),
-                );
-                if let Some(rtag) = self.ref_type_tag(base_ty) {
-                    eq = BoogieExpr::and(
-                        eq,
-                        BoogieExpr::eq(
-                            BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
-                            BoogieExpr::int(rtag),
-                        ),
-                    );
-                }
-                if *nullable {
-                    Some(BoogieExpr::implies(
-                        BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
-                        eq,
-                    ))
-                } else {
-                    Some(eq)
-                }
-            }
+            Ty::Class { id, nullable, .. } => (i64::from(id.0), *nullable),
             Ty::Array { dims, nullable, .. } => {
-                let mut eq = BoogieExpr::eq(
-                    BoogieExpr::app("dtype", vec![expr.clone()]),
-                    BoogieExpr::int(-i64::try_from(*dims).unwrap_or(1)),
-                );
-                if let Some(rtag) = self.ref_type_tag(base_ty) {
-                    eq = BoogieExpr::and(
-                        eq,
-                        BoogieExpr::eq(
-                            BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
-                            BoogieExpr::int(rtag),
-                        ),
-                    );
-                }
-                if *nullable {
-                    Some(BoogieExpr::implies(
-                        BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
-                        eq,
-                    ))
-                } else {
-                    Some(eq)
-                }
+                (-i64::try_from(*dims).unwrap_or(1), *nullable)
             }
-            _ => None,
+            _ => return None,
+        };
+        let mut eq = BoogieExpr::eq(
+            BoogieExpr::app("dtype", vec![expr.clone()]),
+            BoogieExpr::int(dtype),
+        );
+        if let Some(rtag) = self.ref_type_tag(base_ty) {
+            eq = BoogieExpr::and(
+                eq,
+                BoogieExpr::eq(
+                    BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
+                    BoogieExpr::int(rtag),
+                ),
+            );
+        }
+        if nullable {
+            Some(BoogieExpr::implies(
+                BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
+                eq,
+            ))
+        } else {
+            Some(eq)
         }
     }
 
@@ -1512,16 +1499,7 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Option<BoogieExpr> {
         if self.is_ref_ty(ty) {
-            return Some(BoogieExpr::or(
-                BoogieExpr::eq(expr.clone(), BoogieExpr::var("null")),
-                BoogieExpr::app(
-                    "Unbox_Bool",
-                    vec![BoogieExpr::app(
-                        "read",
-                        vec![heap.clone(), expr.clone(), BoogieExpr::var("alloc")],
-                    )],
-                ),
-            ));
+            return Some(ref_is_alloc_expr(heap, expr.clone()));
         }
         if depth >= 4 {
             return None;
@@ -1549,10 +1527,7 @@ impl<'a> LowerCtx<'a> {
                         heap,
                         depth + 1,
                     ) {
-                        acc = Some(match acc {
-                            None => ec,
-                            Some(prev) => BoogieExpr::and(prev, ec),
-                        });
+                        conjoin(&mut acc, ec);
                     }
                 }
                 acc
@@ -1577,12 +1552,7 @@ impl<'a> LowerCtx<'a> {
             )
         });
         if !args.is_empty() && dt.type_params.len() == args.len() && !dt_is_self_recursive(dt) {
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .zip(args.iter())
-                .map(|(tp, arg)| (tp.id, arg.clone()))
-                .collect();
+            let mapping = type_param_mapping(&dt.type_params, args);
             for ctor in &dt.ctors {
                 let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
                 for field in &ctor.params {
@@ -1600,10 +1570,7 @@ impl<'a> LowerCtx<'a> {
                     {
                         let guarded =
                             BoogieExpr::implies(BoogieExpr::app(&disc, vec![expr.clone()]), fc);
-                        acc = Some(match acc {
-                            None => guarded,
-                            Some(prev) => BoogieExpr::and(prev, guarded),
-                        });
+                        conjoin(&mut acc, guarded);
                     }
                 }
             }
@@ -1737,38 +1704,16 @@ impl<'a> LowerCtx<'a> {
             body: None,
             uses: uses.clone(),
         });
-        let h = BoogieExpr::var("h");
-        let k = BoogieExpr::var("k");
-        let bx = BoogieExpr::var("bx");
-        let heap_succ = BoogieExpr::app("$HeapSucc", vec![h.clone(), k.clone()]);
-        let is_h = BoogieExpr::app(&fn_name, vec![h, bx.clone()]);
-        let is_k = BoogieExpr::app(&fn_name, vec![k, bx]);
-        self.decls.push(BoogieDecl::Axiom {
-            expr: BoogieExpr::forall(
-                vec![
-                    ("h".to_owned(), BoogieSort::Heap),
-                    ("k".to_owned(), BoogieSort::Heap),
-                    ("bx".to_owned(), BoogieSort::Box),
-                ],
-                vec![vec![heap_succ.clone(), is_h.clone()]],
-                None,
-                BoogieExpr::implies(BoogieExpr::and(heap_succ, is_h), is_k),
-            ),
-            uses: uses.clone(),
-        });
+        self.decls.push(heap_monotonic_axiom(
+            &fn_name,
+            "bx",
+            BoogieSort::Box,
+            uses.clone(),
+        ));
         let h2 = BoogieExpr::var("h");
         let r = BoogieExpr::var("r");
         let boxed_r = BoogieExpr::app("Box_Ref", vec![r.clone()]);
-        let alloc_r = BoogieExpr::or(
-            BoogieExpr::eq(r.clone(), BoogieExpr::var("null")),
-            BoogieExpr::app(
-                "Unbox_Bool",
-                vec![BoogieExpr::app(
-                    "read",
-                    vec![h2.clone(), r, BoogieExpr::var("alloc")],
-                )],
-            ),
-        );
+        let alloc_r = ref_is_alloc_expr(&h2, r);
         self.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(
                 vec![

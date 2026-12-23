@@ -28,17 +28,20 @@ fn resolve_src(src: &str) -> ResolvedProgram {
     resolve_units(&loaded.units, &opts).expect("test source must resolve")
 }
 
-fn compile_src(src: &str, target: Target) -> Result<String, String> {
-    let prog = resolve_src(src);
-    let opts = CodegenOptions {
+fn options(target: Target, stem: &str) -> CodegenOptions {
+    CodegenOptions {
         target,
-        stem: "test_mod".to_owned(),
+        stem: stem.to_owned(),
         test_mode: false,
         test_filters: Vec::new(),
         optimize_erasable_datatype_wrappers: true,
         unicode_char: true,
-    };
-    let generated = compile_program(&prog, &opts)?;
+    }
+}
+
+fn compile_src(src: &str, target: Target) -> Result<String, String> {
+    let prog = resolve_src(src);
+    let generated = compile_program(&prog, &options(target, "test_mod"))?;
     Ok(generated
         .files
         .into_iter()
@@ -89,17 +92,7 @@ fn make_one_tuple_program() -> ResolvedProgram {
     let span = Span::dummy();
     let mut prog = ResolvedProgram::default();
     let tup_ty = Ty::Tuple(vec![Ty::Int]);
-    let local_var = VarDeclHir {
-        id: LocalId(1),
-        name: "t".to_owned(),
-        ty: tup_ty.clone(),
-        is_ghost: false,
-        is_assumption: false,
-        is_new: false,
-        is_older: false,
-        default: None,
-        span,
-    };
+    let local_var = vdecl(1, "t", tup_ty.clone(), span);
     let tup_expr = TypedExpr {
         kind: TypedExprKind::Tuple(vec![TypedExpr {
             kind: TypedExprKind::IntLit("42".to_owned()),
@@ -184,19 +177,9 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
     let prog = make_one_tuple_program();
 
     for target in all_targets() {
-        let code = compile_program(
-            &prog,
-            &CodegenOptions {
-                target,
-                stem: "one_tuple".to_owned(),
-                test_mode: false,
-                test_filters: Vec::new(),
-                optimize_erasable_datatype_wrappers: true,
-                unicode_char: true,
-            },
-        )
-        .expect("compile 1-tuple")
-        .files[0]
+        let code = compile_program(&prog, &options(target, "one_tuple"))
+            .expect("compile 1-tuple")
+            .files[0]
             .1
             .clone();
         match target {
@@ -219,6 +202,22 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
     }
 }
 
+fn unary_int_ctor(name: &str, field_id: u32, span: Span) -> DatatypeCtorHir {
+    DatatypeCtorHir {
+        is_ghost: false,
+        name: name.to_owned(),
+        params: vec![DatatypeFieldHir {
+            id: LocalId(field_id),
+            name: "v".to_owned(),
+            ty: Ty::Int,
+            is_ghost: false,
+            default: None,
+            span,
+        }],
+        span,
+    }
+}
+
 fn make_or_pattern_dt(dt_id: DefId, span: Span) -> bayleaf_resolve::hir::DatatypeHir {
     bayleaf_resolve::hir::DatatypeHir {
         id: dt_id,
@@ -228,34 +227,7 @@ fn make_or_pattern_dt(dt_id: DefId, span: Span) -> bayleaf_resolve::hir::Datatyp
         is_codatatype: false,
         type_params: Vec::new(),
         extends: Vec::new(),
-        ctors: vec![
-            DatatypeCtorHir {
-                is_ghost: false,
-                name: "Lit".to_owned(),
-                params: vec![DatatypeFieldHir {
-                    id: LocalId(1),
-                    name: "v".to_owned(),
-                    ty: Ty::Int,
-                    is_ghost: false,
-                    default: None,
-                    span,
-                }],
-                span,
-            },
-            DatatypeCtorHir {
-                is_ghost: false,
-                name: "Neg".to_owned(),
-                params: vec![DatatypeFieldHir {
-                    id: LocalId(2),
-                    name: "v".to_owned(),
-                    ty: Ty::Int,
-                    is_ghost: false,
-                    default: None,
-                    span,
-                }],
-                span,
-            },
-        ],
+        ctors: vec![unary_int_ctor("Lit", 1, span), unary_int_ctor("Neg", 2, span)],
         consts: Vec::new(),
         methods: Vec::new(),
         functions: Vec::new(),
@@ -373,19 +345,9 @@ fn make_or_pattern_hir_program() -> ResolvedProgram {
 #[test]
 fn or_pattern_bindings_unify_across_all_targets() {
     let prog = make_or_pattern_hir_program();
-    let rs = compile_program(
-        &prog,
-        &CodegenOptions {
-            target: Target::Rs,
-            stem: "or_pat".to_owned(),
-            test_mode: false,
-            test_filters: Vec::new(),
-            optimize_erasable_datatype_wrappers: true,
-            unicode_char: true,
-        },
-    )
-    .expect("rs")
-    .files[0]
+    let rs = compile_program(&prog, &options(Target::Rs, "or_pat"))
+        .expect("rs")
+        .files[0]
         .1
         .clone();
     assert!(
@@ -868,27 +830,10 @@ fn common_ghost_zip_and_or_merge_edge_cases() {
 
     let vars = vec![
         VarDeclHir {
-            id: LocalId(10),
-            name: "g".to_owned(),
-            ty: Ty::Int,
             is_ghost: true,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span,
+            ..vdecl(10, "g", Ty::Int, span)
         },
-        VarDeclHir {
-            id: LocalId(11),
-            name: "v".to_owned(),
-            ty: Ty::Int,
-            is_ghost: false,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span,
-        },
+        vdecl(11, "v", Ty::Int, span),
     ];
     let rhs_inits = [
         TypedAssignRhs::Expr(e1.clone()),

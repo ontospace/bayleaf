@@ -81,41 +81,9 @@ const INITIAL_STATE: [u32; 8] = [
 /// Compute a 256-bit SHA-256 digest of `data`.
 #[must_use]
 pub fn hash_bytes(data: &[u8]) -> [u8; 32] {
-    let mut state = INITIAL_STATE;
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        compress_block(&mut state, block);
-    }
-
-    let mut tail = [0_u8; 128];
-    let tail_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
-    if let Some(dest) = tail.get_mut(..rem.len()) {
-        dest.copy_from_slice(rem);
-    }
-    if let Some(marker) = tail.get_mut(rem.len()) {
-        *marker = 0x80;
-    }
-    if let Some(len_dest) = tail.get_mut(tail_len - 8..tail_len) {
-        len_dest.copy_from_slice(&bit_len.to_be_bytes());
-    }
-    if let Some(tail_blocks) = tail.get(..tail_len) {
-        let (final_blocks, _) = tail_blocks.as_chunks::<64>();
-        for block in final_blocks {
-            compress_block(&mut state, block);
-        }
-    }
-
-    let mut out = [0_u8; 32];
-    for (idx, word) in state.iter().enumerate() {
-        let bytes = word.to_be_bytes();
-        let start = idx * 4;
-        if let Some(dest) = out.get_mut(start..start + 4) {
-            dest.copy_from_slice(&bytes);
-        }
-    }
-    out
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish()
 }
 
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {

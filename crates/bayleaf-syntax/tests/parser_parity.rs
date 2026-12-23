@@ -4,15 +4,12 @@ use bayleaf_core::{DafnyOptions, SourceMap};
 use bayleaf_syntax::{lex, parse};
 
 fn parse_ok(src: &str) {
-    parse_ok_with_opts(src, &DafnyOptions::default());
-}
-
-fn parse_ok_with_opts(src: &str, opts: &DafnyOptions) {
+    let opts = DafnyOptions::default();
     let mut sm = SourceMap::new();
     let id = sm.add_file("test.dfy", false, src.to_owned());
     let (toks, lex_diags) = lex(id, src, opts.unicode_char);
     assert_eq!(lex_diags, [] as [bayleaf_core::Diagnostic; 0]);
-    let (_prog, parse_diags) = parse(&toks, opts);
+    let (_prog, parse_diags) = parse(&toks, &opts);
     assert_eq!(parse_diags, [] as [bayleaf_core::Diagnostic; 0]);
 }
 

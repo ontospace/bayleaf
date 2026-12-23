@@ -58,6 +58,25 @@ impl<'a> Env<'a> {
             .ok_or(ProofError::FactOutOfBounds(id.0))
     }
 
+    /// The two sides of fact `id`, which must be an `==` or `<=>`.
+    fn equality(
+        &self,
+        id: FactId,
+        rule: &'static str,
+    ) -> Result<(&BoogieExpr, &BoogieExpr), ProofError> {
+        as_eq_or_equiv(self.fact(id)?).ok_or(ProofError::RuleMismatch(rule))
+    }
+
+    /// The two operands of fact `id`, which must be an `op` application.
+    fn binary(
+        &self,
+        id: FactId,
+        op: BBinOp,
+        rule: &'static str,
+    ) -> Result<(&BoogieExpr, &BoogieExpr), ProofError> {
+        as_bin(self.fact(id)?, op).ok_or(ProofError::RuleMismatch(rule))
+    }
+
     fn decl_in_pruned(&self, idx: usize) -> Result<&'a BoogieDecl, ProofError> {
         if !self.pruned_set.contains(&idx) {
             return Err(ProofError::DeclNotInPruned(idx));
@@ -155,13 +174,11 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::AndElimLeft(id) => {
-            let (l, _) = as_bin(env.fact(*id)?, BBinOp::And)
-                .ok_or(ProofError::RuleMismatch("AndElimLeft"))?;
+            let (l, _) = env.binary(*id, BBinOp::And, "AndElimLeft")?;
             Ok(l.clone())
         }
         ProofStep::AndElimRight(id) => {
-            let (_, r) = as_bin(env.fact(*id)?, BBinOp::And)
-                .ok_or(ProofError::RuleMismatch("AndElimRight"))?;
+            let (_, r) = env.binary(*id, BBinOp::And, "AndElimRight")?;
             Ok(r.clone())
         }
         ProofStep::NotNotElim(id) => {
@@ -199,8 +216,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             Ok(BoogieExpr::not(r.clone()))
         }
         ProofStep::ImpliesElim { imp, lhs } => {
-            let (a, b) = as_bin(env.fact(*imp)?, BBinOp::Implies)
-                .ok_or(ProofError::RuleMismatch("ImpliesElim"))?;
+            let (a, b) = env.binary(*imp, BBinOp::Implies, "ImpliesElim")?;
             if env.fact(*lhs)? == a {
                 Ok(b.clone())
             } else {
@@ -208,8 +224,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::OrUnitLeft { disj, not_rhs } => {
-            let (a, b) = as_bin(env.fact(*disj)?, BBinOp::Or)
-                .ok_or(ProofError::RuleMismatch("OrUnitLeft"))?;
+            let (a, b) = env.binary(*disj, BBinOp::Or, "OrUnitLeft")?;
             if matches_negation(env.fact(*not_rhs)?, b) {
                 Ok(a.clone())
             } else {
@@ -217,8 +232,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::OrUnitRight { disj, not_lhs } => {
-            let (a, b) = as_bin(env.fact(*disj)?, BBinOp::Or)
-                .ok_or(ProofError::RuleMismatch("OrUnitRight"))?;
+            let (a, b) = env.binary(*disj, BBinOp::Or, "OrUnitRight")?;
             if matches_negation(env.fact(*not_lhs)?, a) {
                 Ok(b.clone())
             } else {
@@ -227,7 +241,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
         }
         ProofStep::EquivElim { eq, lhs } => {
             let (a, b) =
-                as_eq_or_equiv(env.fact(*eq)?).ok_or(ProofError::RuleMismatch("EquivElim"))?;
+                env.equality(*eq, "EquivElim")?;
             if env.fact(*lhs)? == a {
                 Ok(b.clone())
             } else {
@@ -236,7 +250,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
         }
         ProofStep::EquivElimRev { eq, rhs } => {
             let (a, b) =
-                as_eq_or_equiv(env.fact(*eq)?).ok_or(ProofError::RuleMismatch("EquivElimRev"))?;
+                env.equality(*eq, "EquivElimRev")?;
             if env.fact(*rhs)? == b {
                 Ok(a.clone())
             } else {
@@ -245,7 +259,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
         }
         ProofStep::EquivElimNeg { eq, not_lhs } => {
             let (a, b) =
-                as_eq_or_equiv(env.fact(*eq)?).ok_or(ProofError::RuleMismatch("EquivElimNeg"))?;
+                env.equality(*eq, "EquivElimNeg")?;
             if matches_negation(env.fact(*not_lhs)?, a) {
                 Ok(BoogieExpr::not(b.clone()))
             } else {
@@ -253,8 +267,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::EquivElimNegRev { eq, not_rhs } => {
-            let (a, b) = as_eq_or_equiv(env.fact(*eq)?)
-                .ok_or(ProofError::RuleMismatch("EquivElimNegRev"))?;
+            let (a, b) = env.equality(*eq, "EquivElimNegRev")?;
             if matches_negation(env.fact(*not_rhs)?, b) {
                 Ok(BoogieExpr::not(a.clone()))
             } else {
@@ -329,14 +342,14 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
         ProofStep::AxiomInst { decl_idx, subst } => check_axiom_inst(env, *decl_idx, subst),
         ProofStep::Refl(term) => Ok(BoogieExpr::bin(BBinOp::Eq, term.clone(), term.clone())),
         ProofStep::Sym(id) => {
-            let (a, b) = as_eq_or_equiv(env.fact(*id)?).ok_or(ProofError::RuleMismatch("Sym"))?;
+            let (a, b) = env.equality(*id, "Sym")?;
             Ok(BoogieExpr::bin(BBinOp::Eq, b.clone(), a.clone()))
         }
         ProofStep::Trans { left, right } => {
             let (a, b1) =
-                as_eq_or_equiv(env.fact(*left)?).ok_or(ProofError::RuleMismatch("Trans"))?;
+                env.equality(*left, "Trans")?;
             let (b2, c) =
-                as_eq_or_equiv(env.fact(*right)?).ok_or(ProofError::RuleMismatch("Trans"))?;
+                env.equality(*right, "Trans")?;
             if b1 == b2 {
                 Ok(BoogieExpr::bin(BBinOp::Eq, a.clone(), c.clone()))
             } else {
@@ -348,7 +361,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             let mut rs = Vec::with_capacity(eqs.len());
             for &id in eqs {
                 let (l, r) =
-                    as_eq_or_equiv(env.fact(id)?).ok_or(ProofError::RuleMismatch("Congruence"))?;
+                    env.equality(id, "Congruence")?;
                 ls.push(l.clone());
                 rs.push(r.clone());
             }
@@ -359,10 +372,8 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             ))
         }
         ProofStep::SelectCongruence { arr_eq, idx_eq } => {
-            let (a1, a2) = as_eq_or_equiv(env.fact(*arr_eq)?)
-                .ok_or(ProofError::RuleMismatch("SelectCongruence"))?;
-            let (i1, i2) = as_eq_or_equiv(env.fact(*idx_eq)?)
-                .ok_or(ProofError::RuleMismatch("SelectCongruence"))?;
+            let (a1, a2) = env.equality(*arr_eq, "SelectCongruence")?;
+            let (i1, i2) = env.equality(*idx_eq, "SelectCongruence")?;
             Ok(BoogieExpr::bin(
                 BBinOp::Eq,
                 BoogieExpr::Select(Box::new(a1.clone()), Box::new(i1.clone())),
@@ -374,12 +385,9 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             idx_eq,
             val_eq,
         } => {
-            let (a1, a2) = as_eq_or_equiv(env.fact(*arr_eq)?)
-                .ok_or(ProofError::RuleMismatch("StoreCongruence"))?;
-            let (i1, i2) = as_eq_or_equiv(env.fact(*idx_eq)?)
-                .ok_or(ProofError::RuleMismatch("StoreCongruence"))?;
-            let (v1, v2) = as_eq_or_equiv(env.fact(*val_eq)?)
-                .ok_or(ProofError::RuleMismatch("StoreCongruence"))?;
+            let (a1, a2) = env.equality(*arr_eq, "StoreCongruence")?;
+            let (i1, i2) = env.equality(*idx_eq, "StoreCongruence")?;
+            let (v1, v2) = env.equality(*val_eq, "StoreCongruence")?;
             Ok(BoogieExpr::bin(
                 BBinOp::Eq,
                 BoogieExpr::Store(
@@ -397,7 +405,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
         ProofStep::SubstFact { fact, eq } => {
             let target = env.fact(*fact)?;
             let (lhs, rhs) =
-                as_eq_or_equiv(env.fact(*eq)?).ok_or(ProofError::RuleMismatch("SubstFact"))?;
+                env.equality(*eq, "SubstFact")?;
             Ok(replace_subterm(target, lhs, rhs))
         }
         ProofStep::SelectStoreSame { arr, idx, val } => {
@@ -525,8 +533,7 @@ fn check_end(env: &mut Env<'_>, end: &RefutationEnd, depth: usize) -> Result<(),
             }
         }
         RefutationEnd::DistinctRefl(id) => {
-            let (a, b) = as_bin(env.fact(*id)?, BBinOp::Neq)
-                .ok_or(ProofError::RuleMismatch("DistinctRefl"))?;
+            let (a, b) = env.binary(*id, BBinOp::Neq, "DistinctRefl")?;
             if a == b {
                 Ok(())
             } else {
@@ -535,44 +542,35 @@ fn check_end(env: &mut Env<'_>, end: &RefutationEnd, depth: usize) -> Result<(),
         }
         RefutationEnd::FarkasLia { terms } => check_farkas_lia(env, terms),
         RefutationEnd::OrSplit { disj, left, right } => {
-            let (a, b) =
-                as_bin(env.fact(*disj)?, BBinOp::Or).ok_or(ProofError::RuleMismatch("OrSplit"))?;
-            let a = a.clone();
-            let b = b.clone();
-            env.facts.push(a);
-            let lr = check_refutation(env, left, depth + 1);
-            env.facts.pop();
-            lr?;
-            env.facts.push(b);
-            let rr = check_refutation(env, right, depth + 1);
-            env.facts.pop();
-            rr
+            let (a, b) = env.binary(*disj, BBinOp::Or, "OrSplit")?;
+            let (a, b) = (a.clone(), b.clone());
+            check_branch(env, a, left, depth)?;
+            check_branch(env, b, right, depth)
         }
         RefutationEnd::ImpliesSplit { imp, not_lhs, rhs } => {
-            let (a, b) = as_bin(env.fact(*imp)?, BBinOp::Implies)
-                .ok_or(ProofError::RuleMismatch("ImpliesSplit"))?;
-            let na = BoogieExpr::not(a.clone());
-            let b = b.clone();
-            env.facts.push(na);
-            let lr = check_refutation(env, not_lhs, depth + 1);
-            env.facts.pop();
-            lr?;
-            env.facts.push(b);
-            let rr = check_refutation(env, rhs, depth + 1);
-            env.facts.pop();
-            rr
+            let (a, b) = env.binary(*imp, BBinOp::Implies, "ImpliesSplit")?;
+            let (na, b) = (BoogieExpr::not(a.clone()), b.clone());
+            check_branch(env, na, not_lhs, depth)?;
+            check_branch(env, b, rhs, depth)
         }
         RefutationEnd::BoolSplit { cond, pos, neg } => {
-            env.facts.push(cond.clone());
-            let pr = check_refutation(env, pos, depth + 1);
-            env.facts.pop();
-            pr?;
-            env.facts.push(BoogieExpr::not(cond.clone()));
-            let nr = check_refutation(env, neg, depth + 1);
-            env.facts.pop();
-            nr
+            check_branch(env, cond.clone(), pos, depth)?;
+            check_branch(env, BoogieExpr::not(cond.clone()), neg, depth)
         }
     }
+}
+
+/// Check one side of a case split with `assumption` added to the branch facts.
+fn check_branch(
+    env: &mut Env<'_>,
+    assumption: BoogieExpr,
+    refut: &Refutation,
+    depth: usize,
+) -> Result<(), ProofError> {
+    env.facts.push(assumption);
+    let res = check_refutation(env, refut, depth + 1);
+    env.facts.pop();
+    res
 }
 
 /// Linear form `sum(coeffs[t] * t) + constant <= 0` using checked `i128` arithmetic.
@@ -583,6 +581,14 @@ struct LinForm {
 }
 
 impl LinForm {
+    /// The single uninterpreted term `expr` with coefficient one.
+    fn atom(expr: &BoogieExpr) -> Self {
+        Self {
+            coeffs: BTreeMap::from([(format!("{expr:?}"), 1)]),
+            constant: 0,
+        }
+    }
+
     fn add_scaled(&mut self, other: &Self, scale: i128) -> Result<(), ProofError> {
         let sc = other
             .constant
@@ -642,82 +648,40 @@ fn check_farkas_lia(env: &Env<'_>, terms: &[(FactId, i128)]) -> Result<(), Proof
 }
 
 fn fact_to_le_zero(env: &Env<'_>, fact: &BoogieExpr) -> Result<LinForm, ProofError> {
-    if let Some(inner) = as_not(fact) {
-        let BoogieExpr::Binary(op, l, r) = inner else {
-            return Err(ProofError::RuleMismatch("FarkasLia"));
-        };
-        let mut form = match op {
-            BBinOp::Le => {
-                // not(l <= r)  <==>  l > r  ==>  r - l + 1 <= 0 (Int only!)
-                if !env.is_provably_int(l) || !env.is_provably_int(r) {
-                    return Err(ProofError::SortMismatch("FarkasLia strict > requires Int"));
-                }
-                let mut f = expr_to_lin(r)?;
-                f.sub_form(&expr_to_lin(l)?)?;
-                f.add_const(1)?;
-                f
-            }
-            BBinOp::Lt => {
-                // not(l < r)  <==>  r <= l  ==>  r - l <= 0
-                let mut f = expr_to_lin(r)?;
-                f.sub_form(&expr_to_lin(l)?)?;
-                f
-            }
-            BBinOp::Ge => {
-                // not(l >= r)  <==>  l < r  ==>  l - r + 1 <= 0 (Int only!)
-                if !env.is_provably_int(l) || !env.is_provably_int(r) {
-                    return Err(ProofError::SortMismatch("FarkasLia strict < requires Int"));
-                }
-                let mut f = expr_to_lin(l)?;
-                f.sub_form(&expr_to_lin(r)?)?;
-                f.add_const(1)?;
-                f
-            }
-            BBinOp::Gt => {
-                // not(l > r)  <==>  l <= r  ==>  l - r <= 0
-                let mut f = expr_to_lin(l)?;
-                f.sub_form(&expr_to_lin(r)?)?;
-                f
-            }
-            _ => return Err(ProofError::RuleMismatch("FarkasLia")),
-        };
-        let _ = &mut form;
-        return Ok(form);
-    }
-    let BoogieExpr::Binary(op, l, r) = fact else {
-        return Err(ProofError::RuleMismatch("FarkasLia"));
+    let mismatch = ProofError::RuleMismatch("FarkasLia");
+    let (op, l, r) = match (as_not(fact), fact) {
+        (Some(BoogieExpr::Binary(op, l, r)), _) => {
+            let complement = match op {
+                BBinOp::Le => BBinOp::Gt,
+                BBinOp::Lt => BBinOp::Ge,
+                BBinOp::Ge => BBinOp::Lt,
+                BBinOp::Gt => BBinOp::Le,
+                _ => return Err(mismatch),
+            };
+            (complement, l, r)
+        }
+        (None, BoogieExpr::Binary(op, l, r)) => (*op, l, r),
+        _ => return Err(mismatch),
     };
-    match op {
-        BBinOp::Le => {
-            let mut f = expr_to_lin(l)?;
-            f.sub_form(&expr_to_lin(r)?)?;
-            Ok(f)
-        }
-        BBinOp::Ge => {
-            let mut f = expr_to_lin(r)?;
-            f.sub_form(&expr_to_lin(l)?)?;
-            Ok(f)
-        }
-        BBinOp::Lt => {
-            if !env.is_provably_int(l) || !env.is_provably_int(r) {
-                return Err(ProofError::SortMismatch("FarkasLia strict < requires Int"));
-            }
-            let mut f = expr_to_lin(l)?;
-            f.sub_form(&expr_to_lin(r)?)?;
-            f.add_const(1)?;
-            Ok(f)
-        }
-        BBinOp::Gt => {
-            if !env.is_provably_int(l) || !env.is_provably_int(r) {
-                return Err(ProofError::SortMismatch("FarkasLia strict > requires Int"));
-            }
-            let mut f = expr_to_lin(r)?;
-            f.sub_form(&expr_to_lin(l)?)?;
-            f.add_const(1)?;
-            Ok(f)
-        }
-        _ => Err(ProofError::RuleMismatch("FarkasLia")),
+    // `lo <= hi`, or `lo < hi` which tightens to `lo + 1 <= hi` over Int only.
+    let (lo, hi, strict) = match op {
+        BBinOp::Le => (l, r, None),
+        BBinOp::Ge => (r, l, None),
+        BBinOp::Lt => (l, r, Some("FarkasLia strict < requires Int")),
+        BBinOp::Gt => (r, l, Some("FarkasLia strict > requires Int")),
+        _ => return Err(mismatch),
+    };
+    if let Some(message) = strict
+        && (!env.is_provably_int(l) || !env.is_provably_int(r))
+    {
+        return Err(ProofError::SortMismatch(message));
     }
+    let mut form = expr_to_lin(lo)?;
+    form.sub_form(&expr_to_lin(hi)?)?;
+    if strict.is_some() {
+        form.add_const(1)?;
+    }
+    Ok(form)
 }
 
 fn expr_to_lin(expr: &BoogieExpr) -> Result<LinForm, ProofError> {
@@ -753,43 +717,22 @@ fn expr_to_lin(expr: &BoogieExpr) -> Result<LinForm, ProofError> {
             Ok(fl)
         }
         BoogieExpr::Binary(BBinOp::Mul, l, r) => {
-            if let BoogieExpr::IntLit(s) = l.as_ref()
-                && let Ok(k) = s.parse::<i128>()
-            {
-                let mut out = LinForm::default();
-                out.add_scaled(&expr_to_lin(r)?, k)?;
-                return Ok(out);
+            for (literal, factor) in [(l, r), (r, l)] {
+                if let BoogieExpr::IntLit(s) = literal.as_ref()
+                    && let Ok(k) = s.parse::<i128>()
+                {
+                    let mut out = LinForm::default();
+                    out.add_scaled(&expr_to_lin(factor)?, k)?;
+                    return Ok(out);
+                }
             }
-            if let BoogieExpr::IntLit(s) = r.as_ref()
-                && let Ok(k) = s.parse::<i128>()
-            {
-                let mut out = LinForm::default();
-                out.add_scaled(&expr_to_lin(l)?, k)?;
-                return Ok(out);
-            }
-            let key = canonical_atom_key(expr);
-            let mut coeffs = BTreeMap::new();
-            coeffs.insert(key, 1);
-            Ok(LinForm {
-                coeffs,
-                constant: 0,
-            })
+            Ok(LinForm::atom(expr))
         }
         BoogieExpr::Var(_) | BoogieExpr::App(_, _) | BoogieExpr::Select(_, _) => {
-            let key = canonical_atom_key(expr);
-            let mut coeffs = BTreeMap::new();
-            coeffs.insert(key, 1);
-            Ok(LinForm {
-                coeffs,
-                constant: 0,
-            })
+            Ok(LinForm::atom(expr))
         }
         _ => Err(ProofError::RuleMismatch("FarkasLia non-linear term")),
     }
-}
-
-pub(crate) fn canonical_atom_key(expr: &BoogieExpr) -> String {
-    format!("{expr:?}")
 }
 
 fn as_not(expr: &BoogieExpr) -> Option<&BoogieExpr> {
@@ -824,17 +767,7 @@ fn as_neq(expr: &BoogieExpr) -> Option<(&BoogieExpr, &BoogieExpr)> {
 }
 
 fn matches_negation(neg_fact: &BoogieExpr, target: &BoogieExpr) -> bool {
-    if let Some(inner) = as_not(neg_fact)
-        && inner == target
-    {
-        return true;
-    }
-    if let Some(inner) = as_not(target)
-        && inner == neg_fact
-    {
-        return true;
-    }
-    false
+    as_not(neg_fact) == Some(target) || as_not(target) == Some(neg_fact)
 }
 
 #[allow(clippy::too_many_lines)]

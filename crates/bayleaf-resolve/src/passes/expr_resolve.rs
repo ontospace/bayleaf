@@ -156,32 +156,17 @@ fn type_args_compatible(
 }
 
 fn same_refined_def(program: &ResolvedProgram, a: DefId, b: DefId) -> bool {
-    if a == b {
-        return true;
-    }
-    let mut cur = a;
-    for _ in 0..8 {
-        if let Some(&p) = program.refined_type_parents.get(&cur) {
-            if p == b {
-                return true;
+    let refines = |mut cur: DefId, ancestor: DefId| {
+        for _ in 0..8 {
+            match program.refined_type_parents.get(&cur) {
+                Some(&p) if p == ancestor => return true,
+                Some(&p) => cur = p,
+                None => break,
             }
-            cur = p;
-        } else {
-            break;
         }
-    }
-    let mut cur = b;
-    for _ in 0..8 {
-        if let Some(&p) = program.refined_type_parents.get(&cur) {
-            if p == a {
-                return true;
-            }
-            cur = p;
-        } else {
-            break;
-        }
-    }
-    false
+        false
+    };
+    a == b || refines(a, b) || refines(b, a)
 }
 
 fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Option<bool> {
@@ -315,17 +300,20 @@ pub fn is_assignable_subtype(program: &ResolvedProgram, got: &Ty, want: &Ty) -> 
     }
 }
 
+fn type_param_mapping(tps: &[TypeParamHir], args: &[Ty]) -> Vec<(u32, Ty)> {
+    tps.iter()
+        .map(|tp| tp.id)
+        .zip(args.iter().cloned())
+        .collect()
+}
+
 fn push_substituted_extends(
     tps: &[TypeParamHir],
     args: &[Ty],
     extends: &[Ty],
     work: &mut std::collections::VecDeque<Ty>,
 ) {
-    let map: Vec<(u32, Ty)> = tps
-        .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect();
+    let map = type_param_mapping(tps, args);
     for ext in extends {
         work.push_back(ext.substitute_params(&map));
     }
@@ -373,9 +361,7 @@ fn collect_implemented_traits(
         }
         Ty::Newtype { id, .. } => {
             if let Some(n) = program.newtypes.iter().find(|n| n.id == *id) {
-                for ext in &n.extends {
-                    work.push_back(ext.clone());
-                }
+                work.extend(n.extends.iter().cloned());
             }
         }
         Ty::Opaque { id, args, .. } => {
@@ -434,17 +420,22 @@ fn find_common_trait_join(program: &ResolvedProgram, a: &Ty, b: &Ty) -> CommonTr
         })
         .cloned()
         .collect();
-    match minimal.len().cmp(&1) {
-        std::cmp::Ordering::Equal => {
-            let mut it = minimal.into_iter();
-            if let Some((tid, name, args)) = it.next() {
-                return CommonTraitJoin::Unique(tid, name, args, n1);
-            }
-            CommonTraitJoin::None
-        }
-        std::cmp::Ordering::Greater => CommonTraitJoin::Ambiguous,
-        std::cmp::Ordering::Less => CommonTraitJoin::None,
+    let mut it = minimal.into_iter();
+    match (it.next(), it.next()) {
+        (Some((tid, name, args)), None) => CommonTraitJoin::Unique(tid, name, args, n1),
+        (Some(_), Some(_)) => CommonTraitJoin::Ambiguous,
+        (None, _) => CommonTraitJoin::None,
     }
+}
+
+const fn is_nullable_ref(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Class { nullable: true, .. }
+            | Ty::Trait { nullable: true, .. }
+            | Ty::Array { nullable: true, .. }
+            | Ty::Object { nullable: true }
+    )
 }
 
 #[must_use]
@@ -457,18 +448,11 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
     }
     match find_common_trait_join(program, a, b) {
         CommonTraitJoin::Unique(tid, name, args, n1) => {
-            let n2 = matches!(
-                b,
-                Ty::Class { nullable: true, .. }
-                    | Ty::Trait { nullable: true, .. }
-                    | Ty::Array { nullable: true, .. }
-                    | Ty::Object { nullable: true }
-            );
             return Some(Ty::Trait {
                 id: tid,
                 name,
                 args,
-                nullable: n1 || n2,
+                nullable: n1 || is_nullable_ref(b),
             });
         }
         CommonTraitJoin::Ambiguous => return None,
@@ -481,20 +465,9 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
         )
     };
     if is_ref(a) && is_ref(b) {
-        let null = matches!(
-            a,
-            Ty::Class { nullable: true, .. }
-                | Ty::Trait { nullable: true, .. }
-                | Ty::Array { nullable: true, .. }
-                | Ty::Object { nullable: true }
-        ) || matches!(
-            b,
-            Ty::Class { nullable: true, .. }
-                | Ty::Trait { nullable: true, .. }
-                | Ty::Array { nullable: true, .. }
-                | Ty::Object { nullable: true }
-        );
-        return Some(Ty::Object { nullable: null });
+        return Some(Ty::Object {
+            nullable: is_nullable_ref(a) || is_nullable_ref(b),
+        });
     }
     match (a.unwrap_subset_base(), b.unwrap_subset_base()) {
         (Ty::Seq(x), Ty::Seq(y)) => common_supertype(program, x, y).map(|t| Ty::Seq(Box::new(t))),
@@ -515,71 +488,41 @@ fn coerce_int_lit_ty(expected: Option<&Ty>, unifier: &mut crate::model::unify::T
         Some(Ty::BitVec(w)) => Ty::BitVec(w),
         Some(Ty::Ordinal) => Ty::Ordinal,
         Some(Ty::Nat) => Ty::Nat,
-        Some(ref nt @ Ty::Newtype { ref base, .. })
+        Some(ref wrapper @ (Ty::Newtype { ref base, .. } | Ty::Subset { ref base, .. }))
             if matches!(
                 base.unwrap_newtype_and_subset_base(),
                 Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal | Ty::Proxy(_)
             ) =>
         {
-            nt.clone()
-        }
-        Some(ref sub @ Ty::Subset { ref base, .. })
-            if matches!(
-                base.unwrap_newtype_and_subset_base(),
-                Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal | Ty::Proxy(_)
-            ) =>
-        {
-            sub.clone()
+            wrapper.clone()
         }
         _ => Ty::Int,
     }
 }
 
-fn coerce_real_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier) -> Ty {
+/// Type of a `bool`/`char`/`real` literal: keeps an expected newtype or subset over `lit`.
+fn coerce_lit_ty(
+    expected: Option<&Ty>,
+    unifier: &crate::model::unify::TypeUnifier,
+    lit: Ty,
+) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Real) =>
+        Some(ref wrapper @ (Ty::Newtype { ref base, .. } | Ty::Subset { ref base, .. }))
+            if *base.unwrap_newtype_and_subset_base() == lit =>
         {
-            nt.clone()
+            wrapper.clone()
         }
-        Some(ref sub @ Ty::Subset { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Real) =>
-        {
-            sub.clone()
-        }
-        _ => Ty::Real,
+        _ => lit,
     }
 }
 
-fn coerce_bool_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier) -> Ty {
-    match expected.map(|t| unifier.resolve(t)) {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Bool) =>
-        {
-            nt.clone()
+/// The expected type itself, when it is a newtype whose base satisfies `is_base`.
+fn newtype_over(expected: Option<&Ty>, is_base: impl Fn(&Ty) -> bool) -> Option<Ty> {
+    match expected {
+        Some(nt @ Ty::Newtype { base, .. }) if is_base(base.unwrap_newtype_and_subset_base()) => {
+            Some(nt.clone())
         }
-        Some(ref sub @ Ty::Subset { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Bool) =>
-        {
-            sub.clone()
-        }
-        _ => Ty::Bool,
-    }
-}
-
-fn coerce_char_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier) -> Ty {
-    match expected.map(|t| unifier.resolve(t)) {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Char) =>
-        {
-            nt.clone()
-        }
-        Some(ref sub @ Ty::Subset { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Char) =>
-        {
-            sub.clone()
-        }
-        _ => Ty::Char,
+        _ => None,
     }
 }
 
@@ -600,6 +543,52 @@ fn err_expr(span: Span) -> TypedExpr {
         kind: TypedExprKind::Error,
         ty: Ty::Error,
         span,
+    }
+}
+
+const fn plain_var(id: LocalId, name: String, ty: Ty, is_ghost: bool, span: Span) -> VarDeclHir {
+    VarDeclHir {
+        id,
+        name,
+        ty,
+        is_ghost,
+        is_assumption: false,
+        is_new: false,
+        is_older: false,
+        default: None,
+        span,
+    }
+}
+
+fn resolve_type_args(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    type_args: &[TypeExpr],
+) -> Vec<Ty> {
+    type_args
+        .iter()
+        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+        .collect()
+}
+
+/// Resolves each argument against the parameter type at the same position, if any.
+fn resolve_args_against(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    args: &[Expr],
+    params: &[Ty],
+) -> Vec<TypedExpr> {
+    args.iter()
+        .enumerate()
+        .map(|(idx, a)| resolve_expr(ctx, scope, a, params.get(idx)))
+        .collect()
+}
+
+/// Unifies `ty` with `target` when `ty` is already known to be a non-integer type.
+fn unify_if_not_int(ctx: &mut ResolverCtx, ty: &Ty, target: &Ty) {
+    let cur = ctx.unifier.resolve(ty);
+    if !cur.is_int_family() && !matches!(cur, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. }) {
+        let _ = ctx.unifier.unify(ty, target);
     }
 }
 
@@ -639,10 +628,7 @@ fn resolve_expr_inner(
             type_args,
             span,
         } => {
-            let targs: Vec<Ty> = type_args
-                .iter()
-                .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-                .collect();
+            let targs = resolve_type_args(ctx, scope, type_args);
             resolve_ident_expr(ctx, scope, &ident.name, &targs, *span, expected)
         }
         Expr::Tuple(..)
@@ -1099,7 +1085,7 @@ fn resolve_atom_expr(
     match expr {
         Expr::BoolLit(b, sp) => TypedExpr {
             kind: TypedExprKind::BoolLit(*b),
-            ty: coerce_bool_lit_ty(expected, &ctx.unifier),
+            ty: coerce_lit_ty(expected, &ctx.unifier, Ty::Bool),
             span: *sp,
         },
         Expr::IntLit(s, sp) => TypedExpr {
@@ -1109,12 +1095,12 @@ fn resolve_atom_expr(
         },
         Expr::RealLit(s, sp) => TypedExpr {
             kind: TypedExprKind::RealLit(s.clone()),
-            ty: coerce_real_lit_ty(expected, &ctx.unifier),
+            ty: coerce_lit_ty(expected, &ctx.unifier, Ty::Real),
             span: *sp,
         },
         Expr::CharLit(s, raw_unit, sp) => TypedExpr {
             kind: TypedExprKind::CharLit(s.clone(), *raw_unit),
-            ty: coerce_char_lit_ty(expected, &ctx.unifier),
+            ty: coerce_lit_ty(expected, &ctx.unifier, Ty::Char),
             span: *sp,
         },
         Expr::StringLit(s, raw_units, sp) => {
@@ -1248,11 +1234,7 @@ fn resolve_tuple_expr(
     {
         resolved = slots.into_iter().flatten().collect();
     }
-    let ty = if resolved.is_empty() {
-        Ty::Tuple(Vec::new())
-    } else {
-        Ty::Tuple(resolved.iter().map(|e| e.ty.clone()).collect())
-    };
+    let ty = Ty::Tuple(resolved.iter().map(|e| e.ty.clone()).collect());
     TypedExpr {
         kind: TypedExprKind::Tuple(resolved),
         ty,
@@ -1280,18 +1262,19 @@ fn resolve_tuple_index_expr(
     let rec = resolve_expr(ctx, scope, receiver, None);
     let rec_ty = ctx.unifier.resolve(&rec.ty);
     let idx = index.parse::<usize>().unwrap_or(0);
+    let tuple_index = |rec: TypedExpr, ty: Ty| TypedExpr {
+        kind: TypedExprKind::TupleIndex {
+            receiver: Box::new(rec),
+            index: idx,
+        },
+        ty,
+        span,
+    };
     if let Ty::Tuple(elems) = rec_ty.unwrap_subset_base() {
         let ty = elems
             .get(idx)
             .map_or(Ty::Error, |t| t.unwrap_ghost().clone());
-        return TypedExpr {
-            kind: TypedExprKind::TupleIndex {
-                receiver: Box::new(rec),
-                index: idx,
-            },
-            ty,
-            span,
-        };
+        return tuple_index(rec, ty);
     }
     if !matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
         return resolve_member_on_resolved_rec(ctx, scope, rec, index, span);
@@ -1305,27 +1288,13 @@ fn resolve_tuple_index_expr(
             is_call: false,
             span,
         });
-        return TypedExpr {
-            kind: TypedExprKind::TupleIndex {
-                receiver: Box::new(rec),
-                index: idx,
-            },
-            ty: res,
-            span,
-        };
+        return tuple_index(rec, res);
     }
     ctx.error(
         span,
         format!("tuple index '.{index}' on non-tuple type '{rec_ty}'"),
     );
-    TypedExpr {
-        kind: TypedExprKind::TupleIndex {
-            receiver: Box::new(rec),
-            index: idx,
-        },
-        ty: Ty::Error,
-        span,
-    }
+    tuple_index(rec, Ty::Error)
 }
 
 fn resolve_seq_display_expr(
@@ -1343,14 +1312,8 @@ fn resolve_seq_display_expr(
             _ => None,
         });
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
-    let out_ty = match resolved_exp {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Seq(_)) =>
-        {
-            nt.clone()
-        }
-        _ => Ty::Seq(Box::new(final_elem)),
-    };
+    let out_ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::Seq(_)))
+        .unwrap_or_else(|| Ty::Seq(Box::new(final_elem)));
     TypedExpr {
         kind: TypedExprKind::SeqDisplay(out),
         ty: out_ty,
@@ -1367,11 +1330,7 @@ fn resolve_seq_comprehension_expr(
     span: Span,
 ) -> TypedExpr {
     let r_len = resolve_expr(ctx, scope, len, None);
-    let len_ty = ctx.unifier.resolve(&r_len.ty);
-    if !len_ty.is_int_family() && !matches!(len_ty, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. })
-    {
-        let _ = ctx.unifier.unify(&r_len.ty, &Ty::Int);
-    }
+    unify_if_not_int(ctx, &r_len.ty, &Ty::Int);
     let resolved_exp = expected.map(|t| ctx.unifier.resolve(t));
     let exp_elem = resolved_exp
         .as_ref()
@@ -1392,14 +1351,8 @@ fn resolve_seq_comprehension_expr(
         Ty::Arrow { ret, .. } => *ret,
         _ => exp_elem.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
     };
-    let out_ty = match resolved_exp {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::Seq(_)) =>
-        {
-            nt.clone()
-        }
-        _ => Ty::Seq(Box::new(elem_ty)),
-    };
+    let out_ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::Seq(_)))
+        .unwrap_or_else(|| Ty::Seq(Box::new(elem_ty)));
     TypedExpr {
         kind: TypedExprKind::SeqComprehension {
             len: Box::new(r_len),
@@ -1426,18 +1379,16 @@ fn resolve_set_display_expr(
             _ => None,
         });
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
-    let ty = match resolved_exp {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(
-                base.unwrap_newtype_and_subset_base(),
-                Ty::Set(_) | Ty::ISet(_)
-            ) =>
-        {
-            nt.clone()
+    let ty = newtype_over(resolved_exp.as_ref(), |b| {
+        matches!(b, Ty::Set(_) | Ty::ISet(_))
+    })
+    .unwrap_or_else(|| {
+        if is_iset {
+            Ty::ISet(Box::new(final_elem))
+        } else {
+            Ty::Set(Box::new(final_elem))
         }
-        _ if is_iset => Ty::ISet(Box::new(final_elem)),
-        _ => Ty::Set(Box::new(final_elem)),
-    };
+    });
     TypedExpr {
         kind: TypedExprKind::SetDisplay {
             is_iset,
@@ -1463,14 +1414,8 @@ fn resolve_multiset_display_expr(
             _ => None,
         });
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
-    let ty = match resolved_exp {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(base.unwrap_newtype_and_subset_base(), Ty::MultiSet(_)) =>
-        {
-            nt.clone()
-        }
-        _ => Ty::MultiSet(Box::new(final_elem)),
-    };
+    let ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::MultiSet(_)))
+        .unwrap_or_else(|| Ty::MultiSet(Box::new(final_elem)));
     TypedExpr {
         kind: TypedExprKind::MultiSetDisplay(out),
         ty,
@@ -1504,18 +1449,16 @@ fn resolve_map_display_expr(
     }
     let k_res = ctx.unifier.resolve(&key_ty);
     let v_res = ctx.unifier.resolve(&val_ty);
-    let ty = match resolved_exp {
-        Some(ref nt @ Ty::Newtype { ref base, .. })
-            if matches!(
-                base.unwrap_newtype_and_subset_base(),
-                Ty::Map(_, _) | Ty::IMap(_, _)
-            ) =>
-        {
-            nt.clone()
+    let ty = newtype_over(resolved_exp.as_ref(), |b| {
+        matches!(b, Ty::Map(_, _) | Ty::IMap(_, _))
+    })
+    .unwrap_or_else(|| {
+        if is_imap {
+            Ty::IMap(Box::new(k_res), Box::new(v_res))
+        } else {
+            Ty::Map(Box::new(k_res), Box::new(v_res))
         }
-        _ if is_imap => Ty::IMap(Box::new(k_res), Box::new(v_res)),
-        _ => Ty::Map(Box::new(k_res), Box::new(v_res)),
-    };
+    });
     TypedExpr {
         kind: TypedExprKind::MapDisplay {
             is_imap,
@@ -1628,7 +1571,7 @@ fn resolve_index_expr(
     let rec_ty = ctx.unifier.resolve(&rec.ty);
     let mut r_indices = Vec::with_capacity(indices.len());
     let elem_ty = match rec_ty.unwrap_newtype_and_subset_base() {
-        Ty::Seq(inner) => {
+        Ty::Seq(inner) | Ty::Array { elem: inner, .. } => {
             for idx in indices {
                 let r_idx = resolve_expr(ctx, scope, idx, None);
                 if !r_idx.ty.is_int_family()
@@ -1651,18 +1594,6 @@ fn resolve_index_expr(
                 r_indices.push(resolve_expr(ctx, scope, idx, Some(elem)));
             }
             Ty::Nat
-        }
-        Ty::Array { elem, .. } => {
-            for idx in indices {
-                let r_idx = resolve_expr(ctx, scope, idx, None);
-                if !r_idx.ty.is_int_family()
-                    && !matches!(r_idx.ty, Ty::Error | Ty::TypeParam { .. })
-                {
-                    let _ = ctx.unifier.unify(&r_idx.ty, &Ty::Int);
-                }
-                r_indices.push(r_idx);
-            }
-            (**elem).clone()
         }
         _ => {
             for idx in indices {
@@ -1700,17 +1631,11 @@ fn resolve_index_update_expr(
     };
     let r_idx = resolve_expr(ctx, scope, index, exp_idx.as_ref());
     if int_idx {
-        let it = ctx.unifier.resolve(&r_idx.ty);
-        if !it.is_int_family() && !matches!(it, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. }) {
-            let _ = ctx.unifier.unify(&r_idx.ty, &Ty::Int);
-        }
+        unify_if_not_int(ctx, &r_idx.ty, &Ty::Int);
     }
     let r_val = resolve_expr(ctx, scope, value, exp_val.as_ref());
     if int_val {
-        let vt = ctx.unifier.resolve(&r_val.ty);
-        if !vt.is_int_family() && !matches!(vt, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. }) {
-            let _ = ctx.unifier.unify(&r_val.ty, &Ty::Nat);
-        }
+        unify_if_not_int(ctx, &r_val.ty, &Ty::Nat);
     }
     TypedExpr {
         kind: TypedExprKind::IndexUpdate {
@@ -1827,10 +1752,7 @@ fn resolve_subseq_lengths_expr(
     };
     for l in lengths {
         let rl = resolve_expr(ctx, scope, l, None);
-        let lt = ctx.unifier.resolve(&rl.ty);
-        if !lt.is_int_family() && !matches!(lt, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. }) {
-            let _ = ctx.unifier.unify(&rl.ty, &Ty::Int);
-        }
+        unify_if_not_int(ctx, &rl.ty, &Ty::Int);
     }
     TypedExpr {
         kind: TypedExprKind::Slice {
@@ -1884,17 +1806,7 @@ fn resolve_tuple_update_expr(
     }
     let tmp_id = ctx.alloc_local();
     let tmp_name = "_tup_upd".to_owned();
-    let tmp_var = VarDeclHir {
-        id: tmp_id,
-        name: tmp_name.clone(),
-        ty: rec_ty.clone(),
-        is_ghost: false,
-        is_assumption: false,
-        is_new: false,
-        is_older: false,
-        default: None,
-        span,
-    };
+    let tmp_var = plain_var(tmp_id, tmp_name.clone(), rec_ty.clone(), false, span);
     let mut new_elems = Vec::with_capacity(elems.len());
     for (idx, elem_ty) in elems.iter().enumerate() {
         if let Some(rhs_expr) = updates_map.remove(&idx) {
@@ -1954,12 +1866,7 @@ fn resolve_datatype_update_expr(
                 );
             }
             let field_ty = dt.as_ref().and_then(|d| {
-                let map: Vec<(u32, Ty)> = d
-                    .type_params
-                    .iter()
-                    .map(|tp| tp.id)
-                    .zip(args.iter().cloned())
-                    .collect();
+                let map = type_param_mapping(&d.type_params, args);
                 d.ctors
                     .iter()
                     .flat_map(|c| c.params.iter())
@@ -2251,6 +2158,40 @@ fn is_let_var_field_ghost(
     }
 }
 
+/// Allocates the variables a `var` expression binds and adds them to the current frame.
+fn declare_let_vars(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    spec: &LetExprSpec<'_>,
+    r_rhs: &[TypedExpr],
+) -> Vec<VarDeclHir> {
+    let mut r_vars = Vec::with_capacity(spec.vars.len());
+    for (idx, bv) in spec.vars.iter().enumerate() {
+        let id = ctx.alloc_local();
+        let ty = resolve_let_var_ty(ctx, scope, spec, bv, idx, r_rhs);
+        let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, spec, bv, idx, r_rhs);
+        let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
+            let rty = ctx.unifier.resolve(&ty);
+            crate::passes::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
+        } else {
+            None
+        };
+        if zero_ctor.is_none() {
+            scope.insert(
+                bv.name.name.clone(),
+                LocalBinding {
+                    id,
+                    ty: ty.clone(),
+                    is_ghost: eff_ghost,
+                    is_mutable: false,
+                },
+            );
+        }
+        r_vars.push(plain_var(id, bv.name.name.clone(), ty, eff_ghost, bv.span));
+    }
+    r_vars
+}
+
 fn resolve_let_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -2280,40 +2221,7 @@ fn resolve_let_expr(
         return resolve_bind_let_expr(ctx, scope, spec, r_rhs.remove(0), expected);
     }
     scope.push_frame();
-    let mut r_vars = Vec::with_capacity(spec.vars.len());
-    for (idx, bv) in spec.vars.iter().enumerate() {
-        let id = ctx.alloc_local();
-        let ty = resolve_let_var_ty(ctx, scope, &spec, bv, idx, &r_rhs);
-        let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, &spec, bv, idx, &r_rhs);
-        let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
-            let rty = ctx.unifier.resolve(&ty);
-            crate::passes::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
-        } else {
-            None
-        };
-        if zero_ctor.is_none() {
-            scope.insert(
-                bv.name.name.clone(),
-                LocalBinding {
-                    id,
-                    ty: ty.clone(),
-                    is_ghost: eff_ghost,
-                    is_mutable: false,
-                },
-            );
-        }
-        r_vars.push(VarDeclHir {
-            id,
-            name: bv.name.name.clone(),
-            ty,
-            is_ghost: eff_ghost,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span: bv.span,
-        });
-    }
+    let r_vars = declare_let_vars(ctx, scope, &spec, &r_rhs);
     let in_start = ctx.deferred_in_bounds.len();
     if spec.is_such_that {
         for r in spec.rhs {
@@ -2405,41 +2313,7 @@ fn resolve_bind_let_expr(
             ..spec
         };
         scope.push_frame();
-        let mut r_vars = Vec::with_capacity(spec.vars.len());
-        for (idx, bv) in spec.vars.iter().enumerate() {
-            let id = ctx.alloc_local();
-            let ty = resolve_let_var_ty(ctx, scope, &inner_spec, bv, idx, &else_rhs);
-            let eff_ghost =
-                spec.is_ghost || is_let_var_field_ghost(ctx, &inner_spec, bv, idx, &else_rhs);
-            let zero_ctor = if bv.destruct_path.is_some() && bv.ty.is_none() {
-                let rty = ctx.unifier.resolve(&ty);
-                crate::passes::stmt_resolve::is_zero_arg_destruct_ctor(ctx, &rty, &bv.name.name)
-            } else {
-                None
-            };
-            if zero_ctor.is_none() {
-                scope.insert(
-                    bv.name.name.clone(),
-                    LocalBinding {
-                        id,
-                        ty: ty.clone(),
-                        is_ghost: eff_ghost,
-                        is_mutable: false,
-                    },
-                );
-            }
-            r_vars.push(VarDeclHir {
-                id,
-                name: bv.name.name.clone(),
-                ty,
-                is_ghost: eff_ghost,
-                is_assumption: false,
-                is_new: false,
-                is_older: false,
-                default: None,
-                span: bv.span,
-            });
-        }
+        let r_vars = declare_let_vars(ctx, scope, &inner_spec, &else_rhs);
         let r_body = resolve_expr(ctx, scope, spec.body, expected);
         let out_ty = r_body.ty.clone();
         scope.pop_frame();
@@ -2479,17 +2353,7 @@ fn resolve_bind_let_expr(
         ty: out_ty.clone(),
         span: spec.span,
     };
-    let tmp_var = VarDeclHir {
-        id: tmp_id,
-        name: tmp_name,
-        ty: tmp_ty,
-        is_ghost: spec.is_ghost,
-        is_assumption: false,
-        is_new: false,
-        is_older: false,
-        default: None,
-        span: rhs0.span,
-    };
+    let tmp_var = plain_var(tmp_id, tmp_name, tmp_ty, spec.is_ghost, rhs0.span);
     TypedExpr {
         kind: TypedExprKind::Let {
             is_ghost: spec.is_ghost,
@@ -2574,17 +2438,7 @@ pub(crate) fn build_destruct_bindings(
         let tid = ctx.alloc_local();
         let tname = format!("{tmp_prefix}{}", tid.0);
         let tty = ctx.unifier.resolve(&rhs_e.ty);
-        tmp_vars.push(VarDeclHir {
-            id: tid,
-            name: tname.clone(),
-            ty: tty.clone(),
-            is_ghost,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span: rhs_e.span,
-        });
+        tmp_vars.push(plain_var(tid, tname.clone(), tty.clone(), is_ghost, rhs_e.span));
         tmp_exprs.push(TypedExpr {
             kind: TypedExprKind::Local(tid, tname),
             ty: tty,
@@ -2729,17 +2583,7 @@ fn resolve_lambda_expr(
                 is_mutable: false,
             },
         );
-        r_params.push(VarDeclHir {
-            id,
-            name: p.name.name.clone(),
-            ty,
-            is_ghost: false,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span: p.span,
-        });
+        r_params.push(plain_var(id, p.name.name.clone(), ty, false, p.span));
     }
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
@@ -2877,6 +2721,22 @@ fn resolve_prefix_eq_expr(
     }
 }
 
+/// Element type of `new T[..]`; without `T`, taken from the expected array type.
+fn new_array_elem_ty(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    ty: Option<&TypeExpr>,
+    expected: Option<&Ty>,
+) -> Ty {
+    match ty {
+        Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
+        None => match expected.map(|e| ctx.unifier.resolve(e)) {
+            Some(Ty::Array { elem, .. }) => *elem,
+            _ => ctx.unifier.fresh_proxy(),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_new_expr(
     ctx: &mut ResolverCtx,
@@ -2891,24 +2751,14 @@ pub fn resolve_new_expr(
     let mut r_dims = Vec::with_capacity(dims.len());
     for d in dims {
         let rd = resolve_expr(ctx, scope, d, None);
-        if !rd.ty.is_int_family()
-            && !matches!(rd.ty, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. })
-        {
-            let _ = ctx.unifier.unify(&rd.ty, &Ty::Int);
-        }
+        unify_if_not_int(ctx, &rd.ty, &Ty::Int);
         r_dims.push(rd);
     }
     if !dims.is_empty() {
         return resolve_new_array_with_dims(ctx, scope, ty, r_dims, init, expected, span);
     }
     if matches!(init, Some(Expr::SeqDisplay(_, _))) {
-        let elem_ty = match ty {
-            Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
-            None => match expected.map(|e| ctx.unifier.resolve(e)) {
-                Some(Ty::Array { elem, .. }) => *elem,
-                _ => ctx.unifier.fresh_proxy(),
-            },
-        };
+        let elem_ty = new_array_elem_ty(ctx, scope, ty, expected);
         let r_init = init.map(|init_expr| {
             let seq_exp = Ty::Seq(Box::new(elem_ty.clone()));
             Box::new(resolve_expr(ctx, scope, init_expr, Some(&seq_exp)))
@@ -2940,13 +2790,7 @@ fn resolve_new_array_with_dims(
     expected: Option<&Ty>,
     span: Span,
 ) -> TypedExpr {
-    let elem_ty = match ty {
-        Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
-        None => match expected.map(|e| ctx.unifier.resolve(e)) {
-            Some(Ty::Array { elem, .. }) => *elem,
-            _ => ctx.unifier.fresh_proxy(),
-        },
-    };
+    let elem_ty = new_array_elem_ty(ctx, scope, ty, expected);
     let r_init = init.map(|init_expr| {
         if matches!(init_expr, Expr::SeqDisplay(..)) {
             let seq_exp = Ty::Seq(Box::new(elem_ty.clone()));
@@ -3094,12 +2938,7 @@ fn find_new_object_ctor(
     let Some(cl) = ctx.class_decl(*id) else {
         return (None, Vec::new());
     };
-    let mapping: Vec<(u32, Ty)> = cl
-        .type_params
-        .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect();
+    let mapping = type_param_mapping(&cl.type_params, args);
     let mut fallback_ctor = None;
     let mut fallback_init_method = None;
     let mut found = None;
@@ -3173,12 +3012,7 @@ fn resolve_new_object_expr(
     if let Some(init_expr) = init {
         match init_expr {
             Expr::Tuple(elems, _) => {
-                for (idx, elem) in elems.iter().enumerate() {
-                    resolved_args.push(resolve_expr(ctx, scope, elem, param_exps.get(idx)));
-                }
-            }
-            Expr::Paren(inner, _) => {
-                resolved_args.push(resolve_expr(ctx, scope, inner, param_exps.first()));
+                resolved_args = resolve_args_against(ctx, scope, elems, &param_exps);
             }
             other => {
                 resolved_args.push(resolve_expr(ctx, scope, other, param_exps.first()));
@@ -3186,27 +3020,19 @@ fn resolve_new_object_expr(
         }
     }
     let out_ty = ctx.unifier.resolve(&out);
-    match &out_ty {
-        Ty::Class { id, args, .. } => TypedExpr {
-            kind: TypedExprKind::NewObject {
-                class_id: Some(*id),
-                ctor_id: resolved_ctor_id,
-                type_args: args.clone(),
-                args: resolved_args,
-            },
-            ty: out_ty,
-            span,
+    let (class_id, ctor_id, type_args) = match &out_ty {
+        Ty::Class { id, args, .. } => (Some(*id), resolved_ctor_id, args.clone()),
+        _ => (None, None, Vec::new()),
+    };
+    TypedExpr {
+        kind: TypedExprKind::NewObject {
+            class_id,
+            ctor_id,
+            type_args,
+            args: resolved_args,
         },
-        _ => TypedExpr {
-            kind: TypedExprKind::NewObject {
-                class_id: None,
-                ctor_id: None,
-                type_args: Vec::new(),
-                args: resolved_args,
-            },
-            ty: out_ty,
-            span,
-        },
+        ty: out_ty,
+        span,
     }
 }
 
@@ -3351,47 +3177,11 @@ fn resolve_non_heap_member(
     name: &str,
     span: Span,
 ) -> Option<TypedExpr> {
-    let base_rec = rec_ty.unwrap_newtype_and_subset_base();
-    if let Ty::Datatype { id, args, .. } = base_rec
+    if let Ty::Datatype { id, args, .. } = rec_ty.unwrap_newtype_and_subset_base()
         && let Some(dt) = ctx.datatype(*id)
+        && let Some(member) = datatype_member(*id, dt, args, rec, name, span)
     {
-        if let Some(cname) = name.strip_suffix('?')
-            && let Some(cidx) = dt.ctors.iter().position(|c| c.name == cname)
-        {
-            return Some(TypedExpr {
-                kind: TypedExprKind::DatatypeDiscriminator {
-                    receiver: Box::new(rec.clone()),
-                    datatype: *id,
-                    ctor_idx: cidx,
-                },
-                ty: Ty::Bool,
-                span,
-            });
-        }
-        let mapping: Vec<(u32, Ty)> = dt
-            .type_params
-            .iter()
-            .zip(args.iter())
-            .map(|(tp, a)| (tp.id, a.clone()))
-            .collect();
-        for ctor in &dt.ctors {
-            if let Some(field) = ctor.params.iter().find(|p| p.name == name) {
-                let field_ty = if mapping.is_empty() {
-                    field.ty.clone()
-                } else {
-                    field.ty.substitute_params(&mapping)
-                };
-                return Some(TypedExpr {
-                    kind: TypedExprKind::DatatypeDestructor {
-                        receiver: Box::new(rec.clone()),
-                        datatype: *id,
-                        field_name: name.to_owned(),
-                    },
-                    ty: field_ty,
-                    span,
-                });
-            }
-        }
+        return Some(member);
     }
     if let Ty::Datatype { id, .. } | Ty::Newtype { id, .. } | Ty::Opaque { id, .. } =
         rec_ty.unwrap_subset_base()
@@ -3421,6 +3211,15 @@ fn resolve_value_def(
     resolve_value_def_in_mod(ctx, None, val, type_args, span, expected)
 }
 
+fn owner_type_param_ids(ctx: &ResolverCtx, owner_id: DefId) -> Vec<u32> {
+    ctx.datatype(owner_id)
+        .map(|d| &d.type_params)
+        .or_else(|| ctx.class_decl(owner_id).map(|c| &c.type_params))
+        .or_else(|| ctx.trait_decl(owner_id).map(|t| &t.type_params))
+        .or_else(|| ctx.opaque(owner_id).map(|o| &o.type_params))
+        .map_or_else(Vec::new, |tps| tps.iter().map(|tp| tp.id).collect())
+}
+
 fn resolve_fn_value_def_in_mod(
     ctx: &mut ResolverCtx,
     target_mod: Option<usize>,
@@ -3433,13 +3232,7 @@ fn resolve_fn_value_def_in_mod(
     };
     let mut mapping: Vec<(u32, Ty)> = Vec::new();
     if let Some(owner_id) = f.enclosing_datatype {
-        let owner_tps: Vec<u32> = ctx
-            .datatype(owner_id)
-            .map(|d| &d.type_params)
-            .or_else(|| ctx.class_decl(owner_id).map(|c| &c.type_params))
-            .or_else(|| ctx.trait_decl(owner_id).map(|t| &t.type_params))
-            .or_else(|| ctx.opaque(owner_id).map(|o| &o.type_params))
-            .map_or_else(Vec::new, |tps| tps.iter().map(|tp| tp.id).collect());
+        let owner_tps = owner_type_param_ids(ctx, owner_id);
         for tp_id in owner_tps {
             mapping.push((tp_id, ctx.unifier.fresh_proxy()));
         }
@@ -3602,115 +3395,78 @@ fn typedef_datatype_id(ctx: &ResolverCtx, tdef: &TypeDef) -> Option<DefId> {
     }
 }
 
+fn typedef_owner_id(ctx: &ResolverCtx, tdef: &TypeDef) -> Option<DefId> {
+    match *tdef {
+        TypeDef::Datatype(id)
+        | TypeDef::Class { id, .. }
+        | TypeDef::Trait { id, .. }
+        | TypeDef::Newtype { id, .. }
+        | TypeDef::Opaque(id) => Some(id),
+        TypeDef::Subset(_) | TypeDef::Synonym { .. } => typedef_datatype_id(ctx, tdef),
+    }
+}
+
 pub(crate) fn lookup_const_in_typedef(
     ctx: &ResolverCtx,
     tdef: &TypeDef,
     name: &str,
 ) -> Option<DefId> {
-    let owner_id = match *tdef {
-        TypeDef::Datatype(id)
-        | TypeDef::Class { id, .. }
-        | TypeDef::Trait { id, .. }
-        | TypeDef::Newtype { id, .. }
-        | TypeDef::Opaque(id) => id,
-        TypeDef::Subset(_) | TypeDef::Synonym { .. } => typedef_datatype_id(ctx, tdef)?,
-    };
-    lookup_const_by_owner(ctx, owner_id, name)
+    lookup_const_by_owner(ctx, typedef_owner_id(ctx, tdef)?, name)
 }
 
 pub(crate) fn lookup_fn_in_typedef(ctx: &ResolverCtx, tdef: &TypeDef, name: &str) -> Option<DefId> {
-    let owner_id = match *tdef {
-        TypeDef::Datatype(id)
-        | TypeDef::Class { id, .. }
-        | TypeDef::Trait { id, .. }
-        | TypeDef::Newtype { id, .. }
-        | TypeDef::Opaque(id) => id,
-        TypeDef::Subset(_) | TypeDef::Synonym { .. } => typedef_datatype_id(ctx, tdef)?,
-    };
-    lookup_fn_by_owner(ctx, owner_id, name)
+    lookup_fn_by_owner(ctx, typedef_owner_id(ctx, tdef)?, name)
 }
 
-fn lookup_const_by_owner(ctx: &ResolverCtx, owner_id: DefId, name: &str) -> Option<DefId> {
-    let mut visited = HashSet::new();
-    lookup_const_by_owner_inner(ctx, owner_id, name, &mut visited)
-}
-
-fn lookup_const_by_owner_inner(
+/// Searches `owner_id`, then the traits it extends; `find` gets each one's consts and functions.
+fn find_in_owner_chain(
     ctx: &ResolverCtx,
     owner_id: DefId,
-    name: &str,
     visited: &mut HashSet<DefId>,
+    find: &impl Fn(&[DefId], &[DefId]) -> Option<DefId>,
 ) -> Option<DefId> {
     if !visited.insert(owner_id) {
         return None;
     }
-    let (const_ids, extends): (&[DefId], &[Ty]) = if let Some(d) = ctx.datatype(owner_id) {
-        (&d.consts, &d.extends)
-    } else if let Some(c) = ctx.class_decl(owner_id) {
-        (&c.consts, &c.extends)
-    } else if let Some(t) = ctx.trait_decl(owner_id) {
-        (&t.consts, &t.extends)
-    } else if let Some(n) = ctx.newtype(owner_id) {
-        (&n.consts, &n.extends)
-    } else {
-        let o = ctx.opaque(owner_id)?;
-        (&o.consts, &o.extends)
-    };
-    if let Some(cid) = const_ids
-        .iter()
-        .copied()
-        .find(|cid| ctx.const_decl(*cid).is_some_and(|c| c.name == name))
-    {
-        return Some(cid);
-    }
-    extends.iter().find_map(|ext| {
-        if let Ty::Trait { id: tid, .. } = ext {
-            lookup_const_by_owner_inner(ctx, *tid, name, visited)
+    let (consts, functions, extends): (&[DefId], &[DefId], &[Ty]) =
+        if let Some(d) = ctx.datatype(owner_id) {
+            (&d.consts, &d.functions, &d.extends)
+        } else if let Some(c) = ctx.class_decl(owner_id) {
+            (&c.consts, &c.functions, &c.extends)
+        } else if let Some(t) = ctx.trait_decl(owner_id) {
+            (&t.consts, &t.functions, &t.extends)
+        } else if let Some(n) = ctx.newtype(owner_id) {
+            (&n.consts, &n.functions, &n.extends)
         } else {
-            None
-        }
+            let o = ctx.opaque(owner_id)?;
+            (&o.consts, &o.functions, &o.extends)
+        };
+    find(consts, functions).or_else(|| {
+        extends.iter().find_map(|ext| {
+            if let Ty::Trait { id: tid, .. } = ext {
+                find_in_owner_chain(ctx, *tid, visited, find)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn lookup_const_by_owner(ctx: &ResolverCtx, owner_id: DefId, name: &str) -> Option<DefId> {
+    find_in_owner_chain(ctx, owner_id, &mut HashSet::new(), &|consts, _| {
+        consts
+            .iter()
+            .copied()
+            .find(|cid| ctx.const_decl(*cid).is_some_and(|c| c.name == name))
     })
 }
 
 fn lookup_fn_by_owner(ctx: &ResolverCtx, owner_id: DefId, name: &str) -> Option<DefId> {
-    let mut visited = HashSet::new();
-    lookup_fn_by_owner_inner(ctx, owner_id, name, &mut visited)
-}
-
-fn lookup_fn_by_owner_inner(
-    ctx: &ResolverCtx,
-    owner_id: DefId,
-    name: &str,
-    visited: &mut HashSet<DefId>,
-) -> Option<DefId> {
-    if !visited.insert(owner_id) {
-        return None;
-    }
-    let (fn_ids, extends): (&[DefId], &[Ty]) = if let Some(d) = ctx.datatype(owner_id) {
-        (&d.functions, &d.extends)
-    } else if let Some(c) = ctx.class_decl(owner_id) {
-        (&c.functions, &c.extends)
-    } else if let Some(t) = ctx.trait_decl(owner_id) {
-        (&t.functions, &t.extends)
-    } else if let Some(n) = ctx.newtype(owner_id) {
-        (&n.functions, &n.extends)
-    } else {
-        let o = ctx.opaque(owner_id)?;
-        (&o.functions, &o.extends)
-    };
-    if let Some(fid) = fn_ids
-        .iter()
-        .copied()
-        .find(|fid| ctx.function(*fid).is_some_and(|f| f.name == name))
-    {
-        return Some(fid);
-    }
-    extends.iter().find_map(|ext| {
-        if let Ty::Trait { id: tid, .. } = ext {
-            lookup_fn_by_owner_inner(ctx, *tid, name, visited)
-        } else {
-            None
-        }
+    find_in_owner_chain(ctx, owner_id, &mut HashSet::new(), &|_, functions| {
+        functions
+            .iter()
+            .copied()
+            .find(|fid| ctx.function(*fid).is_some_and(|f| f.name == name))
     })
 }
 
@@ -3767,11 +3523,7 @@ fn lookup_fn_on_ty(
             return Some((fid, args.to_vec()));
         }
     }
-    let mapping: Vec<(u32, Ty)> = tps
-        .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect();
+    let mapping = type_param_mapping(tps, args);
     for ext in extends {
         let sub_ext = ext.substitute_params(&mapping);
         if let Some(found) = lookup_fn_on_ty(ctx, &sub_ext, name, visited) {
@@ -3797,10 +3549,7 @@ fn extract_receiver_type_path(
             ident, type_args, ..
         } => (
             Some(vec![ident.name.clone()]),
-            type_args
-                .iter()
-                .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-                .collect(),
+            resolve_type_args(ctx, scope, type_args),
         ),
         Expr::Member {
             receiver: inner_rec,
@@ -3812,18 +3561,16 @@ fn extract_receiver_type_path(
                 p.push(member.name.clone());
                 p
             }),
-            type_args
-                .iter()
-                .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-                .collect(),
+            resolve_type_args(ctx, scope, type_args),
         ),
         _ => (try_extract_module_path(receiver), Vec::new()),
     }
 }
 
+#[derive(Clone, Copy)]
 struct MemberLookupSpec<'a> {
     mod_path: &'a [String],
-    receiver_ta: Vec<Ty>,
+    receiver_ta: &'a [Ty],
     member_name: &'a str,
     type_args: &'a [TypeExpr],
     span: Span,
@@ -3902,21 +3649,12 @@ fn resolve_typedef_member(
         && let Some(dt) = ctx.datatype(dt_id).cloned()
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == spec.member_name)
     {
-        let mut resolved_ta: Vec<Ty> = spec
-            .type_args
-            .iter()
-            .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-            .collect();
+        let mut resolved_ta = resolve_type_args(ctx, scope, spec.type_args);
         if resolved_ta.is_empty() && !spec.receiver_ta.is_empty() {
-            resolved_ta = spec.receiver_ta;
+            resolved_ta = spec.receiver_ta.to_vec();
         }
         let targs = choose_ctor_type_args(ctx, &dt, &resolved_ta, spec.expected);
-        let mapping: Vec<(u32, Ty)> = dt
-            .type_params
-            .iter()
-            .map(|tp| tp.id)
-            .zip(targs.iter().cloned())
-            .collect();
+        let mapping = type_param_mapping(&dt.type_params, &targs);
         let params_info: Vec<(LocalId, Option<&TypedExpr>)> = dt.ctors[cidx]
             .params
             .iter()
@@ -3932,7 +3670,7 @@ fn resolve_typedef_member(
     if let Some(cid) = lookup_const_in_typedef(ctx, tdef, spec.member_name)
         && let Some(c) = ctx.const_decl(cid).cloned()
     {
-        let ty = resolve_typedef_const_ty(ctx, tdef, &c, &spec.receiver_ta, spec.span);
+        let ty = resolve_typedef_const_ty(ctx, tdef, &c, spec.receiver_ta, spec.span);
         return Some(TypedExpr {
             kind: TypedExprKind::ConstRef(cid, c.name, None),
             ty,
@@ -3940,11 +3678,7 @@ fn resolve_typedef_member(
         });
     }
     if let Some(fid) = lookup_fn_in_typedef(ctx, tdef, spec.member_name) {
-        let resolved_ta: Vec<Ty> = spec
-            .type_args
-            .iter()
-            .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-            .collect();
+        let resolved_ta = resolve_type_args(ctx, scope, spec.type_args);
         return Some(resolve_value_def(
             ctx,
             &ValueDef::Function(fid),
@@ -3964,11 +3698,7 @@ fn resolve_module_member(
 ) -> Option<TypedExpr> {
     let target_mod = ctx.effective_mod_view(scope.mod_idx, raw_target_mod);
     if let Some(val) = ctx.lookup_value_in_mod(target_mod, spec.member_name) {
-        let resolved_ta: Vec<Ty> = spec
-            .type_args
-            .iter()
-            .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-            .collect();
+        let resolved_ta = resolve_type_args(ctx, scope, spec.type_args);
         let mut res = resolve_value_def_in_mod(
             ctx,
             Some(target_mod),
@@ -3977,28 +3707,54 @@ fn resolve_module_member(
             spec.span,
             spec.expected,
         );
-        res.ty = apply_mod_opaque_substs(ctx, target_mod, &res.ty);
-        if scope.mod_idx != target_mod {
-            res.ty = apply_mod_opaque_substs(ctx, scope.mod_idx, &res.ty);
-        }
+        res.ty = apply_import_opaque_substs(ctx, scope.mod_idx, target_mod, &res.ty);
         return Some(res);
     }
-    if ctx.lookup_type_def(scope.mod_idx, spec.mod_path).is_none()
-        && !ctx.modules[target_mod]
-            .submodules
-            .contains_key(spec.member_name)
-        && !ctx.modules[target_mod]
-            .alias_imports
-            .contains_key(spec.member_name)
-        && !ctx.included_files.contains(&spec.span.file)
-    {
-        ctx.error(
-            spec.span,
-            format!("unresolved identifier: {}", spec.member_name),
-        );
+    if report_unknown_module_member(
+        ctx,
+        scope.mod_idx,
+        target_mod,
+        spec.mod_path,
+        spec.member_name,
+        spec.span,
+    ) {
         return Some(err_expr(spec.span));
     }
     None
+}
+
+/// Applies the opaque substitutions of the imported module, then those of the importer.
+fn apply_import_opaque_substs(
+    ctx: &ResolverCtx,
+    scope_mod: usize,
+    target_mod: usize,
+    ty: &Ty,
+) -> Ty {
+    let out = apply_mod_opaque_substs(ctx, target_mod, ty);
+    if scope_mod == target_mod {
+        out
+    } else {
+        apply_mod_opaque_substs(ctx, scope_mod, &out)
+    }
+}
+
+/// Reports `name` as unresolved unless it can still name a type or a nested module.
+fn report_unknown_module_member(
+    ctx: &mut ResolverCtx,
+    scope_mod: usize,
+    target_mod: usize,
+    mod_path: &[String],
+    name: &str,
+    span: Span,
+) -> bool {
+    let unknown = ctx.lookup_type_def(scope_mod, mod_path).is_none()
+        && !ctx.modules[target_mod].submodules.contains_key(name)
+        && !ctx.modules[target_mod].alias_imports.contains_key(name)
+        && !ctx.included_files.contains(&span.file);
+    if unknown {
+        ctx.error(span, format!("unresolved identifier: {name}"));
+    }
+    unknown
 }
 
 fn fn_arrow_kind(f: &crate::model::hir::FunctionHir) -> bayleaf_syntax::ArrowKind {
@@ -4021,13 +3777,7 @@ fn resolve_fn_member_on_rec(
     let f = ctx.function(fid).cloned()?;
     let mut mapping: Vec<(u32, Ty)> = Vec::new();
     if let Some(owner_id) = f.enclosing_datatype {
-        let owner_tps: Vec<u32> = ctx
-            .datatype(owner_id)
-            .map(|d| &d.type_params)
-            .or_else(|| ctx.class_decl(owner_id).map(|c| &c.type_params))
-            .or_else(|| ctx.trait_decl(owner_id).map(|t| &t.type_params))
-            .or_else(|| ctx.opaque(owner_id).map(|o| &o.type_params))
-            .map_or_else(Vec::new, |tps| tps.iter().map(|tp| tp.id).collect());
+        let owner_tps = owner_type_param_ids(ctx, owner_id);
         for (idx, tp_id) in owner_tps.into_iter().enumerate() {
             let arg = rec_ta
                 .get(idx)
@@ -4076,40 +3826,46 @@ fn resolve_dt_member_on_rec(
     {
         return None;
     }
-    let dt = ctx.datatype(*id)?;
-    if let Some(ctor_name) = member_name.strip_suffix('?')
+    datatype_member(*id, ctx.datatype(*id)?, args, rec, member_name, span)
+}
+
+/// A `Ctor?` discriminator or a destructor of datatype `id` applied to `rec`.
+fn datatype_member(
+    id: DefId,
+    dt: &crate::model::hir::DatatypeHir,
+    args: &[Ty],
+    rec: &TypedExpr,
+    name: &str,
+    span: Span,
+) -> Option<TypedExpr> {
+    if let Some(ctor_name) = name.strip_suffix('?')
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ctor_name)
     {
         return Some(TypedExpr {
             kind: TypedExprKind::DatatypeDiscriminator {
                 receiver: Box::new(rec.clone()),
-                datatype: *id,
+                datatype: id,
                 ctor_idx: cidx,
             },
             ty: Ty::Bool,
             span,
         });
     }
-    let map: Vec<(u32, Ty)> = dt
-        .type_params
+    let field = dt
+        .ctors
         .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect();
-    for ctor in &dt.ctors {
-        if let Some(field) = ctor.params.iter().find(|p| p.name == member_name) {
-            return Some(TypedExpr {
-                kind: TypedExprKind::DatatypeDestructor {
-                    receiver: Box::new(rec.clone()),
-                    datatype: *id,
-                    field_name: member_name.to_owned(),
-                },
-                ty: field.ty.substitute_params(&map),
-                span,
-            });
-        }
-    }
-    None
+        .find_map(|c| c.params.iter().find(|p| p.name == name))?;
+    Some(TypedExpr {
+        kind: TypedExprKind::DatatypeDestructor {
+            receiver: Box::new(rec.clone()),
+            datatype: id,
+            field_name: name.to_owned(),
+        },
+        ty: field
+            .ty
+            .substitute_params(&type_param_mapping(&dt.type_params, args)),
+        span,
+    })
 }
 
 fn resolve_member_on_resolved_rec(
@@ -4211,7 +3967,7 @@ fn resolve_member_expr(
         if !shadowed_by_local {
             let spec = MemberLookupSpec {
                 mod_path: &mod_path,
-                receiver_ta,
+                receiver_ta: &receiver_ta,
                 member_name,
                 type_args,
                 span,
@@ -4222,18 +3978,10 @@ fn resolve_member_expr(
             {
                 return res;
             }
-            if let Some(raw_target_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path) {
-                let mod_spec = MemberLookupSpec {
-                    mod_path: &mod_path,
-                    receiver_ta: Vec::new(),
-                    member_name,
-                    type_args,
-                    span,
-                    expected,
-                };
-                if let Some(res) = resolve_module_member(ctx, scope, raw_target_mod, &mod_spec) {
-                    return res;
-                }
+            if let Some(raw_target_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
+                && let Some(res) = resolve_module_member(ctx, scope, raw_target_mod, &spec)
+            {
+                return res;
             }
         }
     }
@@ -4244,6 +3992,11 @@ fn resolve_member_expr(
 
 fn obj_field_ty() -> Ty {
     Ty::Tuple(vec![Ty::Object { nullable: false }, Ty::Field])
+}
+
+/// `set<ty>` for a location taken over a collection of objects, else `ty`.
+fn set_if(is_coll: bool, ty: Ty) -> Ty {
+    if is_coll { Ty::Set(Box::new(ty)) } else { ty }
 }
 
 fn resolve_memloc_bare_field(
@@ -4383,11 +4136,7 @@ fn resolve_memloc_indices(
             "Expected array memory location to be applied to an array",
         ),
     }
-    let ty = if is_coll {
-        Ty::Set(Box::new(obj_field_ty()))
-    } else {
-        obj_field_ty()
-    };
+    let ty = set_if(is_coll, obj_field_ty());
     TypedExpr {
         kind: TypedExprKind::MemLoc {
             receiver: Some(Box::new(r_rec)),
@@ -4422,11 +4171,7 @@ fn resolve_memloc_field(
             ),
         ),
     }
-    let ty = if is_coll {
-        Ty::Set(Box::new(obj_field_ty()))
-    } else {
-        obj_field_ty()
-    };
+    let ty = set_if(is_coll, obj_field_ty());
     TypedExpr {
         kind: TypedExprKind::MemLoc {
             receiver: Some(Box::new(r_rec)),
@@ -4473,11 +4218,7 @@ fn resolve_memloc_on_resolved_rec(
     if let Some(fid) = field {
         return resolve_memloc_field(ctx, r_rec, &inner_ty, is_coll, fid, span);
     }
-    let ty = if is_coll {
-        Ty::Set(Box::new(Ty::Object { nullable: true }))
-    } else {
-        Ty::Object { nullable: true }
-    };
+    let ty = set_if(is_coll, Ty::Object { nullable: true });
     TypedExpr {
         kind: TypedExprKind::MemLoc {
             receiver: Some(Box::new(r_rec)),
@@ -4508,83 +4249,81 @@ fn resolve_memloc_expr(
 }
 
 fn check_memloc_field_on_ty(ctx: &ResolverCtx, ty: &Ty, name: &str) -> Option<String> {
-    let base = ty.unwrap_newtype_and_subset_base();
-    match base {
-        Ty::Class { id, .. } => {
-            let cl = ctx.class_decl(*id)?;
-            if cl.fields.iter().any(|f| f.name == name) {
-                return None;
+    let (decl_kind, decl_name, fields, consts, functions, extends) =
+        match ty.unwrap_newtype_and_subset_base() {
+            Ty::Class { id, .. } => {
+                let cl = ctx.class_decl(*id)?;
+                (
+                    "class",
+                    &cl.name,
+                    &cl.fields,
+                    &cl.consts,
+                    &cl.functions,
+                    &cl.extends,
+                )
             }
-            for &cid in &cl.consts {
-                if let Some(c) = ctx.const_decl(cid)
-                    && c.name == name
-                {
-                    return if c.is_static {
-                        Some("static fields are not memory locations".to_owned())
-                    } else {
-                        None
-                    };
-                }
+            Ty::Trait { id, .. } => {
+                let tr = ctx.trait_decl(*id)?;
+                (
+                    "trait",
+                    &tr.name,
+                    &tr.fields,
+                    &tr.consts,
+                    &tr.functions,
+                    &tr.extends,
+                )
             }
-            if cl
-                .functions
-                .iter()
-                .any(|fid| ctx.function(*fid).is_some_and(|f| f.name == name))
-            {
-                return Some(
-                    "Expected constant or mutable field reference, but got function".to_owned(),
-                );
-            }
-            if cl
-                .extends
-                .iter()
-                .any(|ext| check_memloc_field_on_ty(ctx, ext, name).is_none())
-            {
-                return None;
-            }
-            Some(format!(
-                "member '{name}' does not exist in class '{}'",
-                cl.name
-            ))
-        }
-        Ty::Trait { id, .. } => {
-            let tr = ctx.trait_decl(*id)?;
-            if tr.fields.iter().any(|f| f.name == name) {
-                return None;
-            }
-            for &cid in &tr.consts {
-                if let Some(c) = ctx.const_decl(cid)
-                    && c.name == name
-                {
-                    return if c.is_static {
-                        Some("static fields are not memory locations".to_owned())
-                    } else {
-                        None
-                    };
-                }
-            }
-            if tr
-                .functions
-                .iter()
-                .any(|fid| ctx.function(*fid).is_some_and(|f| f.name == name))
-            {
-                return Some(
-                    "Expected constant or mutable field reference, but got function".to_owned(),
-                );
-            }
-            if tr
-                .extends
-                .iter()
-                .any(|ext| check_memloc_field_on_ty(ctx, ext, name).is_none())
-            {
-                return None;
-            }
-            Some(format!(
-                "member '{name}' does not exist in trait '{}'",
-                tr.name
-            ))
-        }
-        _ => None,
+            _ => return None,
+        };
+    if fields.iter().any(|f| f.name == name) {
+        return None;
+    }
+    if let Some(c) = consts
+        .iter()
+        .filter_map(|cid| ctx.const_decl(*cid))
+        .find(|c| c.name == name)
+    {
+        return c
+            .is_static
+            .then(|| "static fields are not memory locations".to_owned());
+    }
+    if functions
+        .iter()
+        .any(|fid| ctx.function(*fid).is_some_and(|f| f.name == name))
+    {
+        return Some("Expected constant or mutable field reference, but got function".to_owned());
+    }
+    if extends
+        .iter()
+        .any(|ext| check_memloc_field_on_ty(ctx, ext, name).is_none())
+    {
+        return None;
+    }
+    Some(format!(
+        "member '{name}' does not exist in {decl_kind} '{decl_name}'"
+    ))
+}
+
+/// `m.Keys`, `m.Values` or `m.Items`: a `set` for a `map`, an `iset` for an `imap`.
+fn map_member(
+    rec: &TypedExpr,
+    map_ty: &Ty,
+    member: MapMemberKind,
+    elem: Box<Ty>,
+    span: Span,
+) -> TypedExpr {
+    let ty = if matches!(map_ty, Ty::Map(_, _)) {
+        Ty::Set(elem)
+    } else {
+        Ty::ISet(elem)
+    };
+    TypedExpr {
+        kind: TypedExprKind::MapMember {
+            receiver: Box::new(rec.clone()),
+            member,
+        },
+        ty,
+        span,
     }
 }
 
@@ -4600,52 +4339,27 @@ fn resolve_builtin_member(
             ty: Ty::Int,
             span,
         }),
-        (Ty::Map(k, _) | Ty::IMap(k, _), "Keys") => {
-            let set_ty = if matches!(base_rec_ty, Ty::Map(_, _)) {
-                Ty::Set(k.clone())
-            } else {
-                Ty::ISet(k.clone())
-            };
-            Some(TypedExpr {
-                kind: TypedExprKind::MapMember {
-                    receiver: Box::new(rec.clone()),
-                    member: MapMemberKind::Keys,
-                },
-                ty: set_ty,
-                span,
-            })
-        }
-        (Ty::Map(_, v) | Ty::IMap(_, v), "Values") => {
-            let set_ty = if matches!(base_rec_ty, Ty::Map(_, _)) {
-                Ty::Set(v.clone())
-            } else {
-                Ty::ISet(v.clone())
-            };
-            Some(TypedExpr {
-                kind: TypedExprKind::MapMember {
-                    receiver: Box::new(rec.clone()),
-                    member: MapMemberKind::Values,
-                },
-                ty: set_ty,
-                span,
-            })
-        }
-        (Ty::Map(k, v) | Ty::IMap(k, v), "Items") => {
-            let elem = Ty::Tuple(vec![(**k).clone(), (**v).clone()]);
-            let set_ty = if matches!(base_rec_ty, Ty::Map(_, _)) {
-                Ty::Set(Box::new(elem))
-            } else {
-                Ty::ISet(Box::new(elem))
-            };
-            Some(TypedExpr {
-                kind: TypedExprKind::MapMember {
-                    receiver: Box::new(rec.clone()),
-                    member: MapMemberKind::Items,
-                },
-                ty: set_ty,
-                span,
-            })
-        }
+        (Ty::Map(k, _) | Ty::IMap(k, _), "Keys") => Some(map_member(
+            rec,
+            base_rec_ty,
+            MapMemberKind::Keys,
+            k.clone(),
+            span,
+        )),
+        (Ty::Map(_, v) | Ty::IMap(_, v), "Values") => Some(map_member(
+            rec,
+            base_rec_ty,
+            MapMemberKind::Values,
+            v.clone(),
+            span,
+        )),
+        (Ty::Map(k, v) | Ty::IMap(k, v), "Items") => Some(map_member(
+            rec,
+            base_rec_ty,
+            MapMemberKind::Items,
+            Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()])),
+            span,
+        )),
         (Ty::Array { dims, .. }, "Length") if *dims == 1 => Some(TypedExpr {
             kind: TypedExprKind::ArrayLength {
                 receiver: Box::new(rec.clone()),
@@ -4724,23 +4438,15 @@ fn resolve_call_expr(
     span: Span,
     expected: Option<&Ty>,
 ) -> TypedExpr {
-    let resolved_ta: Vec<Ty> = type_args
-        .iter()
-        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
-        .collect();
+    let resolved_ta = resolve_type_args(ctx, scope, type_args);
 
     match callee {
         Expr::Ident(id) if id.name == "multiset" && args.len() == 1 => {
             let inner = resolve_expr(ctx, scope, &args[0], None);
             let elem_ty = collection_elem_ty(ctx, &inner.ty);
-            let out_ty = match expected.map(|t| ctx.unifier.resolve(t)) {
-                Some(ref nt @ Ty::Newtype { ref base, .. })
-                    if matches!(base.unwrap_newtype_and_subset_base(), Ty::MultiSet(_)) =>
-                {
-                    nt.clone()
-                }
-                _ => Ty::MultiSet(Box::new(elem_ty)),
-            };
+            let resolved_exp = expected.map(|t| ctx.unifier.resolve(t));
+            let out_ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::MultiSet(_)))
+                .unwrap_or_else(|| Ty::MultiSet(Box::new(elem_ty)));
             TypedExpr {
                 kind: TypedExprKind::MultiSetFrom(Box::new(inner)),
                 ty: out_ty,
@@ -4859,6 +4565,11 @@ fn resolve_this_ident_call(
     spec: &CallTargetSpec<'_>,
 ) -> Option<TypedExpr> {
     let base_this_ty = this_ty.unwrap_newtype_and_subset_base().clone();
+    let this_expr = || TypedExpr {
+        kind: TypedExprKind::This,
+        ty: this_ty.clone(),
+        span: spec.span,
+    };
     if matches!(base_this_ty, Ty::BitVec(_))
         && matches!(id.name.as_str(), "RotateLeft" | "RotateRight")
     {
@@ -4875,11 +4586,7 @@ fn resolve_this_ident_call(
         return Some(TypedExpr {
             kind: TypedExprKind::Binary {
                 op,
-                left: Box::new(TypedExpr {
-                    kind: TypedExprKind::This,
-                    ty: this_ty.clone(),
-                    span: spec.span,
-                }),
+                left: Box::new(this_expr()),
                 right: Box::new(r_arg),
             },
             ty: base_this_ty,
@@ -4894,11 +4601,7 @@ fn resolve_this_ident_call(
             &ValueDef::Function(fid),
             CallTargetSpec {
                 target_mod: None,
-                receiver: Some(TypedExpr {
-                    kind: TypedExprKind::This,
-                    ty: this_ty.clone(),
-                    span: spec.span,
-                }),
+                receiver: Some(this_expr()),
                 type_args: spec.type_args,
                 args: spec.args,
                 span: spec.span,
@@ -4915,23 +4618,14 @@ fn resolve_this_ident_call(
             let owner = lookup_field_owner_on_ty(ctx, this_ty, &id.name);
             let field_callee = TypedExpr {
                 kind: TypedExprKind::FieldRead {
-                    receiver: Box::new(TypedExpr {
-                        kind: TypedExprKind::This,
-                        ty: this_ty.clone(),
-                        span: spec.span,
-                    }),
+                    receiver: Box::new(this_expr()),
                     owner,
                     field: id.name.clone(),
                 },
                 ty: member_ty,
                 span: spec.span,
             };
-            let r_args: Vec<TypedExpr> = spec
-                .args
-                .iter()
-                .enumerate()
-                .map(|(idx, a)| resolve_expr(ctx, scope, a, params.get(idx)))
-                .collect();
+            let r_args = resolve_args_against(ctx, scope, spec.args, &params);
             return Some(TypedExpr {
                 kind: TypedExprKind::Apply {
                     callee: Box::new(field_callee),
@@ -4999,22 +4693,17 @@ fn resolve_member_call_expr(
                         ..spec
                     },
                 );
-                res.ty = apply_mod_opaque_substs(ctx, target_mod, &res.ty);
-                if scope.mod_idx != target_mod {
-                    res.ty = apply_mod_opaque_substs(ctx, scope.mod_idx, &res.ty);
-                }
+                res.ty = apply_import_opaque_substs(ctx, scope.mod_idx, target_mod, &res.ty);
                 return res;
             }
-            if ctx.lookup_type_def(scope.mod_idx, &mod_path).is_none()
-                && !ctx.modules[target_mod]
-                    .submodules
-                    .contains_key(&member.name)
-                && !ctx.modules[target_mod]
-                    .alias_imports
-                    .contains_key(&member.name)
-                && !ctx.included_files.contains(&spec.span.file)
-            {
-                ctx.error(spec.span, format!("unresolved identifier: {}", member.name));
+            if report_unknown_module_member(
+                ctx,
+                scope.mod_idx,
+                target_mod,
+                &mod_path,
+                &member.name,
+                spec.span,
+            ) {
                 return err_expr(spec.span);
             }
         }
@@ -5036,11 +4725,7 @@ fn resolve_arrow_or_bv_member_call(
     if let Ty::Arrow { params, .. } = &base_rec_ty
         && (member_name == "requires" || member_name == "reads")
     {
-        let r_args: Vec<TypedExpr> = args
-            .iter()
-            .enumerate()
-            .map(|(idx, a)| resolve_expr(ctx, scope, a, params.get(idx)))
-            .collect();
+        let r_args = resolve_args_against(ctx, scope, args, params);
         let (kind, out_ty) = if member_name == "requires" {
             (
                 TypedExprKind::ArrowRequires {
@@ -5149,12 +4834,7 @@ fn resolve_member_call_on_resolved_rec(
         if let Ty::Arrow { params, ret, .. } = member_ty.unwrap_subset_base().clone() {
             let member_callee =
                 resolve_member_on_resolved_rec(ctx, scope, rec, &member.name, callee_span);
-            let r_args: Vec<TypedExpr> = spec
-                .args
-                .iter()
-                .enumerate()
-                .map(|(idx, a)| resolve_expr(ctx, scope, a, params.get(idx)))
-                .collect();
+            let r_args = resolve_args_against(ctx, scope, spec.args, &params);
             return TypedExpr {
                 kind: TypedExprKind::Apply {
                     callee: Box::new(member_callee),
@@ -5262,20 +4942,20 @@ fn project_owner_type_args_inner(
     target_id: DefId,
     visited: &mut HashSet<DefId>,
 ) -> Option<Vec<Ty>> {
-    let (id, args, tps, extends) = match ty.unwrap_subset_base() {
+    let (args, tps, extends) = match ty.unwrap_subset_base() {
         Ty::Datatype { id, args, .. } => {
             if *id == target_id {
                 return Some(args.clone());
             }
             let d = ctx.datatype(*id)?;
-            (*id, args, &d.type_params, &d.extends)
+            (args, &d.type_params, &d.extends)
         }
         Ty::Class { id, args, .. } => {
             if *id == target_id {
                 return Some(args.clone());
             }
             let c = ctx.class_decl(*id)?;
-            (*id, args, &c.type_params, &c.extends)
+            (args, &c.type_params, &c.extends)
         }
         Ty::Trait { id, args, .. } => {
             if *id == target_id {
@@ -5285,23 +4965,18 @@ fn project_owner_type_args_inner(
                 return None;
             }
             let t = ctx.trait_decl(*id)?;
-            (*id, args, &t.type_params, &t.extends)
+            (args, &t.type_params, &t.extends)
         }
         Ty::Opaque { id, args, .. } => {
             if *id == target_id {
                 return Some(args.clone());
             }
             let o = ctx.opaque(*id)?;
-            (*id, args, &o.type_params, &o.extends)
+            (args, &o.type_params, &o.extends)
         }
         _ => return None,
     };
-    let _ = id;
-    let map: Vec<(u32, Ty)> = tps
-        .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect();
+    let map = type_param_mapping(tps, args);
     for ext in extends {
         if let Some(res) =
             project_owner_type_args_inner(ctx, &ext.substitute_params(&map), target_id, visited)
@@ -5349,13 +5024,7 @@ fn build_fn_call_type_mapping(
 ) -> Vec<(u32, Ty)> {
     let mut mapping: Vec<(u32, Ty)> = Vec::new();
     if let Some(owner_id) = f.enclosing_datatype {
-        let owner_tps: Vec<u32> = ctx
-            .datatype(owner_id)
-            .map(|d| &d.type_params)
-            .or_else(|| ctx.class_decl(owner_id).map(|c| &c.type_params))
-            .or_else(|| ctx.trait_decl(owner_id).map(|t| &t.type_params))
-            .or_else(|| ctx.opaque(owner_id).map(|o| &o.type_params))
-            .map_or_else(Vec::new, |tps| tps.iter().map(|tp| tp.id).collect());
+        let owner_tps = owner_type_param_ids(ctx, owner_id);
         let rec_args: Vec<Ty> = receiver.map_or_else(Vec::new, |rec| {
             let rty = ctx.unifier.resolve(&rec.ty);
             project_owner_type_args(ctx, &rty, owner_id).unwrap_or_default()
@@ -5460,26 +5129,18 @@ fn resolve_call_target_in_mod(
     val: &ValueDef,
     spec: CallTargetSpec<'_>,
 ) -> TypedExpr {
+    // Across modules, an overload is picked by function arity before the general rules.
+    let val = match val {
+        ValueDef::Overloaded(candidates) if spec.target_mod.is_some() => candidates
+            .iter()
+            .find(|v| {
+                matches!(v, ValueDef::Function(fid) if ctx.function(*fid).is_some_and(|f| f.params.len() == spec.args.len()))
+            })
+            .unwrap_or(val),
+        _ => val,
+    };
     match val {
         ValueDef::Function(fid) => resolve_fn_call_target_in_mod(ctx, scope, *fid, spec),
-        ValueDef::Overloaded(candidates) => {
-            if let Some(tm) = spec.target_mod
-                && let Some(c) = candidates.iter().find(|v| {
-                    matches!(v, ValueDef::Function(fid) if ctx.function(*fid).is_some_and(|f| f.params.len() == spec.args.len()))
-                })
-            {
-                return resolve_call_target_in_mod(
-                    ctx,
-                    scope,
-                    c,
-                    CallTargetSpec {
-                        target_mod: Some(tm),
-                        ..spec
-                    },
-                );
-            }
-            resolve_call_target(ctx, scope, val, spec)
-        }
         other => resolve_call_target(ctx, scope, other, spec),
     }
 }
@@ -5510,28 +5171,24 @@ fn resolve_ctor_call_target(
             *ta = apply_mod_opaque_substs(ctx, scope.mod_idx, ta);
         }
     }
-    let mapping: Vec<(u32, Ty)> = dt
-        .type_params
-        .iter()
-        .map(|tp| tp.id)
-        .zip(targs.clone())
-        .collect();
+    let mapping = type_param_mapping(&dt.type_params, &targs);
     let ctor_params: Vec<VarDeclHir> = dt.ctors[ctor_idx]
         .params
         .iter()
         .map(|p| VarDeclHir {
-            id: p.id,
-            name: p.name.clone(),
-            ty: p.ty.clone(),
-            is_ghost: false,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
             default: p.default.clone(),
-            span: p.span,
+            ..plain_var(p.id, p.name.clone(), p.ty.clone(), false, p.span)
         })
         .collect();
-    let r_args = resolve_positional_or_named_args(ctx, scope, &ctor_params, &mapping, spec.args);
+    let r_args = resolve_positional_or_named_args_in_mod(
+        ctx,
+        scope,
+        None,
+        None,
+        &ctor_params,
+        &mapping,
+        spec.args,
+    );
     let final_targs: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
     instantiate_ctor(ctx, &dt, ctor_idx, &final_targs, r_args, spec.span)
 }
@@ -5569,8 +5226,12 @@ fn resolve_overloaded_call_target(
     {
         return resolve_call_target(ctx, scope, c, spec);
     }
-    ctx.error(spec.span, "target is not a callable function");
-    err_expr(spec.span)
+    not_callable(ctx, spec.span)
+}
+
+fn not_callable(ctx: &mut ResolverCtx, span: Span) -> TypedExpr {
+    ctx.error(span, "target is not a callable function");
+    err_expr(span)
 }
 
 fn resolve_call_target(
@@ -5598,29 +5259,21 @@ fn resolve_call_target(
         ValueDef::Field { ty, .. } => {
             let resolved_ty = apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(ty));
             if let Ty::Arrow { params, ret, .. } = resolved_ty.unwrap_subset_base().clone() {
-                for (idx, a) in spec.args.iter().enumerate() {
-                    let _ = resolve_expr(ctx, scope, a, params.get(idx));
-                }
+                let _ = resolve_args_against(ctx, scope, spec.args, &params);
                 TypedExpr {
                     kind: TypedExprKind::Error,
                     ty: ctx.unifier.resolve(&ret),
                     span: spec.span,
                 }
             } else {
-                ctx.error(spec.span, "target is not a callable function");
-                err_expr(spec.span)
+                not_callable(ctx, spec.span)
             }
         }
         ValueDef::Const(cid) => {
             if let Some(ch) = ctx.const_decl(*cid).cloned()
                 && let Ty::Arrow { params, ret, .. } = ch.ty.unwrap_subset_base().clone()
             {
-                let r_args: Vec<TypedExpr> = spec
-                    .args
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, a)| resolve_expr(ctx, scope, a, params.get(idx)))
-                    .collect();
+                let r_args = resolve_args_against(ctx, scope, spec.args, &params);
                 TypedExpr {
                     kind: TypedExprKind::Apply {
                         callee: Box::new(TypedExpr {
@@ -5634,14 +5287,10 @@ fn resolve_call_target(
                     span: spec.span,
                 }
             } else {
-                ctx.error(spec.span, "target is not a callable function");
-                err_expr(spec.span)
+                not_callable(ctx, spec.span)
             }
         }
-        ValueDef::Method(_) | ValueDef::Module(_) => {
-            ctx.error(spec.span, "target is not a callable function");
-            err_expr(spec.span)
-        }
+        ValueDef::Method(_) | ValueDef::Module(_) => not_callable(ctx, spec.span),
     }
 }
 
@@ -6031,13 +5680,16 @@ pub(crate) fn fill_default_arg_slots(
     if unresolved.is_empty() {
         return;
     }
-    loop {
-        let mut progress = false;
-        let mut subst: Vec<(LocalId, TypedExpr)> = param_defaults
+    let filled = |ordered: &[Option<TypedExpr>]| -> Vec<(LocalId, TypedExpr)> {
+        param_defaults
             .iter()
             .zip(ordered.iter())
             .filter_map(|((id, _), opt)| opt.as_ref().map(|e| (*id, e.clone())))
-            .collect();
+            .collect()
+    };
+    loop {
+        let mut progress = false;
+        let mut subst = filled(ordered);
         for (i, (pid, def_opt)) in param_defaults.iter().enumerate() {
             if ordered[i].is_none()
                 && let Some(def) = def_opt
@@ -6056,11 +5708,7 @@ pub(crate) fn fill_default_arg_slots(
         }
     }
     if ordered.iter().any(Option::is_none) {
-        let subst: Vec<(LocalId, TypedExpr)> = param_defaults
-            .iter()
-            .zip(ordered.iter())
-            .filter_map(|((id, _), opt)| opt.as_ref().map(|e| (*id, e.clone())))
-            .collect();
+        let subst = filled(ordered);
         for (i, (_, def_opt)) in param_defaults.iter().enumerate() {
             if ordered[i].is_none()
                 && let Some(def) = def_opt
@@ -6073,16 +5721,6 @@ pub(crate) fn fill_default_arg_slots(
     }
 }
 
-fn resolve_positional_or_named_args(
-    ctx: &mut ResolverCtx,
-    scope: &mut LocalScope,
-    params: &[VarDeclHir],
-    mapping: &[(u32, Ty)],
-    args: &[Expr],
-) -> Vec<TypedExpr> {
-    resolve_positional_or_named_args_in_mod(ctx, scope, None, None, params, mapping, args)
-}
-
 fn resolve_named_args_in_mod(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -6092,8 +5730,6 @@ fn resolve_named_args_in_mod(
     mapping: &[(u32, Ty)],
     args: &[Expr],
 ) -> Vec<TypedExpr> {
-    let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
-        || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
     let mut ordered: Vec<Option<TypedExpr>> = vec![None; params.len()];
     for (pos, arg) in args.iter().enumerate() {
         match arg {
@@ -6102,12 +5738,7 @@ fn resolve_named_args_in_mod(
                     if ordered[pidx].is_some() {
                         ctx.error(*span, format!("duplicate binding named '{}'", name.name));
                     }
-                    let sub = params[pidx].ty.substitute_params(mapping);
-                    let exp = if has_opaque {
-                        apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
-                    } else {
-                        sub
-                    };
+                    let exp = param_expectation(ctx, scope.mod_idx, &params[pidx], mapping);
                     ordered[pidx] = Some(resolve_expr(ctx, scope, value, Some(&exp)));
                 } else {
                     ctx.error(
@@ -6122,29 +5753,13 @@ fn resolve_named_args_in_mod(
             }
             other => {
                 if pos < params.len() {
-                    let sub = params[pos].ty.substitute_params(mapping);
-                    let exp = if has_opaque {
-                        apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
-                    } else {
-                        sub
-                    };
+                    let exp = param_expectation(ctx, scope.mod_idx, &params[pos], mapping);
                     ordered[pos] = Some(resolve_expr(ctx, scope, other, Some(&exp)));
                 }
             }
         }
     }
-    let param_defaults: Vec<(LocalId, Option<&TypedExpr>)> = params
-        .iter()
-        .map(|p| (p.id, p.default.as_deref()))
-        .collect();
-    fill_default_arg_slots(
-        ctx,
-        target_mod,
-        receiver,
-        &param_defaults,
-        mapping,
-        &mut ordered,
-    );
+    fill_param_defaults(ctx, target_mod, receiver, params, mapping, &mut ordered);
     ordered
         .into_iter()
         .map(|opt| opt.unwrap_or_else(|| err_expr(Span::dummy())))
@@ -6163,18 +5778,11 @@ fn resolve_positional_or_named_args_in_mod(
     if args.iter().any(|a| matches!(a, Expr::NamedArg { .. })) {
         return resolve_named_args_in_mod(ctx, scope, target_mod, receiver, params, mapping, args);
     }
-    let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
-        || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
     let mut out = Vec::with_capacity(args.len().max(params.len()));
     for (idx, a) in args.iter().enumerate() {
-        let exp_opt = params.get(idx).map(|p| {
-            let sub = p.ty.substitute_params(mapping);
-            if has_opaque {
-                apply_mod_opaque_substs(ctx, scope.mod_idx, &sub)
-            } else {
-                sub
-            }
-        });
+        let exp_opt = params
+            .get(idx)
+            .map(|p| param_expectation(ctx, scope.mod_idx, p, mapping));
         let is_tp_param = params
             .get(idx)
             .is_some_and(|p| matches!(p.ty, Ty::TypeParam { .. }));
@@ -6211,29 +5819,35 @@ fn resolve_positional_or_named_args_in_mod(
         for (i, e) in out.into_iter().enumerate() {
             slots[i] = Some(e);
         }
-        let param_defaults: Vec<(LocalId, Option<&TypedExpr>)> = params
-            .iter()
-            .map(|p| (p.id, p.default.as_deref()))
-            .collect();
-        fill_default_arg_slots(
-            ctx,
-            target_mod,
-            receiver,
-            &param_defaults,
-            mapping,
-            &mut slots,
-        );
-        let mut filled = Vec::with_capacity(slots.len());
-        for s in slots {
-            if let Some(e) = s {
-                filled.push(e);
-            } else {
-                break;
-            }
-        }
-        return filled;
+        fill_param_defaults(ctx, target_mod, receiver, params, mapping, &mut slots);
+        return slots.into_iter().map_while(|s| s).collect();
     }
     out
+}
+
+/// Expected type of the argument bound to `param`, as seen from module `scope_mod`.
+fn param_expectation(
+    ctx: &ResolverCtx,
+    scope_mod: usize,
+    param: &VarDeclHir,
+    mapping: &[(u32, Ty)],
+) -> Ty {
+    apply_mod_opaque_substs(ctx, scope_mod, &param.ty.substitute_params(mapping))
+}
+
+fn fill_param_defaults(
+    ctx: &ResolverCtx,
+    target_mod: Option<usize>,
+    receiver: Option<&TypedExpr>,
+    params: &[VarDeclHir],
+    mapping: &[(u32, Ty)],
+    slots: &mut [Option<TypedExpr>],
+) {
+    let param_defaults: Vec<(LocalId, Option<&TypedExpr>)> = params
+        .iter()
+        .map(|p| (p.id, p.default.as_deref()))
+        .collect();
+    fill_default_arg_slots(ctx, target_mod, receiver, &param_defaults, mapping, slots);
 }
 
 fn resolve_apply_expr(
@@ -6266,31 +5880,21 @@ fn resolve_apply_expr(
     }
     let r_callee = resolve_expr(ctx, scope, callee, None);
     let callee_ty = apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(&r_callee.ty));
-    let mut r_args = Vec::with_capacity(args.len());
-    if let Ty::Arrow { params, ret, .. } = callee_ty.unwrap_subset_base().clone() {
-        for (idx, a) in args.iter().enumerate() {
-            r_args.push(resolve_expr(ctx, scope, a, params.get(idx)));
-        }
-        TypedExpr {
-            kind: TypedExprKind::Apply {
-                callee: Box::new(r_callee),
-                args: r_args,
-            },
-            ty: ctx.unifier.resolve(&ret),
-            span,
-        }
-    } else {
-        for a in args {
-            r_args.push(resolve_expr(ctx, scope, a, None));
-        }
-        TypedExpr {
-            kind: TypedExprKind::Apply {
-                callee: Box::new(r_callee),
-                args: r_args,
-            },
-            ty: ctx.unifier.fresh_proxy(),
-            span,
-        }
+    let (r_args, ty) =
+        if let Ty::Arrow { params, ret, .. } = callee_ty.unwrap_subset_base().clone() {
+            let r_args = resolve_args_against(ctx, scope, args, &params);
+            (r_args, ctx.unifier.resolve(&ret))
+        } else {
+            let r_args = resolve_args_against(ctx, scope, args, &[]);
+            (r_args, ctx.unifier.fresh_proxy())
+        };
+    TypedExpr {
+        kind: TypedExprKind::Apply {
+            callee: Box::new(r_callee),
+            args: r_args,
+        },
+        ty,
+        span,
     }
 }
 
@@ -6327,14 +5931,9 @@ fn tys_arr_tp_compat(a: &Ty, b: &Ty) -> bool {
 fn binary_expected_hint(ctx: &ResolverCtx, op: BinOp, expected: Option<&Ty>) -> Option<Ty> {
     match op {
         BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Explies | BinOp::Equiv => {
-            match expected.map(|t| ctx.unifier.resolve(t)) {
-                Some(ref nt @ Ty::Newtype { ref base, .. })
-                    if matches!(base.unwrap_newtype_and_subset_base(), Ty::Bool) =>
-                {
-                    Some(nt.clone())
-                }
-                _ => Some(Ty::Bool),
-            }
+            let resolved = expected.map(|t| ctx.unifier.resolve(t));
+            let newtype = newtype_over(resolved.as_ref(), |b| matches!(b, Ty::Bool));
+            Some(newtype.unwrap_or(Ty::Bool))
         }
         BinOp::Add
         | BinOp::Sub
@@ -6551,6 +6150,21 @@ fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
     }
 }
 
+/// Checks that `lhs` can be tested for membership in a collection of `elem`.
+fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span) {
+    if !ctx.unifier.unify(lhs, elem) {
+        let lt = ctx.unifier.resolve(lhs);
+        let rt = ctx.unifier.resolve(elem);
+        if !is_assignable_subtype(&ctx.program, &lt, &rt)
+            && !is_assignable_subtype(&ctx.program, &rt, &lt)
+            && !matches!(lt, Ty::Error | Ty::Proxy(_))
+            && !matches!(rt, Ty::Error | Ty::Proxy(_))
+        {
+            ctx.error(span, format!("type mismatch: expected '{rt}', got '{lt}'"));
+        }
+    }
+}
+
 fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
     match op {
         BinOp::In | BinOp::NotIn => {
@@ -6564,16 +6178,8 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
                 )
             {
                 ctx.deferred_in_bounds.push((lhs.clone(), elem, span));
-            } else if !ctx.unifier.unify(lhs, &elem) {
-                let lt = ctx.unifier.resolve(lhs);
-                let rt = ctx.unifier.resolve(&elem);
-                if !is_assignable_subtype(&ctx.program, &lt, &rt)
-                    && !is_assignable_subtype(&ctx.program, &rt, &lt)
-                    && !matches!(lt, Ty::Error | Ty::Proxy(_))
-                    && !matches!(rt, Ty::Error | Ty::Proxy(_))
-                {
-                    ctx.error(span, format!("type mismatch: expected '{rt}', got '{lt}'"));
-                }
+            } else {
+                check_membership_elem(ctx, lhs, &elem, span);
             }
         }
         BinOp::Lt | BinOp::Gt
@@ -6954,22 +6560,17 @@ fn resolve_quantifier(
         })
         .collect();
 
-    let has_induction = spec.attrs.iter().any(|attr| {
-        attr.name == "induction" && !matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
-    });
-    let induction_disabled = spec.attrs.iter().any(|attr| {
-        attr.name == "induction" && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
-    });
-    let no_split = spec.attrs.iter().any(|attr| {
-        attr.name == "split" && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
-    });
-    let allow_matching_loop = spec.attrs.iter().any(|attr| {
-        attr.name == "matchingloop" && !matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
-    });
-    let no_matching_loop_rewrite = spec.attrs.iter().any(|attr| {
-        attr.name == "matchinglooprewrite"
-            && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)])
-    });
+    // `{:name false}` turns an attribute off; any other argument list turns it on.
+    let attr_is = |name: &str, off: bool| {
+        spec.attrs.iter().any(|attr| {
+            attr.name == name && matches!(attr.args.as_slice(), [Expr::BoolLit(false, _)]) == off
+        })
+    };
+    let has_induction = attr_is("induction", false);
+    let induction_disabled = attr_is("induction", true);
+    let no_split = attr_is("split", true);
+    let allow_matching_loop = attr_is("matchingloop", false);
+    let no_matching_loop_rewrite = attr_is("matchinglooprewrite", true);
 
     TypedExpr {
         kind: TypedExprKind::Quantifier {
@@ -7032,12 +6633,7 @@ pub(crate) fn build_destructured_expr(
                 let Some(field) = ctor.params.get(idx) else {
                     break;
                 };
-                let map: Vec<(u32, Ty)> = dt
-                    .type_params
-                    .iter()
-                    .map(|tp| tp.id)
-                    .zip(args.iter().cloned())
-                    .collect();
+                let map = type_param_mapping(&dt.type_params, &args);
                 let field_ty = field.ty.substitute_params(&map).unwrap_ghost().clone();
                 cur = TypedExpr {
                     kind: TypedExprKind::DatatypeDestructor {
@@ -7061,20 +6657,7 @@ pub(crate) fn flush_deferred_in_bounds(ctx: &mut ResolverCtx, start_idx: usize) 
     }
     let deferred: Vec<_> = ctx.deferred_in_bounds.drain(start_idx..).collect();
     for (lt, rt, sp) in deferred {
-        if !ctx.unifier.unify(&lt, &rt) {
-            let l_res = ctx.unifier.resolve(&lt);
-            let r_res = ctx.unifier.resolve(&rt);
-            if !is_assignable_subtype(&ctx.program, &l_res, &r_res)
-                && !is_assignable_subtype(&ctx.program, &r_res, &l_res)
-                && !matches!(l_res, Ty::Error | Ty::Proxy(_))
-                && !matches!(r_res, Ty::Error | Ty::Proxy(_))
-            {
-                ctx.error(
-                    sp,
-                    format!("type mismatch: expected '{r_res}', got '{l_res}'"),
-                );
-            }
-        }
+        check_membership_elem(ctx, &lt, &rt, sp);
     }
 }
 
@@ -7155,17 +6738,7 @@ pub fn resolve_bound_vars_with_domains(
                 span: bv.span,
             });
         }
-        out.push(VarDeclHir {
-            id,
-            name: bv.name.name.clone(),
-            ty,
-            is_ghost: true,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span: bv.span,
-        });
+        out.push(plain_var(id, bv.name.name.clone(), ty, true, bv.span));
     }
     (out, dom_preds)
 }
@@ -7229,18 +6802,7 @@ pub fn resolve_pattern(
         Pattern::Wildcard(sp) => TypedPattern::Wildcard(exp, *sp),
         Pattern::Lit(e) => {
             let re = resolve_expr(ctx, scope, e, Some(&exp));
-            let rt = ctx.unifier.resolve(&re.ty);
-            let lt = ctx.unifier.resolve(&exp);
-            if !ctx.unifier.unify(&re.ty, &exp)
-                && !matches!(rt, Ty::Error | Ty::Proxy(_))
-                && !matches!(lt, Ty::Error | Ty::Proxy(_))
-                && !is_assignable_subtype(&ctx.program, &rt, &lt)
-            {
-                ctx.error(
-                    re.span,
-                    format!("type mismatch in pattern: expected '{lt}', got '{rt}'"),
-                );
-            }
+            check_pattern_value_ty(ctx, &re.ty, &exp, re.span);
             TypedPattern::Lit(re)
         }
         Pattern::Tuple { elems, span } => {
@@ -7263,6 +6825,22 @@ pub fn resolve_pattern(
         Pattern::Ctor {
             path, args, span, ..
         } => resolve_ctor_pattern(ctx, scope, path, args, &exp, pat_is_ghost, *span),
+    }
+}
+
+/// Checks a literal or constant pattern of type `got` against the matched type.
+fn check_pattern_value_ty(ctx: &mut ResolverCtx, got: &Ty, exp: &Ty, span: Span) {
+    let rt = ctx.unifier.resolve(got);
+    let lt = ctx.unifier.resolve(exp);
+    if !ctx.unifier.unify(got, exp)
+        && !matches!(rt, Ty::Error | Ty::Proxy(_))
+        && !matches!(lt, Ty::Error | Ty::Proxy(_))
+        && !is_assignable_subtype(&ctx.program, &rt, &lt)
+    {
+        ctx.error(
+            span,
+            format!("type mismatch in pattern: expected '{lt}', got '{rt}'"),
+        );
     }
 }
 
@@ -7407,18 +6985,7 @@ fn resolve_ident_pattern(
                 format!("{} is not initialized as a constant literal", ident.name),
             );
         }
-        let rt = ctx.unifier.resolve(&ty);
-        let lt = ctx.unifier.resolve(exp);
-        if !ctx.unifier.unify(&ty, exp)
-            && !matches!(rt, Ty::Error | Ty::Proxy(_))
-            && !matches!(lt, Ty::Error | Ty::Proxy(_))
-            && !is_assignable_subtype(&ctx.program, &rt, &lt)
-        {
-            ctx.error(
-                ident.span,
-                format!("type mismatch in pattern: expected '{lt}', got '{rt}'"),
-            );
-        }
+        check_pattern_value_ty(ctx, &ty, exp, ident.span);
         return TypedPattern::Lit(TypedExpr {
             kind: TypedExprKind::ConstRef(cid, ident.name.clone(), None),
             ty,
@@ -7435,17 +7002,13 @@ fn resolve_ident_pattern(
             is_mutable: false,
         },
     );
-    TypedPattern::Var(VarDeclHir {
+    TypedPattern::Var(plain_var(
         id,
-        name: ident.name.clone(),
-        ty: exp.clone(),
-        is_ghost: pat_is_ghost,
-        is_assumption: false,
-        is_new: false,
-        is_older: false,
-        default: None,
-        span: ident.span,
-    })
+        ident.name.clone(),
+        exp.clone(),
+        pat_is_ghost,
+        ident.span,
+    ))
 }
 
 fn resolve_ctor_pattern(
@@ -7462,12 +7025,7 @@ fn resolve_ctor_pattern(
         let dt = ctx.datatype(dt_id).cloned();
         let mut r_args = Vec::with_capacity(args.len());
         if let Some(d) = dt {
-            let map: Vec<(u32, Ty)> = d
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(dt_targs.iter().cloned())
-                .collect();
+            let map = type_param_mapping(&d.type_params, &dt_targs);
             let ctor_params = &d.ctors[cidx].params;
             for (idx, sub) in args.iter().enumerate() {
                 let base_sub_ty = ctor_params.get(idx).map_or_else(

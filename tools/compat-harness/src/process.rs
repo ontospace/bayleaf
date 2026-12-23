@@ -1,9 +1,15 @@
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Whether `flags` already sets the option starting with `name`.
+pub fn has_flag(flags: &[String], name: &str) -> bool {
+    flags.iter().any(|f| f.starts_with(name))
+}
 
 pub fn run_bayleaf_with_timeout(
     bayleaf: &Path,
@@ -16,10 +22,7 @@ pub fn run_bayleaf_with_timeout(
     cmd.arg(subcommand);
     if subcommand == "verify" {
         cmd.arg("--no-cache");
-        if !extra_flags
-            .iter()
-            .any(|f| f.starts_with("--verification-time-limit"))
-        {
+        if !has_flag(extra_flags, "--verification-time-limit") {
             cmd.arg("--verification-time-limit:30");
         }
     }
@@ -31,45 +34,37 @@ pub fn run_bayleaf_with_timeout(
     cmd.process_group(0);
 
     let mut child = cmd.spawn().expect("failed to execute bayleaf");
-    let mut out_pipe = child.stdout.take().expect("stdout pipe");
-    let mut err_pipe = child.stderr.take().expect("stderr pipe");
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let out_handle = drain(child.stdout.take().expect("stdout pipe"));
+    let err_handle = drain(child.stderr.take().expect("stderr pipe"));
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = out_handle.join().unwrap_or_default();
-                let stderr = err_handle.join().unwrap_or_default();
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            Ok(None) if start.elapsed() >= limit => {
-                kill_process_tree(&mut child);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => {
-                kill_process_tree(&mut child);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(());
-            }
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) | Err(_) => break None,
         }
+    };
+    if status.is_none() {
+        kill_process_tree(&mut child);
     }
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    status
+        .map(|status| Output {
+            status,
+            stdout,
+            stderr,
+        })
+        .ok_or(())
+}
+
+/// Read a child pipe to the end on its own thread so the child never blocks on it.
+fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
 }
 
 fn kill_process_tree(child: &mut Child) {

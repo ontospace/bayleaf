@@ -23,6 +23,7 @@ import sys
 import tomllib
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -177,15 +178,25 @@ def mask_js(source: str) -> tuple[str, list[str]]:
     return JS_TOKEN_RE.sub(replace, source), strings
 
 
+def skip_balanced(text: str, start: int, opener: str, closer: str) -> int:
+    """Index just past the `closer` matching an `opener` that ends right before `start`."""
+    depth = 1
+    i = start
+    while i < len(text) and depth > 0:
+        if text[i] == opener:
+            depth += 1
+        elif text[i] == closer:
+            depth -= 1
+        i += 1
+    return i
+
+
 def strip_cfg_test_items(masked_rust: str) -> str:
     """Replace #[cfg(test)]-gated items with spaces/newlines, keeping line numbers."""
     chars = list(masked_rust)
     n = len(chars)
     pos = 0
-    while True:
-        match = CFG_TEST_RE.search(masked_rust, pos)
-        if not match:
-            break
+    while match := CFG_TEST_RE.search(masked_rust, pos):
         start = match.start()
         j = match.end()
         # Skip whitespace and additional attributes (#[...], #![...])
@@ -196,35 +207,19 @@ def strip_cfg_test_items(masked_rust: str) -> str:
                 bracket = masked_rust.find("[", j)
                 if bracket == -1:
                     break
-                depth = 1
-                k = bracket + 1
-                while k < n and depth > 0:
-                    if masked_rust[k] == "[":
-                        depth += 1
-                    elif masked_rust[k] == "]":
-                        depth -= 1
-                    k += 1
-                j = k
+                j = skip_balanced(masked_rust, bracket + 1, "[", "]")
                 continue
             break
         # Find the item terminator: either '{ ... }' block or ';'
         end = j
         while end < n:
             c = masked_rust[end]
+            end += 1
             if c == ";":
-                end += 1
                 break
             if c == "{":
-                depth = 1
-                end += 1
-                while end < n and depth > 0:
-                    if masked_rust[end] == "{":
-                        depth += 1
-                    elif masked_rust[end] == "}":
-                        depth -= 1
-                    end += 1
+                end = skip_balanced(masked_rust, end, "{", "}")
                 break
-            end += 1
         for idx in range(start, end):
             if chars[idx] != "\n":
                 chars[idx] = " "
@@ -325,17 +320,17 @@ def discover_packages() -> tuple[dict[str, Package], dict[str, str]]:
         manifest_path = Path(pkg["manifest_path"]).resolve()
         pkg_dir = to_rel(manifest_path.parent)
         name = pkg["name"]
-        lib_name = name
-        for target in pkg.get("targets", []):
-            if "lib" in target.get("kind", []):
-                lib_name = target["name"]
-                break
+        lib_name = next(
+            (t["name"] for t in pkg.get("targets", []) if "lib" in t.get("kind", [])),
+            name,
+        )
         lib_ident = lib_name.replace("-", "_")
         name_to_path[name] = pkg_dir
-        normal_deps: list[str] = []
-        for dep in pkg.get("dependencies", []):
-            if dep.get("kind") in (None, "normal") and dep.get("path"):
-                normal_deps.append(dep["name"])
+        normal_deps = [
+            dep["name"]
+            for dep in pkg.get("dependencies", [])
+            if dep.get("kind") in (None, "normal") and dep.get("path")
+        ]
         raw_rust.append((pkg_dir, name, lib_ident, normal_deps))
 
     # Standalone fuzz/Cargo.toml
@@ -345,11 +340,11 @@ def discover_packages() -> tuple[dict[str, Package], dict[str, str]]:
         fuzz_name = fuzz_data["package"]["name"]
         fuzz_dir = "fuzz"
         name_to_path[fuzz_name] = fuzz_dir
-        fuzz_deps: list[str] = []
-        for dep_name, dep_spec in sorted(fuzz_data.get("dependencies", {}).items()):
-            if isinstance(dep_spec, dict) and "path" in dep_spec:
-                pkg_name = dep_spec.get("package", dep_name)
-                fuzz_deps.append(pkg_name)
+        fuzz_deps = [
+            dep_spec.get("package", dep_name)
+            for dep_name, dep_spec in fuzz_data.get("dependencies", {}).items()
+            if isinstance(dep_spec, dict) and "path" in dep_spec
+        ]
         raw_rust.append((fuzz_dir, fuzz_name, fuzz_name.replace("-", "_"), fuzz_deps))
 
     packages: dict[str, Package] = {}
@@ -384,52 +379,41 @@ def discover_packages() -> tuple[dict[str, Package], dict[str, str]]:
     return packages, ident_to_path
 
 
+def walk_files(base: Path, skip_dirs: set[str]) -> Iterator[Path]:
+    """Files under `base`, pruning hidden and skipped directories; empty if absent."""
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fname in filenames:
+            yield Path(dirpath) / fname
+
+
 def list_package_sources(pkg: Package) -> list[str]:
     """List non-test source files inside a package, sorted deterministically."""
     pkg_root = ROOT / pkg.path
     sources: list[str] = []
     if pkg.kind == "rust":
-        scan_dirs = [pkg_root / "src"]
-        if pkg.path == "fuzz":
-            scan_dirs = [pkg_root / "fuzz_targets"]
-        for base in scan_dirs:
-            if not base.is_dir():
+        base = pkg_root / ("fuzz_targets" if pkg.path == "fuzz" else "src")
+        for path in walk_files(base, SKIP_DIRS):
+            if not path.name.endswith(".rs"):
                 continue
-            for dirpath, dirnames, filenames in os.walk(base):
-                dirnames[:] = sorted(
-                    d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
-                )
-                for fname in sorted(filenames):
-                    if not fname.endswith(".rs"):
-                        continue
-                    rel = to_rel(Path(dirpath) / fname)
-                    rel_in_pkg = rel[len(pkg.path) + 1 :]
-                    rel_dir = posixpath.dirname(rel_in_pkg)
-                    if TEST_DIR_RE.search(rel_dir) or TEST_FILE_RE.search(fname):
-                        continue
-                    sources.append(rel)
+            rel = to_rel(path)
+            rel_dir = posixpath.dirname(rel[len(pkg.path) + 1 :])
+            if TEST_DIR_RE.search(rel_dir) or TEST_FILE_RE.search(path.name):
+                continue
+            sources.append(rel)
     else:
-        wasm_dir = pkg_root / "wasm"
-        if wasm_dir.is_dir():
-            for dirpath, dirnames, filenames in os.walk(wasm_dir):
-                dirnames[:] = sorted(
-                    d
-                    for d in dirnames
-                    if d not in SKIP_DIRS and d != "pkg" and not d.startswith(".")
-                )
-                for fname in sorted(filenames):
-                    if posixpath.splitext(fname)[1] in JS_EXTS:
-                        sources.append(to_rel(Path(dirpath) / fname))
+        for path in walk_files(pkg_root / "wasm", SKIP_DIRS | {"pkg"}):
+            if posixpath.splitext(path.name)[1] in JS_EXTS:
+                sources.append(to_rel(path))
     return sorted(sources)
 
 
 def scan_js_gaps(npm_sources: list[str], all_files: set[str]) -> list[str]:
     """Find unresolved relative JS/TS imports in npm/bayleaf/wasm/."""
-    gaps: list[str] = []
+    gaps: set[str] = set()
     for rel in npm_sources:
         text, strings = mask_js(read_text(ROOT / rel))
         breaks = [m.start() for m in re.finditer("\n", text)]
-        found: list[tuple[int, str]] = []
         for pattern in JS_IMPORT_PATTERNS:
             for match in pattern.finditer(text):
                 spec = strings[int(match.group(1))].split("?")[0]
@@ -443,10 +427,8 @@ def scan_js_gaps(npm_sources: list[str], all_files: set[str]) -> list[str]:
                     candidates += [stem + e for e in JS_EXTS]
                 candidates += [posixpath.join(base, "index" + e) for e in JS_EXTS]
                 if not any(c in all_files for c in candidates):
-                    found.append((line, spec))
-        for line, spec in sorted(set(found)):
-            gaps.append(f"{rel}:{line} -> {spec}")
-    return sorted(set(gaps))
+                    gaps.add(f"{rel}:{line} -> {spec}")
+    return sorted(gaps)
 
 
 def collect_repo_files() -> set[str]:
@@ -478,15 +460,12 @@ def rust_file_target(
         return None
 
     def pick_file(base_src: str, mod_parts: list[str]) -> str | None:
-        base = posixpath.join(base_src, *mod_parts) if mod_parts else base_src
+        base = posixpath.join(base_src, *mod_parts)
         if not mod_parts:
             cands = [posixpath.join(base, "lib.rs"), posixpath.join(base, "main.rs")]
         else:
             cands = [base + ".rs", posixpath.join(base, "mod.rs")]
-        for cand in cands:
-            if cand in all_files:
-                return cand
-        return None
+        return next((c for c in cands if c in all_files), None)
 
     if parts[0] in ("self", "super"):
         while parts and parts[0] in ("self", "super"):
@@ -530,12 +509,13 @@ def analyze_rust_dir_cycles_and_refs(
     dir_witnesses: dict[tuple[str, str], set[tuple[str, int, str]]] = defaultdict(set)
     pkg_referenced_idents: dict[str, set[str]] = defaultdict(set)
 
-    known_idents = set(ident_to_path.keys())
-    heads = "|".join(["crate", "self", "super", *sorted(map(re.escape, known_idents))])
+    escaped_idents = sorted(map(re.escape, ident_to_path))
+    heads = "|".join(["crate", "self", "super", *escaped_idents])
     inline_re = re.compile(rf"(?<![\w:])(?:{heads})(?:\s*::\s*\w+)+")
+    idents = "|".join(escaped_idents)
     ident_ref_re = re.compile(
-        rf"\b(?:use|extern\s+crate)\s+({'|'.join(sorted(map(re.escape, known_idents)))})\b"
-        rf"|\b({'|'.join(sorted(map(re.escape, known_idents)))})\s*::"
+        rf"\b(?:use|extern\s+crate)\s+({idents})\b"
+        rf"|\b({idents})\s*::"
     )
     use_stmt_re = re.compile(r"\buse\s+([^;]+);")
 
@@ -549,9 +529,7 @@ def analyze_rust_dir_cycles_and_refs(
 
             # Collect crate references for unused-dependency check (production code only)
             for m in ident_ref_re.finditer(prod):
-                ident = m.group(1) or m.group(2)
-                if ident:
-                    pkg_referenced_idents[pkg.path].add(ident)
+                pkg_referenced_idents[pkg.path].add(m.group(1) or m.group(2))
 
             # Collect directory-level imports (production code only)
             breaks = [m.start() for m in re.finditer("\n", prod)]
@@ -584,7 +562,7 @@ def analyze_rust_dir_cycles_and_refs(
         for s in scc:
             for d in adj[s]:
                 if d in scc_set:
-                    w_rel, w_line, w_spec = sorted(dir_witnesses[(s, d)])[0]
+                    w_rel, w_line, w_spec = min(dir_witnesses[(s, d)])
                     inner.append((s, d, f"{w_rel}:{w_line} ({w_spec})"))
         cycles.append((scc, inner))
 
@@ -618,18 +596,10 @@ def render_markdown(
     pkg_sources: dict[str, list[str]],
     pkg_lines: dict[str, int],
     gaps: list[str],
-    dir_cycles_count: int,
-    unused_deps_count: int,
-    inversions_count: int,
-    unassigned_count: int,
-    manifest_cycles_count: int,
 ) -> str:
+    """Render the doc; only called once every invariant holds, so violation counts are 0."""
     num_layers = len(layers)
-    edges = sorted(
-        (src, dst)
-        for src in sorted(packages)
-        for dst in packages[src].internal_deps
-    )
+    edges = sorted((src, dst) for src in packages for dst in packages[src].internal_deps)
     fan_in = Counter(dst for _, dst in edges)
     fan_out = Counter(src for src, _ in edges)
 
@@ -648,11 +618,11 @@ def render_markdown(
         "| --- | ---: |",
         f"| packages | {len(packages)} |",
         f"| edges | {len(edges)} |",
-        f"| cycles | {manifest_cycles_count} |",
-        f"| inversions | {inversions_count} |",
-        f"| unassigned | {unassigned_count} |",
-        f"| dir_cycles | {dir_cycles_count} |",
-        f"| unused_deps | {unused_deps_count} |",
+        "| cycles | 0 |",
+        "| inversions | 0 |",
+        "| unassigned | 0 |",
+        "| dir_cycles | 0 |",
+        "| unused_deps | 0 |",
         "",
         "## Layers",
         "",
@@ -662,10 +632,13 @@ def render_markdown(
         "| --- | --- | --- |",
     ]
 
+    ranked: list[tuple[int, str, list[str]]] = []
     for idx, layer in enumerate(layers):
         rank = num_layers - 1 - idx
-        name = str(layer["name"])
         pkgs = sorted(p for p, (r, _) in pkg_layer.items() if r == rank)
+        ranked.append((rank, str(layer["name"]), pkgs))
+
+    for rank, name, pkgs in ranked:
         pkg_text = ", ".join(f"`{p}`" for p in pkgs)
         lines.append(f"| L{rank} | `{name}` | {pkg_text} |")
 
@@ -674,10 +647,7 @@ def render_markdown(
     def node_id(pkg_path: str) -> str:
         return re.sub(r"[^a-zA-Z0-9_]", "_", pkg_path)
 
-    for idx, layer in enumerate(layers):
-        rank = num_layers - 1 - idx
-        name = str(layer["name"])
-        pkgs = sorted(p for p, (r, _) in pkg_layer.items() if r == rank)
+    for rank, name, pkgs in ranked:
         lines.append(f'    subgraph L{rank}["L{rank} {name}"]')
         for p in pkgs:
             label = p.removeprefix("crates/")
@@ -758,11 +728,11 @@ def main(argv: list[str]) -> int:
     pkg_layer: dict[str, tuple[int, str]] = {}
     unassigned: list[str] = []
     for p in sorted(packages):
-        matches: list[tuple[int, str]] = []
-        for idx, layer in enumerate(layers):
-            rank = num_layers - 1 - idx
-            if p in layer["packages"]:
-                matches.append((rank, str(layer["name"])))
+        matches = [
+            (num_layers - 1 - idx, str(layer["name"]))
+            for idx, layer in enumerate(layers)
+            if p in layer["packages"]
+        ]
         if len(matches) == 0:
             unassigned.append(p)
             errors.append(f"[unassigned] package {p} is not assigned to any layer in layer-rules.json")
@@ -848,17 +818,13 @@ def main(argv: list[str]) -> int:
         pkg_sources=pkg_sources,
         pkg_lines=pkg_lines,
         gaps=gaps,
-        dir_cycles_count=len(dir_cycles),
-        unused_deps_count=unused_deps,
-        inversions_count=inversions,
-        unassigned_count=len(unassigned),
-        manifest_cycles_count=len(manifest_cycles),
     )
 
+    total_edges = sum(len(p.internal_deps) for p in packages.values())
     if args.write:
         OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
         OUTPUT_PATH.write_text(rendered, encoding="utf-8")
-        print(f"Wrote {to_rel(OUTPUT_PATH)} ({len(packages)} packages, {sum(len(p.internal_deps) for p in packages.values())} edges)")
+        print(f"Wrote {to_rel(OUTPUT_PATH)} ({len(packages)} packages, {total_edges} edges)")
         return 0
 
     # Check mode (default)
@@ -877,7 +843,6 @@ def main(argv: list[str]) -> int:
         print("ERROR: package-graph.md is out of date; run `just graph`.", file=sys.stderr)
         return 1
 
-    total_edges = sum(len(p.internal_deps) for p in packages.values())
     print(
         f"OK: packages={len(packages)} edges={total_edges} cycles=0 inversions=0 "
         f"unassigned=0 dir_cycles=0 unused_deps=0 gaps={len(gaps)}"

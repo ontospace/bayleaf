@@ -27,17 +27,14 @@ pub fn format_dafny_source(src: &str) -> String {
     let mut seen_non_blank = false;
 
     for raw_line in normalized.split('\n') {
-        if state.in_verbatim_string {
+        if state.in_verbatim_string || state.block_comment_depth > 0 {
+            let kept = if state.in_verbatim_string {
+                raw_line
+            } else {
+                raw_line.trim_end_matches([' ', '\t'])
+            };
             let scan = scan_code_line(raw_line, &mut state);
-            out_lines.push(raw_line.to_owned());
-            brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
-            consecutive_blanks = 0;
-            seen_non_blank = true;
-            continue;
-        }
-        if state.block_comment_depth > 0 {
-            let scan = scan_code_line(raw_line, &mut state);
-            out_lines.push(raw_line.trim_end_matches([' ', '\t']).to_owned());
+            out_lines.push(kept.to_owned());
             brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
             consecutive_blanks = 0;
             seen_non_blank = true;
@@ -64,12 +61,8 @@ pub fn format_dafny_source(src: &str) -> String {
         let base_depth = brace_depth.saturating_sub(scan.leading_closes);
         let extra = usize::from(state.in_header_specs && is_spec_clause_line(content));
 
-        let mut line = String::new();
-        for _ in 0..(base_depth + extra) {
-            line.push_str(INDENT_STR);
-        }
-        line.push_str(content);
-        out_lines.push(line);
+        let indent = INDENT_STR.repeat(base_depth + extra);
+        out_lines.push(format!("{indent}{content}"));
 
         brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
         update_header_spec_state(&mut state, content, scan);
@@ -93,7 +86,7 @@ fn update_header_spec_state(state: &mut LexState, trimmed: &str, scan: LineScan)
     }
     if is_callable_or_loop_header(trimmed) {
         state.in_header_specs = true;
-    } else if !is_spec_clause_line(trimmed) && trimmed.starts_with('{') {
+    } else if trimmed.starts_with('{') {
         state.in_header_specs = false;
     }
 }
@@ -137,32 +130,23 @@ fn is_callable_or_loop_header(trimmed: &str) -> bool {
 }
 
 fn strip_decl_modifiers(mut s: &str) -> &str {
-    loop {
-        let mut advanced = false;
-        for kw in ["static", "ghost", "opaque"] {
-            if starts_with_keyword(s, kw)
-                && let Some(rest) = s.get(kw.len()..)
-            {
-                s = rest.trim_start();
-                advanced = true;
-                break;
-            }
-        }
-        if !advanced {
-            return s;
-        }
+    while let Some(rest) = ["static", "ghost", "opaque"]
+        .into_iter()
+        .find_map(|kw| strip_keyword(s, kw))
+    {
+        s = rest.trim_start();
     }
+    s
+}
+
+/// The text after `kw`, when `text` starts with `kw` as a whole word.
+fn strip_keyword<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
+    text.strip_prefix(kw)
+        .filter(|rest| !rest.starts_with(is_ident_continue_char))
 }
 
 fn starts_with_keyword(text: &str, kw: &str) -> bool {
-    let Some(rest) = text.strip_prefix(kw) else {
-        return false;
-    };
-    rest.is_empty()
-        || rest
-            .chars()
-            .next()
-            .is_some_and(|c| !is_ident_continue_char(c))
+    strip_keyword(text, kw).is_some()
 }
 
 const fn is_ident_start_char(c: char) -> bool {

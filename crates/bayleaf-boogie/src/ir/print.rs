@@ -34,14 +34,12 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
                 body,
                 ..
             } => {
-                let _ = write!(out, "function {name}(");
-                for (i, (pname, psort)) in params.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    let _ = write!(out, "{pname}: {}", fmt_sort(psort));
-                }
-                let _ = write!(out, "): {}", fmt_sort(ret));
+                let _ = write!(
+                    out,
+                    "function {name}({}): {}",
+                    fmt_params(params),
+                    fmt_sort(ret)
+                );
                 if let Some(b) = body {
                     let _ = writeln!(out, " {{ {} }}", fmt_expr(b));
                 } else {
@@ -57,17 +55,11 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
     for proc_decl in &prog.procs {
         let _ = write!(
             out,
-            "\nprocedure {{:verboseName \"{}\"}} {}(",
+            "\nprocedure {{:verboseName \"{}\"}} {}({})\n{{\n",
             escape_boogie_str(&proc_decl.verbose_name),
-            proc_decl.name
+            proc_decl.name,
+            fmt_params(&proc_decl.params)
         );
-        for (i, (pname, psort)) in proc_decl.params.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{pname}: {}", fmt_sort(psort));
-        }
-        out.push_str(")\n{\n");
         for (lname, lsort) in &proc_decl.locals {
             let _ = writeln!(out, "  var {lname}: {};", fmt_sort(lsort));
         }
@@ -78,6 +70,20 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
     }
 
     out
+}
+
+/// `name: sort` pairs, comma-separated.
+fn fmt_params(params: &[(String, BoogieSort)]) -> String {
+    let parts: Vec<String> = params
+        .iter()
+        .map(|(name, sort)| format!("{name}: {}", fmt_sort(sort)))
+        .collect();
+    parts.join(", ")
+}
+
+fn fmt_exprs(exprs: &[BoogieExpr]) -> String {
+    let parts: Vec<String> = exprs.iter().map(fmt_expr).collect();
+    parts.join(", ")
 }
 
 fn escape_boogie_str(s: &str) -> String {
@@ -128,16 +134,16 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
         }
         BoogieExpr::BvToInt(inner) => format!("bv2int({})", fmt_expr(inner)),
         BoogieExpr::IntToBv(w, inner) => format!("int2bv{w}({})", fmt_expr(inner)),
-        BoogieExpr::App(name, args) => {
-            let args_s: Vec<String> = args.iter().map(fmt_expr).collect();
-            format!("{name}({})", args_s.join(", "))
+        BoogieExpr::App(name, args) => format!("{name}({})", fmt_exprs(args)),
+        BoogieExpr::Unary(op, inner) => {
+            let sym = match op {
+                BUnOp::Not => "!",
+                BUnOp::Neg => "-",
+                BUnOp::BvNot => "bvnot",
+                BUnOp::BvNeg => "bvneg",
+            };
+            format!("{sym}({})", fmt_expr(inner))
         }
-        BoogieExpr::Unary(op, inner) => match op {
-            BUnOp::Not => format!("!({})", fmt_expr(inner)),
-            BUnOp::Neg => format!("-({})", fmt_expr(inner)),
-            BUnOp::BvNot => format!("bvnot({})", fmt_expr(inner)),
-            BUnOp::BvNeg => format!("bvneg({})", fmt_expr(inner)),
-        },
         BoogieExpr::Binary(op, l, r) => fmt_binary(*op, l, r),
         BoogieExpr::Ite(c, t, e) => {
             format!(
@@ -169,19 +175,14 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
             body,
         } => {
             let q = if *is_forall { "forall" } else { "exists" };
-            let vs: Vec<String> = vars
-                .iter()
-                .map(|(n, s)| format!("{n}: {}", fmt_sort(s)))
-                .collect();
             let mut extra = String::new();
             if let Some(w) = weight {
                 let _ = write!(extra, "{{:weight {w}}} ");
             }
             for tg in triggers {
-                let ts: Vec<String> = tg.iter().map(fmt_expr).collect();
-                let _ = write!(extra, "{{ {} }} ", ts.join(", "));
+                let _ = write!(extra, "{{ {} }} ", fmt_exprs(tg));
             }
-            format!("({q} {} :: {extra}{})", vs.join(", "), fmt_expr(body))
+            format!("({q} {} :: {extra}{})", fmt_params(vars), fmt_expr(body))
         }
     }
 }

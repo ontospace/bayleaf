@@ -2,7 +2,7 @@ use bayleaf_core::Span;
 
 use crate::model::ast::{BinOp, CompKind, Expr, Ident, MatchCaseExpr, QuantKind, Stmt, UnOp};
 use crate::model::token::TokenKind;
-use crate::parser::{Parser, ident_name, is_ident_like};
+use crate::parser::{Parser, ident_name, is_ident_like, is_ident_or_int};
 
 impl Parser<'_> {
     pub(crate) fn parse_expr(&mut self) -> Expr {
@@ -58,6 +58,39 @@ impl Parser<'_> {
         first
     }
 
+    pub(crate) fn parse_expr_with_stmt_semi(&mut self, allow: bool) -> Expr {
+        let prev_semi = self.allow_stmt_expr_semi;
+        self.allow_stmt_expr_semi = allow;
+        let expr = self.parse_expr();
+        self.allow_stmt_expr_semi = prev_semi;
+        expr
+    }
+
+    /// Comma-separated expressions up to, but not including, `close`.
+    pub(crate) fn parse_expr_list_until(&mut self, close: &TokenKind) -> Vec<Expr> {
+        let mut exprs = Vec::new();
+        while !self.at(close) && !self.at_eof() {
+            exprs.push(self.parse_expr());
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        exprs
+    }
+
+    /// `name := value`; the caller has checked that both `name` and `:=` are next.
+    pub(crate) fn parse_named_arg(&mut self) -> Expr {
+        let name = self.parse_ident_or_int("argument name expected");
+        self.advance(); // :=
+        let value = self.parse_expr();
+        let span = name.span.merge(expr_span(&value));
+        Expr::NamedArg {
+            name,
+            value: Box::new(value),
+            span,
+        }
+    }
+
     fn try_parse_unparen_lambda(&mut self, start: Span) -> Option<Expr> {
         if !self.allow_unparen_lambda
             || !is_ident_like(self.peek_kind(0))
@@ -98,39 +131,20 @@ impl Parser<'_> {
         let mut left = self.parse_implies_expr();
         while self.eat(&TokenKind::Equiv) {
             let right = self.parse_implies_expr();
-            let sp = expr_span(&left).merge(expr_span(&right));
-            left = Expr::Binary {
-                op: BinOp::Equiv,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: sp,
-            };
+            left = binary(BinOp::Equiv, left, right);
         }
         left
     }
 
     fn parse_implies_expr(&mut self) -> Expr {
-        let left = self.parse_logical_expr();
+        let mut acc = self.parse_logical_expr();
         if self.eat(&TokenKind::Implies) {
             let right = self.parse_implies_expr();
-            let sp = expr_span(&left).merge(expr_span(&right));
-            return Expr::Binary {
-                op: BinOp::Implies,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: sp,
-            };
+            return binary(BinOp::Implies, acc, right);
         }
-        let mut acc = left;
         while self.eat(&TokenKind::Explies) {
             let right = self.parse_logical_expr();
-            let sp = expr_span(&acc).merge(expr_span(&right));
-            acc = Expr::Binary {
-                op: BinOp::Explies,
-                left: Box::new(acc),
-                right: Box::new(right),
-                span: sp,
-            };
+            acc = binary(BinOp::Explies, acc, right);
         }
         acc
     }
@@ -154,24 +168,14 @@ impl Parser<'_> {
             } else {
                 break;
             };
-            if let Some(prev_op) = expected_op {
-                if prev_op != op {
-                    self.error(
-                        op_span,
-                        "Ambiguous use of && and ||. Use parentheses to disambiguate.",
-                    );
-                }
-            } else {
-                expected_op = Some(op);
+            if *expected_op.get_or_insert(op) != op {
+                self.error(
+                    op_span,
+                    "Ambiguous use of && and ||. Use parentheses to disambiguate.",
+                );
             }
             let right = self.parse_relational_expr();
-            let sp = expr_span(&acc).merge(expr_span(&right));
-            acc = Expr::Binary {
-                op,
-                left: Box::new(acc),
-                right: Box::new(right),
-                span: sp,
-            };
+            acc = binary(op, acc, right);
         }
         acc
     }
@@ -209,26 +213,16 @@ impl Parser<'_> {
                 });
                 prev = right;
             }
-            let mut it = clauses.into_iter();
-            let mut acc = it.next().expect("non-empty prefix eq chain");
-            for next in it {
-                let sp = expr_span(&acc).merge(expr_span(&next));
-                acc = Expr::Binary {
-                    op: BinOp::And,
-                    left: Box::new(acc),
-                    right: Box::new(next),
-                    span: sp,
-                };
-            }
-            return acc;
+            return clauses
+                .into_iter()
+                .reduce(|acc, next| binary(BinOp::And, acc, next))
+                .expect("non-empty prefix eq chain");
         }
         let mut chain = Vec::new();
         while let Some(op) = self.try_parse_rel_op() {
             let rhs = if matches!(op, BinOp::DecreasesTo | BinOp::NonincreasesTo)
-                && matches!(
-                    self.peek_kind(0),
-                    TokenKind::RParen | TokenKind::Semi | TokenKind::Comma | TokenKind::Eof
-                ) {
+                && self.at_empty_decreases_rhs()
+            {
                 Expr::Tuple(Vec::new(), self.current().span)
             } else {
                 self.parse_shift_expr()
@@ -240,13 +234,7 @@ impl Parser<'_> {
         }
         if chain.len() == 1 {
             let (op, rhs) = chain.pop().expect("len == 1");
-            let sp = expr_span(&first).merge(expr_span(&rhs));
-            return Expr::Binary {
-                op,
-                left: Box::new(first),
-                right: Box::new(rhs),
-                span: sp,
-            };
+            return binary(op, first, rhs);
         }
         let end = chain
             .last()
@@ -257,6 +245,13 @@ impl Parser<'_> {
             ops: chain,
             span: sp,
         }
+    }
+
+    fn at_empty_decreases_rhs(&self) -> bool {
+        matches!(
+            self.peek_kind(0),
+            TokenKind::RParen | TokenKind::Semi | TokenKind::Comma | TokenKind::Eof
+        )
     }
 
     fn try_parse_rel_op(&mut self) -> Option<BinOp> {
@@ -301,13 +296,7 @@ impl Parser<'_> {
                 break;
             };
             let right = self.parse_add_expr();
-            let sp = expr_span(&acc).merge(expr_span(&right));
-            acc = Expr::Binary {
-                op,
-                left: Box::new(acc),
-                right: Box::new(right),
-                span: sp,
-            };
+            acc = binary(op, acc, right);
         }
         acc
     }
@@ -323,13 +312,7 @@ impl Parser<'_> {
                 break;
             };
             let right = self.parse_mul_expr();
-            let sp = expr_span(&acc).merge(expr_span(&right));
-            acc = Expr::Binary {
-                op,
-                left: Box::new(acc),
-                right: Box::new(right),
-                span: sp,
-            };
+            acc = binary(op, acc, right);
         }
         acc
     }
@@ -347,13 +330,7 @@ impl Parser<'_> {
                 break;
             };
             let right = self.parse_bit_expr();
-            let sp = expr_span(&acc).merge(expr_span(&right));
-            acc = Expr::Binary {
-                op,
-                left: Box::new(acc),
-                right: Box::new(right),
-                span: sp,
-            };
+            acc = binary(op, acc, right);
         }
         acc
     }
@@ -371,13 +348,7 @@ impl Parser<'_> {
                 break;
             };
             let right = self.parse_as_is_expr();
-            let sp = expr_span(&acc).merge(expr_span(&right));
-            acc = Expr::Binary {
-                op,
-                left: Box::new(acc),
-                right: Box::new(right),
-                span: sp,
-            };
+            acc = binary(op, acc, right);
         }
         acc
     }
@@ -410,47 +381,33 @@ impl Parser<'_> {
 
     pub(crate) fn parse_unary_expr(&mut self) -> Expr {
         let start = self.current().span;
-        if self.eat(&TokenKind::Bang) {
-            let inner = self.parse_unary_expr();
-            let sp = start.merge(expr_span(&inner));
-            return Expr::Unary {
+        // `!!e` lexes as one token and means `!(!e)`.
+        let (op, doubled) = if self.eat(&TokenKind::Bang) {
+            (UnOp::Not, false)
+        } else if self.eat(&TokenKind::Minus) {
+            (UnOp::Neg, false)
+        } else if self.eat(&TokenKind::BangBang) {
+            (UnOp::Not, true)
+        } else if self.eat(&TokenKind::Tilde) {
+            (UnOp::BitNot, false)
+        } else {
+            return self.parse_postfix_expr();
+        };
+        let inner = self.parse_unary_expr();
+        let span = start.merge(expr_span(&inner));
+        let mut expr = Expr::Unary {
+            op,
+            expr: Box::new(inner),
+            span,
+        };
+        if doubled {
+            expr = Expr::Unary {
                 op: UnOp::Not,
-                expr: Box::new(inner),
-                span: sp,
+                expr: Box::new(expr),
+                span,
             };
         }
-        if self.eat(&TokenKind::Minus) {
-            let inner = self.parse_unary_expr();
-            let sp = start.merge(expr_span(&inner));
-            return Expr::Unary {
-                op: UnOp::Neg,
-                expr: Box::new(inner),
-                span: sp,
-            };
-        }
-        if self.eat(&TokenKind::BangBang) {
-            let inner = self.parse_unary_expr();
-            let sp = start.merge(expr_span(&inner));
-            return Expr::Unary {
-                op: UnOp::Not,
-                expr: Box::new(Expr::Unary {
-                    op: UnOp::Not,
-                    expr: Box::new(inner),
-                    span: sp,
-                }),
-                span: sp,
-            };
-        }
-        if self.eat(&TokenKind::Tilde) {
-            let inner = self.parse_unary_expr();
-            let sp = start.merge(expr_span(&inner));
-            return Expr::Unary {
-                op: UnOp::BitNot,
-                expr: Box::new(inner),
-                span: sp,
-            };
-        }
-        self.parse_postfix_expr()
+        expr
     }
 
     #[allow(clippy::too_many_lines)]
@@ -516,18 +473,15 @@ impl Parser<'_> {
                     } else {
                         self.parse_member_ident()
                     };
-                    if self.eat(&TokenKind::At) {
-                        let _label = self.parse_ident_or_int("label expected after '@'");
-                    }
-                    if self.eat(&TokenKind::Hash) {
-                        let type_args = if self.looks_like_type_args() {
-                            self.parse_optional_type_args()
-                        } else {
-                            Vec::new()
-                        };
-                        if self.eat(&TokenKind::At) {
-                            let _label = self.parse_ident_or_int("label expected after '@'");
-                        }
+                    let _label = self.parse_optional_at_label();
+                    let is_prefix = self.eat(&TokenKind::Hash);
+                    let type_args = if self.looks_like_type_args() {
+                        self.parse_optional_type_args()
+                    } else {
+                        Vec::new()
+                    };
+                    let _label = self.parse_optional_at_label();
+                    if is_prefix {
                         self.expect(&TokenKind::LBracket, "'[' expected after '#'");
                         let k = self.parse_expr();
                         self.expect(&TokenKind::RBracket, "']' expected after prefix bound");
@@ -547,14 +501,6 @@ impl Parser<'_> {
                             span: sp,
                         };
                     } else {
-                        let type_args = if self.looks_like_type_args() {
-                            self.parse_optional_type_args()
-                        } else {
-                            Vec::new()
-                        };
-                        if self.eat(&TokenKind::At) {
-                            let _label = self.parse_ident_or_int("label expected after '@'");
-                        }
                         let sp = expr_span(&expr).merge(self.prev_span());
                         expr = Expr::Member {
                             receiver: Box::new(expr),
@@ -565,7 +511,7 @@ impl Parser<'_> {
                     }
                 }
             } else if self.eat(&TokenKind::Backtick) {
-                if self.eat(&TokenKind::LBrace) {
+                let (field, indices, end) = if self.eat(&TokenKind::LBrace) {
                     while !self.at(&TokenKind::RBrace) && !self.at_eof() {
                         let _ = self.parse_ident("field name expected");
                         if !self.eat(&TokenKind::Comma) {
@@ -573,39 +519,23 @@ impl Parser<'_> {
                         }
                     }
                     let end = self.expect(&TokenKind::RBrace, "'}' expected in frame expression");
-                    let sp = expr_span(&expr).merge(end);
-                    expr = Expr::MemLoc {
-                        receiver: Some(Box::new(expr)),
-                        field: None,
-                        indices: Vec::new(),
-                        span: sp,
-                    };
+                    (None, Vec::new(), end)
                 } else if self.eat(&TokenKind::LBracket) {
-                    let mut indices = Vec::new();
-                    while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-                        indices.push(self.parse_expr());
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
+                    let indices = self.parse_expr_list_until(&TokenKind::RBracket);
                     let end = self.expect(&TokenKind::RBracket, "']' expected in frame expression");
-                    let sp = expr_span(&expr).merge(end);
-                    expr = Expr::MemLoc {
-                        receiver: Some(Box::new(expr)),
-                        field: None,
-                        indices,
-                        span: sp,
-                    };
+                    (None, indices, end)
                 } else {
                     let id = self.parse_ident("field name expected after '`'");
-                    let sp = expr_span(&expr).merge(id.span);
-                    expr = Expr::MemLoc {
-                        receiver: Some(Box::new(expr)),
-                        field: Some(id),
-                        indices: Vec::new(),
-                        span: sp,
-                    };
-                }
+                    let end = id.span;
+                    (Some(id), Vec::new(), end)
+                };
+                let sp = expr_span(&expr).merge(end);
+                expr = Expr::MemLoc {
+                    receiver: Some(Box::new(expr)),
+                    field,
+                    indices,
+                    span: sp,
+                };
             } else if self.at(&TokenKind::LParen) {
                 let args = self.parse_call_arg_list();
                 let end = self.prev_span();
@@ -653,39 +583,32 @@ impl Parser<'_> {
         expr
     }
 
+    /// Parse the rest of `receiver[start..]` after the `..`.
+    fn parse_slice_end(&mut self, receiver: Expr, start: Option<Expr>) -> Expr {
+        let end_expr = if self.at(&TokenKind::RBracket) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()))
+        };
+        let end = self.expect(&TokenKind::RBracket, "']' expected after slice");
+        let sp = expr_span(&receiver).merge(end);
+        Expr::Slice {
+            receiver: Box::new(receiver),
+            start: start.map(Box::new),
+            end: end_expr,
+            span: sp,
+        }
+    }
+
     fn parse_bracket_postfix(&mut self, receiver: Expr) -> Expr {
         // Handles: `[..]`, `[..end]`, `[start..]`, `[start..end]`, `[i := v]`, `[i, j := v]`, `[i, j]`, `[a:b:c]`
         if self.eat(&TokenKind::DotDot) {
-            let end_expr = if self.at(&TokenKind::RBracket) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr()))
-            };
-            let end = self.expect(&TokenKind::RBracket, "']' expected after slice");
-            let sp = expr_span(&receiver).merge(end);
-            return Expr::Slice {
-                receiver: Box::new(receiver),
-                start: None,
-                end: end_expr,
-                span: sp,
-            };
+            return self.parse_slice_end(receiver, None);
         }
 
         let first = self.parse_expr();
         if self.eat(&TokenKind::DotDot) {
-            let end_expr = if self.at(&TokenKind::RBracket) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr()))
-            };
-            let end = self.expect(&TokenKind::RBracket, "']' expected after slice");
-            let sp = expr_span(&receiver).merge(end);
-            return Expr::Slice {
-                receiver: Box::new(receiver),
-                start: Some(Box::new(first)),
-                end: end_expr,
-                span: sp,
-            };
+            return self.parse_slice_end(receiver, Some(first));
         }
 
         if self.eat(&TokenKind::Colon) {
@@ -830,13 +753,7 @@ impl Parser<'_> {
             }
             TokenKind::LBracket => {
                 self.advance();
-                let mut elems = Vec::new();
-                while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-                    elems.push(self.parse_expr());
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
+                let elems = self.parse_expr_list_until(&TokenKind::RBracket);
                 let end = self.expect(&TokenKind::RBracket, "']' expected after sequence literal");
                 Expr::SeqDisplay(elems, start.merge(end))
             }
@@ -855,44 +772,12 @@ impl Parser<'_> {
                 }
             }
             TokenKind::KwDecreases if matches!(self.peek_kind(1), TokenKind::KwTo) => {
-                self.advance();
-                self.advance();
-                let rhs = if matches!(
-                    self.peek_kind(0),
-                    TokenKind::RParen | TokenKind::Semi | TokenKind::Comma | TokenKind::Eof
-                ) {
-                    Expr::Tuple(Vec::new(), start)
-                } else {
-                    self.parse_expr()
-                };
-                let sp = start.merge(expr_span(&rhs));
-                Expr::Binary {
-                    op: BinOp::DecreasesTo,
-                    left: Box::new(Expr::Tuple(Vec::new(), start)),
-                    right: Box::new(rhs),
-                    span: sp,
-                }
+                self.parse_prefix_decreases_to(BinOp::DecreasesTo, start)
             }
             TokenKind::Ident(ref s)
                 if s == "nonincreases" && matches!(self.peek_kind(1), TokenKind::KwTo) =>
             {
-                self.advance();
-                self.advance();
-                let rhs = if matches!(
-                    self.peek_kind(0),
-                    TokenKind::RParen | TokenKind::Semi | TokenKind::Comma | TokenKind::Eof
-                ) {
-                    Expr::Tuple(Vec::new(), start)
-                } else {
-                    self.parse_expr()
-                };
-                let sp = start.merge(expr_span(&rhs));
-                Expr::Binary {
-                    op: BinOp::NonincreasesTo,
-                    left: Box::new(Expr::Tuple(Vec::new(), start)),
-                    right: Box::new(rhs),
-                    span: sp,
-                }
+                self.parse_prefix_decreases_to(BinOp::NonincreasesTo, start)
             }
             TokenKind::LBrace => self.parse_set_display(false),
             TokenKind::KwSet => self.parse_set_or_comprehension(false),
@@ -934,14 +819,7 @@ impl Parser<'_> {
             }
             TokenKind::KwVar => self.parse_let_expr(false, start),
             TokenKind::KwForall if self.allow_stmt_expr_semi && self.looks_like_forall_stmt() => {
-                let stmt = self.parse_stmt();
-                let expr = self.parse_expr();
-                let sp = start.merge(expr_span(&expr));
-                Expr::StmtExpr {
-                    stmt: Box::new(stmt),
-                    expr: Box::new(expr),
-                    span: sp,
-                }
+                self.parse_stmt_expr(start)
             }
             TokenKind::KwForall => self.parse_quantifier_expr(QuantKind::Forall),
             TokenKind::KwExists => self.parse_quantifier_expr(QuantKind::Exists),
@@ -979,25 +857,9 @@ impl Parser<'_> {
             | TokenKind::KwReveal
             | TokenKind::KwCalc
             | TokenKind::KwLabel
-            | TokenKind::ColonMinus => {
-                let stmt = self.parse_stmt();
-                let expr = self.parse_expr();
-                let sp = start.merge(expr_span(&expr));
-                Expr::StmtExpr {
-                    stmt: Box::new(stmt),
-                    expr: Box::new(expr),
-                    span: sp,
-                }
-            }
+            | TokenKind::ColonMinus => self.parse_stmt_expr(start),
             TokenKind::Ident(ref s) if s == "hide" && self.allow_stmt_expr_semi => {
-                let stmt = self.parse_stmt();
-                let expr = self.parse_expr();
-                let sp = start.merge(expr_span(&expr));
-                Expr::StmtExpr {
-                    stmt: Box::new(stmt),
-                    expr: Box::new(expr),
-                    span: sp,
-                }
+                self.parse_stmt_expr(start)
             }
             TokenKind::Ident(ref s) if s == "_" => {
                 self.advance();
@@ -1023,9 +885,7 @@ impl Parser<'_> {
                     return lambda;
                 }
                 let ident = self.parse_ident("identifier expected");
-                if self.eat(&TokenKind::At) {
-                    let _label = self.parse_ident_or_int("label expected after '@'");
-                }
+                let _label = self.parse_optional_at_label();
                 if self.eat(&TokenKind::Hash) {
                     let type_args = if self.looks_like_type_args() {
                         self.parse_optional_type_args()
@@ -1046,9 +906,7 @@ impl Parser<'_> {
                     }
                 } else if self.looks_like_type_args() {
                     let type_args = self.parse_optional_type_args();
-                    if self.eat(&TokenKind::At) {
-                        let _label = self.parse_ident_or_int("label expected after '@'");
-                    }
+                    let _label = self.parse_optional_at_label();
                     let sp = start.merge(self.prev_span());
                     Expr::TypeAppliedIdent {
                         ident,
@@ -1065,6 +923,30 @@ impl Parser<'_> {
                 Expr::Wildcard(start)
             }
         }
+    }
+
+    /// A statement in expression position, followed by the expression it guards.
+    fn parse_stmt_expr(&mut self, start: Span) -> Expr {
+        let stmt = self.parse_stmt();
+        let expr = self.parse_expr();
+        let span = start.merge(expr_span(&expr));
+        Expr::StmtExpr {
+            stmt: Box::new(stmt),
+            expr: Box::new(expr),
+            span,
+        }
+    }
+
+    /// `decreases to rhs` / `nonincreases to rhs` with an empty left side.
+    fn parse_prefix_decreases_to(&mut self, op: BinOp, start: Span) -> Expr {
+        self.advance();
+        self.advance();
+        let rhs = if self.at_empty_decreases_rhs() {
+            Expr::Tuple(Vec::new(), start)
+        } else {
+            self.parse_expr()
+        };
+        binary(op, Expr::Tuple(Vec::new(), start), rhs)
     }
 
     fn parse_member_ident(&mut self) -> Ident {
@@ -1106,37 +988,35 @@ impl Parser<'_> {
         self.advance(); // (
         let mut looks_lambda = true;
         let mut params = Vec::new();
-        if !self.at(&TokenKind::RParen) {
-            while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                if !is_ident_like(self.peek_kind(0)) && !self.at(&TokenKind::LBraceColon) {
-                    looks_lambda = false;
-                    break;
-                }
-                let b_start = self.current().span;
-                let attrs = self.parse_attributes();
-                if !is_ident_like(self.peek_kind(0)) {
-                    looks_lambda = false;
-                    break;
-                }
-                let name = self.parse_ident("parameter name expected");
-                let ty = if self.eat(&TokenKind::Colon) {
-                    Some(self.parse_type())
-                } else {
-                    None
-                };
-                self.check_declared_ident(&name, true);
-                params.push(crate::model::ast::BoundVar {
-                    attrs,
-                    name,
-                    ty,
-                    domain: None,
-                    range: None,
-                    destruct_path: None,
-                    span: b_start,
-                });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
+        while !self.at(&TokenKind::RParen) && !self.at_eof() {
+            if !is_ident_like(self.peek_kind(0)) && !self.at(&TokenKind::LBraceColon) {
+                looks_lambda = false;
+                break;
+            }
+            let b_start = self.current().span;
+            let attrs = self.parse_attributes();
+            if !is_ident_like(self.peek_kind(0)) {
+                looks_lambda = false;
+                break;
+            }
+            let name = self.parse_ident("parameter name expected");
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type())
+            } else {
+                None
+            };
+            self.check_declared_ident(&name, true);
+            params.push(crate::model::ast::BoundVar {
+                attrs,
+                name,
+                ty,
+                domain: None,
+                range: None,
+                destruct_path: None,
+                span: b_start,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
             }
         }
         if looks_lambda && self.eat(&TokenKind::RParen) {
@@ -1163,19 +1043,14 @@ impl Parser<'_> {
         let prev_unparen = self.allow_unparen_lambda;
         self.allow_stmt_expr_semi = true;
         self.allow_unparen_lambda = true;
-        let (first, first_ghost, first_bind) = self.parse_paren_elem();
-        let mut ghosts: Vec<Span> = first_ghost.into_iter().collect();
-        let mut binds: Vec<Span> = first_bind.into_iter().collect();
+        // First `ghost` and first `name :=` among the elements, for diagnostics.
+        let (first, mut ghost, mut bind) = self.parse_paren_elem();
         let res = if self.eat(&TokenKind::Comma) {
             let mut elems = vec![first];
             while !self.at(&TokenKind::RParen) && !self.at_eof() {
                 let (e, g, b) = self.parse_paren_elem();
-                if let Some(sp) = g {
-                    ghosts.push(sp);
-                }
-                if let Some(sp) = b {
-                    binds.push(sp);
-                }
+                ghost = ghost.or(g);
+                bind = bind.or(b);
                 elems.push(e);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -1199,17 +1074,7 @@ impl Parser<'_> {
                 else {
                     unreachable!();
                 };
-                if let Some(bsp) = binds.first().copied() {
-                    self.error(
-                        bsp,
-                        "bindings are not allowed in `decreases to` expressions.",
-                    );
-                } else if let Some(gsp) = ghosts.first().copied() {
-                    self.error(
-                        gsp,
-                        "'ghost' components are not allowed in `decreases to` expressions.",
-                    );
-                }
+                self.report_decreases_to_components(bind, ghost);
                 let lhs = if elems.is_empty() {
                     *left
                 } else {
@@ -1238,20 +1103,11 @@ impl Parser<'_> {
                 Expr::NamedArg { value, .. } => value.as_ref(),
                 other => other,
             };
-            if contains_decreases_to(inner_to_check) {
-                if let Some(bsp) = binds.first().copied() {
-                    self.error(
-                        bsp,
-                        "bindings are not allowed in `decreases to` expressions.",
-                    );
-                } else if let Some(gsp) = ghosts.first().copied() {
-                    self.error(
-                        gsp,
-                        "'ghost' components are not allowed in `decreases to` expressions.",
-                    );
-                }
+            let has_decreases_to = contains_decreases_to(inner_to_check);
+            if has_decreases_to {
+                self.report_decreases_to_components(bind, ghost);
             }
-            if !ghosts.is_empty() && !contains_decreases_to(inner_to_check) {
+            if ghost.is_some() && !has_decreases_to {
                 Expr::Tuple(vec![first], start.merge(end))
             } else {
                 Expr::Paren(Box::new(first), start.merge(end))
@@ -1262,11 +1118,21 @@ impl Parser<'_> {
         res
     }
 
+    fn report_decreases_to_components(&mut self, bind: Option<Span>, ghost: Option<Span>) {
+        if let Some(sp) = bind {
+            self.error(sp, "bindings are not allowed in `decreases to` expressions.");
+        } else if let Some(sp) = ghost {
+            self.error(
+                sp,
+                "'ghost' components are not allowed in `decreases to` expressions.",
+            );
+        }
+    }
+
     fn looks_like_forall_stmt(&self) -> bool {
         let mut i = self.pos + 1;
         let mut depth = 0_usize;
         let mut brace_depth = 0_usize;
-        let mut saw_brace_at_zero = false;
         while let Some(tok) = self.tokens.get(i) {
             if brace_depth > 0 {
                 match tok.kind {
@@ -1291,7 +1157,6 @@ impl Parser<'_> {
                 TokenKind::LParen | TokenKind::LBracket => depth += 1,
                 TokenKind::LBrace => {
                     if depth == 0 {
-                        saw_brace_at_zero = true;
                         brace_depth = 1;
                     } else {
                         depth += 1;
@@ -1299,13 +1164,13 @@ impl Parser<'_> {
                 }
                 TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
                     if depth == 0 {
-                        return saw_brace_at_zero;
+                        return false;
                     }
                     depth -= 1;
                 }
                 TokenKind::ColonColon if depth == 0 => return false,
                 TokenKind::KwEnsures | TokenKind::Semi if depth == 0 => return true,
-                TokenKind::Eof => return saw_brace_at_zero,
+                TokenKind::Eof => return false,
                 _ => {}
             }
             i += 1;
@@ -1323,64 +1188,31 @@ impl Parser<'_> {
         } else {
             None
         };
-        if (is_ident_like(self.peek_kind(0)) || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
+        let (inner, bind_sp) = if is_ident_or_int(self.peek_kind(0))
             && matches!(self.peek_kind(1), TokenKind::ColonEq)
         {
             let start = self.current().span;
-            let tok = self.advance();
-            let name = match tok.kind {
-                TokenKind::IntLit(s) => Ident {
-                    name: s,
-                    span: tok.span,
-                },
-                other => Ident {
-                    name: ident_name(&other).unwrap_or_default(),
-                    span: tok.span,
-                },
-            };
-            self.advance(); // :=
-            let val = self.parse_expr();
-            let sp = start.merge(expr_span(&val));
-            let named = Expr::NamedArg {
-                name,
-                value: Box::new(val),
-                span: sp,
-            };
-            let out = if let Some(gsp) = ghost_sp {
-                Expr::Ghost(Box::new(named), gsp.merge(sp))
-            } else {
-                named
-            };
-            return (out, ghost_sp, Some(start));
-        }
-        let inner = self.parse_expr();
+            (self.parse_named_arg(), Some(start))
+        } else {
+            (self.parse_expr(), None)
+        };
         let out = if let Some(gsp) = ghost_sp {
             let sp = gsp.merge(expr_span(&inner));
             Expr::Ghost(Box::new(inner), sp)
         } else {
             inner
         };
-        (out, ghost_sp, None)
+        (out, ghost_sp, bind_sp)
     }
 
     fn parse_call_arg_list(&mut self) -> Vec<Expr> {
         self.expect(&TokenKind::LParen, "'(' expected for arguments");
         let mut args = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at_eof() {
-            if (is_ident_like(self.peek_kind(0))
-                || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
+            if is_ident_or_int(self.peek_kind(0))
                 && matches!(self.peek_kind(1), TokenKind::ColonEq)
             {
-                let n_start = self.current().span;
-                let name = self.parse_ident_or_int("argument name expected");
-                self.advance(); // :=
-                let value = self.parse_expr();
-                let sp = n_start.merge(expr_span(&value));
-                args.push(Expr::NamedArg {
-                    name,
-                    value: Box::new(value),
-                    span: sp,
-                });
+                args.push(self.parse_named_arg());
             } else {
                 args.push(self.parse_expr());
             }
@@ -1427,32 +1259,25 @@ impl Parser<'_> {
         } else {
             None
         };
-        let mut dims = Vec::new();
         let mut init = None;
         let has_brackets = self.eat(&TokenKind::LBracket);
-        if has_brackets {
-            while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-                dims.push(self.parse_expr());
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
+        let dims = if has_brackets {
+            let dims = self.parse_expr_list_until(&TokenKind::RBracket);
             self.expect(&TokenKind::RBracket, "']' expected in array allocation");
-        }
+            dims
+        } else {
+            Vec::new()
+        };
         if self.eat(&TokenKind::LParen) {
             if !self.at(&TokenKind::RParen) {
                 let (first, _, _) = self.parse_paren_elem();
                 if self.eat(&TokenKind::Comma) {
-                    let mut elems = vec![first];
-                    elems.push(self.parse_paren_elem().0);
+                    let mut elems = vec![first, self.parse_paren_elem().0];
                     while self.eat(&TokenKind::Comma) {
                         elems.push(self.parse_paren_elem().0);
                     }
                     init = Some(Expr::Tuple(elems, n_start));
-                } else if !has_brackets
-                    && dims.is_empty()
-                    && matches!(first, Expr::SeqDisplay(_, _))
-                {
+                } else if !has_brackets && matches!(first, Expr::SeqDisplay(_, _)) {
                     init = Some(Expr::Paren(Box::new(first), n_start));
                 } else {
                     init = Some(first);
@@ -1460,13 +1285,7 @@ impl Parser<'_> {
             }
             self.expect(&TokenKind::RParen, "')' expected in new expression");
         } else if self.eat(&TokenKind::LBracket) {
-            let mut elems = Vec::new();
-            while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-                elems.push(self.parse_expr());
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
+            let elems = self.parse_expr_list_until(&TokenKind::RBracket);
             self.expect(&TokenKind::RBracket, "']' expected in array elements");
             init = Some(Expr::SeqDisplay(elems, n_start));
         }
@@ -1483,13 +1302,7 @@ impl Parser<'_> {
 
     fn parse_set_display(&mut self, is_iset: bool) -> Expr {
         let start = self.advance().span; // {
-        let mut elems = Vec::new();
-        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            elems.push(self.parse_expr());
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
+        let elems = self.parse_expr_list_until(&TokenKind::RBrace);
         let end = self.expect(&TokenKind::RBrace, "'}' expected in set display");
         Expr::SetDisplay {
             is_iset,
@@ -1541,13 +1354,7 @@ impl Parser<'_> {
     fn parse_multiset_expr(&mut self) -> Expr {
         let start = self.advance().span; // multiset
         if self.eat(&TokenKind::LBrace) {
-            let mut elems = Vec::new();
-            while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                elems.push(self.parse_expr());
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
+            let elems = self.parse_expr_list_until(&TokenKind::RBrace);
             let end = self.expect(&TokenKind::RBrace, "'}' expected in multiset display");
             Expr::MultisetDisplay {
                 elems,
@@ -1600,12 +1407,12 @@ impl Parser<'_> {
         };
         self.expect(&TokenKind::ColonColon, "'::' expected in map comprehension");
         let first = self.parse_expr();
-        let (term, map_val) = if self.eat(&TokenKind::ColonEq) {
-            (Some(Box::new(first)), Some(Box::new(self.parse_expr())))
+        let (term, value) = if self.eat(&TokenKind::ColonEq) {
+            (Some(Box::new(first)), self.parse_expr())
         } else {
-            (None, Some(Box::new(first)))
+            (None, first)
         };
-        let end = map_val.as_ref().map_or(start, |e| expr_span(e));
+        let end = expr_span(&value);
         Expr::SetComprehension {
             kind: if is_imap {
                 CompKind::Imap
@@ -1616,7 +1423,7 @@ impl Parser<'_> {
             binders,
             range,
             term,
-            map_val,
+            map_val: Some(Box::new(value)),
             span: start.merge(end),
         }
     }
@@ -1624,10 +1431,7 @@ impl Parser<'_> {
     fn parse_match_expr(&mut self) -> Expr {
         let start = self.advance().span; // match
         let _attrs = self.parse_attributes();
-        let prev_semi = self.allow_stmt_expr_semi;
-        self.allow_stmt_expr_semi = false;
-        let scrutinee = self.parse_expr();
-        self.allow_stmt_expr_semi = prev_semi;
+        let scrutinee = self.parse_expr_with_stmt_semi(false);
         let braced = self.eat(&TokenKind::LBrace);
         let mut cases = Vec::new();
         while self.at(&TokenKind::KwCase) {
@@ -1635,10 +1439,7 @@ impl Parser<'_> {
             let attrs = self.parse_attributes();
             let pattern = self.parse_pattern();
             self.expect(&TokenKind::FatArrow, "'=>' expected after case pattern");
-            let prev_case_semi = self.allow_stmt_expr_semi;
-            self.allow_stmt_expr_semi = prev_case_semi || braced;
-            let body = self.parse_expr();
-            self.allow_stmt_expr_semi = prev_case_semi;
+            let body = self.parse_expr_with_stmt_semi(self.allow_stmt_expr_semi || braced);
             let sp = c_start.merge(expr_span(&body));
             cases.push(MatchCaseExpr {
                 attrs,
@@ -1740,10 +1541,7 @@ impl Parser<'_> {
         let start = self.advance().span;
         let at_label = self.parse_optional_at_label();
         self.expect(&TokenKind::LParen, "'(' expected");
-        let prev_semi = self.allow_stmt_expr_semi;
-        self.allow_stmt_expr_semi = true;
-        let inner = self.parse_expr();
-        self.allow_stmt_expr_semi = prev_semi;
+        let inner = self.parse_expr_with_stmt_semi(true);
         let end = self.expect(&TokenKind::RParen, "')' expected");
         let sp = start.merge(end);
         match kind {
@@ -1758,6 +1556,17 @@ impl Parser<'_> {
                 span: sp,
             },
         }
+    }
+}
+
+/// A binary node spanning both operands.
+fn binary(op: BinOp, left: Expr, right: Expr) -> Expr {
+    let span = expr_span(&left).merge(expr_span(&right));
+    Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+        span,
     }
 }
 

@@ -8,7 +8,7 @@ pub mod z3;
 pub use cache::resolve_cache_root;
 pub use pool::{
     AstBatchOutcome, AstVcDetailedOutcome, BatchSolveResult, SolveReport, active_z3_version,
-    can_use_ast_path, lookup_structural_vc_cache, solve_vc_batches, solve_vc_batches_ast,
+    can_use_ast_path, lookup_structural_vc_cache, solve_vc_batches_ast,
     solve_vc_batches_with_preamble, solve_vcs_detailed, solve_vcs_detailed_ast,
     store_structural_vc_unsat,
 };

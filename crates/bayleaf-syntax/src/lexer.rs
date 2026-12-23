@@ -10,6 +10,60 @@ pub fn lex(file: FileId, text: &str, unicode_char: bool) -> (Vec<Token>, Vec<Dia
     (lexer.tokens, lexer.diagnostics)
 }
 
+/// Operators and punctuation; longer spellings precede their prefixes (longest match wins).
+const OPERATORS: &[(&str, TokenKind)] = &[
+    ("<==>", TokenKind::Equiv),
+    ("==>", TokenKind::Implies),
+    ("<==", TokenKind::Explies),
+    ("-->", TokenKind::PartialArrow),
+    ("...", TokenKind::Ellipsis),
+    ("!in", TokenKind::BangIn),
+    ("&&", TokenKind::AndAnd),
+    ("||", TokenKind::OrOr),
+    ("==", TokenKind::EqEq),
+    ("!=", TokenKind::Neq),
+    ("<=", TokenKind::Le),
+    (">=", TokenKind::Ge),
+    (":=", TokenKind::ColonEq),
+    (":|", TokenKind::ColonBar),
+    (":-", TokenKind::ColonMinus),
+    ("::", TokenKind::ColonColon),
+    ("..", TokenKind::DotDot),
+    ("->", TokenKind::Arrow),
+    ("~>", TokenKind::TotalArrow),
+    ("=>", TokenKind::FatArrow),
+    ("!!", TokenKind::BangBang),
+    ("<<", TokenKind::ShiftLeft),
+    (">>", TokenKind::ShiftRight),
+    ("{:", TokenKind::LBraceColon),
+    ("(", TokenKind::LParen),
+    (")", TokenKind::RParen),
+    ("{", TokenKind::LBrace),
+    ("}", TokenKind::RBrace),
+    ("[", TokenKind::LBracket),
+    ("]", TokenKind::RBracket),
+    (",", TokenKind::Comma),
+    (":", TokenKind::Colon),
+    (";", TokenKind::Semi),
+    (".", TokenKind::Dot),
+    ("=", TokenKind::Eq),
+    ("<", TokenKind::Lt),
+    (">", TokenKind::Gt),
+    ("!", TokenKind::Bang),
+    ("+", TokenKind::Plus),
+    ("-", TokenKind::Minus),
+    ("*", TokenKind::Star),
+    ("/", TokenKind::Slash),
+    ("%", TokenKind::Percent),
+    ("&", TokenKind::Amp),
+    ("|", TokenKind::Pipe),
+    ("^", TokenKind::Caret),
+    ("~", TokenKind::Tilde),
+    ("@", TokenKind::At),
+    ("#", TokenKind::Hash),
+    ("`", TokenKind::Backtick),
+];
+
 struct Lexer<'a> {
     file: FileId,
     text: &'a str,
@@ -59,7 +113,22 @@ impl<'a> Lexer<'a> {
         });
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn current_char(&self) -> Option<char> {
+        self.text.get(self.pos..).and_then(|s| s.chars().next())
+    }
+
+    fn eat_while(&mut self, pred: impl Fn(u8) -> bool) {
+        while self.peek(0).is_some_and(&pred) {
+            self.pos += 1;
+        }
+    }
+
+    /// Report an error spanning from `start` to the current position.
+    fn error(&mut self, start: usize, message: impl Into<String>) {
+        let span = self.span(start, self.pos);
+        self.diagnostics.push(Diagnostic::error(span, message));
+    }
+
     fn run(&mut self) {
         while let Some(b) = self.peek(0) {
             if b.is_ascii_whitespace() {
@@ -70,12 +139,7 @@ impl<'a> Lexer<'a> {
             // Line comment `//`
             if b == b'/' && self.peek(1) == Some(b'/') {
                 self.pos += 2;
-                while let Some(c) = self.peek(0) {
-                    if c == b'\n' {
-                        break;
-                    }
-                    self.pos += 1;
-                }
+                self.eat_while(|c| c != b'\n');
                 continue;
             }
 
@@ -96,10 +160,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 if depth > 0 {
-                    self.diagnostics.push(Diagnostic::error(
-                        self.span(start, self.pos),
-                        "unclosed block comment",
-                    ));
+                    self.error(start, "unclosed block comment");
                 }
                 continue;
             }
@@ -134,125 +195,17 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Multi-char operators (longest match first)
             let start = self.pos;
-            if self.starts_with("<==>") {
-                self.pos += 4;
-                self.push(TokenKind::Equiv, start, self.pos);
-            } else if self.starts_with("==>") {
-                self.pos += 3;
-                self.push(TokenKind::Implies, start, self.pos);
-            } else if self.starts_with("<==") {
-                self.pos += 3;
-                self.push(TokenKind::Explies, start, self.pos);
-            } else if self.starts_with("-->") {
-                self.pos += 3;
-                self.push(TokenKind::PartialArrow, start, self.pos);
-            } else if self.starts_with("...") {
-                self.pos += 3;
-                self.push(TokenKind::Ellipsis, start, self.pos);
-            } else if self.starts_with("!in") && !self.peek(3).is_some_and(is_ident_continue) {
-                self.pos += 3;
-                self.push(TokenKind::BangIn, start, self.pos);
-            } else if self.starts_with("&&") {
-                self.pos += 2;
-                self.push(TokenKind::AndAnd, start, self.pos);
-            } else if self.starts_with("||") {
-                self.pos += 2;
-                self.push(TokenKind::OrOr, start, self.pos);
-            } else if self.starts_with("==") {
-                self.pos += 2;
-                self.push(TokenKind::EqEq, start, self.pos);
-            } else if self.starts_with("!=") {
-                self.pos += 2;
-                self.push(TokenKind::Neq, start, self.pos);
-            } else if self.starts_with("<=") {
-                self.pos += 2;
-                self.push(TokenKind::Le, start, self.pos);
-            } else if self.starts_with(">=") {
-                self.pos += 2;
-                self.push(TokenKind::Ge, start, self.pos);
-            } else if self.starts_with(":=") {
-                self.pos += 2;
-                self.push(TokenKind::ColonEq, start, self.pos);
-            } else if self.starts_with(":|") {
-                self.pos += 2;
-                self.push(TokenKind::ColonBar, start, self.pos);
-            } else if self.starts_with(":-") {
-                self.pos += 2;
-                self.push(TokenKind::ColonMinus, start, self.pos);
-            } else if self.starts_with("::") {
-                self.pos += 2;
-                self.push(TokenKind::ColonColon, start, self.pos);
-            } else if self.starts_with("..") {
-                self.pos += 2;
-                self.push(TokenKind::DotDot, start, self.pos);
-            } else if self.starts_with("->") {
-                self.pos += 2;
-                self.push(TokenKind::Arrow, start, self.pos);
-            } else if self.starts_with("~>") {
-                self.pos += 2;
-                self.push(TokenKind::TotalArrow, start, self.pos);
-            } else if self.starts_with("=>") {
-                self.pos += 2;
-                self.push(TokenKind::FatArrow, start, self.pos);
-            } else if self.starts_with("!!") {
-                self.pos += 2;
-                self.push(TokenKind::BangBang, start, self.pos);
-            } else if self.starts_with("<<") {
-                self.pos += 2;
-                self.push(TokenKind::ShiftLeft, start, self.pos);
-            } else if self.starts_with(">>") {
-                self.pos += 2;
-                self.push(TokenKind::ShiftRight, start, self.pos);
-            } else if self.starts_with("{:") {
-                self.pos += 2;
-                self.push(TokenKind::LBraceColon, start, self.pos);
+            let operator = OPERATORS.iter().find(|(op, _)| {
+                self.starts_with(op)
+                    && !(*op == "!in" && self.peek(3).is_some_and(is_ident_continue))
+            });
+            if let Some((op, kind)) = operator {
+                self.pos += op.len();
+                self.push(kind.clone(), start, self.pos);
             } else {
-                let kind = match b {
-                    b'(' => Some(TokenKind::LParen),
-                    b')' => Some(TokenKind::RParen),
-                    b'{' => Some(TokenKind::LBrace),
-                    b'}' => Some(TokenKind::RBrace),
-                    b'[' => Some(TokenKind::LBracket),
-                    b']' => Some(TokenKind::RBracket),
-                    b',' => Some(TokenKind::Comma),
-                    b':' => Some(TokenKind::Colon),
-                    b';' => Some(TokenKind::Semi),
-                    b'.' => Some(TokenKind::Dot),
-                    b'=' => Some(TokenKind::Eq),
-                    b'<' => Some(TokenKind::Lt),
-                    b'>' => Some(TokenKind::Gt),
-                    b'!' => Some(TokenKind::Bang),
-                    b'+' => Some(TokenKind::Plus),
-                    b'-' => Some(TokenKind::Minus),
-                    b'*' => Some(TokenKind::Star),
-                    b'/' => Some(TokenKind::Slash),
-                    b'%' => Some(TokenKind::Percent),
-                    b'&' => Some(TokenKind::Amp),
-                    b'|' => Some(TokenKind::Pipe),
-                    b'^' => Some(TokenKind::Caret),
-                    b'~' => Some(TokenKind::Tilde),
-                    b'@' => Some(TokenKind::At),
-                    b'#' => Some(TokenKind::Hash),
-                    b'`' => Some(TokenKind::Backtick),
-                    _ => None,
-                };
-                if let Some(k) = kind {
-                    self.pos += 1;
-                    self.push(k, start, self.pos);
-                } else {
-                    let ch_len = self
-                        .text
-                        .get(self.pos..)
-                        .and_then(|s| s.chars().next())
-                        .map_or(1, char::len_utf8);
-                    self.pos += ch_len;
-                    self.diagnostics.push(Diagnostic::error(
-                        self.span(start, self.pos),
-                        "unexpected character in input",
-                    ));
-                }
+                self.pos += self.current_char().map_or(1, char::len_utf8);
+                self.error(start, "unexpected character in input");
             }
         }
 
@@ -262,52 +215,36 @@ impl<'a> Lexer<'a> {
     fn lex_ident_or_keyword(&mut self) {
         let start = self.pos;
         self.pos += 1;
-        while let Some(b) = self.peek(0) {
-            if is_ident_continue(b) {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+        self.eat_while(is_ident_continue);
         let slice = self.text.get(start..self.pos).unwrap_or("");
         let kind = TokenKind::keyword_from_str(slice)
             .unwrap_or_else(|| TokenKind::Ident(slice.to_owned()));
         self.push(kind, start, self.pos);
     }
 
+    fn eat_digits(&mut self) {
+        self.eat_while(|b| b.is_ascii_digit() || b == b'_');
+    }
+
     fn lex_number(&mut self) {
         let start = self.pos;
         if self.peek(0) == Some(b'0') && matches!(self.peek(1), Some(b'x' | b'X')) {
             self.pos += 2;
-            let mut has_hex = false;
-            while let Some(b) = self.peek(0) {
-                if b.is_ascii_hexdigit() {
-                    has_hex = true;
-                    self.pos += 1;
-                } else if b == b'_' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            let digits_start = self.pos;
+            self.eat_while(|b| b.is_ascii_hexdigit() || b == b'_');
+            let has_hex = self
+                .bytes
+                .get(digits_start..self.pos)
+                .is_some_and(|digits| digits.iter().any(u8::is_ascii_hexdigit));
             if !has_hex {
-                self.diagnostics.push(Diagnostic::error(
-                    self.span(start, self.pos),
-                    "hexadecimal literal requires at least one digit",
-                ));
+                self.error(start, "hexadecimal literal requires at least one digit");
             }
             let slice = self.text.get(start..self.pos).unwrap_or("");
             self.push(TokenKind::IntLit(slice.to_owned()), start, self.pos);
             return;
         }
 
-        while let Some(b) = self.peek(0) {
-            if b.is_ascii_digit() || b == b'_' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+        self.eat_digits();
 
         let mut is_real = false;
         // Careful not to consume `..` range/slice operator or `0.Ident` member access!
@@ -315,13 +252,7 @@ impl<'a> Lexer<'a> {
             if self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
                 is_real = true;
                 self.pos += 1;
-                while let Some(b) = self.peek(0) {
-                    if b.is_ascii_digit() || b == b'_' {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
+                self.eat_digits();
             } else if self
                 .peek(1)
                 .is_none_or(|c| c != b'.' && !is_ident_start(c) && c != b':')
@@ -341,13 +272,7 @@ impl<'a> Lexer<'a> {
             if self.peek(exp_offset).is_some_and(|c| c.is_ascii_digit()) {
                 is_real = true;
                 self.pos += exp_offset;
-                while let Some(b) = self.peek(0) {
-                    if b.is_ascii_digit() || b == b'_' {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
+                self.eat_digits();
             }
         }
 
@@ -374,7 +299,7 @@ impl<'a> Lexer<'a> {
                     closed = true;
                     break;
                 }
-            } else if let Some(ch) = self.text.get(self.pos..).and_then(|s| s.chars().next()) {
+            } else if let Some(ch) = self.current_char() {
                 out.push(ch);
                 self.pos += ch.len_utf8();
             } else {
@@ -382,10 +307,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if !closed {
-            self.diagnostics.push(Diagnostic::error(
-                self.span(start, self.pos),
-                "unterminated verbatim string literal",
-            ));
+            self.error(start, "unterminated verbatim string literal");
         }
         self.push(TokenKind::VerbatimStringLit(out), start, self.pos);
     }
@@ -408,24 +330,16 @@ impl<'a> Lexer<'a> {
                     self.lex_escape(&mut out, &mut utf16_units);
                 }
                 _ => {
-                    if let Some(ch) = self.text.get(self.pos..).and_then(|s| s.chars().next()) {
-                        if let Some(units) = &mut utf16_units {
-                            let mut buf = [0_u16; 2];
-                            units.extend(ch.encode_utf16(&mut buf).iter().copied());
-                        }
-                        out.push(ch);
-                        self.pos += ch.len_utf8();
-                    } else {
+                    let Some(ch) = self.current_char() else {
                         break;
-                    }
+                    };
+                    push_char(ch, &mut out, &mut utf16_units);
+                    self.pos += ch.len_utf8();
                 }
             }
         }
         if !closed {
-            self.diagnostics.push(Diagnostic::error(
-                self.span(start, self.pos),
-                "unterminated string literal",
-            ));
+            self.error(start, "unterminated string literal");
         }
         self.push(TokenKind::StringLit(out, utf16_units), start, self.pos);
     }
@@ -436,12 +350,8 @@ impl<'a> Lexer<'a> {
         if self.peek(0).is_some_and(is_ident_start) && self.peek(1) != Some(b'\'') {
             // Tick-prefixed type parameter identifier (e.g. `'a`), if no closing `'` immediately follows.
             let mut look = self.pos + 1;
-            while let Some(b) = self.bytes.get(look).copied() {
-                if is_ident_continue(b) {
-                    look += 1;
-                } else {
-                    break;
-                }
+            while self.bytes.get(look).copied().is_some_and(is_ident_continue) {
+                look += 1;
             }
             if self.bytes.get(look).copied() != Some(b'\'') {
                 self.pos = look;
@@ -459,7 +369,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 closed = true;
             }
-        } else if let Some(ch) = self.text.get(self.pos..).and_then(|s| s.chars().next())
+        } else if let Some(ch) = self.current_char()
             && ch != '\''
             && ch != '\n'
             && ch != '\r'
@@ -483,10 +393,7 @@ impl<'a> Lexer<'a> {
                 }
                 self.pos += 1;
             }
-            self.diagnostics.push(Diagnostic::error(
-                self.span(start, self.pos),
-                "malformed character literal",
-            ));
+            self.error(start, "malformed character literal");
         }
         let raw_unit = utf16_units.and_then(|u| u.first().copied());
         self.push(TokenKind::CharLit(out, raw_unit), start, self.pos);
@@ -497,65 +404,33 @@ impl<'a> Lexer<'a> {
         let esc_start = self.pos;
         self.pos += 1; // '\'
         let Some(esc) = self.peek(0) else {
-            self.diagnostics.push(Diagnostic::error(
-                self.span(esc_start, self.pos),
-                "unterminated escape sequence",
-            ));
+            self.error(esc_start, "unterminated escape sequence");
             return;
         };
-        let push_ch = |ch: char, out: &mut String, utf16_units: &mut Option<Vec<u16>>| {
-            if let Some(units) = utf16_units {
-                let mut buf = [0_u16; 2];
-                units.extend(ch.encode_utf16(&mut buf).iter().copied());
-            }
-            out.push(ch);
-        };
         match esc {
-            b'n' => {
-                push_ch('\n', out, utf16_units);
-                self.pos += 1;
-            }
-            b'r' => {
-                push_ch('\r', out, utf16_units);
-                self.pos += 1;
-            }
-            b't' => {
-                push_ch('\t', out, utf16_units);
-                self.pos += 1;
-            }
-            b'0' => {
-                push_ch('\0', out, utf16_units);
-                self.pos += 1;
-            }
-            b'\\' => {
-                push_ch('\\', out, utf16_units);
-                self.pos += 1;
-            }
-            b'\'' => {
-                push_ch('\'', out, utf16_units);
-                self.pos += 1;
-            }
-            b'"' => {
-                push_ch('"', out, utf16_units);
+            b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"' => {
+                let ch = match esc {
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'0' => '\0',
+                    literal => char::from(literal),
+                };
+                push_char(ch, out, utf16_units);
                 self.pos += 1;
             }
             b'U' => {
                 self.pos += 1;
                 if !self.unicode_char {
-                    self.diagnostics.push(Diagnostic::error(
-                        self.span(esc_start, self.pos),
+                    self.error(
+                        esc_start,
                         "\\U{...} escape sequences are only allowed with --unicode-char:true",
-                    ));
+                    );
                 }
                 if self.peek(0) == Some(b'{') {
                     self.pos += 1;
                     let hex_start = self.pos;
-                    while self
-                        .peek(0)
-                        .is_some_and(|c| c.is_ascii_hexdigit() || c == b'_')
-                    {
-                        self.pos += 1;
-                    }
+                    self.eat_while(|c| c.is_ascii_hexdigit() || c == b'_');
                     let hex_raw = self
                         .text
                         .get(hex_start..self.pos)
@@ -564,35 +439,26 @@ impl<'a> Lexer<'a> {
                     if self.peek(0) == Some(b'}') {
                         self.pos += 1;
                     } else {
-                        self.diagnostics.push(Diagnostic::error(
-                            self.span(esc_start, self.pos),
-                            "expected '}' in \\U{...} escape",
-                        ));
+                        self.error(esc_start, "expected '}' in \\U{...} escape");
                     }
                     if let Ok(cp) = u32::from_str_radix(&hex_raw, 16)
                         && let Some(ch) = char::from_u32(cp)
                     {
-                        push_ch(ch, out, utf16_units);
+                        push_char(ch, out, utf16_units);
                     } else {
-                        self.diagnostics.push(Diagnostic::error(
-                            self.span(esc_start, self.pos),
-                            "invalid Unicode scalar value in \\U{...} escape",
-                        ));
+                        self.error(esc_start, "invalid Unicode scalar value in \\U{...} escape");
                     }
                 } else {
-                    self.diagnostics.push(Diagnostic::error(
-                        self.span(esc_start, self.pos),
-                        "expected '{' after \\U",
-                    ));
+                    self.error(esc_start, "expected '{' after \\U");
                 }
             }
             b'u' => {
                 self.pos += 1;
                 if self.unicode_char {
-                    self.diagnostics.push(Diagnostic::error(
-                        self.span(esc_start, self.pos),
+                    self.error(
+                        esc_start,
                         "\\uXXXX escape sequences are only allowed with --unicode-char:false",
-                    ));
+                    );
                 }
                 let hex_start = self.pos;
                 for _ in 0..4 {
@@ -604,7 +470,7 @@ impl<'a> Lexer<'a> {
                 if hex.len() == 4 {
                     if let Ok(code_unit) = u16::from_str_radix(hex, 16) {
                         if let Some(ch) = char::from_u32(u32::from(code_unit)) {
-                            push_ch(ch, out, utf16_units);
+                            push_char(ch, out, utf16_units);
                         } else {
                             let units =
                                 utf16_units.get_or_insert_with(|| out.encode_utf16().collect());
@@ -613,26 +479,25 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 } else {
-                    self.diagnostics.push(Diagnostic::error(
-                        self.span(esc_start, self.pos),
-                        "\\u escape requires exactly 4 hexadecimal digits",
-                    ));
+                    self.error(esc_start, "\\u escape requires exactly 4 hexadecimal digits");
                 }
             }
             _ => {
-                let ch = self
-                    .text
-                    .get(self.pos..)
-                    .and_then(|s| s.chars().next())
-                    .unwrap_or('\u{FFFD}');
+                let ch = self.current_char().unwrap_or('\u{FFFD}');
                 self.pos += ch.len_utf8();
-                self.diagnostics.push(Diagnostic::error(
-                    self.span(esc_start, self.pos),
-                    format!("unrecognized escape sequence '\\{ch}'"),
-                ));
+                self.error(esc_start, format!("unrecognized escape sequence '\\{ch}'"));
             }
         }
     }
+}
+
+/// Append `ch` to the decoded literal, mirroring it into the UTF-16 units once those exist.
+fn push_char(ch: char, out: &mut String, utf16_units: &mut Option<Vec<u16>>) {
+    if let Some(units) = utf16_units {
+        let mut buf = [0_u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+    out.push(ch);
 }
 
 const fn is_ident_start(b: u8) -> bool {

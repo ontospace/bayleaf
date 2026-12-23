@@ -122,17 +122,7 @@ fn check_diamond_trait_bodies(
                 }
             }
         }
-        for (name, defs) in method_bodies {
-            if count_unshadowed_trait_defs(ctx, &defs) > 1 {
-                diags.push((
-                    span,
-                    format!(
-                        "type '{owner_name}' inherits a member named '{name}' with a body from two traits"
-                    ),
-                ));
-            }
-        }
-        for (name, defs) in func_bodies {
+        for (name, defs) in method_bodies.into_iter().chain(func_bodies) {
             if count_unshadowed_trait_defs(ctx, &defs) > 1 {
                 diags.push((
                     span,
@@ -178,6 +168,12 @@ fn check_extends_are_traits(extends: &[Ty], span: Span, diags: &mut Vec<(Span, S
             }
         }
     }
+}
+
+fn has_decreases_star(decreases: &[TypedDecreases]) -> bool {
+    decreases
+        .iter()
+        .any(|d| matches!(d, TypedDecreases::Star(_)))
 }
 
 struct OverrideSets {
@@ -315,14 +311,8 @@ fn check_member_overrides(
                     ));
                 }
             }
-            let super_term = !sf
-                .decreases
-                .iter()
-                .any(|d| matches!(d, TypedDecreases::Star(_)));
-            let child_wild = f
-                .decreases
-                .iter()
-                .any(|d| matches!(d, TypedDecreases::Star(_)));
+            let super_term = !has_decreases_star(&sf.decreases);
+            let child_wild = has_decreases_star(&f.decreases);
             if super_term && child_wild {
                 diags.push((
                     f.span,
@@ -360,14 +350,8 @@ fn check_member_overrides(
                     ),
                 ));
             }
-            let super_term = !sm
-                .decreases
-                .iter()
-                .any(|d| matches!(d, TypedDecreases::Star(_)));
-            let child_wild = m
-                .decreases
-                .iter()
-                .any(|d| matches!(d, TypedDecreases::Star(_)));
+            let super_term = !has_decreases_star(&sm.decreases);
+            let child_wild = has_decreases_star(&m.decreases);
             if super_term && child_wild {
                 diags.push((
                     m.span,

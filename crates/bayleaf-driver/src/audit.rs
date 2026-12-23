@@ -3,9 +3,9 @@ use std::io;
 
 use bayleaf_core::{AuditReportFormat, DafnyOptions, ExitValue, SourceMap, Span};
 use bayleaf_syntax::{
-    AssignRhs, Attribute, BlockStmt, ClassDecl, ConstDecl, DatatypeDecl, DecreasesItem, ExpectKind,
-    Expr, FrameExpr, FunctionDecl, IteratorDecl, MethodDecl, ModuleDecl, NewtypeDecl, Program,
-    SpecClause, Stmt, TopDecl, TraitDecl, TypeDecl, VarInit,
+    AssignRhs, Attribute, BlockStmt, DatatypeDecl, DecreasesItem, ExpectKind, Expr, FrameExpr,
+    FunctionDecl, IteratorDecl, MethodDecl, ModuleDecl, NewtypeDecl, Program, SpecClause, Stmt,
+    TopDecl, VarInit,
 };
 
 use crate::pipeline::{
@@ -17,9 +17,15 @@ struct AuditFinding {
     span: Span,
     symbol: String,
     category: &'static str,
-    message: String,
+    message: &'static str,
     mitigation: &'static str,
 }
+
+const BODYLESS_MITIGATION: &str = concat!(
+    "Provide a body to prove the postcondition or mark it intentionally with `{",
+    ":axiom}` or `{",
+    ":extern}`"
+);
 
 #[derive(Debug, Clone)]
 struct AuditContext {
@@ -58,18 +64,13 @@ pub fn run_audit(
     }
 
     findings.retain(|f| {
-        if opts.allow_axioms
+        let allowed_axiom = opts.allow_axioms
             && matches!(
                 f.category,
                 "Axiom" | "AssumeStatement" | "AssumptionVariable" | "BodylessWithPostcondition"
-            )
-        {
-            return false;
-        }
-        if opts.allow_external_contracts && f.category == "Extern" {
-            return false;
-        }
-        true
+            );
+        let allowed_extern = opts.allow_external_contracts && f.category == "Extern";
+        !(allowed_axiom || allowed_extern)
     });
 
     let report = render_audit_report(&findings, &program.sources, opts);
@@ -99,30 +100,70 @@ fn audit_top_decl(decl: &TopDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding
     match decl {
         TopDecl::Module(m) => audit_module_decl(m, ctx, out),
         TopDecl::Datatype(d) => audit_datatype_decl(d, ctx, out),
-        TopDecl::Class(c) => audit_class_decl(c, ctx, out),
-        TopDecl::Trait(t) => audit_trait_decl(t, ctx, out),
-        TopDecl::TypeDecl(t) => audit_type_decl(t, ctx, out),
+        TopDecl::Class(c) => {
+            let sym = declare(ctx, &c.name.name, &c.attrs, out);
+            audit_members(&c.members, ctx, sym, false, out);
+        }
+        TopDecl::Trait(t) => {
+            let sym = declare(ctx, &t.name.name, &t.attrs, out);
+            audit_members(&t.members, ctx, sym, true, out);
+        }
+        TopDecl::TypeDecl(t) => {
+            let sym = declare(ctx, &t.name.name, &t.attrs, out);
+            audit_members(&t.members, ctx, sym, false, out);
+        }
         TopDecl::Newtype(n) => audit_newtype_decl(n, ctx, out),
-        TopDecl::Const(c) => audit_const_decl(c, ctx, out),
+        TopDecl::Const(c) => {
+            let sym = declare(ctx, &c.name.name, &c.attrs, out);
+            audit_exprs(&c.init, &sym, out);
+        }
         TopDecl::Field(f) => {
             let names: Vec<&str> = f.names.iter().map(|(id, _)| id.name.as_str()).collect();
-            let sym = qualify_sym(ctx, &names.join(", "));
-            check_attrs(&f.attrs, &sym, out);
+            declare(ctx, &names.join(", "), &f.attrs, out);
         }
         TopDecl::Function(f) => audit_function_decl(f, ctx, out),
         TopDecl::Method(m) => audit_method_decl(m, ctx, out),
         TopDecl::Iterator(i) => audit_iterator_decl(i, ctx, out),
-        TopDecl::Import(i) => check_attrs(&i.attrs, &qualify_sym(ctx, "<import>"), out),
+        TopDecl::Import(i) => {
+            declare(ctx, "<import>", &i.attrs, out);
+        }
         TopDecl::Export(_) => {}
+    }
+}
+
+/// Qualify `name` in `ctx`, audit its attributes, and return the qualified symbol.
+fn declare(
+    ctx: &AuditContext,
+    name: &str,
+    attrs: &[Attribute],
+    out: &mut Vec<AuditFinding>,
+) -> String {
+    let sym = qualify_sym(ctx, name);
+    check_attrs(attrs, &sym, out);
+    sym
+}
+
+fn audit_members(
+    members: &[TopDecl],
+    ctx: &AuditContext,
+    sym: String,
+    in_trait: bool,
+    out: &mut Vec<AuditFinding>,
+) {
+    let child_ctx = AuditContext {
+        module_prefix: sym,
+        in_abstract_module: ctx.in_abstract_module,
+        in_trait,
+    };
+    for member in members {
+        audit_top_decl(member, &child_ctx, out);
     }
 }
 
 fn audit_module_decl(m: &ModuleDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
     let mod_name: Vec<&str> = m.name.iter().map(|id| id.name.as_str()).collect();
-    let full = qualify_sym(ctx, &mod_name.join("."));
-    check_attrs(&m.attrs, &full, out);
     let child_ctx = AuditContext {
-        module_prefix: full,
+        module_prefix: declare(ctx, &mod_name.join("."), &m.attrs, out),
         in_abstract_module: ctx.in_abstract_module || m.is_abstract,
         in_trait: ctx.in_trait,
     };
@@ -132,109 +173,42 @@ fn audit_module_decl(m: &ModuleDecl, ctx: &AuditContext, out: &mut Vec<AuditFind
 }
 
 fn audit_datatype_decl(d: &DatatypeDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &d.name.name);
-    check_attrs(&d.attrs, &sym, out);
+    let sym = declare(ctx, &d.name.name, &d.attrs, out);
     for ctor in &d.ctors {
         check_attrs(&ctor.attrs, &format!("{sym}.{}", ctor.name.name), out);
     }
-    let child_ctx = AuditContext {
-        module_prefix: sym,
-        in_abstract_module: ctx.in_abstract_module,
-        in_trait: false,
-    };
-    for member in &d.members {
-        audit_top_decl(member, &child_ctx, out);
-    }
-}
-
-fn audit_class_decl(c: &ClassDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &c.name.name);
-    check_attrs(&c.attrs, &sym, out);
-    let child_ctx = AuditContext {
-        module_prefix: sym,
-        in_abstract_module: ctx.in_abstract_module,
-        in_trait: false,
-    };
-    for member in &c.members {
-        audit_top_decl(member, &child_ctx, out);
-    }
-}
-
-fn audit_trait_decl(t: &TraitDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &t.name.name);
-    check_attrs(&t.attrs, &sym, out);
-    let child_ctx = AuditContext {
-        module_prefix: sym,
-        in_abstract_module: ctx.in_abstract_module,
-        in_trait: true,
-    };
-    for member in &t.members {
-        audit_top_decl(member, &child_ctx, out);
-    }
-}
-
-fn audit_type_decl(t: &TypeDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &t.name.name);
-    check_attrs(&t.attrs, &sym, out);
-    let child_ctx = AuditContext {
-        module_prefix: sym,
-        in_abstract_module: ctx.in_abstract_module,
-        in_trait: false,
-    };
-    for member in &t.members {
-        audit_top_decl(member, &child_ctx, out);
-    }
+    audit_members(&d.members, ctx, sym, false, out);
 }
 
 fn audit_newtype_decl(n: &NewtypeDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &n.name.name);
-    check_attrs(&n.attrs, &sym, out);
-    if let Some(expr) = &n.constraint {
-        audit_expr(expr, &sym, out);
-    }
-    let child_ctx = AuditContext {
-        module_prefix: sym,
-        in_abstract_module: ctx.in_abstract_module,
-        in_trait: false,
-    };
-    for member in &n.members {
-        audit_top_decl(member, &child_ctx, out);
-    }
+    let sym = declare(ctx, &n.name.name, &n.attrs, out);
+    audit_exprs(&n.constraint, &sym, out);
+    audit_members(&n.members, ctx, sym, false, out);
 }
 
-fn audit_const_decl(c: &ConstDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &c.name.name);
-    check_attrs(&c.attrs, &sym, out);
-    if let Some(init) = &c.init {
-        audit_expr(init, &sym, out);
-    }
+/// A bodyless declaration whose `ensures` is trusted without an explicit opt-in.
+fn assumes_postcondition(ctx: &AuditContext, attrs: &[Attribute], specs: &[SpecClause]) -> bool {
+    !ctx.in_abstract_module
+        && !ctx.in_trait
+        && !has_trusted_bodyless_attr(attrs)
+        && specs
+            .iter()
+            .any(|s| matches!(s, SpecClause::Ensures { .. }))
 }
 
 fn audit_function_decl(f: &FunctionDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &f.name.name);
-    check_attrs(&f.attrs, &sym, out);
+    let sym = declare(ctx, &f.name.name, &f.attrs, out);
     audit_specs(&f.specs, &sym, out);
 
-    if f.body.is_none()
-        && f.by_method.is_none()
-        && !ctx.in_abstract_module
-        && !ctx.in_trait
-        && !has_trusted_bodyless_attr(&f.attrs)
-        && has_ensures(&f.specs)
-    {
-        out.push(AuditFinding {
-            span: f.span,
-            symbol: sym.clone(),
-            category: "BodylessWithPostcondition",
-            message:
-                "Bodyless function/predicate has an `ensures` postcondition assumed without proof"
-                    .to_owned(),
-            mitigation: concat!(
-                "Provide a body to prove the postcondition or mark it intentionally with `{",
-                ":axiom}` or `{",
-                ":extern}`"
-            ),
-        });
+    if f.body.is_none() && f.by_method.is_none() && assumes_postcondition(ctx, &f.attrs, &f.specs) {
+        report(
+            out,
+            f.span,
+            &sym,
+            "BodylessWithPostcondition",
+            "Bodyless function/predicate has an `ensures` postcondition assumed without proof",
+            BODYLESS_MITIGATION,
+        );
     }
 
     if let Some(body) = &f.body {
@@ -250,28 +224,18 @@ fn audit_method_decl(m: &MethodDecl, ctx: &AuditContext, out: &mut Vec<AuditFind
         .name
         .as_ref()
         .map_or("<constructor>", |id| id.name.as_str());
-    let sym = qualify_sym(ctx, name);
-    check_attrs(&m.attrs, &sym, out);
+    let sym = declare(ctx, name, &m.attrs, out);
     audit_specs(&m.specs, &sym, out);
 
-    if m.body.is_none()
-        && !ctx.in_abstract_module
-        && !ctx.in_trait
-        && !has_trusted_bodyless_attr(&m.attrs)
-        && has_ensures(&m.specs)
-    {
-        out.push(AuditFinding {
-            span: m.span,
-            symbol: sym.clone(),
-            category: "BodylessWithPostcondition",
-            message: "Bodyless method/lemma has an `ensures` postcondition assumed without proof"
-                .to_owned(),
-            mitigation: concat!(
-                "Provide a body to prove the postcondition or mark it intentionally with `{",
-                ":axiom}` or `{",
-                ":extern}`"
-            ),
-        });
+    if m.body.is_none() && assumes_postcondition(ctx, &m.attrs, &m.specs) {
+        report(
+            out,
+            m.span,
+            &sym,
+            "BodylessWithPostcondition",
+            "Bodyless method/lemma has an `ensures` postcondition assumed without proof",
+            BODYLESS_MITIGATION,
+        );
     }
 
     if let Some(body) = &m.body {
@@ -280,50 +244,59 @@ fn audit_method_decl(m: &MethodDecl, ctx: &AuditContext, out: &mut Vec<AuditFind
 }
 
 fn audit_iterator_decl(i: &IteratorDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = qualify_sym(ctx, &i.name.name);
-    check_attrs(&i.attrs, &sym, out);
+    let sym = declare(ctx, &i.name.name, &i.attrs, out);
     audit_specs(&i.specs, &sym, out);
     if let Some(body) = &i.body {
         audit_block(body, &sym, out);
     }
 }
 
+fn report(
+    out: &mut Vec<AuditFinding>,
+    span: Span,
+    sym: &str,
+    category: &'static str,
+    message: &'static str,
+    mitigation: &'static str,
+) {
+    out.push(AuditFinding {
+        span,
+        symbol: sym.to_owned(),
+        category,
+        message,
+        mitigation,
+    });
+}
+
 fn check_attrs(attrs: &[Attribute], sym: &str, out: &mut Vec<AuditFinding>) {
     for attr in attrs {
-        match attr.name.as_str() {
-            "axiom" => out.push(AuditFinding {
-                span: attr.span,
-                symbol: sym.to_owned(),
-                category: "Axiom",
-                message: concat!("Declaration has `{", ":axiom}` attribute").to_owned(),
-                mitigation: "Prove the declaration with a body or isolate trusted axioms",
-            }),
-            "extern" => out.push(AuditFinding {
-                span: attr.span,
-                symbol: sym.to_owned(),
-                category: "Extern",
-                message: concat!("Declaration has `{", ":extern}` attribute").to_owned(),
-                mitigation: "Audit the external implementation against its Dafny specification",
-            }),
-            "verify" if is_false_attr(attr) => out.push(AuditFinding {
-                span: attr.span,
-                symbol: sym.to_owned(),
-                category: "Unverified",
-                message: concat!("Verification is disabled with `{", ":verify false}`").to_owned(),
-                mitigation: concat!("Remove `{", ":verify false}` and verify the declaration"),
-            }),
-            "assumption" => out.push(AuditFinding {
-                span: attr.span,
-                symbol: sym.to_owned(),
-                category: "AssumptionVariable",
-                message: concat!("Variable has `{", ":assumption}` attribute").to_owned(),
-                mitigation: concat!("Replace `{", ":assumption}` with verified proof steps"),
-            }),
-            _ => {}
+        let finding = match attr.name.as_str() {
+            "axiom" => Some((
+                "Axiom",
+                concat!("Declaration has `{", ":axiom}` attribute"),
+                "Prove the declaration with a body or isolate trusted axioms",
+            )),
+            "extern" => Some((
+                "Extern",
+                concat!("Declaration has `{", ":extern}` attribute"),
+                "Audit the external implementation against its Dafny specification",
+            )),
+            "verify" if is_false_attr(attr) => Some((
+                "Unverified",
+                concat!("Verification is disabled with `{", ":verify false}`"),
+                concat!("Remove `{", ":verify false}` and verify the declaration"),
+            )),
+            "assumption" => Some((
+                "AssumptionVariable",
+                concat!("Variable has `{", ":assumption}` attribute"),
+                concat!("Replace `{", ":assumption}` with verified proof steps"),
+            )),
+            _ => None,
+        };
+        if let Some((category, message, mitigation)) = finding {
+            report(out, attr.span, sym, category, message, mitigation);
         }
-        for arg in &attr.args {
-            audit_expr(arg, sym, out);
-        }
+        audit_exprs(&attr.args, sym, out);
     }
 }
 
@@ -335,12 +308,6 @@ fn has_trusted_bodyless_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.name == "axiom" || a.name == "extern" || (a.name == "verify" && is_false_attr(a))
     })
-}
-
-fn has_ensures(specs: &[SpecClause]) -> bool {
-    specs
-        .iter()
-        .any(|s| matches!(s, SpecClause::Ensures { .. }))
 }
 
 fn audit_frames(frames: &[FrameExpr], sym: &str, out: &mut Vec<AuditFinding>) {
@@ -363,15 +330,14 @@ fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
             } => {
                 check_attrs(attrs, sym, out);
                 if *is_free {
-                    out.push(AuditFinding {
-                        span: *span,
-                        symbol: sym.to_owned(),
-                        category: "FreeClause",
-                        message:
-                            "`free requires` clause is assumed at entry without caller obligation"
-                                .to_owned(),
-                        mitigation: "Remove `free` and prove the precondition at call sites",
-                    });
+                    report(
+                        out,
+                        *span,
+                        sym,
+                        "FreeClause",
+                        "`free requires` clause is assumed at entry without caller obligation",
+                        "Remove `free` and prove the precondition at call sites",
+                    );
                 }
                 audit_expr(expr, sym, out);
             }
@@ -384,13 +350,14 @@ fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
             } => {
                 check_attrs(attrs, sym, out);
                 if *is_free {
-                    out.push(AuditFinding {
-                        span: *span,
-                        symbol: sym.to_owned(),
-                        category: "FreeClause",
-                        message: "`free ensures` clause is assumed without proof".to_owned(),
-                        mitigation: "Remove `free` and prove the postcondition",
-                    });
+                    report(
+                        out,
+                        *span,
+                        sym,
+                        "FreeClause",
+                        "`free ensures` clause is assumed without proof",
+                        "Remove `free` and prove the postcondition",
+                    );
                 }
                 audit_expr(expr, sym, out);
             }
@@ -398,13 +365,14 @@ fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
                 check_attrs(attrs, sym, out);
                 for item in items {
                     match item {
-                        DecreasesItem::Star(star_span) => out.push(AuditFinding {
-                            span: *star_span,
-                            symbol: sym.to_owned(),
-                            category: "NonTermination",
-                            message: "`decreases *` disables termination verification".to_owned(),
-                            mitigation: "Provide an explicit decreasing metric or verify termination",
-                        }),
+                        DecreasesItem::Star(star_span) => report(
+                            out,
+                            *star_span,
+                            sym,
+                            "NonTermination",
+                            "`decreases *` disables termination verification",
+                            "Provide an explicit decreasing metric or verify termination",
+                        ),
                         DecreasesItem::Expr(expr) => audit_expr(expr, sym, out),
                     }
                 }
@@ -423,8 +391,22 @@ fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
 }
 
 fn audit_block(block: &BlockStmt, sym: &str, out: &mut Vec<AuditFinding>) {
-    for stmt in &block.stmts {
+    audit_stmts(&block.stmts, sym, out);
+}
+
+fn audit_stmts(stmts: &[Stmt], sym: &str, out: &mut Vec<AuditFinding>) {
+    for stmt in stmts {
         audit_stmt(stmt, sym, out);
+    }
+}
+
+fn audit_exprs<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    sym: &str,
+    out: &mut Vec<AuditFinding>,
+) {
+    for expr in exprs {
+        audit_expr(expr, sym, out);
     }
 }
 
@@ -448,14 +430,14 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
                     } => {
                         check_attrs(attrs, sym, out);
                         if *has_assume {
-                            out.push(AuditFinding {
-                                span: stmt.span(),
-                                symbol: sym.to_owned(),
-                                category: "AssumeStatement",
-                                message: "`:| assume` skips existence proof for variable binding"
-                                    .to_owned(),
-                                mitigation: "Remove `assume` and prove witness existence",
-                            });
+                            report(
+                                out,
+                                stmt.span(),
+                                sym,
+                                "AssumeStatement",
+                                "`:| assume` skips existence proof for variable binding",
+                                "Remove `assume` and prove witness existence",
+                            );
                         }
                         audit_expr(pred, sym, out);
                     }
@@ -463,9 +445,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             }
         }
         Stmt::Assign { lhs, rhs, .. } => {
-            for e in lhs {
-                audit_expr(e, sym, out);
-            }
+            audit_exprs(lhs, sym, out);
             for r in rhs {
                 audit_assign_rhs(r, sym, out);
             }
@@ -479,17 +459,16 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
         } => {
             check_attrs(attrs, sym, out);
             if *has_assume {
-                out.push(AuditFinding {
-                    span: *span,
-                    symbol: sym.to_owned(),
-                    category: "AssumeStatement",
-                    message: "`:| assume` skips existence proof for assignment".to_owned(),
-                    mitigation: "Remove `assume` and prove witness existence",
-                });
+                report(
+                    out,
+                    *span,
+                    sym,
+                    "AssumeStatement",
+                    "`:| assume` skips existence proof for assignment",
+                    "Remove `assume` and prove witness existence",
+                );
             }
-            for e in lhs {
-                audit_expr(e, sym, out);
-            }
+            audit_exprs(lhs, sym, out);
             audit_expr(predicate, sym, out);
         }
         Stmt::CallOrExpr { expr, by_block, .. } => {
@@ -504,9 +483,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             else_branch,
             ..
         } => {
-            if let Some(c) = cond {
-                audit_expr(c, sym, out);
-            }
+            audit_exprs(cond, sym, out);
             audit_block(then_branch, sym, out);
             if let Some(el) = else_branch {
                 audit_stmt(el, sym, out);
@@ -515,17 +492,13 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
         Stmt::IfCase { cases, .. } => {
             for (_, g, body, _) in cases {
                 audit_expr(g, sym, out);
-                for s in body {
-                    audit_stmt(s, sym, out);
-                }
+                audit_stmts(body, sym, out);
             }
         }
         Stmt::While {
             cond, specs, body, ..
         } => {
-            if let Some(c) = cond {
-                audit_expr(c, sym, out);
-            }
+            audit_exprs(cond, sym, out);
             audit_specs(specs, sym, out);
             if let Some(b) = body {
                 audit_block(b, sym, out);
@@ -539,9 +512,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             ..
         } => {
             audit_expr(start, sym, out);
-            if let Some(e) = end {
-                audit_expr(e, sym, out);
-            }
+            audit_exprs(end.as_deref(), sym, out);
             audit_specs(specs, sym, out);
             if let Some(b) = body {
                 audit_block(b, sym, out);
@@ -553,9 +524,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             audit_expr(scrutinee, sym, out);
             for c in cases {
                 check_attrs(&c.attrs, sym, out);
-                for s in &c.body {
-                    audit_stmt(s, sym, out);
-                }
+                audit_stmts(&c.body, sym, out);
             }
         }
         Stmt::Assert {
@@ -574,13 +543,14 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             attrs, expr, span, ..
         } => {
             check_attrs(attrs, sym, out);
-            out.push(AuditFinding {
-                span: *span,
-                symbol: sym.to_owned(),
-                category: "AssumeStatement",
-                message: "`assume` statement introduces an unverified assumption".to_owned(),
-                mitigation: "Replace `assume` with `assert` and prove the property",
-            });
+            report(
+                out,
+                *span,
+                sym,
+                "AssumeStatement",
+                "`assume` statement introduces an unverified assumption",
+                "Replace `assume` with `assert` and prove the property",
+            );
             audit_expr(expr, sym, out);
         }
         Stmt::Expect {
@@ -592,22 +562,16 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
         } => {
             check_attrs(attrs, sym, out);
             audit_expr(expr, sym, out);
-            if let Some(m) = msg {
-                audit_expr(m, sym, out);
-            }
+            audit_exprs(msg, sym, out);
             if let Some(b) = by_block {
                 audit_block(b, sym, out);
             }
         }
         Stmt::Calc { op_k, lines, .. } => {
-            if let Some(k) = op_k {
-                audit_expr(k, sym, out);
-            }
+            audit_exprs(op_k, sym, out);
             for line in lines {
                 audit_expr(&line.expr, sym, out);
-                if let Some(k) = &line.op_k {
-                    audit_expr(k, sym, out);
-                }
+                audit_exprs(&line.op_k, sym, out);
                 for hint in &line.hints {
                     audit_block(hint, sym, out);
                 }
@@ -621,9 +585,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             ..
         } => {
             check_attrs(attrs, sym, out);
-            if let Some(r) = range {
-                audit_expr(r, sym, out);
-            }
+            audit_exprs(range, sym, out);
             for (ea, ee) in ensures {
                 check_attrs(ea, sym, out);
                 audit_expr(ee, sym, out);
@@ -649,18 +611,11 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             audit_specs(specs, sym, out);
             audit_block(body, sym, out);
         }
-        Stmt::Return { values, .. } | Stmt::Yield { values, .. } => {
-            for v in values {
-                audit_expr(v, sym, out);
-            }
-        }
-        Stmt::Print { args, .. }
-        | Stmt::Reveal { targets: args, .. }
-        | Stmt::Hide { targets: args, .. } => {
-            for a in args {
-                audit_expr(a, sym, out);
-            }
-        }
+        Stmt::Return { values: exprs, .. }
+        | Stmt::Yield { values: exprs, .. }
+        | Stmt::Print { args: exprs, .. }
+        | Stmt::Reveal { targets: exprs, .. }
+        | Stmt::Hide { targets: exprs, .. } => audit_exprs(exprs, sym, out),
         Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::New(_) | Stmt::Skeleton(_) => {}
     }
 }
@@ -672,12 +627,8 @@ fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
             attrs, dims, init, ..
         } => {
             check_attrs(attrs, sym, out);
-            for d in dims {
-                audit_expr(d, sym, out);
-            }
-            if let Some(i) = init {
-                audit_expr(i, sym, out);
-            }
+            audit_exprs(dims, sym, out);
+            audit_exprs(init, sym, out);
         }
         AssignRhs::Expect {
             attrs,
@@ -689,18 +640,17 @@ fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
         } => {
             check_attrs(attrs, sym, out);
             if *kind == ExpectKind::Assume {
-                out.push(AuditFinding {
-                    span: *span,
-                    symbol: sym.to_owned(),
-                    category: "AssumeStatement",
-                    message: "`:- assume` introduces an unverified assumption".to_owned(),
-                    mitigation: "Replace `:- assume` with `:- assert` or `:- expect`",
-                });
+                report(
+                    out,
+                    *span,
+                    sym,
+                    "AssumeStatement",
+                    "`:- assume` introduces an unverified assumption",
+                    "Replace `:- assume` with `:- assert` or `:- expect`",
+                );
             }
             audit_expr(expr, sym, out);
-            if let Some(m) = msg {
-                audit_expr(m, sym, out);
-            }
+            audit_exprs(msg, sym, out);
             if let Some(b) = by_block {
                 audit_block(b, sym, out);
             }
@@ -739,11 +689,7 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
         Expr::Tuple(elems, _)
         | Expr::SeqDisplay(elems, _)
         | Expr::SetDisplay { elems, .. }
-        | Expr::MultisetDisplay { elems, .. } => {
-            for e in elems {
-                audit_expr(e, sym, out);
-            }
-        }
+        | Expr::MultisetDisplay { elems, .. } => audit_exprs(elems, sym, out),
         Expr::SeqComprehension { len, init, .. } => {
             audit_expr(len, sym, out);
             audit_expr(init, sym, out);
@@ -762,15 +708,9 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
             ..
         } => {
             check_attrs(attrs, sym, out);
-            if let Some(r) = range {
-                audit_expr(r, sym, out);
-            }
-            if let Some(t) = term {
-                audit_expr(t, sym, out);
-            }
-            if let Some(m) = map_val {
-                audit_expr(m, sym, out);
-            }
+            audit_exprs(range.as_deref(), sym, out);
+            audit_exprs(term.as_deref(), sym, out);
+            audit_exprs(map_val.as_deref(), sym, out);
         }
         Expr::ChainedRel { first, ops, .. } => {
             audit_expr(first, sym, out);
@@ -780,23 +720,23 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
         }
         Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => {
             audit_expr(callee, sym, out);
-            for a in args {
-                audit_expr(a, sym, out);
-            }
+            audit_exprs(args, sym, out);
         }
         Expr::Index {
             receiver, indices, ..
-        }
-        | Expr::MultiIndexUpdate {
-            receiver, indices, ..
         } => {
             audit_expr(receiver, sym, out);
-            for i in indices {
-                audit_expr(i, sym, out);
-            }
-            if let Expr::MultiIndexUpdate { value, .. } = expr {
-                audit_expr(value, sym, out);
-            }
+            audit_exprs(indices, sym, out);
+        }
+        Expr::MultiIndexUpdate {
+            receiver,
+            indices,
+            value,
+            ..
+        } => {
+            audit_expr(receiver, sym, out);
+            audit_exprs(indices, sym, out);
+            audit_expr(value, sym, out);
         }
         Expr::IndexUpdate {
             receiver,
@@ -815,20 +755,14 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
             ..
         } => {
             audit_expr(receiver, sym, out);
-            if let Some(s) = start {
-                audit_expr(s, sym, out);
-            }
-            if let Some(e) = end {
-                audit_expr(e, sym, out);
-            }
+            audit_exprs(start.as_deref(), sym, out);
+            audit_exprs(end.as_deref(), sym, out);
         }
         Expr::SubseqLengths {
             receiver, lengths, ..
         } => {
             audit_expr(receiver, sym, out);
-            for l in lengths {
-                audit_expr(l, sym, out);
-            }
+            audit_exprs(lengths, sym, out);
         }
         Expr::DatatypeUpdate {
             receiver, updates, ..
@@ -852,9 +786,7 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
             attrs, rhs, body, ..
         } => {
             check_attrs(attrs, sym, out);
-            for r in rhs {
-                audit_expr(r, sym, out);
-            }
+            audit_exprs(rhs, sym, out);
             audit_expr(body, sym, out);
         }
         Expr::Match {
@@ -870,9 +802,7 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
             attrs, range, body, ..
         } => {
             check_attrs(attrs, sym, out);
-            if let Some(r) = range {
-                audit_expr(r, sym, out);
-            }
+            audit_exprs(range.as_deref(), sym, out);
             audit_expr(body, sym, out);
         }
         Expr::Lambda { specs, body, .. } => {
@@ -889,20 +819,14 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
         } => {
             audit_expr(callee, sym, out);
             audit_expr(k, sym, out);
-            for a in args {
-                audit_expr(a, sym, out);
-            }
+            audit_exprs(args, sym, out);
         }
         Expr::New {
             attrs, dims, init, ..
         } => {
             check_attrs(attrs, sym, out);
-            for d in dims {
-                audit_expr(d, sym, out);
-            }
-            if let Some(i) = init {
-                audit_expr(i, sym, out);
-            }
+            audit_exprs(dims, sym, out);
+            audit_exprs(init.as_deref(), sym, out);
         }
         Expr::BoolLit(_, _)
         | Expr::IntLit(_, _)
@@ -918,12 +842,8 @@ fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
         Expr::MemLoc {
             receiver, indices, ..
         } => {
-            if let Some(r) = receiver {
-                audit_expr(r, sym, out);
-            }
-            for idx in indices {
-                audit_expr(idx, sym, out);
-            }
+            audit_exprs(receiver.as_deref(), sym, out);
+            audit_exprs(indices, sym, out);
         }
     }
 }

@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::corpus::collect_dfy_files;
-use crate::process::run_bayleaf_with_timeout;
+use crate::corpus::{collect_dfy_files, collect_dfy_files_excluding};
+use crate::process::{has_flag, run_bayleaf_with_timeout};
 
 #[derive(Default)]
 struct DirStats {
@@ -29,7 +29,11 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
     }
 
     let mut files = Vec::new();
-    collect_lit_dfy_files(root, &mut files);
+    collect_dfy_files_excluding(
+        root,
+        &["Inputs", "sandbox", "separate-compilation"],
+        &mut files,
+    );
     files.sort();
 
     let mut total_passed = 0_usize;
@@ -48,8 +52,7 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
         );
 
         let text = fs::read_to_string(file).unwrap_or_default();
-        let expect_path = PathBuf::from(format!("{}.expect", file.display()));
-        let expect_text = fs::read_to_string(&expect_path).unwrap_or_default();
+        let expect_text = fs::read_to_string(expect_path(file)).unwrap_or_default();
 
         let expects_std_err = expect_text.contains("parse errors detected")
             || expect_text.contains("parse error detected")
@@ -71,7 +74,7 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
                 && expect_text.contains("Compilation failed because warnings were found"))
             || lit_meta.single_exit2_resolve_run;
         let mut extra_flags = extract_upstream_flags_for_lines(file, &lit_meta.flag_lines);
-        if !expects_err && !extra_flags.iter().any(|f| f.starts_with("--allow-axioms")) {
+        if !expects_err && !has_flag(&extra_flags, "--allow-axioms") {
             extra_flags.push("--allow-axioms".to_owned());
         }
         let out = Command::new(bayleaf)
@@ -146,27 +149,39 @@ fn print_upstream_parse_summary(
     sample_failures: &[String],
 ) {
     let total_checked = total_passed + total_failed;
-    #[allow(clippy::cast_precision_loss)]
-    let pct = if total_checked == 0 {
-        0.0
-    } else {
-        (total_passed as f64) * 100.0 / (total_checked as f64)
-    };
+    let pct = percent(total_passed, total_checked);
 
     println!(
         "Upstream Dafny 4.11.0 LitTest parse parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_neg_matched} negative parse/resolve tests matched, {total_skipped} non-standalone/CLI tests skipped) in {:.2}s",
         elapsed.as_secs_f64()
     );
-    println!("Breakdown by suite directory:");
-    for (dir, st) in by_dir {
-        let tot = st.passed + st.failed;
-        println!("  {dir:<26} {}/{} passed", st.passed, tot);
-    }
+    print_dir_breakdown(by_dir, 26);
     if !sample_failures.is_empty() {
         println!("First {} failures:", sample_failures.len());
         for f in sample_failures {
             println!("  {f}");
         }
+    }
+}
+
+fn expect_path(file: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.expect", file.display()))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn percent(passed: usize, checked: usize) -> f64 {
+    if checked == 0 {
+        0.0
+    } else {
+        (passed as f64) * 100.0 / (checked as f64)
+    }
+}
+
+fn print_dir_breakdown(by_dir: &BTreeMap<String, DirStats>, width: usize) {
+    println!("Breakdown by suite directory:");
+    for (dir, st) in by_dir {
+        let tot = st.passed + st.failed;
+        println!("  {dir:<width$} {}/{} passed", st.passed, tot);
     }
 }
 
@@ -228,8 +243,7 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
         files.sort();
         for file in files {
             let text = fs::read_to_string(&file).unwrap_or_default();
-            let expect_path = PathBuf::from(format!("{}.expect", file.display()));
-            let expect_text = fs::read_to_string(&expect_path).unwrap_or_default();
+            let expect_text = fs::read_to_string(expect_path(&file)).unwrap_or_default();
             let has_stdin_run = text
                 .lines()
                 .take(40)
@@ -262,22 +276,16 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             });
             let mut extra_flags = extract_upstream_flags_for_lines(&file, &run_analysis.flag_lines);
             if !expect_text.contains(ASSUME_NO_AXIOM_WARNING)
-                && !extra_flags.iter().any(|f| f.starts_with("--allow-axioms"))
+                && !has_flag(&extra_flags, "--allow-axioms")
             {
                 extra_flags.push("--allow-axioms".to_owned());
             } else if expect_text.contains(ASSUME_NO_AXIOM_WARNING)
                 && !expect_text.contains("Compilation failed because warnings were found")
-                && !extra_flags
-                    .iter()
-                    .any(|f| f.starts_with("--allow-warnings"))
+                && !has_flag(&extra_flags, "--allow-warnings")
             {
                 extra_flags.push("--allow-warnings".to_owned());
             }
-            if expects_verify_err
-                && !extra_flags
-                    .iter()
-                    .any(|f| f.starts_with("--verification-time-limit"))
-            {
+            if expects_verify_err && !has_flag(&extra_flags, "--verification-time-limit") {
                 extra_flags.push("--verification-time-limit:5".to_owned());
             }
             items.push(LitVerifyItem {
@@ -332,15 +340,10 @@ fn run_verify_lit_worker(
             .unwrap_or(&item.file)
             .display()
             .to_string();
-        match res {
-            Err(()) => {
-                let entry = local_dirs.entry(item.suite.to_owned()).or_default();
-                entry.failed += 1;
-                let bucket =
-                    format!("exit -1: file wall-clock timeout (>{VERIFY_LIT_FILE_TIMEOUT_SECS}s)");
-                *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
-                local_failures.push((rel, bucket));
-            }
+        let failure = match res {
+            Err(()) => Some(format!(
+                "exit -1: file wall-clock timeout (>{VERIFY_LIT_FILE_TIMEOUT_SECS}s)"
+            )),
             Ok(out) => {
                 let code = out.status.code().unwrap_or(-1);
                 let ok = if item.expects_verify_err {
@@ -348,21 +351,23 @@ fn run_verify_lit_worker(
                 } else {
                     out.status.success()
                 };
-                let entry = local_dirs.entry(item.suite.to_owned()).or_default();
-                if ok {
-                    entry.passed += 1;
-                } else {
-                    entry.failed += 1;
-                    let bucket = classify_lit_verify_failure(
+                (!ok).then(|| {
+                    classify_lit_verify_failure(
                         item.expects_verify_err,
                         code,
                         &out.stdout,
                         &out.stderr,
-                    );
-                    *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
-                    local_failures.push((rel, bucket));
-                }
+                    )
+                })
             }
+        };
+        let entry = local_dirs.entry(item.suite.to_owned()).or_default();
+        if let Some(bucket) = failure {
+            entry.failed += 1;
+            *local_buckets.entry(bucket.clone()).or_insert(0) += 1;
+            local_failures.push((rel, bucket));
+        } else {
+            entry.passed += 1;
         }
     }
     let mut guard = results.lock().expect("lock results");
@@ -456,21 +461,12 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     let total_failed: usize = by_dir.values().map(|s| s.failed).sum();
     let elapsed = started.elapsed();
     let total_checked = total_passed + total_failed;
-    #[allow(clippy::cast_precision_loss)]
-    let pct = if total_checked == 0 {
-        0.0
-    } else {
-        (total_passed as f64) * 100.0 / (total_checked as f64)
-    };
+    let pct = percent(total_passed, total_checked);
     println!(
         "Upstream Dafny 4.11.0 LitTest verify parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_skipped} non-verify/error tests skipped, {workers} workers) in {:.2}s",
         elapsed.as_secs_f64()
     );
-    println!("Breakdown by suite directory:");
-    for (dir, st) in &by_dir {
-        let tot = st.passed + st.failed;
-        println!("  {dir:<20} {}/{} passed", st.passed, tot);
-    }
+    print_dir_breakdown(&by_dir, 20);
     let mut ranked: Vec<(String, usize)> = buckets.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     println!("Top {} failure buckets:", ranked.len().min(20));
@@ -504,7 +500,7 @@ fn comp_case_matches(
         "--target".to_owned(),
         target.to_owned(),
     ];
-    full_flags.extend(flags.iter().cloned());
+    full_flags.extend_from_slice(flags);
     let Ok(out) =
         run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(60))
     else {
@@ -546,12 +542,11 @@ pub fn run_comp_lit(
     let mut cases: Vec<(PathBuf, String, Vec<String>, Vec<String>)> = Vec::new();
     let mut skipped = 0_usize;
     for path in &dfy_files {
-        let expect_path = PathBuf::from(format!("{}.expect", path.display()));
         let Ok(src) = fs::read_to_string(path) else {
             skipped += 1;
             continue;
         };
-        let Ok(expect_raw) = fs::read_to_string(&expect_path) else {
+        let Ok(expect_raw) = fs::read_to_string(expect_path(path)) else {
             skipped += 1;
             continue;
         };
@@ -597,22 +592,15 @@ pub fn run_comp_lit(
                 failed_names.push(name);
             }
         }
-        if !failed_names.is_empty() {
-            any_failed = true;
-        }
         let total = cases.len();
         println!(
             "Upstream Dafny 4.11.0 LitTest comp ({target}) parity: {passed}/{total} passed ({skipped} extern/multi-file/error tests skipped)"
         );
         if !failed_names.is_empty() {
+            any_failed = true;
             println!(
                 "  First failures ({target}): {}",
-                failed_names
-                    .iter()
-                    .take(10)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                failed_names[..failed_names.len().min(10)].join(", ")
             );
         }
     }
@@ -743,34 +731,22 @@ fn requires_external_artifact(line: &str) -> bool {
 }
 
 pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
-    let all_runs: Vec<String> = text
+    let all_runs: Vec<&str> = text
         .lines()
         .take(40)
         .map(|l| l.trim_start_matches('\u{feff}').trim())
         .filter(|l| l.starts_with("// RUN:") || l.starts_with("//RUN:"))
-        .map(str::to_owned)
         .collect();
     let dafny_runs: Vec<String> = all_runs
         .iter()
         .filter(|l| is_dafny_run_line(l))
-        .cloned()
+        .map(|&l| l.to_owned())
         .collect();
 
-    if !all_runs.is_empty() && dafny_runs.is_empty() {
-        return LitRunAnalysis {
-            skip: true,
-            single_exit2_resolve_run: false,
-            flag_lines: Vec::new(),
-        };
-    }
-    if !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l)) {
-        return LitRunAnalysis {
-            skip: true,
-            single_exit2_resolve_run: false,
-            flag_lines: Vec::new(),
-        };
-    }
-    if dafny_runs.iter().any(|l| requires_external_artifact(l)) {
+    let no_dafny_run = !all_runs.is_empty() && dafny_runs.is_empty();
+    let only_format_runs =
+        !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l));
+    if no_dafny_run || only_format_runs || dafny_runs.iter().any(|l| requires_external_artifact(l)) {
         return LitRunAnalysis {
             skip: true,
             single_exit2_resolve_run: false,
@@ -778,16 +754,10 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
         };
     }
 
-    let neg_runs: Vec<String> = dafny_runs
+    let (neg_runs, pos_runs): (Vec<String>, Vec<String>) = dafny_runs
         .iter()
-        .filter(|l| is_neg_run_line(l))
         .cloned()
-        .collect();
-    let pos_runs: Vec<String> = dafny_runs
-        .iter()
-        .filter(|l| !is_neg_run_line(l))
-        .cloned()
-        .collect();
+        .partition(|l| is_neg_run_line(l));
 
     let single_exit2_resolve_run = !neg_runs.is_empty()
         && pos_runs.is_empty()
@@ -939,53 +909,33 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
             if !val.is_empty() && !val.contains('%') && !val.starts_with("PROVER_PATH=") {
                 flags.push(format!("--solver-option={val}"));
             }
-        } else if tok.starts_with("--function-syntax")
-            || tok.starts_with("--quantifier-syntax")
-            || tok.starts_with("--general-traits")
-            || tok.starts_with("--general-newtypes")
-            || tok.starts_with("--type-system-refresh")
-            || tok.starts_with("--reads-clauses-on-methods")
-            || tok.starts_with("--relax-definite-assignment")
-            || tok.starts_with("--standard-libraries")
-            || tok.starts_with("--allow-warnings")
-            || tok.starts_with("--allow-deprecation")
-            || tok.starts_with("--allow-axioms")
-            || tok.starts_with("--isolate-assertions")
-            || tok.starts_with("--referrers")
-            || tok.starts_with("--enforce-determinism")
-            || tok.starts_with("--track-print-effects")
-            || tok.starts_with("--optimize-erasable-datatype-wrapper")
-            || tok.starts_with("--manual-triggers")
-            || tok.starts_with("--induction")
-            || tok.starts_with("--resource-limit")
-            || tok.starts_with("--default-function-opacity")
+        } else if [
+            "--function-syntax",
+            "--quantifier-syntax",
+            "--general-traits",
+            "--general-newtypes",
+            "--type-system-refresh",
+            "--reads-clauses-on-methods",
+            "--relax-definite-assignment",
+            "--standard-libraries",
+            "--allow-warnings",
+            "--allow-deprecation",
+            "--allow-axioms",
+            "--isolate-assertions",
+            "--referrers",
+            "--enforce-determinism",
+            "--track-print-effects",
+            "--optimize-erasable-datatype-wrapper",
+            "--manual-triggers",
+            "--induction",
+            "--resource-limit",
+            "--default-function-opacity",
+        ]
+        .iter()
+        .any(|prefix| tok.starts_with(prefix))
         {
             flags.push(tok.to_owned());
         }
         idx += 1;
-    }
-}
-
-fn collect_lit_dfy_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    collect_dfy_files_inner(dir, out, true);
-}
-
-fn collect_dfy_files_inner(dir: &Path, out: &mut Vec<PathBuf>, lit_excludes: bool) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            let skip = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                matches!(n, "worktrees" | ".git" | "node_modules" | "target")
-                    || (lit_excludes && matches!(n, "Inputs" | "sandbox" | "separate-compilation"))
-            });
-            if !skip {
-                collect_dfy_files_inner(&p, out, lit_excludes);
-            }
-        } else if p.extension().and_then(|e| e.to_str()) == Some("dfy") {
-            out.push(p);
-        }
     }
 }

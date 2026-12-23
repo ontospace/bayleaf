@@ -10,8 +10,7 @@ use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{
     DafnyOptions, Diagnostic, ExitValue, FileId, Severity, SourceFile, SourceMap, Span,
 };
-use bayleaf_resolve::types::Ty;
-use bayleaf_resolve::{ResolvedProgram, resolve_units};
+use bayleaf_resolve::{ResolvedProgram, VarDeclHir, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{Z3Status, solve_vcs_detailed};
 use bayleaf_syntax::{LoadedUnit, lex, load_program_with_includes, parse};
@@ -81,11 +80,7 @@ pub fn run_server_io(
         let msg = match read_message(reader) {
             Ok(Some(m)) => m,
             Ok(None) => {
-                return if shutdown_requested {
-                    ExitValue::Success
-                } else {
-                    ExitValue::DafnyError
-                };
+                return exit_status(shutdown_requested);
             }
             Err(_) => return ExitValue::DafnyError,
         };
@@ -125,13 +120,7 @@ pub fn run_server_io(
                 shutdown_requested = true;
                 id.map_or(Ok(()), |req_id| send_response(writer, req_id, Json::Null))
             }
-            "exit" => {
-                return if shutdown_requested {
-                    ExitValue::Success
-                } else {
-                    ExitValue::DafnyError
-                };
-            }
+            "exit" => return exit_status(shutdown_requested),
             "textDocument/didOpen" => {
                 if let Some(td) = params.and_then(|p| p.get("textDocument"))
                     && let Some(uri) = td.get("uri").and_then(Json::as_str)
@@ -159,50 +148,30 @@ pub fn run_server_io(
             }
             "textDocument/didSave" => {
                 if let Some(p) = params
-                    && let Some(td) = p.get("textDocument")
-                    && let Some(uri) = td.get("uri").and_then(Json::as_str)
+                    && let Some(uri) = document_uri(params)
+                    && let Some(doc) = docs.get(uri)
                 {
-                    let text_override = p.get("text").and_then(Json::as_str).map(str::to_owned);
-                    if let Some(existing) = docs.get(uri).cloned() {
-                        let next_text = text_override.unwrap_or(existing.text);
-                        analyze_and_publish(
-                            opts,
-                            &mut docs,
-                            uri,
-                            existing.version,
-                            &next_text,
-                            writer,
-                        )
-                    } else {
-                        Ok(())
-                    }
+                    let version = doc.version;
+                    let text = p
+                        .get("text")
+                        .and_then(Json::as_str)
+                        .unwrap_or(&doc.text)
+                        .to_owned();
+                    analyze_and_publish(opts, &mut docs, uri, version, &text, writer)
                 } else {
                     Ok(())
                 }
             }
             "textDocument/didClose" => {
-                if let Some(td) = params.and_then(|p| p.get("textDocument"))
-                    && let Some(uri) = td.get("uri").and_then(Json::as_str)
-                {
+                if let Some(uri) = document_uri(params) {
                     docs.remove(uri);
-                    send_notification(
-                        writer,
-                        "textDocument/publishDiagnostics",
-                        Json::object(vec![
-                            ("uri", Json::Str(uri.to_owned())),
-                            ("diagnostics", Json::Array(Vec::new())),
-                        ]),
-                    )
+                    publish_diagnostics(writer, uri, Vec::new())
                 } else {
                     Ok(())
                 }
             }
             "textDocument/documentSymbol" => id.map_or(Ok(()), |req_id| {
-                let uri = params
-                    .and_then(|p| p.get("textDocument"))
-                    .and_then(|td| td.get("uri"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let uri = document_uri(params).unwrap_or("");
                 let result = build_document_symbols(docs.get(uri));
                 send_response(writer, req_id, result)
             }),
@@ -228,6 +197,19 @@ pub fn run_server_io(
             return ExitValue::DafnyError;
         }
     }
+}
+
+/// Exit value for a closed stream or `exit` notification: success only after `shutdown`.
+const fn exit_status(shutdown_requested: bool) -> ExitValue {
+    if shutdown_requested {
+        ExitValue::Success
+    } else {
+        ExitValue::DafnyError
+    }
+}
+
+fn document_uri(params: Option<&Json>) -> Option<&str> {
+    params?.get("textDocument")?.get("uri")?.as_str()
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -257,7 +239,7 @@ fn percent_decode(input: &str) -> String {
         out.push(b);
         idx += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 const fn hex_val(b: u8) -> Option<u8> {
@@ -290,9 +272,12 @@ fn analyze_and_publish(
     let mut failed_members = BTreeSet::new();
 
     if !lex_diags.is_empty() || !parse_diags.is_empty() {
-        for d in lex_diags.iter().chain(parse_diags.iter()) {
-            lsp_diags.push(diag_to_lsp(d, &sources));
-        }
+        lsp_diags.extend(
+            lex_diags
+                .iter()
+                .chain(&parse_diags)
+                .map(|d| diag_to_lsp(d, &sources)),
+        );
     } else {
         let base_dir = doc_path
             .parent()
@@ -326,9 +311,7 @@ fn analyze_and_publish(
 
             match resolve_units(&units, opts) {
                 Err(diags) => {
-                    for d in &diags {
-                        lsp_diags.push(diag_to_lsp(d, &sources));
-                    }
+                    lsp_diags.extend(diags.iter().map(|d| diag_to_lsp(d, &sources)));
                 }
                 Ok(resolved) => {
                     collect_symbols(&resolved, file_id, &sources, &mut symbols);
@@ -342,22 +325,21 @@ fn analyze_and_publish(
                 }
             }
         } else {
-            for d in &loaded.diagnostics {
-                lsp_diags.push(diag_to_lsp(d, &sources));
-            }
+            lsp_diags.extend(loaded.diagnostics.iter().map(|d| diag_to_lsp(d, &sources)));
         }
     }
 
+    let published =
+        publish_doc_status(writer, uri, version, lsp_diags, &symbols, &failed_members);
     docs.insert(
         uri.to_owned(),
         DocumentState {
             text: text.to_owned(),
             version,
-            symbols: symbols.clone(),
+            symbols,
         },
     );
-
-    publish_doc_status(writer, uri, version, lsp_diags, symbols, &failed_members)
+    published
 }
 
 fn publish_doc_status(
@@ -365,7 +347,7 @@ fn publish_doc_status(
     uri: &str,
     version: i64,
     lsp_diags: Vec<LspDiag>,
-    symbols: Vec<SymbolEntry>,
+    symbols: &[SymbolEntry],
     failed_members: &BTreeSet<String>,
 ) -> io::Result<()> {
     let diag_json: Vec<Json> = lsp_diags
@@ -382,17 +364,10 @@ fn publish_doc_status(
             ])
         })
         .collect();
-    send_notification(
-        writer,
-        "textDocument/publishDiagnostics",
-        Json::object(vec![
-            ("uri", Json::Str(uri.to_owned())),
-            ("diagnostics", Json::Array(diag_json)),
-        ]),
-    )?;
+    publish_diagnostics(writer, uri, diag_json)?;
 
     let gutter_items: Vec<Json> = symbols
-        .into_iter()
+        .iter()
         .filter(|s| s.verifiable)
         .map(|s| {
             let status = if failed_members.contains(&s.full_name) {
@@ -420,8 +395,23 @@ fn publish_doc_status(
     )
 }
 
-fn format_dafny_ty(ty: &Ty) -> String {
-    ty.to_string()
+fn publish_diagnostics(writer: &mut impl Write, uri: &str, diags: Vec<Json>) -> io::Result<()> {
+    send_notification(
+        writer,
+        "textDocument/publishDiagnostics",
+        Json::object(vec![
+            ("uri", Json::Str(uri.to_owned())),
+            ("diagnostics", Json::Array(diags)),
+        ]),
+    )
+}
+
+fn format_params(params: &[VarDeclHir]) -> String {
+    params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn qualify_symbol(module_path: &[String], name: &str) -> String {
@@ -477,53 +467,29 @@ fn collect_type_symbols(
     sources: &SourceMap,
     out: &mut Vec<SymbolEntry>,
 ) {
-    for dt in &resolved.datatypes {
-        if dt.span.file != root_file_id {
+    let datatypes = resolved
+        .datatypes
+        .iter()
+        .map(|d| (d.span, &d.module_path, &d.name, "datatype", 23));
+    let classes = resolved
+        .classes
+        .iter()
+        .map(|c| (c.span, &c.module_path, &c.name, "class", 5));
+    let traits = resolved
+        .traits
+        .iter()
+        .map(|t| (t.span, &t.module_path, &t.name, "trait", 11));
+    for (span, module_path, name, keyword, kind) in datatypes.chain(classes).chain(traits) {
+        if span.file != root_file_id {
             continue;
         }
-        let full_name = qualify_symbol(&dt.module_path, &dt.name);
-        let (sl, sc, el, ec) = span_to_lsp(dt.span, sources);
+        let full_name = qualify_symbol(module_path, name);
+        let (sl, sc, el, ec) = span_to_lsp(span, sources);
         out.push(SymbolEntry {
-            name: dt.name.clone(),
+            name: name.clone(),
             full_name: full_name.clone(),
-            detail: format!("datatype {full_name}"),
-            kind: 23,
-            start_line: sl,
-            start_char: sc,
-            end_line: el,
-            end_char: ec,
-            verifiable: false,
-        });
-    }
-    for cls in &resolved.classes {
-        if cls.span.file != root_file_id {
-            continue;
-        }
-        let full_name = qualify_symbol(&cls.module_path, &cls.name);
-        let (sl, sc, el, ec) = span_to_lsp(cls.span, sources);
-        out.push(SymbolEntry {
-            name: cls.name.clone(),
-            full_name: full_name.clone(),
-            detail: format!("class {full_name}"),
-            kind: 5,
-            start_line: sl,
-            start_char: sc,
-            end_line: el,
-            end_char: ec,
-            verifiable: false,
-        });
-    }
-    for tr in &resolved.traits {
-        if tr.span.file != root_file_id {
-            continue;
-        }
-        let full_name = qualify_symbol(&tr.module_path, &tr.name);
-        let (sl, sc, el, ec) = span_to_lsp(tr.span, sources);
-        out.push(SymbolEntry {
-            name: tr.name.clone(),
-            full_name: full_name.clone(),
-            detail: format!("trait {full_name}"),
-            kind: 11,
+            detail: format!("{keyword} {full_name}"),
+            kind,
             start_line: sl,
             start_char: sc,
             end_line: el,
@@ -542,19 +508,14 @@ fn collect_callable_symbols(
     for f in &resolved.functions {
         if !f.is_included && f.file_id == root_file_id {
             let (sl, sc, el, ec) = span_to_lsp(f.span, sources);
-            let params: Vec<String> = f
-                .params
-                .iter()
-                .map(|p| format!("{}: {}", p.name, format_dafny_ty(&p.ty)))
-                .collect();
             out.push(SymbolEntry {
                 name: f.name.clone(),
                 full_name: f.full_name.clone(),
                 detail: format!(
                     "function {}({}): {}",
                     f.full_name,
-                    params.join(", "),
-                    format_dafny_ty(&f.return_ty)
+                    format_params(&f.params),
+                    f.return_ty
                 ),
                 kind: 12,
                 start_line: sl,
@@ -568,15 +529,10 @@ fn collect_callable_symbols(
     for m in &resolved.methods {
         if !m.is_included && m.file_id == root_file_id {
             let (sl, sc, el, ec) = span_to_lsp(m.span, sources);
-            let params: Vec<String> = m
-                .params
-                .iter()
-                .map(|p| format!("{}: {}", p.name, format_dafny_ty(&p.ty)))
-                .collect();
             out.push(SymbolEntry {
                 name: m.name.clone(),
                 full_name: m.full_name.clone(),
-                detail: format!("method {}({})", m.full_name, params.join(", ")),
+                detail: format!("method {}({})", m.full_name, format_params(&m.params)),
                 kind: 6,
                 start_line: sl,
                 start_char: sc,
@@ -661,27 +617,21 @@ fn lookup_word_at_cursor<'a>(
     params: Option<&Json>,
 ) -> Option<(String, &'a DocumentState, CursorWord)> {
     let p = params?;
-    let uri = p.get("textDocument")?.get("uri")?.as_str()?.to_owned();
+    let uri = document_uri(params)?.to_owned();
     let doc = docs.get(&uri)?;
     let pos = p.get("position")?;
     let line_idx = usize::try_from(pos.get("line")?.as_i64()?).ok()?;
     let utf16_col = usize::try_from(pos.get("character")?.as_i64()?).ok()?;
     let line = doc.text.split('\n').nth(line_idx)?.trim_end_matches('\r');
     let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
-        return None;
-    }
-
     let mut utf16_acc = 0_usize;
-    let mut target_char_idx = chars.len();
-    for (i, ch) in chars.iter().enumerate() {
-        let next_u16 = utf16_acc + ch.len_utf16();
-        if utf16_col < next_u16 {
-            target_char_idx = i;
-            break;
-        }
-        utf16_acc = next_u16;
-    }
+    let target_char_idx = chars
+        .iter()
+        .position(|ch| {
+            utf16_acc += ch.len_utf16();
+            utf16_col < utf16_acc
+        })
+        .unwrap_or(chars.len());
 
     let anchor = target_char_idx.min(chars.len().saturating_sub(1));
     let mut start = anchor;

@@ -105,12 +105,9 @@ impl SourceFile {
     /// Compute 1-based line and UTF-16 code-unit columns for a UTF-8 byte offset.
     #[must_use]
     pub fn line_col(&self, offset: u32) -> LineCol {
-        let mut clamped = usize::try_from(offset)
-            .unwrap_or(self.text.len())
-            .min(self.text.len());
-        while clamped > 0 && !self.text.is_char_boundary(clamped) {
-            clamped -= 1;
-        }
+        let clamped = self
+            .text
+            .floor_char_boundary(usize::try_from(offset).unwrap_or(self.text.len()));
         let line_idx = match self
             .line_starts
             .binary_search(&u32::try_from(clamped).unwrap_or(u32::MAX))

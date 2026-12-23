@@ -3,6 +3,13 @@ use std::fs;
 use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
+fn run(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
+    let opts = parse_cli_args(args).expect("parse args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, stdin.map(str::to_owned), &mut out);
+    (exit, String::from_utf8_lossy(&out).into_owned())
+}
+
 #[test]
 fn codegen_translate_emits_all_six_targets() {
     let src = r#"
@@ -33,15 +40,11 @@ method Main() {
     ] {
         let out_file = dir.join(format!("out_{target}.{ext}"));
         let out_s = out_file.to_string_lossy().into_owned();
-        let opts = parse_cli_args(["translate", target, "--no-verify", "-o", &out_s, &in_s])
-            .expect("parse translate");
-        let mut out = Vec::new();
-        assert_eq!(
-            run_with_options(&opts, None, &mut out),
-            ExitValue::Success,
-            "translate {target} failed: {}",
-            String::from_utf8_lossy(&out)
+        let (exit, out) = run(
+            &["translate", target, "--no-verify", "-o", &out_s, &in_s],
+            None,
         );
+        assert_eq!(exit, ExitValue::Success, "translate {target} failed: {out}");
         let code = fs::read_to_string(&out_file).expect("read translated code");
         assert!(
             code.contains(marker),
@@ -98,11 +101,10 @@ method Main() {
     let expected = "Hello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
 
     for target in ["rs", "js", "py", "java", "cs", "go"] {
-        let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
-            .expect("parse run");
-        let mut out = Vec::new();
-        let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-        let out_s = String::from_utf8_lossy(&out);
+        let (exit, out_s) = run(
+            &["run", "--no-verify", "--target", target, "--stdin"],
+            Some(src),
+        );
         assert_eq!(exit, ExitValue::Success, "target={target}, out={out_s}");
         assert_eq!(out_s, expected, "target={target}");
     }
@@ -120,11 +122,10 @@ method Main() {
 }
 "#;
     for target in ["rs", "js", "py", "cs", "java", "go"] {
-        let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
-            .expect("parse dt run");
-        let mut out = Vec::new();
-        let exit = run_with_options(&opts, Some(dt_src.to_owned()), &mut out);
-        let out_s = String::from_utf8_lossy(&out);
+        let (exit, out_s) = run(
+            &["run", "--no-verify", "--target", target, "--stdin"],
+            Some(dt_src),
+        );
         assert_eq!(exit, ExitValue::Success, "target={target}, out={out_s}");
         assert_eq!(out_s, "43 true 42 3 20 2 77\n", "target={target}");
     }
@@ -138,11 +139,10 @@ method Main() {
 }
 "#;
     for target in ["rs", "js"] {
-        let opts = parse_cli_args(["run", "--no-verify", "--target", target, "--stdin"])
-            .expect("parse expect");
-        let mut out = Vec::new();
-        let exit = run_with_options(&opts, Some(expect_src.to_owned()), &mut out);
-        let out_s = String::from_utf8_lossy(&out);
+        let (exit, out_s) = run(
+            &["run", "--no-verify", "--target", target, "--stdin"],
+            Some(expect_src),
+        );
         assert_eq!(exit, ExitValue::DafnyError, "target={target}, out={out_s}");
         assert!(out_s.contains("math broke"), "target={target}, out={out_s}");
     }
@@ -154,15 +154,13 @@ method Main()
   print "should not run\n";
 }
 "#;
-    let opts_verify =
-        parse_cli_args(["run", "--no-cache", "--target", "rs", "--stdin"]).expect("parse");
-    let mut v_out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts_verify, Some(bad_verify_src.to_owned()), &mut v_out),
-        ExitValue::VerificationError
+    let (exit, v_out) = run(
+        &["run", "--no-cache", "--target", "rs", "--stdin"],
+        Some(bad_verify_src),
     );
+    assert_eq!(exit, ExitValue::VerificationError, "{v_out}");
     assert!(
-        !String::from_utf8_lossy(&v_out).contains("should not run"),
+        !v_out.contains("should not run"),
         "must abort before execution on verification failure"
     );
 }
@@ -181,23 +179,19 @@ method Main() {
     let bin_path = dir.join("hello_bin");
     fs::write(&dfy_path, prog_src).expect("write hello.dfy");
 
-    let opts_build = parse_cli_args([
-        "build",
-        "--no-verify",
-        "-t",
-        "rs",
-        "-o",
-        &bin_path.to_string_lossy(),
-        &dfy_path.to_string_lossy(),
-    ])
-    .expect("parse build");
-    let mut build_out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts_build, None, &mut build_out),
-        ExitValue::Success,
-        "build out={}",
-        String::from_utf8_lossy(&build_out)
+    let (exit, build_out) = run(
+        &[
+            "build",
+            "--no-verify",
+            "-t",
+            "rs",
+            "-o",
+            &bin_path.to_string_lossy(),
+            &dfy_path.to_string_lossy(),
+        ],
+        None,
     );
+    assert_eq!(exit, ExitValue::Success, "build out={build_out}");
     let run_out = std::process::Command::new(&bin_path)
         .output()
         .expect("exec built binary");
@@ -215,35 +209,27 @@ method {:test} FailingTest() {
 }
 "#;
     for target in ["rs", "js"] {
-        let pass_only = parse_cli_args([
-            "test",
-            "--no-verify",
-            "-t",
-            target,
-            "--filter-symbol",
-            "Passing",
-            "--stdin",
-        ])
-        .expect("parse filtered test");
-        let mut pass_out = Vec::new();
-        assert_eq!(
-            run_with_options(&pass_only, Some(test_src.to_owned()), &mut pass_out),
-            ExitValue::Success,
-            "target={target}, out={}",
-            String::from_utf8_lossy(&pass_out)
+        let (exit, ps) = run(
+            &[
+                "test",
+                "--no-verify",
+                "-t",
+                target,
+                "--filter-symbol",
+                "Passing",
+                "--stdin",
+            ],
+            Some(test_src),
         );
-        let ps = String::from_utf8_lossy(&pass_out);
+        assert_eq!(exit, ExitValue::Success, "target={target}, out={ps}");
         assert!(ps.contains("PASS PassingTest"), "out={ps}");
         assert!(ps.contains("1 passed, 0 failed"), "out={ps}");
 
-        let all_tests =
-            parse_cli_args(["test", "--no-verify", "-t", target, "--stdin"]).expect("parse tests");
-        let mut fail_out = Vec::new();
-        assert_eq!(
-            run_with_options(&all_tests, Some(test_src.to_owned()), &mut fail_out),
-            ExitValue::DafnyError
+        let (exit, fs_out) = run(
+            &["test", "--no-verify", "-t", target, "--stdin"],
+            Some(test_src),
         );
-        let fs_out = String::from_utf8_lossy(&fail_out);
+        assert_eq!(exit, ExitValue::DafnyError, "target={target}, out={fs_out}");
         assert!(fs_out.contains("FAIL FailingTest"), "out={fs_out}");
         assert!(fs_out.contains("1 passed, 1 failed"), "out={fs_out}");
     }
@@ -261,14 +247,10 @@ fn codegen_run_cs_executes_with_dotnet_or_reports_hint() {
     .any(|p| std::path::Path::new(p).is_file())
         || std::env::var_os("PATH")
             .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join("dotnet").is_file()));
-    let opts = parse_cli_args(["run", "--no-verify", "-t", "cs", "--stdin"]).expect("parse cs");
-    let mut out = Vec::new();
-    let exit = run_with_options(
-        &opts,
-        Some("method Main() { print \"hi\\n\"; }".to_owned()),
-        &mut out,
+    let (exit, msg) = run(
+        &["run", "--no-verify", "-t", "cs", "--stdin"],
+        Some("method Main() { print \"hi\\n\"; }"),
     );
-    let msg = String::from_utf8_lossy(&out);
     if has_dotnet {
         assert_eq!(exit, ExitValue::Success, "msg={msg}");
         assert_eq!(msg, "hi\n", "msg={msg}");

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, GeneralTraits, QuantifierSyntax, Sha256};
 use bayleaf_resolve::{
-    ConstHir, DefId, FunctionHir, LocalId, MapMemberKind, MethodHir, ResolvedProgram,
+    ConstHir, DefId, FieldHir, FunctionHir, LocalId, MapMemberKind, MethodHir, ResolvedProgram,
     SpecClauseHir, SpecKind, Ty, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
     TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseExpr, TypedMatchCaseStmt, TypedPattern,
     TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
@@ -29,87 +29,57 @@ impl MemberDepHashes {
 
     /// Compute transitive dependency hashes for every function and method in `prog`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn compute(prog: &ResolvedProgram, opts: &DafnyOptions) -> Self {
         let def_names = build_def_name_map(prog);
         let ambient_hash = compute_ambient_hash(prog, opts, &def_names);
 
-        let funcs_by_id: HashMap<DefId, &FunctionHir> =
-            prog.functions.iter().map(|f| (f.id, f)).collect();
-        let methods_by_id: HashMap<DefId, &MethodHir> =
-            prog.methods.iter().map(|m| (m.id, m)).collect();
-        let consts_by_id: HashMap<DefId, &ConstHir> =
-            prog.consts.iter().map(|c| (c.id, c)).collect();
+        let reference_type_ids: BTreeSet<DefId> = prog
+            .classes
+            .iter()
+            .map(|c| c.id)
+            .chain(prog.traits.iter().map(|t| t.id))
+            .collect();
 
-        let class_ids: BTreeSet<DefId> = prog.classes.iter().map(|c| c.id).collect();
-        let trait_ids: BTreeSet<DefId> = prog.traits.iter().map(|t| t.id).collect();
+        let functions: HashMap<DefId, (&FunctionHir, MemberSummary)> = prog
+            .functions
+            .iter()
+            .map(|f| {
+                let summary = summarize_function(f, &def_names, &reference_type_ids);
+                (f.id, (f, summary))
+            })
+            .collect();
+        let methods: HashMap<DefId, MemberSummary> = prog
+            .methods
+            .iter()
+            .map(|m| (m.id, summarize_method(m, &def_names, &reference_type_ids)))
+            .collect();
+        let consts: HashMap<DefId, (&ConstHir, MemberSummary)> = prog
+            .consts
+            .iter()
+            .map(|c| (c.id, (c, summarize_const(c, &def_names))))
+            .collect();
 
-        let mut func_info: HashMap<DefId, MemberSummary> =
-            HashMap::with_capacity(prog.functions.len());
-        for f in &prog.functions {
-            func_info.insert(
-                f.id,
-                summarize_function(f, &def_names, &class_ids, &trait_ids),
-            );
-        }
-
-        let mut method_info: HashMap<DefId, MemberSummary> =
-            HashMap::with_capacity(prog.methods.len());
-        for m in &prog.methods {
-            method_info.insert(
-                m.id,
-                summarize_method(m, &def_names, &class_ids, &trait_ids),
-            );
-        }
-
-        let mut const_info: HashMap<DefId, ConstSummary> =
-            HashMap::with_capacity(prog.consts.len());
-        for c in &prog.consts {
-            const_info.insert(c.id, summarize_const(c, &def_names));
-        }
-
-        let all_bodies_digest = compute_all_bodies_digest(prog, &func_info, &const_info);
+        let graph = DepGraph {
+            ambient_hash,
+            all_bodies_digest: compute_all_bodies_digest(prog, &functions, &consts),
+            functions,
+            methods,
+            consts,
+            def_names: &def_names,
+        };
 
         let mut by_boogie_name = HashMap::with_capacity(prog.functions.len() + prog.methods.len());
-
         for f in &prog.functions {
-            let Some(summary) = func_info.get(&f.id) else {
-                continue;
-            };
-            let digest = compute_transitive_digest(
-                &ambient_hash,
-                &all_bodies_digest,
-                summary,
-                f.scc_id,
-                &funcs_by_id,
-                &methods_by_id,
-                &consts_by_id,
-                &func_info,
-                &method_info,
-                &const_info,
-                &def_names,
-            );
-            by_boogie_name.insert(f.boogie_name.clone(), digest);
+            if let Some((_, summary)) = graph.functions.get(&f.id) {
+                let digest = graph.transitive_digest(summary, f.scc_id);
+                by_boogie_name.insert(f.boogie_name.clone(), digest);
+            }
         }
-
         for m in &prog.methods {
-            let Some(summary) = method_info.get(&m.id) else {
-                continue;
-            };
-            let digest = compute_transitive_digest(
-                &ambient_hash,
-                &all_bodies_digest,
-                summary,
-                m.scc_id,
-                &funcs_by_id,
-                &methods_by_id,
-                &consts_by_id,
-                &func_info,
-                &method_info,
-                &const_info,
-                &def_names,
-            );
-            by_boogie_name.insert(m.boogie_name.clone(), digest);
+            if let Some(summary) = graph.methods.get(&m.id) {
+                let digest = graph.transitive_digest(summary, m.scc_id);
+                by_boogie_name.insert(m.boogie_name.clone(), digest);
+            }
         }
 
         Self { by_boogie_name }
@@ -124,10 +94,13 @@ struct MemberSummary {
     conservative_all_bodies: bool,
 }
 
-struct ConstSummary {
-    interface_hash: [u8; 32],
-    body_hash: [u8; 32],
-    direct_deps: BTreeSet<DefId>,
+struct DepGraph<'a> {
+    ambient_hash: [u8; 32],
+    all_bodies_digest: [u8; 32],
+    functions: HashMap<DefId, (&'a FunctionHir, MemberSummary)>,
+    methods: HashMap<DefId, MemberSummary>,
+    consts: HashMap<DefId, (&'a ConstHir, MemberSummary)>,
+    def_names: &'a HashMap<DefId, String>,
 }
 
 struct HashCtx<'a> {
@@ -188,34 +161,33 @@ impl<'a> HashCtx<'a> {
         }
     }
 
-    fn opt_str(&mut self, s: Option<&str>) {
-        match s {
+    fn opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
+        match v {
             None => self.h.update_u8(0),
             Some(v) => {
                 self.h.update_u8(1);
-                self.h.update_str(v);
+                f(self, v);
             }
         }
+    }
+
+    fn seq<T>(&mut self, xs: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        self.h.update_usize(xs.len());
+        for x in xs {
+            f(self, x);
+        }
+    }
+
+    fn opt_str(&mut self, s: Option<&str>) {
+        self.opt(s, |ctx, v| ctx.h.update_str(v));
     }
 
     fn opt_u64(&mut self, v: Option<u64>) {
-        match v {
-            None => self.h.update_u8(0),
-            Some(n) => {
-                self.h.update_u8(1);
-                self.h.update_u64(n);
-            }
-        }
+        self.opt(v, |ctx, n| ctx.h.update_u64(n));
     }
 
     fn opt_usize(&mut self, v: Option<usize>) {
-        match v {
-            None => self.h.update_u8(0),
-            Some(n) => {
-                self.h.update_u8(1);
-                self.h.update_usize(n);
-            }
-        }
+        self.opt(v, |ctx, n| ctx.h.update_usize(n));
     }
 
     fn hash_type_param(&mut self, tp: &TypeParamHir) {
@@ -262,10 +234,7 @@ impl<'a> HashCtx<'a> {
             }
             Ty::Tuple(ts) => {
                 self.h.update_u8(12);
-                self.h.update_usize(ts.len());
-                for t in ts {
-                    self.hash_ty(t);
-                }
+                self.seq(ts, Self::hash_ty);
             }
             Ty::Ghost(t) => {
                 self.h.update_u8(13);
@@ -274,20 +243,14 @@ impl<'a> HashCtx<'a> {
             Ty::Arrow { kind, params, ret } => {
                 self.h.update_u8(14);
                 self.h.update_str(&format!("{kind:?}"));
-                self.h.update_usize(params.len());
-                for p in params {
-                    self.hash_ty(p);
-                }
+                self.seq(params, Self::hash_ty);
                 self.hash_ty(ret);
             }
             Ty::Datatype { id, name, args } => {
                 self.h.update_u8(15);
                 self.def_ref(*id);
                 self.h.update_str(name);
-                self.h.update_usize(args.len());
-                for a in args {
-                    self.hash_ty(a);
-                }
+                self.seq(args, Self::hash_ty);
             }
             Ty::Subset {
                 id,
@@ -299,10 +262,7 @@ impl<'a> HashCtx<'a> {
                 self.def_ref(*id);
                 self.h.update_str(name);
                 self.hash_ty(base);
-                self.h.update_usize(args.len());
-                for a in args {
-                    self.hash_ty(a);
-                }
+                self.seq(args, Self::hash_ty);
             }
             Ty::Newtype { id, name, base } => {
                 self.h.update_u8(17);
@@ -314,10 +274,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(18);
                 self.def_ref(*id);
                 self.h.update_str(name);
-                self.h.update_usize(args.len());
-                for a in args {
-                    self.hash_ty(a);
-                }
+                self.seq(args, Self::hash_ty);
             }
             Ty::Class {
                 id,
@@ -329,10 +286,7 @@ impl<'a> HashCtx<'a> {
                 self.def_ref(*id);
                 self.h.update_str(name);
                 self.h.update_bool(*nullable);
-                self.h.update_usize(args.len());
-                for a in args {
-                    self.hash_ty(a);
-                }
+                self.seq(args, Self::hash_ty);
             }
             Ty::Trait {
                 id,
@@ -344,10 +298,7 @@ impl<'a> HashCtx<'a> {
                 self.def_ref(*id);
                 self.h.update_str(name);
                 self.h.update_bool(*nullable);
-                self.h.update_usize(args.len());
-                for a in args {
-                    self.hash_ty(a);
-                }
+                self.seq(args, Self::hash_ty);
             }
             Ty::Array {
                 dims,
@@ -392,13 +343,7 @@ impl<'a> HashCtx<'a> {
         self.h.update_bool(v.is_assumption);
         self.h.update_bool(v.is_new);
         self.h.update_bool(v.is_older);
-        match &v.default {
-            None => self.h.update_u8(0),
-            Some(def) => {
-                self.h.update_u8(1);
-                self.hash_expr(def);
-            }
-        }
+        self.opt(v.default.as_ref(), |ctx, def| ctx.hash_expr(def));
     }
 
     fn hash_spec(&mut self, s: &SpecClauseHir) {
@@ -459,22 +404,13 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(4);
                 self.def_ref(*datatype);
                 self.h.update_usize(*ctor_idx);
-                self.h.update_usize(type_args.len());
-                for ta in type_args {
-                    self.hash_ty(ta);
-                }
-                self.h.update_usize(args.len());
-                for a in args {
-                    self.hash_pattern(a);
-                }
+                self.seq(type_args, Self::hash_ty);
+                self.seq(args, Self::hash_pattern);
                 self.hash_ty(ty);
             }
             TypedPattern::Tuple { elems, ty, .. } => {
                 self.h.update_u8(5);
-                self.h.update_usize(elems.len());
-                for e in elems {
-                    self.hash_pattern(e);
-                }
+                self.seq(elems, Self::hash_pattern);
                 self.hash_ty(ty);
             }
             TypedPattern::Or {
@@ -507,27 +443,14 @@ impl<'a> HashCtx<'a> {
             TypedExprKind::CharLit(s, code) => {
                 self.h.update_u8(4);
                 self.h.update_str(s);
-                match code {
-                    None => self.h.update_u8(0),
-                    Some(c) => {
-                        self.h.update_u8(1);
-                        self.h.update_u32(u32::from(*c));
-                    }
-                }
+                self.opt(*code, |ctx, c| ctx.h.update_u32(u32::from(c)));
             }
             TypedExprKind::StringLit(s, units) => {
                 self.h.update_u8(5);
                 self.h.update_str(s);
-                match units {
-                    None => self.h.update_u8(0),
-                    Some(us) => {
-                        self.h.update_u8(1);
-                        self.h.update_usize(us.len());
-                        for u in us {
-                            self.h.update_u32(u32::from(*u));
-                        }
-                    }
-                }
+                self.opt(units.as_deref(), |ctx, units| {
+                    ctx.seq(units, |ctx, u| ctx.h.update_u32(u32::from(*u)));
+                });
             }
             TypedExprKind::Local(id, name) => {
                 self.h.update_u8(6);
@@ -593,10 +516,7 @@ impl<'a> HashCtx<'a> {
             } => {
                 self.h.update_u8(18);
                 self.h.update_str(&format!("{kind:?}"));
-                self.h.update_usize(binders.len());
-                for b in binders {
-                    self.hash_var_decl(b);
-                }
+                self.seq(binders, Self::hash_var_decl);
                 self.hash_opt_expr(range.as_deref());
                 self.hash_opt_expr(term.as_deref());
                 self.hash_opt_expr(map_val.as_deref());
@@ -782,10 +702,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(40);
                 self.h.update_bool(*is_ghost);
                 self.h.update_bool(*is_such_that);
-                self.h.update_usize(vars.len());
-                for v in vars {
-                    self.hash_var_decl(v);
-                }
+                self.seq(vars, Self::hash_var_decl);
                 self.hash_exprs(rhs);
                 self.hash_expr(body);
             }
@@ -812,10 +729,7 @@ impl<'a> HashCtx<'a> {
             } => {
                 self.h.update_u8(42);
                 self.h.update_str(&format!("{kind:?}"));
-                self.h.update_usize(binders.len());
-                for b in binders {
-                    self.hash_var_decl(b);
-                }
+                self.seq(binders, Self::hash_var_decl);
                 self.hash_opt_expr(range.as_deref());
                 self.hash_expr(body);
                 self.hash_triggers(triggers);
@@ -833,10 +747,7 @@ impl<'a> HashCtx<'a> {
                 body,
             } => {
                 self.h.update_u8(43);
-                self.h.update_usize(params.len());
-                for p in params {
-                    self.hash_var_decl(p);
-                }
+                self.seq(params, Self::hash_var_decl);
                 self.hash_exprs(requires);
                 self.hash_exprs(reads);
                 self.h.update_bool(*reads_star);
@@ -868,13 +779,7 @@ impl<'a> HashCtx<'a> {
             } => {
                 self.h.update_u8(48);
                 self.hash_expr(receiver);
-                match owner {
-                    None => self.h.update_u8(0),
-                    Some(oid) => {
-                        self.h.update_u8(1);
-                        self.def_ref(*oid);
-                    }
-                }
+                self.opt(*owner, Self::def_ref);
                 self.h.update_str(field);
             }
             TypedExprKind::MemLoc {
@@ -899,20 +804,8 @@ impl<'a> HashCtx<'a> {
                 args,
             } => {
                 self.h.update_u8(51);
-                match class_id {
-                    None => self.h.update_u8(0),
-                    Some(cid) => {
-                        self.h.update_u8(1);
-                        self.def_ref(*cid);
-                    }
-                }
-                match ctor_id {
-                    None => self.h.update_u8(0),
-                    Some(cid) => {
-                        self.h.update_u8(1);
-                        self.def_ref(*cid);
-                    }
-                }
+                self.opt(*class_id, Self::def_ref);
+                self.opt(*ctor_id, Self::def_ref);
                 self.hash_tys(type_args);
                 self.hash_exprs(args);
             }
@@ -954,13 +847,7 @@ impl<'a> HashCtx<'a> {
             } => {
                 self.h.update_u8(2);
                 self.hash_expr(receiver);
-                match owner {
-                    None => self.h.update_u8(0),
-                    Some(oid) => {
-                        self.h.update_u8(1);
-                        self.def_ref(*oid);
-                    }
-                }
+                self.opt(*owner, Self::def_ref);
                 self.h.update_str(field);
                 self.hash_ty(ty);
             }
@@ -997,18 +884,12 @@ impl<'a> HashCtx<'a> {
             }
             TypedStmtKind::VarDecl { vars, init } => {
                 self.h.update_u8(2);
-                self.h.update_usize(vars.len());
-                for v in vars {
-                    self.hash_var_decl(v);
-                }
+                self.seq(vars, Self::hash_var_decl);
                 match init {
                     None => self.h.update_u8(0),
                     Some(TypedVarInit::Assign(rhss)) => {
                         self.h.update_u8(1);
-                        self.h.update_usize(rhss.len());
-                        for r in rhss {
-                            self.hash_assign_rhs(r);
-                        }
+                        self.seq(rhss, Self::hash_assign_rhs);
                     }
                     Some(TypedVarInit::SuchThat {
                         predicate,
@@ -1022,21 +903,12 @@ impl<'a> HashCtx<'a> {
             }
             TypedStmtKind::Assign { lhs, rhs } => {
                 self.h.update_u8(3);
-                self.h.update_usize(lhs.len());
-                for l in lhs {
-                    self.hash_assign_lhs(l);
-                }
-                self.h.update_usize(rhs.len());
-                for r in rhs {
-                    self.hash_assign_rhs(r);
-                }
+                self.seq(lhs, Self::hash_assign_lhs);
+                self.seq(rhs, Self::hash_assign_rhs);
             }
             TypedStmtKind::AssignSuchThat { lhs, predicate } => {
                 self.h.update_u8(4);
-                self.h.update_usize(lhs.len());
-                for l in lhs {
-                    self.hash_assign_lhs(l);
-                }
+                self.seq(lhs, Self::hash_assign_lhs);
                 self.hash_expr(predicate);
             }
             TypedStmtKind::MethodCall {
@@ -1054,10 +926,7 @@ impl<'a> HashCtx<'a> {
                 self.hash_opt_expr(receiver.as_ref());
                 self.hash_opt_expr(prefix_k.as_deref());
                 self.hash_exprs(args);
-                self.h.update_usize(outs.len());
-                for o in outs {
-                    self.hash_assign_lhs(o);
-                }
+                self.seq(outs, Self::hash_assign_lhs);
                 self.hash_opt_stmts(by_block.as_deref());
             }
             TypedStmtKind::ExprStmt(e) => {
@@ -1072,13 +941,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(7);
                 self.hash_opt_expr(cond.as_ref());
                 self.hash_stmts(then_branch);
-                match else_branch {
-                    None => self.h.update_u8(0),
-                    Some(eb) => {
-                        self.h.update_u8(1);
-                        self.hash_stmt(eb);
-                    }
-                }
+                self.opt(else_branch.as_deref(), Self::hash_stmt);
             }
             TypedStmtKind::IfCase { cases } => {
                 self.h.update_u8(8);
@@ -1191,18 +1054,9 @@ impl<'a> HashCtx<'a> {
                 } in lines
                 {
                     self.hash_expr(expr);
-                    match op {
-                        None => self.h.update_u8(0),
-                        Some(o) => {
-                            self.h.update_u8(1);
-                            self.h.update_str(&format!("{o:?}"));
-                        }
-                    }
+                    self.opt(op.as_ref(), |ctx, o| ctx.h.update_str(&format!("{o:?}")));
                     self.hash_opt_expr(op_k.as_ref());
-                    self.h.update_usize(hints.len());
-                    for hint in hints {
-                        self.hash_stmts(hint);
-                    }
+                    self.seq(hints, |ctx, hint| ctx.hash_stmts(hint));
                 }
             }
             TypedStmtKind::Forall {
@@ -1212,10 +1066,7 @@ impl<'a> HashCtx<'a> {
                 body,
             } => {
                 self.h.update_u8(18);
-                self.h.update_usize(binders.len());
-                for b in binders {
-                    self.hash_var_decl(b);
-                }
+                self.seq(binders, Self::hash_var_decl);
                 self.hash_opt_expr(range.as_ref());
                 self.hash_exprs(ensures);
                 self.hash_opt_stmts(body.as_deref());
@@ -1265,97 +1116,85 @@ impl<'a> HashCtx<'a> {
     }
 
     fn hash_exprs(&mut self, xs: &[TypedExpr]) {
-        self.h.update_usize(xs.len());
-        for x in xs {
-            self.hash_expr(x);
-        }
+        self.seq(xs, Self::hash_expr);
     }
 
     fn hash_opt_expr(&mut self, x: Option<&TypedExpr>) {
-        match x {
-            None => self.h.update_u8(0),
-            Some(e) => {
-                self.h.update_u8(1);
-                self.hash_expr(e);
-            }
-        }
+        self.opt(x, Self::hash_expr);
     }
 
     fn hash_tys(&mut self, xs: &[Ty]) {
-        self.h.update_usize(xs.len());
-        for t in xs {
-            self.hash_ty(t);
-        }
+        self.seq(xs, Self::hash_ty);
     }
 
     fn hash_stmts(&mut self, xs: &[TypedStmt]) {
-        self.h.update_usize(xs.len());
-        for s in xs {
-            self.hash_stmt(s);
-        }
+        self.seq(xs, Self::hash_stmt);
     }
 
     fn hash_opt_stmts(&mut self, xs: Option<&[TypedStmt]>) {
-        match xs {
-            None => self.h.update_u8(0),
-            Some(s) => {
-                self.h.update_u8(1);
-                self.hash_stmts(s);
-            }
-        }
+        self.opt(xs, Self::hash_stmts);
     }
 
     fn hash_specs(&mut self, xs: &[SpecClauseHir]) {
-        self.h.update_usize(xs.len());
-        for s in xs {
-            self.hash_spec(s);
-        }
+        self.seq(xs, Self::hash_spec);
     }
 
     fn hash_decreases_list(&mut self, xs: &[TypedDecreases]) {
-        self.h.update_usize(xs.len());
-        for d in xs {
-            self.hash_decreases(d);
-        }
+        self.seq(xs, Self::hash_decreases);
     }
 
     fn hash_triggers(&mut self, tgs: &[Vec<TypedExpr>]) {
-        self.h.update_usize(tgs.len());
-        for tg in tgs {
-            self.hash_exprs(tg);
-        }
+        self.seq(tgs, |ctx, tg| ctx.hash_exprs(tg));
     }
+
+    fn hash_field(&mut self, f: &FieldHir) {
+        self.h.update_str(&f.name);
+        self.hash_ty(&f.ty);
+        self.h.update_bool(f.is_ghost);
+    }
+
+    fn hash_named_tys(&mut self, tys: &HashMap<DefId, Ty>) {
+        let def_names = self.def_names;
+        let mut digests: Vec<_> = tys
+            .iter()
+            .map(|(id, ty)| {
+                let mut ctx = HashCtx::new(def_names);
+                ctx.hash_ty(ty);
+                (def_name(def_names, *id), ctx.h.finish())
+            })
+            .collect();
+        digests.sort_unstable();
+        self.seq(&digests, |ctx, (name, digest)| {
+            ctx.h.update_str(name);
+            ctx.h.update(digest);
+        });
+    }
+}
+
+fn def_name(def_names: &HashMap<DefId, String>, id: DefId) -> &str {
+    def_names.get(&id).map_or("", String::as_str)
+}
+
+fn sorted_by_name<'a, T: 'a>(
+    items: impl IntoIterator<Item = &'a T>,
+    name: fn(&T) -> &str,
+) -> Vec<&'a T> {
+    let mut items: Vec<_> = items.into_iter().collect();
+    items.sort_by(|a, b| name(a).cmp(name(b)));
+    items
 }
 
 fn build_def_name_map(prog: &ResolvedProgram) -> HashMap<DefId, String> {
     let mut map = HashMap::new();
-    for d in &prog.datatypes {
-        map.insert(d.id, d.boogie_name.clone());
-    }
-    for c in &prog.classes {
-        map.insert(c.id, c.boogie_name.clone());
-    }
-    for t in &prog.traits {
-        map.insert(t.id, t.boogie_name.clone());
-    }
-    for n in &prog.newtypes {
-        map.insert(n.id, n.boogie_name.clone());
-    }
-    for s in &prog.subsets {
-        map.insert(s.id, s.boogie_name.clone());
-    }
-    for o in &prog.opaques {
-        map.insert(o.id, o.boogie_name.clone());
-    }
-    for c in &prog.consts {
-        map.insert(c.id, c.boogie_name.clone());
-    }
-    for f in &prog.functions {
-        map.insert(f.id, f.boogie_name.clone());
-    }
-    for m in &prog.methods {
-        map.insert(m.id, m.boogie_name.clone());
-    }
+    map.extend(prog.datatypes.iter().map(|d| (d.id, d.boogie_name.clone())));
+    map.extend(prog.classes.iter().map(|c| (c.id, c.boogie_name.clone())));
+    map.extend(prog.traits.iter().map(|t| (t.id, t.boogie_name.clone())));
+    map.extend(prog.newtypes.iter().map(|n| (n.id, n.boogie_name.clone())));
+    map.extend(prog.subsets.iter().map(|s| (s.id, s.boogie_name.clone())));
+    map.extend(prog.opaques.iter().map(|o| (o.id, o.boogie_name.clone())));
+    map.extend(prog.consts.iter().map(|c| (c.id, c.boogie_name.clone())));
+    map.extend(prog.functions.iter().map(|f| (f.id, f.boogie_name.clone())));
+    map.extend(prog.methods.iter().map(|m| (m.id, m.boogie_name.clone())));
     map
 }
 
@@ -1392,13 +1231,7 @@ fn compute_ambient_hash(
     ctx.h.update_bool(opts.disable_nonlinear_arithmetic);
     ctx.h.update_bool(opts.manual_lemma_induction);
     ctx.h.update_bool(opts.manual_triggers);
-    match opts.induction_mode {
-        None => ctx.h.update_u8(0),
-        Some(m) => {
-            ctx.h.update_u8(1);
-            ctx.h.update_u8(m);
-        }
-    }
+    ctx.opt(opts.induction_mode, |ctx, m| ctx.h.update_u8(m));
     ctx.h.update_bool(opts.reads_clauses_on_methods);
     ctx.h.update_bool(opts.enforce_determinism);
     ctx.h.update_bool(opts.track_print_effects);
@@ -1410,41 +1243,31 @@ fn compute_ambient_hash(
     ctx.h.update_bool(opts.optimize_erasable_datatype_wrappers);
 
     // Datatypes sorted by boogie_name.
-    let mut dts: Vec<_> = prog.datatypes.iter().collect();
-    dts.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let dts = sorted_by_name(&prog.datatypes, |x| &x.boogie_name);
     ctx.h.update_usize(dts.len());
     for d in dts {
         ctx.h.update_str(&d.boogie_name);
         ctx.h.update_bool(d.is_codatatype);
-        ctx.h.update_usize(d.type_params.len());
-        for tp in &d.type_params {
-            ctx.hash_type_param(tp);
-        }
+        ctx.seq(&d.type_params, HashCtx::hash_type_param);
         ctx.hash_tys(&d.extends);
-        ctx.h.update_usize(d.ctors.len());
-        for ctor in &d.ctors {
+        ctx.seq(&d.ctors, |ctx, ctor| {
             ctx.h.update_bool(ctor.is_ghost);
             ctx.h.update_str(&ctor.name);
-            ctx.h.update_usize(ctor.params.len());
-            for field in &ctor.params {
+            ctx.seq(&ctor.params, |ctx, field| {
                 ctx.h.update_str(&field.name);
                 ctx.hash_ty(&field.ty);
                 ctx.h.update_bool(field.is_ghost);
                 ctx.hash_opt_expr(field.default.as_deref());
-            }
-        }
+            });
+        });
     }
 
     // Subsets sorted by boogie_name.
-    let mut subsets: Vec<_> = prog.subsets.iter().collect();
-    subsets.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let subsets = sorted_by_name(&prog.subsets, |x| &x.boogie_name);
     ctx.h.update_usize(subsets.len());
     for s in subsets {
         ctx.h.update_str(&s.boogie_name);
-        ctx.h.update_usize(s.type_params.len());
-        for tp in &s.type_params {
-            ctx.hash_type_param(tp);
-        }
+        ctx.seq(&s.type_params, HashCtx::hash_type_param);
         ctx.hash_var_decl(&s.binder);
         ctx.hash_ty(&s.base);
         ctx.hash_expr(&s.constraint);
@@ -1452,87 +1275,49 @@ fn compute_ambient_hash(
     }
 
     // Newtypes sorted by boogie_name.
-    let mut newtypes: Vec<_> = prog.newtypes.iter().collect();
-    newtypes.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let newtypes = sorted_by_name(&prog.newtypes, |x| &x.boogie_name);
     ctx.h.update_usize(newtypes.len());
     for n in newtypes {
         ctx.h.update_str(&n.boogie_name);
-        ctx.h.update_usize(n.type_params.len());
-        for tp in &n.type_params {
-            ctx.hash_type_param(tp);
-        }
+        ctx.seq(&n.type_params, HashCtx::hash_type_param);
         ctx.hash_tys(&n.extends);
         ctx.hash_ty(&n.base);
-        match &n.binder {
-            None => ctx.h.update_u8(0),
-            Some(b) => {
-                ctx.h.update_u8(1);
-                ctx.hash_var_decl(b);
-            }
-        }
+        ctx.opt(n.binder.as_ref(), HashCtx::hash_var_decl);
         ctx.hash_opt_expr(n.constraint.as_ref());
         ctx.hash_witness(&n.witness);
     }
 
     // Classes sorted by boogie_name.
-    let mut classes: Vec<_> = prog.classes.iter().collect();
-    classes.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let classes = sorted_by_name(&prog.classes, |x| &x.boogie_name);
     ctx.h.update_usize(classes.len());
     for c in classes {
         ctx.h.update_str(&c.boogie_name);
-        ctx.h.update_usize(c.type_params.len());
-        for tp in &c.type_params {
-            ctx.hash_type_param(tp);
-        }
+        ctx.seq(&c.type_params, HashCtx::hash_type_param);
         ctx.hash_tys(&c.extends);
-        ctx.h.update_usize(c.fields.len());
-        for f in &c.fields {
-            ctx.h.update_str(&f.name);
-            ctx.hash_ty(&f.ty);
-            ctx.h.update_bool(f.is_ghost);
-        }
-        ctx.h.update_usize(c.immutable_fields.len());
-        for im in &c.immutable_fields {
-            ctx.h.update_str(im);
-        }
+        ctx.seq(&c.fields, HashCtx::hash_field);
+        ctx.seq(&c.immutable_fields, |ctx, im| ctx.h.update_str(im));
         ctx.h.update_bool(c.is_iterator);
         ctx.hash_opt_stmts(c.iterator_body.as_deref());
-        ctx.h.update_usize(c.iterator_yields.len());
-        for y in &c.iterator_yields {
-            ctx.h.update_str(y);
-        }
+        ctx.seq(&c.iterator_yields, |ctx, y| ctx.h.update_str(y));
         ctx.hash_specs(&c.yield_ensures);
     }
 
     // Traits sorted by boogie_name.
-    let mut traits: Vec<_> = prog.traits.iter().collect();
-    traits.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let traits = sorted_by_name(&prog.traits, |x| &x.boogie_name);
     ctx.h.update_usize(traits.len());
     for t in traits {
         ctx.h.update_str(&t.boogie_name);
-        ctx.h.update_usize(t.type_params.len());
-        for tp in &t.type_params {
-            ctx.hash_type_param(tp);
-        }
+        ctx.seq(&t.type_params, HashCtx::hash_type_param);
         ctx.hash_tys(&t.extends);
-        ctx.h.update_usize(t.fields.len());
-        for f in &t.fields {
-            ctx.h.update_str(&f.name);
-            ctx.hash_ty(&f.ty);
-            ctx.h.update_bool(f.is_ghost);
-        }
+        ctx.seq(&t.fields, HashCtx::hash_field);
     }
 
     // Opaque types sorted by boogie_name.
-    let mut opaques: Vec<_> = prog.opaques.iter().collect();
-    opaques.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let opaques = sorted_by_name(&prog.opaques, |x| &x.boogie_name);
     ctx.h.update_usize(opaques.len());
     for o in opaques {
         ctx.h.update_str(&o.boogie_name);
-        ctx.h.update_usize(o.type_params.len());
-        for tp in &o.type_params {
-            ctx.hash_type_param(tp);
-        }
+        ctx.seq(&o.type_params, HashCtx::hash_type_param);
         ctx.h.update_bool(o.is_no_ref);
         ctx.h.update_bool(o.is_auto_init);
         ctx.hash_tys(&o.extends);
@@ -1542,71 +1327,37 @@ fn compute_ambient_hash(
     let mut parents: Vec<_> = prog
         .refined_type_parents
         .iter()
-        .map(|(k, v)| {
-            (
-                def_names.get(k).map_or("", String::as_str),
-                def_names.get(v).map_or("", String::as_str),
-            )
-        })
+        .map(|(k, v)| (def_name(def_names, *k), def_name(def_names, *v)))
         .collect();
     parents.sort_unstable();
-    ctx.h.update_usize(parents.len());
-    for (k, v) in parents {
+    ctx.seq(&parents, |ctx, (k, v)| {
         ctx.h.update_str(k);
         ctx.h.update_str(v);
-    }
+    });
 
-    let mut refined_opaques: Vec<_> = prog
-        .refined_opaque_tys
-        .iter()
-        .map(|(k, ty)| {
-            let mut tc = HashCtx::new(def_names);
-            tc.hash_ty(ty);
-            (def_names.get(k).map_or("", String::as_str), tc.h.finish())
-        })
-        .collect();
-    refined_opaques.sort_unstable();
-    ctx.h.update_usize(refined_opaques.len());
-    for (k, digest) in refined_opaques {
-        ctx.h.update_str(k);
-        ctx.h.update(&digest);
-    }
-
-    let mut synonyms: Vec<_> = prog
-        .synonym_tys
-        .iter()
-        .map(|(k, ty)| {
-            let mut tc = HashCtx::new(def_names);
-            tc.hash_ty(ty);
-            (def_names.get(k).map_or("", String::as_str), tc.h.finish())
-        })
-        .collect();
-    synonyms.sort_unstable();
-    ctx.h.update_usize(synonyms.len());
-    for (k, digest) in synonyms {
-        ctx.h.update_str(k);
-        ctx.h.update(&digest);
-    }
+    ctx.hash_named_tys(&prog.refined_opaque_tys);
+    ctx.hash_named_tys(&prog.synonym_tys);
 
     // Ambient axiom functions/methods and consts.
-    let mut axiom_funcs: Vec<_> = prog.functions.iter().filter(|f| f.is_axiom).collect();
-    axiom_funcs.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let axiom_funcs = sorted_by_name(prog.functions.iter().filter(|f| f.is_axiom), |x| {
+        &x.boogie_name
+    });
     ctx.h.update_usize(axiom_funcs.len());
     for f in axiom_funcs {
         hash_function_interface(&mut ctx, f);
     }
 
-    let mut axiom_methods: Vec<_> = prog.methods.iter().filter(|m| m.is_axiom).collect();
-    axiom_methods.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let axiom_methods = sorted_by_name(prog.methods.iter().filter(|m| m.is_axiom), |x| {
+        &x.boogie_name
+    });
     ctx.h.update_usize(axiom_methods.len());
     for m in axiom_methods {
         hash_method_interface(&mut ctx, m);
     }
 
-    let mut consts: Vec<_> = prog.consts.iter().collect();
-    consts.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
-    ctx.h.update_usize(consts.len());
-    for c in consts {
+    let sorted_consts = sorted_by_name(&prog.consts, |x| &x.boogie_name);
+    ctx.h.update_usize(sorted_consts.len());
+    for c in sorted_consts {
         hash_const_interface(&mut ctx, c);
         if !c.is_opaque {
             ctx.hash_opt_expr(c.init.as_ref());
@@ -1618,13 +1369,7 @@ fn compute_ambient_hash(
 
 fn hash_const_interface(ctx: &mut HashCtx<'_>, c: &ConstHir) {
     ctx.h.update_str(&c.boogie_name);
-    match c.enclosing_type {
-        None => ctx.h.update_u8(0),
-        Some(eid) => {
-            ctx.h.update_u8(1);
-            ctx.def_ref(eid);
-        }
-    }
+    ctx.opt(c.enclosing_type, HashCtx::def_ref);
     ctx.h.update_bool(c.is_static);
     ctx.hash_ty(&c.ty);
     ctx.h.update_bool(c.is_ghost);
@@ -1636,13 +1381,7 @@ fn hash_function_interface(ctx: &mut HashCtx<'_>, f: &FunctionHir) {
     ctx.h.update_str(&f.boogie_name);
     ctx.h.update_str(&f.full_name);
     ctx.h.update_str(&format!("{:?}", f.kind));
-    match f.enclosing_datatype {
-        None => ctx.h.update_u8(0),
-        Some(eid) => {
-            ctx.h.update_u8(1);
-            ctx.def_ref(eid);
-        }
-    }
+    ctx.opt(f.enclosing_datatype, HashCtx::def_ref);
     ctx.h.update_bool(f.is_static);
     ctx.h.update_bool(f.is_ghost);
     ctx.h.update_bool(f.is_opaque);
@@ -1655,33 +1394,14 @@ fn hash_function_interface(ctx: &mut HashCtx<'_>, f: &FunctionHir) {
     ctx.opt_u64(f.resource_limit);
     ctx.opt_u64(f.time_limit);
     ctx.opt_usize(f.auto_reveal_depth);
-    ctx.h.update_usize(f.type_params.len());
-    for tp in &f.type_params {
-        ctx.hash_type_param(tp);
-    }
-    if let Some(kp) = f.k_param {
+    ctx.seq(&f.type_params, HashCtx::hash_type_param);
+    ctx.opt(f.k_param, |ctx, kp| {
         let cid = ctx.local_id(kp);
-        ctx.h.update_u8(1);
         ctx.h.update_u32(cid);
-    } else {
-        ctx.h.update_u8(0);
-    }
-    if let Some(this_p) = &f.this_param {
-        ctx.h.update_u8(1);
-        ctx.hash_var_decl(this_p);
-    } else {
-        ctx.h.update_u8(0);
-    }
-    ctx.h.update_usize(f.params.len());
-    for p in &f.params {
-        ctx.hash_var_decl(p);
-    }
-    if let Some(rv) = &f.return_var {
-        ctx.h.update_u8(1);
-        ctx.hash_var_decl(rv);
-    } else {
-        ctx.h.update_u8(0);
-    }
+    });
+    ctx.opt(f.this_param.as_ref(), HashCtx::hash_var_decl);
+    ctx.seq(&f.params, HashCtx::hash_var_decl);
+    ctx.opt(f.return_var.as_ref(), HashCtx::hash_var_decl);
     ctx.hash_ty(&f.return_ty);
     ctx.hash_specs(&f.requires);
     ctx.hash_specs(&f.ensures);
@@ -1695,13 +1415,7 @@ fn hash_method_interface(ctx: &mut HashCtx<'_>, m: &MethodHir) {
     ctx.h.update_str(&m.boogie_name);
     ctx.h.update_str(&m.full_name);
     ctx.h.update_str(&format!("{:?}", m.kind));
-    match m.enclosing_datatype {
-        None => ctx.h.update_u8(0),
-        Some(eid) => {
-            ctx.h.update_u8(1);
-            ctx.def_ref(eid);
-        }
-    }
+    ctx.opt(m.enclosing_datatype, HashCtx::def_ref);
     ctx.h.update_bool(m.is_static);
     ctx.h.update_bool(m.is_ghost);
     ctx.h.update_bool(m.is_test);
@@ -1719,31 +1433,14 @@ fn hash_method_interface(ctx: &mut HashCtx<'_>, m: &MethodHir) {
     ctx.opt_u64(m.resource_limit);
     ctx.opt_u64(m.time_limit);
     ctx.opt_usize(m.auto_reveal_depth);
-    ctx.h.update_usize(m.type_params.len());
-    for tp in &m.type_params {
-        ctx.hash_type_param(tp);
-    }
-    if let Some(kp) = m.k_param {
+    ctx.seq(&m.type_params, HashCtx::hash_type_param);
+    ctx.opt(m.k_param, |ctx, kp| {
         let cid = ctx.local_id(kp);
-        ctx.h.update_u8(1);
         ctx.h.update_u32(cid);
-    } else {
-        ctx.h.update_u8(0);
-    }
-    if let Some(this_p) = &m.this_param {
-        ctx.h.update_u8(1);
-        ctx.hash_var_decl(this_p);
-    } else {
-        ctx.h.update_u8(0);
-    }
-    ctx.h.update_usize(m.params.len());
-    for p in &m.params {
-        ctx.hash_var_decl(p);
-    }
-    ctx.h.update_usize(m.returns.len());
-    for r in &m.returns {
-        ctx.hash_var_decl(r);
-    }
+    });
+    ctx.opt(m.this_param.as_ref(), HashCtx::hash_var_decl);
+    ctx.seq(&m.params, HashCtx::hash_var_decl);
+    ctx.seq(&m.returns, HashCtx::hash_var_decl);
     ctx.hash_specs(&m.requires);
     ctx.hash_specs(&m.ensures);
     ctx.hash_exprs(&m.reads);
@@ -1754,110 +1451,106 @@ fn hash_method_interface(ctx: &mut HashCtx<'_>, m: &MethodHir) {
     ctx.h.update_bool(m.has_explicit_decreases);
 }
 
+fn summarize(
+    def_names: &HashMap<DefId, String>,
+    hash_interface: impl FnOnce(&mut HashCtx<'_>),
+    hash_body: impl FnOnce(&mut HashCtx<'_>),
+) -> MemberSummary {
+    let mut iface = HashCtx::new(def_names);
+    hash_interface(&mut iface);
+    let mut body = HashCtx::new(def_names);
+    hash_body(&mut body);
+
+    let mut direct_deps = iface.deps;
+    direct_deps.extend(body.deps);
+    let mut direct_reveals = iface.reveals;
+    direct_reveals.extend(body.reveals);
+
+    MemberSummary {
+        interface_hash: iface.h.finish(),
+        body_hash: body.h.finish(),
+        direct_deps,
+        direct_reveals,
+        conservative_all_bodies: iface.conservative_all_bodies || body.conservative_all_bodies,
+    }
+}
+
+/// Members whose dependencies cannot be tracked precisely hash every body.
+fn needs_all_bodies(
+    auto_reveal_depth: Option<usize>,
+    enclosing_datatype: Option<DefId>,
+    reference_type_ids: &BTreeSet<DefId>,
+) -> bool {
+    auto_reveal_depth.is_some_and(|d| d > 0)
+        || enclosing_datatype.is_some_and(|eid| reference_type_ids.contains(&eid))
+}
+
 fn summarize_function(
     f: &FunctionHir,
     def_names: &HashMap<DefId, String>,
-    class_ids: &BTreeSet<DefId>,
-    trait_ids: &BTreeSet<DefId>,
+    reference_type_ids: &BTreeSet<DefId>,
 ) -> MemberSummary {
-    let mut iface = HashCtx::new(def_names);
-    hash_function_interface(&mut iface, f);
-    let mut deps = iface.deps;
-    let mut reveals = iface.reveals;
-    let mut conservative = iface.conservative_all_bodies
-        || f.auto_reveal_depth.is_some_and(|d| d > 0)
-        || f.enclosing_datatype
-            .is_some_and(|eid| class_ids.contains(&eid) || trait_ids.contains(&eid));
-    let interface_hash = iface.h.finish();
-
-    let mut body = HashCtx::new(def_names);
-    body.hash_opt_expr(f.body.as_ref());
-    body.hash_opt_stmts(f.by_method.as_deref());
-    deps.extend(body.deps);
-    reveals.extend(body.reveals);
-    conservative |= body.conservative_all_bodies;
-    let body_hash = body.h.finish();
-
-    MemberSummary {
-        interface_hash,
-        body_hash,
-        direct_deps: deps,
-        direct_reveals: reveals,
-        conservative_all_bodies: conservative,
-    }
+    let mut summary = summarize(
+        def_names,
+        |ctx| hash_function_interface(ctx, f),
+        |ctx| {
+            ctx.hash_opt_expr(f.body.as_ref());
+            ctx.hash_opt_stmts(f.by_method.as_deref());
+        },
+    );
+    summary.conservative_all_bodies |= needs_all_bodies(
+        f.auto_reveal_depth,
+        f.enclosing_datatype,
+        reference_type_ids,
+    );
+    summary
 }
 
 fn summarize_method(
     m: &MethodHir,
     def_names: &HashMap<DefId, String>,
-    class_ids: &BTreeSet<DefId>,
-    trait_ids: &BTreeSet<DefId>,
+    reference_type_ids: &BTreeSet<DefId>,
 ) -> MemberSummary {
-    let mut iface = HashCtx::new(def_names);
-    hash_method_interface(&mut iface, m);
-    let mut deps = iface.deps;
-    let mut reveals = iface.reveals;
-    let mut conservative = iface.conservative_all_bodies
-        || m.auto_reveal_depth.is_some_and(|d| d > 0)
-        || m.enclosing_datatype
-            .is_some_and(|eid| class_ids.contains(&eid) || trait_ids.contains(&eid));
-    let interface_hash = iface.h.finish();
-
-    let mut body = HashCtx::new(def_names);
-    body.hash_opt_stmts(m.body.as_deref());
-    deps.extend(body.deps);
-    reveals.extend(body.reveals);
-    conservative |= body.conservative_all_bodies;
-    let body_hash = body.h.finish();
-
-    MemberSummary {
-        interface_hash,
-        body_hash,
-        direct_deps: deps,
-        direct_reveals: reveals,
-        conservative_all_bodies: conservative,
-    }
+    let mut summary = summarize(
+        def_names,
+        |ctx| hash_method_interface(ctx, m),
+        |ctx| ctx.hash_opt_stmts(m.body.as_deref()),
+    );
+    summary.conservative_all_bodies |= needs_all_bodies(
+        m.auto_reveal_depth,
+        m.enclosing_datatype,
+        reference_type_ids,
+    );
+    summary
 }
 
-fn summarize_const(c: &ConstHir, def_names: &HashMap<DefId, String>) -> ConstSummary {
-    let mut iface = HashCtx::new(def_names);
-    hash_const_interface(&mut iface, c);
-    let mut deps = iface.deps;
-    let interface_hash = iface.h.finish();
-
-    let mut body = HashCtx::new(def_names);
-    body.hash_opt_expr(c.init.as_ref());
-    deps.extend(body.deps);
-    let body_hash = body.h.finish();
-
-    ConstSummary {
-        interface_hash,
-        body_hash,
-        direct_deps: deps,
-    }
+fn summarize_const(c: &ConstHir, def_names: &HashMap<DefId, String>) -> MemberSummary {
+    summarize(
+        def_names,
+        |ctx| hash_const_interface(ctx, c),
+        |ctx| ctx.hash_opt_expr(c.init.as_ref()),
+    )
 }
 
 fn compute_all_bodies_digest(
     prog: &ResolvedProgram,
-    func_info: &HashMap<DefId, MemberSummary>,
-    const_info: &HashMap<DefId, ConstSummary>,
+    functions: &HashMap<DefId, (&FunctionHir, MemberSummary)>,
+    consts: &HashMap<DefId, (&ConstHir, MemberSummary)>,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    let mut funcs: Vec<_> = prog.functions.iter().collect();
-    funcs.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
+    let funcs = sorted_by_name(&prog.functions, |x| &x.boogie_name);
     h.update_usize(funcs.len());
     for f in funcs {
-        if let Some(info) = func_info.get(&f.id) {
+        if let Some((_, info)) = functions.get(&f.id) {
             h.update_str(&f.boogie_name);
             h.update(&info.interface_hash);
             h.update(&info.body_hash);
         }
     }
-    let mut consts: Vec<_> = prog.consts.iter().collect();
-    consts.sort_by(|a, b| a.boogie_name.cmp(&b.boogie_name));
-    h.update_usize(consts.len());
-    for c in consts {
-        if let Some(info) = const_info.get(&c.id) {
+    let sorted_consts = sorted_by_name(&prog.consts, |x| &x.boogie_name);
+    h.update_usize(sorted_consts.len());
+    for c in sorted_consts {
+        if let Some((_, info)) = consts.get(&c.id) {
             h.update_str(&c.boogie_name);
             h.update(&info.interface_hash);
             h.update(&info.body_hash);
@@ -1866,128 +1559,86 @@ fn compute_all_bodies_digest(
     h.finish()
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn compute_transitive_digest(
-    ambient_hash: &[u8; 32],
-    all_bodies_digest: &[u8; 32],
-    self_summary: &MemberSummary,
-    self_scc: Option<usize>,
-    funcs_by_id: &HashMap<DefId, &FunctionHir>,
-    methods_by_id: &HashMap<DefId, &MethodHir>,
-    consts_by_id: &HashMap<DefId, &ConstHir>,
-    func_info: &HashMap<DefId, MemberSummary>,
-    method_info: &HashMap<DefId, MemberSummary>,
-    const_info: &HashMap<DefId, ConstSummary>,
-    def_names: &HashMap<DefId, String>,
-) -> String {
-    let mut h = Sha256::new();
-    h.update_str("bayleaf-member-dep-v1");
-    h.update(ambient_hash);
-    h.update(&self_summary.interface_hash);
-    h.update(&self_summary.body_hash);
+impl DepGraph<'_> {
+    fn transitive_digest(&self, self_summary: &MemberSummary, self_scc: Option<usize>) -> String {
+        let mut h = Sha256::new();
+        h.update_str("bayleaf-member-dep-v1");
+        h.update(&self.ambient_hash);
+        h.update(&self_summary.interface_hash);
+        h.update(&self_summary.body_hash);
 
-    if self_summary.conservative_all_bodies {
-        h.update_u8(1);
-        h.update(all_bodies_digest);
-        return h.finish_hex();
-    }
-    h.update_u8(0);
-
-    let mut revealed: BTreeSet<DefId> = self_summary.direct_reveals.clone();
-    let mut seen_iface: BTreeSet<DefId> = BTreeSet::new();
-    let mut expanded_body: BTreeSet<DefId> = BTreeSet::new();
-    let mut queue: VecDeque<DefId> = self_summary.direct_deps.iter().copied().collect();
-    queue.extend(self_summary.direct_reveals.iter().copied());
-    let mut dep_records: Vec<(&str, u8, [u8; 32])> = Vec::new();
-
-    while let Some(dep_id) = queue.pop_front() {
-        if let Some(m) = methods_by_id.get(&dep_id) {
-            if seen_iface.insert(m.id)
-                && let Some(info) = method_info.get(&m.id)
-            {
-                dep_records.push((
-                    def_names.get(&m.id).map_or("", String::as_str),
-                    1,
-                    info.interface_hash,
-                ));
-            }
-            continue;
+        if self_summary.conservative_all_bodies {
+            h.update_u8(1);
+            h.update(&self.all_bodies_digest);
+            return h.finish_hex();
         }
-        if let Some(f) = funcs_by_id.get(&dep_id) {
-            if seen_iface.insert(f.id)
-                && let Some(info) = func_info.get(&f.id)
-            {
-                dep_records.push((
-                    def_names.get(&f.id).map_or("", String::as_str),
-                    2,
-                    info.interface_hash,
-                ));
-            }
-            let same_scc = self_scc.is_some() && self_scc == f.scc_id;
-            let include_body = !f.is_opaque || revealed.contains(&f.id) || same_scc;
-            if include_body
-                && expanded_body.insert(f.id)
-                && let Some(info) = func_info.get(&f.id)
-            {
-                if info.conservative_all_bodies {
-                    h.update_u8(9);
-                    h.update(all_bodies_digest);
-                    return h.finish_hex();
+        h.update_u8(0);
+
+        let mut revealed: BTreeSet<DefId> = self_summary.direct_reveals.clone();
+        let mut seen_iface: BTreeSet<DefId> = BTreeSet::new();
+        let mut expanded_body: BTreeSet<DefId> = BTreeSet::new();
+        let mut queue: VecDeque<DefId> = self_summary.direct_deps.iter().copied().collect();
+        queue.extend(self_summary.direct_reveals.iter().copied());
+        let mut dep_records: Vec<(&str, u8, [u8; 32])> = Vec::new();
+
+        while let Some(dep_id) = queue.pop_front() {
+            let name = def_name(self.def_names, dep_id);
+            if let Some(info) = self.methods.get(&dep_id) {
+                if seen_iface.insert(dep_id) {
+                    dep_records.push((name, 1, info.interface_hash));
                 }
-                dep_records.push((
-                    def_names.get(&f.id).map_or("", String::as_str),
-                    3,
-                    info.body_hash,
-                ));
-                for &r in &info.direct_reveals {
-                    if revealed.insert(r) {
-                        queue.push_back(r);
+                continue;
+            }
+            if let Some((f, info)) = self.functions.get(&dep_id) {
+                if seen_iface.insert(dep_id) {
+                    dep_records.push((name, 2, info.interface_hash));
+                }
+                let same_scc = self_scc.is_some() && self_scc == f.scc_id;
+                let include_body = !f.is_opaque || revealed.contains(&dep_id) || same_scc;
+                if include_body && expanded_body.insert(dep_id) {
+                    if info.conservative_all_bodies {
+                        h.update_u8(9);
+                        h.update(&self.all_bodies_digest);
+                        return h.finish_hex();
+                    }
+                    dep_records.push((name, 3, info.body_hash));
+                    for &r in &info.direct_reveals {
+                        if revealed.insert(r) {
+                            queue.push_back(r);
+                        }
+                    }
+                    for &next_dep in &info.direct_deps {
+                        if !seen_iface.contains(&next_dep) || !expanded_body.contains(&next_dep) {
+                            queue.push_back(next_dep);
+                        }
                     }
                 }
-                for &next_dep in &info.direct_deps {
-                    if !seen_iface.contains(&next_dep) || !expanded_body.contains(&next_dep) {
-                        queue.push_back(next_dep);
-                    }
+                continue;
+            }
+            if let Some((c, info)) = self.consts.get(&dep_id) {
+                if seen_iface.insert(dep_id) {
+                    dep_records.push((name, 4, info.interface_hash));
                 }
-            }
-            continue;
-        }
-        if let Some(c) = consts_by_id.get(&dep_id) {
-            if seen_iface.insert(c.id)
-                && let Some(info) = const_info.get(&c.id)
-            {
-                dep_records.push((
-                    def_names.get(&c.id).map_or("", String::as_str),
-                    4,
-                    info.interface_hash,
-                ));
-            }
-            let include_body = !c.is_opaque || revealed.contains(&c.id);
-            if include_body
-                && expanded_body.insert(c.id)
-                && let Some(info) = const_info.get(&c.id)
-            {
-                dep_records.push((
-                    def_names.get(&c.id).map_or("", String::as_str),
-                    5,
-                    info.body_hash,
-                ));
-                for &next_dep in &info.direct_deps {
-                    if !seen_iface.contains(&next_dep) || !expanded_body.contains(&next_dep) {
-                        queue.push_back(next_dep);
+                let include_body = !c.is_opaque || revealed.contains(&dep_id);
+                if include_body && expanded_body.insert(dep_id) {
+                    dep_records.push((name, 5, info.body_hash));
+                    for &next_dep in &info.direct_deps {
+                        if !seen_iface.contains(&next_dep) || !expanded_body.contains(&next_dep) {
+                            queue.push_back(next_dep);
+                        }
                     }
                 }
             }
         }
-    }
 
-    dep_records.sort_unstable();
-    h.update_usize(dep_records.len());
-    for (name, tag, digest) in dep_records {
-        h.update_u8(tag);
-        h.update_str(name);
-        h.update(&digest);
-    }
+        dep_records.sort_unstable();
+        h.update_usize(dep_records.len());
+        for (name, tag, digest) in dep_records {
+            h.update_u8(tag);
+            h.update_str(name);
+            h.update(&digest);
+        }
 
-    h.finish_hex()
+        h.finish_hex()
+    }
 }

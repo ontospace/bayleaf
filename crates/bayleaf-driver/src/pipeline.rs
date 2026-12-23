@@ -3,8 +3,8 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use bayleaf_core::{
-    DafnyOptions, ExitValue, LogFormatKind, LogMemberResult, SourceFile, SourceMap, Span,
-    format_json_log, format_parse_error_summary, format_resolve_error_summary, write_csv_log,
+    DafnyOptions, Diagnostic, ExitValue, LogFormatKind, LogMemberResult, SourceFile, SourceMap,
+    Span, format_json_log, format_parse_error_summary, format_resolve_error_summary, write_csv_log,
     write_json_log, write_text_log, write_trx_log,
 };
 use bayleaf_resolve::types::Ty;
@@ -25,6 +25,33 @@ pub fn validate_options(opts: &DafnyOptions, stdout: &mut impl io::Write) -> Res
     Ok(())
 }
 
+/// The in-memory stdin override if given, else real stdin when `--stdin` was passed.
+pub fn read_stdin_if_requested(
+    opts: &DafnyOptions,
+    stdin_override: Option<String>,
+    stdout: &mut impl io::Write,
+) -> Result<Option<String>, ExitValue> {
+    if stdin_override.is_some() || !opts.stdin {
+        return Ok(stdin_override);
+    }
+    let mut buf = String::new();
+    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+        let _ = writeln!(stdout, "Error reading stdin: {err}");
+        return Err(ExitValue::PreprocessingError);
+    }
+    Ok(Some(buf))
+}
+
+pub fn write_diagnostic(
+    diag: &Diagnostic,
+    sources: &SourceMap,
+    opts: &DafnyOptions,
+    stdout: &mut impl io::Write,
+) {
+    let rendered = diag.render(sources, opts.use_basename_for_filename, opts.show_snippets);
+    let _ = stdout.write_all(rendered.as_bytes());
+}
+
 pub fn load_and_parse(
     opts: &DafnyOptions,
     stdin_override: Option<String>,
@@ -38,18 +65,7 @@ pub fn load_and_parse(
         return Err(ExitValue::PreprocessingError);
     }
 
-    let stdin_text = if let Some(s) = stdin_override {
-        Some(s)
-    } else if opts.stdin {
-        let mut buf = String::new();
-        if let Err(err) = io::stdin().read_to_string(&mut buf) {
-            let _ = writeln!(stdout, "Error reading stdin: {err}");
-            return Err(ExitValue::PreprocessingError);
-        }
-        Some(buf)
-    } else {
-        None
-    };
+    let stdin_text = read_stdin_if_requested(opts, stdin_override, stdout)?;
 
     let mut sources = SourceMap::new();
     let loaded = load_program_with_includes(&mut sources, &opts.inputs, stdin_text, opts);
@@ -60,9 +76,7 @@ pub fn load_and_parse(
 
     if !loaded.diagnostics.is_empty() {
         for diag in &loaded.diagnostics {
-            let rendered =
-                diag.render(&sources, opts.use_basename_for_filename, opts.show_snippets);
-            let _ = stdout.write_all(rendered.as_bytes());
+            write_diagnostic(diag, &sources, opts, stdout);
         }
         if let Some(exit) = loaded.exit_override {
             return Err(exit);
@@ -88,23 +102,13 @@ pub fn resolve_loaded(
     match resolve_units(&program.loaded.units, opts) {
         Ok(r) => {
             for diag in &r.warnings {
-                let rendered = diag.render(
-                    &program.sources,
-                    opts.use_basename_for_filename,
-                    opts.show_snippets,
-                );
-                let _ = stdout.write_all(rendered.as_bytes());
+                write_diagnostic(diag, &program.sources, opts, stdout);
             }
             Ok(r)
         }
         Err(diags) => {
             for diag in &diags {
-                let rendered = diag.render(
-                    &program.sources,
-                    opts.use_basename_for_filename,
-                    opts.show_snippets,
-                );
-                let _ = stdout.write_all(rendered.as_bytes());
+                write_diagnostic(diag, &program.sources, opts, stdout);
             }
             let _ = stdout.write_all(
                 format_resolve_error_summary(diags.len(), &program.primary_basename).as_bytes(),

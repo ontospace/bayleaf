@@ -50,11 +50,9 @@ normalize_tag() {
 }
 
 fetch_latest_tag() {
-    local auth_header=()
-    if [ -n "${GH_TOKEN:-}" ]; then
-        auth_header=(-H "Authorization: Bearer $GH_TOKEN")
-    elif [ -n "${GITHUB_TOKEN:-}" ]; then
-        auth_header=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    local auth_header=() token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [ -n "$token" ]; then
+        auth_header=(-H "Authorization: Bearer $token")
     fi
 
     local json tag=""
@@ -188,14 +186,17 @@ lit_changes = []
 for status, path in files:
     if path.startswith("Source/IntegrationTests/TestFiles/LitTests/LitTest"):
         lit_changes.append(f"`{status}` `{path}`")
-    placed = False
     for label, prefixes in BUCKETS:
-        if any(path.startswith(p) for p in prefixes):
+        if path.startswith(prefixes):
             grouped[label].append(f"`{status}` `{path}`")
-            placed = True
             break
-    if not placed:
+    else:
         other.append(f"`{status}` `{path}`")
+
+def bullets(items, limit, noun):
+    out.extend(f"- {item}" for item in items[:limit])
+    if len(items) > limit:
+        out.append(f"- ... and {len(items) - limit} more {noun}")
 
 out = [
     f"# Upstream Dafny Diff (`{pinned}..{target}`)",
@@ -210,15 +211,11 @@ for label, _ in BUCKETS:
     items = grouped[label]
     if items:
         out.append(f"### {label} ({len(items)})")
-        out.extend(f"- {item}" for item in items[:50])
-        if len(items) > 50:
-            out.append(f"- ... and {len(items) - 50} more files")
+        bullets(items, 50, "files")
         out.append("")
 if other:
     out.append(f"### Other Upstream Paths ({len(other)})")
-    out.extend(f"- {item}" for item in other[:30])
-    if len(other) > 30:
-        out.append(f"- ... and {len(other) - 30} more files")
+    bullets(other, 30, "files")
     out.append("")
 
 out.append("## `Source/DafnyCore/DafnyPrelude.bpl` Diff")
@@ -238,18 +235,14 @@ out.append("")
 out.append(f"## Added / Modified / Removed LitTests ({len(lit_changes)})")
 out.append("")
 if lit_changes:
-    out.extend(f"- {item}" for item in lit_changes[:100])
-    if len(lit_changes) > 100:
-        out.append(f"- ... and {len(lit_changes) - 100} more LitTest changes")
+    bullets(lit_changes, 100, "LitTest changes")
 else:
     out.append("No LitTest changes.")
 out.append("")
 
 out.append(f"## Commit Log (`{pinned}..{target}`)")
 out.append("")
-out.extend(f"- `{c}`" for c in commits[:100])
-if len(commits) > 100:
-    out.append(f"- ... and {len(commits) - 100} more commits")
+bullets([f"`{c}`" for c in commits], 100, "commits")
 print("\n".join(out))
 PY
 )"
@@ -341,27 +334,15 @@ PY
 import pathlib, re, sys
 bare, driver_p, doo_p = sys.argv[1:4]
 
-driver_path = pathlib.Path(driver_p)
-driver_src = driver_path.read_text()
-new_driver, n1 = re.subn(
-    r'(const DAFNY_COMPAT_VERSION: &str = ")[^"]+(";)',
-    rf'\g<1>{bare}\g<2>',
-    driver_src,
-)
-if n1 != 1:
-    raise SystemExit("failed to update DAFNY_COMPAT_VERSION")
-driver_path.write_text(new_driver)
+def bump(source_p, decl, value):
+    path = pathlib.Path(source_p)
+    source, count = re.subn(rf'({decl}: &str = ")[^"]+(";)', rf'\g<1>{value}\g<2>', path.read_text())
+    if count != 1:
+        raise SystemExit(f"failed to update {decl.split()[-1]}")
+    path.write_text(source)
 
-doo_path = pathlib.Path(doo_p)
-doo_src = doo_path.read_text()
-new_doo, n2 = re.subn(
-    r'(pub const BUNDLED_DAFNY_VERSION: &str = ")[^"]+(";)',
-    rf'\g<1>{bare}.0\g<2>',
-    doo_src,
-)
-if n2 != 1:
-    raise SystemExit("failed to update BUNDLED_DAFNY_VERSION")
-doo_path.write_text(new_doo)
+bump(driver_p, "const DAFNY_COMPAT_VERSION", bare)
+bump(doo_p, "pub const BUNDLED_DAFNY_VERSION", f"{bare}.0")
 PY
 
     echo "Updated workspace assets and version constants to $tag."

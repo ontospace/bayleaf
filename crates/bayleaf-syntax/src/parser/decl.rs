@@ -7,7 +7,7 @@ use crate::model::ast::{
     TypeDecl, TypeSynonymRhs, Witness,
 };
 use crate::model::token::TokenKind;
-use crate::parser::{Parser, is_ident_like};
+use crate::parser::{Parser, is_ident_like, is_ident_or_int};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclFixity {
@@ -15,13 +15,6 @@ enum DeclFixity {
     Twostate,
     Least,
     Greatest,
-}
-
-#[derive(Clone, Copy)]
-enum ModifierAction {
-    Continue,
-    Copredicate,
-    Colemma,
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +40,7 @@ impl Parser<'_> {
         decl
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_top_decl_inner(
         &mut self,
         attrs: Vec<Attribute>,
@@ -54,52 +48,45 @@ impl Parser<'_> {
     ) -> Option<TopDecl> {
         let mut is_abstract = false;
         let mut is_replaceable = false;
-        let mut is_static = false;
-        let mut is_ghost = false;
-        let mut is_opaque = false;
-        let mut fixity = DeclFixity::Normal;
+        let mut mods = DeclModifiers {
+            is_static: false,
+            is_ghost: false,
+            is_opaque: false,
+            fixity: DeclFixity::Normal,
+        };
 
-        while let Some(override_decl) = self.consume_decl_modifier(
-            &mut is_abstract,
-            &mut is_replaceable,
-            &mut is_static,
-            &mut is_ghost,
-            &mut is_opaque,
-            &mut fixity,
-        ) {
-            match override_decl {
-                ModifierAction::Continue => {}
-                ModifierAction::Copredicate => {
-                    return Some(TopDecl::Function(self.parse_function(
-                        attrs,
-                        DeclModifiers {
-                            is_static,
-                            is_ghost,
-                            is_opaque,
-                            fixity: DeclFixity::Greatest,
-                        },
-                    )));
+        loop {
+            match self.peek_kind(0) {
+                TokenKind::KwAbstract => is_abstract = true,
+                TokenKind::KwStatic => mods.is_static = true,
+                TokenKind::KwGhost => mods.is_ghost = true,
+                TokenKind::KwOpaque => mods.is_opaque = true,
+                TokenKind::KwTwostate => mods.fixity = DeclFixity::Twostate,
+                TokenKind::KwLeast | TokenKind::KwInductive => mods.fixity = DeclFixity::Least,
+                TokenKind::KwGreatest => mods.fixity = DeclFixity::Greatest,
+                TokenKind::Ident(s) if s == "replaceable" => {
+                    is_abstract = true;
+                    is_replaceable = true;
                 }
-                ModifierAction::Colemma => {
-                    return Some(TopDecl::Method(self.parse_method(
-                        attrs,
-                        DeclModifiers {
-                            is_static,
-                            is_ghost,
-                            is_opaque,
-                            fixity: DeclFixity::Greatest,
-                        },
-                    )));
+                TokenKind::KwCopredicate => {
+                    mods.fixity = DeclFixity::Greatest;
+                    return Some(TopDecl::Function(self.parse_function(attrs, mods)));
                 }
+                TokenKind::KwColemma => {
+                    mods.fixity = DeclFixity::Greatest;
+                    return Some(TopDecl::Method(self.parse_method(attrs, mods)));
+                }
+                _ => break,
             }
+            self.advance();
         }
 
-        let mods = DeclModifiers {
+        let DeclModifiers {
             is_static,
             is_ghost,
             is_opaque,
             fixity,
-        };
+        } = mods;
         match self.peek_kind(0) {
             TokenKind::KwModule => Some(TopDecl::Module(self.parse_module(
                 attrs,
@@ -144,74 +131,42 @@ impl Parser<'_> {
         }
     }
 
-    fn consume_decl_modifier(
-        &mut self,
-        is_abstract: &mut bool,
-        is_replaceable: &mut bool,
-        is_static: &mut bool,
-        is_ghost: &mut bool,
-        is_opaque: &mut bool,
-        fixity: &mut DeclFixity,
-    ) -> Option<ModifierAction> {
-        match self.peek_kind(0) {
-            TokenKind::KwAbstract => *is_abstract = true,
-            TokenKind::KwStatic => *is_static = true,
-            TokenKind::KwGhost => *is_ghost = true,
-            TokenKind::KwOpaque => *is_opaque = true,
-            TokenKind::KwTwostate => *fixity = DeclFixity::Twostate,
-            TokenKind::KwLeast | TokenKind::KwInductive => *fixity = DeclFixity::Least,
-            TokenKind::KwGreatest => *fixity = DeclFixity::Greatest,
-            TokenKind::Ident(s) if s == "replaceable" => {
-                *is_abstract = true;
-                *is_replaceable = true;
-            }
-            TokenKind::KwCopredicate => {
-                return Some(ModifierAction::Copredicate);
-            }
-            TokenKind::KwColemma => {
-                return Some(ModifierAction::Colemma);
-            }
-            _ => return None,
-        }
-        self.advance();
-        Some(ModifierAction::Continue)
-    }
-
     fn apply_options_attrs(&mut self, attrs: &[Attribute]) {
-        for attr in attrs {
-            if attr.name != "options" {
+        let args = attrs
+            .iter()
+            .filter(|a| a.name == "options")
+            .flat_map(|a| &a.args);
+        for arg in args {
+            let Expr::StringLit(s, _, _) = arg else {
                 continue;
-            }
-            for arg in &attr.args {
-                if let Expr::StringLit(s, _, _) = arg {
-                    for tok in s.split_whitespace() {
-                        if let Some((k, v)) = tok.split_once([':', '=']) {
-                            match k.trim_start_matches(['-', '/']) {
-                                "function-syntax" | "functionSyntax" => {
-                                    if v == "3" {
-                                        self.opts.function_syntax = FunctionSyntax::V3;
-                                    } else if v == "4" {
-                                        self.opts.function_syntax = FunctionSyntax::V4;
-                                    }
-                                }
-                                "quantifier-syntax" | "quantifierSyntax" => {
-                                    if v == "3" {
-                                        self.opts.quantifier_syntax = QuantifierSyntax::Version3;
-                                    } else if v == "4" {
-                                        self.opts.quantifier_syntax = QuantifierSyntax::Version4;
-                                    }
-                                }
-                                "general-traits" | "generalTraits" => {
-                                    if v == "datatype" {
-                                        self.opts.general_traits = GeneralTraits::Datatype;
-                                    } else if v == "full" {
-                                        self.opts.general_traits = GeneralTraits::Full;
-                                    }
-                                }
-                                _ => {}
-                            }
+            };
+            for tok in s.split_whitespace() {
+                let Some((k, v)) = tok.split_once([':', '=']) else {
+                    continue;
+                };
+                match k.trim_start_matches(['-', '/']) {
+                    "function-syntax" | "functionSyntax" => {
+                        if v == "3" {
+                            self.opts.function_syntax = FunctionSyntax::V3;
+                        } else if v == "4" {
+                            self.opts.function_syntax = FunctionSyntax::V4;
                         }
                     }
+                    "quantifier-syntax" | "quantifierSyntax" => {
+                        if v == "3" {
+                            self.opts.quantifier_syntax = QuantifierSyntax::Version3;
+                        } else if v == "4" {
+                            self.opts.quantifier_syntax = QuantifierSyntax::Version4;
+                        }
+                    }
+                    "general-traits" | "generalTraits" => {
+                        if v == "datatype" {
+                            self.opts.general_traits = GeneralTraits::Datatype;
+                        } else if v == "full" {
+                            self.opts.general_traits = GeneralTraits::Full;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -231,30 +186,14 @@ impl Parser<'_> {
         for seg in &name {
             self.check_declared_ident(seg, false);
         }
-        let mut is_replaces = false;
-        let refines = if self.eat(&TokenKind::KwRefines) {
-            if self.eat(&TokenKind::KwReplaces) {
-                is_replaces = true;
-            }
-            Some(self.parse_qualified_ident("refined module name expected"))
-        } else if self.eat(&TokenKind::KwReplaces) {
-            is_replaces = true;
-            Some(self.parse_qualified_ident("refined module name expected"))
-        } else {
-            None
-        };
+        let has_refines = self.eat(&TokenKind::KwRefines);
+        let is_replaces = self.eat(&TokenKind::KwReplaces);
+        let refines = (has_refines || is_replaces)
+            .then(|| self.parse_qualified_ident("refined module name expected"));
         self.expect(&TokenKind::LBrace, "'{' expected in module declaration");
         let mut decls = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            let prev = self.pos;
-            if let Some(d) = self.parse_top_decl(false) {
-                decls.push(d);
-            } else if self.pos == prev {
-                let sp = self.current().span;
-                self.error(sp, "unexpected token inside module");
-                self.advance();
-                self.synchronize_decl();
-            }
+            self.parse_decl_into(&mut decls, false, "unexpected token inside module");
         }
         let end = self.expect(&TokenKind::RBrace, "'}' expected at end of module");
         self.opts = saved_opts;
@@ -274,22 +213,14 @@ impl Parser<'_> {
         let start = self.advance().span; // import
         let opened = self.eat(&TokenKind::KwOpened);
         let first = self.parse_qualified_ident("module path expected in import");
-        let (local_name, target, is_abstract) = if first.len() == 1 {
-            if self.eat(&TokenKind::Eq) {
-                (
-                    first.into_iter().next(),
-                    self.parse_qualified_ident("module target expected in import"),
-                    false,
-                )
-            } else if self.eat(&TokenKind::Colon) {
-                (
-                    first.into_iter().next(),
-                    self.parse_qualified_ident("module target expected in import"),
-                    true,
-                )
-            } else {
-                (None, first, false)
-            }
+        let aliased = first.len() == 1 && (self.at(&TokenKind::Eq) || self.at(&TokenKind::Colon));
+        let (local_name, target, is_abstract) = if aliased {
+            let is_abstract = self.advance().kind == TokenKind::Colon;
+            (
+                first.into_iter().next(),
+                self.parse_qualified_ident("module target expected in import"),
+                is_abstract,
+            )
         } else {
             (None, first, false)
         };
@@ -325,8 +256,7 @@ impl Parser<'_> {
 
     fn parse_export(&mut self, attrs: Vec<Attribute>) -> ExportDecl {
         let start = self.advance().span; // export
-        let name = if (is_ident_like(self.peek_kind(0))
-            || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
+        let name = if is_ident_or_int(self.peek_kind(0))
             && !matches!(
                 self.peek_kind(0),
                 TokenKind::KwExtends | TokenKind::KwProvides | TokenKind::KwReveals
@@ -378,13 +308,7 @@ impl Parser<'_> {
                 });
             } else {
                 let mut path = vec![self.parse_ident_or_int("export item name expected")];
-                while self.at(&TokenKind::Dot)
-                    && (is_ident_like(self.peek_kind(1))
-                        || matches!(self.peek_kind(1), TokenKind::IntLit(_)))
-                {
-                    self.advance();
-                    path.push(self.parse_ident_or_int("export item name expected"));
-                }
+                self.parse_dotted_tail(&mut path, "export item name expected");
                 let all_members = if self.eat(&TokenKind::Dot) {
                     self.expect(&TokenKind::Star, "'*' expected after '.' in export item");
                     true
@@ -411,9 +335,7 @@ impl Parser<'_> {
         let name = self.parse_ident("datatype name expected");
         self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
-        let mut is_refining = self.eat(&TokenKind::Ellipsis);
-        let extends = self.parse_extends();
-        is_refining |= self.eat(&TokenKind::Ellipsis);
+        let (is_refining, extends) = self.parse_refining_extends();
         let mut ctors = Vec::new();
         if self.eat(&TokenKind::Eq) {
             let _ = self.eat(&TokenKind::Pipe);
@@ -452,12 +374,7 @@ impl Parser<'_> {
                 }
             }
         }
-        let members = if self.at(&TokenKind::LBrace) {
-            self.parse_class_body()
-        } else {
-            let _ = self.eat(&TokenKind::Semi);
-            Vec::new()
-        };
+        let members = self.parse_optional_members();
         let end = self.prev_span();
         DatatypeDecl {
             attrs,
@@ -478,9 +395,7 @@ impl Parser<'_> {
         let name = self.parse_ident("class name expected");
         self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
-        let mut is_refining = self.eat(&TokenKind::Ellipsis);
-        let extends = self.parse_extends();
-        is_refining |= self.eat(&TokenKind::Ellipsis);
+        let (is_refining, extends) = self.parse_refining_extends();
         let members = self.parse_class_body();
         let end = self.prev_span();
         ClassDecl {
@@ -500,9 +415,7 @@ impl Parser<'_> {
         let name = self.parse_ident("trait name expected");
         self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
-        let mut is_refining = self.eat(&TokenKind::Ellipsis);
-        let extends = self.parse_extends();
-        is_refining |= self.eat(&TokenKind::Ellipsis);
+        let (is_refining, extends) = self.parse_refining_extends();
         let members = self.parse_class_body();
         let end = self.prev_span();
         TraitDecl {
@@ -513,6 +426,23 @@ impl Parser<'_> {
             extends,
             members,
             span: start.merge(end),
+        }
+    }
+
+    /// `[...] [extends T, ...] [...]`; an ellipsis on either side marks a refinement.
+    fn parse_refining_extends(&mut self) -> (bool, Vec<crate::model::ast::TypeExpr>) {
+        let mut is_refining = self.eat(&TokenKind::Ellipsis);
+        let extends = self.parse_extends();
+        is_refining |= self.eat(&TokenKind::Ellipsis);
+        (is_refining, extends)
+    }
+
+    fn parse_optional_members(&mut self) -> Vec<TopDecl> {
+        if self.at(&TokenKind::LBrace) {
+            self.parse_class_body()
+        } else {
+            let _ = self.eat(&TokenKind::Semi);
+            Vec::new()
         }
     }
 
@@ -531,15 +461,7 @@ impl Parser<'_> {
         self.expect(&TokenKind::LBrace, "'{' expected for body");
         let mut members = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            let prev = self.pos;
-            if let Some(m) = self.parse_top_decl(true) {
-                members.push(m);
-            } else if self.pos == prev {
-                let sp = self.current().span;
-                self.error(sp, "unexpected token in member body");
-                self.advance();
-                self.synchronize_decl();
-            }
+            self.parse_decl_into(&mut members, true, "unexpected token in member body");
         }
         self.expect(&TokenKind::RBrace, "'}' expected");
         members
@@ -583,12 +505,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let members = if self.at(&TokenKind::LBrace) {
-            self.parse_class_body()
-        } else {
-            let _ = self.eat(&TokenKind::Semi);
-            Vec::new()
-        };
+        let members = self.parse_optional_members();
         let end = self.prev_span();
         TypeDecl {
             attrs,
@@ -610,9 +527,7 @@ impl Parser<'_> {
         let name = self.parse_ident("newtype name expected");
         self.check_declared_ident(&name, false);
         let type_params = self.parse_type_params();
-        let mut is_refining = self.eat(&TokenKind::Ellipsis);
-        let extends = self.parse_extends();
-        is_refining |= self.eat(&TokenKind::Ellipsis);
+        let (is_refining, extends) = self.parse_refining_extends();
         let mut base = None;
         let mut constraint_binder = None;
         let mut constraint = None;
@@ -636,12 +551,7 @@ impl Parser<'_> {
                 witness = self.parse_optional_witness();
             }
         }
-        let members = if self.at(&TokenKind::LBrace) {
-            self.parse_class_body()
-        } else {
-            let _ = self.eat(&TokenKind::Semi);
-            Vec::new()
-        };
+        let members = self.parse_optional_members();
         let end = self.prev_span();
         NewtypeDecl {
             attrs,
@@ -660,12 +570,10 @@ impl Parser<'_> {
 
     fn parse_optional_witness(&mut self) -> Option<Witness> {
         let is_ghost =
-            if self.at(&TokenKind::KwGhost) && matches!(self.peek_kind(1), TokenKind::KwWitness) {
-                self.advance();
-                true
-            } else {
-                false
-            };
+            self.at(&TokenKind::KwGhost) && matches!(self.peek_kind(1), TokenKind::KwWitness);
+        if is_ghost {
+            self.advance();
+        }
         if !self.eat(&TokenKind::KwWitness) {
             return None;
         }
@@ -853,10 +761,7 @@ impl Parser<'_> {
                 self.advance();
                 None
             } else {
-                let prev_semi = self.allow_stmt_expr_semi;
-                self.allow_stmt_expr_semi = true;
-                let e = self.parse_expr();
-                self.allow_stmt_expr_semi = prev_semi;
+                let e = self.parse_expr_with_stmt_semi(true);
                 self.expect(&TokenKind::RBrace, "'}' expected after function body");
                 Some(e)
             }
@@ -941,11 +846,7 @@ impl Parser<'_> {
             (p, r)
         };
         let specs = self.parse_spec_clauses();
-        let body = if self.at(&TokenKind::LBrace) {
-            Some(self.parse_block_stmt())
-        } else {
-            None
-        };
+        let body = self.parse_optional_block();
         let end = self.prev_span();
         MethodDecl {
             attrs,
@@ -984,11 +885,7 @@ impl Parser<'_> {
             (p, y)
         };
         let specs = self.parse_spec_clauses();
-        let body = if self.at(&TokenKind::LBrace) {
-            Some(self.parse_block_stmt())
-        } else {
-            None
-        };
+        let body = self.parse_optional_block();
         let end = self.prev_span();
         IteratorDecl {
             attrs,
@@ -1077,11 +974,7 @@ impl Parser<'_> {
                 (Some(n), t)
             };
             let default = if self.eat(&TokenKind::ColonEq) {
-                let prev_semi = self.allow_stmt_expr_semi;
-                self.allow_stmt_expr_semi = true;
-                let d = self.parse_expr();
-                self.allow_stmt_expr_semi = prev_semi;
-                Some(d)
+                Some(self.parse_expr_with_stmt_semi(true))
             } else {
                 None
             };
@@ -1104,20 +997,16 @@ impl Parser<'_> {
         params
     }
 
-    pub(crate) fn parse_spec_clauses(&mut self) -> Vec<SpecClause> {
-        self.parse_spec_clauses_inner()
-    }
-
     pub(crate) fn parse_lambda_spec_clauses(&mut self) -> Vec<SpecClause> {
         let prev_unparen = self.allow_unparen_lambda;
         self.allow_unparen_lambda = false;
-        let specs = self.parse_spec_clauses_inner();
+        let specs = self.parse_spec_clauses();
         self.allow_unparen_lambda = prev_unparen;
         specs
     }
 
     #[allow(clippy::too_many_lines)]
-    fn parse_spec_clauses_inner(&mut self) -> Vec<SpecClause> {
+    pub(crate) fn parse_spec_clauses(&mut self) -> Vec<SpecClause> {
         let mut specs = Vec::new();
         loop {
             let start = self.current().span;
@@ -1143,78 +1032,66 @@ impl Parser<'_> {
                     let attrs = self.parse_attributes();
                     let label = self.try_parse_colon_label();
                     let expr = self.parse_expr();
-                    let _ = self.eat(&TokenKind::Semi);
-                    let end = self.prev_span();
                     specs.push(SpecClause::Requires {
                         attrs,
                         is_free,
                         is_yield,
                         label,
                         expr,
-                        span: start.merge(end),
+                        span: self.end_spec_clause(start),
                     });
                 }
                 TokenKind::KwEnsures => {
                     self.advance();
                     let attrs = self.parse_attributes();
                     let expr = self.parse_expr();
-                    let _ = self.eat(&TokenKind::Semi);
-                    let end = self.prev_span();
                     specs.push(SpecClause::Ensures {
                         attrs,
                         is_free,
                         is_yield,
                         expr,
-                        span: start.merge(end),
+                        span: self.end_spec_clause(start),
                     });
                 }
                 TokenKind::KwReads => {
                     self.advance();
                     let attrs = self.parse_attributes();
                     let frames = self.parse_frame_list();
-                    let _ = self.eat(&TokenKind::Semi);
-                    let end = self.prev_span();
                     specs.push(SpecClause::Reads {
                         attrs,
                         is_yield,
                         frames,
-                        span: start.merge(end),
+                        span: self.end_spec_clause(start),
                     });
                 }
                 TokenKind::KwModifies => {
                     self.advance();
                     let attrs = self.parse_attributes();
                     let frames = self.parse_frame_list();
-                    let _ = self.eat(&TokenKind::Semi);
-                    let end = self.prev_span();
                     specs.push(SpecClause::Modifies {
                         attrs,
                         frames,
-                        span: start.merge(end),
+                        span: self.end_spec_clause(start),
                     });
                 }
                 TokenKind::KwDecreases => {
                     self.advance();
                     let attrs = self.parse_attributes();
                     let items = self.parse_decreases_list();
-                    let _ = self.eat(&TokenKind::Semi);
-                    let end = self.prev_span();
                     specs.push(SpecClause::Decreases {
                         attrs,
                         items,
-                        span: start.merge(end),
+                        span: self.end_spec_clause(start),
                     });
                 }
                 TokenKind::KwInvariant => {
                     self.advance();
                     let attrs = self.parse_attributes();
                     let expr = self.parse_expr();
-                    let _ = self.eat(&TokenKind::Semi);
-                    let end = self.prev_span();
                     specs.push(SpecClause::Invariant {
                         attrs,
                         expr,
-                        span: start.merge(end),
+                        span: self.end_spec_clause(start),
                     });
                 }
                 _ => {
@@ -1226,6 +1103,12 @@ impl Parser<'_> {
             }
         }
         specs
+    }
+
+    /// Consume the optional `;` after a specification clause and return the clause span.
+    fn end_spec_clause(&mut self, start: bayleaf_core::Span) -> bayleaf_core::Span {
+        let _ = self.eat(&TokenKind::Semi);
+        start.merge(self.prev_span())
     }
 
     pub(crate) fn parse_frame_list(&mut self) -> Vec<FrameExpr> {

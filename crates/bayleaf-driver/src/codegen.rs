@@ -45,7 +45,6 @@ pub fn run_codegen(
             &program.primary_basename,
             opts,
             stdout,
-            false,
         );
         if verify_exit != ExitValue::Success {
             return verify_exit;
@@ -118,17 +117,11 @@ fn write_translated_files(
         return ExitValue::CompileError;
     }
 
-    let base_dir = opts
-        .inputs
-        .first()
-        .and_then(|p| p.parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let base_dir = input_dir(opts);
     let out_dir = opts
         .output_path
         .as_deref()
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(non_empty_parent)
         .unwrap_or(base_dir);
 
     for (idx, (rel_path, content)) in generated.files.iter().enumerate() {
@@ -147,32 +140,49 @@ fn write_translated_files(
     ExitValue::Success
 }
 
+fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Directory of the first input file, or `.`.
+fn input_dir(opts: &DafnyOptions) -> &Path {
+    opts.inputs
+        .first()
+        .and_then(|p| non_empty_parent(p))
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Write the generated sources into a fresh temporary directory.
+fn write_temp_sources(
+    kind: &str,
+    generated: &GeneratedCode,
+    stdout: &mut impl io::Write,
+) -> Result<PathBuf, ExitValue> {
+    let work_dir = make_temp_dir(kind).map_err(|err| {
+        let _ = writeln!(stdout, "Error creating temporary {kind} directory: {err}");
+        ExitValue::PreprocessingError
+    })?;
+    if let Err(err) = write_generated_in_dir(&work_dir, generated) {
+        let _ = writeln!(stdout, "Error writing generated source: {err}");
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(ExitValue::CompileError);
+    }
+    Ok(work_dir)
+}
+
 fn build_artifact(
     opts: &DafnyOptions,
     target: Target,
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let work_dir = match make_temp_dir("build") {
+    let work_dir = match write_temp_sources("build", generated, stdout) {
         Ok(dir) => dir,
-        Err(err) => {
-            let _ = writeln!(stdout, "Error creating temporary build directory: {err}");
-            return ExitValue::PreprocessingError;
-        }
+        Err(exit) => return exit,
     };
-    if let Err(err) = write_generated_in_dir(&work_dir, generated) {
-        let _ = writeln!(stdout, "Error writing generated source: {err}");
-        let _ = fs::remove_dir_all(&work_dir);
-        return ExitValue::CompileError;
-    }
 
     let entry_src = work_dir.join(&generated.entry_file);
-    let default_out_dir = opts
-        .inputs
-        .first()
-        .and_then(|p| p.parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let default_out_dir = input_dir(opts);
     let stem = generated
         .entry_file
         .file_stem()
@@ -211,6 +221,10 @@ fn write_script_outputs(
     if generated.files.is_empty() {
         return Err("Code generation produced no output files.".to_owned());
     }
+    let write = |path: &Path, content: &str| {
+        write_file_creating_parents(path, content)
+            .map_err(|e| format!("Failed writing output '{}': {e}", path.display()))
+    };
     if opts.output_path.is_some() {
         let entry = generated
             .files
@@ -218,25 +232,16 @@ fn write_script_outputs(
             .find(|(rel, _)| rel == &generated.entry_file)
             .or_else(|| generated.files.first())
             .ok_or_else(|| "Code generation produced no entry file.".to_owned())?;
-        write_file_creating_parents(dest, &entry.1)
-            .map_err(|e| format!("Failed writing output '{}': {e}", dest.display()))?;
-        let extra_dir = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(default_out_dir);
+        write(dest, &entry.1)?;
+        let extra_dir = non_empty_parent(dest).unwrap_or(default_out_dir);
         for (rel, content) in &generated.files {
             if rel != &entry.0 {
-                let extra_dest = extra_dir.join(rel);
-                write_file_creating_parents(&extra_dest, content).map_err(|e| {
-                    format!("Failed writing output '{}': {e}", extra_dest.display())
-                })?;
+                write(&extra_dir.join(rel), content)?;
             }
         }
     } else {
         for (rel, content) in &generated.files {
-            let out_dest = default_out_dir.join(rel);
-            write_file_creating_parents(&out_dest, content)
-                .map_err(|e| format!("Failed writing output '{}': {e}", out_dest.display()))?;
+            write(&default_out_dir.join(rel), content)?;
         }
     }
     Ok(())
@@ -247,41 +252,25 @@ fn execute_generated(
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let work_dir = match make_temp_dir("run") {
+    let work_dir = match write_temp_sources("run", generated, stdout) {
         Ok(dir) => dir,
-        Err(err) => {
-            let _ = writeln!(stdout, "Error creating temporary run directory: {err}");
-            return ExitValue::PreprocessingError;
-        }
+        Err(exit) => return exit,
     };
-    if let Err(err) = write_generated_in_dir(&work_dir, generated) {
-        let _ = writeln!(stdout, "Error writing generated source: {err}");
-        let _ = fs::remove_dir_all(&work_dir);
-        return ExitValue::CompileError;
-    }
 
     let entry_src = work_dir.join(&generated.entry_file);
     let out = match target {
         Target::Rs => {
             let bin = work_dir.join("program_bin");
             match compile_rust(&entry_src, &bin) {
-                Ok(()) => run_child(ProcessCommand::new(&bin), stdout),
+                Ok(()) => run_child(&mut ProcessCommand::new(&bin), stdout),
                 Err(msg) => {
                     let _ = writeln!(stdout, "{msg}");
                     ExitValue::CompileError
                 }
             }
         }
-        Target::Js => {
-            let mut cmd = ProcessCommand::new("node");
-            cmd.arg(&entry_src);
-            run_child(cmd, stdout)
-        }
-        Target::Py => {
-            let mut cmd = ProcessCommand::new("python3");
-            cmd.arg(&entry_src);
-            run_child(cmd, stdout)
-        }
+        Target::Js => run_child(ProcessCommand::new("node").arg(&entry_src), stdout),
+        Target::Py => run_child(ProcessCommand::new("python3").arg(&entry_src), stdout),
         Target::Java => execute_java(&work_dir, &entry_src, generated, stdout),
         Target::Go => execute_go(&work_dir, stdout),
         Target::Cs => execute_csharp(&work_dir, &entry_src, stdout),
@@ -313,9 +302,13 @@ fn execute_java(
                 .entry_file
                 .file_stem()
                 .map_or_else(|| "Out".to_owned(), |s| s.to_string_lossy().into_owned());
-            let mut cmd = ProcessCommand::new("java");
-            cmd.arg("-cp").arg(&classes_dir).arg(class_name);
-            run_child(cmd, stdout)
+            run_child(
+                ProcessCommand::new("java")
+                    .arg("-cp")
+                    .arg(&classes_dir)
+                    .arg(class_name),
+                stdout,
+            )
         }
         Ok(co) => {
             let _ = stdout.write_all(&co.stderr);
@@ -328,38 +321,51 @@ fn execute_java(
     }
 }
 
-fn compile_rust(src: &Path, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
-    }
-    let abs_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    let abs_dest = if dest.is_absolute() {
-        dest.to_path_buf()
+fn create_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Failed creating output dir: {e}"))
+}
+
+fn absolute_in_cwd(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join(dest)
-    };
-    let out = ProcessCommand::new("rustc")
-        .current_dir(std::env::temp_dir())
-        .arg("--edition")
-        .arg("2021")
-        .arg("-O")
-        .arg(abs_src)
-        .arg("-o")
-        .arg(abs_dest)
+            .join(path)
+    }
+}
+
+fn run_compiler(cmd: &mut ProcessCommand, tool: &str, language: &str) -> Result<(), String> {
+    let out = cmd
         .output()
-        .map_err(|e| format!("Failed invoking rustc: {e}"))?;
+        .map_err(|e| format!("Failed invoking {tool}: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
         Err(format!(
-            "Rust compilation failed:\n{}",
+            "{language} compilation failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         ))
     }
+}
+
+fn compile_rust(src: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = non_empty_parent(dest) {
+        create_dir(parent)?;
+    }
+    let abs_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    run_compiler(
+        ProcessCommand::new("rustc")
+            .current_dir(std::env::temp_dir())
+            .arg("--edition")
+            .arg("2021")
+            .arg("-O")
+            .arg(abs_src)
+            .arg("-o")
+            .arg(absolute_in_cwd(dest)),
+        "rustc",
+        "Rust",
+    )
 }
 
 fn ensure_go_mod(work_dir: &Path) -> Result<(), String> {
@@ -376,38 +382,34 @@ fn execute_go(work_dir: &Path, stdout: &mut impl io::Write) -> ExitValue {
         let _ = writeln!(stdout, "{msg}");
         return ExitValue::CompileError;
     }
-    let mut cmd = ProcessCommand::new("go");
-    cmd.current_dir(work_dir).arg("run").arg(".");
-    run_child(cmd, stdout)
+    run_child(
+        ProcessCommand::new("go")
+            .current_dir(work_dir)
+            .arg("run")
+            .arg("."),
+        stdout,
+    )
 }
 
 fn find_dotnet() -> Option<PathBuf> {
-    if let Some(root) = std::env::var_os("DOTNET_ROOT") {
-        let candidate = PathBuf::from(root).join("dotnet");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("dotnet");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    for candidate in [
+    let from_root = std::env::var_os("DOTNET_ROOT").map(|root| PathBuf::from(root).join("dotnet"));
+    let path_var = std::env::var_os("PATH");
+    let from_path = path_var
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("dotnet"));
+    let well_known = [
         "/opt/homebrew/opt/dotnet/bin/dotnet",
         "/opt/homebrew/opt/dotnet@8/bin/dotnet",
         "/opt/homebrew/bin/dotnet",
         "/usr/local/share/dotnet/dotnet",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    ]
+    .map(PathBuf::from);
+    from_root
+        .into_iter()
+        .chain(from_path)
+        .chain(well_known)
+        .find(|candidate| candidate.is_file())
 }
 
 fn execute_csharp(work_dir: &Path, entry_src: &Path, stdout: &mut impl io::Write) -> ExitValue {
@@ -424,73 +426,45 @@ fn execute_csharp(work_dir: &Path, entry_src: &Path, stdout: &mut impl io::Write
         );
         return ExitValue::CompileError;
     };
-    let mut cmd = ProcessCommand::new(dotnet);
-    cmd.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-        .env("DOTNET_NOLOGO", "1")
-        .arg(&dll_path);
-    run_child(cmd, stdout)
+    run_child(
+        ProcessCommand::new(dotnet)
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("DOTNET_NOLOGO", "1")
+            .arg(&dll_path),
+        stdout,
+    )
 }
 
 fn compile_go(work_dir: &Path, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
+    if let Some(parent) = non_empty_parent(dest) {
+        create_dir(parent)?;
     }
     ensure_go_mod(work_dir)?;
-    let abs_dest = if dest.is_absolute() {
-        dest.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(dest)
-    };
-    let out = ProcessCommand::new("go")
-        .current_dir(work_dir)
-        .arg("build")
-        .arg("-o")
-        .arg(abs_dest)
-        .arg(".")
-        .output()
-        .map_err(|e| format!("Failed invoking go build: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Go compilation failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ))
-    }
+    run_compiler(
+        ProcessCommand::new("go")
+            .current_dir(work_dir)
+            .arg("build")
+            .arg("-o")
+            .arg(absolute_in_cwd(dest))
+            .arg("."),
+        "go build",
+        "Go",
+    )
 }
 
 fn compile_java(src: &Path, dest: &Path) -> Result<(), String> {
-    let out_dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
-    let out = ProcessCommand::new("javac")
-        .arg("-d")
-        .arg(out_dir)
-        .arg(src)
-        .output()
-        .map_err(|e| format!("Failed invoking javac: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Java compilation failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ))
-    }
+    let out_dir = non_empty_parent(dest).unwrap_or_else(|| Path::new("."));
+    create_dir(out_dir)?;
+    run_compiler(
+        ProcessCommand::new("javac").arg("-d").arg(out_dir).arg(src),
+        "javac",
+        "Java",
+    )
 }
 
 fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String> {
-    let out_dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
+    let out_dir = non_empty_parent(dest).unwrap_or_else(|| Path::new("."));
+    create_dir(out_dir)?;
 
     let csproj = work_dir.join("bayleaf_build.csproj");
     let csproj_body = "<Project Sdk=\"Microsoft.NET.Sdk\">\n\
@@ -546,13 +520,11 @@ fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String
     }
 }
 
-fn run_child(mut cmd: ProcessCommand, stdout: &mut impl io::Write) -> ExitValue {
+fn run_child(cmd: &mut ProcessCommand, stdout: &mut impl io::Write) -> ExitValue {
     match cmd.output() {
         Ok(out) => {
             let _ = stdout.write_all(&out.stdout);
-            if !out.stderr.is_empty() {
-                let _ = stdout.write_all(&out.stderr);
-            }
+            let _ = stdout.write_all(&out.stderr);
             if out.status.success() {
                 ExitValue::Success
             } else {

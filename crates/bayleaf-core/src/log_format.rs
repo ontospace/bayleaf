@@ -81,24 +81,18 @@ pub struct LogMemberResult {
 /// Parse `name = value` entries from a formatted Bayleaf counterexample block.
 #[must_use]
 pub fn parse_counterexample_bindings(raw: &str) -> Vec<LogBinding> {
-    let mut bindings = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "Counterexample:" || trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((name, value)) = trimmed.split_once(" = ") {
-            let clean_name = name.trim();
-            let clean_val = value.trim();
-            if !clean_name.is_empty() {
-                bindings.push(LogBinding {
-                    name: clean_name.to_owned(),
-                    value: clean_val.to_owned(),
-                });
-            }
-        }
-    }
-    bindings
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| line.split_once(" = "))
+        .filter_map(|(name, value)| {
+            let name = name.trim();
+            (!name.is_empty()).then(|| LogBinding {
+                name: name.to_owned(),
+                value: value.trim().to_owned(),
+            })
+        })
+        .collect()
 }
 
 impl LogCounterexample {
@@ -118,13 +112,20 @@ fn format_duration(micros: u64) -> String {
     format!("{hours:02}:{mins:02}:{rem_secs:02}.{rem_hundred_ns:07}")
 }
 
-fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+fn write_log(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    Ok(())
+    fs::write(path, contents)
+}
+
+const fn vstest_outcome(outcome: LogMemberOutcome) -> &'static str {
+    match outcome {
+        LogMemberOutcome::Correct => "Passed",
+        _ => "Failed",
+    }
 }
 
 /// Write Dafny 4.11.0's `--log-format text` schema.
@@ -132,7 +133,6 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
 /// # Errors
 /// Returns an `std::io::Error` if writing the log file fails.
 pub fn write_text_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    ensure_parent_dir(path)?;
     let mut out = String::new();
     for m in members {
         let dur = format_duration(m.duration_micros);
@@ -157,7 +157,7 @@ pub fn write_text_log(path: &Path, members: &[LogMemberResult]) -> std::io::Resu
             }
         }
     }
-    fs::write(path, out)
+    write_log(path, &out)
 }
 
 /// Write verification results in CSV format matching `--log-format csv`.
@@ -165,16 +165,11 @@ pub fn write_text_log(path: &Path, members: &[LogMemberResult]) -> std::io::Resu
 /// # Errors
 /// Returns an `std::io::Error` if writing the log file fails.
 pub fn write_csv_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    ensure_parent_dir(path)?;
     let mut out = String::from("TestResult,DisplayName,Outcome,Duration,ResourceCount\n");
     for m in members {
         let name_escaped = m.name.replace('"', "\"\"");
         let dur = format_duration(m.duration_micros);
-        let outcome = if m.outcome == LogMemberOutcome::Correct {
-            "Passed"
-        } else {
-            "Failed"
-        };
+        let outcome = vstest_outcome(m.outcome);
         let _ = writeln!(
             out,
             "{outcome},\"{name_escaped} ({})\",{},{dur},{}",
@@ -183,7 +178,7 @@ pub fn write_csv_log(path: &Path, members: &[LogMemberResult]) -> std::io::Resul
             m.resource_count
         );
     }
-    fs::write(path, out)
+    write_log(path, &out)
 }
 
 /// Write verification results in VSTest TRX XML format matching `--log-format trx`.
@@ -191,7 +186,6 @@ pub fn write_csv_log(path: &Path, members: &[LogMemberResult]) -> std::io::Resul
 /// # Errors
 /// Returns an `std::io::Error` if writing the log file fails.
 pub fn write_trx_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    ensure_parent_dir(path)?;
     let total = members.len();
     let passed = members
         .iter()
@@ -205,11 +199,7 @@ pub fn write_trx_log(path: &Path, members: &[LogMemberResult]) -> std::io::Resul
     );
     let _ = writeln!(out, "  <Results>");
     for (idx, m) in members.iter().enumerate() {
-        let outcome = if m.outcome == LogMemberOutcome::Correct {
-            "Passed"
-        } else {
-            "Failed"
-        };
+        let outcome = vstest_outcome(m.outcome);
         let escaped_name = xml_escape(&format!("{} ({})", m.name, m.kind));
         let dur = format_duration(m.duration_micros);
         let _ = writeln!(
@@ -224,7 +214,7 @@ pub fn write_trx_log(path: &Path, members: &[LogMemberResult]) -> std::io::Resul
         "  <ResultSummary outcome=\"{overall}\"><Counters total=\"{total}\" executed=\"{total}\" passed=\"{passed}\" failed=\"{failed}\" /></ResultSummary>"
     );
     let _ = writeln!(out, "</TestRun>");
-    fs::write(path, out)
+    write_log(path, &out)
 }
 
 /// Escape a string as a JSON string literal (including surrounding quotes).
@@ -349,8 +339,7 @@ pub fn format_json_log(members: &[LogMemberResult]) -> String {
 /// # Errors
 /// Returns an `std::io::Error` if writing the log file fails.
 pub fn write_json_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    ensure_parent_dir(path)?;
-    fs::write(path, format_json_log(members))
+    write_log(path, &format_json_log(members))
 }
 
 fn xml_escape(s: &str) -> String {

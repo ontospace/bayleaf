@@ -35,24 +35,23 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    #[must_use]
-    pub fn error(span: Span, message: impl Into<String>) -> Self {
+    const fn new(severity: Severity, span: Span, message: String) -> Self {
         Self {
-            severity: Severity::Error,
+            severity,
             span,
-            message: message.into(),
+            message,
             related: Vec::new(),
         }
     }
 
     #[must_use]
+    pub fn error(span: Span, message: impl Into<String>) -> Self {
+        Self::new(Severity::Error, span, message.into())
+    }
+
+    #[must_use]
     pub fn warning(span: Span, message: impl Into<String>) -> Self {
-        Self {
-            severity: Severity::Warning,
-            span,
-            message: message.into(),
-            related: Vec::new(),
-        }
+        Self::new(Severity::Warning, span, message.into())
     }
 
     #[must_use]

@@ -29,13 +29,13 @@ pub fn version() -> String {
 fn default_opts(timeout_secs: u32) -> DafnyOptions {
     DafnyOptions {
         no_cache: true,
-        verification_time_limit: if timeout_secs > 0 {
-            Some(u64::from(timeout_secs))
-        } else {
-            None
-        },
+        verification_time_limit: (timeout_secs > 0).then(|| u64::from(timeout_secs)),
         ..DafnyOptions::default()
     }
+}
+
+fn json_array(items: impl Iterator<Item = String>) -> String {
+    format!("[{}]", items.collect::<Vec<_>>().join(","))
 }
 
 fn span_to_json(sources: &SourceMap, span: Span) -> String {
@@ -54,39 +54,30 @@ fn span_to_json(sources: &SourceMap, span: Span) -> String {
 }
 
 fn diagnostics_to_json(sources: &SourceMap, diags: &[Diagnostic]) -> String {
-    let mut out = String::from("[");
-    for (i, d) in diags.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+    json_array(diags.iter().map(|d| {
         let sp = span_to_json(sources, d.span);
         let sev = match d.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
             Severity::Info => "info",
         };
-        let _ = write!(
-            out,
+        format!(
             "{{\"severity\":\"{sev}\",\"message\":{},\"span\":{sp}}}",
             json_string(&d.message)
-        );
-    }
-    out.push(']');
-    out
+        )
+    }))
 }
 
 fn parse_error_json(sources: &SourceMap, diags: &[Diagnostic], include_batches: bool) -> String {
-    if include_batches {
-        format!(
-            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[],\"batches\":[]}}",
-            diagnostics_to_json(sources, diags)
-        )
+    let batches = if include_batches {
+        ",\"batches\":[]"
     } else {
-        format!(
-            "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]}}",
-            diagnostics_to_json(sources, diags)
-        )
-    }
+        ""
+    };
+    format!(
+        "{{\"ok\":false,\"diagnostics\":{},\"vcs\":[]{batches}}}",
+        diagnostics_to_json(sources, diags)
+    )
 }
 
 fn parse_and_resolve(
@@ -136,57 +127,28 @@ pub fn resolve_dafny(source: &str, filename: &str) -> String {
     }
 }
 
-fn vcs_to_json_mode(
+/// `proved_flags` selects session mode: shared-preamble deltas plus per-VC fast-path results.
+fn vcs_to_json(
     sources: &SourceMap,
     vcs: &[VerificationCondition],
-    session_mode: bool,
     proved_flags: Option<&[bool]>,
 ) -> String {
-    let mut out = String::from("[");
-    for (i, vc) in vcs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+    json_array(vcs.iter().enumerate().map(|(i, vc)| {
         let sp = span_to_json(sources, vc.span);
-        let smt2_body = if session_mode && vc.uses_shared {
-            vc.smt2_delta.as_str()
+        let smt2_body = if proved_flags.is_some() && vc.uses_shared {
+            &vc.smt2_delta
         } else {
-            vc.smt2.as_str()
+            &vc.smt2
         };
-        if session_mode {
-            let proved = proved_flags
-                .and_then(|flags| flags.get(i).copied())
-                .unwrap_or(false);
-            let _ = write!(
-                out,
-                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"uses_shared\":{},\"proved_by_fast_path\":{proved},\"smt2\":{},\"flag_names\":[",
-                json_string(&vc.name),
-                json_string(&vc.member_name),
-                json_string(vc.kind),
-                vc.uses_shared,
-                json_string(smt2_body)
-            );
-        } else {
-            let _ = write!(
-                out,
-                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"smt2\":{},\"flag_names\":[",
-                json_string(&vc.name),
-                json_string(&vc.member_name),
-                json_string(vc.kind),
-                json_string(smt2_body)
-            );
-        }
-        for (fi, f) in vc.flag_names.iter().enumerate() {
-            if fi > 0 {
-                out.push(',');
-            }
-            out.push_str(&json_string(f));
-        }
-        out.push_str("],\"assertions\":[");
-        for (ai, a) in vc.assertions.iter().enumerate() {
-            if ai > 0 {
-                out.push(',');
-            }
+        let session_fields = proved_flags.map_or_else(String::new, |flags| {
+            let proved = flags.get(i).copied().unwrap_or(false);
+            format!(
+                "\"uses_shared\":{},\"proved_by_fast_path\":{proved},",
+                vc.uses_shared
+            )
+        });
+        let flag_names = json_array(vc.flag_names.iter().map(|f| json_string(f)));
+        let assertions = json_array(vc.assertions.iter().map(|a| {
             let asp = span_to_json(sources, a.span);
             let rsp = a
                 .related
@@ -195,58 +157,40 @@ fn vcs_to_json_mode(
                 .related_message
                 .as_deref()
                 .map_or_else(|| "null".to_owned(), json_string);
-            let _ = write!(
-                out,
+            format!(
                 "{{\"id\":{},\"span\":{asp},\"message\":{},\"related\":{rsp},\"related_message\":{rmsg}}}",
                 a.id,
                 json_string(&a.message)
-            );
-        }
-        out.push_str("]}");
-    }
-    out.push(']');
-    out
+            )
+        }));
+        format!(
+            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},{session_fields}\"smt2\":{},\"flag_names\":{flag_names},\"assertions\":{assertions}}}",
+            json_string(&vc.name),
+            json_string(&vc.member_name),
+            json_string(vc.kind),
+            json_string(smt2_body)
+        )
+    }))
 }
 
-fn vcs_to_json(sources: &SourceMap, vcs: &[VerificationCondition]) -> String {
-    vcs_to_json_mode(sources, vcs, false, None)
-}
-
-fn batches_to_json_mode(batches: &[VcBatch], session_mode: bool) -> String {
-    let mut out = String::from("[");
-    for (i, batch) in batches.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"vc_indices\":[");
-        for (vi, idx) in batch.vc_indices.iter().enumerate() {
-            if vi > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{idx}");
-        }
+fn batches_to_json(batches: &[VcBatch], session_mode: bool) -> String {
+    json_array(batches.iter().map(|batch| {
+        let vc_indices = json_array(batch.vc_indices.iter().map(ToString::to_string));
         let body = if session_mode && batch.uses_shared {
-            batch.smt2_delta.as_str()
+            &batch.smt2_delta
         } else {
-            batch.smt2.as_str()
+            &batch.smt2
         };
-        if session_mode {
-            let _ = write!(
-                out,
-                "],\"uses_shared\":{},\"smt2\":{}}}",
-                batch.uses_shared,
-                json_string(body)
-            );
+        let session_fields = if session_mode {
+            format!("\"uses_shared\":{},", batch.uses_shared)
         } else {
-            let _ = write!(out, "],\"smt2\":{}}}", json_string(body));
-        }
-    }
-    out.push(']');
-    out
-}
-
-fn batches_to_json(batches: &[VcBatch]) -> String {
-    batches_to_json_mode(batches, false)
+            String::new()
+        };
+        format!(
+            "{{\"vc_indices\":{vc_indices},{session_fields}\"smt2\":{}}}",
+            json_string(body)
+        )
+    }))
 }
 
 /// Compile an in-memory Dafny source string all the way to SMT-LIB2 VCs.
@@ -267,7 +211,7 @@ pub fn compile_to_vcs(source: &str, filename: &str, timeout_secs: u32) -> String
     format!(
         "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{}}}",
         diagnostics_to_json(&sources, &resolved.warnings),
-        vcs_to_json(&sources, &vcs)
+        vcs_to_json(&sources, &vcs, None)
     )
 }
 
@@ -293,8 +237,8 @@ pub fn compile_to_vcs_batched(source: &str, filename: &str, timeout_secs: u32) -
     format!(
         "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{},\"batches\":{}}}",
         diagnostics_to_json(&sources, &resolved.warnings),
-        vcs_to_json(&sources, &prepared.vcs),
-        batches_to_json(&prepared.batches)
+        vcs_to_json(&sources, &prepared.vcs, None),
+        batches_to_json(&prepared.batches, false)
     )
 }
 
@@ -351,40 +295,39 @@ pub fn compile_to_vcs_session_filtered(
         "{{\"ok\":{ok},\"diagnostics\":{},\"shared_preamble\":{},\"vcs\":{},\"batches\":{}}}",
         diagnostics_to_json(&sources, &resolved.warnings),
         json_string(&prepared.shared_preamble),
-        vcs_to_json_mode(&sources, &prepared.vcs, true, Some(&proved_flags)),
-        batches_to_json_mode(&prepared.batches, true)
+        vcs_to_json(&sources, &prepared.vcs, Some(&proved_flags)),
+        batches_to_json(&prepared.batches, true)
     )
 }
 
 /// Build a `format_json_log` report from pre-compiled VC metadata and solver verdicts.
 ///
-/// Each line in `verdicts_tsv` has 7 tab-separated fields:
+/// Each line in `verdicts_tsv` has 7 tab-separated fields, optionally followed by `line` and
+/// `column` (both default to 1):
 /// `member\tkind\toutcome\tduration_micros\tresource_count\tassertion_msg\tcounterexample_raw`.
 /// Passing empty `verdicts_tsv` returns an empty version-1 report.
 #[wasm_bindgen]
 #[must_use]
 pub fn finalize_report(compiled_file: &str, verdicts_tsv: &str) -> String {
     let mut members = Vec::new();
-    for line in verdicts_tsv.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    for line in verdicts_tsv.lines().filter(|l| !l.trim().is_empty()) {
         let cols: Vec<&str> = line.split('\t').collect();
-        let name = (*cols.first().unwrap_or(&"unknown")).to_owned();
-        let kind = (*cols.get(1).unwrap_or(&"correctness")).to_owned();
-        let outcome = match *cols.get(2).unwrap_or(&"Inconclusive") {
+        let col = |i: usize| cols.get(i).copied();
+        let name = col(0).unwrap_or("unknown").to_owned();
+        let kind = col(1).unwrap_or("correctness").to_owned();
+        let outcome = match col(2).unwrap_or("Inconclusive") {
             "Correct" | "Unsat" => LogMemberOutcome::Correct,
             "Errors" | "Sat" => LogMemberOutcome::Errors,
             "TimedOut" => LogMemberOutcome::TimedOut,
             "OutOfResource" => LogMemberOutcome::OutOfResource,
             _ => LogMemberOutcome::Inconclusive,
         };
-        let duration_micros = cols.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let resource_count = cols.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let msg = (*cols.get(5).unwrap_or(&"")).to_owned();
-        let ce_raw = (*cols.get(6).unwrap_or(&"")).replace("\\n", "\n");
-        let line_no = cols.get(7).and_then(|s| s.parse().ok()).unwrap_or(1);
-        let col_no = cols.get(8).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let duration_micros = col(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let resource_count = col(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let msg = col(5).unwrap_or("").to_owned();
+        let ce_raw = col(6).unwrap_or("").replace("\\n", "\n");
+        let line_no = col(7).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let col_no = col(8).and_then(|s| s.parse().ok()).unwrap_or(1);
         let span = Some(LogSpan {
             file: compiled_file.to_owned(),
             line: line_no,
@@ -403,11 +346,8 @@ pub fn finalize_report(compiled_file: &str, verdicts_tsv: &str) -> String {
                 related_message: None,
             }]
         };
-        let counterexample = if outcome == LogMemberOutcome::Errors && !ce_raw.trim().is_empty() {
-            Some(LogCounterexample::from_raw(ce_raw))
-        } else {
-            None
-        };
+        let counterexample = (outcome == LogMemberOutcome::Errors && !ce_raw.trim().is_empty())
+            .then(|| LogCounterexample::from_raw(ce_raw));
         members.push(LogMemberResult {
             name,
             kind,

@@ -43,12 +43,6 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Json>> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
-    if len > MAX_CONTENT_LENGTH {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Content-Length {len} exceeds 64 MiB limit"),
-        ));
-    }
     let mut buf = vec![0_u8; len];
     reader.read_exact(&mut buf)?;
     let text = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

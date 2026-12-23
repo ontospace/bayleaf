@@ -10,32 +10,24 @@ fn resolve_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
     (exit, String::from_utf8_lossy(&out).into_owned())
 }
 
-fn assert_verify_ok(extra_args: &[&str], src: &str, label: &str) {
+fn verify_src(extra_args: &[&str], src: &str) -> (ExitValue, String) {
     let mut args = vec!["verify", "--no-cache"];
     args.extend_from_slice(extra_args);
     args.push("--stdin");
     let opts = parse_cli_args(args).expect("parse verify args");
     let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success,
-        "{label}: out={}",
-        String::from_utf8_lossy(&out)
-    );
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    (exit, String::from_utf8_lossy(&out).into_owned())
+}
+
+fn assert_verify_ok(extra_args: &[&str], src: &str, label: &str) {
+    let (exit, out) = verify_src(extra_args, src);
+    assert_eq!(exit, ExitValue::Success, "{label}: out={out}");
 }
 
 fn assert_verify_err(extra_args: &[&str], src: &str, label: &str) {
-    let mut args = vec!["verify", "--no-cache"];
-    args.extend_from_slice(extra_args);
-    args.push("--stdin");
-    let opts = parse_cli_args(args).expect("parse verify args");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::VerificationError,
-        "{label}: out={}",
-        String::from_utf8_lossy(&out)
-    );
+    let (exit, out) = verify_src(extra_args, src);
+    assert_eq!(exit, ExitValue::VerificationError, "{label}: out={out}");
 }
 
 #[test]
@@ -174,14 +166,7 @@ function Pick(items: seq<In>): seq<Out> {
   FilterSome(seq(|items|, i requires 0 <= i < |items| => if items[i].keep then Some(Out(items[i].n)) else None))
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success,
-        "out={}",
-        String::from_utf8_lossy(&out)
-    );
+    assert_verify_ok(&[], src, "src");
 }
 
 #[test]
@@ -206,14 +191,7 @@ method CountPos(n: nat) returns (res: int)
   return count;
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success,
-        "out={}",
-        String::from_utf8_lossy(&out)
-    );
+    assert_verify_ok(&[], src, "src");
 }
 
 #[test]
@@ -235,14 +213,7 @@ lemma CheckHasOne()
   assert 1 in Indices(2);
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src_exists.to_owned()), &mut out),
-        ExitValue::Success,
-        "out={}",
-        String::from_utf8_lossy(&out)
-    );
+    assert_verify_ok(&[], src_exists, "src_exists");
 
     let src_utf16 = r#"
 lemma EmojiUnits()
@@ -251,21 +222,7 @@ lemma EmojiUnits()
   ensures ('\uDE00' as int) == 56832
 {}
 "#;
-    let opts_u16 = parse_cli_args([
-        "verify",
-        "--no-cache",
-        "--unicode-char:false",
-        "--allow-deprecation",
-        "--stdin",
-    ])
-    .expect("parse utf16");
-    let mut out_u16 = Vec::new();
-    assert_eq!(
-        run_with_options(&opts_u16, Some(src_utf16.to_owned()), &mut out_u16),
-        ExitValue::Success,
-        "out={}",
-        String::from_utf8_lossy(&out_u16)
-    );
+    assert_verify_ok(&["--unicode-char:false", "--allow-deprecation"], src_utf16, "src_utf16");
 }
 
 #[test]
@@ -287,14 +244,7 @@ method SortItems(input: seq<Item>) returns (res: seq<Item>)
   res := SortBy(input, (a: Item, b: Item) => a.k - b.k);
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success,
-        "out={}",
-        String::from_utf8_lossy(&out)
-    );
+    assert_verify_ok(&[], src, "src");
 }
 
 #[test]
@@ -2798,10 +2748,7 @@ method Bad(x: int) {
   assert x > 0;
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
     assert!(out_s.contains("4 verified, 1 error"), "out={out_s}");
     assert!(out_s.contains("assertion might not hold"), "out={out_s}");
@@ -2828,10 +2775,7 @@ lemma Helper2(x: int)
   ensures x * 1 == x
 {}
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
     assert!(out_s.contains("1 error"), "out={out_s}");
 }
@@ -2852,10 +2796,7 @@ ghost function {:opaque} B(): int
   A()
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
     assert!(out_s.contains("1 verified, 1 error"), "out={out_s}");
 }
@@ -2874,10 +2815,7 @@ lemma CheckCollision()
   assert r2.error == 9;
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
     assert!(out_s.contains("1 verified, 0 errors"), "out={out_s}");
 }
@@ -2912,16 +2850,7 @@ lemma KindEnsures(columnType: string)
 {
 }
 "#;
-    let opts = parse_cli_args([
-        "verify",
-        "--no-cache",
-        "--verification-time-limit:10",
-        "--stdin",
-    ])
-    .expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&["--verification-time-limit:10"], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
     assert!(out_s.contains("0 errors"), "out={out_s}");
 }
@@ -2951,17 +2880,7 @@ method IssueTitle(markdown: string) returns (res: Option<string>)
   return found;
 }
 ";
-    let opts = parse_cli_args([
-        "verify",
-        "--no-cache",
-        "--unicode-char:false",
-        "--allow-deprecation",
-        "--stdin",
-    ])
-    .expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&["--unicode-char:false", "--allow-deprecation"], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
     assert!(out_s.contains("1 verified, 0 errors"), "out={out_s}");
 }
@@ -2983,10 +2902,7 @@ lemma ScaleAtEnsures(eye: real, depth: real)
 {
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
     assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
 }
@@ -3010,10 +2926,7 @@ lemma ChromaEnsures(colour: seq<real>)
 {
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
     assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
 }
@@ -3032,10 +2945,7 @@ method Check() {
   assert x == 999;
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
     assert!(out_s.contains("0 verified, 1 error"), "out={out_s}");
 }
@@ -3049,11 +2959,7 @@ method M() {
   assume order_id == 1;
 }
 ";
-    let opts = parse_cli_args(["verify", "--no-cache", "--allow-warnings", "--stdin"])
-        .expect("parse verify args");
-    let mut out = Vec::new();
-    let exit = run_with_options(&opts, Some(uninit.to_owned()), &mut out);
-    let out_s = String::from_utf8_lossy(&out);
+    let (exit, out_s) = verify_src(&["--allow-warnings"], uninit);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
     assert!(
         out_s.contains("assume statement has no {:axiom} annotation"),

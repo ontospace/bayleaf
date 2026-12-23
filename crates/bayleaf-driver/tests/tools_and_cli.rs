@@ -9,6 +9,13 @@ use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::format_dafny_source;
 use bayleaf_vc::generate_vcs;
 
+fn run(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
+    let opts = parse_cli_args(args).expect("parse args");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, stdin.map(str::to_owned), &mut out);
+    (exit, String::from_utf8_lossy(&out).into_owned())
+}
+
 #[test]
 fn format_preserves_comments_verbatim_strings_and_is_idempotent() {
     let messy = concat!(
@@ -138,13 +145,8 @@ method FreeEnsure(x: int) returns (y: int)
   y := x;
 }
 ";
-    let opts = parse_cli_args(["audit", "--stdin"]).expect("parse audit");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success
-    );
-    let txt = String::from_utf8_lossy(&out);
+    let (exit, txt) = run(&["audit", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "txt={txt}");
     assert!(txt.contains("[Axiom] TrustedAxiom"), "txt={txt}");
     assert!(txt.contains("[Extern] ExternalCall"), "txt={txt}");
     assert!(txt.contains("[Unverified] UncheckedMethod"), "txt={txt}");
@@ -192,19 +194,16 @@ method FreeEnsure(x: int) returns (y: int)
   y := x;
 }
 ";
-    let allow_opts = parse_cli_args([
-        "audit",
-        "--allow-axioms",
-        "--allow-external-contracts",
-        "--stdin",
-    ])
-    .expect("parse allow audit");
-    let mut allow_out = Vec::new();
-    assert_eq!(
-        run_with_options(&allow_opts, Some(src.to_owned()), &mut allow_out),
-        ExitValue::Success
+    let (exit, allow_txt) = run(
+        &[
+            "audit",
+            "--allow-axioms",
+            "--allow-external-contracts",
+            "--stdin",
+        ],
+        Some(src),
     );
-    let allow_txt = String::from_utf8_lossy(&allow_out);
+    assert_eq!(exit, ExitValue::Success, "{allow_txt}");
     assert!(!allow_txt.contains("[Axiom]"), "{allow_txt}");
     assert!(!allow_txt.contains("[AssumeStatement]"), "{allow_txt}");
     assert!(
@@ -214,31 +213,23 @@ method FreeEnsure(x: int) returns (y: int)
     assert!(!allow_txt.contains("[Extern]"), "{allow_txt}");
     assert!(allow_txt.contains("[FreeClause]"), "{allow_txt}");
 
-    let md_opts =
-        parse_cli_args(["audit", "--report-format:markdown", "--stdin"]).expect("parse md audit");
-    let mut md_out = Vec::new();
-    assert_eq!(
-        run_with_options(&md_opts, Some(src.to_owned()), &mut md_out),
-        ExitValue::Success
-    );
-    let md = String::from_utf8_lossy(&md_out);
+    let (exit, md) = run(&["audit", "--report-format:markdown", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "{md}");
     assert!(md.contains("# Dafny Audit Report"));
     assert!(md.contains("| Location | Symbol | Issue | Description | Mitigation |"));
 
     let html_file = std::env::temp_dir().join(format!("bayleaf_audit_{}.html", std::process::id()));
     let html_arg = html_file.to_string_lossy().into_owned();
-    let html_opts = parse_cli_args([
-        "audit",
-        "/reportFormat:html",
-        &format!("/reportFile:{html_arg}"),
-        "--stdin",
-    ])
-    .expect("parse html audit");
-    let mut html_out = Vec::new();
-    assert_eq!(
-        run_with_options(&html_opts, Some(src.to_owned()), &mut html_out),
-        ExitValue::Success
+    let (exit, out) = run(
+        &[
+            "audit",
+            "/reportFormat:html",
+            &format!("/reportFile:{html_arg}"),
+            "--stdin",
+        ],
+        Some(src),
     );
+    assert_eq!(exit, ExitValue::Success, "{out}");
     let html = fs::read_to_string(&html_file).expect("read html audit");
     assert!(html.contains("<table>"));
     assert!(html.contains("TrustedAxiom"));
@@ -252,53 +243,43 @@ lemma Simple(x: int)
   ensures x + 1 > x
 {}
 ";
-    let opts = parse_cli_args(["measure-complexity", "--iterations:3", "--stdin"])
-        .expect("parse complexity");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(valid.to_owned()), &mut out),
-        ExitValue::Success
+    let (exit, report) = run(
+        &["measure-complexity", "--iterations:3", "--stdin"],
+        Some(valid),
     );
-    let report = String::from_utf8_lossy(&out);
+    assert_eq!(exit, ExitValue::Success, "{report}");
     assert!(report.contains("Complexity report (3 iterations):"));
     assert!(report.contains("passed 3/3"));
 
-    let rlimit_opts = parse_cli_args([
-        "measure-complexity",
-        "--iterations:1",
-        "--max-resource-count:1",
-        "--stdin",
-    ])
-    .expect("parse rlimit complexity");
-    let mut rl_out = Vec::new();
-    assert_eq!(
-        run_with_options(&rlimit_opts, Some(valid.to_owned()), &mut rl_out),
-        ExitValue::VerificationError
+    let (exit, out) = run(
+        &[
+            "measure-complexity",
+            "--iterations:1",
+            "--max-resource-count:1",
+            "--stdin",
+        ],
+        Some(valid),
     );
-    assert!(
-        String::from_utf8_lossy(&rl_out).contains("exceeded --max-resource-count"),
-        "out={}",
-        String::from_utf8_lossy(&rl_out)
-    );
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("exceeded --max-resource-count"), "out={out}");
 
     let invalid = r"
 lemma Bad(x: int)
   ensures x > 0
 {}
 ";
-    let verify_opts = parse_cli_args([
-        "verify",
-        "--no-cache",
-        "--stdin",
-        "/dafnyVerify:0",
-        "/randomSeed:7",
-    ])
-    .expect("parse");
-    let mut no_verify_out = Vec::new();
-    let no_verify_exit =
-        run_with_options(&verify_opts, Some(invalid.to_owned()), &mut no_verify_out);
-    assert_eq!(no_verify_exit, ExitValue::Success);
-    assert!(String::from_utf8_lossy(&no_verify_out).contains("0 verified, 0 errors"));
+    let (exit, out) = run(
+        &[
+            "verify",
+            "--no-cache",
+            "--stdin",
+            "/dafnyVerify:0",
+            "/randomSeed:7",
+        ],
+        Some(invalid),
+    );
+    assert_eq!(exit, ExitValue::Success, "out={out}");
+    assert!(out.contains("0 verified, 0 errors"), "out={out}");
 }
 
 #[test]
@@ -398,25 +379,14 @@ function Inc(x: int): int
   x + 1
 }
 ";
-    let md_opts = parse_cli_args(["doc", "--stdin"]).expect("parse doc md");
-    let mut md_out = Vec::new();
-    assert_eq!(
-        run_with_options(&md_opts, Some(src.to_owned()), &mut md_out),
-        ExitValue::Success
-    );
-    let md = String::from_utf8_lossy(&md_out);
+    let (exit, md) = run(&["doc", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "md={md}");
     assert!(md.contains("Increment an integer by one."), "md={md}");
     assert!(md.contains("**Pair**"), "md={md}");
     assert!(md.contains("`Inc`(x: int) -> `int`"), "md={md}");
 
-    let html_opts =
-        parse_cli_args(["doc", "--report-format:html", "--stdin"]).expect("parse doc html");
-    let mut html_out = Vec::new();
-    assert_eq!(
-        run_with_options(&html_opts, Some(src.to_owned()), &mut html_out),
-        ExitValue::Success
-    );
-    let html = String::from_utf8_lossy(&html_out);
+    let (exit, html) = run(&["doc", "--report-format:html", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "html={html}");
     assert!(html.contains("<!DOCTYPE html>"), "html={html}");
     assert!(html.contains("<title>&lt;stdin&gt;</title>"), "html={html}");
     assert!(html.contains("Inc"), "html={html}");
@@ -431,13 +401,8 @@ module Math {
 }
 method Echo(s: string) returns (out: string) { out := s; }
 ";
-    let opts = parse_cli_args(["generate-tests", "--stdin"]).expect("parse gen-tests");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success
-    );
-    let gen_s = String::from_utf8_lossy(&out).into_owned();
+    let (exit, gen_s) = run(&["generate-tests", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "gen={gen_s}");
     assert!(gen_s.contains("method {:test}"), "gen={gen_s}");
     assert!(gen_s.contains("Math.Add("), "gen={gen_s}");
     assert!(gen_s.contains("Echo("), "gen={gen_s}");
@@ -472,14 +437,8 @@ method Vacuous(x: int)
 {
 }
 ";
-    let opts =
-        parse_cli_args(["find-dead-code", "--no-cache", "--stdin"]).expect("parse dead code");
-    let mut out = Vec::new();
-    assert_eq!(
-        run_with_options(&opts, Some(src.to_owned()), &mut out),
-        ExitValue::Success
-    );
-    let s = String::from_utf8_lossy(&out);
+    let (exit, s) = run(&["find-dead-code", "--no-cache", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "out={s}");
     assert!(s.contains("Unreachable statement"), "out={s}");
     assert!(s.contains("Unreachable then-branch"), "out={s}");
     assert!(
@@ -492,12 +451,8 @@ method Vacuous(x: int)
     );
 
     // Missing input file propagates PreprocessingError (1), not DafnyError (2).
-    let missing = parse_cli_args(["doc"]).expect("parse empty doc");
-    let mut err_out = Vec::new();
-    assert_eq!(
-        run_with_options(&missing, None, &mut err_out),
-        ExitValue::PreprocessingError
-    );
+    let (exit, out) = run(&["doc"], None);
+    assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 }
 
 #[test]
@@ -545,22 +500,18 @@ fn verify_propagates_bprint_and_log_write_errors() {
     let dir_s = dir.to_string_lossy().into_owned();
     let src = "lemma Ok() ensures true {}\n";
 
-    let bprint_opts =
-        parse_cli_args(["verify", "--no-cache", "--bprint", &dir_s, "--stdin"]).expect("bprint");
-    let mut out1 = Vec::new();
-    assert_eq!(
-        run_with_options(&bprint_opts, Some(src.to_owned()), &mut out1),
-        ExitValue::PreprocessingError
+    let (exit, out) = run(
+        &["verify", "--no-cache", "--bprint", &dir_s, "--stdin"],
+        Some(src),
     );
+    assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 
     let log_arg = format!("text;LogFileName={dir_s}");
-    let log_opts =
-        parse_cli_args(["verify", "--no-cache", "--log-format", &log_arg, "--stdin"]).expect("log");
-    let mut out2 = Vec::new();
-    assert_eq!(
-        run_with_options(&log_opts, Some(src.to_owned()), &mut out2),
-        ExitValue::PreprocessingError
+    let (exit, out) = run(
+        &["verify", "--no-cache", "--log-format", &log_arg, "--stdin"],
+        Some(src),
     );
+    assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 
     let _ = fs::remove_dir_all(&dir);
 }

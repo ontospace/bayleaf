@@ -4,14 +4,14 @@ use std::fmt::Write as _;
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
     TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    TypedStmtKind, TypedVarInit, TypedWitness, TypeParamHir, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig, compute_abstract_bodyless_callers,
+    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig, compute_abstract_bodyless_callers,
     exec_call_args, exec_ctor_args, exec_let_bindings, exec_method_outs, exec_pattern_ctor_args,
     exec_return_values, exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
 };
@@ -91,53 +91,46 @@ fn contains_ident_token(src: &str, ident: &str) -> bool {
 
 fn collect_java_captures(
     g: &JavaGen<'_>,
-    node: Option<&TypedExpr>,
+    node: &TypedExpr,
     bound: &HashSet<LocalId>,
     code: &str,
 ) -> Vec<String> {
     let mut caps = Vec::new();
-    if let Some(n) = node {
-        for (id, raw_name) in collect_free_locals(n, bound) {
-            if g.ghost_locals.contains(&id) {
-                continue;
-            }
-            let lname = g.ctx.lookup_local(id, &raw_name);
-            if !caps.contains(&lname) {
-                caps.push(lname);
-            }
+    for (id, raw_name) in collect_free_locals(node, bound) {
+        if g.ghost_locals.contains(&id) {
+            continue;
+        }
+        let lname = g.ctx.lookup_local(id, &raw_name);
+        if !caps.contains(&lname) {
+            caps.push(lname);
         }
     }
-    if g.this_override.as_deref() == Some("_dafny_this")
-        && contains_ident_token(code, "_dafny_this")
-        && !caps.iter().any(|c| c == "_dafny_this")
-    {
-        caps.push("_dafny_this".to_owned());
-    }
+    push_this_capture(g, code, &mut caps);
     caps
 }
 
-fn collect_java_captures_all_locals(
-    g: &JavaGen<'_>,
-    bound: &HashSet<LocalId>,
-    code: &str,
-) -> Vec<String> {
+fn collect_java_captures_all_locals(g: &JavaGen<'_>, code: &str) -> Vec<String> {
     let mut caps: Vec<String> = Vec::new();
     for (&id, lname) in &g.ctx.locals {
-        if bound.contains(&id) || g.ghost_locals.contains(&id) {
+        if g.ghost_locals.contains(&id) {
             continue;
         }
         if contains_ident_token(code, lname) && !caps.contains(lname) {
             caps.push(lname.clone());
         }
     }
+    push_this_capture(g, code, &mut caps);
+    caps.sort();
+    caps
+}
+
+fn push_this_capture(g: &JavaGen<'_>, code: &str, caps: &mut Vec<String>) {
     if g.this_override.as_deref() == Some("_dafny_this")
         && contains_ident_token(code, "_dafny_this")
         && !caps.iter().any(|c| c == "_dafny_this")
     {
         caps.push("_dafny_this".to_owned());
     }
-    caps.sort();
-    caps
 }
 
 fn wrap_java_with_caps(caps: &[String], body_s: &str, as_expr: bool) -> String {
@@ -169,7 +162,7 @@ pub(crate) fn wrap_java_thunk_captures(
     bound: &HashSet<LocalId>,
     body_s: &str,
 ) -> String {
-    let caps = collect_java_captures(g, Some(node), bound, body_s);
+    let caps = collect_java_captures(g, node, bound, body_s);
     wrap_java_with_caps(&caps, body_s, false)
 }
 
@@ -179,13 +172,129 @@ fn wrap_java_free_captures(
     bound: &HashSet<LocalId>,
     inner_expr: &str,
 ) -> String {
-    let caps = collect_java_captures(g, Some(node), bound, inner_expr);
+    let caps = collect_java_captures(g, node, bound, inner_expr);
     wrap_java_with_caps(&caps, inner_expr, true)
 }
 
 fn wrap_java_thunk_by_scan(g: &JavaGen<'_>, body_s: &str) -> String {
-    let caps = collect_java_captures_all_locals(g, &HashSet::new(), body_s);
+    let caps = collect_java_captures_all_locals(g, body_s);
     wrap_java_with_caps(&caps, body_s, false)
+}
+
+fn java_this(g: &JavaGen<'_>) -> String {
+    g.this_override.as_deref().unwrap_or("this").to_owned()
+}
+
+/// Java type that the receiver of a member of `owner` is cast to.
+fn java_owner_type(g: &JavaGen<'_>, owner: Option<DefId>) -> String {
+    owner.map_or_else(
+        || "Object".to_owned(),
+        |eid| {
+            if g.ctx.cp.traits.contains_key(&eid) {
+                format!("I_{}", g.ctx.ty_name(eid))
+            } else {
+                g.ctx.ty_name(eid)
+            }
+        },
+    )
+}
+
+/// Receiver expression for an instance member of `owner`.
+fn java_cast_receiver(
+    g: &mut JavaGen<'_>,
+    owner: Option<DefId>,
+    receiver: Option<&TypedExpr>,
+) -> Result<String, String> {
+    let owner = java_owner_type(g, owner);
+    Ok(if let Some(rec) = receiver {
+        format!("(({owner}) DafnyForce({}))", java_expr(g, rec)?)
+    } else if let Some(ovr) = &g.this_override {
+        format!("(({owner}) DafnyForce({ovr}))")
+    } else {
+        "this".to_owned()
+    })
+}
+
+/// Owner type used to assign through a field, and whether it needs the trait setter.
+pub(crate) fn java_field_owner(g: &JavaGen<'_>, receiver_ty: &Ty) -> (String, bool) {
+    match g.ctx.cp.unwrap_ty(receiver_ty) {
+        Ty::Class { id, .. } => (g.ctx.ty_name(*id), false),
+        Ty::Trait { id, .. } => (format!("I_{}", g.ctx.ty_name(*id)), true),
+        _ => ("Object".to_owned(), false),
+    }
+}
+
+fn is_string_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> bool {
+    matches!(
+        cp.unwrap_ty(ty),
+        Ty::Seq(inner) if matches!(cp.unwrap_ty(inner), Ty::Char)
+    )
+}
+
+pub(crate) fn java_exprs<'e>(
+    g: &mut JavaGen<'_>,
+    exprs: impl IntoIterator<Item = &'e TypedExpr>,
+) -> Result<Vec<String>, String> {
+    exprs.into_iter().map(|e| java_expr(g, e)).collect()
+}
+
+fn java_declare(g: &mut JavaGen<'_>, name: &str, val: &str) {
+    g.ctx.line(&format!("Object {name} = {val};"));
+}
+
+fn java_declare_default(g: &mut JavaGen<'_>, v: &VarDeclHir) -> Result<String, String> {
+    let name = g.ctx.local_name(v);
+    let def = java_default(g, &v.ty)?;
+    java_declare(g, &name, &def);
+    Ok(name)
+}
+
+/// Run `f` against a fresh writer and return what it emitted.
+pub(crate) fn java_capture<'a>(
+    g: &mut JavaGen<'a>,
+    f: impl FnOnce(&mut JavaGen<'a>) -> Result<(), String>,
+) -> Result<String, String> {
+    let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("    ", 128));
+    let res = f(g);
+    let w = std::mem::replace(&mut g.ctx.writer, saved);
+    res?;
+    Ok(w.finish())
+}
+
+/// Parameter declarations for the auto-initialised type parameters in `tps`.
+fn td_param_decls(tps: &[TypeParamHir]) -> impl Iterator<Item = String> + '_ {
+    tps.iter()
+        .filter(|tp| tp.is_auto_init)
+        .map(|tp| format!("Object _td_{}", tp.id))
+}
+
+/// Like `td_param_decls`, also making each `_td_N` the default of its type parameter.
+fn bind_td_params(g: &mut JavaGen<'_>, tps: &[TypeParamHir]) -> Vec<String> {
+    for tp in tps.iter().filter(|tp| tp.is_auto_init) {
+        g.type_param_defaults
+            .insert(tp.id, format!("_td_{}", tp.id));
+    }
+    td_param_decls(tps).collect()
+}
+
+/// Type parameters of the enclosing type that a member takes descriptors for.
+fn owner_td_params<'a>(
+    cp: &'a CompiledProgram<'a>,
+    enclosing: Option<DefId>,
+    is_static: bool,
+) -> &'a [TypeParamHir] {
+    enclosing
+        .filter(|&oid| enclosing_takes_tp_args(cp, oid, is_static))
+        .map_or(&[][..], |oid| owner_type_params(cp, oid))
+}
+
+fn identity_type_args(tps: &[TypeParamHir]) -> Vec<Ty> {
+    tps.iter()
+        .map(|tp| Ty::TypeParam {
+            id: tp.id,
+            name: tp.name.clone(),
+        })
+        .collect()
 }
 
 /// Emit a complete self-contained Java 17 file.
@@ -274,14 +383,39 @@ fn emit_top_consts(g: &mut JavaGen<'_>, opts: &CodegenOptions) -> Result<(), Str
         .line(&format!("_unicodeChar = {};", opts.unicode_char));
     for c in &ordered {
         let name = g.ctx.const_name(c.id);
-        let val = match &c.init {
-            Some(e) => java_expr(g, e)?,
-            None => java_default(g, &c.ty)?,
-        };
+        let val = java_const_value(g, c)?;
         g.ctx.line(&format!("{name} = {val};"));
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
+}
+
+fn java_const_value(g: &mut JavaGen<'_>, c: &ConstHir) -> Result<String, String> {
+    match &c.init {
+        Some(e) => java_expr(g, e),
+        None => java_default(g, &c.ty),
+    }
+}
+
+/// Emit the `_const_{name}` accessors for the static consts of a generic type.
+fn emit_static_consts(
+    g: &mut JavaGen<'_>,
+    owner: DefId,
+    tps: &[TypeParamHir],
+) -> Result<(), String> {
+    let prev_td = std::mem::take(&mut g.type_param_defaults);
+    let td_s = bind_td_params(g, tps).join(", ");
+    for c in &g.ctx.cp.program.consts {
+        if !c.is_ghost && c.is_static && c.enclosing_type == Some(owner) {
+            let fname = java_ident(&c.name);
+            let val = java_const_value(g, c)?;
+            g.ctx.line(&format!(
+                "public static Object _const_{fname}({td_s}) {{ return {val}; }}"
+            ));
+        }
+    }
+    g.type_param_defaults = prev_td;
     Ok(())
 }
 
@@ -336,17 +470,7 @@ fn emit_java_main(g: &mut JavaGen<'_>, opts: &CodegenOptions) {
 fn emit_datatype(g: &mut JavaGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     let dt_name = g.ctx.ty_name(dt.id);
     let unwrapped = is_erasable_wrapper_dt(g.ctx.cp, dt);
-    let traits = collect_transitive_traits(
-        g.ctx.cp,
-        dt.id,
-        &dt.type_params
-            .iter()
-            .map(|tp| Ty::TypeParam {
-                id: tp.id,
-                name: tp.name.clone(),
-            })
-            .collect::<Vec<_>>(),
-    );
+    let traits = collect_transitive_traits(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params));
     let mut rt_types = vec![format!("\"{}\"", escape_string_lit(&dt_name, false))];
     let mut iface_list = Vec::new();
     for (tr, _) in &traits {
@@ -453,12 +577,7 @@ fn emit_datatype_ctor(
     let fields: Vec<String> = non_ghost.iter().map(|p| java_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost
         .iter()
-        .filter(|p| {
-            matches!(
-                g.ctx.cp.unwrap_ty(&p.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            )
-        })
+        .filter(|p| is_string_ty(g.ctx.cp, &p.ty))
         .map(|p| format!("\"{}\"", escape_string_lit(&java_ident(&p.name), false)))
         .collect();
     let fnames_lit: Vec<String> = fields
@@ -556,40 +675,24 @@ fn emit_datatype_update(g: &mut JavaGen<'_>, cname: &str, fields: &[String]) {
 
 fn emit_datatype_consts(g: &mut JavaGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     let prev_td = std::mem::take(&mut g.type_param_defaults);
-    let mut dt_td_params = Vec::new();
-    for tp in &dt.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            dt_td_params.push(format!("Object {td}"));
-        }
-    }
-    let dt_has_auto_init = !dt_td_params.is_empty();
-    let dt_td_s = dt_td_params.join(", ");
+    let td_s = bind_td_params(g, &dt.type_params).join(", ");
     for c in &g.ctx.cp.program.consts {
         if c.is_ghost || c.enclosing_type != Some(dt.id) {
             continue;
         }
         if c.is_static && enclosing_takes_tp_args(g.ctx.cp, dt.id, true) {
             let fname = java_ident(&c.name);
-            let val = match &c.init {
-                Some(e) => java_expr(g, e)?,
-                None => java_default(g, &c.ty)?,
-            };
+            let val = java_const_value(g, c)?;
             g.ctx.line(&format!(
-                "public static Object _const_{fname}({dt_td_s}) {{ return {val}; }}"
+                "public static Object _const_{fname}({td_s}) {{ return {val}; }}"
             ));
         } else if !c.is_static && is_instance_ref_const(g.ctx.cp, c.id).is_some() {
             let fname = java_ident(&c.name);
             let prev_this = g.this_override.replace("_dafny_this".to_owned());
-            let val = match &c.init {
-                Some(e) => java_expr(g, e)?,
-                None => java_default(g, &c.ty)?,
-            };
+            let val = java_const_value(g, c)?;
             g.this_override = prev_this;
-            let params_s = if dt_has_auto_init { &dt_td_s } else { "" };
             g.ctx.line(&format!(
-                "public Object _get_{fname}({params_s}) {{ Object _dafny_this = this; return {val}; }}"
+                "public Object _get_{fname}({td_s}) {{ Object _dafny_this = this; return {val}; }}"
             ));
         }
     }
@@ -603,29 +706,7 @@ fn emit_trait(g: &mut JavaGen<'_>, tr: &TraitHir) -> Result<(), String> {
     g.ctx.line(&format!("public static final class {tname} {{"));
     g.ctx.indent();
     if enclosing_takes_tp_args(g.ctx.cp, tr.id, true) {
-        let prev_td = std::mem::take(&mut g.type_param_defaults);
-        let mut tr_td_params = Vec::new();
-        for tp in &tr.type_params {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                tr_td_params.push(format!("Object {td}"));
-            }
-        }
-        let tr_td_s = tr_td_params.join(", ");
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && c.is_static && c.enclosing_type == Some(tr.id) {
-                let fname = java_ident(&c.name);
-                let val = match &c.init {
-                    Some(e) => java_expr(g, e)?,
-                    None => java_default(g, &c.ty)?,
-                };
-                g.ctx.line(&format!(
-                    "public static Object _const_{fname}({tr_td_s}) {{ return {val}; }}"
-                ));
-            }
-        }
-        g.type_param_defaults = prev_td;
+        emit_static_consts(g, tr.id, &tr.type_params)?;
     }
     for fid in &tr.functions {
         if let Some(f) = g.ctx.cp.functions.get(fid).copied()
@@ -674,18 +755,10 @@ fn emit_trait_interface(g: &mut JavaGen<'_>, tr: &TraitHir, tname: &str) {
     for c in &g.ctx.cp.program.consts {
         if !c.is_ghost && !c.is_static && c.enclosing_type == Some(tr.id) {
             let cname = java_ident(&c.name);
-            if enclosing_takes_tp_args(g.ctx.cp, tr.id, false) {
-                let mut ps = Vec::new();
-                for tp in &tr.type_params {
-                    if tp.is_auto_init {
-                        ps.push(format!("Object _td_{}", tp.id));
-                    }
-                }
-                g.ctx
-                    .line(&format!("Object _get_{cname}({});", ps.join(", ")));
-            } else {
-                g.ctx.line(&format!("Object _get_{cname}();"));
-            }
+            let ps = td_param_decls(owner_td_params(g.ctx.cp, Some(tr.id), false))
+                .collect::<Vec<_>>()
+                .join(", ");
+            g.ctx.line(&format!("Object _get_{cname}({ps});"));
         }
     }
     for fid in &tr.functions {
@@ -694,18 +767,8 @@ fn emit_trait_interface(g: &mut JavaGen<'_>, tr: &TraitHir, tname: &str) {
             && !f.is_static
         {
             let fname = g.ctx.fn_name(f.id);
-            let mut ps = Vec::new();
-            for tp in &f.type_params {
-                if tp.is_auto_init {
-                    ps.push(format!("Object _td_{}", tp.id));
-                }
-            }
-            for p in &f.params {
-                if !p.is_ghost {
-                    ps.push(format!("Object {}", java_ident(&p.name)));
-                }
-            }
-            g.ctx.line(&format!("Object {fname}({});", ps.join(", ")));
+            let ps = java_iface_params(&f.type_params, &f.params);
+            g.ctx.line(&format!("Object {fname}({ps});"));
         }
     }
     for mid in &tr.methods {
@@ -714,27 +777,29 @@ fn emit_trait_interface(g: &mut JavaGen<'_>, tr: &TraitHir, tname: &str) {
             && !m.is_static
         {
             let mname = java_method_name(g, m.id);
-            let mut ps = Vec::new();
-            for tp in &m.type_params {
-                if tp.is_auto_init {
-                    ps.push(format!("Object _td_{}", tp.id));
-                }
-            }
-            for p in &m.params {
-                if !p.is_ghost {
-                    ps.push(format!("Object {}", java_ident(&p.name)));
-                }
-            }
+            let ps = java_iface_params(&m.type_params, &m.params);
             let rty = if m.returns.iter().any(|r| !r.is_ghost) {
                 "Object"
             } else {
                 "void"
             };
-            g.ctx.line(&format!("{rty} {mname}({});", ps.join(", ")));
+            g.ctx.line(&format!("{rty} {mname}({ps});"));
         }
     }
     g.ctx.dedent();
     g.ctx.line("}");
+}
+
+fn java_iface_params(type_params: &[TypeParamHir], params: &[VarDeclHir]) -> String {
+    td_param_decls(type_params)
+        .chain(
+            params
+                .iter()
+                .filter(|p| !p.is_ghost)
+                .map(|p| format!("Object {}", java_ident(&p.name))),
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn emit_newtype(g: &mut JavaGen<'_>, nt: &NewtypeHir) -> Result<(), String> {
@@ -820,14 +885,7 @@ fn emit_class_ctor(
             td_map.insert(tp.id, fref);
         }
     }
-    let identity_args: Vec<Ty> = cls
-        .type_params
-        .iter()
-        .map(|tp| Ty::TypeParam {
-            id: tp.id,
-            name: tp.name.clone(),
-        })
-        .collect();
+    let identity_args = identity_type_args(&cls.type_params);
     let mut tr_td_inits = Vec::new();
     for (tr, tr_args) in collect_transitive_traits(g.ctx.cp, cls.id, &identity_args) {
         for (tr_tp, arg) in tr.type_params.iter().zip(tr_args.iter()) {
@@ -851,13 +909,7 @@ fn emit_class_ctor(
         if !fld.is_ghost {
             let fname = java_ident(&fld.name);
             if seen_fields.insert(fname.clone()) {
-                g.ctx.line(&format!("public Object {fname};"));
-                g.ctx.line(&format!(
-                    "public Object _get_{fname}() {{ return this.{fname}; }}"
-                ));
-                g.ctx.line(&format!(
-                    "public void _set_{fname}(Object v) {{ this.{fname} = v; }}"
-                ));
+                emit_java_field(g, &fname);
                 let fdef = java_default(g, &fld.ty)?;
                 field_inits.push((fname, fdef));
             }
@@ -869,13 +921,7 @@ fn emit_class_ctor(
         }) {
             let fname = java_ident(&c.name);
             if seen_fields.insert(fname.clone()) {
-                g.ctx.line(&format!("public Object {fname};"));
-                g.ctx.line(&format!(
-                    "public Object _get_{fname}() {{ return this.{fname}; }}"
-                ));
-                g.ctx.line(&format!(
-                    "public void _set_{fname}(Object v) {{ this.{fname} = v; }}"
-                ));
+                emit_java_field(g, &fname);
                 let val = java_default(g, &c.ty)?;
                 field_inits.push((fname, val));
             }
@@ -884,6 +930,16 @@ fn emit_class_ctor(
     emit_class_ctor_body(g, cls, cname, &ctor_td_params, tr_td_inits, field_inits);
     g.type_param_defaults = prev_td;
     Ok(td_map)
+}
+
+fn emit_java_field(g: &mut JavaGen<'_>, fname: &str) {
+    g.ctx.line(&format!("public Object {fname};"));
+    g.ctx.line(&format!(
+        "public Object _get_{fname}() {{ return this.{fname}; }}"
+    ));
+    g.ctx.line(&format!(
+        "public void _set_{fname}(Object v) {{ this.{fname} = v; }}"
+    ));
 }
 
 fn emit_class_ctor_body(
@@ -943,29 +999,7 @@ fn emit_class_members(
     g.type_param_defaults = prev_td;
 
     if enclosing_takes_tp_args(g.ctx.cp, cls.id, true) {
-        let prev_static_td = std::mem::take(&mut g.type_param_defaults);
-        let mut cls_td_params = Vec::new();
-        for tp in &cls.type_params {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                cls_td_params.push(format!("Object {td}"));
-            }
-        }
-        let cls_td_s = cls_td_params.join(", ");
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && c.is_static && c.enclosing_type == Some(cls.id) {
-                let fname = java_ident(&c.name);
-                let val = match &c.init {
-                    Some(e) => java_expr(g, e)?,
-                    None => java_default(g, &c.ty)?,
-                };
-                g.ctx.line(&format!(
-                    "public static Object _const_{fname}({cls_td_s}) {{ return {val}; }}"
-                ));
-            }
-        }
-        g.type_param_defaults = prev_static_td;
+        emit_static_consts(g, cls.id, &cls.type_params)?;
     }
 
     let mut seen_fns = HashSet::new();
@@ -1032,12 +1066,7 @@ fn emit_java_iterator_methods(
         g.ctx.locals.clear();
         g.ctx.local_aliases.clear();
         let mname = g.ctx.method_name(ctor_m.id);
-        let mut params = Vec::new();
-        for tp in &ctor_m.type_params {
-            if tp.is_auto_init {
-                params.push(format!("Object _td_{}", tp.id));
-            }
-        }
+        let mut params: Vec<String> = td_param_decls(&ctor_m.type_params).collect();
         let non_ghost_p: Vec<&VarDeclHir> = ctor_m.params.iter().filter(|p| !p.is_ghost).collect();
         for p in &non_ghost_p {
             params.push(format!("Object {}", g.ctx.local_name(p)));
@@ -1120,34 +1149,19 @@ fn emit_function_ex(
 ) -> Result<(), String> {
     g.ctx.locals.clear();
     g.ctx.local_aliases.clear();
-    let prev_td = std::mem::take(&mut g.type_param_defaults);
-    if let Some(tds) = class_tds {
-        g.type_param_defaults.extend(tds.clone());
-    }
+    let prev_td = std::mem::replace(
+        &mut g.type_param_defaults,
+        class_tds.cloned().unwrap_or_default(),
+    );
     let fname = g.ctx.fn_name(f.id);
     let mut params = Vec::new();
     let is_static = !in_class || explicit_self || f.is_static;
     if explicit_self {
         params.push("Object _dafny_this".to_owned());
     }
-    if let Some(oid) = f.enclosing_datatype
-        && enclosing_takes_tp_args(g.ctx.cp, oid, f.is_static)
-    {
-        for tp in owner_type_params(g.ctx.cp, oid) {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                params.push(format!("Object {td}"));
-            }
-        }
-    }
-    for tp in &f.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            params.push(format!("Object {td}"));
-        }
-    }
+    let owner_tds = owner_td_params(g.ctx.cp, f.enclosing_datatype, f.is_static);
+    params.extend(bind_td_params(g, owner_tds));
+    params.extend(bind_td_params(g, &f.type_params));
     let mut tail_param_names = Vec::new();
     for p in &f.params {
         if !p.is_ghost {
@@ -1188,10 +1202,8 @@ fn emit_function_ex(
 }
 
 fn stmts_definitely_return(stmts: &[TypedStmt]) -> bool {
-    let mut i = stmts.len();
-    while i > 0 {
-        i -= 1;
-        match &stmts[i].kind {
+    for stmt in stmts.iter().rev() {
+        match &stmt.kind {
             TypedStmtKind::Return { .. } => return true,
             TypedStmtKind::Block(inner) => {
                 if stmts_definitely_return(inner) {
@@ -1224,9 +1236,7 @@ fn emit_function_body(
         let rets: Vec<VarDeclHir> = f.return_var.iter().cloned().collect();
         for rv in &rets {
             if !rv.is_ghost {
-                let rn = g.ctx.local_name(rv);
-                let def = java_default(g, &rv.ty)?;
-                g.ctx.line(&format!("Object {rn} = {def};"));
+                java_declare_default(g, rv)?;
             }
         }
         let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
@@ -1238,13 +1248,7 @@ fn emit_function_body(
                 param_names: tail_param_names.to_vec(),
                 has_this: !f.is_static,
             });
-            g.ctx.line("boolean _tco = true;");
-            g.ctx.line("while (_tco) {");
-            g.ctx.indent();
-            g.ctx.line("_tco = false;");
-            emit_stmt_seq(g, stmts, &rets, true)?;
-            g.ctx.dedent();
-            g.ctx.line("}");
+            emit_java_tco_loop(g, |g| emit_stmt_seq(g, stmts, &rets, true))?;
             g.tail_target = prev_tail;
         } else {
             emit_stmt_seq(g, stmts, &rets, false)?;
@@ -1267,13 +1271,7 @@ fn emit_function_body(
                 param_names: tail_param_names.to_vec(),
                 has_this: !f.is_static,
             };
-            g.ctx.line("boolean _tco = true;");
-            g.ctx.line("while (_tco) {");
-            g.ctx.indent();
-            g.ctx.line("_tco = false;");
-            emit_java_tail_fn_expr(g, body, &tt)?;
-            g.ctx.dedent();
-            g.ctx.line("}");
+            emit_java_tco_loop(g, |g| emit_java_tail_fn_expr(g, body, &tt))?;
             g.ctx.line("return null;");
         } else {
             let b = java_expr(g, body)?;
@@ -1295,34 +1293,19 @@ fn emit_method_ex(
 ) -> Result<(), String> {
     g.ctx.locals.clear();
     g.ctx.local_aliases.clear();
-    let prev_td = std::mem::take(&mut g.type_param_defaults);
-    if let Some(tds) = class_tds {
-        g.type_param_defaults.extend(tds.clone());
-    }
+    let prev_td = std::mem::replace(
+        &mut g.type_param_defaults,
+        class_tds.cloned().unwrap_or_default(),
+    );
     let mname = java_method_name(g, m.id);
     let mut params = Vec::new();
     let is_static = !in_class || explicit_self || m.is_static;
     if explicit_self {
         params.push("Object _dafny_this".to_owned());
     }
-    if let Some(oid) = m.enclosing_datatype
-        && enclosing_takes_tp_args(g.ctx.cp, oid, m.is_static)
-    {
-        for tp in owner_type_params(g.ctx.cp, oid) {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                params.push(format!("Object {td}"));
-            }
-        }
-    }
-    for tp in &m.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            params.push(format!("Object {td}"));
-        }
-    }
+    let owner_tds = owner_td_params(g.ctx.cp, m.enclosing_datatype, m.is_static);
+    params.extend(bind_td_params(g, owner_tds));
+    params.extend(bind_td_params(g, &m.type_params));
     let mut tail_param_names = Vec::new();
     for p in &m.params {
         if !p.is_ghost {
@@ -1371,11 +1354,9 @@ fn emit_method_body(
     tail_param_names: Vec<String>,
 ) -> Result<(), String> {
     for r in rets {
-        let rn = g.ctx.local_name(r);
-        let def = java_default(g, &r.ty)?;
-        g.ctx.line(&format!("Object {rn} = {def};"));
+        java_declare_default(g, r)?;
     }
-    if let Some(body) = &m.body {
+    let needs_tail_ret = if let Some(body) = &m.body {
         let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
         let has_tail = stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, m.id, &ret_ids, body);
         if has_tail {
@@ -1385,23 +1366,15 @@ fn emit_method_body(
                 param_names: tail_param_names,
                 has_this: !m.is_static,
             });
-            g.ctx.line("boolean _tco = true;");
-            g.ctx.line("while (_tco) {");
-            g.ctx.indent();
-            g.ctx.line("_tco = false;");
-            emit_stmt_seq(g, body, &m.returns, true)?;
-            g.ctx.dedent();
-            g.ctx.line("}");
+            emit_java_tco_loop(g, |g| emit_stmt_seq(g, body, &m.returns, true))?;
             g.tail_target = prev_tail;
         } else {
             emit_stmt_seq(g, body, &m.returns, false)?;
         }
-    }
-    let needs_tail_ret = m.body.as_deref().is_none_or(|body| {
-        let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
-        let has_tail = stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, m.id, &ret_ids, body);
         has_tail || !stmts_definitely_return(body)
-    });
+    } else {
+        true
+    };
     if needs_tail_ret {
         if rets.len() == 1 {
             let rn = g.ctx.local_name(rets[0]);
@@ -1412,6 +1385,21 @@ fn emit_method_body(
                 .line(&format!("return new Object[]{{ {} }};", rs.join(", ")));
         }
     }
+    Ok(())
+}
+
+/// Wrap `body` in the `while (_tco)` loop that turns self tail calls into jumps.
+fn emit_java_tco_loop<'a>(
+    g: &mut JavaGen<'a>,
+    body: impl FnOnce(&mut JavaGen<'a>) -> Result<(), String>,
+) -> Result<(), String> {
+    g.ctx.line("boolean _tco = true;");
+    g.ctx.line("while (_tco) {");
+    g.ctx.indent();
+    g.ctx.line("_tco = false;");
+    body(g)?;
+    g.ctx.dedent();
+    g.ctx.line("}");
     Ok(())
 }
 
@@ -1456,43 +1444,18 @@ fn emit_stmt_tail(
             then_branch,
             else_branch,
         } => {
-            let cs = match cond {
-                None => "true".to_owned(),
-                Some(c) => format!("DafnyBool({})", java_expr(g, c)?),
-            };
-            g.ctx.line(&format!("if ({cs}) {{"));
-            g.ctx.indent();
-            emit_stmt_seq(g, then_branch, all_returns, true)?;
-            g.ctx.dedent();
-            if let Some(el) = else_branch {
-                g.ctx.line("} else {");
-                g.ctx.indent();
-                emit_stmt_seq(g, std::slice::from_ref(el), all_returns, true)?;
-                g.ctx.dedent();
-            }
-            g.ctx.line("}");
+            emit_if_stmt(
+                g,
+                cond.as_ref(),
+                then_branch,
+                else_branch.as_deref(),
+                all_returns,
+                true,
+            )?;
             Ok(true)
         }
         TypedStmtKind::Match { scrutinee, cases } => {
-            let sc_tmp = g.ctx.fresh_tmp("_m");
-            let sc = java_expr(g, scrutinee)?;
-            g.ctx.line(&format!("Object {sc_tmp} = DafnyForce({sc});"));
-            for (idx, c) in cases.iter().enumerate() {
-                g.ctx.register_pattern_aliases(&c.pattern);
-                let kw = if idx == 0 { "if" } else { "} else if" };
-                let mut binds = Vec::new();
-                let cond = java_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
-                g.ctx.line(&format!("{kw} ({cond}) {{"));
-                g.ctx.indent();
-                for (n, e) in binds {
-                    g.ctx.line(&format!("Object {n} = {e};"));
-                }
-                emit_stmt_seq(g, &c.body, all_returns, true)?;
-                g.ctx.dedent();
-            }
-            if !cases.is_empty() {
-                g.ctx.line("}");
-            }
+            emit_match_stmt(g, scrutinee, cases, all_returns, true)?;
             Ok(true)
         }
         TypedStmtKind::MethodCall {
@@ -1617,32 +1580,17 @@ fn emit_java_tail_fn_expr(
             for (v, r) in exec_let_bindings(vars, rhs) {
                 let vn = g.ctx.local_name(v);
                 let rs = java_expr(g, r)?;
-                g.ctx.line(&format!("Object {vn} = {rs};"));
+                java_declare(g, &vn, &rs);
             }
             emit_java_tail_fn_expr(g, body, tt)
         }
-        TypedExprKind::Match { scrutinee, cases } => {
-            let sc_tmp = g.ctx.fresh_tmp("_pm");
-            let sc = java_expr(g, scrutinee)?;
-            g.ctx.line(&format!("Object {sc_tmp} = DafnyForce({sc});"));
-            for (idx, c) in cases.iter().enumerate() {
-                g.ctx.register_pattern_aliases(&c.pattern);
-                let kw = if idx == 0 { "if" } else { "} else if" };
-                let mut binds = Vec::new();
-                let cond = java_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
-                g.ctx.line(&format!("{kw} ({cond}) {{"));
-                g.ctx.indent();
-                for (n, e) in binds {
-                    g.ctx.line(&format!("Object {n} = {e};"));
-                }
-                emit_java_tail_fn_expr(g, &c.body, tt)?;
-                g.ctx.dedent();
-            }
-            if !cases.is_empty() {
-                g.ctx.line("}");
-            }
-            Ok(())
-        }
+        TypedExprKind::Match { scrutinee, cases } => emit_java_match_chain(
+            g,
+            "_pm",
+            scrutinee,
+            cases.iter().map(|c| (&c.pattern, &c.body)),
+            |g, body| emit_java_tail_fn_expr(g, body, tt),
+        ),
         _ => {
             let b = java_expr(g, expr)?;
             g.ctx.line(&format!("return {b};"));
@@ -1666,23 +1614,34 @@ pub(crate) fn emit_stmt(
             TypedStmtKind::Block(_) | TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
         )
     {
-        let brk = g.ctx.fresh_tmp("_brk");
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: Some(lbl.clone()),
-            break_label: brk.clone(),
-            continue_label: String::new(),
-            is_loop: false,
-            is_rust_for_step: false,
+        return emit_java_labeled(g, lbl.clone(), |g| {
+            emit_stmt_inner(g, stmt, all_returns, None)
         });
-        g.ctx.line(&format!("{brk}: {{"));
-        g.ctx.indent();
-        let res = emit_stmt_inner(g, stmt, all_returns, None);
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.loop_stack.pop();
-        return res;
     }
     emit_stmt_inner(g, stmt, all_returns, dafny_label)
+}
+
+/// Emit `body` as a Java labeled block that `break` statements can target.
+fn emit_java_labeled<'a>(
+    g: &mut JavaGen<'a>,
+    dafny_label: String,
+    body: impl FnOnce(&mut JavaGen<'a>) -> Result<(), String>,
+) -> Result<(), String> {
+    let brk = g.ctx.fresh_tmp("_brk");
+    g.ctx.loop_stack.push(LoopFrame {
+        dafny_label: Some(dafny_label),
+        break_label: brk.clone(),
+        continue_label: String::new(),
+        is_loop: false,
+        is_rust_for_step: false,
+    });
+    g.ctx.line(&format!("{brk}: {{"));
+    g.ctx.indent();
+    let res = body(g);
+    g.ctx.dedent();
+    g.ctx.line("}");
+    g.ctx.loop_stack.pop();
+    res
 }
 
 fn emit_stmt_inner(
@@ -1718,6 +1677,7 @@ fn emit_stmt_inner(
             then_branch,
             else_branch.as_deref(),
             all_returns,
+            false,
         ),
         TypedStmtKind::IfCase { cases } => emit_if_case_stmt(g, cases, all_returns),
         TypedStmtKind::While { cond, body, .. } => {
@@ -1742,7 +1702,7 @@ fn emit_stmt_inner(
             emit_for_stmt(g, &spec, all_returns)
         }
         TypedStmtKind::Match { scrutinee, cases } => {
-            emit_match_stmt(g, scrutinee, cases, all_returns)
+            emit_match_stmt(g, scrutinee, cases, all_returns, false)
         }
         _ => emit_stmt_misc(g, stmt, all_returns),
     }
@@ -1845,10 +1805,7 @@ fn emit_print_stmt(g: &mut JavaGen<'_>, args: &[TypedExpr]) -> Result<(), String
         .iter()
         .map(|a| {
             let s = java_expr(g, a)?;
-            if matches!(
-                g.ctx.cp.unwrap_ty(&a.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            ) {
+            if is_string_ty(g.ctx.cp, &a.ty) {
                 Ok(format!("DafnyPrintStr({s})"))
             } else {
                 Ok(s)
@@ -1866,24 +1823,10 @@ fn emit_block_stmt(
     dafny_label: Option<String>,
 ) -> Result<(), String> {
     if let Some(lbl) = dafny_label {
-        let brk = g.ctx.fresh_tmp("_brk");
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: Some(lbl),
-            break_label: brk.clone(),
-            continue_label: String::new(),
-            is_loop: false,
-            is_rust_for_step: false,
-        });
-        g.ctx.line(&format!("{brk}: {{"));
-        g.ctx.indent();
-        emit_stmt_seq(g, stmts, all_returns, false)?;
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.loop_stack.pop();
+        emit_java_labeled(g, lbl, |g| emit_stmt_seq(g, stmts, all_returns, false))
     } else {
-        emit_stmt_seq(g, stmts, all_returns, false)?;
+        emit_stmt_seq(g, stmts, all_returns, false)
     }
-    Ok(())
 }
 
 fn emit_if_stmt(
@@ -1892,6 +1835,7 @@ fn emit_if_stmt(
     then_branch: &[TypedStmt],
     else_branch: Option<&TypedStmt>,
     all_returns: &[VarDeclHir],
+    in_tail: bool,
 ) -> Result<(), String> {
     let cs = match cond {
         None => "true".to_owned(),
@@ -1899,12 +1843,12 @@ fn emit_if_stmt(
     };
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
-    emit_stmt_seq(g, then_branch, all_returns, false)?;
+    emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
     g.ctx.dedent();
     if let Some(el) = else_branch {
         g.ctx.line("} else {");
         g.ctx.indent();
-        emit_stmt(g, el, all_returns, None)?;
+        emit_stmt_seq(g, std::slice::from_ref(el), all_returns, in_tail)?;
         g.ctx.dedent();
     }
     g.ctx.line("}");
@@ -2028,44 +1972,30 @@ fn emit_var_decl(
     if exec.is_empty() {
         return Ok(());
     }
-    match init {
-        Some(TypedVarInit::Assign(rhss)) => {
-            if let Some(pairs) = exec_var_decl_inits(vars, rhss) {
-                for (v, r) in pairs {
-                    if g.ghost_locals.contains(&v.id) {
-                        continue;
-                    }
-                    let vn = g.ctx.local_name(v);
-                    let rs = match r {
-                        TypedAssignRhs::Expr(e) => java_expr(g, e)?,
-                        TypedAssignRhs::Havoc(_) => java_default(g, &v.ty)?,
-                    };
-                    g.ctx.line(&format!("Object {vn} = {rs};"));
-                }
-            } else {
-                for v in exec {
-                    let vn = g.ctx.local_name(v);
-                    let def = java_default(g, &v.ty)?;
-                    g.ctx.line(&format!("Object {vn} = {def};"));
-                }
+    let pairs = match init {
+        Some(TypedVarInit::Assign(rhss)) => exec_var_decl_inits(vars, rhss),
+        _ => None,
+    };
+    if let Some(pairs) = pairs {
+        for (v, r) in pairs {
+            if g.ghost_locals.contains(&v.id) {
+                continue;
             }
+            let vn = g.ctx.local_name(v);
+            let rs = match r {
+                TypedAssignRhs::Expr(e) => java_expr(g, e)?,
+                TypedAssignRhs::Havoc(_) => java_default(g, &v.ty)?,
+            };
+            java_declare(g, &vn, &rs);
         }
-        Some(TypedVarInit::SuchThat { predicate, .. }) => {
-            let mut info = Vec::with_capacity(exec.len());
-            for v in exec {
-                let vn = g.ctx.local_name(v);
-                let def = java_default(g, &v.ty)?;
-                g.ctx.line(&format!("Object {vn} = {def};"));
-                info.push((v.id, vn, v.ty.clone()));
-            }
+    } else {
+        let mut info = Vec::with_capacity(exec.len());
+        for v in exec {
+            let vn = java_declare_default(g, v)?;
+            info.push((v.id, vn, v.ty.clone()));
+        }
+        if let Some(TypedVarInit::SuchThat { predicate, .. }) = init {
             emit_java_such_that_stmt(g, &info, predicate)?;
-        }
-        None => {
-            for v in exec {
-                let vn = g.ctx.local_name(v);
-                let def = java_default(g, &v.ty)?;
-                g.ctx.line(&format!("Object {vn} = {def};"));
-            }
         }
     }
     Ok(())
@@ -2087,12 +2017,8 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
         } => {
             let r_tmp = g.ctx.fresh_tmp("_lr");
             let rs = java_expr(g, receiver)?;
-            g.ctx.line(&format!("Object {r_tmp} = {rs};"));
-            let (owner, is_trait) = match g.ctx.cp.unwrap_ty(&receiver.ty) {
-                Ty::Class { id, .. } => (g.ctx.ty_name(*id), false),
-                Ty::Trait { id, .. } => (format!("I_{}", g.ctx.ty_name(*id)), true),
-                _ => ("Object".to_owned(), false),
-            };
+            java_declare(g, &r_tmp, &rs);
+            let (owner, is_trait) = java_field_owner(g, &receiver.ty);
             Ok(PreparedJavaLhs::Field(
                 r_tmp,
                 owner,
@@ -2105,7 +2031,7 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
         } => {
             let r_tmp = g.ctx.fresh_tmp("_lr");
             let rs = java_expr(g, receiver)?;
-            g.ctx.line(&format!("Object {r_tmp} = {rs};"));
+            java_declare(g, &r_tmp, &rs);
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("BigInteger.ZERO".to_owned());
@@ -2113,7 +2039,7 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
                 for idx in indices {
                     let it = g.ctx.fresh_tmp("_li");
                     let is = java_expr(g, idx)?;
-                    g.ctx.line(&format!("Object {it} = {is};"));
+                    java_declare(g, &it, &is);
                     idx_tmps.push(it);
                 }
             }
@@ -2160,7 +2086,7 @@ fn emit_assign(
             TypedAssignRhs::Expr(e) => java_expr(g, e)?,
             TypedAssignRhs::Havoc(_) => java_default(g, l.ty())?,
         };
-        g.ctx.line(&format!("Object {tmp} = {rs};"));
+        java_declare(g, &tmp, &rs);
         pairs.push((prepare_java_lhs(g, l)?, tmp));
     }
     for (target, tmp) in pairs {
@@ -2221,7 +2147,7 @@ fn emit_method_call(
         g.ctx.line(&format!("{call};"));
     } else if exec_outs.len() == 1 {
         let tmp = g.ctx.fresh_tmp("_call");
-        g.ctx.line(&format!("Object {tmp} = {call};"));
+        java_declare(g, &tmp, &call);
         if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, exec_outs[0]) {
             let target = prepare_java_lhs(g, exec_outs[0])?;
             write_java_lhs(g, target, &tmp);
@@ -2245,37 +2171,21 @@ fn emit_return_stmt(
     values: &[TypedExpr],
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    if values.is_empty() {
-        let exec_rets: Vec<String> = all_returns
+    let vals: Vec<String> = if values.is_empty() {
+        all_returns
             .iter()
             .filter(|r| !r.is_ghost)
             .map(|r| g.ctx.local_name(r))
-            .collect();
-        if exec_rets.is_empty() {
-            g.ctx.line("return;");
-        } else if exec_rets.len() == 1 {
-            g.ctx.line(&format!("return {};", exec_rets[0]));
-        } else {
-            g.ctx.line(&format!(
-                "return new Object[]{{ {} }};",
-                exec_rets.join(", ")
-            ));
-        }
-        return Ok(());
-    }
-    let exec_vals = exec_return_values(all_returns, values);
-    if exec_vals.is_empty() {
-        g.ctx.line("return;");
-    } else if exec_vals.len() == 1 {
-        let v = java_expr(g, exec_vals[0])?;
-        g.ctx.line(&format!("return {v};"));
+            .collect()
     } else {
-        let vs: Vec<String> = exec_vals
-            .iter()
-            .map(|v| java_expr(g, v))
-            .collect::<Result<_, _>>()?;
-        g.ctx
-            .line(&format!("return new Object[]{{ {} }};", vs.join(", ")));
+        java_exprs(g, exec_return_values(all_returns, values))?
+    };
+    match vals.as_slice() {
+        [] => g.ctx.line("return;"),
+        [v] => g.ctx.line(&format!("return {v};")),
+        _ => g
+            .ctx
+            .line(&format!("return new Object[]{{ {} }};", vals.join(", "))),
     }
     Ok(())
 }
@@ -2285,24 +2195,45 @@ fn emit_match_stmt(
     scrutinee: &TypedExpr,
     cases: &[bayleaf_resolve::hir::TypedMatchCaseStmt],
     all_returns: &[VarDeclHir],
+    in_tail: bool,
 ) -> Result<(), String> {
-    let sc_tmp = g.ctx.fresh_tmp("_m");
+    emit_java_match_chain(
+        g,
+        "_m",
+        scrutinee,
+        cases.iter().map(|c| (&c.pattern, &c.body)),
+        |g, body| emit_stmt_seq(g, body, all_returns, in_tail),
+    )
+}
+
+/// Emit a statement-position `match` as an `if` / `else if` chain.
+fn emit_java_match_chain<'a, 'c, B: 'c>(
+    g: &mut JavaGen<'a>,
+    tmp_prefix: &str,
+    scrutinee: &TypedExpr,
+    cases: impl IntoIterator<Item = (&'c TypedPattern, &'c B)>,
+    mut emit_body: impl FnMut(&mut JavaGen<'a>, &'c B) -> Result<(), String>,
+) -> Result<(), String> {
+    let sc_tmp = g.ctx.fresh_tmp(tmp_prefix);
     let sc = java_expr(g, scrutinee)?;
-    g.ctx.line(&format!("Object {sc_tmp} = DafnyForce({sc});"));
-    for (idx, c) in cases.iter().enumerate() {
-        g.ctx.register_pattern_aliases(&c.pattern);
-        let kw = if idx == 0 { "if" } else { "} else if" };
+    java_declare(g, &sc_tmp, &format!("DafnyForce({sc})"));
+    let mut kw = "if";
+    let mut any_case = false;
+    for (pattern, body) in cases {
+        g.ctx.register_pattern_aliases(pattern);
         let mut binds = Vec::new();
-        let cond = java_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
+        let cond = java_pattern_cond(g, &sc_tmp, pattern, &mut binds)?;
         g.ctx.line(&format!("{kw} ({cond}) {{"));
         g.ctx.indent();
         for (name, e) in binds {
-            g.ctx.line(&format!("Object {name} = {e};"));
+            java_declare(g, &name, &e);
         }
-        emit_stmt_seq(g, &c.body, all_returns, false)?;
+        emit_body(g, body)?;
         g.ctx.dedent();
+        kw = "} else if";
+        any_case = true;
     }
-    if !cases.is_empty() {
+    if any_case {
         g.ctx.line("}");
     }
     Ok(())
@@ -2350,16 +2281,11 @@ fn java_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("({scrut} instanceof DafnyTuple)")];
-            if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
-                for (c_idx, orig_idx) in ids.into_iter().enumerate() {
-                    if let Some(sub) = elems.get(orig_idx) {
-                        let access = format!("DafnyForce(((DafnyTuple) {scrut}).elems[{c_idx}])");
-                        conds.push(java_pattern_cond(g, &access, sub, bindings)?);
-                    }
-                }
-            } else {
-                for (i, sub) in elems.iter().enumerate() {
-                    let access = format!("DafnyForce(((DafnyTuple) {scrut}).elems[{i}])");
+            let ids = compiled_tuple_indices(g.ctx.cp, ty)
+                .unwrap_or_else(|| (0..elems.len()).collect());
+            for (c_idx, orig_idx) in ids.into_iter().enumerate() {
+                if let Some(sub) = elems.get(orig_idx) {
+                    let access = format!("DafnyForce(((DafnyTuple) {scrut}).elems[{c_idx}])");
                     conds.push(java_pattern_cond(g, &access, sub, bindings)?);
                 }
             }
@@ -2518,7 +2444,7 @@ pub(crate) fn java_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String,
         TypedExprKind::ConstRef(id, _, receiver) => {
             java_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
-        TypedExprKind::This => Ok(g.this_override.as_deref().unwrap_or("this").to_owned()),
+        TypedExprKind::This => Ok(java_this(g)),
         TypedExprKind::Null => Ok("((Object) null)".to_owned()),
         TypedExprKind::Tuple(elems) => java_tuple_expr(g, &expr.ty, elems),
         TypedExprKind::TupleIndex { receiver, index } => {
@@ -2589,23 +2515,7 @@ fn java_const_ref_expr(
 ) -> Result<String, String> {
     if let Some(c) = is_instance_ref_const(g.ctx.cp, id) {
         let fname = java_ident(&c.name);
-        let owner = c.enclosing_type.map_or_else(
-            || "Object".to_owned(),
-            |eid| {
-                if g.ctx.cp.traits.contains_key(&eid) {
-                    format!("I_{}", g.ctx.ty_name(eid))
-                } else {
-                    g.ctx.ty_name(eid)
-                }
-            },
-        );
-        let recv_s = if let Some(rec) = receiver {
-            format!("(({owner}) DafnyForce({}))", java_expr(g, rec)?)
-        } else if let Some(ovr) = &g.this_override {
-            format!("(({owner}) DafnyForce({ovr}))")
-        } else {
-            "this".to_owned()
-        };
+        let recv_s = java_cast_receiver(g, c.enclosing_type, receiver)?;
         if let Some(eid) = c.enclosing_type
             && g.ctx.cp.datatypes.contains_key(&eid)
             && enclosing_takes_tp_args(g.ctx.cp, eid, false)
@@ -2631,20 +2541,9 @@ fn java_const_ref_expr(
 }
 
 fn java_tuple_expr(g: &mut JavaGen<'_>, ty: &Ty, elems: &[TypedExpr]) -> Result<String, String> {
-    let es: Vec<String> = if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
-        let mut out = Vec::with_capacity(ids.len());
-        for i in ids {
-            if let Some(e) = elems.get(i) {
-                out.push(java_expr(g, e)?);
-            }
-        }
-        out
-    } else {
-        elems
-            .iter()
-            .map(|e| java_expr(g, e))
-            .collect::<Result<_, _>>()?
-    };
+    let ids =
+        compiled_tuple_indices(g.ctx.cp, ty).unwrap_or_else(|| (0..elems.len()).collect());
+    let es = java_exprs(g, ids.into_iter().filter_map(|i| elems.get(i)))?;
     Ok(format!("new DafnyTuple({})", es.join(", ")))
 }
 
@@ -2675,14 +2574,8 @@ fn java_unary_expr(
 fn java_collection_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::SeqDisplay(elems) => {
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| java_expr(g, e))
-                .collect::<Result<_, _>>()?;
-            if matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            ) {
+            let es = java_exprs(g, elems)?;
+            if is_string_ty(g.ctx.cp, &expr.ty) {
                 let parts: Vec<String> = es
                     .into_iter()
                     .map(|e| format!("DafnyCharCode({e})"))
@@ -2702,11 +2595,7 @@ fn java_collection_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String,
             let f_v = g.ctx.fresh_tmp("_f");
             let i_v = g.ctx.fresh_tmp("_i");
             let acc_v = g.ctx.fresh_tmp("_acc");
-            let is_str = matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            );
-            let body_s = if is_str {
+            let body_s = if is_string_ty(g.ctx.cp, &expr.ty) {
                 format!(
                     "int {n_v} = DafnyInt({ls}).intValueExact(); DafnyFn {f_v} = (DafnyFn) DafnyForce({is}); int[] {acc_v} = new int[{n_v}]; for (int {i_v} = 0; {i_v} < {n_v}; {i_v}++) {acc_v}[{i_v}] = DafnyCharCode({f_v}.apply(BigInteger.valueOf({i_v}))); return DafnyStr.fromUnits({acc_v});"
                 )
@@ -2721,17 +2610,11 @@ fn java_collection_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String,
             if *is_iset {
                 return Err("infinite set (`iset`) is not supported in Java codegen".to_owned());
             }
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| java_expr(g, e))
-                .collect::<Result<_, _>>()?;
+            let es = java_exprs(g, elems)?;
             Ok(format!("DafnySet.fromItems({})", es.join(", ")))
         }
         TypedExprKind::MultiSetDisplay(elems) => {
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| java_expr(g, e))
-                .collect::<Result<_, _>>()?;
+            let es = java_exprs(g, elems)?;
             Ok(format!("DafnyMultiSet.fromItems({})", es.join(", ")))
         }
         TypedExprKind::MultiSetFrom(inner) => {
@@ -2853,10 +2736,7 @@ fn java_datatype_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, S
                 return Err("missing constructor in Java datatype".to_owned());
             };
             let cname = java_ident(&ctor.name);
-            let cargs: Vec<String> = exec_ctor_args(ctor, args)
-                .into_iter()
-                .map(|(_, a)| java_expr(g, a))
-                .collect::<Result<_, _>>()?;
+            let cargs = java_exprs(g, exec_ctor_args(ctor, args).into_iter().map(|(_, a)| a))?;
             let call = format!("new {dt_name}._C_{cname}({})", cargs.join(", "));
             if dt.is_codatatype {
                 Ok(wrap_java_free_captures(
@@ -2946,10 +2826,7 @@ fn java_call_and_heap_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<Stri
         } => java_fn_call_expr(g, *func, type_args, receiver.as_deref(), args, &expr.ty),
         TypedExprKind::Apply { callee, args } => {
             let cs = java_expr(g, callee)?;
-            let as_s: Vec<String> = args
-                .iter()
-                .map(|a| java_expr(g, a))
-                .collect::<Result<_, _>>()?;
+            let as_s = java_exprs(g, args)?;
             Ok(format!(
                 "((DafnyFn) DafnyForce({cs})).apply({})",
                 as_s.join(", ")
@@ -3084,7 +2961,7 @@ fn java_member_call_expr(
     {
         let recv_s = match receiver {
             Some(r) => java_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
+            None => java_this(g),
         };
         let all_args = if args_s.is_empty() {
             recv_s
@@ -3093,40 +2970,9 @@ fn java_member_call_expr(
         };
         return Ok(format!("{}.{member_name}({all_args})", g.ctx.ty_name(oid)));
     }
-    if !is_static && let Some(recv) = receiver {
-        let owner = enclosing.map_or_else(
-            || "Object".to_owned(),
-            |eid| {
-                if g.ctx.cp.traits.contains_key(&eid) {
-                    format!("I_{}", g.ctx.ty_name(eid))
-                } else {
-                    g.ctx.ty_name(eid)
-                }
-            },
-        );
-        Ok(format!(
-            "(({owner}) DafnyForce({})).{member_name}({args_s})",
-            java_expr(g, recv)?
-        ))
-    } else if !is_static && enclosing.is_some() {
-        g.this_override.as_ref().map_or_else(
-            || Ok(format!("this.{member_name}({args_s})")),
-            |ovr| {
-                let owner = enclosing.map_or_else(
-                    || "Object".to_owned(),
-                    |eid| {
-                        if g.ctx.cp.traits.contains_key(&eid) {
-                            format!("I_{}", g.ctx.ty_name(eid))
-                        } else {
-                            g.ctx.ty_name(eid)
-                        }
-                    },
-                );
-                Ok(format!(
-                    "(({owner}) DafnyForce({ovr})).{member_name}({args_s})"
-                ))
-            },
-        )
+    if !is_static && (receiver.is_some() || enclosing.is_some()) {
+        let recv_s = java_cast_receiver(g, enclosing, receiver)?;
+        Ok(format!("{recv_s}.{member_name}({args_s})"))
     } else if let Some(oid) = enclosing {
         Ok(format!("{}.{member_name}({args_s})", g.ctx.ty_name(oid)))
     } else {
@@ -3142,23 +2988,14 @@ fn java_fn_arrow_wrapper(
     cargs: &mut Vec<String>,
 ) -> Result<String, String> {
     let fa_v = g.ctx.fresh_tmp("_fa");
-    let mut pnames = Vec::new();
-    for p in &f.params {
-        if !p.is_ghost {
-            let idx = pnames.len();
-            pnames.push(format!("{fa_v}[{idx}]"));
-        }
-    }
-    let td_caps: Vec<String> = cargs.clone();
-    cargs.extend(pnames);
-    let args_s = cargs.join(", ");
+    let arity = f.params.iter().filter(|p| !p.is_ghost).count();
+    let mut cap_vals = cargs.clone();
+    cargs.extend((0..arity).map(|idx| format!("{fa_v}[{idx}]")));
     let mut cap_decls = Vec::new();
-    let mut cap_vals = Vec::new();
-    let mut rewritten_args = args_s;
-    for (i, td) in td_caps.iter().enumerate() {
+    let mut rewritten_args = cargs.join(", ");
+    for (i, td) in cap_vals.iter().enumerate() {
         let ct = g.ctx.fresh_tmp(&format!("_t{i}"));
         cap_decls.push(format!("final Object {ct}"));
-        cap_vals.push(td.clone());
         rewritten_args = rewritten_args.replacen(td, &ct, 1);
     }
     if let Some(oid) = f.enclosing_datatype
@@ -3167,7 +3004,7 @@ fn java_fn_arrow_wrapper(
     {
         let rs = match receiver {
             Some(r) => java_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
+            None => java_this(g),
         };
         let nname = g.ctx.ty_name(oid);
         let rv = g.ctx.fresh_tmp("_r");
@@ -3187,18 +3024,9 @@ fn java_fn_arrow_wrapper(
     if !f.is_static && (receiver.is_some() || f.enclosing_datatype.is_some()) {
         let rs = match receiver {
             Some(r) => java_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
+            None => java_this(g),
         };
-        let owner = f.enclosing_datatype.map_or_else(
-            || "Object".to_owned(),
-            |eid| {
-                if g.ctx.cp.traits.contains_key(&eid) {
-                    format!("I_{}", g.ctx.ty_name(eid))
-                } else {
-                    g.ctx.ty_name(eid)
-                }
-            },
-        );
+        let owner = java_owner_type(g, f.enclosing_datatype);
         let rv = g.ctx.fresh_tmp("_r");
         cap_decls.push(format!("final Object {rv}"));
         cap_vals.push(rs);
@@ -3227,7 +3055,7 @@ fn java_fn_arrow_wrapper(
 
 fn java_tp_default_args(
     g: &mut JavaGen<'_>,
-    tps: &[bayleaf_resolve::hir::TypeParamHir],
+    tps: &[TypeParamHir],
     type_args: &[Ty],
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -3254,10 +3082,7 @@ fn java_index_and_member_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<S
                 let i0 = java_expr(g, &indices[0])?;
                 return Ok(format!("DafnySeqAt({rs}, {i0})"));
             }
-            let idxs: Vec<String> = indices
-                .iter()
-                .map(|i| java_expr(g, i))
-                .collect::<Result<_, _>>()?;
+            let idxs = java_exprs(g, indices)?;
             Ok(format!(
                 "((DafnyArray) DafnyForce({rs})).get({})",
                 idxs.join(", ")
@@ -3287,10 +3112,7 @@ fn java_index_and_member_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<S
                 None => "null".to_owned(),
                 Some(e) => java_expr(g, e)?,
             };
-            let is_str = matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            );
+            let is_str = is_string_ty(g.ctx.cp, &expr.ty);
             Ok(format!("DafnySeqSlice({rs}, {ss}, {es}, {is_str})"))
         }
         TypedExprKind::MapMember { receiver, member } => {
@@ -3329,10 +3151,10 @@ fn java_new_object(
             return Ok(alloc);
         }
         let mname = java_method_name(g, ctor);
-        let cargs: Vec<String> = exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args)
-            .into_iter()
-            .map(|a| java_expr(g, a))
-            .collect::<Result<_, _>>()?;
+        let cargs = java_exprs(
+            g,
+            exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args),
+        )?;
         let obj = g.ctx.fresh_tmp("_o");
         let body_s = format!(
             "{cname} {obj} = {alloc}; {obj}.{mname}({}); return {obj};",
@@ -3342,6 +3164,13 @@ fn java_new_object(
     } else {
         Ok(alloc)
     }
+}
+
+/// Thunk body copying the string or sequence `es` into a new array, using `sv` as scratch.
+fn java_array_from_seq(sv: &str, es: &str) -> String {
+    format!(
+        "Object {sv} = DafnyForce({es}); if ({sv} instanceof DafnyStr _st) {{ Object[] _a = new Object[_st.length()]; for (int _i = 0; _i < _a.length; _i++) _a[_i] = _st.at(_i); return new DafnyArray(_a, new int[]{{ _a.length }}); }} DafnySeq _q = (DafnySeq) {sv}; return new DafnyArray(_q.elems.toArray(new Object[0]), new int[]{{ _q.count() }});"
+    )
 }
 
 fn java_new_array(
@@ -3357,9 +3186,7 @@ fn java_new_array(
             Some(e) => {
                 let sv = g.ctx.fresh_tmp("_sv");
                 let es = java_expr(g, e)?;
-                let body_s = format!(
-                    "Object {sv} = DafnyForce({es}); if ({sv} instanceof DafnyStr _st) {{ Object[] _a = new Object[_st.length()]; for (int _i = 0; _i < _a.length; _i++) _a[_i] = _st.at(_i); return new DafnyArray(_a, new int[]{{ _a.length }}); }} DafnySeq _q = (DafnySeq) {sv}; return new DafnyArray(_q.elems.toArray(new Object[0]), new int[]{{ _q.count() }});"
-                );
+                let body_s = java_array_from_seq(&sv, &es);
                 Ok(wrap_java_thunk_captures(g, expr, &HashSet::new(), &body_s))
             }
         };
@@ -3371,9 +3198,7 @@ fn java_new_array(
         {
             let es = java_expr(g, e)?;
             let sv = g.ctx.fresh_tmp("_s");
-            let body_s = format!(
-                "Object {sv} = DafnyForce({es}); if ({sv} instanceof DafnyStr _st) {{ Object[] _a = new Object[_st.length()]; for (int _i = 0; _i < _a.length; _i++) _a[_i] = _st.at(_i); return new DafnyArray(_a, new int[]{{ _a.length }}); }} DafnySeq _q = (DafnySeq) {sv}; return new DafnyArray(_q.elems.toArray(new Object[0]), new int[]{{ _q.count() }});"
-            );
+            let body_s = java_array_from_seq(&sv, &es);
             return Ok(wrap_java_thunk_captures(g, expr, &HashSet::new(), &body_s));
         }
         let n_v = g.ctx.fresh_tmp("_n");
@@ -3501,15 +3326,9 @@ fn java_control_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, St
             {
                 return java_expr(g, inner);
             }
-            let saved = std::mem::replace(
-                &mut g.ctx.writer,
-                crate::common::CodeWriter::new("    ", 128),
-            );
-            let res = emit_stmt(g, stmt, &[], None);
-            let w = std::mem::replace(&mut g.ctx.writer, saved);
-            res?;
+            let emitted = java_capture(g, |g| emit_stmt(g, stmt, &[], None))?;
             let ins = java_expr(g, inner)?;
-            let body_s = format!("{} return {ins};", w.finish().trim());
+            let body_s = format!("{} return {ins};", emitted.trim());
             Ok(wrap_java_thunk_by_scan(g, &body_s))
         }
         TypedExprKind::Quantifier {
@@ -3718,19 +3537,17 @@ fn java_binary_parts(
         BinOp::ShiftRight => Ok(bv_mask(format!(
             "DafnyInt({ls}).shiftRight(DafnyInt({rs}).intValueExact())"
         ))),
-        BinOp::BvRotateLeft => {
+        BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            let rot = if op == BinOp::BvRotateLeft {
+                "DafnyBvRotl"
+            } else {
+                "DafnyBvRotr"
+            };
             let w = match lty {
                 Ty::BitVec(w) => *w,
                 _ => 0,
             };
-            Ok(format!("DafnyBvRotl({ls}, {rs}, {w})"))
-        }
-        BinOp::BvRotateRight => {
-            let w = match lty {
-                Ty::BitVec(w) => *w,
-                _ => 0,
-            };
-            Ok(format!("DafnyBvRotr({ls}, {rs}, {w})"))
+            Ok(format!("{rot}({ls}, {rs}, {w})"))
         }
         BinOp::BitAnd => Ok(bv_mask(format!("DafnyInt({ls}).and(DafnyInt({rs}))"))),
         BinOp::BitOr => Ok(bv_mask(format!("DafnyInt({ls}).or(DafnyInt({rs}))"))),

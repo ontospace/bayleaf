@@ -18,7 +18,7 @@ fn emit_cs_int_domain_step(
     dom: &BinderDomain<'_>,
     cand_var: &str,
     opens: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<(), String> {
     match dom {
         BinderDomain::IntRange {
             lo,
@@ -26,12 +26,7 @@ fn emit_cs_int_domain_step(
             hi,
             hi_inc,
         } => {
-            let lo_s = cs_expr(g, lo)?;
-            let start_s = if *lo_inc {
-                format!("DafnyInt({lo_s})")
-            } else {
-                format!("(DafnyInt({lo_s}) + 1)")
-            };
+            let start_s = cs_int_bound(g, lo, *lo_inc, "+ 1")?;
             let hi_s = cs_expr(g, hi)?;
             let hi_var = g.ctx.fresh_tmp("_hi");
             let cmp = if *hi_inc { "<=" } else { "<" };
@@ -39,54 +34,56 @@ fn emit_cs_int_domain_step(
             opens.push(format!(
                 "for (BigInteger {cand_var} = {start_s}; {cand_var} {cmp} {hi_var}; {cand_var}++) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntFrom { lo, lo_inc } => {
-            let lo_s = cs_expr(g, lo)?;
-            let start_s = if *lo_inc {
-                format!("DafnyInt({lo_s})")
-            } else {
-                format!("(DafnyInt({lo_s}) + 1)")
-            };
+            let start_s = cs_int_bound(g, lo, *lo_inc, "+ 1")?;
             opens.push(format!(
                 "foreach (var {cand_var} in DafnyIntUp({start_s})) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntUpTo { hi, hi_inc } => {
-            let hi_s = cs_expr(g, hi)?;
-            let end_s = if *hi_inc {
-                format!("DafnyInt({hi_s})")
-            } else {
-                format!("(DafnyInt({hi_s}) - 1)")
-            };
+            let end_s = cs_int_bound(g, hi, *hi_inc, "- 1")?;
             opens.push(format!(
                 "foreach (var {cand_var} in DafnyIntDown({end_s})) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntUnbounded => {
             opens.push(format!("foreach (var {cand_var} in DafnyIntAll()) {{"));
-            Ok(Some(1))
         }
-        _ => Ok(None),
+        _ => {}
     }
+    Ok(())
 }
 
+/// Integer loop endpoint; an exclusive bound is moved inward by `step`.
+fn cs_int_bound(
+    g: &mut CsGen<'_>,
+    bound: &TypedExpr,
+    inclusive: bool,
+    step: &str,
+) -> Result<String, String> {
+    let s = cs_expr(g, bound)?;
+    Ok(if inclusive {
+        format!("DafnyInt({s})")
+    } else {
+        format!("(DafnyInt({s}) {step})")
+    })
+}
+
+/// Appends the header of exactly one loop (plus any setup lines) for `dom` to `opens`.
 fn emit_cs_domain_step(
     g: &mut CsGen<'_>,
     dom: &BinderDomain<'_>,
     cand_var: &str,
     bty: &Ty,
     opens: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<(), String> {
     match dom {
         BinderDomain::Collection(coll) => {
             let cs = cs_expr(g, coll)?;
             opens.push(format!(
                 "foreach (var {cand_var} in DafnyIterColl({cs})) {{"
             ));
-            let mut depth = 1_usize;
             if matches!(
                 g.ctx.cp.unwrap_ty(bty),
                 Ty::Class { .. }
@@ -99,9 +96,7 @@ fn emit_cs_domain_step(
             ) {
                 let cond = cs_is_type_expr(g, cand_var, bty, bty)?;
                 opens.push(format!("if (!({cond})) continue;"));
-                let _ = &mut depth;
             }
-            Ok(Some(depth))
         }
         BinderDomain::Subsets { superset, strict } => {
             let ss = cs_expr(g, superset)?;
@@ -109,23 +104,20 @@ fn emit_cs_domain_step(
             opens.push(format!(
                 "foreach (var {cand_var} in ((DafnySet)DafnyForce({ss})!).Subsets({st})) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntRange { .. }
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
-        | BinderDomain::IntUnbounded => emit_cs_int_domain_step(g, dom, cand_var, opens),
+        | BinderDomain::IntUnbounded => emit_cs_int_domain_step(g, dom, cand_var, opens)?,
         BinderDomain::Bool => {
             opens.push(format!(
                 "foreach (var {cand_var} in new object?[] {{ false, true }}) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::Char => {
             opens.push(format!(
                 "foreach (var {cand_var} in DafnyCharIter(_unicodeChar)) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::BitVec(w) => {
             let lim_v = g.ctx.fresh_tmp("_lim");
@@ -133,7 +125,6 @@ fn emit_cs_domain_step(
             opens.push(format!(
                 "for (BigInteger {cand_var} = 0; {cand_var} < {lim_v}; {cand_var}++) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::NullaryDatatype(dt_id) => {
             let dt_name = g.ctx.ty_name(*dt_id);
@@ -159,9 +150,9 @@ fn emit_cs_domain_step(
                 "foreach (var {cand_var} in new object?[] {{ {} }}) {{",
                 items.join(", ")
             ));
-            Ok(Some(1))
         }
     }
+    Ok(())
 }
 
 type CsDomainBodyFn<'a> = dyn FnMut(&mut CsGen<'_>, &[String]) -> Result<String, String> + 'a;
@@ -180,7 +171,6 @@ fn emit_cs_domain_loops(
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
-    let mut closes: usize = 0;
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
@@ -192,15 +182,9 @@ fn emit_cs_domain_loops(
         let later_unbound: HashSet<LocalId> =
             binders[idx + 1..].iter().map(|(id, _, _)| *id).collect();
         let cand_var = g.ctx.fresh_tmp("_cand");
-        let Some(added) = emit_cs_domain_step(g, &dom, &cand_var, bty, &mut opens)? else {
-            return Ok(None);
-        };
-        closes += added;
-        if assign_existing {
-            opens.push(format!("{bname} = {cand_var};"));
-        } else {
-            opens.push(format!("object? {bname} = {cand_var};"));
-        }
+        emit_cs_domain_step(g, &dom, &cand_var, bty, &mut opens)?;
+        let decl = if assign_existing { "" } else { "object? " };
+        opens.push(format!("{decl}{bname} = {cand_var};"));
         let mut early = Vec::new();
         let mut later = Vec::new();
         for c in next_rem {
@@ -225,7 +209,7 @@ fn emit_cs_domain_loops(
         .map(|e| Ok(format!("DafnyBool({})", cs_expr(g, e)?)))
         .collect::<Result<_, String>>()?;
     let inner = inner_body(g, &guard_parts)?;
-    let close_str = "} ".repeat(closes);
+    let close_str = "} ".repeat(binders.len());
     Ok(Some(format!("{} {inner} {close_str}", opens.join(" "))))
 }
 
@@ -323,22 +307,18 @@ pub fn cs_comprehension(
         }
     };
     let Some(loops) = emit_cs_domain_loops(g, &exec_binders, conjs, false, &mut |g, rem| {
+        let key = match term {
+            Some(t) => cs_expr(g, t)?,
+            None => binder_key(),
+        };
         let stmt = if is_map {
-            let k = match term {
-                Some(t) => cs_expr(g, t)?,
-                None => binder_key(),
-            };
             let v = match map_val {
                 Some(e) => cs_expr(g, e)?,
                 None => "null".to_owned(),
             };
-            format!("{acc_v}.Add(({k}, {v}));")
+            format!("{acc_v}.Add(({key}, {v}));")
         } else {
-            let elem = match term {
-                Some(t) => cs_expr(g, t)?,
-                None => binder_key(),
-            };
-            format!("{acc_v}.Add({elem});")
+            format!("{acc_v}.Add({key});")
         };
         Ok(wrap_cs_rem_guard(rem, &stmt))
     })?
@@ -354,6 +334,24 @@ pub fn cs_comprehension(
             "((Func<object?>)(() => {{ var {acc_v} = new List<object?>(); {loops} return new DafnySet({acc_v}); }}))()"
         ))
     }
+}
+
+/// Search loops that assign `vars` and jump to `lbl` on the first witness of `pred`.
+fn emit_cs_goto_search(
+    g: &mut CsGen<'_>,
+    vars: &[(LocalId, String, Ty)],
+    pred: &TypedExpr,
+    lbl: &str,
+) -> Result<Option<String>, String> {
+    let mut conjs = Vec::new();
+    collect_conjuncts(pred, &mut conjs);
+    emit_cs_domain_loops(g, vars, conjs, true, &mut |_g, rem| {
+        if rem.is_empty() {
+            Ok(format!("goto {lbl};"))
+        } else {
+            Ok(format!("if ({}) goto {lbl};", rem.join(" && ")))
+        }
+    })
 }
 
 pub fn cs_let_such_that(
@@ -373,22 +371,13 @@ pub fn cs_let_such_that(
     if exec_vars.is_empty() {
         return cs_expr(g, body);
     }
-    let mut conjs = Vec::new();
-    collect_conjuncts(pred, &mut conjs);
     let mut decls = String::new();
     for (_, vn, ty) in &exec_vars {
         let def = cs_default(g, ty)?;
         let _ = write!(decls, "object? {vn} = {def}; ");
     }
     let lbl = g.ctx.fresh_tmp("_lst");
-    let Some(loops) = emit_cs_domain_loops(g, &exec_vars, conjs, true, &mut |_g, rem| {
-        if rem.is_empty() {
-            Ok(format!("goto {lbl};"))
-        } else {
-            Ok(format!("if ({}) goto {lbl};", rem.join(" && ")))
-        }
-    })?
-    else {
+    let Some(loops) = emit_cs_goto_search(g, &exec_vars, pred, &lbl)? else {
         return Err(
             "executable let-such-that (`:|`) with unbounded domain is not supported in C# codegen"
                 .to_owned(),
@@ -405,17 +394,8 @@ pub fn emit_cs_such_that_stmt(
     vars: &[(LocalId, String, Ty)],
     pred: &TypedExpr,
 ) -> Result<(), String> {
-    let mut conjs = Vec::new();
-    collect_conjuncts(pred, &mut conjs);
     let lbl = g.ctx.fresh_tmp("_st");
-    let Some(loops) = emit_cs_domain_loops(g, vars, conjs, true, &mut |_g, rem| {
-        if rem.is_empty() {
-            Ok(format!("goto {lbl};"))
-        } else {
-            Ok(format!("if ({}) goto {lbl};", rem.join(" && ")))
-        }
-    })?
-    else {
+    let Some(loops) = emit_cs_goto_search(g, vars, pred, &lbl)? else {
         return Err(
             "executable assign-such-that (`:|`) with unbounded domain is not supported in C# codegen"
                 .to_owned(),
@@ -495,12 +475,9 @@ pub fn emit_cs_forall(
     }
     let Some(loops) = emit_cs_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
         let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("    ", 256));
-        let res = (|| -> Result<(), String> {
-            for s in body {
-                emit_stmt(g, s, all_returns, None)?;
-            }
-            Ok(())
-        })();
+        let res = body
+            .iter()
+            .try_for_each(|s| emit_stmt(g, s, all_returns, None));
         let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
         res?;
         let body_s = body_writer.finish();

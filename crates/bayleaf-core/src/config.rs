@@ -197,6 +197,13 @@ pub struct CliError {
     pub message: String,
 }
 
+const fn dafny_error(message: String) -> CliError {
+    CliError {
+        exit: ExitValue::DafnyError,
+        message,
+    }
+}
+
 impl DafnyOptions {
     /// Validate CLI option combinations and warning-as-error rules, matching Dafny 4.11.0.
     ///
@@ -204,26 +211,17 @@ impl DafnyOptions {
     /// Returns [`CliError`] if warning-as-error fails or options are mutually incompatible.
     pub fn validate(&self) -> Result<(), CliError> {
         if self.standard_libraries && !self.unicode_char {
-            return Err(CliError {
-                exit: ExitValue::DafnyError,
-                message:
-                    "Error: --standard-libraries is not compatible with --unicode-char:false\n"
-                        .to_owned(),
-            });
+            return Err(dafny_error(
+                "Error: --standard-libraries is not compatible with --unicode-char:false\n"
+                    .to_owned(),
+            ));
         }
         if !self.cli_warnings.is_empty() && !self.allow_warnings {
-            let mut msg = String::new();
-            for w in &self.cli_warnings {
-                msg.push_str(w);
-                msg.push('\n');
-            }
+            let mut msg = self.cli_warnings.join("\n");
             msg.push_str(
-                "Compilation failed because warnings were found and --allow-warnings is false\n",
+                "\nCompilation failed because warnings were found and --allow-warnings is false\n",
             );
-            return Err(CliError {
-                exit: ExitValue::DafnyError,
-                message: msg,
-            });
+            return Err(dafny_error(msg));
         }
         Ok(())
     }
@@ -243,18 +241,11 @@ where
     let mut opts = DafnyOptions::default();
     let mut idx = 0_usize;
     let mut seen_command = false;
-    let mut passthrough = false;
 
     while let Some(arg) = raw.get(idx) {
-        if passthrough {
-            opts.inputs.push(PathBuf::from(arg));
-            idx += 1;
-            continue;
-        }
         if arg == "--" {
-            passthrough = true;
-            idx += 1;
-            continue;
+            opts.inputs.extend(raw.iter().skip(idx + 1).map(PathBuf::from));
+            break;
         }
         if !seen_command && !arg.starts_with('-') && !arg.starts_with('/') {
             if let Some(cmd) = parse_subcommand(arg) {
@@ -276,7 +267,13 @@ where
         }
 
         if let Some((name, inline_val)) = split_flag(arg) {
-            match name.as_str() {
+            let mut flag = Flag {
+                name,
+                inline_val,
+                raw: &raw,
+                idx: &mut idx,
+            };
+            match name {
                 "version" => {
                     opts.command = Command::Version;
                     return Ok(opts);
@@ -286,23 +283,14 @@ where
                     return Ok(opts);
                 }
                 "unicode-char" => {
-                    let v = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let v = flag.boolean()?;
                     opts.unicode_char = v;
                     opts.unicode_char_explicit_false = !v;
                 }
-                "allow-warnings" => {
-                    opts.allow_warnings = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "allow-deprecation" => {
-                    opts.allow_deprecation = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "standard-libraries" => {
-                    opts.standard_libraries = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "type-system-refresh" => {
-                    opts.type_system_refresh =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
+                "allow-warnings" => opts.allow_warnings = flag.boolean()?,
+                "allow-deprecation" => opts.allow_deprecation = flag.boolean()?,
+                "standard-libraries" => opts.standard_libraries = flag.boolean()?,
+                "type-system-refresh" => opts.type_system_refresh = flag.boolean()?,
                 "general-newtypes"
                 | "dont-verify-dependencies"
                 | "fast-smt"
@@ -319,261 +307,117 @@ where
                 | "trace"
                 | "trace-times"
                 | "trace-pos" => {
-                    let _ = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    flag.boolean()?;
                 }
                 "optimize-erasable-datatype-wrapper" | "optimize-erasable-datatype-wrappers" => {
-                    opts.optimize_erasable_datatype_wrappers =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.optimize_erasable_datatype_wrappers = flag.boolean()?;
                 }
-                "verify-included-files" => {
-                    opts.verify_included_files =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "isolate-assertions" => {
-                    opts.isolate_assertions = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "use-basename-for-filename" => {
-                    opts.use_basename_for_filename =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "show-snippets" => {
-                    opts.show_snippets = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "stdin" => {
-                    opts.stdin = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "no-cache" => {
-                    opts.no_cache = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "strict-fresh-solver" => {
-                    opts.strict_fresh_solver =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "function-syntax" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.function_syntax = parse_function_syntax(&v)?;
-                }
+                "verify-included-files" => opts.verify_included_files = flag.boolean()?,
+                "isolate-assertions" => opts.isolate_assertions = flag.boolean()?,
+                "use-basename-for-filename" => opts.use_basename_for_filename = flag.boolean()?,
+                "show-snippets" => opts.show_snippets = flag.boolean()?,
+                "stdin" => opts.stdin = flag.boolean()?,
+                "no-cache" => opts.no_cache = flag.boolean()?,
+                "strict-fresh-solver" => opts.strict_fresh_solver = flag.boolean()?,
+                "function-syntax" => opts.function_syntax = parse_function_syntax(&flag.value()?)?,
                 "quantifier-syntax" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.quantifier_syntax = parse_quantifier_syntax(&v)?;
+                    opts.quantifier_syntax = parse_quantifier_syntax(&flag.value()?)?;
                 }
-                "general-traits" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.general_traits = parse_general_traits(&v)?;
-                }
+                "general-traits" => opts.general_traits = parse_general_traits(&flag.value()?)?,
                 "verification-time-limit" | "time-limit" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = v.parse::<u64>().map_err(|_| CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Invalid integer for --{name}: {v}\n"),
-                    })?;
-                    opts.verification_time_limit = Some(parsed);
+                    opts.verification_time_limit = Some(flag.int()?);
                 }
                 "resource-limit" | "rlimit" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = parse_resource_limit(&v).ok_or_else(|| CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Invalid integer for --{name}: {v}\n"),
-                    })?;
+                    let v = flag.value()?;
+                    let parsed = parse_resource_limit(&v).ok_or_else(|| flag.invalid_integer(&v))?;
                     opts.resource_limit = Some(parsed);
                 }
-                "cores" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.cores = Some(v);
-                }
-                "filter-symbol" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.filter_symbol.push(v);
-                }
-                "filter-position" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.filter_position.push(v);
-                }
-                "log-format" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.log_format.push(parse_log_format(&v)?);
-                }
-                "solver-path" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.solver_path = Some(PathBuf::from(v));
-                }
-                "solver-log" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.solver_log = Some(PathBuf::from(v));
-                }
+                "cores" => opts.cores = Some(flag.value()?),
+                "filter-symbol" => opts.filter_symbol.push(flag.value()?),
+                "filter-position" => opts.filter_position.push(flag.value()?),
+                "log-format" => opts.log_format.push(parse_log_format(&flag.value()?)?),
+                "solver-path" => opts.solver_path = Some(flag.path()?),
+                "solver-log" => opts.solver_log = Some(flag.path()?),
                 "solver-option" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let v = flag.value()?;
                     let stripped = v.trim_matches('"');
                     let clean = stripped.strip_prefix("O:").unwrap_or(stripped).to_owned();
                     opts.solver_options.push(clean);
                 }
-                "boogie" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.boogie_options.push(v);
-                }
-                "bprint" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.bprint = Some(PathBuf::from(v));
-                }
-                "prelude" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.prelude = Some(PathBuf::from(v));
-                }
-                "library" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.libraries.push(PathBuf::from(v));
-                }
+                "boogie" => opts.boogie_options.push(flag.value()?),
+                "bprint" => opts.bprint = Some(flag.path()?),
+                "prelude" => opts.prelude = Some(flag.path()?),
+                "library" => opts.libraries.push(flag.path()?),
                 "disable-nonlinear-arithmetic" => {
-                    opts.disable_nonlinear_arithmetic =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
+                    opts.disable_nonlinear_arithmetic = flag.boolean()?;
                 }
-                "manual-lemma-induction" => {
-                    opts.manual_lemma_induction =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "extract-counterexample" => {
-                    opts.extract_counterexample =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "reads-clauses-on-methods" => {
-                    opts.reads_clauses_on_methods =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "enforce-determinism" => {
-                    opts.enforce_determinism =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "track-print-effects" => {
-                    opts.track_print_effects =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "relax-definite-assignment" => {
-                    opts.relax_definite_assignment =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "default-function-opacity" => {
-                    opts.default_function_opacity =
-                        Some(take_value(name.as_str(), inline_val, &raw, &mut idx)?);
-                }
-                "allow-axioms" => {
-                    opts.allow_axioms = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "allow-external-contracts" => {
-                    opts.allow_external_contracts =
-                        take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "referrers" => {
-                    opts.referrers = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "no-verify" | "hidden-no-verify" => {
-                    opts.no_verify = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
-                "dafny-verify" => {
-                    let verify = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.no_verify = !verify;
-                }
-                "target" | "t" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.translate_target = Some(v);
-                }
-                "output" | "o" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.output_path = Some(PathBuf::from(v));
-                }
+                "manual-lemma-induction" => opts.manual_lemma_induction = flag.boolean()?,
+                "extract-counterexample" => opts.extract_counterexample = flag.boolean()?,
+                "reads-clauses-on-methods" => opts.reads_clauses_on_methods = flag.boolean()?,
+                "enforce-determinism" => opts.enforce_determinism = flag.boolean()?,
+                "track-print-effects" => opts.track_print_effects = flag.boolean()?,
+                "relax-definite-assignment" => opts.relax_definite_assignment = flag.boolean()?,
+                "default-function-opacity" => opts.default_function_opacity = Some(flag.value()?),
+                "allow-axioms" => opts.allow_axioms = flag.boolean()?,
+                "allow-external-contracts" => opts.allow_external_contracts = flag.boolean()?,
+                "referrers" => opts.referrers = flag.boolean()?,
+                "no-verify" | "hidden-no-verify" => opts.no_verify = flag.boolean()?,
+                "dafny-verify" => opts.no_verify = !flag.boolean()?,
+                "target" | "t" => opts.translate_target = Some(flag.value()?),
+                "output" | "o" => opts.output_path = Some(flag.path()?),
                 "prover-opt" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let v = flag.value()?;
                     let clean = v.strip_prefix("O:").unwrap_or(&v).to_owned();
                     opts.solver_options.push(clean);
                 }
-                "check" => {
-                    opts.format_check = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
+                "check" => opts.format_check = flag.boolean()?,
                 "report-format" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                    let v = flag.value()?;
                     opts.audit_report_format = match v.to_ascii_lowercase().as_str() {
                         "text" => AuditReportFormat::Text,
                         "markdown" | "md" => AuditReportFormat::Markdown,
                         "html" => AuditReportFormat::Html,
                         _ => {
-                            return Err(CliError {
-                                exit: ExitValue::DafnyError,
-                                message: format!("Unsupported --report-format '{v}'\n"),
-                            });
+                            return Err(dafny_error(format!(
+                                "Unsupported --report-format '{v}'\n"
+                            )));
                         }
                     };
                 }
-                "report-file" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    opts.audit_report_file = Some(PathBuf::from(v));
-                }
+                "report-file" => opts.audit_report_file = Some(flag.path()?),
                 "iterations" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = v.parse::<usize>().map_err(|_| CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Invalid integer for --{name}: {v}\n"),
-                    })?;
-                    if parsed == 0 {
-                        return Err(CliError {
-                            exit: ExitValue::DafnyError,
-                            message: format!("--{name} must be >= 1\n"),
-                        });
+                    opts.iterations = flag.int()?;
+                    if opts.iterations == 0 {
+                        return Err(dafny_error(format!("--{name} must be >= 1\n")));
                     }
-                    opts.iterations = parsed;
                 }
-                "random-seed" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = v.parse::<u64>().map_err(|_| CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Invalid integer for --{name}: {v}\n"),
-                    })?;
-                    opts.random_seed = Some(parsed);
-                }
-                "max-resource-count" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = v.parse::<u64>().map_err(|_| CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Invalid integer for --{name}: {v}\n"),
-                    })?;
-                    opts.max_resource_count = Some(parsed);
-                }
-                "manual-triggers" => {
-                    opts.manual_triggers = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                }
+                "random-seed" => opts.random_seed = Some(flag.int()?),
+                "max-resource-count" => opts.max_resource_count = Some(flag.int()?),
+                "manual-triggers" => opts.manual_triggers = flag.boolean()?,
                 "auto-triggers" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    match v.as_str() {
-                        "0" | "false" => opts.manual_triggers = true,
-                        "1" | "true" => opts.manual_triggers = false,
+                    let v = flag.value()?;
+                    opts.manual_triggers = match v.as_str() {
+                        "0" | "false" => true,
+                        "1" | "true" => false,
                         _ => {
-                            return Err(CliError {
-                                exit: ExitValue::DafnyError,
-                                message: format!("Invalid boolean/int for --{name}: {v}\n"),
-                            });
+                            return Err(dafny_error(format!(
+                                "Invalid boolean/int for --{name}: {v}\n"
+                            )));
                         }
-                    }
+                    };
                 }
                 "induction" => {
-                    let v = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    let parsed = v.parse::<u8>().map_err(|_| CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Invalid integer for --{name}: {v}\n"),
-                    })?;
-                    opts.induction_mode = Some(parsed);
-                    if parsed == 0 {
+                    let mode: u8 = flag.int()?;
+                    opts.induction_mode = Some(mode);
+                    if mode == 0 {
                         opts.manual_lemma_induction = true;
                     }
                 }
                 "print" => {
                     if opts.command == Command::Format {
-                        opts.format_print = take_bool(name.as_str(), inline_val, &raw, &mut idx)?;
-                    } else if inline_val.is_some()
-                        || raw.get(idx + 1).is_some_and(|next| {
-                            !next.starts_with('-')
-                                && split_flag(next).is_none()
-                                && !looks_like_input_file(next)
-                        })
-                    {
-                        let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
+                        opts.format_print = flag.boolean()?;
+                    } else {
+                        flag.skip_optional_value();
                     }
                 }
                 // Recognized informational / compatibility flags accepted without error.
@@ -593,23 +437,8 @@ where
                 | "compile-verbose"
                 | "spill-target-code"
                 | "deprecation"
-                | "dprint" => {
-                    if inline_val.is_some()
-                        || raw.get(idx + 1).is_some_and(|next| {
-                            !next.starts_with('-')
-                                && split_flag(next).is_none()
-                                && !looks_like_input_file(next)
-                        })
-                    {
-                        let _ = take_value(name.as_str(), inline_val, &raw, &mut idx)?;
-                    }
-                }
-                _ => {
-                    return Err(CliError {
-                        exit: ExitValue::DafnyError,
-                        message: format!("Unrecognized option '{arg}'\n"),
-                    });
-                }
+                | "dprint" => flag.skip_optional_value(),
+                _ => return Err(dafny_error(format!("Unrecognized option '{arg}'\n"))),
             }
         } else {
             opts.inputs.push(PathBuf::from(arg));
@@ -648,7 +477,7 @@ fn parse_subcommand(arg: &str) -> Option<Command> {
     }
 }
 
-fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
+fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
     let stripped = if let Some(rest) = arg.strip_prefix("--") {
         rest
     } else if let Some(rest) = arg.strip_prefix('/') {
@@ -656,12 +485,7 @@ fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
         let key_part = rest.split([':', '=']).next().unwrap_or(rest);
         if key_part.is_empty()
             || key_part.contains('/')
-            || PathBuf::from(rest).extension().is_some_and(|ext| {
-                !rest.contains([':', '='])
-                    && (ext.eq_ignore_ascii_case("dfy")
-                        || ext.eq_ignore_ascii_case("doo")
-                        || ext.eq_ignore_ascii_case("toml"))
-            })
+            || (!rest.contains([':', '=']) && looks_like_input_file(rest))
         {
             return None;
         }
@@ -674,12 +498,10 @@ fn split_flag(arg: &str) -> Option<(String, Option<String>)> {
         rest
     };
 
-    if let Some(sep_idx) = stripped.find([':', '='])
-        && let (Some(key), Some(val)) = (stripped.get(..sep_idx), stripped.get(sep_idx + 1..))
-    {
-        return Some((normalize_flag_name(key), Some(val.to_owned())));
-    }
-    Some((normalize_flag_name(stripped), None))
+    let (key, val) = stripped
+        .split_once([':', '='])
+        .map_or((stripped, None), |(key, val)| (key, Some(val)));
+    Some((normalize_flag_name(key), val))
 }
 
 fn looks_like_input_file(arg: &str) -> bool {
@@ -690,118 +512,144 @@ fn looks_like_input_file(arg: &str) -> bool {
     })
 }
 
-fn normalize_flag_name(raw: &str) -> String {
+fn normalize_flag_name(raw: &str) -> &str {
     match raw {
-        "unicodeChar" => "unicode-char".to_owned(),
-        "allowWarnings" => "allow-warnings".to_owned(),
-        "allowDeprecation" => "allow-deprecation".to_owned(),
-        "standardLibraries" => "standard-libraries".to_owned(),
-        "functionSyntax" => "function-syntax".to_owned(),
-        "quantifierSyntax" => "quantifier-syntax".to_owned(),
-        "typeSystemRefresh" => "type-system-refresh".to_owned(),
-        "generalTraits" => "general-traits".to_owned(),
-        "generalNewtypes" => "general-newtypes".to_owned(),
-        "verificationTimeLimit" | "timeLimit" => "verification-time-limit".to_owned(),
-        "resourceLimit" => "resource-limit".to_owned(),
-        "verifyIncludedFiles" | "verifyAllModules" => "verify-included-files".to_owned(),
-        "dontVerifyDependencies" => "dont-verify-dependencies".to_owned(),
-        "filterSymbol" | "proc" => "filter-symbol".to_owned(),
-        "filterPosition" => "filter-position".to_owned(),
-        "isolateAssertions" | "vcsSplitOnEveryAssert" => "isolate-assertions".to_owned(),
-        "logFormat" => "log-format".to_owned(),
-        "solverPath" => "solver-path".to_owned(),
-        "solverLog" | "proverLog" => "solver-log".to_owned(),
-        "solverOption" => "solver-option".to_owned(),
-        "useBaseNameForFileName" => "use-basename-for-filename".to_owned(),
-        "showSnippets" => "show-snippets".to_owned(),
-        "disableNonlinearArithmetic" => "disable-nonlinear-arithmetic".to_owned(),
-        "manualLemmaInduction" => "manual-lemma-induction".to_owned(),
-        "manualTriggers" => "manual-triggers".to_owned(),
-        "autoTriggers" => "auto-triggers".to_owned(),
-        "extractCounterexample" => "extract-counterexample".to_owned(),
-        "readsClausesOnMethods" => "reads-clauses-on-methods".to_owned(),
-        "enforceDeterminism" => "enforce-determinism".to_owned(),
-        "trackPrintEffects" => "track-print-effects".to_owned(),
-        "relaxDefiniteAssignment" => "relax-definite-assignment".to_owned(),
-        "warnShadowing" => "warn-shadowing".to_owned(),
-        "defaultFunctionOpacity" => "default-function-opacity".to_owned(),
-        "allowAxioms" => "allow-axioms".to_owned(),
-        "allowExternalContracts" => "allow-external-contracts".to_owned(),
-        "warnMissingConstructorParentheses" => "warn-missing-constructor-parentheses".to_owned(),
-        "warnContradictoryAssumptions" => "warn-contradictory-assumptions".to_owned(),
-        "warnRedundantAssumptions" => "warn-redundant-assumptions".to_owned(),
-        "vcsCores" => "cores".to_owned(),
-        "proverOpt" => "prover-opt".to_owned(),
-        "noVerify" => "no-verify".to_owned(),
-        "dafnyVerify" => "dafny-verify".to_owned(),
-        "randomSeed" => "random-seed".to_owned(),
-        "boogieOpt" => "boogie".to_owned(),
-        "out" => "output".to_owned(),
-        "compileTarget" => "target".to_owned(),
-        "reportFormat" => "report-format".to_owned(),
-        "reportFile" => "report-file".to_owned(),
-        "maxResourceCount" => "max-resource-count".to_owned(),
-        "errorLimit" => "error-limit".to_owned(),
-        "vcsMaxKeepGoingSplits" => "vcs-max-keep-going-splits".to_owned(),
-        "vcsMaxSplits" => "vcs-max-splits".to_owned(),
-        "vcsLoad" => "vcs-load".to_owned(),
-        "compileVerbose" => "compile-verbose".to_owned(),
-        "spillTargetCode" => "spill-target-code".to_owned(),
-        "traceTimes" => "trace-times".to_owned(),
-        "tracePOs" => "trace-pos".to_owned(),
-        other => other.to_owned(),
+        "unicodeChar" => "unicode-char",
+        "allowWarnings" => "allow-warnings",
+        "allowDeprecation" => "allow-deprecation",
+        "standardLibraries" => "standard-libraries",
+        "functionSyntax" => "function-syntax",
+        "quantifierSyntax" => "quantifier-syntax",
+        "typeSystemRefresh" => "type-system-refresh",
+        "generalTraits" => "general-traits",
+        "generalNewtypes" => "general-newtypes",
+        "verificationTimeLimit" | "timeLimit" => "verification-time-limit",
+        "resourceLimit" => "resource-limit",
+        "verifyIncludedFiles" | "verifyAllModules" => "verify-included-files",
+        "dontVerifyDependencies" => "dont-verify-dependencies",
+        "filterSymbol" | "proc" => "filter-symbol",
+        "filterPosition" => "filter-position",
+        "isolateAssertions" | "vcsSplitOnEveryAssert" => "isolate-assertions",
+        "logFormat" => "log-format",
+        "solverPath" => "solver-path",
+        "solverLog" | "proverLog" => "solver-log",
+        "solverOption" => "solver-option",
+        "useBaseNameForFileName" => "use-basename-for-filename",
+        "showSnippets" => "show-snippets",
+        "disableNonlinearArithmetic" => "disable-nonlinear-arithmetic",
+        "manualLemmaInduction" => "manual-lemma-induction",
+        "manualTriggers" => "manual-triggers",
+        "autoTriggers" => "auto-triggers",
+        "extractCounterexample" => "extract-counterexample",
+        "readsClausesOnMethods" => "reads-clauses-on-methods",
+        "enforceDeterminism" => "enforce-determinism",
+        "trackPrintEffects" => "track-print-effects",
+        "relaxDefiniteAssignment" => "relax-definite-assignment",
+        "warnShadowing" => "warn-shadowing",
+        "defaultFunctionOpacity" => "default-function-opacity",
+        "allowAxioms" => "allow-axioms",
+        "allowExternalContracts" => "allow-external-contracts",
+        "warnMissingConstructorParentheses" => "warn-missing-constructor-parentheses",
+        "warnContradictoryAssumptions" => "warn-contradictory-assumptions",
+        "warnRedundantAssumptions" => "warn-redundant-assumptions",
+        "vcsCores" => "cores",
+        "proverOpt" => "prover-opt",
+        "noVerify" => "no-verify",
+        "dafnyVerify" => "dafny-verify",
+        "randomSeed" => "random-seed",
+        "boogieOpt" => "boogie",
+        "out" => "output",
+        "compileTarget" => "target",
+        "reportFormat" => "report-format",
+        "reportFile" => "report-file",
+        "maxResourceCount" => "max-resource-count",
+        "errorLimit" => "error-limit",
+        "vcsMaxKeepGoingSplits" => "vcs-max-keep-going-splits",
+        "vcsMaxSplits" => "vcs-max-splits",
+        "vcsLoad" => "vcs-load",
+        "compileVerbose" => "compile-verbose",
+        "spillTargetCode" => "spill-target-code",
+        "traceTimes" => "trace-times",
+        "tracePOs" => "trace-pos",
+        other => other,
     }
 }
 
-fn take_value(
-    name: &str,
-    inline_val: Option<String>,
-    raw: &[String],
-    idx: &mut usize,
-) -> Result<String, CliError> {
-    if let Some(v) = inline_val {
-        return Ok(v);
-    }
-    let next_idx = *idx + 1;
-    let Some(next) = raw.get(next_idx) else {
-        return Err(CliError {
-            exit: ExitValue::DafnyError,
-            message: format!("Required argument missing for option: '--{name}'\n"),
-        });
-    };
-    *idx = next_idx;
-    Ok(next.clone())
+/// The flag being parsed, plus the cursor that advances when it consumes the next token.
+struct Flag<'a> {
+    name: &'a str,
+    inline_val: Option<&'a str>,
+    raw: &'a [String],
+    idx: &'a mut usize,
 }
 
-fn take_bool(
-    name: &str,
-    inline_val: Option<String>,
-    raw: &[String],
-    idx: &mut usize,
-) -> Result<bool, CliError> {
-    let Some(val) = inline_val else {
-        // Check optional explicit `true`/`false` next token; otherwise `--flag` means `true`.
-        if let Some(next) = raw.get(*idx + 1) {
-            if next.eq_ignore_ascii_case("true") {
-                *idx += 1;
-                return Ok(true);
-            }
-            if next.eq_ignore_ascii_case("false") {
-                *idx += 1;
-                return Ok(false);
-            }
+impl Flag<'_> {
+    fn value(&mut self) -> Result<String, CliError> {
+        if let Some(v) = self.inline_val {
+            return Ok(v.to_owned());
         }
-        return Ok(true);
-    };
-    if val.eq_ignore_ascii_case("true") || val == "1" {
-        Ok(true)
-    } else if val.eq_ignore_ascii_case("false") || val == "0" {
-        Ok(false)
-    } else {
-        Err(CliError {
-            exit: ExitValue::DafnyError,
-            message: format!("Invalid boolean value '{val}' for '--{name}'\n"),
-        })
+        let next_idx = *self.idx + 1;
+        let Some(next) = self.raw.get(next_idx) else {
+            return Err(dafny_error(format!(
+                "Required argument missing for option: '--{}'\n",
+                self.name
+            )));
+        };
+        *self.idx = next_idx;
+        Ok(next.clone())
+    }
+
+    fn path(&mut self) -> Result<PathBuf, CliError> {
+        self.value().map(PathBuf::from)
+    }
+
+    fn int<T: std::str::FromStr>(&mut self) -> Result<T, CliError> {
+        let v = self.value()?;
+        v.parse().map_err(|_| self.invalid_integer(&v))
+    }
+
+    fn invalid_integer(&self, v: &str) -> CliError {
+        dafny_error(format!("Invalid integer for --{}: {v}\n", self.name))
+    }
+
+    fn boolean(&mut self) -> Result<bool, CliError> {
+        let Some(val) = self.inline_val else {
+            // Check optional explicit `true`/`false` next token; otherwise `--flag` means `true`.
+            if let Some(next) = self.raw.get(*self.idx + 1) {
+                if next.eq_ignore_ascii_case("true") {
+                    *self.idx += 1;
+                    return Ok(true);
+                }
+                if next.eq_ignore_ascii_case("false") {
+                    *self.idx += 1;
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        };
+        if val.eq_ignore_ascii_case("true") || val == "1" {
+            Ok(true)
+        } else if val.eq_ignore_ascii_case("false") || val == "0" {
+            Ok(false)
+        } else {
+            Err(dafny_error(format!(
+                "Invalid boolean value '{val}' for '--{}'\n",
+                self.name
+            )))
+        }
+    }
+
+    /// Consume the value of an ignored flag, unless the next token is a flag or an input file.
+    fn skip_optional_value(&mut self) {
+        if self.inline_val.is_none()
+            && self.raw.get(*self.idx + 1).is_some_and(|next| {
+                !next.starts_with('-')
+                    && split_flag(next).is_none()
+                    && !looks_like_input_file(next)
+            })
+        {
+            *self.idx += 1;
+        }
     }
 }
 
@@ -813,10 +661,7 @@ fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
         "experimentalDefaultGhost" => Ok(FunctionSyntax::ExperimentalDefaultGhost),
         "experimentalDefaultCompiled" => Ok(FunctionSyntax::ExperimentalDefaultCompiled),
         "experimentalPredicateAlwaysGhost" => Ok(FunctionSyntax::ExperimentalPredicateAlwaysGhost),
-        _ => Err(CliError {
-            exit: ExitValue::DafnyError,
-            message: format!("Invalid --function-syntax value '{val}'\n"),
-        }),
+        _ => Err(dafny_error(format!("Invalid --function-syntax value '{val}'\n"))),
     }
 }
 
@@ -824,10 +669,7 @@ fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> {
     match val {
         "3" | "Version3" => Ok(QuantifierSyntax::Version3),
         "4" | "Version4" => Ok(QuantifierSyntax::Version4),
-        _ => Err(CliError {
-            exit: ExitValue::DafnyError,
-            message: format!("Invalid --quantifier-syntax value '{val}'\n"),
-        }),
+        _ => Err(dafny_error(format!("Invalid --quantifier-syntax value '{val}'\n"))),
     }
 }
 
@@ -859,10 +701,7 @@ fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
         "legacy" => Ok(GeneralTraits::Legacy),
         "datatype" => Ok(GeneralTraits::Datatype),
         "full" => Ok(GeneralTraits::Full),
-        _ => Err(CliError {
-            exit: ExitValue::DafnyError,
-            message: format!("Invalid --general-traits value '{val}'\n"),
-        }),
+        _ => Err(dafny_error(format!("Invalid --general-traits value '{val}'\n"))),
     }
 }
 
@@ -875,19 +714,12 @@ fn parse_log_format(val: &str) -> Result<LogFormatSpec, CliError> {
         "trx" => LogFormatKind::Trx,
         "json" => LogFormatKind::Json,
         _ => {
-            return Err(CliError {
-                exit: ExitValue::DafnyError,
-                message: format!("Unsupported --log-format '{val}'\n"),
-            });
+            return Err(dafny_error(format!("Unsupported --log-format '{val}'\n")));
         }
     };
     let mut log_file_name = None;
     for param in parts {
-        let trimmed = param.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=')
+        if let Some((k, v)) = param.trim().split_once('=')
             && k.eq_ignore_ascii_case("LogFileName")
         {
             log_file_name = Some(PathBuf::from(v.trim()));

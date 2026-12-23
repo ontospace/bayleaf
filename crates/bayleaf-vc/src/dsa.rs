@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bayleaf_boogie::{AssertMeta, BoogieExpr, BoogieSort};
 
@@ -39,22 +39,19 @@ pub fn passify_cfg(
     locals: &[(String, BoogieSort)],
 ) -> DsaResult {
     let n = cfg.len();
-    let mut base_sorts: HashMap<String, BoogieSort> = HashMap::new();
+    // Ordered by name so join blocks number their phi variables deterministically.
+    let mut base_sorts: BTreeMap<String, BoogieSort> = BTreeMap::new();
     let mut declared_vars: Vec<(String, BoogieSort)> = Vec::new();
     let mut init_map: HashMap<String, String> = HashMap::new();
 
     for (name, sort) in params.iter().chain(locals.iter()) {
-        base_sorts
-            .entry(name.clone())
-            .or_insert_with(|| sort.clone());
-        let inc0 = format!("{name}__0");
         if !init_map.contains_key(name) {
+            let inc0 = format!("{name}__0");
+            base_sorts.insert(name.clone(), sort.clone());
             init_map.insert(name.clone(), inc0.clone());
             declared_vars.push((inc0, sort.clone()));
         }
     }
-    let mut all_keys: Vec<String> = base_sorts.keys().cloned().collect();
-    all_keys.sort();
 
     let mut preds: Vec<Vec<(usize, Option<BoogieExpr>)>> = vec![Vec::new(); n];
     for bb in cfg {
@@ -73,8 +70,8 @@ pub fn passify_cfg(
     }
 
     let topo = topo_sort(cfg);
-    let mut versions: HashMap<String, usize> =
-        init_map.keys().map(|k| (k.clone(), 1_usize)).collect();
+    // Next incarnation per variable; `__0` is reserved for the initial value.
+    let mut versions: HashMap<String, usize> = HashMap::new();
     let mut block_exit_maps: Vec<HashMap<String, String>> = vec![HashMap::new(); n];
     let mut dsa_blocks: Vec<DsaBlock> = (0..n)
         .map(|id| DsaBlock {
@@ -88,42 +85,28 @@ pub fn passify_cfg(
         let mut cur_map = if bb_id == 0 {
             init_map.clone()
         } else {
-            let mut merged = HashMap::new();
             let pred_list = &preds[bb_id];
-            if pred_list.len() == 1 {
-                let (p, guard) = &pred_list[0];
-                merged.clone_from(&block_exit_maps[*p]);
-                let g_subst = guard.as_ref().map(|e| subst_vars(e, &block_exit_maps[*p]));
-                dsa_blocks[bb_id].incoming.push(DsaIncomingEdge {
-                    pred: *p,
-                    guard: g_subst,
-                    phi_eqs: Vec::new(),
-                });
-            } else if pred_list.len() > 1 {
+            let mut edge_eqs: Vec<Vec<BoogieExpr>> = vec![Vec::new(); pred_list.len()];
+            let merged = if let [(p, _)] = pred_list.as_slice() {
+                block_exit_maps[*p].clone()
+            } else {
                 // Collect keys and detect conflicts across predecessors.
-                let mut edge_eqs: Vec<Vec<BoogieExpr>> = vec![Vec::new(); pred_list.len()];
-
-                for key in &all_keys {
+                let mut merged = HashMap::new();
+                for (key, sort) in &base_sorts {
                     let first_inc = pred_list
                         .first()
-                        .and_then(|(p, _)| block_exit_maps[*p].get(key))
-                        .cloned();
+                        .and_then(|(p, _)| block_exit_maps[*p].get(key));
                     let differs = pred_list
                         .iter()
-                        .any(|(p, _)| block_exit_maps[*p].get(key) != first_inc.as_ref());
+                        .any(|(p, _)| block_exit_maps[*p].get(key) != first_inc);
                     if !differs {
                         if let Some(inc) = first_inc {
-                            merged.insert(key.clone(), inc);
+                            merged.insert(key.clone(), inc.clone());
                         }
                         continue;
                     }
-                    let ver = versions.entry(key.clone()).or_insert(1);
-                    let join_inc = format!("{key}__{ver}");
-                    *ver += 1;
-                    if let Some(sort) = base_sorts.get(key) {
-                        declared_vars.push((join_inc.clone(), sort.clone()));
-                    }
-                    merged.insert(key.clone(), join_inc.clone());
+                    let join_inc = next_incarnation(&mut versions, key);
+                    declared_vars.push((join_inc.clone(), sort.clone()));
                     for (e_idx, (p, _)) in pred_list.iter().enumerate() {
                         if let Some(p_inc) = block_exit_maps[*p].get(key) {
                             edge_eqs[e_idx].push(BoogieExpr::eq(
@@ -132,16 +115,18 @@ pub fn passify_cfg(
                             ));
                         }
                     }
+                    merged.insert(key.clone(), join_inc);
                 }
+                merged
+            };
 
-                for (e_idx, (p, guard)) in pred_list.iter().enumerate() {
-                    let g_subst = guard.as_ref().map(|e| subst_vars(e, &block_exit_maps[*p]));
-                    dsa_blocks[bb_id].incoming.push(DsaIncomingEdge {
-                        pred: *p,
-                        guard: g_subst,
-                        phi_eqs: std::mem::take(&mut edge_eqs[e_idx]),
-                    });
-                }
+            for ((p, guard), phi_eqs) in pred_list.iter().zip(edge_eqs) {
+                let g_subst = guard.as_ref().map(|e| subst_vars(e, &block_exit_maps[*p]));
+                dsa_blocks[bb_id].incoming.push(DsaIncomingEdge {
+                    pred: *p,
+                    guard: g_subst,
+                    phi_eqs,
+                });
             }
             merged
         };
@@ -164,18 +149,12 @@ pub fn passify_cfg(
                         .map(|(lhs, rhs)| (lhs.clone(), subst_vars(rhs, &cur_map)))
                         .collect();
                     for (lhs, rhs_val) in evaluated {
-                        let ver = versions.entry(lhs.clone()).or_insert(1);
-                        let next_inc = format!("{lhs}__{ver}");
-                        *ver += 1;
+                        let next_inc = next_incarnation(&mut versions, &lhs);
                         let sort = base_sorts
                             .entry(lhs.clone())
                             .or_insert_with(|| infer_fallback_sort(&rhs_val))
                             .clone();
                         declared_vars.push((next_inc.clone(), sort));
-                        if !all_keys.contains(&lhs) {
-                            all_keys.push(lhs.clone());
-                            all_keys.sort();
-                        }
                         cur_map.insert(lhs, next_inc.clone());
                         dsa_blocks[bb_id].cmds.push(DsaCmd::Assume(BoogieExpr::eq(
                             BoogieExpr::var(next_inc),
@@ -185,18 +164,12 @@ pub fn passify_cfg(
                 }
                 FlatCmd::Havoc(vars) => {
                     for v in vars {
-                        let ver = versions.entry(v.clone()).or_insert(1);
-                        let next_inc = format!("{v}__{ver}");
-                        *ver += 1;
+                        let next_inc = next_incarnation(&mut versions, v);
                         let sort = base_sorts
                             .entry(v.clone())
                             .or_insert(BoogieSort::Box)
                             .clone();
                         declared_vars.push((next_inc.clone(), sort));
-                        if !all_keys.contains(v) {
-                            all_keys.push(v.clone());
-                            all_keys.sort();
-                        }
                         cur_map.insert(v.clone(), next_inc);
                     }
                 }
@@ -210,6 +183,13 @@ pub fn passify_cfg(
         blocks: dsa_blocks,
         vars: declared_vars,
     }
+}
+
+fn next_incarnation(versions: &mut HashMap<String, usize>, var: &str) -> String {
+    let ver = versions.entry(var.to_owned()).or_insert(1);
+    let name = format!("{var}__{ver}");
+    *ver += 1;
+    name
 }
 
 fn topo_sort(cfg: &[BasicBlock]) -> Vec<usize> {

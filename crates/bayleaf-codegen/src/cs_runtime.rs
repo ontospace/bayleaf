@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use bayleaf_resolve::types::Ty;
 
 use crate::common::CS_RESERVED;
@@ -44,15 +42,8 @@ pub fn cs_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
     raw_units.map_or_else(
         || format!("DafnyStr.FromString(\"{}\")", escape_string_lit(s, false)),
         |units| {
-            let mut arr = String::from("DafnyStr.FromUnits(new int[] {");
-            for (i, &u) in units.iter().enumerate() {
-                if i > 0 {
-                    arr.push_str(", ");
-                }
-                let _ = write!(arr, "{u}");
-            }
-            arr.push_str("})");
-            arr
+            let items: Vec<String> = units.iter().map(ToString::to_string).collect();
+            format!("DafnyStr.FromUnits(new int[] {{{}}})", items.join(", "))
         },
     )
 }
@@ -70,13 +61,7 @@ fn cs_display_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> String {
             33..=64 => "System.UInt64".to_owned(),
             _ => "System.Numerics.BigInteger".to_owned(),
         },
-        Ty::Seq(inner) => {
-            if matches!(cp.unwrap_ty(inner), Ty::Char) {
-                "Dafny.ISequence`1[System.Char]".to_owned()
-            } else {
-                format!("Dafny.ISequence`1[{}]", cs_display_ty(cp, inner))
-            }
-        }
+        Ty::Seq(inner) => format!("Dafny.ISequence`1[{}]", cs_display_ty(cp, inner)),
         Ty::Set(inner) | Ty::ISet(inner) => {
             format!("Dafny.ISet`1[{}]", cs_display_ty(cp, inner))
         }

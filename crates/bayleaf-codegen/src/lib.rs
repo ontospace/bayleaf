@@ -95,15 +95,11 @@ pub fn compile_program(
         opts.optimize_erasable_datatype_wrappers,
     );
     let file_stem = if opts.target == Target::Java {
-        let safe_stem = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
-        format!(
-            "{}{}",
-            safe_stem
-                .chars()
-                .next()
-                .map_or('D', |c| c.to_ascii_uppercase()),
-            safe_stem.get(1..).unwrap_or("")
-        )
+        let mut class_name = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
+        if let Some(first) = class_name.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        class_name
     } else {
         opts.stem.clone()
     };

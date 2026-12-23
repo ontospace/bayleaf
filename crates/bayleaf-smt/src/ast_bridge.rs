@@ -53,13 +53,6 @@ fn smt_symbol_name(raw: &str) -> String {
     out
 }
 
-fn core_sort(env: &AstEnv<'_>, name: &'static str) -> Sort {
-    env.sorts
-        .get(name)
-        .cloned()
-        .unwrap_or_else(|| Sort::uninterpreted(Symbol::String(name.to_owned())))
-}
-
 #[allow(clippy::struct_field_names)]
 struct CoreSorts {
     d_box: Sort,
@@ -141,34 +134,23 @@ impl<'a> AstEnv<'a> {
         solver: &Solver,
     ) -> BridgeResult<Self> {
         let core = CoreSorts::new();
-        let mut sorts = HashMap::new();
-        for n in [
-            "DafnyBox",
-            "DafnyTy",
-            "DafnyLayer",
-            "DafnyChar",
-            "DafnySeq",
-            "DafnyMap",
-            "DafnyIMap",
-            "DafnyDt",
-            "DafnyHandle",
-            "DafnyRef",
-            "DafnyField",
-        ] {
-            let s = match n {
-                "DafnyBox" => core.d_box.clone(),
-                "DafnyLayer" => core.d_layer.clone(),
-                "DafnyChar" => core.d_char.clone(),
-                "DafnySeq" => core.d_seq.clone(),
-                "DafnyMap" => core.d_map.clone(),
-                "DafnyDt" => core.d_dt.clone(),
-                "DafnyHandle" => core.d_handle.clone(),
-                "DafnyRef" => core.d_ref.clone(),
-                "DafnyField" => core.d_field.clone(),
-                _ => Sort::uninterpreted(Symbol::String(n.to_owned())),
-            };
-            sorts.insert(n.to_owned(), s);
-        }
+        let mk = |n: &str| Sort::uninterpreted(Symbol::String(n.to_owned()));
+        let sorts = [
+            ("DafnyBox", core.d_box.clone()),
+            ("DafnyTy", mk("DafnyTy")),
+            ("DafnyLayer", core.d_layer.clone()),
+            ("DafnyChar", core.d_char.clone()),
+            ("DafnySeq", core.d_seq.clone()),
+            ("DafnyMap", core.d_map.clone()),
+            ("DafnyIMap", mk("DafnyIMap")),
+            ("DafnyDt", core.d_dt.clone()),
+            ("DafnyHandle", core.d_handle.clone()),
+            ("DafnyRef", core.d_ref.clone()),
+            ("DafnyField", core.d_field.clone()),
+        ]
+        .into_iter()
+        .map(|(name, sort)| (name.to_owned(), sort))
+        .collect();
         let mut env = Self {
             core,
             sorts,
@@ -184,8 +166,7 @@ impl<'a> AstEnv<'a> {
             undo_funcs: Vec::new(),
             undo_define_funs: Vec::new(),
         };
-        env.load_decls(all_decls, shared_indices, solver, false)?;
-        env.clear_undo();
+        env.load_decls(all_decls, shared_indices, solver)?;
         Ok(env)
     }
 
@@ -218,8 +199,9 @@ impl<'a> AstEnv<'a> {
         solver: &Solver,
     ) -> BridgeResult<Self> {
         let mut env = Self::build_shared(all_decls, &[], solver)?;
-        env.load_decls(all_decls, &pruned.indices, solver, false)?;
-        env.assert_vc_plan_defs(plan, solver)?;
+        env.load_decls(all_decls, &pruned.indices, solver)?;
+        let locals = env.plan_locals(plan, "")?;
+        env.assert_bool_defs(plan, &locals, solver)?;
         Ok(env)
     }
 
@@ -228,24 +210,54 @@ impl<'a> AstEnv<'a> {
     /// # Errors
     /// Returns [`AstBridgeFallback`] if `plan.goal_formula` cannot be translated natively.
     pub fn assert_vc_goal(&self, plan: &VcPlan, solver: &Solver) -> BridgeResult<()> {
-        let mut locals: HashMap<&str, Dynamic> =
-            HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
+        let locals = self.plan_locals(plan, "")?;
+        solver.assert(self.translate_bool(&plan.goal_formula, &locals)?);
+        Ok(())
+    }
+
+    /// Declare the constants for a plan's DSA variables and bool definitions.
+    fn plan_locals<'p>(
+        &self,
+        plan: &'p VcPlan,
+        prefix: &str,
+    ) -> BridgeResult<HashMap<&'p str, Dynamic>> {
+        let symbol = |name: &str| Symbol::String(smt_symbol_name(&format!("{prefix}{name}")));
+        let mut locals = HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
         for (vname, vsort) in &plan.dsa_vars {
             let sort = self.translate_sort(vsort)?;
-            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(vname)), &sort);
-            locals.insert(vname.as_str(), val);
+            locals.insert(vname.as_str(), Dynamic::new_const(symbol(vname), &sort));
         }
         let bool_sort = Sort::bool();
         for (bname, _) in &plan.bool_defs {
-            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(bname)), &bool_sort);
-            locals.insert(bname.as_str(), val);
+            locals.insert(bname.as_str(), Dynamic::new_const(symbol(bname), &bool_sort));
         }
-        let goal_bool = self
-            .translate_expr(&plan.goal_formula, &locals, &HashMap::new(), 0)?
-            .as_bool()
-            .ok_or(AstBridgeFallback)?;
-        solver.assert(goal_bool);
+        Ok(locals)
+    }
+
+    fn assert_bool_defs(
+        &self,
+        plan: &VcPlan,
+        locals: &HashMap<&str, Dynamic>,
+        solver: &Solver,
+    ) -> BridgeResult<()> {
+        let empty_scope = HashMap::new();
+        for (bname, bdef) in &plan.bool_defs {
+            let lhs = locals.get(bname.as_str()).ok_or(AstBridgeFallback)?;
+            let rhs = self.translate_expr(bdef, locals, &empty_scope, 0)?;
+            solver.assert(lhs.eq(&rhs));
+        }
         Ok(())
+    }
+
+    /// Translate a top-level formula (axiom or goal) that must be boolean.
+    fn translate_bool(
+        &self,
+        expr: &BoogieExpr,
+        locals: &HashMap<&str, Dynamic>,
+    ) -> BridgeResult<Bool> {
+        self.translate_expr(expr, locals, &HashMap::new(), 0)?
+            .as_bool()
+            .ok_or(AstBridgeFallback)
     }
 
     fn clear_undo(&mut self) {
@@ -280,35 +292,6 @@ impl<'a> AstEnv<'a> {
         }
     }
 
-    /// Assert a single delta VC on top of a pre-loaded shared solver frame (caller manages `push`/`pop`).
-    ///
-    /// # Errors
-    /// Returns [`AstBridgeFallback`] if any delta declaration or expression cannot be translated.
-    pub fn assert_delta_vc(
-        &mut self,
-        all_decls: &'a [BoogieDecl],
-        plan: &VcPlan,
-        pruned: &PrunedDecls<'a>,
-        solver: &Solver,
-    ) -> BridgeResult<()> {
-        let delta: Vec<usize> = pruned
-            .indices
-            .iter()
-            .copied()
-            .filter(|id| !self.shared_set.contains(id))
-            .collect();
-        self.clear_undo();
-        let res = (|| {
-            self.load_decls(all_decls, &delta, solver, true)?;
-            self.assert_vc_plan(plan, solver)?;
-            Ok(())
-        })();
-        if res.is_err() {
-            self.rollback_undo();
-        }
-        res
-    }
-
     /// Restore environment maps after `solver.pop(1)` for a delta frame.
     pub fn end_delta_frame(&mut self) {
         self.rollback_undo();
@@ -321,7 +304,6 @@ impl<'a> AstEnv<'a> {
     ///
     /// # Errors
     /// Returns [`AstBridgeFallback`] if any delta declaration or expression cannot be translated.
-    #[allow(clippy::too_many_lines)]
     pub fn assert_delta_batch(
         &mut self,
         all_decls: &'a [BoogieDecl],
@@ -383,10 +365,7 @@ impl<'a> AstEnv<'a> {
             else {
                 continue;
             };
-            let ax_bool = self
-                .translate_expr(expr, &HashMap::new(), &HashMap::new(), 0)?
-                .as_bool()
-                .ok_or(AstBridgeFallback)?;
+            let ax_bool = self.translate_bool(expr, &HashMap::new())?;
             let members = decl_members.get(&idx).map_or(&[][..], Vec::as_slice);
             if items.len() == 1 || idx < core_decl_count || members.len() == items.len() {
                 solver.assert(ax_bool);
@@ -401,31 +380,9 @@ impl<'a> AstEnv<'a> {
 
         // Assert per-member DSA vars, bool defs, and goal.
         for (k, (plan, _)) in items.iter().enumerate() {
-            let prefix = format!("b{k}_");
-            let mut locals: HashMap<&str, Dynamic> =
-                HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
-            for (vname, vsort) in &plan.dsa_vars {
-                let sort = self.translate_sort(vsort)?;
-                let cname = format!("{prefix}{vname}");
-                let val = Dynamic::new_const(Symbol::String(smt_symbol_name(&cname)), &sort);
-                locals.insert(vname.as_str(), val);
-            }
-            let bool_sort = Sort::bool();
-            for (bname, _) in &plan.bool_defs {
-                let cname = format!("{prefix}{bname}");
-                let val = Dynamic::new_const(Symbol::String(smt_symbol_name(&cname)), &bool_sort);
-                locals.insert(bname.as_str(), val);
-            }
-            let empty_scope = HashMap::new();
-            for (bname, bdef) in &plan.bool_defs {
-                let lhs = locals.get(bname.as_str()).ok_or(AstBridgeFallback)?;
-                let rhs = self.translate_expr(bdef, &locals, &empty_scope, 0)?;
-                solver.assert(lhs.eq(&rhs));
-            }
-            let goal_bool = self
-                .translate_expr(&plan.goal_formula, &locals, &empty_scope, 0)?
-                .as_bool()
-                .ok_or(AstBridgeFallback)?;
+            let locals = self.plan_locals(plan, &format!("b{k}_"))?;
+            self.assert_bool_defs(plan, &locals, solver)?;
+            let goal_bool = self.translate_bool(&plan.goal_formula, &locals)?;
             if items.len() == 1 {
                 solver.assert(goal_bool);
             } else {
@@ -440,20 +397,14 @@ impl<'a> AstEnv<'a> {
         all_decls: &'a [BoogieDecl],
         indices: &[usize],
         solver: &Solver,
-        track_undo: bool,
     ) -> BridgeResult<()> {
-        self.register_decls_no_axioms(all_decls, indices, solver, track_undo)?;
+        self.register_decls_no_axioms(all_decls, indices, solver, false)?;
         let empty_locals = HashMap::new();
-        let empty_scope = HashMap::new();
         for &idx in indices {
             if let BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } =
                 &all_decls[idx]
             {
-                let ax_bool = self
-                    .translate_expr(expr, &empty_locals, &empty_scope, 0)?
-                    .as_bool()
-                    .ok_or(AstBridgeFallback)?;
-                solver.assert(ax_bool);
+                solver.assert(self.translate_bool(expr, &empty_locals)?);
             }
         }
         Ok(())
@@ -572,55 +523,6 @@ impl<'a> AstEnv<'a> {
         Ok(())
     }
 
-    fn assert_vc_plan_defs(&self, plan: &VcPlan, solver: &Solver) -> BridgeResult<()> {
-        let mut locals: HashMap<&str, Dynamic> =
-            HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
-        for (vname, vsort) in &plan.dsa_vars {
-            let sort = self.translate_sort(vsort)?;
-            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(vname)), &sort);
-            locals.insert(vname.as_str(), val);
-        }
-        let bool_sort = Sort::bool();
-        for (bname, _) in &plan.bool_defs {
-            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(bname)), &bool_sort);
-            locals.insert(bname.as_str(), val);
-        }
-        let empty_scope = HashMap::new();
-        for (bname, bdef) in &plan.bool_defs {
-            let lhs = locals.get(bname.as_str()).ok_or(AstBridgeFallback)?;
-            let rhs = self.translate_expr(bdef, &locals, &empty_scope, 0)?;
-            solver.assert(lhs.eq(&rhs));
-        }
-        Ok(())
-    }
-
-    fn assert_vc_plan(&self, plan: &VcPlan, solver: &Solver) -> BridgeResult<()> {
-        let mut locals: HashMap<&str, Dynamic> =
-            HashMap::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
-        for (vname, vsort) in &plan.dsa_vars {
-            let sort = self.translate_sort(vsort)?;
-            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(vname)), &sort);
-            locals.insert(vname.as_str(), val);
-        }
-        let bool_sort = Sort::bool();
-        for (bname, _) in &plan.bool_defs {
-            let val = Dynamic::new_const(Symbol::String(smt_symbol_name(bname)), &bool_sort);
-            locals.insert(bname.as_str(), val);
-        }
-        let empty_scope = HashMap::new();
-        for (bname, bdef) in &plan.bool_defs {
-            let lhs = locals.get(bname.as_str()).ok_or(AstBridgeFallback)?;
-            let rhs = self.translate_expr(bdef, &locals, &empty_scope, 0)?;
-            solver.assert(lhs.eq(&rhs));
-        }
-        let goal_bool = self
-            .translate_expr(&plan.goal_formula, &locals, &empty_scope, 0)?
-            .as_bool()
-            .ok_or(AstBridgeFallback)?;
-        solver.assert(goal_bool);
-        Ok(())
-    }
-
     fn translate_sort(&self, sort: &BoogieSort) -> BridgeResult<Sort> {
         Ok(match sort {
             BoogieSort::Bool => Sort::bool(),
@@ -644,12 +546,11 @@ impl<'a> AstEnv<'a> {
                     self.core.d_box_box.clone()
                 } else if s.starts_with('(') {
                     return Err(AstBridgeFallback);
-                } else if let Some(core_name) = canonical_core_sort_name(s) {
-                    core_sort(self, core_name)
-                } else if let Some(found) = self.sorts.get(s) {
-                    found.clone()
                 } else {
-                    Sort::uninterpreted(Symbol::String(smt_symbol_name(s)))
+                    let name = canonical_core_sort_name(s).unwrap_or(s);
+                    self.sorts.get(name).cloned().unwrap_or_else(|| {
+                        Sort::uninterpreted(Symbol::String(smt_symbol_name(name)))
+                    })
                 }
             }
         })
@@ -1013,26 +914,15 @@ fn collect_free_vars<'a>(expr: &'a BoogieExpr, out: &mut HashSet<&'a str>) {
 
 fn translate_real_lit(s: &str) -> BridgeResult<Dynamic> {
     let trimmed = s.trim();
-    if let Some((int_part, frac_part)) = trimmed.split_once('.') {
-        let frac = frac_part.trim_end_matches('0');
-        if frac.is_empty() {
-            let r = Real::from_rational_str(int_part, "1").ok_or(AstBridgeFallback)?;
-            return Ok(Dynamic::from_ast(&r));
-        }
-        let mut num = String::with_capacity(int_part.len() + frac.len());
-        num.push_str(int_part);
-        num.push_str(frac);
-        let mut den = String::with_capacity(frac.len() + 1);
-        den.push('1');
-        for _ in 0..frac.len() {
-            den.push('0');
-        }
-        let r = Real::from_rational_str(&num, &den).ok_or(AstBridgeFallback)?;
-        Ok(Dynamic::from_ast(&r))
-    } else {
-        let r = Real::from_rational_str(trimmed, "1").ok_or(AstBridgeFallback)?;
-        Ok(Dynamic::from_ast(&r))
-    }
+    let (int_part, frac) = trimmed
+        .split_once('.')
+        .map_or((trimmed, ""), |(int_part, frac)| {
+            (int_part, frac.trim_end_matches('0'))
+        });
+    let num = format!("{int_part}{frac}");
+    let den = format!("1{}", "0".repeat(frac.len()));
+    let r = Real::from_rational_str(&num, &den).ok_or(AstBridgeFallback)?;
+    Ok(Dynamic::from_ast(&r))
 }
 
 fn translate_binary(op: BBinOp, l: &Dynamic, r: &Dynamic) -> BridgeResult<Dynamic> {

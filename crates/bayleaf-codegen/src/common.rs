@@ -852,20 +852,14 @@ pub fn unique_name<S: std::hash::BuildHasher>(
     id: DefId,
     reserved: &[&str],
 ) -> String {
-    let base = sanitize_ident(raw, reserved);
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut candidate = format!("{base}_{}", id.0);
-    let mut extra = 0_usize;
-    while !used.insert(candidate.clone()) {
-        extra += 1;
-        candidate = format!("{base}_{}_{extra}", id.0);
-    }
-    candidate
+    unique_raw_ident(used, &sanitize_ident(raw, reserved), id)
 }
 
-fn unique_raw_ident(used: &mut HashSet<String>, exact: &str, id: DefId) -> String {
+fn unique_raw_ident<S: std::hash::BuildHasher>(
+    used: &mut HashSet<String, S>,
+    exact: &str,
+    id: DefId,
+) -> String {
     if used.insert(exact.to_owned()) {
         return exact.to_owned();
     }
@@ -883,24 +877,21 @@ fn collect_type_names(
     reserved: &[&str],
     top_used: &mut HashSet<String>,
 ) -> HashMap<DefId, String> {
-    let mut type_names = HashMap::new();
-    for d in &cp.program.datatypes {
-        let full = qual_type_name(&d.module_path, &d.name);
-        type_names.insert(d.id, unique_name(top_used, &full, d.id, reserved));
-    }
-    for c in &cp.program.classes {
-        let full = qual_type_name(&c.module_path, &c.name);
-        type_names.insert(c.id, unique_name(top_used, &full, c.id, reserved));
-    }
-    for t in &cp.program.traits {
-        let full = qual_type_name(&t.module_path, &t.name);
-        type_names.insert(t.id, unique_name(top_used, &full, t.id, reserved));
-    }
-    for n in &cp.program.newtypes {
-        let full = qual_type_name(&n.module_path, &n.name);
-        type_names.insert(n.id, unique_name(top_used, &full, n.id, reserved));
-    }
-    type_names
+    let program = cp.program;
+    let datatypes = program.datatypes.iter();
+    let classes = program.classes.iter();
+    let traits = program.traits.iter();
+    let newtypes = program.newtypes.iter();
+    datatypes
+        .map(|d| (d.id, &d.module_path, &d.name))
+        .chain(classes.map(|c| (c.id, &c.module_path, &c.name)))
+        .chain(traits.map(|t| (t.id, &t.module_path, &t.name)))
+        .chain(newtypes.map(|n| (n.id, &n.module_path, &n.name)))
+        .map(|(id, module_path, name)| {
+            let full = qual_type_name(module_path, name);
+            (id, unique_name(top_used, &full, id, reserved))
+        })
+        .collect()
 }
 
 fn collect_const_names(
@@ -930,6 +921,23 @@ fn collect_const_names(
     const_names
 }
 
+/// `Owner_name` for members that the target emits at top level, `None` for in-type members.
+fn hoisted_member_name(
+    cp: &CompiledProgram<'_>,
+    type_names: &HashMap<DefId, String>,
+    cfg: NamingConfig,
+    owner: DefId,
+    name: &str,
+    is_static: bool,
+) -> Option<String> {
+    let hoist = (cp.datatypes.contains_key(&owner) && cfg.top_level_datatype_members)
+        || (is_static && cfg.top_level_static_members);
+    hoist.then(|| {
+        let oname = type_names.get(&owner).map_or("Owner", String::as_str);
+        format!("{oname}_{name}")
+    })
+}
+
 fn collect_fn_names(
     cp: &CompiledProgram<'_>,
     type_names: &HashMap<DefId, String>,
@@ -944,19 +952,20 @@ fn collect_fn_names(
                 continue;
             }
             let name = match f.enclosing_datatype {
-                Some(owner) => {
-                    let is_dt = cp.datatypes.contains_key(&owner);
-                    let hoist = (is_dt && cfg.top_level_datatype_members)
-                        || (f.is_static && cfg.top_level_static_members);
-                    if hoist {
-                        let oname = type_names.get(&owner).map_or("Owner", String::as_str);
-                        let qual = format!("{oname}_{}", f.name);
-                        unique_name(top_used, &qual, f.id, cfg.reserved)
-                    } else {
+                Some(owner) => match hoisted_member_name(
+                    cp,
+                    type_names,
+                    cfg,
+                    owner,
+                    &f.name,
+                    f.is_static,
+                ) {
+                    Some(qual) => unique_name(top_used, &qual, f.id, cfg.reserved),
+                    None => {
                         let used = member_used.entry(owner).or_default();
                         unique_name(used, &f.name, f.id, cfg.reserved)
                     }
-                }
+                },
                 None => unique_name(top_used, &f.full_name, f.id, cfg.reserved),
             };
             fn_names.insert(f.id, name);
@@ -985,26 +994,22 @@ fn collect_method_names(
                 continue;
             }
             let name = match m.enclosing_datatype {
-                Some(owner) => {
-                    let is_dt = cp.datatypes.contains_key(&owner);
-                    let hoist = (is_dt && cfg.top_level_datatype_members)
-                        || (m.is_static && cfg.top_level_static_members);
-                    if hoist {
-                        let oname = type_names.get(&owner).map_or("Owner", String::as_str);
-                        let qual = format!("{oname}_{}", m.name);
-                        unique_name(top_used, &qual, m.id, cfg.reserved)
-                    } else {
+                Some(owner) => match hoisted_member_name(
+                    cp,
+                    type_names,
+                    cfg,
+                    owner,
+                    &m.name,
+                    m.is_static,
+                ) {
+                    Some(qual) => unique_name(top_used, &qual, m.id, cfg.reserved),
+                    None => {
                         let used = member_used.entry(owner).or_default();
                         unique_name(used, &m.name, m.id, cfg.reserved)
                     }
-                }
-                None => {
-                    if m.full_name == "Main" {
-                        unique_raw_ident(top_used, cfg.main_name, m.id)
-                    } else {
-                        unique_name(top_used, &m.full_name, m.id, cfg.reserved)
-                    }
-                }
+                },
+                None if m.full_name == "Main" => unique_raw_ident(top_used, cfg.main_name, m.id),
+                None => unique_name(top_used, &m.full_name, m.id, cfg.reserved),
             };
             method_names.insert(m.id, name);
         }
@@ -1036,25 +1041,31 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
     }
 }
 
+/// Zip declarations with their operands, dropping ghost declarations. When the counts differ,
+/// `args` is taken to hold operands for the non-ghost declarations only.
+fn zip_exec<'a, P, A>(
+    decls: &'a [P],
+    args: &'a [A],
+    is_ghost: impl Fn(&P) -> bool,
+) -> Vec<(&'a P, &'a A)> {
+    if decls.len() == args.len() {
+        decls
+            .iter()
+            .zip(args)
+            .filter(|(d, _)| !is_ghost(d))
+            .collect()
+    } else {
+        decls.iter().filter(|d| !is_ghost(d)).zip(args).collect()
+    }
+}
+
 /// Zip datatype constructor parameters with argument expressions, then filter out ghost parameters.
 #[must_use]
 pub fn exec_ctor_args<'a>(
     ctor: &'a DatatypeCtorHir,
     args: &'a [TypedExpr],
 ) -> Vec<(&'a DatatypeFieldHir, &'a TypedExpr)> {
-    if ctor.params.len() == args.len() {
-        ctor.params
-            .iter()
-            .zip(args.iter())
-            .filter(|(p, _)| !p.is_ghost)
-            .collect()
-    } else {
-        ctor.params
-            .iter()
-            .filter(|p| !p.is_ghost)
-            .zip(args.iter())
-            .collect()
-    }
+    zip_exec(&ctor.params, args, |p| p.is_ghost)
 }
 
 /// Zip datatype constructor parameters with pattern arguments, then filter out ghost parameters.
@@ -1063,19 +1074,7 @@ pub fn exec_pattern_ctor_args<'a>(
     ctor: &'a DatatypeCtorHir,
     args: &'a [TypedPattern],
 ) -> Vec<(&'a DatatypeFieldHir, &'a TypedPattern)> {
-    if ctor.params.len() == args.len() {
-        ctor.params
-            .iter()
-            .zip(args.iter())
-            .filter(|(p, _)| !p.is_ghost)
-            .collect()
-    } else {
-        ctor.params
-            .iter()
-            .filter(|p| !p.is_ghost)
-            .zip(args.iter())
-            .collect()
-    }
+    zip_exec(&ctor.params, args, |p| p.is_ghost)
 }
 
 /// Zip variable declarations with RHS assignees, then filter out ghost variables.
@@ -1084,21 +1083,9 @@ pub fn exec_var_decl_inits<'a>(
     vars: &'a [VarDeclHir],
     rhss: &'a [TypedAssignRhs],
 ) -> Option<Vec<(&'a VarDeclHir, &'a TypedAssignRhs)>> {
-    if vars.len() == rhss.len() {
-        Some(
-            vars.iter()
-                .zip(rhss.iter())
-                .filter(|(v, _)| !v.is_ghost)
-                .collect(),
-        )
-    } else {
-        let non_ghost: Vec<&VarDeclHir> = vars.iter().filter(|v| !v.is_ghost).collect();
-        if non_ghost.len() == rhss.len() {
-            Some(non_ghost.into_iter().zip(rhss.iter()).collect())
-        } else {
-            None
-        }
-    }
+    let arity_matches =
+        vars.len() == rhss.len() || vars.iter().filter(|v| !v.is_ghost).count() == rhss.len();
+    arity_matches.then(|| zip_exec(vars, rhss, |v| v.is_ghost))
 }
 
 /// Filter call arguments using parameter ghost flags (for functions, methods, and constructors).
@@ -1151,17 +1138,7 @@ pub fn exec_let_bindings<'a>(
     vars: &'a [VarDeclHir],
     rhs: &'a [TypedExpr],
 ) -> Vec<(&'a VarDeclHir, &'a TypedExpr)> {
-    if vars.len() == rhs.len() {
-        vars.iter()
-            .zip(rhs.iter())
-            .filter(|(v, _)| !v.is_ghost)
-            .collect()
-    } else {
-        vars.iter()
-            .filter(|v| !v.is_ghost)
-            .zip(rhs.iter())
-            .collect()
-    }
+    zip_exec(vars, rhs, |v| v.is_ghost)
 }
 
 /// Collect variable bindings inside a pattern (excluding ghost bindings).
@@ -1238,19 +1215,16 @@ where
         .iter()
         .map(|(n, e)| (n.as_str(), e.as_str()))
         .collect();
-    let mut merged = Vec::with_capacity(right_binds.len());
-    for (name, r_expr) in right_binds {
-        if let Some(&l_expr) = left_map.get(name.as_str()) {
-            if l_expr == r_expr {
-                merged.push((name.clone(), r_expr.clone()));
-            } else {
-                merged.push((name.clone(), make_ternary(left_cond, l_expr, r_expr)));
-            }
-        } else {
-            merged.push((name.clone(), r_expr.clone()));
-        }
-    }
-    merged
+    right_binds
+        .iter()
+        .map(|(name, r_expr)| {
+            let expr = match left_map.get(name.as_str()) {
+                Some(&l_expr) if l_expr != r_expr => make_ternary(left_cond, l_expr, r_expr),
+                _ => r_expr.clone(),
+            };
+            (name.clone(), expr)
+        })
+        .collect()
 }
 
 /// Compute all `DefId`s reachable from non-included compiled declarations so referenced
@@ -1258,8 +1232,6 @@ where
 /// are skipped.
 #[must_use]
 pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
-    let const_map: HashMap<DefId, &ConstHir> =
-        cp.program.consts.iter().map(|c| (c.id, c)).collect();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
 
@@ -1294,7 +1266,7 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
         if !visited.insert(id) {
             continue;
         }
-        if let Some(c) = const_map.get(&id)
+        if let Some(c) = cp.consts.get(&id)
             && let Some(init) = &c.init
         {
             collect_expr_refs(init, &mut queue);
@@ -1304,17 +1276,13 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
                 collect_expr_refs(body, &mut queue);
             }
             if let Some(stmts) = &f.by_method {
-                for s in stmts {
-                    collect_stmt_refs(s, &mut queue);
-                }
+                collect_stmt_slice_refs(stmts, &mut queue);
             }
         }
         if let Some(m) = cp.methods.get(&id)
             && let Some(body) = &m.body
         {
-            for s in body {
-                collect_stmt_refs(s, &mut queue);
-            }
+            collect_stmt_slice_refs(body, &mut queue);
         }
     }
 
@@ -1409,17 +1377,16 @@ fn collect_expr_slice_refs(exprs: &[TypedExpr], out: &mut VecDeque<DefId>) {
 }
 
 fn collect_var_init_refs(init: Option<&TypedVarInit>, out: &mut VecDeque<DefId>) {
-    if let Some(TypedVarInit::Assign(rhss)) = init {
-        for r in rhss {
-            if let TypedAssignRhs::Expr(e) = r {
-                collect_expr_refs(e, out);
+    match init {
+        Some(TypedVarInit::Assign(rhss)) => {
+            for r in rhss {
+                if let TypedAssignRhs::Expr(e) = r {
+                    collect_expr_refs(e, out);
+                }
             }
         }
-    } else if let Some(TypedVarInit::SuchThat {
-        predicate: pred, ..
-    }) = init
-    {
-        collect_expr_refs(pred, out);
+        Some(TypedVarInit::SuchThat { predicate, .. }) => collect_expr_refs(predicate, out),
+        None => {}
     }
 }
 
