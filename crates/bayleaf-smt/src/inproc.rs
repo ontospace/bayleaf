@@ -195,6 +195,16 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     }
 }
 
+const fn initial_ast_timeout_ms(fast_capped: bool, timeout_ms: u64) -> Option<u64> {
+    if fast_capped {
+        Some(2_000)
+    } else if timeout_ms > 0 {
+        Some(timeout_ms)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn build_ast_params(
     timeout_ms: Option<u64>,
     disable_nonlinear: bool,
@@ -886,7 +896,7 @@ impl InProcZ3Worker {
         let mut solver = Solver::new();
         let fast_capped = timeout_ms == 0 || timeout_ms >= 10_000;
         let params = build_ast_params(
-            fast_capped.then_some(2_000),
+            initial_ast_timeout_ms(fast_capped, timeout_ms),
             opts.disable_nonlinear_arithmetic,
             opts.random_seed,
         );
@@ -1062,8 +1072,16 @@ impl InProcZ3Worker {
                         return Some(ce);
                     }
                     let fresh = Solver::new();
-                    let p =
-                        build_ast_params(None, opts.disable_nonlinear_arithmetic, opts.random_seed);
+                    let ce_cap = Some(if timeout_ms > 0 {
+                        timeout_ms.min(2_000)
+                    } else {
+                        2_000
+                    });
+                    let p = build_ast_params(
+                        ce_cap,
+                        opts.disable_nonlinear_arithmetic,
+                        opts.random_seed,
+                    );
                     if fresh.set_params(&p).is_ok()
                         && AstEnv::load_standalone_vc(all_decls, plan, pruned, &fresh).is_ok()
                     {
@@ -1078,8 +1096,16 @@ impl InProcZ3Worker {
                     && let Some(flag_name) = flag_names.get(fidx)
                 {
                     let fresh = Solver::new();
-                    let p =
-                        build_ast_params(None, opts.disable_nonlinear_arithmetic, opts.random_seed);
+                    let ce_cap = Some(if timeout_ms > 0 {
+                        timeout_ms.min(2_000)
+                    } else {
+                        2_000
+                    });
+                    let p = build_ast_params(
+                        ce_cap,
+                        opts.disable_nonlinear_arithmetic,
+                        opts.random_seed,
+                    );
                     if fresh.set_params(&p).is_ok()
                         && AstEnv::load_vc_base(all_decls, plan, pruned, &fresh).is_ok()
                     {
@@ -1812,6 +1838,14 @@ mod tests {
             assert!(rendered.contains("solver2_unknown 0"), "params={rendered}");
             assert!(rendered.contains("timeout 2000"), "params={rendered}");
         });
+    }
+
+    #[test]
+    fn initial_ast_timeout_preserves_short_time_limit() {
+        assert_eq!(initial_ast_timeout_ms(true, 0), Some(2_000));
+        assert_eq!(initial_ast_timeout_ms(true, 30_000), Some(2_000));
+        assert_eq!(initial_ast_timeout_ms(false, 5_000), Some(5_000));
+        assert_eq!(initial_ast_timeout_ms(false, 0), None);
     }
 
     #[test]
