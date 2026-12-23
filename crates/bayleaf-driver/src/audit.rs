@@ -907,7 +907,7 @@ fn render_markdown_report(
     for f in findings {
         let loc = escape_md(&format_location(f.span, sources, use_basename));
         let sym = escape_md(&f.symbol);
-        let msg = escape_md(&f.message);
+        let msg = escape_md(f.message);
         let mit = escape_md(f.mitigation);
         let _ = writeln!(out, "| {loc} | {sym} | {} | {msg} | {mit} |", f.category);
     }
@@ -930,7 +930,7 @@ fn render_html_report(
     for f in findings {
         let loc = escape_html(&format_location(f.span, sources, use_basename));
         let sym = escape_html(&f.symbol);
-        let msg = escape_html(&f.message);
+        let msg = escape_html(f.message);
         let mit = escape_html(f.mitigation);
         let _ = writeln!(
             out,

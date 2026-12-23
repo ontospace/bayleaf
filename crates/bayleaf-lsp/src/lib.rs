@@ -162,14 +162,10 @@ pub fn run_server_io(
                     Ok(())
                 }
             }
-            "textDocument/didClose" => {
-                if let Some(uri) = document_uri(params) {
-                    docs.remove(uri);
-                    publish_diagnostics(writer, uri, Vec::new())
-                } else {
-                    Ok(())
-                }
-            }
+            "textDocument/didClose" => document_uri(params).map_or(Ok(()), |uri| {
+                docs.remove(uri);
+                publish_diagnostics(writer, uri, Vec::new())
+            }),
             "textDocument/documentSymbol" => id.map_or(Ok(()), |req_id| {
                 let uri = document_uri(params).unwrap_or("");
                 let result = build_document_symbols(docs.get(uri));
