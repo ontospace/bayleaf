@@ -2281,7 +2281,7 @@ pub fn collect_transitive_traits<'a>(
     out
 }
 
-/// Matches a parameterized `pat` type against `concrete` to populate a type-parameter mapping.
+/// Matches each type in `pats` against the corresponding type in `concretes` to populate a type-parameter mapping.
 fn extract_ty_param_slice<S: std::hash::BuildHasher>(
     cp: &CompiledProgram<'_>,
     pats: &[Ty],

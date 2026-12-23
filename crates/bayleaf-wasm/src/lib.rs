@@ -119,7 +119,7 @@ fn parse_and_resolve(
 
 /// Parse and resolve an in-memory Dafny source string.
 ///
-/// Returns JSON: `{"ok":bool,"diagnostics":[{"message":string,"span":object|null}]}`.
+/// Returns JSON: `{"ok":bool,"diagnostics":[{"severity":"error"|"warning"|"info","message":string,"span":object|null}]}`.
 #[wasm_bindgen]
 #[must_use]
 pub fn resolve_dafny(source: &str, filename: &str) -> String {
@@ -358,8 +358,9 @@ pub fn compile_to_vcs_session_filtered(
 
 /// Build a `format_json_log` report from pre-compiled VC metadata and solver verdicts.
 ///
-/// Each line in `verdicts_tsv` has 7 tab-separated fields:
-/// `member\tkind\toutcome\tduration_micros\tresource_count\tassertion_msg\tcounterexample_raw`.
+/// Each line in `verdicts_tsv` has up to 9 tab-separated fields:
+/// `member\tkind\toutcome\tduration_micros\tresource_count\tassertion_msg\tcounterexample_raw\tline\tcolumn`.
+/// The trailing `line` and `column` fields are optional and default to 1.
 /// Passing empty `verdicts_tsv` returns an empty version-1 report.
 #[wasm_bindgen]
 #[must_use]

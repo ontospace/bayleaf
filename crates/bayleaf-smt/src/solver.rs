@@ -3,8 +3,9 @@ use crate::z3::{Z3EvalOutput, Z3Worker};
 
 /// Solver backend abstraction for verifying SMT-LIB2 verification conditions.
 ///
-/// Native desktop/CI builds use [`InProcZ3Worker`] or [`Z3Worker`]; WebAssembly
-/// hosts such as Cloudflare Workers supply a single-threaded or callback solver.
+/// Native desktop/CI builds use [`InProcZ3Worker`] or [`Z3Worker`]. WebAssembly
+/// hosts do not implement this trait; they pass a JavaScript `WasmSmtSolver`
+/// object (`solveVc`) to the `@ontoapp/bayleaf` npm package.
 pub trait SmtSolver {
     fn solve_vc(
         &mut self,
