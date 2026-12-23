@@ -239,9 +239,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn try_parse_colon_label(&mut self) -> Option<Ident> {
-        if is_ident_or_int(self.peek_kind(0))
-            && matches!(self.peek_kind(1), TokenKind::Colon)
-        {
+        if is_ident_or_int(self.peek_kind(0)) && matches!(self.peek_kind(1), TokenKind::Colon) {
             let label = self.parse_ident_or_int("label expected");
             self.advance();
             Some(label)

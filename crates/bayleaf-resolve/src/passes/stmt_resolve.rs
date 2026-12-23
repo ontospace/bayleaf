@@ -185,8 +185,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             span: sp,
         };
         let not_more = make_not(more_expr.clone(), sp);
-        let more_implies_valid =
-            make_bin_bool(BinOp::Implies, more_expr.clone(), valid_call, sp);
+        let more_implies_valid = make_bin_bool(BinOp::Implies, more_expr.clone(), valid_call, sp);
         let mut mn_ensures = vec![synth_spec(SpecKind::Ensures, more_implies_valid, sp)];
         for y in &it.decl.yields {
             if let Some(yn) = &y.name {
@@ -2062,11 +2061,7 @@ pub fn resolve_block(
     out
 }
 
-fn resolve_stmts(
-    ctx: &mut ResolverCtx,
-    scope: &mut LocalScope,
-    stmts: &[Stmt],
-) -> Vec<TypedStmt> {
+fn resolve_stmts(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmts: &[Stmt]) -> Vec<TypedStmt> {
     stmts.iter().map(|s| resolve_stmt(ctx, scope, s)).collect()
 }
 
@@ -3363,9 +3358,9 @@ fn resolve_assign_method_call(
             expect_msg,
             span,
         };
-        if let Some(stmts) = build_bind_or_return_method_stmts(
-            ctx, scope, None, &call, &outs, shift_void, spec,
-        ) {
+        if let Some(stmts) =
+            build_bind_or_return_method_stmts(ctx, scope, None, &call, &outs, shift_void, spec)
+        {
             return Some(TypedStmt {
                 kind: TypedStmtKind::Block(stmts),
                 span,
@@ -4349,17 +4344,15 @@ fn store_member_stmt(member: TmpMemberResolved, lhs: TypedAssignLhs, span: Span)
             lhs: vec![lhs],
             rhs: vec![TypedAssignRhs::Expr(e)],
         },
-        TmpMemberResolved::Method(method, type_args, receiver, args) => {
-            TypedStmtKind::MethodCall {
-                method,
-                type_args,
-                receiver,
-                prefix_k: None,
-                args,
-                outs: vec![lhs],
-                by_block: None,
-            }
-        }
+        TmpMemberResolved::Method(method, type_args, receiver, args) => TypedStmtKind::MethodCall {
+            method,
+            type_args,
+            receiver,
+            prefix_k: None,
+            args,
+            outs: vec![lhs],
+            by_block: None,
+        },
     };
     TypedStmt { kind, span }
 }
@@ -4377,15 +4370,7 @@ fn member_value(
         return e;
     }
     let ty = ty.cloned().unwrap_or_else(|| ctx.unifier.fresh_proxy());
-    let (id, name) = push_temp_decl(
-        ctx,
-        prefix,
-        ty.clone(),
-        tmp.is_ghost,
-        None,
-        tmp.span,
-        stmts,
-    );
+    let (id, name) = push_temp_decl(ctx, prefix, ty.clone(), tmp.is_ghost, None, tmp.span, stmts);
     let out = TypedAssignLhs::Local(id, name.clone(), ty.clone(), tmp.span);
     stmts.push(store_member_stmt(member, out, tmp.span));
     TypedExpr {
@@ -5359,7 +5344,10 @@ fn resolve_method_call_args(
                 &substs.mapping,
                 &mut slots,
             );
-            slots.into_iter().map_while(std::convert::identity).collect()
+            slots
+                .into_iter()
+                .map_while(std::convert::identity)
+                .collect()
         } else {
             pos_args
         }
@@ -5551,9 +5539,7 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
     };
     match ctx.lookup_value_in_mod(target_mod, last) {
         Some(ValueDef::Function(fid) | ValueDef::Const(fid)) => RevealLookup::Def(fid),
-        Some(ValueDef::Method(_)) => {
-            RevealLookup::MethodError(reveal_expr_span(expr))
-        }
+        Some(ValueDef::Method(_)) => RevealLookup::MethodError(reveal_expr_span(expr)),
         Some(ValueDef::Overloaded(candidates)) => candidates
             .into_iter()
             .find_map(|v| match v {

@@ -25,9 +25,9 @@ use bayleaf_core::{
 };
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
-    AstVcDetailedOutcome, SolveReport, SolverVerdict, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
-    lookup_structural_vc_cache, solve_vc_batches_ast, solve_vcs_detailed, solve_vcs_detailed_ast,
-    store_structural_vc_unsat,
+    AstVcDetailedOutcome, SolveReport, SolverVerdict, VcSolveResult, Z3Status, active_z3_version,
+    can_use_ast_path, lookup_structural_vc_cache, solve_vc_batches_ast, solve_vcs_detailed,
+    solve_vcs_detailed_ast, store_structural_vc_unsat,
 };
 use bayleaf_vc::{
     PreparedVerification, VerificationCondition, generate_isolated_vcs_for_proc,
@@ -191,11 +191,7 @@ fn run_resolve_or_verify(
     }
 
     let elapsed_us = |since: Instant| {
-        if prof {
-            since.elapsed().as_micros()
-        } else {
-            0
-        }
+        if prof { since.elapsed().as_micros() } else { 0 }
     };
     // A program-cache entry replays these diagnostics, so capture them when caching.
     let mut resolve_diag_buf: Vec<u8> = Vec::new();
@@ -251,8 +247,7 @@ fn run_resolve_or_verify(
         prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
     );
     let _ = stdout.write_all(&verify_diag_buf);
-    if let Err(log_exit) =
-        write_log_formats(opts, &program.primary_basename, &log_members, stdout)
+    if let Err(log_exit) = write_log_formats(opts, &program.primary_basename, &log_members, stdout)
     {
         return log_exit;
     }
@@ -527,8 +522,7 @@ fn verify_collecting_logs(
         fallback_count = fallback_indices.len();
         if !fallback_indices.is_empty() {
             let t_fallback = Instant::now();
-            let ast =
-                solve_with_smt_fallback(&mut prepared, fallback_indices, opts, &mut results);
+            let ast = solve_with_smt_fallback(&mut prepared, fallback_indices, opts, &mut results);
             ast_vc_ok = ast.ast_ok;
             ast_vc_fb = ast.ast_fallback;
             vc_cache_hits += ast.cache_hits;

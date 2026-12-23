@@ -746,7 +746,8 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     let no_dafny_run = !all_runs.is_empty() && dafny_runs.is_empty();
     let only_format_runs =
         !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l));
-    if no_dafny_run || only_format_runs || dafny_runs.iter().any(|l| requires_external_artifact(l)) {
+    if no_dafny_run || only_format_runs || dafny_runs.iter().any(|l| requires_external_artifact(l))
+    {
         return LitRunAnalysis {
             skip: true,
             single_exit2_resolve_run: false,
@@ -754,10 +755,8 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
         };
     }
 
-    let (neg_runs, pos_runs): (Vec<String>, Vec<String>) = dafny_runs
-        .iter()
-        .cloned()
-        .partition(|l| is_neg_run_line(l));
+    let (neg_runs, pos_runs): (Vec<String>, Vec<String>) =
+        dafny_runs.iter().cloned().partition(|l| is_neg_run_line(l));
 
     let single_exit2_resolve_run = !neg_runs.is_empty()
         && pos_runs.is_empty()

@@ -274,8 +274,7 @@ impl Z3Worker {
     }
 
     fn pop(&mut self) -> bool {
-        self.send_and_read("(pop 1)\n", "__BAYLEAF_POP__")
-            .is_some()
+        self.send_and_read("(pop 1)\n", "__BAYLEAF_POP__").is_some()
     }
 
     fn reason_unknown(&mut self, marker: &str) -> Option<String> {

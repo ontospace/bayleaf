@@ -1122,8 +1122,7 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
                     };
                     conseq.push(lower_expr(ctx, &eff_ens, &ih_env, Some(ls_lz.clone())));
                 }
-                let sec_formula =
-                    BoogieExpr::implies(conjunction(ant), conjunction(conseq));
+                let sec_formula = BoogieExpr::implies(conjunction(ant), conjunction(conseq));
                 let sec_triggers = synthesize_boogie_triggers(&sec_formula, &bound_names);
                 out.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::forall(
                     qvars,

@@ -138,17 +138,16 @@ fn lookup_in_trait_chain(
     if let Some(f) = tr.fields.iter().find(|f| f.name == member_name) {
         return Some(f.ty.substitute_params(&mapping));
     }
-    lookup_consts_and_fns(program, &tr.consts, &tr.functions, &mapping, member_name)
-        .or_else(|| {
-            tr.extends.iter().find_map(|ext| {
-                lookup_in_trait_chain(
-                    program,
-                    &ext.substitute_params(&mapping),
-                    member_name,
-                    visited,
-                )
-            })
+    lookup_consts_and_fns(program, &tr.consts, &tr.functions, &mapping, member_name).or_else(|| {
+        tr.extends.iter().find_map(|ext| {
+            lookup_in_trait_chain(
+                program,
+                &ext.substitute_params(&mapping),
+                member_name,
+                visited,
+            )
         })
+    })
 }
 
 fn lookup_consts_and_fns(

@@ -680,13 +680,7 @@ impl HuffmanTable {
 }
 
 fn fixed_tables(name: &str) -> Result<(HuffmanTable, HuffmanTable), DooError> {
-    let lit_lengths = [
-        [8_u8; 144].as_slice(),
-        &[9; 112],
-        &[7; 24],
-        &[8; 8],
-    ]
-    .concat();
+    let lit_lengths = [[8_u8; 144].as_slice(), &[9; 112], &[7; 24], &[8; 8]].concat();
     let lit = HuffmanTable::build(name, &lit_lengths)?;
     let dist = HuffmanTable::build(name, &[5; 32])?;
     Ok((lit, dist))

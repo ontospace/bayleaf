@@ -1429,9 +1429,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             Ty::Class { id, nullable, .. } => (i64::from(id.0), *nullable),
-            Ty::Array { dims, nullable, .. } => {
-                (-i64::try_from(*dims).unwrap_or(1), *nullable)
-            }
+            Ty::Array { dims, nullable, .. } => (-i64::try_from(*dims).unwrap_or(1), *nullable),
             _ => return None,
         };
         let mut eq = BoogieExpr::eq(

@@ -18,7 +18,12 @@ pub enum Json {
 impl Json {
     #[must_use]
     pub fn object(entries: Vec<(&str, Self)>) -> Self {
-        Self::Object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        Self::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
     }
 
     #[must_use]

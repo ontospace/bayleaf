@@ -222,7 +222,11 @@ lemma EmojiUnits()
   ensures ('\uDE00' as int) == 56832
 {}
 "#;
-    assert_verify_ok(&["--unicode-char:false", "--allow-deprecation"], src_utf16, "src_utf16");
+    assert_verify_ok(
+        &["--unicode-char:false", "--allow-deprecation"],
+        src_utf16,
+        "src_utf16",
+    );
 }
 
 #[test]

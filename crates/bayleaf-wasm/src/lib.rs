@@ -3,7 +3,6 @@
 //! Designed for Cloudflare Workers (`workerd`) and browser environments with
 //! zero filesystem, OS thread, or subprocess access.
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use bayleaf_boogie::translate_to_boogie;

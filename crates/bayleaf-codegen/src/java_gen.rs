@@ -3,17 +3,18 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, TypeParamHir, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig, compute_abstract_bodyless_callers,
-    exec_call_args, exec_ctor_args, exec_let_bindings, exec_method_outs, exec_pattern_ctor_args,
-    exec_return_values, exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
+    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig,
+    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
+    exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
+    is_ghost_stmt_in, merge_or_bindings,
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
@@ -2281,8 +2282,8 @@ fn java_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("({scrut} instanceof DafnyTuple)")];
-            let ids = compiled_tuple_indices(g.ctx.cp, ty)
-                .unwrap_or_else(|| (0..elems.len()).collect());
+            let ids =
+                compiled_tuple_indices(g.ctx.cp, ty).unwrap_or_else(|| (0..elems.len()).collect());
             for (c_idx, orig_idx) in ids.into_iter().enumerate() {
                 if let Some(sub) = elems.get(orig_idx) {
                     let access = format!("DafnyForce(((DafnyTuple) {scrut}).elems[{c_idx}])");
@@ -2541,8 +2542,7 @@ fn java_const_ref_expr(
 }
 
 fn java_tuple_expr(g: &mut JavaGen<'_>, ty: &Ty, elems: &[TypedExpr]) -> Result<String, String> {
-    let ids =
-        compiled_tuple_indices(g.ctx.cp, ty).unwrap_or_else(|| (0..elems.len()).collect());
+    let ids = compiled_tuple_indices(g.ctx.cp, ty).unwrap_or_else(|| (0..elems.len()).collect());
     let es = java_exprs(g, ids.into_iter().filter_map(|i| elems.get(i)))?;
     Ok(format!("new DafnyTuple({})", es.join(", ")))
 }

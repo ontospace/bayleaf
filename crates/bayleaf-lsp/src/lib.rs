@@ -329,8 +329,7 @@ fn analyze_and_publish(
         }
     }
 
-    let published =
-        publish_doc_status(writer, uri, version, lsp_diags, &symbols, &failed_members);
+    let published = publish_doc_status(writer, uri, version, lsp_diags, &symbols, &failed_members);
     docs.insert(
         uri.to_owned(),
         DocumentState {

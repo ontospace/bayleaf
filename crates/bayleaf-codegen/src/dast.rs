@@ -54,8 +54,7 @@ impl<'a> CompiledProgram<'a> {
         let subsets: HashMap<DefId, &'a SubsetTypeHir> =
             program.subsets.iter().map(|s| (s.id, s)).collect();
 
-        let is_main =
-            |m: &&MethodHir| !m.is_ghost && m.body.is_some() && m.name == "Main";
+        let is_main = |m: &&MethodHir| !m.is_ghost && m.body.is_some() && m.name == "Main";
         let is_top_level = |m: &&MethodHir| is_main(m) && m.enclosing_datatype.is_none();
         let main_method = program
             .methods

@@ -2170,11 +2170,7 @@ fn owner_member_slices(ctx: &ResolverCtx, owner: DefId) -> (&[DefId], &[DefId], 
         .unwrap_or((&[], &[], &[]))
 }
 
-type MemberLists<'a> = (
-    &'a mut Vec<DefId>,
-    &'a mut Vec<DefId>,
-    &'a mut Vec<DefId>,
-);
+type MemberLists<'a> = (&'a mut Vec<DefId>, &'a mut Vec<DefId>, &'a mut Vec<DefId>);
 
 /// The `(consts, functions, methods)` lists of the type declaration `owner`.
 fn owner_members_mut(ctx: &mut ResolverCtx, owner: DefId) -> Option<MemberLists<'_>> {
@@ -4353,13 +4349,12 @@ fn resolve_datatype_ctors_and_extends(ctx: &mut ResolverCtx, pending: &PendingUn
         for c in &pd.decl.ctors {
             let mut fields = Vec::with_capacity(c.params.len());
             for (p_idx, p) in c.params.iter().enumerate() {
-                let ty = p
-                    .ty
-                    .as_ref()
-                    .map_or(Ty::Error, |t| {
-                        resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, t)
-                    })
-                    .substitute_opaques(&pd_subst);
+                let ty =
+                    p.ty.as_ref()
+                        .map_or(Ty::Error, |t| {
+                            resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, t)
+                        })
+                        .substitute_opaques(&pd_subst);
                 let name = p.name.as_ref().map_or_else(
                     || format!("__anon_{}_{p_idx}", c.name.name),
                     |id_n| id_n.name.clone(),
@@ -4872,8 +4867,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     populate_function_signatures(ctx, pending);
     populate_method_signatures(ctx, pending);
     for pf in &pending.functions {
-        let combined_tp =
-            combined_type_params(pending, pf.enclosing_datatype, &pf.type_param_map);
+        let combined_tp = combined_type_params(pending, pf.enclosing_datatype, &pf.type_param_map);
         register_type_param_bounds(ctx, pf.mod_idx, &combined_tp, &pf.decl.type_params);
     }
     for pt in &pending.traits {

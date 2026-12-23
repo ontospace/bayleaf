@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, TypeParamHir, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
@@ -2037,8 +2037,8 @@ fn cs_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("({scrut} is DafnyTuple)")];
-            let ids = compiled_tuple_indices(g.ctx.cp, ty)
-                .unwrap_or_else(|| (0..elems.len()).collect());
+            let ids =
+                compiled_tuple_indices(g.ctx.cp, ty).unwrap_or_else(|| (0..elems.len()).collect());
             for (c_idx, orig_idx) in ids.into_iter().enumerate() {
                 if let Some(sub) = elems.get(orig_idx) {
                     let access = format!("DafnyForce(((DafnyTuple){scrut}!).Elems[{c_idx}])");

@@ -244,7 +244,8 @@ where
 
     while let Some(arg) = raw.get(idx) {
         if arg == "--" {
-            opts.inputs.extend(raw.iter().skip(idx + 1).map(PathBuf::from));
+            opts.inputs
+                .extend(raw.iter().skip(idx + 1).map(PathBuf::from));
             break;
         }
         if !seen_command && !arg.starts_with('-') && !arg.starts_with('/') {
@@ -329,7 +330,8 @@ where
                 }
                 "resource-limit" | "rlimit" => {
                     let v = flag.value()?;
-                    let parsed = parse_resource_limit(&v).ok_or_else(|| flag.invalid_integer(&v))?;
+                    let parsed =
+                        parse_resource_limit(&v).ok_or_else(|| flag.invalid_integer(&v))?;
                     opts.resource_limit = Some(parsed);
                 }
                 "cores" => opts.cores = Some(flag.value()?),
@@ -643,9 +645,7 @@ impl Flag<'_> {
     fn skip_optional_value(&mut self) {
         if self.inline_val.is_none()
             && self.raw.get(*self.idx + 1).is_some_and(|next| {
-                !next.starts_with('-')
-                    && split_flag(next).is_none()
-                    && !looks_like_input_file(next)
+                !next.starts_with('-') && split_flag(next).is_none() && !looks_like_input_file(next)
             })
         {
             *self.idx += 1;
@@ -661,7 +661,9 @@ fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
         "experimentalDefaultGhost" => Ok(FunctionSyntax::ExperimentalDefaultGhost),
         "experimentalDefaultCompiled" => Ok(FunctionSyntax::ExperimentalDefaultCompiled),
         "experimentalPredicateAlwaysGhost" => Ok(FunctionSyntax::ExperimentalPredicateAlwaysGhost),
-        _ => Err(dafny_error(format!("Invalid --function-syntax value '{val}'\n"))),
+        _ => Err(dafny_error(format!(
+            "Invalid --function-syntax value '{val}'\n"
+        ))),
     }
 }
 
@@ -669,7 +671,9 @@ fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> {
     match val {
         "3" | "Version3" => Ok(QuantifierSyntax::Version3),
         "4" | "Version4" => Ok(QuantifierSyntax::Version4),
-        _ => Err(dafny_error(format!("Invalid --quantifier-syntax value '{val}'\n"))),
+        _ => Err(dafny_error(format!(
+            "Invalid --quantifier-syntax value '{val}'\n"
+        ))),
     }
 }
 
@@ -701,7 +705,9 @@ fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
         "legacy" => Ok(GeneralTraits::Legacy),
         "datatype" => Ok(GeneralTraits::Datatype),
         "full" => Ok(GeneralTraits::Full),
-        _ => Err(dafny_error(format!("Invalid --general-traits value '{val}'\n"))),
+        _ => Err(dafny_error(format!(
+            "Invalid --general-traits value '{val}'\n"
+        ))),
     }
 }
 

@@ -1190,7 +1190,10 @@ pub(super) fn ty_satisfies_trait(
     bound_nullable: bool,
 ) -> bool {
     let any_extends = |exts: Option<&Vec<DefId>>| {
-        exts.is_some_and(|exts| exts.iter().any(|&t| trait_extends_rec(meta, t, bound_trait)))
+        exts.is_some_and(|exts| {
+            exts.iter()
+                .any(|&t| trait_extends_rec(meta, t, bound_trait))
+        })
     };
     match ty.unwrap_subset_base() {
         Ty::Trait { id, nullable, .. } => {

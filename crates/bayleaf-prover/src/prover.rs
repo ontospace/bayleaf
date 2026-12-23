@@ -1176,8 +1176,7 @@ fn step_array_rules(budget: &mut Budget, state: &mut BranchState, start: usize) 
                 (lhs, rhs, step)
             }
             BoogieExpr::Store(inner_a, write_i, write_v) => {
-                let Some(neq) =
-                    find_neq_fact(&state.fact_ids, &state.facts, &write_i, &idx_expr)
+                let Some(neq) = find_neq_fact(&state.fact_ids, &state.facts, &write_i, &idx_expr)
                 else {
                     continue;
                 };
@@ -1554,8 +1553,7 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
                         && adj.contains_key(&ek_b)
                         && let Some(path) = bfs_eq_path(&adj, ek_a, ek_b)
                     {
-                        let Some(eid) = replay_eq_path(ea, path, state, budget)
-                        else {
+                        let Some(eid) = replay_eq_path(ea, path, state, budget) else {
                             all_eq = false;
                             break;
                         };

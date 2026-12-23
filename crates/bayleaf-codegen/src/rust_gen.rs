@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedMatchCaseExpr,
-    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    ClassHir, ConstHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir,
+    NewtypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
+    TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
+    VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};

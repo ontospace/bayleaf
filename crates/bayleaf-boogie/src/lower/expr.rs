@@ -1170,7 +1170,15 @@ fn lower_collection_expr<S: BuildHasher + Clone>(
             if let Some(interned) = try_intern_seq_display(ctx, elems) {
                 return Some(interned);
             }
-            lower_display(ctx, elems, env, fuel.as_ref(), "Seq#Empty", "Seq#Build", "LitSeq")
+            lower_display(
+                ctx,
+                elems,
+                env,
+                fuel.as_ref(),
+                "Seq#Empty",
+                "Seq#Build",
+                "LitSeq",
+            )
         }
         TypedExprKind::SeqComprehension { len, init } => {
             lower_seq_comprehension(ctx, len, init, env, fuel)
@@ -5053,12 +5061,7 @@ fn wf_lambda<S: BuildHasher + Clone>(
     } else {
         let frames = reads
             .iter()
-            .map(|r| {
-                (
-                    lower_expr(ctx, r, &q_env, fuel.cloned()),
-                    reads_frame_ty(r),
-                )
-            })
+            .map(|r| (lower_expr(ctx, r, &q_env, fuel.cloned()), reads_frame_ty(r)))
             .collect();
         ctx.cur_reads_frames = Some(frames);
     }

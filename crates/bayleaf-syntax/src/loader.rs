@@ -141,11 +141,8 @@ impl<'a> Loader<'a> {
         match load_doo_path(path) {
             Ok(doo) => {
                 if enforce_compat
-                    && let Err(msg) = check_doo_compatibility(
-                        &file_display_name(path),
-                        &doo.manifest,
-                        &self.opts,
-                    )
+                    && let Err(msg) =
+                        check_doo_compatibility(&file_display_name(path), &doo.manifest, &self.opts)
                 {
                     self.diagnostics.push(Diagnostic::error(Span::dummy(), msg));
                     return;

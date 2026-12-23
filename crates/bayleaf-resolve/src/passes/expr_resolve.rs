@@ -501,11 +501,7 @@ fn coerce_int_lit_ty(expected: Option<&Ty>, unifier: &mut crate::model::unify::T
 }
 
 /// Type of a `bool`/`char`/`real` literal: keeps an expected newtype or subset over `lit`.
-fn coerce_lit_ty(
-    expected: Option<&Ty>,
-    unifier: &crate::model::unify::TypeUnifier,
-    lit: Ty,
-) -> Ty {
+fn coerce_lit_ty(expected: Option<&Ty>, unifier: &crate::model::unify::TypeUnifier, lit: Ty) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
         Some(ref wrapper @ (Ty::Newtype { ref base, .. } | Ty::Subset { ref base, .. }))
             if *base.unwrap_newtype_and_subset_base() == lit =>
@@ -560,11 +556,7 @@ const fn plain_var(id: LocalId, name: String, ty: Ty, is_ghost: bool, span: Span
     }
 }
 
-fn resolve_type_args(
-    ctx: &mut ResolverCtx,
-    scope: &LocalScope,
-    type_args: &[TypeExpr],
-) -> Vec<Ty> {
+fn resolve_type_args(ctx: &mut ResolverCtx, scope: &LocalScope, type_args: &[TypeExpr]) -> Vec<Ty> {
     type_args
         .iter()
         .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
@@ -2438,7 +2430,13 @@ pub(crate) fn build_destruct_bindings(
         let tid = ctx.alloc_local();
         let tname = format!("{tmp_prefix}{}", tid.0);
         let tty = ctx.unifier.resolve(&rhs_e.ty);
-        tmp_vars.push(plain_var(tid, tname.clone(), tty.clone(), is_ghost, rhs_e.span));
+        tmp_vars.push(plain_var(
+            tid,
+            tname.clone(),
+            tty.clone(),
+            is_ghost,
+            rhs_e.span,
+        ));
         tmp_exprs.push(TypedExpr {
             kind: TypedExprKind::Local(tid, tname),
             ty: tty,
@@ -5880,14 +5878,14 @@ fn resolve_apply_expr(
     }
     let r_callee = resolve_expr(ctx, scope, callee, None);
     let callee_ty = apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(&r_callee.ty));
-    let (r_args, ty) =
-        if let Ty::Arrow { params, ret, .. } = callee_ty.unwrap_subset_base().clone() {
-            let r_args = resolve_args_against(ctx, scope, args, &params);
-            (r_args, ctx.unifier.resolve(&ret))
-        } else {
-            let r_args = resolve_args_against(ctx, scope, args, &[]);
-            (r_args, ctx.unifier.fresh_proxy())
-        };
+    let (r_args, ty) = if let Ty::Arrow { params, ret, .. } = callee_ty.unwrap_subset_base().clone()
+    {
+        let r_args = resolve_args_against(ctx, scope, args, &params);
+        (r_args, ctx.unifier.resolve(&ret))
+    } else {
+        let r_args = resolve_args_against(ctx, scope, args, &[]);
+        (r_args, ctx.unifier.fresh_proxy())
+    };
     TypedExpr {
         kind: TypedExprKind::Apply {
             callee: Box::new(r_callee),

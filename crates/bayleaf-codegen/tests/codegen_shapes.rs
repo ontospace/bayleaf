@@ -227,7 +227,10 @@ fn make_or_pattern_dt(dt_id: DefId, span: Span) -> bayleaf_resolve::hir::Datatyp
         is_codatatype: false,
         type_params: Vec::new(),
         extends: Vec::new(),
-        ctors: vec![unary_int_ctor("Lit", 1, span), unary_int_ctor("Neg", 2, span)],
+        ctors: vec![
+            unary_int_ctor("Lit", 1, span),
+            unary_int_ctor("Neg", 2, span),
+        ],
         consts: Vec::new(),
         methods: Vec::new(),
         functions: Vec::new(),

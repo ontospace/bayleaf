@@ -247,13 +247,10 @@ pub fn collect_dfy_files_excluding(dir: &Path, excluded: &[&str], out: &mut Vec<
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            let skip = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    matches!(n, "worktrees" | ".git" | "node_modules" | "target")
-                        || excluded.contains(&n)
-                });
+            let skip = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(n, "worktrees" | ".git" | "node_modules" | "target")
+                    || excluded.contains(&n)
+            });
             if !skip {
                 collect_dfy_files_excluding(&p, excluded, out);
             }

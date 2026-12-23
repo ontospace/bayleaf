@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, MethodKind, QuantKind, UnOp};
@@ -1026,11 +1026,8 @@ fn emit_js_def(
     } else {
         "function "
     };
-    g.ctx.line(&format!(
-        "{prefix}{}({}) {{",
-        def.name,
-        params.join(", ")
-    ));
+    g.ctx
+        .line(&format!("{prefix}{}({}) {{", def.name, params.join(", ")));
     g.ctx.indent();
     let res = body(g, param_names);
     g.ctx.dedent();
@@ -1149,11 +1146,7 @@ fn emit_method_ex(
         enclosing_datatype: m.enclosing_datatype,
         type_params: &m.type_params,
         params: &m.params,
-        ghost_locals: collect_ghost_locals(
-            &m.params,
-            &m.returns,
-            m.body.as_deref().unwrap_or(&[]),
-        ),
+        ghost_locals: collect_ghost_locals(&m.params, &m.returns, m.body.as_deref().unwrap_or(&[])),
     };
     emit_js_def(g, def, in_class, newtype_inst, class_tds, |g, names| {
         emit_method_body(g, m, in_class, newtype_inst, names)
@@ -1188,10 +1181,7 @@ fn emit_method_body(
     }
     emit_stmt_seq(g, body, &m.returns, is_tail)?;
     if !non_ghost_rets.is_empty() || is_tail {
-        let names: Vec<String> = non_ghost_rets
-            .iter()
-            .map(|r| g.ctx.local_name(r))
-            .collect();
+        let names: Vec<String> = non_ghost_rets.iter().map(|r| g.ctx.local_name(r)).collect();
         emit_js_return(g, &names);
     }
     if is_tail {
@@ -1984,17 +1974,14 @@ fn js_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("Array.isArray({scrut})")];
-            let compiled: Vec<(usize, &TypedPattern)> =
-                match compiled_tuple_indices(g.ctx.cp, ty) {
-                    Some(ids) => ids
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(c_idx, orig_idx)| {
-                            elems.get(orig_idx).map(|sub| (c_idx, sub))
-                        })
-                        .collect(),
-                    None => elems.iter().enumerate().collect(),
-                };
+            let compiled: Vec<(usize, &TypedPattern)> = match compiled_tuple_indices(g.ctx.cp, ty) {
+                Some(ids) => ids
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(c_idx, orig_idx)| elems.get(orig_idx).map(|sub| (c_idx, sub)))
+                    .collect(),
+                None => elems.iter().enumerate().collect(),
+            };
             for (idx, subpat) in compiled {
                 let elem_access = format!("{scrut}[{idx}]");
                 conds.push(js_pattern_cond(g, &elem_access, subpat, bindings)?);
@@ -3203,10 +3190,7 @@ fn js_forced_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String>
     }
 }
 
-fn js_receiver_or_this(
-    g: &mut JsGen<'_>,
-    receiver: Option<&TypedExpr>,
-) -> Result<String, String> {
+fn js_receiver_or_this(g: &mut JsGen<'_>, receiver: Option<&TypedExpr>) -> Result<String, String> {
     Ok(match receiver {
         Some(r) => js_forced_expr(g, r)?,
         None => g.this_name().to_owned(),
@@ -4000,8 +3984,7 @@ fn emit_js_forall(
         return Ok(());
     }
     let Some(loops) = emit_js_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
-        let (body_s, ()) =
-            with_scratch_writer(g, |g| emit_stmt_seq(g, body, all_returns, false))?;
+        let (body_s, ()) = with_scratch_writer(g, |g| emit_stmt_seq(g, body, all_returns, false))?;
         Ok(wrap_js_rem_guard(rem, body_s.trim()))
     })?
     else {

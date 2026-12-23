@@ -471,10 +471,11 @@ impl AstVc<'_> {
                         .is_ok()
                 },
                 |flag| {
-                    AstEnv::load_vc_base(self.all_decls, self.plan, self.pruned, &solver).is_ok() && {
-                        solver.assert(Bool::new_const(flag));
-                        true
-                    }
+                    AstEnv::load_vc_base(self.all_decls, self.plan, self.pruned, &solver).is_ok()
+                        && {
+                            solver.assert(Bool::new_const(flag));
+                            true
+                        }
                 },
             );
             ok && matches!(solver.check(), SatResult::Unsat)
@@ -1150,15 +1151,7 @@ impl VcSolver {
         let budget = split_budget(timeout_ms, flag_names.len());
         let chunks = split_chunks(flag_names.len());
         let outcome = eval_ranges(chunks, budget, extract_ce, |lo, hi, capture_ce| {
-            self.eval_flag_range_ast(
-                vc,
-                flag_names,
-                lo,
-                hi,
-                &mut base_loaded,
-                budget,
-                capture_ce,
-            )
+            self.eval_flag_range_ast(vc, flag_names, lo, hi, &mut base_loaded, budget, capture_ce)
         });
         rlimit = rlimit.saturating_add(read_rlimit_count(&self.solver));
         Ok((outcome, rlimit))
@@ -1243,10 +1236,8 @@ impl VcSolver {
                 let refuted_by_arith_solver_6 = || {
                     slice.len() == 1
                         && plan_uses_real(vc.plan, vc.pruned)
-                        && vc.refuted_by_arith_solver_6(
-                            fresh_ms.min(2_000),
-                            Some(slice[0].as_str()),
-                        )
+                        && vc
+                            .refuted_by_arith_solver_6(fresh_ms.min(2_000), Some(slice[0].as_str()))
                 };
                 if other == Z3Status::TimedOut && refuted_by_arith_solver_6() {
                     return RangeEvalOutcome::ok(Vec::new(), None);

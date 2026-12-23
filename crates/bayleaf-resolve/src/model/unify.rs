@@ -333,9 +333,7 @@ impl TypeUnifier {
                     params: p2,
                     ret: r2,
                 },
-            ) => {
-                k1 == k2 && self.unify_all_invariant(&p1, &p2) && self.unify_invariant(&r1, &r2)
-            }
+            ) => k1 == k2 && self.unify_all_invariant(&p1, &p2) && self.unify_invariant(&r1, &r2),
             _ => false,
         }
     }

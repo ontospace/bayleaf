@@ -453,11 +453,7 @@ fn pat_is_irrefutable(pat: &TypedPattern) -> bool {
     }
 }
 
-fn collect_covered_ctors(
-    pat: &TypedPattern,
-    dt_id: DefId,
-    covered: &mut Vec<usize>,
-) {
+fn collect_covered_ctors(pat: &TypedPattern, dt_id: DefId, covered: &mut Vec<usize>) {
     match pat {
         TypedPattern::Ctor {
             datatype,
@@ -1494,10 +1490,7 @@ fn rewrite_forall_greatest_focal(
                 **right =
                     rewrite_forall_greatest_focal(right, k_expr, greatest_preds, codatatypes, pos);
             }
-            BinOp::Eq
-                if pos
-                    && is_codatatype_ty(&left.ty, codatatypes) =>
-            {
+            BinOp::Eq if pos && is_codatatype_ty(&left.ty, codatatypes) => {
                 out.kind = TypedExprKind::PrefixEq {
                     k: Box::new(k_expr.clone()),
                     left: left.clone(),
@@ -1671,8 +1664,7 @@ fn collect_forall_ensures_walk(
                         } else {
                             subst_expr_type_params(&eff_ce, &tp_map)
                         };
-                        let inst =
-                            subst_locals_with_this(&ty_inst, &sub_map, this_rep);
+                        let inst = subst_locals_with_this(&ty_inst, &sub_map, this_rep);
                         if !expr_mentions_any_local(&inst, body_locals) {
                             out.push(inst);
                         }

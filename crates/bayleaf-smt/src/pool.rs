@@ -164,17 +164,14 @@ pub fn solve_vc_batches_with_preamble(
                 if worker.is_none() {
                     worker = Z3Worker::spawn(z3_path, opts.strict_fresh_solver).ok();
                 }
-                let res = worker.as_mut().map_or(
-                    BatchSolveResult::UNSOLVED,
-                    |w| {
-                        let eval = w.eval_vc(&batch.smt2, &[], false);
-                        BatchSolveResult {
-                            status: eval.status,
-                            duration_micros: elapsed_micros(started),
-                            resource_count: eval.resource_count,
-                        }
-                    },
-                );
+                let res = worker.as_mut().map_or(BatchSolveResult::UNSOLVED, |w| {
+                    let eval = w.eval_vc(&batch.smt2, &[], false);
+                    BatchSolveResult {
+                        status: eval.status,
+                        duration_micros: elapsed_micros(started),
+                        resource_count: eval.resource_count,
+                    }
+                });
                 let _ = slots[idx].set(res);
             }
         } else {

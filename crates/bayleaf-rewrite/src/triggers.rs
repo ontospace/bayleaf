@@ -664,15 +664,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                 }
             }
 
-            finalize_quantifier_triggers(
-                ctx,
-                *kind,
-                binders,
-                body,
-                triggers,
-                flags,
-                expr.span,
-            );
+            finalize_quantifier_triggers(ctx, *kind, binders, body, triggers, flags, expr.span);
         }
         TypedExprKind::Lambda {
             params,

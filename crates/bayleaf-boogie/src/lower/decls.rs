@@ -2177,11 +2177,7 @@ fn emit_alloc_seq_ref_helper(ctx: &mut LowerCtx<'_>) {
     let unboxed_elem = BoogieExpr::app("Unbox_Ref", vec![seq_elem.clone()]);
     let in_bounds = BoogieExpr::and(
         BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx.clone()),
-        BoogieExpr::bin(
-            BBinOp::Lt,
-            idx,
-            BoogieExpr::app("Seq#Length", vec![q]),
-        ),
+        BoogieExpr::bin(BBinOp::Lt, idx, BoogieExpr::app("Seq#Length", vec![q])),
     );
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -2414,7 +2410,8 @@ fn emit_datatype_ctor_axioms(
         } else {
             BoogieExpr::forall(arg_vars, vec![vec![ctor_term]], None, first)
         };
-        ctx.decls.push(rank_axiom(expr, dt_uses.to_vec(), gate_rank));
+        ctx.decls
+            .push(rank_axiom(expr, dt_uses.to_vec(), gate_rank));
     }
 }
 
@@ -4552,12 +4549,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let def_axiom = if def_qvars.is_empty() {
                 def_body
             } else {
-                BoogieExpr::forall(
-                    def_qvars.clone(),
-                    vec![vec![def_lhs]],
-                    None,
-                    def_body,
-                )
+                BoogieExpr::forall(def_qvars.clone(), vec![vec![def_lhs]], None, def_body)
             };
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: def_axiom,

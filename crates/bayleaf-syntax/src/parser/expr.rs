@@ -1120,7 +1120,10 @@ impl Parser<'_> {
 
     fn report_decreases_to_components(&mut self, bind: Option<Span>, ghost: Option<Span>) {
         if let Some(sp) = bind {
-            self.error(sp, "bindings are not allowed in `decreases to` expressions.");
+            self.error(
+                sp,
+                "bindings are not allowed in `decreases to` expressions.",
+            );
         } else if let Some(sp) = ghost {
             self.error(
                 sp,
@@ -1209,8 +1212,7 @@ impl Parser<'_> {
         self.expect(&TokenKind::LParen, "'(' expected for arguments");
         let mut args = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at_eof() {
-            if is_ident_or_int(self.peek_kind(0))
-                && matches!(self.peek_kind(1), TokenKind::ColonEq)
+            if is_ident_or_int(self.peek_kind(0)) && matches!(self.peek_kind(1), TokenKind::ColonEq)
             {
                 args.push(self.parse_named_arg());
             } else {

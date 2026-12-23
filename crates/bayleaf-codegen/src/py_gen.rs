@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
@@ -804,13 +804,7 @@ fn emit_py_tail_loop_body(
     all_returns: &[VarDeclHir],
     target: TailTarget,
 ) -> Result<(), String> {
-    if !stmts_have_tail_self_call(
-        g.ctx.cp,
-        &g.ghost_locals,
-        target.id,
-        &target.ret_ids,
-        stmts,
-    ) {
+    if !stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, target.id, &target.ret_ids, stmts) {
         return emit_stmt_seq(g, stmts, all_returns, false);
     }
     let prev_tail = g.tail_target.replace(target);
@@ -1538,9 +1532,11 @@ fn emit_py_loop_exit(
     }
     let target = if let Some(lbl) = label {
         // Only `break` may target a labelled non-loop statement.
-        g.ctx.loop_stack.iter().rev().find(|f| {
-            f.dafny_label.as_deref() == Some(lbl) && (f.is_loop || !is_continue)
-        })
+        g.ctx
+            .loop_stack
+            .iter()
+            .rev()
+            .find(|f| f.dafny_label.as_deref() == Some(lbl) && (f.is_loop || !is_continue))
     } else {
         let mut loops = g.ctx.loop_stack.iter().rev().filter(|f| f.is_loop);
         loops.nth(count.saturating_sub(1))
@@ -1865,17 +1861,14 @@ fn py_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("isinstance({scrut}, tuple)")];
-            let compiled: Vec<(usize, &TypedPattern)> =
-                match compiled_tuple_indices(g.ctx.cp, ty) {
-                    Some(ids) => ids
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(c_idx, orig_idx)| {
-                            elems.get(orig_idx).map(|sub| (c_idx, sub))
-                        })
-                        .collect(),
-                    None => elems.iter().enumerate().collect(),
-                };
+            let compiled: Vec<(usize, &TypedPattern)> = match compiled_tuple_indices(g.ctx.cp, ty) {
+                Some(ids) => ids
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(c_idx, orig_idx)| elems.get(orig_idx).map(|sub| (c_idx, sub)))
+                    .collect(),
+                None => elems.iter().enumerate().collect(),
+            };
             for (i, sub) in compiled {
                 conds.push(py_pattern_cond(
                     g,
@@ -2269,7 +2262,15 @@ fn py_chained_rel(
         };
         checks.push(format!(
             "({})",
-            py_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &operand, &rhs.ty, &Ty::Bool)?
+            py_binary_parts(
+                g.ctx.cp,
+                *op,
+                &prev_var,
+                prev_ty,
+                &operand,
+                &rhs.ty,
+                &Ty::Bool
+            )?
         ));
         prev_var = operand;
         prev_ty = &rhs.ty;
@@ -2537,10 +2538,7 @@ fn py_fn_call_expr(
     )
 }
 
-fn py_receiver_or_this(
-    g: &mut PyGen<'_>,
-    receiver: Option<&TypedExpr>,
-) -> Result<String, String> {
+fn py_receiver_or_this(g: &mut PyGen<'_>, receiver: Option<&TypedExpr>) -> Result<String, String> {
     Ok(match receiver {
         Some(r) => py_expr(g, r)?,
         None => g.this_name().to_owned(),
@@ -2731,7 +2729,10 @@ fn py_new_object(
             return Ok(alloc);
         }
         let mname = g.ctx.method_name(ctor);
-        let cargs = py_exprs(g, exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args))?;
+        let cargs = py_exprs(
+            g,
+            exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args),
+        )?;
         let obj = g.ctx.fresh_tmp("_o");
         Ok(format!(
             "(lambda {obj}: ({obj}.{mname}({}), {obj})[1])({alloc})",

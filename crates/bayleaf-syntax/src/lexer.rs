@@ -479,7 +479,10 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 } else {
-                    self.error(esc_start, "\\u escape requires exactly 4 hexadecimal digits");
+                    self.error(
+                        esc_start,
+                        "\\u escape requires exactly 4 hexadecimal digits",
+                    );
                 }
             }
             _ => {

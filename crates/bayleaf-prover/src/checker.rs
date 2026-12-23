@@ -240,8 +240,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::EquivElim { eq, lhs } => {
-            let (a, b) =
-                env.equality(*eq, "EquivElim")?;
+            let (a, b) = env.equality(*eq, "EquivElim")?;
             if env.fact(*lhs)? == a {
                 Ok(b.clone())
             } else {
@@ -249,8 +248,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::EquivElimRev { eq, rhs } => {
-            let (a, b) =
-                env.equality(*eq, "EquivElimRev")?;
+            let (a, b) = env.equality(*eq, "EquivElimRev")?;
             if env.fact(*rhs)? == b {
                 Ok(a.clone())
             } else {
@@ -258,8 +256,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             }
         }
         ProofStep::EquivElimNeg { eq, not_lhs } => {
-            let (a, b) =
-                env.equality(*eq, "EquivElimNeg")?;
+            let (a, b) = env.equality(*eq, "EquivElimNeg")?;
             if matches_negation(env.fact(*not_lhs)?, a) {
                 Ok(BoogieExpr::not(b.clone()))
             } else {
@@ -346,10 +343,8 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             Ok(BoogieExpr::bin(BBinOp::Eq, b.clone(), a.clone()))
         }
         ProofStep::Trans { left, right } => {
-            let (a, b1) =
-                env.equality(*left, "Trans")?;
-            let (b2, c) =
-                env.equality(*right, "Trans")?;
+            let (a, b1) = env.equality(*left, "Trans")?;
+            let (b2, c) = env.equality(*right, "Trans")?;
             if b1 == b2 {
                 Ok(BoogieExpr::bin(BBinOp::Eq, a.clone(), c.clone()))
             } else {
@@ -360,8 +355,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
             let mut ls = Vec::with_capacity(eqs.len());
             let mut rs = Vec::with_capacity(eqs.len());
             for &id in eqs {
-                let (l, r) =
-                    env.equality(id, "Congruence")?;
+                let (l, r) = env.equality(id, "Congruence")?;
                 ls.push(l.clone());
                 rs.push(r.clone());
             }
@@ -404,8 +398,7 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
         }
         ProofStep::SubstFact { fact, eq } => {
             let target = env.fact(*fact)?;
-            let (lhs, rhs) =
-                env.equality(*eq, "SubstFact")?;
+            let (lhs, rhs) = env.equality(*eq, "SubstFact")?;
             Ok(replace_subterm(target, lhs, rhs))
         }
         ProofStep::SelectStoreSame { arr, idx, val } => {

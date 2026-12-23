@@ -3846,8 +3846,7 @@ fn lower_rhs_with_alloc(
                 && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied().cloned()
             {
                 let heap = pb.ctx.cur_heap.clone();
-                let pre_h_e =
-                    BoogieExpr::var(pb.bind_local("ctor_h", BoogieSort::Heap, heap, out));
+                let pre_h_e = BoogieExpr::var(pb.bind_local("ctor_h", BoogieSort::Heap, heap, out));
                 for a in args {
                     pb.emit_wf(a, out);
                 }
@@ -4056,12 +4055,7 @@ fn lower_rhs_with_alloc(
                                 BoogieExpr::app("Box_Int", vec![BoogieExpr::var("$i")]),
                             ],
                         );
-                        out.push(assume_array_elements(
-                            &pb.ctx.cur_heap,
-                            &nw_e,
-                            arr_len,
-                            app,
-                        ));
+                        out.push(assume_array_elements(&pb.ctx.cur_heap, &nw_e, arr_len, app));
                     }
                 }
             }
@@ -4218,7 +4212,12 @@ fn emit_lowered_array_write(
         out,
     );
     let boxed = pb.ctx.box_expr(lv, elem);
-    out.push(assign_heap(&pb.ctx.cur_heap, lr, array_index_field(lowered_indices), boxed));
+    out.push(assign_heap(
+        &pb.ctx.cur_heap,
+        lr,
+        array_index_field(lowered_indices),
+        boxed,
+    ));
     out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
 }
 
@@ -4264,7 +4263,12 @@ fn emit_lowered_field_write(
 ) {
     emit_field_write_checks(pb, &lr, rec_span, stmt_span, fuel, out);
     let boxed = pb.ctx.box_expr(lv, ty);
-    out.push(assign_heap(&pb.ctx.cur_heap, lr, BoogieExpr::var(fname), boxed));
+    out.push(assign_heap(
+        &pb.ctx.cur_heap,
+        lr,
+        BoogieExpr::var(fname),
+        boxed,
+    ));
     out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
 }
 
@@ -8069,9 +8073,14 @@ fn lower_aggregate_assign_forall(
 
     let saved_heap = std::mem::replace(&mut pb.ctx.cur_heap, pre_h_e.clone());
     let mut instantiate = |prefix| {
-        instantiate_forall_write(pb, prefix, binders, range, &lhs[0], rhs_expr, &pre_h_e, fuel)
+        instantiate_forall_write(
+            pb, prefix, binders, range, &lhs[0], rhs_expr, &pre_h_e, fuel,
+        )
     };
-    let (Some(first), Some(second)) = (instantiate("fa"), instantiate("fa2")) else {
+    // A local target must stop after one instantiation: lowering consumes fresh-name counters.
+    let Some((first, second)) =
+        instantiate("fa").and_then(|first| Some((first, instantiate("fa2")?)))
+    else {
         pb.ctx.cur_heap = saved_heap;
         return;
     };

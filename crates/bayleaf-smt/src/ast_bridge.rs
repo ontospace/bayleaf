@@ -229,7 +229,10 @@ impl<'a> AstEnv<'a> {
         }
         let bool_sort = Sort::bool();
         for (bname, _) in &plan.bool_defs {
-            locals.insert(bname.as_str(), Dynamic::new_const(symbol(bname), &bool_sort));
+            locals.insert(
+                bname.as_str(),
+                Dynamic::new_const(symbol(bname), &bool_sort),
+            );
         }
         Ok(locals)
     }

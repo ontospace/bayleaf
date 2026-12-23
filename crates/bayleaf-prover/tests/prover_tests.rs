@@ -465,8 +465,8 @@ fn checker_rejects_every_forged_proof_variant() {
             &int_plan,
             vec![ProofStep::Goal, ProofStep::AndElimLeft(FactId(0))],
             RefutationEnd::FarkasLia {
-                        terms: vec![(FactId(1), 1)],
-                    }
+                terms: vec![(FactId(1), 1)],
+            }
         ),
         Err(ProofError::InvalidFarkasResidual)
     ));
@@ -474,13 +474,13 @@ fn checker_rejects_every_forged_proof_variant() {
         check_plan(
             &int_plan,
             vec![
-                        ProofStep::Goal,
-                        ProofStep::AndElimLeft(FactId(0)),
-                        ProofStep::AndElimRight(FactId(0)),
-                    ],
+                ProofStep::Goal,
+                ProofStep::AndElimLeft(FactId(0)),
+                ProofStep::AndElimRight(FactId(0)),
+            ],
             RefutationEnd::FarkasLia {
-                        terms: vec![(FactId(1), 1), (FactId(2), 1)],
-                    }
+                terms: vec![(FactId(1), 1), (FactId(2), 1)],
+            }
         ),
         Err(ProofError::InvalidFarkasResidual)
     ));
@@ -490,8 +490,8 @@ fn checker_rejects_every_forged_proof_variant() {
             &int_plan,
             vec![ProofStep::Goal, ProofStep::AndElimLeft(FactId(0))],
             RefutationEnd::FarkasLia {
-                        terms: vec![(FactId(1), i128::MAX)],
-                    }
+                terms: vec![(FactId(1), i128::MAX)],
+            }
         ),
         Err(ProofError::ArithmeticOverflow)
     ));

@@ -952,20 +952,15 @@ fn collect_fn_names(
                 continue;
             }
             let name = match f.enclosing_datatype {
-                Some(owner) => match hoisted_member_name(
-                    cp,
-                    type_names,
-                    cfg,
-                    owner,
-                    &f.name,
-                    f.is_static,
-                ) {
-                    Some(qual) => unique_name(top_used, &qual, f.id, cfg.reserved),
-                    None => {
-                        let used = member_used.entry(owner).or_default();
-                        unique_name(used, &f.name, f.id, cfg.reserved)
+                Some(owner) => {
+                    match hoisted_member_name(cp, type_names, cfg, owner, &f.name, f.is_static) {
+                        Some(qual) => unique_name(top_used, &qual, f.id, cfg.reserved),
+                        None => {
+                            let used = member_used.entry(owner).or_default();
+                            unique_name(used, &f.name, f.id, cfg.reserved)
+                        }
                     }
-                },
+                }
                 None => unique_name(top_used, &f.full_name, f.id, cfg.reserved),
             };
             fn_names.insert(f.id, name);
@@ -994,20 +989,15 @@ fn collect_method_names(
                 continue;
             }
             let name = match m.enclosing_datatype {
-                Some(owner) => match hoisted_member_name(
-                    cp,
-                    type_names,
-                    cfg,
-                    owner,
-                    &m.name,
-                    m.is_static,
-                ) {
-                    Some(qual) => unique_name(top_used, &qual, m.id, cfg.reserved),
-                    None => {
-                        let used = member_used.entry(owner).or_default();
-                        unique_name(used, &m.name, m.id, cfg.reserved)
+                Some(owner) => {
+                    match hoisted_member_name(cp, type_names, cfg, owner, &m.name, m.is_static) {
+                        Some(qual) => unique_name(top_used, &qual, m.id, cfg.reserved),
+                        None => {
+                            let used = member_used.entry(owner).or_default();
+                            unique_name(used, &m.name, m.id, cfg.reserved)
+                        }
                     }
-                },
+                }
                 None if m.full_name == "Main" => unique_raw_ident(top_used, cfg.main_name, m.id),
                 None => unique_name(top_used, &m.full_name, m.id, cfg.reserved),
             };

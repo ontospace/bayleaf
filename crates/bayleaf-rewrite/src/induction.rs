@@ -1292,7 +1292,13 @@ fn build_multi_param_induction_assumption(
         .iter()
         .map(|ens| instantiate(&ens.expr))
         .reduce(and_expr)?;
-    Some(assume_induction_hypothesis(binders, conj, goal, Vec::new(), sp))
+    Some(assume_induction_hypothesis(
+        binders,
+        conj,
+        goal,
+        Vec::new(),
+        sp,
+    ))
 }
 
 /// `assume forall binders :: antecedent ==> goal`.
@@ -1344,7 +1350,9 @@ fn should_use_multi_param_induction(
             || m.ensures
                 .iter()
                 .any(|e| expr_uses_prefix_or_codatatype(&e.expr, codatatypes))
-            || m.params.iter().any(|p| is_codatatype_ty(&p.ty, codatatypes))
+            || m.params
+                .iter()
+                .any(|p| is_codatatype_ty(&p.ty, codatatypes))
             || (m.params.len() <= 6
                 && ((force_all
                     && m.params.iter().any(|p| {
@@ -1479,7 +1487,12 @@ fn build_induction_assumption(
 
     let prime_id = LocalId(*next_id);
     *next_id = next_id.saturating_add(1);
-    let prime_var = ghost_var(prime_id, format!("$ind_{}", param.name), param.ty.clone(), sp);
+    let prime_var = ghost_var(
+        prime_id,
+        format!("$ind_{}", param.name),
+        param.ty.clone(),
+        sp,
+    );
     let orig_ref = local_ref(param, sp);
     let prime_ref = local_ref(&prime_var, sp);
 
@@ -1498,7 +1511,13 @@ fn build_induction_assumption(
         .reduce(and_expr)?;
     let triggers = collect_single_ind_triggers(prime_id, &prime_ref, &conj, &goal, rec_fns);
 
-    Some(assume_induction_hypothesis(vec![prime_var], conj, goal, triggers, sp))
+    Some(assume_induction_hypothesis(
+        vec![prime_var],
+        conj,
+        goal,
+        triggers,
+        sp,
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1748,8 +1767,7 @@ fn is_inductive_ty(ty: &Ty) -> bool {
 
 fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Option<TypedExpr> {
     let sp = larger.span;
-    let compare =
-        |op: BinOp, left: TypedExpr, right: TypedExpr| bin(op, left, right, Ty::Bool, sp);
+    let compare = |op: BinOp, left: TypedExpr, right: TypedExpr| bin(op, left, right, Ty::Bool, sp);
     match ty.unwrap_subset_base() {
         Ty::Nat | Ty::Int | Ty::Ordinal => {
             let non_neg = compare(BinOp::Le, int_lit("0", sp), smaller.clone());
