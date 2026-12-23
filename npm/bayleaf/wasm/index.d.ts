@@ -59,6 +59,82 @@ export declare function compileToVcsSession(
   memberPrefixes?: string[]
 ): WasmSessionCompileResult
 export declare function finalizeReport(filename: string, verdicts: WasmVerdictInput[]): WasmJsonReport
+export type WasmRangeSpan = { file: string; line: number; column: number; end_line: number; end_column: number }
+export type WasmRichDiagnostic = {
+  severity: "error" | "warning" | "info"
+  message: string
+  span: WasmRangeSpan | null
+  related: { span: WasmRangeSpan | null; message: string }[]
+}
+export type WasmSymbol = {
+  name: string
+  full_name: string
+  kind: "module" | "datatype" | "class" | "trait" | "newtype" | "const" | "function" | "predicate" | "method" | "lemma"
+  detail: string
+  span: WasmRangeSpan | null
+  verifiable: boolean
+}
+export type WasmVirtualFile = { path: string; content: string }
+export type WasmProjectOptions = {
+  allow_warnings?: boolean
+  unicode_char?: boolean
+  standard_libraries?: boolean
+  timeout_secs?: number
+  rlimit?: number
+  random_seed?: number
+  disable_nonlinear_arithmetic?: boolean
+  verify_included_files?: boolean
+  member_prefixes?: string[]
+}
+export type WasmRichSessionVc = {
+  index: number
+  name: string
+  member: string
+  kind: string
+  span: WasmRangeSpan | null
+  uses_shared: boolean
+  proved_by_fast_path: boolean
+  fast_path_steps: number
+  smt2: string
+  flag_names: string[]
+  assertions: {
+    id: number
+    span: WasmRangeSpan | null
+    message: string
+    related: WasmRangeSpan | null
+    related_message: string | null
+  }[]
+}
+export type WasmRichSessionCompileResult = {
+  ok: boolean
+  diagnostics: WasmRichDiagnostic[]
+  shared_preamble: string
+  vcs: WasmRichSessionVc[]
+  batches: WasmSessionBatch[]
+}
+export type WasmCounterexample = { raw: string; bindings: { name: string; value: string }[] }
+
+export declare function formatDafny(source: string): {
+  ok: boolean
+  formatted: string
+  diagnostics: WasmRichDiagnostic[]
+}
+export declare function analyzeProject(
+  files: WasmVirtualFile[],
+  entryFile?: string,
+  opts?: WasmProjectOptions
+): { ok: boolean; diagnostics: WasmRichDiagnostic[]; symbols: WasmSymbol[] }
+export declare function compileProjectToBoogie(
+  files: WasmVirtualFile[],
+  entryFile?: string,
+  opts?: WasmProjectOptions
+): { ok: boolean; diagnostics: WasmRichDiagnostic[]; boogie: string }
+export declare function compileProjectToVcsSession(
+  files: WasmVirtualFile[],
+  entryFile?: string,
+  opts?: WasmProjectOptions
+): WasmRichSessionCompileResult
+export declare function formatCounterexample(modelSmt2: string): WasmCounterexample
 export declare function verifyDafnyWasm(
   source: string,
   filename: string,

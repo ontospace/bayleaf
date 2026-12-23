@@ -4,6 +4,24 @@ A pure-Rust, drop-in replacement for Dafny `4.11.0` with `#![forbid(unsafe_code)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+## Playground
+
+Try Dafny `4.11.0` directly in your browser (100% client-side WebAssembly, no server required) at **[ontospace.github.io/bayleaf](https://ontospace.github.io/bayleaf/)**:
+
+- Live parse/resolve diagnostics, hover signatures, go-to-definition, outline, and formatter
+- Pure-Rust fast-path proofs (`bayleaf-prover`) + lazy-loaded Z3 WASM with counterexamples
+- Multi-file `include` tabs and bundled Dafny `4.11.0` standard library (`Std.*`)
+- Boogie `3.5.5` IR, SMT-LIB2 delta, and `--log-format json` inspection
+- Lazy-loaded 6-target translation (`rs`, `js`, `py`, `go`, `cs`, `java`) and sandboxed JS execution (`Main()` and `{:test}`)
+- Compressed URL-hash permalinks (`#v1=...`)
+
+Run locally:
+
+```bash
+just playground-wasm
+just playground-dev
+```
+
 ## Install
 
 ### npm / WebAssembly (recommended — works anywhere)

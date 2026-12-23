@@ -2,6 +2,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod exit;
 pub mod hash;
+pub mod json;
 pub mod log_format;
 pub mod span;
 
@@ -16,9 +17,10 @@ pub use diagnostic::{
 };
 pub use exit::ExitValue;
 pub use hash::{Sha256, bytes_to_hex, hash_bytes, hash_hex};
+pub use json::{JsonVal, parse_json};
 pub use log_format::{
     LogAssertionDetail, LogBinding, LogCounterexample, LogMemberOutcome, LogMemberResult, LogSpan,
-    format_json_log, json_string, parse_counterexample_bindings, write_csv_log, write_json_log,
-    write_text_log, write_trx_log,
+    format_counterexample_lines, format_counterexample_text, format_json_log, json_string,
+    parse_counterexample_bindings, write_csv_log, write_json_log, write_text_log, write_trx_log,
 };
 pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};

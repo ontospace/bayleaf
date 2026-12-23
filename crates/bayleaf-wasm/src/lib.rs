@@ -6,17 +6,23 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use bayleaf_boogie::translate_to_boogie;
+use bayleaf_boogie::{format_boogie_program, translate_to_boogie};
 use bayleaf_core::{
-    DafnyOptions, Diagnostic, LogAssertionDetail, LogCounterexample, LogMemberOutcome,
-    LogMemberResult, LogSpan, Severity, SourceMap, Span, format_json_log, json_string,
+    DafnyOptions, Diagnostic, FileId, JsonVal, LogAssertionDetail, LogCounterexample,
+    LogMemberOutcome, LogMemberResult, LogSpan, Severity, SourceMap, Span,
+    format_counterexample_text, format_json_log, json_string, parse_counterexample_bindings,
+    parse_json,
 };
-use bayleaf_resolve::resolve_units;
+use bayleaf_prover::{ProofCert, Refutation, RefutationEnd};
+use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_syntax::{LoadedUnit, lex, parse};
+use bayleaf_syntax::{
+    FunctionKind, LoadedUnit, MethodKind, format_dafny_source, lex, load_program_in_memory, parse,
+};
 use bayleaf_vc::{
     VcBatch, VerificationCondition, generate_vcs, prepare_vcs_batched, prepare_vcs_batched_filtered,
 };
+use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
 /// Return the Bayleaf crate version.
@@ -356,6 +362,617 @@ pub fn compile_to_vcs_session_filtered(
     )
 }
 
+fn parse_wasm_opts(opts_json: &str) -> (DafnyOptions, Vec<String>) {
+    let mut opts = default_opts(10);
+    let mut member_prefixes = Vec::new();
+    let trimmed = opts_json.trim();
+    if trimmed.is_empty() {
+        return (opts, member_prefixes);
+    }
+    let Ok(val) = parse_json(trimmed) else {
+        return (opts, member_prefixes);
+    };
+    if let Some(b) = val.get("allow_warnings").and_then(JsonVal::as_bool) {
+        opts.allow_warnings = b;
+    }
+    if let Some(b) = val.get("unicode_char").and_then(JsonVal::as_bool) {
+        opts.unicode_char = b;
+        opts.unicode_char_explicit_false = !b;
+    }
+    if let Some(b) = val.get("standard_libraries").and_then(JsonVal::as_bool) {
+        opts.standard_libraries = b;
+    }
+    if let Some(t) = val.get("timeout_secs").and_then(JsonVal::as_u32) {
+        opts.verification_time_limit = if t > 0 { Some(u64::from(t)) } else { None };
+    }
+    if let Some(rl) = val.get("rlimit").and_then(JsonVal::as_u64) {
+        opts.resource_limit = (rl > 0).then_some(rl);
+    }
+    if let Some(seed) = val.get("random_seed").and_then(JsonVal::as_u64) {
+        opts.random_seed = Some(seed);
+    }
+    if let Some(b) = val
+        .get("disable_nonlinear_arithmetic")
+        .and_then(JsonVal::as_bool)
+    {
+        opts.disable_nonlinear_arithmetic = b;
+    }
+    if let Some(b) = val.get("verify_included_files").and_then(JsonVal::as_bool) {
+        opts.verify_included_files = b;
+    }
+    if let Some(prefixes) = val.get("member_prefixes").and_then(JsonVal::as_array) {
+        for item in prefixes {
+            if let Some(s) = item.as_str() {
+                let clean = s.trim();
+                if !clean.is_empty() {
+                    member_prefixes.push(clean.to_owned());
+                }
+            }
+        }
+    }
+    (opts, member_prefixes)
+}
+
+fn parse_virtual_files(files_json: &str) -> Result<Vec<(String, String)>, String> {
+    let val = parse_json(files_json).map_err(|e| format!("invalid files_json: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "files_json must be a JSON array".to_owned())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let path = entry
+            .get("path")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "each file entry must have string 'path'".to_owned())?;
+        let content = entry
+            .get("content")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "each file entry must have string 'content'".to_owned())?;
+        out.push((path.to_owned(), content.to_owned()));
+    }
+    Ok(out)
+}
+
+fn span_to_range_json(sources: &SourceMap, span: Span) -> String {
+    sources.get(span.file).map_or_else(
+        || "null".to_owned(),
+        |f| {
+            let start = f.line_col(span.start);
+            let end = f.line_col(span.end.max(span.start));
+            format!(
+                "{{\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{}}}",
+                json_string(&f.display_path(false)),
+                start.line,
+                start.col_one_based,
+                end.line,
+                end.col_one_based
+            )
+        },
+    )
+}
+
+fn diagnostics_to_rich_json(sources: &SourceMap, diags: &[Diagnostic]) -> String {
+    let mut out = String::from("[");
+    for (i, d) in diags.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let sp = span_to_range_json(sources, d.span);
+        let sev = match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        };
+        let _ = write!(
+            out,
+            "{{\"severity\":\"{sev}\",\"message\":{},\"span\":{sp},\"related\":[",
+            json_string(&d.message)
+        );
+        for (ri, rel) in d.related.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            let rsp = span_to_range_json(sources, rel.span);
+            let _ = write!(
+                out,
+                "{{\"span\":{rsp},\"message\":{}}}",
+                json_string(&rel.message)
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    out
+}
+
+fn qualify_sym(module_path: &[String], name: &str) -> String {
+    if module_path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{}.{name}", module_path.join("."))
+    }
+}
+
+struct SymbolJson<'a> {
+    name: &'a str,
+    full_name: &'a str,
+    kind: &'a str,
+    detail: &'a str,
+    span: Span,
+    verifiable: bool,
+}
+
+fn push_symbol_json(
+    out: &mut String,
+    count: &mut usize,
+    sources: &SourceMap,
+    sym: &SymbolJson<'_>,
+) {
+    if *count > 0 {
+        out.push(',');
+    }
+    *count += 1;
+    let sp = span_to_range_json(sources, sym.span);
+    let _ = write!(
+        out,
+        "{{\"name\":{},\"full_name\":{},\"kind\":{},\"detail\":{},\"span\":{sp},\"verifiable\":{}}}",
+        json_string(sym.name),
+        json_string(sym.full_name),
+        json_string(sym.kind),
+        json_string(sym.detail),
+        sym.verifiable
+    );
+}
+
+fn push_type_symbols(
+    out: &mut String,
+    count: &mut usize,
+    sources: &SourceMap,
+    resolved: &ResolvedProgram,
+    user_files: &HashSet<FileId>,
+) {
+    for dt in &resolved.datatypes {
+        if !user_files.contains(&dt.span.file) {
+            continue;
+        }
+        let full = qualify_sym(&dt.module_path, &dt.name);
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &dt.name,
+                full_name: &full,
+                kind: "datatype",
+                detail: &format!("datatype {full}"),
+                span: dt.span,
+                verifiable: false,
+            },
+        );
+    }
+    for cls in &resolved.classes {
+        if !user_files.contains(&cls.span.file) {
+            continue;
+        }
+        let full = qualify_sym(&cls.module_path, &cls.name);
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &cls.name,
+                full_name: &full,
+                kind: "class",
+                detail: &format!("class {full}"),
+                span: cls.span,
+                verifiable: false,
+            },
+        );
+    }
+    for tr in &resolved.traits {
+        if !user_files.contains(&tr.span.file) {
+            continue;
+        }
+        let full = qualify_sym(&tr.module_path, &tr.name);
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &tr.name,
+                full_name: &full,
+                kind: "trait",
+                detail: &format!("trait {full}"),
+                span: tr.span,
+                verifiable: false,
+            },
+        );
+    }
+    for nt in &resolved.newtypes {
+        if !user_files.contains(&nt.file_id) {
+            continue;
+        }
+        let full = qualify_sym(&nt.module_path, &nt.name);
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &nt.name,
+                full_name: &full,
+                kind: "newtype",
+                detail: &format!("newtype {full} = {}", nt.base),
+                span: nt.span,
+                verifiable: false,
+            },
+        );
+    }
+}
+
+fn push_callable_symbols(
+    out: &mut String,
+    count: &mut usize,
+    sources: &SourceMap,
+    resolved: &ResolvedProgram,
+    user_files: &HashSet<FileId>,
+) {
+    for c in &resolved.consts {
+        if !user_files.contains(&c.file_id) {
+            continue;
+        }
+        let full = qualify_sym(&c.module_path, &c.name);
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &c.name,
+                full_name: &full,
+                kind: "const",
+                detail: &format!("const {full}: {}", c.ty),
+                span: c.span,
+                verifiable: c.init.is_some(),
+            },
+        );
+    }
+    for f in &resolved.functions {
+        if !user_files.contains(&f.file_id) {
+            continue;
+        }
+        let kind = match f.kind {
+            FunctionKind::Predicate
+            | FunctionKind::PredicateMethod
+            | FunctionKind::LeastPredicate
+            | FunctionKind::GreatestPredicate
+            | FunctionKind::TwostatePredicate => "predicate",
+            _ => "function",
+        };
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty))
+            .collect();
+        let detail = format!(
+            "{kind} {}({}): {}",
+            f.full_name,
+            params.join(", "),
+            f.return_ty
+        );
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &f.name,
+                full_name: &f.full_name,
+                kind,
+                detail: &detail,
+                span: f.span,
+                verifiable: !f.verify_disabled,
+            },
+        );
+    }
+    for m in &resolved.methods {
+        if !user_files.contains(&m.file_id) {
+            continue;
+        }
+        let kind = match m.kind {
+            MethodKind::Lemma
+            | MethodKind::LeastLemma
+            | MethodKind::GreatestLemma
+            | MethodKind::TwostateLemma => "lemma",
+            MethodKind::Constructor | MethodKind::Method => "method",
+        };
+        let params: Vec<String> = m
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty))
+            .collect();
+        let detail = format!("{kind} {}({})", m.full_name, params.join(", "));
+        push_symbol_json(
+            out,
+            count,
+            sources,
+            &SymbolJson {
+                name: &m.name,
+                full_name: &m.full_name,
+                kind,
+                detail: &detail,
+                span: m.span,
+                verifiable: !m.verify_disabled,
+            },
+        );
+    }
+}
+
+fn symbols_to_json(
+    sources: &SourceMap,
+    resolved: &ResolvedProgram,
+    user_files: &HashSet<FileId>,
+) -> String {
+    let mut out = String::from("[");
+    let mut count = 0_usize;
+    push_type_symbols(&mut out, &mut count, sources, resolved, user_files);
+    push_callable_symbols(&mut out, &mut count, sources, resolved, user_files);
+    out.push(']');
+    out
+}
+
+fn count_refutation_steps(r: &Refutation) -> usize {
+    let base = r.steps.len();
+    let tail = match &r.end {
+        RefutationEnd::OrSplit { left, right, .. } => {
+            count_refutation_steps(left) + count_refutation_steps(right)
+        }
+        RefutationEnd::ImpliesSplit { not_lhs, rhs, .. } => {
+            count_refutation_steps(not_lhs) + count_refutation_steps(rhs)
+        }
+        RefutationEnd::BoolSplit { pos, neg, .. } => {
+            count_refutation_steps(pos) + count_refutation_steps(neg)
+        }
+        _ => 1,
+    };
+    base + tail
+}
+
+fn count_cert_steps(cert: &ProofCert) -> usize {
+    count_refutation_steps(&cert.root)
+}
+
+fn load_and_resolve_project(
+    files_json: &str,
+    entry_file: &str,
+    opts: &DafnyOptions,
+) -> Result<(SourceMap, ResolvedProgram, HashSet<FileId>), String> {
+    let files = parse_virtual_files(files_json).map_err(|msg| {
+        format!(
+            "{{\"ok\":false,\"diagnostics\":[{{\"severity\":\"error\",\"message\":{},\"span\":null,\"related\":[]}}]}}",
+            json_string(&msg)
+        )
+    })?;
+    let mut sources = SourceMap::new();
+    let loaded = load_program_in_memory(&mut sources, &files, entry_file, opts);
+    if !loaded.diagnostics.is_empty() {
+        return Err(format!(
+            "{{\"ok\":false,\"diagnostics\":{}}}",
+            diagnostics_to_rich_json(&sources, &loaded.diagnostics)
+        ));
+    }
+    let user_files: HashSet<FileId> = loaded
+        .units
+        .iter()
+        .filter(|u| !u.is_library)
+        .map(|u| u.file_id)
+        .collect();
+    match resolve_units(&loaded.units, opts) {
+        Ok(resolved) => Ok((sources, resolved, user_files)),
+        Err(res_diags) => Err(format!(
+            "{{\"ok\":false,\"diagnostics\":{}}}",
+            diagnostics_to_rich_json(&sources, &res_diags)
+        )),
+    }
+}
+
+fn vcs_to_rich_session_json(
+    sources: &SourceMap,
+    vcs: &[VerificationCondition],
+    proved_info: &[(bool, usize)],
+) -> String {
+    let mut out = String::from("[");
+    for (i, vc) in vcs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let sp = span_to_range_json(sources, vc.span);
+        let smt2_body = if vc.uses_shared {
+            vc.smt2_delta.as_str()
+        } else {
+            vc.smt2.as_str()
+        };
+        let (proved, steps) = proved_info.get(i).copied().unwrap_or((false, 0));
+        let _ = write!(
+            out,
+            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"uses_shared\":{},\"proved_by_fast_path\":{proved},\"fast_path_steps\":{steps},\"smt2\":{},\"flag_names\":[",
+            json_string(&vc.name),
+            json_string(&vc.member_name),
+            json_string(vc.kind),
+            vc.uses_shared,
+            json_string(smt2_body)
+        );
+        for (fi, f) in vc.flag_names.iter().enumerate() {
+            if fi > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_string(f));
+        }
+        out.push_str("],\"assertions\":[");
+        for (ai, a) in vc.assertions.iter().enumerate() {
+            if ai > 0 {
+                out.push(',');
+            }
+            let asp = span_to_range_json(sources, a.span);
+            let rsp = a
+                .related
+                .map_or_else(|| "null".to_owned(), |r| span_to_range_json(sources, r));
+            let rmsg = a
+                .related_message
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_string);
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"span\":{asp},\"message\":{},\"related\":{rsp},\"related_message\":{rmsg}}}",
+                a.id,
+                json_string(&a.message)
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    out
+}
+
+/// Format an in-memory Dafny source string after verifying it parses cleanly.
+///
+/// Returns JSON: `{"ok":bool,"formatted":string,"diagnostics":[...]}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn format_dafny(source: &str) -> String {
+    let opts = default_opts(0);
+    let mut sources = SourceMap::new();
+    let file_id = sources.add_file("model.dfy", true, source.to_owned());
+    let (tokens, mut diags) = lex(file_id, source, opts.unicode_char);
+    let (_, parse_diags) = parse(&tokens, &opts);
+    diags.extend(parse_diags);
+    if !diags.is_empty() {
+        return format!(
+            "{{\"ok\":false,\"formatted\":{},\"diagnostics\":{}}}",
+            json_string(source),
+            diagnostics_to_rich_json(&sources, &diags)
+        );
+    }
+    let formatted = format_dafny_source(source);
+    format!(
+        "{{\"ok\":true,\"formatted\":{},\"diagnostics\":[]}}",
+        json_string(&formatted)
+    )
+}
+
+/// Parse and resolve a multi-file in-memory Dafny project and return rich diagnostics and symbols.
+///
+/// Returns JSON: `{"ok":bool,"diagnostics":[...],"symbols":[...]}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn analyze_project(files_json: &str, entry_file: &str, opts_json: &str) -> String {
+    let (opts, _) = parse_wasm_opts(opts_json);
+    match load_and_resolve_project(files_json, entry_file, &opts) {
+        Ok((sources, resolved, user_files)) => {
+            let ok = resolved.warnings.is_empty() || opts.allow_warnings;
+            format!(
+                "{{\"ok\":{ok},\"diagnostics\":{},\"symbols\":{}}}",
+                diagnostics_to_rich_json(&sources, &resolved.warnings),
+                symbols_to_json(&sources, &resolved, &user_files)
+            )
+        }
+        Err(err_json) => err_json.replacen("{\"ok\":false,", "{\"ok\":false,\"symbols\":[],", 1),
+    }
+}
+
+/// Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.5 IR.
+///
+/// Returns JSON: `{"ok":bool,"diagnostics":[...],"boogie":string}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_project_to_boogie(files_json: &str, entry_file: &str, opts_json: &str) -> String {
+    let (opts, _) = parse_wasm_opts(opts_json);
+    match load_and_resolve_project(files_json, entry_file, &opts) {
+        Ok((sources, resolved, _)) => {
+            let rewritten = rewrite_program(&resolved, &opts);
+            let boogie = translate_to_boogie(&rewritten, &opts);
+            let text = format_boogie_program(&boogie);
+            let ok = resolved.warnings.is_empty() || opts.allow_warnings;
+            format!(
+                "{{\"ok\":{ok},\"diagnostics\":{},\"boogie\":{}}}",
+                diagnostics_to_rich_json(&sources, &resolved.warnings),
+                json_string(&text)
+            )
+        }
+        Err(err_json) => err_json.replacen("{\"ok\":false,", "{\"ok\":false,\"boogie\":\"\",", 1),
+    }
+}
+
+/// Compile a multi-file in-memory Dafny project into a shared SMT-LIB2 preamble,
+/// per-VC/per-batch deltas, range spans, and pure-Rust fast-path proof summaries.
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_project_to_vcs_session(
+    files_json: &str,
+    entry_file: &str,
+    opts_json: &str,
+) -> String {
+    let (opts, prefixes_owned) = parse_wasm_opts(opts_json);
+    let (sources, resolved, _) = match load_and_resolve_project(files_json, entry_file, &opts) {
+        Ok(triple) => triple,
+        Err(err_json) => {
+            return err_json.replacen(
+                "{\"ok\":false,",
+                "{\"ok\":false,\"shared_preamble\":\"\",\"vcs\":[],\"batches\":[],",
+                1,
+            );
+        }
+    };
+    let prefixes: Vec<&str> = prefixes_owned.iter().map(String::as_str).collect();
+    let rewritten = rewrite_program(&resolved, &opts);
+    let boogie = translate_to_boogie(&rewritten, &opts);
+    let mut prepared = prepare_vcs_batched_filtered(&boogie, &opts, &sources, &prefixes);
+    let proved_info: Vec<(bool, usize)> = (0..prepared.vcs.len())
+        .map(|i| {
+            prepared
+                .plan_and_pruned(i)
+                .and_then(|(plan, pruned)| {
+                    bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
+                })
+                .map_or((false, 0), |cert| (true, count_cert_steps(&cert)))
+        })
+        .collect();
+    for i in 0..prepared.vcs.len() {
+        prepared.materialize_vc_delta(i, &opts);
+    }
+    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
+    format!(
+        "{{\"ok\":{ok},\"diagnostics\":{},\"shared_preamble\":{},\"vcs\":{},\"batches\":{}}}",
+        diagnostics_to_rich_json(&sources, &resolved.warnings),
+        json_string(&prepared.shared_preamble),
+        vcs_to_rich_session_json(&sources, &prepared.vcs, &proved_info),
+        batches_to_json_mode(&prepared.batches, true)
+    )
+}
+
+/// Format a raw Z3 `(get-model)` response into readable counterexample text and bindings.
+///
+/// Returns JSON: `{"raw":string,"bindings":[{"name":string,"value":string}]}`.
+#[wasm_bindgen]
+#[must_use]
+pub fn format_counterexample(model_smt2: &str) -> String {
+    let Some(raw) = format_counterexample_text(model_smt2) else {
+        return "{\"raw\":\"\",\"bindings\":[]}".to_owned();
+    };
+    let bindings = parse_counterexample_bindings(&raw);
+    let mut out = format!("{{\"raw\":{},\"bindings\":[", json_string(&raw));
+    for (i, b) in bindings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"name\":{},\"value\":{}}}",
+            json_string(&b.name),
+            json_string(&b.value)
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
 /// Build a `format_json_log` report from pre-compiled VC metadata and solver verdicts.
 ///
 /// Each line in `verdicts_tsv` has up to 9 tab-separated fields:
@@ -619,5 +1236,57 @@ method Bad(x: int) returns (y: int)
             si.contains("\"proved_by_fast_path\":false"),
             "invalid method must not be proved by fast path: si={si}"
         );
+    }
+
+    #[test]
+    fn formats_analyzes_and_compiles_multi_file_projects() {
+        let formatted = format_dafny("method M(x:int) returns(y:int)\n{\ny:=x+1;\n}\n");
+        assert!(formatted.contains("\"ok\":true"), "formatted={formatted}");
+        assert!(formatted.contains("  y:=x+1;"), "formatted={formatted}");
+
+        let bad_fmt = format_dafny("method Broken( {");
+        assert!(bad_fmt.contains("\"ok\":false"), "bad_fmt={bad_fmt}");
+
+        let files_json = r#"[
+            {"path":"main.dfy","content":"include \"math.dfy\"\nmethod Check(x: int) returns (y: int)\n  requires x >= 0\n  ensures y >= 1\n{\n  y := Inc(x);\n}\n"},
+            {"path":"math.dfy","content":"function Inc(x: int): int { x + 1 }\n"}
+        ]"#;
+        let opts_json = r#"{"allow_warnings":false,"timeout_secs":10}"#;
+
+        let analysis = analyze_project(files_json, "main.dfy", opts_json);
+        assert!(analysis.contains("\"ok\":true"), "analysis={analysis}");
+        assert!(
+            analysis.contains("\"name\":\"Check\""),
+            "analysis={analysis}"
+        );
+        assert!(analysis.contains("\"name\":\"Inc\""), "analysis={analysis}");
+        assert!(analysis.contains("\"end_line\":"), "analysis={analysis}");
+
+        let boogie = compile_project_to_boogie(files_json, "main.dfy", opts_json);
+        assert!(boogie.contains("\"ok\":true"), "boogie={boogie}");
+        assert!(
+            boogie.contains("Impl$$_module.__default.Check"),
+            "boogie={boogie}"
+        );
+
+        let sess = compile_project_to_vcs_session(files_json, "main.dfy", opts_json);
+        assert!(sess.contains("\"ok\":true"), "sess={sess}");
+        assert!(sess.contains("\"fast_path_steps\":"), "sess={sess}");
+        assert!(sess.contains("\"shared_preamble\":"), "sess={sess}");
+
+        let std_files = r#"[{"path":"main.dfy","content":"import opened Std.Wrappers\nmethod M() returns (o: Option<int>) { o := Some(1); }\n"}]"#;
+        let std_opts = r#"{"standard_libraries":true}"#;
+        let std_analysis = analyze_project(std_files, "main.dfy", std_opts);
+        assert!(std_analysis.contains("\"ok\":true"), "std={std_analysis}");
+        assert!(
+            !std_analysis.contains("\"name\":\"Some\""),
+            "stdlib symbols should be excluded: {std_analysis}"
+        );
+
+        let ce = format_counterexample(
+            "(model (define-fun x () Int (- 3)) (define-fun bayleaf_fail_0 () Bool true))",
+        );
+        assert!(ce.contains("\"name\":\"x\",\"value\":\"(- 3)\""), "ce={ce}");
+        assert!(!ce.contains("bayleaf_fail_0"), "ce={ce}");
     }
 }

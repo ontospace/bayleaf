@@ -34,3 +34,12 @@ coverage/*.json
 # Generated npm build artifacts
 npm/bayleaf/wasm/pkg/
 npm/*/bin/
+
+# Playground dependencies and generated build artifacts
+playground/node_modules/
+playground/dist/
+playground/public/wasm/
+playground/public/z3/
+playground/public/coi-serviceworker.min.js
+playground/test-results/
+playground/playwright-report/

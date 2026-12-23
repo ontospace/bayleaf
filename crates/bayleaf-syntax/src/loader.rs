@@ -338,3 +338,149 @@ fn is_toml_path(path: &Path) -> bool {
 fn normalize_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
+
+fn normalize_virtual_path(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn join_virtual_path(base_file: &str, relative: &str) -> String {
+    if relative.starts_with('/') || relative.starts_with('\\') {
+        return normalize_virtual_path(relative);
+    }
+    let normalized_base = normalize_virtual_path(base_file);
+    match normalized_base.rsplit_once('/') {
+        Some((parent, _)) => normalize_virtual_path(&format!("{parent}/{relative}")),
+        None => normalize_virtual_path(relative),
+    }
+}
+
+/// Load a multi-file Dafny project strictly from memory (no filesystem or env access).
+///
+/// Resolves `include` directives transitively against `files`, and loads the bundled
+/// Dafny 4.11.0 standard library when `opts.standard_libraries` is enabled.
+#[must_use]
+pub fn load_program_in_memory(
+    sources: &mut SourceMap,
+    files: &[(String, String)],
+    entry_path: &str,
+    opts: &DafnyOptions,
+) -> LoadResult {
+    let mut file_map: BTreeMap<String, String> = BTreeMap::new();
+    for (path, content) in files {
+        file_map.insert(normalize_virtual_path(path), content.clone());
+    }
+
+    let mut loader = Loader::new(sources, opts);
+    let mut virtual_queue: Vec<(String, bool, Option<Span>)> =
+        vec![(normalize_virtual_path(entry_path), true, None)];
+    let mut visited_virtual: HashSet<String> = HashSet::new();
+
+    if loader.opts.standard_libraries {
+        loader.load_bundled_stdlib();
+    }
+
+    let mut q_idx = 0_usize;
+    while let Some((vpath, is_root, include_span)) = virtual_queue.get(q_idx).cloned() {
+        q_idx += 1;
+        if !visited_virtual.insert(vpath.clone()) {
+            continue;
+        }
+        let Some(text) = file_map.get(&vpath).cloned() else {
+            let span = include_span.unwrap_or_else(Span::dummy);
+            let msg = if is_root {
+                format!("File '{vpath}' not found")
+            } else {
+                format!("Included file '{vpath}' not found")
+            };
+            loader.diagnostics.push(Diagnostic::error(span, msg));
+            if is_root {
+                loader.exit_override = Some(ExitValue::PreprocessingError);
+            }
+            continue;
+        };
+        let id = loader.sources.add_file(&vpath, false, text.clone());
+        let (tokens, lex_diags) = lex(id, &text, loader.opts.unicode_char);
+        loader.diagnostics.extend(lex_diags);
+        let (program, parse_diags) = parse(&tokens, &loader.opts);
+        loader.diagnostics.extend(parse_diags);
+        for inc in &program.includes {
+            let next = join_virtual_path(&vpath, &inc.path);
+            virtual_queue.push((next, false, Some(inc.span)));
+        }
+        loader.units.push(LoadedUnit {
+            file_id: id,
+            path: PathBuf::from(&vpath),
+            is_root,
+            is_library: false,
+            program,
+        });
+    }
+
+    LoadResult {
+        units: loader.units,
+        diagnostics: loader.diagnostics,
+        exit_override: loader.exit_override,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_in_memory_includes_and_handles_cycles() {
+        let mut sm = SourceMap::new();
+        let files = vec![
+            (
+                "./main.dfy".to_owned(),
+                "include \"sub/math.dfy\"\nmethod Main() { var x := Double(2); }".to_owned(),
+            ),
+            (
+                "sub/math.dfy".to_owned(),
+                "include \"../main.dfy\"\nfunction Double(x: int): int { x + x }".to_owned(),
+            ),
+        ];
+        let res = load_program_in_memory(&mut sm, &files, "main.dfy", &DafnyOptions::default());
+        assert!(res.diagnostics.is_empty(), "diags={:?}", res.diagnostics);
+        assert_eq!(res.units.len(), 2);
+        assert!(res.units[0].is_root);
+        assert!(!res.units[1].is_root);
+    }
+
+    #[test]
+    fn reports_missing_in_memory_include() {
+        let mut sm = SourceMap::new();
+        let files = vec![(
+            "main.dfy".to_owned(),
+            "include \"missing.dfy\"\n".to_owned(),
+        )];
+        let res = load_program_in_memory(&mut sm, &files, "main.dfy", &DafnyOptions::default());
+        assert_eq!(res.diagnostics.len(), 1);
+        assert!(res.diagnostics[0].message.contains("missing.dfy"));
+    }
+
+    #[test]
+    fn loads_bundled_stdlib_in_memory() {
+        let mut sm = SourceMap::new();
+        let files = vec![("main.dfy".to_owned(), "method M() {}\n".to_owned())];
+        let opts = DafnyOptions {
+            standard_libraries: true,
+            ..DafnyOptions::default()
+        };
+        let res = load_program_in_memory(&mut sm, &files, "main.dfy", &opts);
+        assert!(res.diagnostics.is_empty(), "diags={:?}", res.diagnostics);
+        assert!(res.units.iter().any(|u| u.is_library));
+        assert!(res.units.iter().any(|u| u.is_root));
+    }
+}

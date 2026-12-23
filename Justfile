@@ -84,4 +84,16 @@ graph:
 graph-check:
     python3 scripts/package_graph.py --check
 
+playground-wasm:
+    ./scripts/build_playground_wasm.sh
+
+playground-dev:
+    cd playground && npm run dev
+
+playground-build:
+    cd playground && npm run build
+
+playground-test:
+    cd playground && npm run test:e2e
+
 ci: fmt-check lint test deny graph-check

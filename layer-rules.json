@@ -1,6 +1,6 @@
 {
   "layers": [
-    {"name": "entrypoints",   "packages": ["crates/bayleaf-cli", "crates/bayleaf-wasm", "npm/bayleaf", "tools/compat-harness", "fuzz"]},
+    {"name": "entrypoints",   "packages": ["crates/bayleaf-cli", "crates/bayleaf-codegen-wasm", "crates/bayleaf-wasm", "npm/bayleaf", "tools/compat-harness", "fuzz"]},
     {"name": "orchestration", "packages": ["crates/bayleaf-driver", "crates/bayleaf-lsp"]},
     {"name": "backends",      "packages": ["crates/bayleaf-smt", "crates/bayleaf-prover", "crates/bayleaf-codegen"]},
     {"name": "vc",            "packages": ["crates/bayleaf-vc"]},
@@ -11,6 +11,7 @@
     {"name": "core",          "packages": ["crates/bayleaf-core"]}
   ],
   "forbiddenTransitive": {
+    "crates/bayleaf-codegen-wasm": ["crates/bayleaf-smt", "crates/bayleaf-driver", "crates/bayleaf-lsp"],
     "crates/bayleaf-wasm": ["crates/bayleaf-smt", "crates/bayleaf-driver", "crates/bayleaf-lsp", "crates/bayleaf-codegen"],
     "fuzz": ["crates/bayleaf-driver", "crates/bayleaf-smt"]
   }

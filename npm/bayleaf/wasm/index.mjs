@@ -40,6 +40,34 @@ export function compileToVcsSession(source, filename = "model.dfy", timeoutSecs 
   return JSON.parse(raw)
 }
 
+/** Format an in-memory Dafny file after verifying it parses cleanly. */
+export function formatDafny(source) {
+  return JSON.parse(wasm.format_dafny(source))
+}
+
+/** Parse and resolve a multi-file in-memory Dafny project and return rich diagnostics and symbols. */
+export function analyzeProject(files, entryFile = "main.dfy", opts = {}) {
+  return JSON.parse(wasm.analyze_project(JSON.stringify(files), entryFile, JSON.stringify(opts)))
+}
+
+/** Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.5 IR. */
+export function compileProjectToBoogie(files, entryFile = "main.dfy", opts = {}) {
+  return JSON.parse(wasm.compile_project_to_boogie(JSON.stringify(files), entryFile, JSON.stringify(opts)))
+}
+
+/**
+ * Compile a multi-file in-memory Dafny project into a shared SMT-LIB2 preamble,
+ * per-VC/per-batch deltas, range spans, and pure-Rust fast-path proof summaries.
+ */
+export function compileProjectToVcsSession(files, entryFile = "main.dfy", opts = {}) {
+  return JSON.parse(wasm.compile_project_to_vcs_session(JSON.stringify(files), entryFile, JSON.stringify(opts)))
+}
+
+/** Format a raw Z3 `(get-model)` string into readable counterexample text and bindings. */
+export function formatCounterexample(modelSmt2) {
+  return JSON.parse(wasm.format_counterexample(modelSmt2))
+}
+
 /** Convert solver verdicts into the canonical `--log-format json` report. */
 export function finalizeReport(filename, verdicts) {
   const tsv = verdicts
