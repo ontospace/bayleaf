@@ -15,6 +15,7 @@ pub mod py_gen;
 mod py_runtime;
 pub mod rust_gen;
 mod rust_poly;
+mod visit;
 
 use std::path::PathBuf;
 
@@ -97,6 +98,10 @@ pub fn compile_program(
         let mut class_name = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
         if let Some(first) = class_name.get_mut(..1) {
             first.make_ascii_uppercase();
+        }
+        // All emitted types and the runtime are nested in this class, so its name must be unused.
+        while java_gen::is_name_used(&compiled, &class_name) {
+            class_name.push('_');
         }
         class_name
     } else {

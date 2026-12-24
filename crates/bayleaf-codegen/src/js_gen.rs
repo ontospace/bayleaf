@@ -16,15 +16,15 @@ use crate::common::{
     exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
 };
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
-    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
-    empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
-    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
-    order_emitted_top_consts, owner_type_params, quantifier_domain_parts, sanitize_ident,
-    split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
-    unwrap_single_assign,
+    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, binders_type_constraints,
+    choose_grounding_ctor, collect_class_traits, collect_conjuncts, collect_free_locals,
+    collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
+    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
+    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
+    extract_binder_domain, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
+    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
+    owner_type_params, quantifier_domain_parts, sanitize_ident, split_binder_guards,
+    stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 
 const JS_CFG: NamingConfig = NamingConfig {
@@ -540,6 +540,15 @@ fn emit_js_entry(g: &mut JsGen<'_>, opts: &CodegenOptions) {
     }
 }
 
+fn identity_type_args(tps: &[TypeParamHir]) -> Vec<Ty> {
+    tps.iter()
+        .map(|tp| Ty::TypeParam {
+            id: tp.id,
+            name: tp.name.clone(),
+        })
+        .collect()
+}
+
 fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     let dt_name = g.ctx.ty_name(dt.id);
     let unwrapped = is_erasable_wrapper_dt(g.ctx.cp, dt);
@@ -586,16 +595,40 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
         ));
     }
     emit_datatype_consts(g, dt)?;
-    for fid in &dt.functions {
+    let traits = collect_transitive_traits(g.ctx.cp, dt.id, &[]);
+    let rt_types: Vec<String> = std::iter::once(dt.id)
+        .chain(traits.iter().map(|(tr, _)| tr.id))
+        .map(|id| format!("\"{}\"", escape_string_lit(&g.ctx.ty_name(id), false)))
+        .collect();
+    g.ctx.line(&format!(
+        "static _rtTypes = new Set([{}]);",
+        rt_types.join(", ")
+    ));
+    g.ctx.line(&format!(
+        "get _dafnyTypes() {{ return {dt_name}._rtTypes; }}"
+    ));
+    let mut seen_fns = HashSet::new();
+    let inherited_fns = traits.iter().flat_map(|(tr, _)| &tr.functions);
+    for (is_own, fid) in
+        (dt.functions.iter().map(|id| (true, id))).chain(inherited_fns.map(|id| (false, id)))
+    {
         if let Some(f) = g.ctx.cp.functions.get(fid).copied()
+            && (is_own || !f.is_static)
             && g.ctx.is_fn_emitted(f)
+            && seen_fns.insert(g.ctx.fn_name(*fid))
         {
             emit_function(g, f, true)?;
         }
     }
-    for mid in &dt.methods {
+    let mut seen_methods = HashSet::new();
+    let inherited_methods = traits.iter().flat_map(|(tr, _)| &tr.methods);
+    for (is_own, mid) in
+        (dt.methods.iter().map(|id| (true, id))).chain(inherited_methods.map(|id| (false, id)))
+    {
         if let Some(m) = g.ctx.cp.methods.get(mid).copied()
+            && (is_own || !m.is_static)
             && g.ctx.is_method_emitted(m)
+            && seen_methods.insert(g.ctx.method_name(*mid))
         {
             emit_method(g, m, true)?;
         }
@@ -627,6 +660,19 @@ fn emit_datatype_consts(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
                 g.ctx.line(&format!("get {fname}() {{ return {val}; }}"));
             }
         }
+    }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = js_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = sanitize_ident(&c.name, JS_RESERVED);
+        let val = js_const_value(g, c)?;
+        g.ctx.line(&format!("get {fname}() {{ return {val}; }}"));
     }
     g.type_param_defaults = prev_td;
     Ok(())
@@ -3386,6 +3432,12 @@ fn js_is_type_expr(
                 ));
             }
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!(
+                "Boolean(_v && _dafny.force(_v)._dafnyTypes && _dafny.force(_v)._dafnyTypes.has(\"{tname}\"))"
+            ));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3408,7 +3460,7 @@ fn js_is_type_expr(
         _ => {}
     }
 
-    for c in binder_type_constraints(cp, tmp_id, "_v", target) {
+    for c in binder_type_constraints(cp, tmp_id, "_v", target)? {
         conds.push(format!("({})", js_expr(g, &c)?));
     }
 
@@ -3664,10 +3716,7 @@ fn emit_js_domain_loops(
     assign_existing: bool,
     inner_body: &mut JsDomainBodyFn<'_>,
 ) -> Result<Option<String>, String> {
-    let extra: Vec<TypedExpr> = binders
-        .iter()
-        .flat_map(|(id, name, ty)| binder_type_constraints(g.ctx.cp, *id, name, ty))
-        .collect();
+    let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();

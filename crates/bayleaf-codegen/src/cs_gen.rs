@@ -20,15 +20,16 @@ use crate::cs_domain::{
     cs_comprehension, cs_let_such_that, cs_quantifier, emit_cs_forall, emit_cs_such_that_stmt,
 };
 use crate::cs_runtime::{
-    CS_PRELUDE, clean_cs_int_lit, cs_arrow_display_name, cs_ident, cs_string_lit,
+    CS_PRELUDE, clean_cs_int_lit, cs_arrow_display_name, cs_ident, cs_member_ident, cs_string_lit,
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
-    compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_string_lit,
-    expr_has_tail_fn_call, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    owner_type_params, stmts_have_tail_self_call, tail_fn_assign_call,
+    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
+    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
+    enclosing_takes_tp_args, escape_string_lit, expr_has_tail_fn_call, func_is_callable,
+    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, stmts_have_tail_self_call,
+    tail_fn_assign_call,
 };
 
 const CS_CFG: NamingConfig = NamingConfig {
@@ -180,7 +181,7 @@ fn emit_generic_static_consts(
     let td_s = bind_td_params(g, tps).join(", ");
     for c in &g.ctx.cp.program.consts {
         if !c.is_ghost && c.is_static && c.enclosing_type == Some(owner) {
-            let fname = cs_ident(&c.name);
+            let fname = cs_member_ident(&c.name);
             let val = cs_const_value(g, c)?;
             g.ctx
                 .line(&format!("public static object? {fname}({td_s}) => {val};"));
@@ -356,7 +357,7 @@ fn emit_datatype(g: &mut CsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     for ctor in &dt.ctors {
         for p in &ctor.params {
             if !p.is_ghost {
-                all_fields.insert(cs_ident(&p.name));
+                all_fields.insert(cs_member_ident(&p.name));
             }
         }
     }
@@ -441,11 +442,16 @@ fn emit_datatype_ctor(
     let raw_cname = escape_string_lit(&ctor.name, false);
     let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
     let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
-    let fields: Vec<String> = non_ghost.iter().map(|p| cs_ident(&p.name)).collect();
+    let fields: Vec<String> = non_ghost.iter().map(|p| cs_member_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost
         .iter()
         .filter(|p| is_string_ty(g.ctx.cp, &p.ty))
-        .map(|p| format!("\"{}\"", escape_string_lit(&cs_ident(&p.name), false)))
+        .map(|p| {
+            format!(
+                "\"{}\"",
+                escape_string_lit(&cs_member_ident(&p.name), false)
+            )
+        })
         .collect();
     let fnames_lit: Vec<String> = fields
         .iter()
@@ -539,13 +545,13 @@ fn emit_datatype_consts(g: &mut CsGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
             continue;
         }
         if c.is_static && enclosing_takes_tp_args(g.ctx.cp, dt.id, true) {
-            let fname = cs_ident(&c.name);
+            let fname = cs_member_ident(&c.name);
             let val = cs_const_value(g, c)?;
             g.ctx.line(&format!(
                 "public static object? {fname}({dt_td_s}) => {val};"
             ));
         } else if !c.is_static && is_instance_ref_const(g.ctx.cp, c.id).is_some() {
-            let fname = cs_ident(&c.name);
+            let fname = cs_member_ident(&c.name);
             let val = cs_const_value(g, c)?;
             if dt_has_auto_init {
                 g.ctx
@@ -554,6 +560,19 @@ fn emit_datatype_consts(g: &mut CsGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
                 g.ctx.line(&format!("public object? {fname} => {val};"));
             }
         }
+    }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_ty_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = cs_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = cs_member_ident(&c.name);
+        let val = cs_const_value(g, c)?;
+        g.ctx.line(&format!("public object? {fname} => {val};"));
     }
     g.type_param_defaults = prev_td;
     Ok(())
@@ -606,13 +625,13 @@ fn emit_trait_interface(g: &mut CsGen<'_>, tr: &TraitHir, tname: &str) {
     g.ctx.indent();
     for fld in &tr.fields {
         if !fld.is_ghost {
-            let fname = cs_ident(&fld.name);
+            let fname = cs_member_ident(&fld.name);
             g.ctx.line(&format!("object? {fname} {{ get; set; }}"));
         }
     }
     for c in &g.ctx.cp.program.consts {
         if !c.is_ghost && !c.is_static && c.enclosing_type == Some(tr.id) {
-            let cname = cs_ident(&c.name);
+            let cname = cs_member_ident(&c.name);
             if enclosing_takes_tp_args(g.ctx.cp, tr.id, false) {
                 let ps = td_param_decls(&tr.type_params);
                 g.ctx.line(&format!("object? {cname}({});", ps.join(", ")));
@@ -769,7 +788,7 @@ fn emit_class_ctor(
     let mut seen_fields = HashSet::new();
     let mut field_inits = Vec::new();
     for (name, ty) in fields.chain(uninit_consts) {
-        let fname = cs_ident(name);
+        let fname = cs_member_ident(name);
         if seen_fields.insert(fname.clone()) {
             g.ctx
                 .line(&format!("public object? {fname} {{ get; set; }}"));
@@ -822,7 +841,7 @@ fn emit_class_members(
         for c in g.ctx.cp.program.consts.iter().filter(|c| {
             !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) && c.init.is_some()
         }) {
-            let fname = cs_ident(&c.name);
+            let fname = cs_member_ident(&c.name);
             if seen_getters.insert(fname.clone())
                 && let Some(init) = &c.init
             {
@@ -910,7 +929,7 @@ fn emit_cs_iterator_methods(
             .line(&format!("public void {mname}({}) {{", params.join(", ")));
         g.ctx.indent();
         for p in &non_ghost_p {
-            let fname = cs_ident(&p.name);
+            let fname = cs_member_ident(&p.name);
             let lname = g.ctx.local_name(p);
             g.ctx.line(&format!("this.{fname} = {lname};"));
         }
@@ -1587,7 +1606,7 @@ fn emit_stmt_misc(
             let yf_names = g.iter_yields.clone();
             for (yf, val) in yf_names.iter().zip(values.iter()) {
                 let v_s = cs_expr(g, val)?;
-                let f_ident = cs_ident(yf);
+                let f_ident = cs_member_ident(yf);
                 g.ctx.line(&format!("this.{f_ident} = {v_s};"));
             }
             g.ctx.line("yield return null;");
@@ -1806,7 +1825,7 @@ fn prepare_cs_lhs(g: &mut CsGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedCsL
                 Ty::Trait { id, .. } => format!("I_{}", g.ctx.ty_name(*id)),
                 _ => "object".to_owned(),
             };
-            Ok(PreparedCsLhs::Field(r_tmp, owner, cs_ident(field)))
+            Ok(PreparedCsLhs::Field(r_tmp, owner, cs_member_ident(field)))
         }
         TypedAssignLhs::Index {
             receiver, indices, ..
@@ -2050,7 +2069,7 @@ fn cs_pattern_cond(
             let cname = format!("_C_{}", cs_ident(&ctor.name));
             let mut conds = vec![format!("({scrut} is {dt_name}.{cname})")];
             for (f, sub) in exec_pattern_ctor_args(ctor, args) {
-                let fname = cs_ident(&f.name);
+                let fname = cs_member_ident(&f.name);
                 let access = format!("DafnyForce((({dt_name}.{cname}){scrut}!).{fname})");
                 conds.push(cs_pattern_cond(g, &access, sub, bindings)?);
             }
@@ -2291,7 +2310,7 @@ fn cs_const_ref_expr(
     expr_ty: &Ty,
 ) -> Result<String, String> {
     if let Some(c) = is_instance_ref_const(g.ctx.cp, id) {
-        let fname = cs_ident(&c.name);
+        let fname = cs_member_ident(&c.name);
         let owner = cs_owner_type(g, c.enclosing_type);
         let recv_s = if let Some(rec) = receiver {
             format!("(({owner})DafnyForce({})!)", cs_expr(g, rec)?)
@@ -2314,7 +2333,7 @@ fn cs_const_ref_expr(
         && let Some(eid) = c.enclosing_type
         && enclosing_takes_tp_args(g.ctx.cp, eid, true)
     {
-        let fname = cs_ident(&c.name);
+        let fname = cs_member_ident(&c.name);
         let tname = g.ctx.ty_name(eid);
         let enc_args = infer_enclosing_type_args(g.ctx.cp, eid, receiver, &[(&c.ty, expr_ty)]);
         let tds = cs_tp_default_args(g, owner_type_params(g.ctx.cp, eid), &enc_args)?;
@@ -2557,7 +2576,7 @@ fn cs_datatype_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Strin
             Ok(format!(
                 "(({dt_name})DafnyForce({})!).{}",
                 cs_expr(g, receiver)?,
-                cs_ident(field_name)
+                cs_member_ident(field_name)
             ))
         }
         TypedExprKind::DatatypeUpdate {
@@ -2579,7 +2598,7 @@ fn cs_datatype_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Strin
             let mut up_args = Vec::new();
             for (k, v) in updates {
                 if non_ghost_names.is_empty() || non_ghost_names.contains(k.as_str()) {
-                    let ke = escape_string_lit(&cs_ident(k), false);
+                    let ke = escape_string_lit(&cs_member_ident(k), false);
                     up_args.push(format!("(\"{ke}\", {})", cs_expr(g, v)?));
                 }
             }
@@ -2687,14 +2706,17 @@ fn cs_call_and_heap_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, 
                 Ty::Class { id, .. } => Ok(format!(
                     "(({})DafnyForce({rs})!).{}",
                     g.ctx.ty_name(*id),
-                    cs_ident(field)
+                    cs_member_ident(field)
                 )),
                 Ty::Trait { id, .. } => Ok(format!(
                     "((I_{})DafnyForce({rs})!).{}",
                     g.ctx.ty_name(*id),
-                    cs_ident(field)
+                    cs_member_ident(field)
                 )),
-                _ => Ok(format!("((DafnyDt)DafnyForce({rs})!).{}", cs_ident(field))),
+                _ => Ok(format!(
+                    "((DafnyDt)DafnyForce({rs})!).{}",
+                    cs_member_ident(field)
+                )),
             }
         }
         TypedExprKind::ArrayLength { receiver, dim } => Ok(format!(
@@ -3234,6 +3256,10 @@ pub(crate) fn cs_is_type_expr(
             let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
             conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", {nullable})"));
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", false)"));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3262,7 +3288,7 @@ pub(crate) fn cs_is_type_expr(
         }
         _ => {}
     }
-    for c in binder_type_constraints(cp, tmp_id, &v_name, target) {
+    for c in binder_type_constraints(cp, tmp_id, &v_name, target)? {
         conds.push(format!("DafnyBool({})", cs_expr(g, &c)?));
     }
     match prev_local {

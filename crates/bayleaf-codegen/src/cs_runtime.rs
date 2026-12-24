@@ -15,6 +15,12 @@ const CS_OBJECT_MEMBERS: &[&str] = &[
     "Main",
 ];
 
+/// The C# name of a field, constant or destructor. C# does not allow a member with the name of its
+/// enclosing type, and Dafny does, so the prefix keeps the two apart.
+pub fn cs_member_ident(raw: &str) -> String {
+    format!("_m_{}", sanitize_ident(raw, CS_RESERVED))
+}
+
 pub fn cs_ident(raw: &str) -> String {
     let s = sanitize_ident(raw, CS_RESERVED);
     if CS_OBJECT_MEMBERS.contains(&s.as_str()) {

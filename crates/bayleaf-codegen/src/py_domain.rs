@@ -5,7 +5,7 @@ use bayleaf_resolve::types::{LocalId, Ty};
 use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
-    BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
+    BinderDomain, binders_type_constraints, collect_conjuncts, empty_collection_quantifier,
     extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
 };
 use crate::py_gen::{
@@ -133,10 +133,7 @@ fn build_py_domain_steps(
     init_conjuncts: Vec<&TypedExpr>,
     assign_existing: bool,
 ) -> Result<Option<PyDomainSteps>, String> {
-    let extra: Vec<TypedExpr> = binders
-        .iter()
-        .flat_map(|(id, name, ty)| binder_type_constraints(g.ctx.cp, *id, name, ty))
-        .collect();
+    let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut steps = Vec::with_capacity(binders.len());

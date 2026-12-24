@@ -147,9 +147,9 @@ method Main() {
     );
 }
 
-/// BUG-C-023, BUG-C-044: a domain keeps all other conjuncts, and tests the type before them.
+/// BUG-C-025, BUG-C-044: a domain keeps all other conjuncts, and tests the type before them.
 #[test]
-fn bug_c_023_044_binder_domains_keep_conjuncts_and_test_types_first() {
+fn bug_c_025_044_binder_domains_keep_conjuncts_and_test_types_first() {
     check(
         MANAGED,
         r#"type Pos = x: int | x > 0 witness 1
@@ -180,9 +180,9 @@ method Main() {
     );
 }
 
-/// BUG-C-025: `--unicode-char:false` gives all UTF-16 code units.
+/// BUG-C-023: `--unicode-char:false` gives all UTF-16 code units.
 #[test]
-fn bug_c_025_char_domain_follows_unicode_char() {
+fn bug_c_023_char_domain_follows_unicode_char() {
     check_with(
         MANAGED,
         &["--unicode-char:false"],

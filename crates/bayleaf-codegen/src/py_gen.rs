@@ -17,11 +17,12 @@ use crate::common::{
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
-    compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_char_lit,
-    escape_string_lit, expr_has_tail_fn_call, func_is_callable, infer_enclosing_type_args,
-    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
-    order_emitted_top_consts, owner_type_params, stmts_have_tail_self_call, tail_fn_assign_call,
+    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
+    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
+    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
+    func_is_callable, infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt,
+    is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts, owner_type_params,
+    stmts_have_tail_self_call, tail_fn_assign_call,
 };
 use crate::py_domain::{
     emit_py_forall, emit_py_such_that_stmt, py_comprehension, py_let_such_that, py_quantifier,
@@ -124,10 +125,6 @@ pub fn emit_python(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<St
     for cls in &cp.program.classes {
         emit_class(&mut g, cls)?;
     }
-    for c in order_emitted_top_consts(cp, &g.ctx.reachable) {
-        emit_const(&mut g, c)?;
-    }
-    g.ctx.blank();
     for f in &cp.program.functions {
         if f.enclosing_datatype.is_none() && g.ctx.is_fn_emitted(f) {
             emit_function_ex(&mut g, f, false, false, None)?;
@@ -137,6 +134,10 @@ pub fn emit_python(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<St
         if m.enclosing_datatype.is_none() && g.ctx.is_method_emitted(m) {
             emit_method_ex(&mut g, m, false, false, None)?;
         }
+    }
+    // Python runs these at once, so all functions that they call must exist before them.
+    for c in order_emitted_top_consts(cp, &g.ctx.reachable) {
+        emit_const(&mut g, c)?;
     }
 
     emit_py_main(&mut g, opts);
@@ -344,6 +345,20 @@ fn emit_datatype_consts(g: &mut PyGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
                 g.ctx.line(&format!("def {fname}(self): return {val}"));
             }
         }
+    }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = py_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = py_ident(&c.name);
+        let val = py_const_value(g, c)?;
+        g.ctx.line("@property");
+        g.ctx.line(&format!("def {fname}(self): return {val}"));
     }
     g.type_param_defaults = prev_td;
     Ok(())
@@ -3021,6 +3036,10 @@ pub(crate) fn py_is_type_expr(
                 py_bool(*nullable)
             ));
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!("_dafny_is_type_obj(_v, \"{tname}\", False)"));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3043,7 +3062,7 @@ pub(crate) fn py_is_type_expr(
         }
         _ => {}
     }
-    for c in binder_type_constraints(cp, tmp_id, "_v", target) {
+    for c in binder_type_constraints(cp, tmp_id, "_v", target)? {
         conds.push(format!("({})", py_expr(g, &c)?));
     }
     match prev_local {

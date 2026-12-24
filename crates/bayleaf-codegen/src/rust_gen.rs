@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir,
+    ClassHir, ConstHir, DatatypeFieldHir, DatatypeCtorHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir,
     NewtypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
     TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
     VarDeclHir,
@@ -17,15 +17,15 @@ use crate::common::{
     exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
 };
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
-    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
-    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
-    expr_uses_this, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
-    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
-    order_emitted_top_consts, owner_type_params, quantifier_domain_parts, sanitize_ident,
-    split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
-    unwrap_single_assign,
+    BinderDomain, CompiledProgram, arrow_depth, binders_type_constraints, choose_grounding_ctor,
+    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
+    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
+    empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
+    expr_has_tail_fn_call, expr_uses_this, extract_binder_domain, func_is_callable,
+    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, quantifier_domain_parts,
+    sanitize_ident, split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args,
+    tail_fn_assign_call, unwrap_single_assign,
 };
 
 const RUST_CFG: NamingConfig = NamingConfig {
@@ -1201,6 +1201,36 @@ fn emit_erasable_wrapper_raw_print(g: &mut RustGen<'_>, dt: &DatatypeHir) {
     }
 }
 
+/// The constructor of the default value of `dt`.
+///
+/// If Dafny uses a ghost constructor, no program reads the default value, but Rust still builds it
+/// for each variable. The first constructor with a finite default value is correct then.
+fn rust_default_ctor<'a>(
+    cp: &CompiledProgram<'a>,
+    dt: &'a DatatypeHir,
+    active: &mut HashSet<DefId>,
+) -> Option<&'a DatatypeCtorHir> {
+    fn is_finite(cp: &CompiledProgram<'_>, ty: &Ty, active: &mut HashSet<DefId>) -> bool {
+        match cp.unwrap_ty(ty) {
+            Ty::Datatype { id, .. } => (cp.datatypes.get(id).copied())
+                .is_none_or(|dt| rust_default_ctor(cp, dt, active).is_some()),
+            Ty::Tuple(elems) => elems.iter().all(|e| is_finite(cp, e, active)),
+            _ => true,
+        }
+    }
+    if let Some(ctor) = choose_grounding_ctor(cp, dt) {
+        return Some(ctor);
+    }
+    if !active.insert(dt.id) {
+        return None;
+    }
+    let found = dt.ctors.iter().find(|c| {
+        !c.is_ghost && (c.params.iter()).all(|p| p.is_ghost || is_finite(cp, &p.ty, active))
+    });
+    active.remove(&dt.id);
+    found
+}
+
 fn emit_datatype_default(
     g: &mut RustGen<'_>,
     dt: &DatatypeHir,
@@ -1215,7 +1245,7 @@ fn emit_datatype_default(
     g.ctx.indent();
     g.ctx.line("fn default() -> Self {");
     g.ctx.indent();
-    let chosen = choose_grounding_ctor(g.ctx.cp, dt);
+    let chosen = rust_default_ctor(g.ctx.cp, dt, &mut HashSet::new());
     if let Some(ctor) = chosen {
         let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
         let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
@@ -1327,8 +1357,9 @@ fn emit_datatype_impl(
                 && is_instance_ref_const(g.ctx.cp, c.id).is_some()
         })
         .collect();
+    let trait_consts = collect_inherited_consts(g.ctx.cp, dt.id, &[]);
     let (funcs, methods) = collect_value_type_members(g, dt.id, &dt.functions, &dt.methods);
-    if funcs.is_empty() && methods.is_empty() && inst_consts.is_empty() {
+    if funcs.is_empty() && methods.is_empty() && inst_consts.is_empty() && trait_consts.is_empty() {
         return Ok(());
     }
     let prev_tps = g.in_scope_type_params.clone();
@@ -1360,6 +1391,23 @@ fn emit_datatype_impl(
             g.this_override = prev_this;
             g.ctx
                 .line(&format!("fn {fname}(&self) -> {cty} {{ {} }}", val?));
+        }
+        for (c, tr, tr_args) in trait_consts {
+            let subst = crate::rust_poly::trait_tp_subst_map(tr, &tr_args);
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+            let prev_impl = std::mem::replace(&mut g.impl_kind, ImplKind::Datatype);
+            let prev_this = g.this_override.replace("self.clone()".to_owned());
+            let fname = sanitize_ident(&c.name, RUST_RESERVED);
+            let cty = rust_ty(g.ctx.cp, &g.ctx, &c.ty);
+            let val = match &c.init {
+                Some(e) => rust_expr(g, e),
+                None => rust_default(g, &c.ty),
+            };
+            g.ctx.tp_subst = prev_subst;
+            g.impl_kind = prev_impl;
+            g.this_override = prev_this;
+            g.ctx
+                .line(&format!("fn _get_{fname}(&self) -> {cty} {{ {} }}", val?));
         }
         for (f, subst) in funcs {
             let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
@@ -3414,7 +3462,7 @@ fn rust_default_datatype(
     if dt.is_codatatype || args.is_empty() || dt.type_params.is_empty() {
         return Ok(None);
     }
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = rust_default_ctor(cp, dt, &mut HashSet::new()) else {
         return Ok(None);
     };
     let dt_name = g.ctx.ty_name(id);
@@ -3659,7 +3707,12 @@ fn rust_const_ref_expr(
         } else if let Some(rec) = receiver {
             let is_this_cls =
                 matches!(rec.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class;
-            if !is_this_cls && matches!(g.ctx.cp.unwrap_ty(&rec.ty), Ty::Trait { .. }) {
+            if !is_this_cls
+                && matches!(
+                    g.ctx.cp.unwrap_ty(&rec.ty),
+                    Ty::Trait { .. } | Ty::Datatype { .. }
+                )
+            {
                 let raw = format!("({})._get_{fname}()", rust_expr(g, rec)?);
                 let tp_map = crate::rust_poly::build_tp_subst_map(
                     g.ctx.cp,
@@ -5745,10 +5798,7 @@ fn emit_rust_domain_loops(
     assign_existing: bool,
     inner_body: &mut RustDomainBodyFn<'_>,
 ) -> Result<Option<String>, String> {
-    let extra: Vec<TypedExpr> = binders
-        .iter()
-        .flat_map(|(id, name, ty)| binder_type_constraints(g.ctx.cp, *id, name, ty))
-        .collect();
+    let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();

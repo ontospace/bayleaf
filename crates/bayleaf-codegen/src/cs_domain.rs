@@ -7,9 +7,9 @@ use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::common::CodeWriter;
 use crate::cs_gen::{CsGen, cs_default, cs_expr, cs_is_type_expr, emit_stmt};
-use crate::cs_runtime::cs_ident;
+use crate::cs_runtime::{cs_ident, cs_member_ident};
 use crate::dast::{
-    BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
+    BinderDomain, binders_type_constraints, collect_conjuncts, empty_collection_quantifier,
     extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
 };
 
@@ -164,10 +164,7 @@ fn emit_cs_domain_loops(
     assign_existing: bool,
     inner_body: &mut CsDomainBodyFn<'_>,
 ) -> Result<Option<String>, String> {
-    let extra: Vec<TypedExpr> = binders
-        .iter()
-        .flat_map(|(id, name, ty)| binder_type_constraints(g.ctx.cp, *id, name, ty))
-        .collect();
+    let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
@@ -447,7 +444,7 @@ pub fn emit_cs_forall(
                         "unbounded `forall` statement is not supported in C# codegen".to_owned(),
                     );
                 };
-                let fname = cs_ident(field);
+                let fname = cs_member_ident(field);
                 let uv = g.ctx.fresh_tmp("_u");
                 g.ctx
                     .line(&format!("var {fa} = new List<(object?, object?)>();"));

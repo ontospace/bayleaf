@@ -16,7 +16,7 @@ pub fn go_ident(raw: &str) -> String {
 }
 
 pub fn go_field_ident(raw: &str) -> String {
-    format!("f_{}", sanitize_ident(raw, GO_RESERVED))
+    format!("f_{}", go_ident(raw))
 }
 
 pub fn clean_go_int_lit(s: &str) -> String {

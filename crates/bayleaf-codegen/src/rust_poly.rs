@@ -1526,6 +1526,14 @@ fn emit_trait_field_accessors(
     g.ctx.line(&format!("fn _get_{fname}(&self) -> {rty} {{"));
     g.ctx.indent();
     for m in imps {
+        if let TraitImplKind::Datatype(dt) = m.kind
+            && !is_mutable
+        {
+            let imp_ty = format_imp_concrete_ty(g, dt.id, &m.imp_tp_args, true);
+            g.ctx.line(&format!(
+                "if let std::option::Option::Some(_imp) = self.0.downcast_val_opt::<{imp_ty}>() {{ return dafny_coerce_any::<_, {rty}>(_imp._get_{fname}()); }}"
+            ));
+        }
         if let TraitImplKind::Class(cls) = m.kind {
             let imp_ty = format_imp_concrete_ty(g, cls.id, &m.imp_tp_args, true);
             let val_expr = if !is_mutable && cls_has_computed_const(g.ctx.cp, cls.id, raw_name) {
@@ -1921,7 +1929,7 @@ pub fn rust_is_type_expr(
     };
     let base_check = rust_is_type_base_check(g, src_ty, target)?;
     let tmp_id = LocalId(0x3FFF_FFFE);
-    let constraints = binder_type_constraints(cp, tmp_id, "_v", target);
+    let constraints = binder_type_constraints(cp, tmp_id, "_v", target)?;
     if constraints.is_empty() {
         return Ok(format!("{{ let _v = {val_s}; {base_check} }}"));
     }

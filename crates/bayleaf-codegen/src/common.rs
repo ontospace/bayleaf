@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bayleaf_resolve::hir::{
     ConstHir, DatatypeCtorHir, DatatypeFieldHir, FunctionHir, MethodHir, TypedAssignLhs,
     TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
-    VarDeclHir,
+    TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::BinOp;
@@ -506,6 +506,7 @@ pub const PY_RESERVED: &[&str] = &[
     "async",
     "await",
     "break",
+    "self",
     "class",
     "continue",
     "def",
@@ -1274,36 +1275,65 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
         queue.push_back(tm.id);
     }
 
+    // Types are emitted without a reachability check, so the code that belongs to a type (iterator
+    // bodies, instance constants, witnesses and constraints) is always a root.
     for cls in &cp.program.classes {
         if let Some(body) = &cls.iterator_body {
             collect_stmt_slice_refs(body, &mut queue);
         }
     }
+    for c in &cp.program.consts {
+        if c.enclosing_type.is_some() && !c.is_static && const_is_compiled(c) {
+            queue.push_back(c.id);
+        }
+    }
+    for sub in &cp.program.subsets {
+        collect_expr_refs(&sub.constraint, &mut queue);
+        if let TypedWitness::Expr(w) = &sub.witness {
+            collect_expr_refs(w, &mut queue);
+        }
+    }
+    for nt in &cp.program.newtypes {
+        if let Some(constraint) = &nt.constraint {
+            collect_expr_refs(constraint, &mut queue);
+        }
+        if let TypedWitness::Expr(w) = &nt.witness {
+            collect_expr_refs(w, &mut queue);
+        }
+    }
     while let Some(id) = queue.pop_front() {
-        if !visited.insert(id) {
-            continue;
-        }
-        if let Some(c) = cp.consts.get(&id)
-            && let Some(init) = &c.init
-        {
-            collect_expr_refs(init, &mut queue);
-        }
-        if let Some(f) = cp.functions.get(&id) {
-            if let Some(body) = &f.body {
-                collect_expr_refs(body, &mut queue);
-            }
-            if let Some(stmts) = &f.by_method {
-                collect_stmt_slice_refs(stmts, &mut queue);
-            }
-        }
-        if let Some(m) = cp.methods.get(&id)
-            && let Some(body) = &m.body
-        {
-            collect_stmt_slice_refs(body, &mut queue);
+        if visited.insert(id) {
+            collect_def_refs(cp, id, &mut queue);
         }
     }
 
     visited
+}
+
+/// Collects the declarations that the code of `id` can use, including the overrides that a call to
+/// a trait member can dispatch to.
+pub(crate) fn collect_def_refs(cp: &CompiledProgram<'_>, id: DefId, out: &mut VecDeque<DefId>) {
+    if let Some(c) = cp.consts.get(&id)
+        && let Some(init) = &c.init
+    {
+        collect_expr_refs(init, out);
+    }
+    if let Some(f) = cp.functions.get(&id) {
+        if let Some(body) = &f.body {
+            collect_expr_refs(body, out);
+        }
+        if let Some(stmts) = &f.by_method {
+            collect_stmt_slice_refs(stmts, out);
+        }
+    }
+    if let Some(m) = cp.methods.get(&id)
+        && let Some(body) = &m.body
+    {
+        collect_stmt_slice_refs(body, out);
+    }
+    if let Some(overrides) = cp.overrides.get(&id) {
+        out.extend(overrides);
+    }
 }
 
 fn collect_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
@@ -1492,7 +1522,7 @@ fn collect_pattern_refs(pat: &TypedPattern, out: &mut VecDeque<DefId>) {
     }
 }
 
-fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
+pub(crate) fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
     match &expr.kind {
         TypedExprKind::ConstRef(id, _, r) => {
             out.push_back(*id);

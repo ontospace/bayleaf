@@ -18,11 +18,12 @@ use crate::common::{
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
-    compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_string_lit,
-    expr_has_tail_fn_call, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    owner_type_params, stmts_have_tail_self_call, tail_fn_assign_call,
+    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
+    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
+    enclosing_takes_tp_args, escape_string_lit, expr_has_tail_fn_call, func_is_callable,
+    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, stmts_have_tail_self_call,
+    tail_fn_assign_call,
 };
 use crate::java_domain::{
     emit_java_forall, emit_java_such_that_stmt, java_comprehension, java_let_such_that,
@@ -420,6 +421,17 @@ fn emit_static_consts(
     Ok(())
 }
 
+/// Whether a type of the program or the text of the runtime uses the class name `name`.
+pub(crate) fn is_name_used(cp: &CompiledProgram<'_>, name: &str) -> bool {
+    let ctx = CodegenCtx::new(cp, JAVA_CFG);
+    ctx.type_names
+        .values()
+        .any(|n| n == name || n.strip_prefix("I_") == Some(name))
+        || JAVA_PRELUDE
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+}
+
 fn emit_java_main(g: &mut JavaGen<'_>, opts: &CodegenOptions) {
     g.ctx.line("public static void main(String[] args) {");
     g.ctx.indent();
@@ -696,6 +708,23 @@ fn emit_datatype_consts(g: &mut JavaGen<'_>, dt: &DatatypeHir) -> Result<(), Str
                 "public Object _get_{fname}({td_s}) {{ Object _dafny_this = this; return {val}; }}"
             ));
         }
+    }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = java_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = java_ident(&c.name);
+        let prev_this = g.this_override.replace("_dafny_this".to_owned());
+        let val = java_const_value(g, c)?;
+        g.this_override = prev_this;
+        g.ctx.line(&format!(
+            "public Object _get_{fname}() {{ Object _dafny_this = this; return {val}; }}"
+        ));
     }
     g.type_param_defaults = prev_td;
     Ok(())
@@ -3438,6 +3467,10 @@ pub(crate) fn java_is_type_expr(
             let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
             conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", {nullable})"));
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", false)"));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3466,7 +3499,7 @@ pub(crate) fn java_is_type_expr(
         }
         _ => {}
     }
-    for c in binder_type_constraints(cp, tmp_id, &v_name, target) {
+    for c in binder_type_constraints(cp, tmp_id, &v_name, target)? {
         conds.push(format!("DafnyBool({})", java_expr(g, &c)?));
     }
     match prev_local {

@@ -1,13 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir,
+    ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FieldHir, FunctionHir, MethodHir, NewtypeHir,
     ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
-    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
+    TypedExpr, TypedExprKind, TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind,
+    TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::{BinOp, QuantKind, UnOp};
+use bayleaf_syntax::{ArrowKind, BinOp, QuantKind, UnOp};
+
+use crate::common::{collect_def_refs, collect_expr_refs};
+use crate::visit::for_each_child;
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -23,6 +27,9 @@ pub struct CompiledProgram<'a> {
     pub main_method: Option<&'a MethodHir>,
     pub test_methods: Vec<&'a MethodHir>,
     pub optimize_erasable_datatype_wrappers: bool,
+    /// For each trait function and method, the members of other types that override it.
+    pub overrides: HashMap<DefId, Vec<DefId>>,
+    grounding: HashMap<DefId, Grounding>,
 }
 
 impl<'a> CompiledProgram<'a> {
@@ -81,7 +88,7 @@ impl<'a> CompiledProgram<'a> {
             })
             .collect();
 
-        Self {
+        let mut compiled = Self {
             program,
             datatypes,
             classes,
@@ -94,7 +101,12 @@ impl<'a> CompiledProgram<'a> {
             main_method,
             test_methods,
             optimize_erasable_datatype_wrappers,
-        }
+            overrides: HashMap::new(),
+            grounding: HashMap::new(),
+        };
+        compiled.overrides = compute_overrides(&compiled);
+        compiled.grounding = GroundingSearch::run(&compiled);
+        compiled
     }
 
     #[must_use]
@@ -375,13 +387,16 @@ pub fn is_ghost_lhs<S: std::hash::BuildHasher>(
             ..
         } => {
             let cid = owner.or_else(|| match cp.unwrap_ty(&receiver.ty) {
-                Ty::Class { id, .. } => Some(*id),
+                Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
                 _ => None,
             });
+            let has_ghost_field =
+                |fields: &[FieldHir]| fields.iter().any(|f| f.name == *field && f.is_ghost);
             cid.is_some_and(|id| {
-                cp.classes
-                    .get(&id)
-                    .is_some_and(|cls| cls.fields.iter().any(|f| f.name == *field && f.is_ghost))
+                (cp.classes.get(&id)).is_some_and(|cls| has_ghost_field(&cls.fields))
+                    || (cp.traits.get(&id)).is_some_and(|tr| has_ghost_field(&tr.fields))
+                    || (collect_transitive_traits(cp, id, &[]).iter())
+                        .any(|(tr, _)| has_ghost_field(&tr.fields))
             })
         }
         TypedAssignLhs::Index { .. } => false,
@@ -1004,96 +1019,35 @@ pub fn empty_collection_quantifier<'a>(
     }
 }
 
-fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
-    match &e.kind {
-        TypedExprKind::ConstRef(id, _, r) => {
-            out.push(*id);
-            if let Some(rec) = r {
-                collect_const_deps(rec, out);
+/// Collects the declarations that the default value of `ty` uses.
+fn collect_default_value_refs(
+    cp: &CompiledProgram<'_>,
+    ty: &Ty,
+    visited: &mut HashSet<DefId>,
+    out: &mut VecDeque<DefId>,
+) {
+    match ty {
+        Ty::Subset { id, base, .. } | Ty::Newtype { id, base, .. } => {
+            let witness = (cp.subsets.get(id).map(|s| &s.witness))
+                .or_else(|| cp.newtypes.get(id).map(|n| &n.witness));
+            if let Some(TypedWitness::Expr(w)) = witness {
+                collect_expr_refs(w, out);
+            } else {
+                collect_default_value_refs(cp, base, visited, out);
             }
         }
-        TypedExprKind::Unary { expr: i, .. }
-        | TypedExprKind::Cardinality(i)
-        | TypedExprKind::TupleIndex { receiver: i, .. }
-        | TypedExprKind::DatatypeDiscriminator { receiver: i, .. }
-        | TypedExprKind::DatatypeDestructor { receiver: i, .. }
-        | TypedExprKind::MultiSetFrom(i)
-        | TypedExprKind::MapMember { receiver: i, .. }
-        | TypedExprKind::RealFloor(i)
-        | TypedExprKind::FieldRead { receiver: i, .. }
-        | TypedExprKind::ArrayLength { receiver: i, .. }
-        | TypedExprKind::Cast { expr: i, .. } => collect_const_deps(i, out),
-        TypedExprKind::Binary { left, right, .. }
-        | TypedExprKind::SeqComprehension {
-            len: left,
-            init: right,
-        } => {
-            collect_const_deps(left, out);
-            collect_const_deps(right, out);
-        }
-        TypedExprKind::ChainedRel { first, ops } => {
-            collect_const_deps(first, out);
-            for (_, r) in ops {
-                collect_const_deps(r, out);
+        Ty::Tuple(elems) => {
+            for e in elems {
+                collect_default_value_refs(cp, e, visited, out);
             }
         }
-        TypedExprKind::Tuple(xs)
-        | TypedExprKind::SeqDisplay(xs)
-        | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. }
-        | TypedExprKind::NewObject { args: xs, .. } => {
-            for x in xs {
-                collect_const_deps(x, out);
-            }
-        }
-        TypedExprKind::MapDisplay { entries, .. } => {
-            for (k, v) in entries {
-                collect_const_deps(k, out);
-                collect_const_deps(v, out);
-            }
-        }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
-            if let Some(r) = receiver {
-                collect_const_deps(r, out);
-            }
+        Ty::Datatype { id, args, .. } if visited.insert(*id) => {
             for a in args {
-                collect_const_deps(a, out);
+                collect_default_value_refs(cp, a, visited, out);
             }
-        }
-        TypedExprKind::Apply { callee, args } => {
-            collect_const_deps(callee, out);
-            for a in args {
-                collect_const_deps(a, out);
-            }
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_const_deps(cond, out);
-            collect_const_deps(then_branch, out);
-            collect_const_deps(else_branch, out);
-        }
-        TypedExprKind::Let { rhs, body, .. } => {
-            for r in rhs {
-                collect_const_deps(r, out);
-            }
-            collect_const_deps(body, out);
-        }
-        TypedExprKind::Match { scrutinee, cases } => {
-            collect_const_deps(scrutinee, out);
-            for c in cases {
-                collect_const_deps(&c.body, out);
-            }
-        }
-        TypedExprKind::NewArray { dims, init, .. } => {
-            for d in dims {
-                collect_const_deps(d, out);
-            }
-            if let Some(i) = init {
-                collect_const_deps(i, out);
+            let ctor = (cp.datatypes.get(id)).and_then(|dt| choose_grounding_ctor(cp, dt));
+            for p in ctor.iter().flat_map(|c| &c.params) {
+                collect_default_value_refs(cp, &p.ty, visited, out);
             }
         }
         _ => {}
@@ -1105,25 +1059,30 @@ pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
     cp: &CompiledProgram<'a>,
     reachable: &HashSet<DefId, S>,
 ) -> Vec<&'a ConstHir> {
+    /// Puts the constants that the code of `id` reads, also through calls, before `id` itself.
     fn visit<'a>(
-        c: &'a ConstHir,
+        cp: &CompiledProgram<'a>,
+        id: DefId,
         by_id: &HashMap<DefId, &'a ConstHir>,
         visited: &mut HashSet<DefId>,
         ordered: &mut Vec<&'a ConstHir>,
     ) {
-        if !visited.insert(c.id) {
+        if !visited.insert(id) {
             return;
         }
-        if let Some(init) = &c.init {
-            let mut deps = Vec::new();
-            collect_const_deps(init, &mut deps);
-            for d in deps {
-                if let Some(dep_c) = by_id.get(&d) {
-                    visit(dep_c, by_id, visited, ordered);
-                }
-            }
+        let mut deps = VecDeque::new();
+        if let Some(c) = cp.consts.get(&id)
+            && c.init.is_none()
+        {
+            collect_default_value_refs(cp, &c.ty, &mut HashSet::new(), &mut deps);
         }
-        ordered.push(c);
+        collect_def_refs(cp, id, &mut deps);
+        for dep in deps {
+            visit(cp, dep, by_id, visited, ordered);
+        }
+        if let Some(c) = by_id.get(&id) {
+            ordered.push(c);
+        }
     }
 
     let top_consts: Vec<&ConstHir> = cp
@@ -1138,7 +1097,7 @@ pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
     let mut visited = HashSet::new();
     let mut ordered = Vec::with_capacity(top_consts.len());
     for c in top_consts {
-        visit(c, &by_id, &mut visited, &mut ordered);
+        visit(cp, c.id, &by_id, &mut visited, &mut ordered);
     }
     ordered
 }
@@ -1374,73 +1333,270 @@ pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
     )
 }
 
-fn ty_is_finitely_groundable(
-    cp: &CompiledProgram<'_>,
-    ty: &Ty,
-    visiting: &mut HashSet<DefId>,
-) -> bool {
-    match cp.unwrap_ty(ty) {
-        Ty::Datatype { id, args, .. } => {
-            if !args
-                .iter()
-                .all(|a| ty_is_finitely_groundable(cp, a, visiting))
-            {
-                return false;
-            }
-            if !visiting.insert(*id) {
-                return false;
-            }
-            let ok = cp.datatypes.get(id).is_some_and(|dt| {
-                if dt.is_codatatype {
-                    return true;
-                }
-                dt.ctors.iter().any(|c| {
-                    c.params
-                        .iter()
-                        .filter(|p| !p.is_ghost)
-                        .all(|p| ty_is_finitely_groundable(cp, &p.ty, visiting))
-                })
-            });
-            visiting.remove(id);
-            ok
+/// Maps each trait function and method to the members that override it.
+fn compute_overrides(cp: &CompiledProgram<'_>) -> HashMap<DefId, Vec<DefId>> {
+    let program = cp.program;
+    let owners = (program.classes.iter())
+        .map(|c| (c.id, &c.functions, &c.methods))
+        .chain((program.traits.iter()).map(|t| (t.id, &t.functions, &t.methods)))
+        .chain((program.datatypes.iter()).map(|d| (d.id, &d.functions, &d.methods)))
+        .chain((program.newtypes.iter()).map(|n| (n.id, &n.functions, &n.methods)));
+    let mut overrides: HashMap<DefId, Vec<DefId>> = HashMap::new();
+    for (owner, functions, methods) in owners {
+        if owner_extends(cp, owner).is_empty() {
+            continue;
         }
-        Ty::Tuple(ts) => ts
-            .iter()
-            .filter(|t| !matches!(t, Ty::Ghost(_)))
-            .all(|t| ty_is_finitely_groundable(cp, t, visiting)),
-        _ => true,
+        let mut members: HashMap<&str, DefId> = HashMap::new();
+        for id in functions {
+            if let Some(f) = cp.functions.get(id).filter(|f| !f.is_static) {
+                members.insert(&f.name, *id);
+            }
+        }
+        for id in methods {
+            if let Some(m) = cp.methods.get(id).filter(|m| !m.is_static) {
+                members.insert(&m.name, *id);
+            }
+        }
+        for (tr, _) in collect_transitive_traits(cp, owner, &[]) {
+            let inherited = (tr.functions.iter())
+                .filter_map(|id| cp.functions.get(id).map(|f| (*id, f.name.as_str())))
+                .chain(
+                    (tr.methods.iter())
+                        .filter_map(|id| cp.methods.get(id).map(|m| (*id, m.name.as_str()))),
+                );
+            for (id, name) in inherited {
+                if let Some(own) = members.get(name) {
+                    overrides.entry(id).or_default().push(*own);
+                }
+            }
+        }
+    }
+    overrides
+}
+
+/// The constructor that Dafny uses to build the default value of an inductive datatype.
+struct Grounding {
+    ctor_idx: usize,
+    /// For each type parameter, whether the default value contains a value of it.
+    uses_type_param: Vec<bool>,
+}
+
+/// Dafny's `SccStratosphereCheck`: the choice for one datatype can depend on the choices already
+/// made for others, so the order of the search is part of the result.
+struct GroundingSearch<'c, 'a> {
+    cp: &'c CompiledProgram<'a>,
+    started_modules: HashSet<&'c [String]>,
+    found: HashMap<DefId, Grounding>,
+}
+
+/// Tarjan's algorithm with the visiting order of Dafny's `Graph.ComputeSCCs`.
+struct SccSearch<'g> {
+    successors: &'g HashMap<DefId, Vec<DefId>>,
+    number: HashMap<DefId, usize>,
+    stack: Vec<DefId>,
+    components: Vec<Vec<DefId>>,
+}
+
+impl SccSearch<'_> {
+    fn visit(&mut self, v: DefId) -> usize {
+        let number = self.number.len();
+        self.number.insert(v, number);
+        self.stack.push(v);
+        let successors = self.successors;
+        let mut low = number;
+        for w in successors.get(&v).into_iter().flatten() {
+            match self.number.get(w) {
+                None => low = low.min(self.visit(*w)),
+                Some(n) if self.stack.contains(w) => low = low.min(*n),
+                Some(_) => {}
+            }
+        }
+        if low == number
+            && let Some(start) = self.stack.iter().position(|x| *x == v)
+        {
+            let mut members = self.stack.split_off(start);
+            members.reverse();
+            self.components.push(members);
+        }
+        low
     }
 }
 
-/// Picks a grounding constructor for default datatype initialization, preferring nullary compiled ctors.
+impl<'c, 'a> GroundingSearch<'c, 'a> {
+    fn run(cp: &'c CompiledProgram<'a>) -> HashMap<DefId, Grounding> {
+        let mut search = Self {
+            cp,
+            started_modules: HashSet::new(),
+            found: HashMap::new(),
+        };
+        for dt in &cp.program.datatypes {
+            search.ground_module(&dt.module_path);
+        }
+        search.found
+    }
+
+    fn ground_module(&mut self, module: &'c [String]) {
+        if !self.started_modules.insert(module) {
+            return;
+        }
+        let datatypes: Vec<&'c DatatypeHir> = (self.cp.program.datatypes.iter())
+            .filter(|d| d.module_path == module && !d.is_codatatype)
+            .collect();
+        let mut successors = HashMap::new();
+        for dt in &datatypes {
+            let mut out = Vec::new();
+            for p in dt.ctors.iter().flat_map(|c| &c.params) {
+                self.collect_dependencies(module, &p.ty, &mut out);
+            }
+            successors.insert(dt.id, out);
+        }
+        let mut scc = SccSearch {
+            successors: &successors,
+            number: HashMap::new(),
+            stack: Vec::new(),
+            components: Vec::new(),
+        };
+        // Dafny adds a vertex when it is first a datatype with a constructor or a dependency.
+        let vertices = (datatypes.iter())
+            .flat_map(|d| std::iter::once(d.id).chain(successors[&d.id].iter().copied()));
+        for id in vertices {
+            if !scc.number.contains_key(&id) {
+                scc.visit(id);
+            }
+        }
+        for component in scc.components {
+            loop {
+                let mut progress = false;
+                for id in &component {
+                    if !self.found.contains_key(id)
+                        && let Some(dt) = self.cp.datatypes.get(id).copied()
+                        && let Some(g) = self.find_grounding(dt)
+                    {
+                        self.found.insert(*id, g);
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The type after synonyms, ghost markers, subset types and newtypes are removed.
+    fn collect_dependencies(&self, module: &[String], ty: &Ty, out: &mut Vec<DefId>) {
+        if let Ty::Datatype { id, args, .. } = self.cp.unwrap_ty(ty)
+            && let Some(dt) = self.cp.datatypes.get(id)
+            && !dt.is_codatatype
+            && dt.module_path == module
+        {
+            out.push(*id);
+            for a in args {
+                self.collect_dependencies(module, a, out);
+            }
+        }
+    }
+
+    fn find_grounding(&mut self, dt: &DatatypeHir) -> Option<Grounding> {
+        let mut best: Option<(usize, HashSet<u32>)> = None;
+        for (idx, ctor) in dt.ctors.iter().enumerate() {
+            let mut used = HashSet::new();
+            if !(ctor.params.iter()).all(|p| self.can_be_constructed(&p.ty, &mut used)) {
+                continue;
+            }
+            let is_better = best.as_ref().is_none_or(|(b, b_used)| {
+                (ctor.is_ghost && !dt.ctors[*b].is_ghost) || used.len() < b_used.len()
+            });
+            if is_better {
+                best = Some((idx, used));
+            }
+        }
+        best.map(|(ctor_idx, used)| Grounding {
+            ctor_idx,
+            uses_type_param: (dt.type_params.iter())
+                .map(|tp| used.contains(&tp.id))
+                .collect(),
+        })
+    }
+
+    /// Dafny's `CheckCanBeConstructed`.
+    fn can_be_constructed(&mut self, ty: &Ty, used: &mut HashSet<u32>) -> bool {
+        match ty {
+            Ty::Ghost(inner) => self.can_be_constructed(inner, used),
+            Ty::TypeParam { id, .. } => {
+                used.insert(*id);
+                true
+            }
+            Ty::Opaque { id, .. } => match self.cp.program.refined_opaque_tys.get(id) {
+                Some(concrete) => self.can_be_constructed(concrete, used),
+                None => true,
+            },
+            Ty::Subset { id, args, base, .. } => {
+                let has_witness = (self.cp.subsets.get(id))
+                    .is_some_and(|s| matches!(s.witness, TypedWitness::Expr(_)));
+                if has_witness {
+                    args.iter().for_each(|a| collect_type_params(a, used));
+                    true
+                } else {
+                    let map: HashMap<u32, Ty> = (owner_type_params(self.cp, *id).iter())
+                        .map(|tp| tp.id)
+                        .zip(args.iter().cloned())
+                        .collect();
+                    self.can_be_constructed(&subst_ty_params(base, &map), used)
+                }
+            }
+            Ty::Arrow {
+                kind: ArrowKind::Pure,
+                ret,
+                ..
+            } => self.can_be_constructed(ret, used),
+            Ty::Tuple(elems) => elems.iter().all(|e| self.can_be_constructed(e, used)),
+            Ty::Datatype { id, args, .. } => {
+                let Some(dt) = self.cp.datatypes.get(id).copied() else {
+                    return true;
+                };
+                if dt.is_codatatype {
+                    args.iter().for_each(|a| collect_type_params(a, used));
+                    return true;
+                }
+                self.ground_module(&dt.module_path);
+                let Some(grounding) = self.found.get(id) else {
+                    return false;
+                };
+                let uses = grounding.uses_type_param.clone();
+                (args.iter().zip(uses)).all(|(a, u)| !u || self.can_be_constructed(a, used))
+            }
+            _ => true,
+        }
+    }
+}
+
+fn collect_type_params(ty: &Ty, out: &mut HashSet<u32>) {
+    if let Ty::TypeParam { id, .. } = ty {
+        out.insert(*id);
+    }
+    let _ = ty.map_children(&mut |child| {
+        collect_type_params(child, out);
+        child.clone()
+    });
+}
+
+/// The compiled constructor that Dafny uses for the default value of `dt`.
+///
+/// There is none if Dafny uses a ghost constructor. A program cannot read such a default value.
 #[must_use]
 pub fn choose_grounding_ctor<'a>(
     cp: &CompiledProgram<'_>,
     dt: &'a DatatypeHir,
 ) -> Option<&'a DatatypeCtorHir> {
-    let is_ground = |c: &DatatypeCtorHir| {
-        let mut visiting = HashSet::from([dt.id]);
-        c.params
-            .iter()
-            .filter(|p| !p.is_ghost)
-            .all(|p| ty_is_finitely_groundable(cp, &p.ty, &mut visiting))
-    };
-    let ground = dt
-        .ctors
-        .iter()
-        .find(|c| !c.is_ghost && c.params.iter().all(|p| p.is_ghost))
-        .or_else(|| dt.ctors.iter().find(|c| !c.is_ghost && is_ground(c)))
-        .or_else(|| dt.ctors.iter().find(|c| is_ground(c)));
-    if dt.is_codatatype {
-        ground.or_else(|| {
-            dt.ctors
-                .iter()
-                .find(|c| !c.is_ghost)
-                .or_else(|| dt.ctors.first())
-        })
+    let ctor = if dt.is_codatatype {
+        dt.ctors.iter().find(|c| c.is_ghost).or(dt.ctors.first())
     } else {
-        ground
-    }
+        cp.grounding
+            .get(&dt.id)
+            .and_then(|g| dt.ctors.get(g.ctor_idx))
+    };
+    ctor.filter(|c| !c.is_ghost)
 }
 
 fn collect_pat_bound_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
@@ -1675,6 +1831,7 @@ pub fn collect_free_locals<S: std::hash::BuildHasher>(
 #[allow(clippy::too_many_lines)]
 fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> TypedExprKind {
     let boxed = |e: &TypedExpr| Box::new(rec(e));
+    let all = |es: &[TypedExpr]| es.iter().map(rec).collect::<Vec<_>>();
     match kind {
         TypedExprKind::Unary { op, expr } => TypedExprKind::Unary {
             op: *op,
@@ -1763,6 +1920,147 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
         TypedExprKind::ConstRef(id, name, receiver) => {
             TypedExprKind::ConstRef(*id, name.clone(), receiver.as_deref().map(boxed))
         }
+        TypedExprKind::Tuple(xs) => TypedExprKind::Tuple(all(xs)),
+        TypedExprKind::SeqDisplay(xs) => TypedExprKind::SeqDisplay(all(xs)),
+        TypedExprKind::MultiSetDisplay(xs) => TypedExprKind::MultiSetDisplay(all(xs)),
+        TypedExprKind::MultiSetFrom(e) => TypedExprKind::MultiSetFrom(boxed(e)),
+        TypedExprKind::SetDisplay { is_iset, elems } => TypedExprKind::SetDisplay {
+            is_iset: *is_iset,
+            elems: all(elems),
+        },
+        TypedExprKind::SeqComprehension { len, init } => TypedExprKind::SeqComprehension {
+            len: boxed(len),
+            init: boxed(init),
+        },
+        TypedExprKind::MapDisplay { is_imap, entries } => TypedExprKind::MapDisplay {
+            is_imap: *is_imap,
+            entries: entries.iter().map(|(k, v)| (rec(k), rec(v))).collect(),
+        },
+        TypedExprKind::MapMember { receiver, member } => TypedExprKind::MapMember {
+            receiver: boxed(receiver),
+            member: *member,
+        },
+        TypedExprKind::DatatypeCtor {
+            datatype,
+            ctor_idx,
+            type_args,
+            args,
+        } => TypedExprKind::DatatypeCtor {
+            datatype: *datatype,
+            ctor_idx: *ctor_idx,
+            type_args: type_args.clone(),
+            args: all(args),
+        },
+        TypedExprKind::DatatypeUpdate {
+            receiver,
+            datatype,
+            updates,
+        } => TypedExprKind::DatatypeUpdate {
+            receiver: boxed(receiver),
+            datatype: *datatype,
+            updates: updates.iter().map(|(n, v)| (n.clone(), rec(v))).collect(),
+        },
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => TypedExprKind::IndexUpdate {
+            receiver: boxed(receiver),
+            index: boxed(index),
+            value: boxed(value),
+        },
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => TypedExprKind::Slice {
+            receiver: boxed(receiver),
+            start: start.as_deref().map(boxed),
+            end: end.as_deref().map(boxed),
+        },
+        TypedExprKind::ArrayLength { receiver, dim } => TypedExprKind::ArrayLength {
+            receiver: boxed(receiver),
+            dim: *dim,
+        },
+        TypedExprKind::Let {
+            is_ghost,
+            vars,
+            is_such_that,
+            rhs,
+            body,
+        } => TypedExprKind::Let {
+            is_ghost: *is_ghost,
+            vars: vars.clone(),
+            is_such_that: *is_such_that,
+            rhs: all(rhs),
+            body: boxed(body),
+        },
+        TypedExprKind::Match { scrutinee, cases } => TypedExprKind::Match {
+            scrutinee: boxed(scrutinee),
+            cases: (cases.iter())
+                .map(|c| TypedMatchCaseExpr {
+                    pattern: c.pattern.clone(),
+                    body: rec(&c.body),
+                    span: c.span,
+                })
+                .collect(),
+        },
+        TypedExprKind::StmtExpr { stmt, expr } => TypedExprKind::StmtExpr {
+            stmt: stmt.clone(),
+            expr: boxed(expr),
+        },
+        TypedExprKind::Lambda {
+            params,
+            requires,
+            reads,
+            reads_star,
+            body,
+        } => TypedExprKind::Lambda {
+            params: params.clone(),
+            requires: requires.clone(),
+            reads: reads.clone(),
+            reads_star: *reads_star,
+            body: boxed(body),
+        },
+        TypedExprKind::SetComprehension {
+            kind,
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+        } => TypedExprKind::SetComprehension {
+            kind: *kind,
+            binders: binders.clone(),
+            range: range.as_deref().map(boxed),
+            term: term.as_deref().map(boxed),
+            map_val: map_val.as_deref().map(boxed),
+            triggers: triggers.clone(),
+        },
+        TypedExprKind::Quantifier {
+            kind,
+            binders,
+            range,
+            body,
+            triggers,
+            has_induction,
+            induction_disabled,
+            no_split,
+            allow_matching_loop,
+            no_matching_loop_rewrite,
+        } => TypedExprKind::Quantifier {
+            kind: *kind,
+            binders: binders.clone(),
+            range: range.as_deref().map(boxed),
+            body: boxed(body),
+            triggers: triggers.clone(),
+            has_induction: *has_induction,
+            induction_disabled: *induction_disabled,
+            no_split: *no_split,
+            allow_matching_loop: *allow_matching_loop,
+            no_matching_loop_rewrite: *no_matching_loop_rewrite,
+        },
+        // The other kinds have no subexpressions or cannot occur in a compilable constraint.
         other => other.clone(),
     }
 }
@@ -1786,65 +2084,25 @@ fn subst_expr_local(
     }
 }
 
-fn expr_is_runtime_constraint(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Unary { expr: e, .. }
-        | TypedExprKind::Cardinality(e)
-        | TypedExprKind::Cast { expr: e, .. }
-        | TypedExprKind::IsType { expr: e, .. }
-        | TypedExprKind::FieldRead { receiver: e, .. }
-        | TypedExprKind::TupleIndex { receiver: e, .. }
-        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
-        | TypedExprKind::DatatypeDestructor { receiver: e, .. } => {
-            expr_is_runtime_constraint(cp, e)
+/// Whether all parts of `expr` have a meaning in compiled code.
+fn expr_is_compilable(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
+    let is_ghost_member = match &expr.kind {
+        TypedExprKind::FunctionCall { func, .. } => {
+            (cp.functions.get(func)).is_some_and(|f| !func_is_callable(cp, f))
         }
-        TypedExprKind::Binary { left, right, .. } => {
-            expr_is_runtime_constraint(cp, left) && expr_is_runtime_constraint(cp, right)
-        }
-        TypedExprKind::ChainedRel { first, ops } => {
-            expr_is_runtime_constraint(cp, first)
-                && ops.iter().all(|(_, r)| expr_is_runtime_constraint(cp, r))
-        }
-        TypedExprKind::FunctionCall {
-            func,
-            receiver,
-            args,
-            ..
-        } => {
-            cp.functions.get(func).is_none_or(|f| func_is_compiled(f))
-                && receiver
-                    .as_deref()
-                    .is_none_or(|r| expr_is_runtime_constraint(cp, r))
-                && args.iter().all(|a| expr_is_runtime_constraint(cp, a))
-        }
-        TypedExprKind::Apply { callee, args } => {
-            expr_is_runtime_constraint(cp, callee)
-                && args.iter().all(|a| expr_is_runtime_constraint(cp, a))
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_is_runtime_constraint(cp, cond)
-                && expr_is_runtime_constraint(cp, then_branch)
-                && expr_is_runtime_constraint(cp, else_branch)
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            expr_is_runtime_constraint(cp, receiver)
-                && indices.iter().all(|i| expr_is_runtime_constraint(cp, i))
-        }
-        TypedExprKind::BoolLit(_)
-        | TypedExprKind::IntLit(_)
-        | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(..)
-        | TypedExprKind::StringLit(..)
-        | TypedExprKind::Local(..)
-        | TypedExprKind::Null
-        | TypedExprKind::ConstRef(_, _, None) => true,
-        TypedExprKind::ConstRef(_, _, Some(r)) => expr_is_runtime_constraint(cp, r),
+        TypedExprKind::ConstRef(id, _, _) => cp.consts.get(id).is_some_and(|c| c.is_ghost),
+        TypedExprKind::Old { .. }
+        | TypedExprKind::Fresh { .. }
+        | TypedExprKind::Allocated(_)
+        | TypedExprKind::Unchanged { .. }
+        | TypedExprKind::PrefixEq { .. }
+        | TypedExprKind::ArrowRequires { .. }
+        | TypedExprKind::ArrowReads { .. } => true,
         _ => false,
-    }
+    };
+    let mut ok = !is_ghost_member;
+    for_each_child(expr, &mut |e| ok = ok && expr_is_compilable(cp, e));
+    ok
 }
 
 #[must_use]
@@ -1882,14 +2140,25 @@ fn subst_expr_ty_params(expr: &TypedExpr, map: &HashMap<u32, Ty>) -> TypedExpr {
     }
 }
 
-/// Extracts compiled refinement constraints for a binder's newtype or subset type.
-#[must_use]
+/// The constraints that a run-time test of a newtype or subset type must check for local `bid`.
+///
+/// # Errors
+/// Returns an error if a constraint has a ghost part, because the test cannot be compiled then.
 pub fn binder_type_constraints(
     cp: &CompiledProgram<'_>,
     bid: LocalId,
     bname: &str,
     bty: &Ty,
-) -> Vec<TypedExpr> {
+) -> Result<Vec<TypedExpr>, String> {
+    let check = |name: &str, c: &TypedExpr| {
+        if expr_is_compilable(cp, c) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the constraint of type '{name}' is not compilable, so the type cannot be tested at run time"
+            ))
+        }
+    };
     let mut levels: Vec<Vec<TypedExpr>> = Vec::new();
     let mut cur: Option<Ty> = Some(bty.clone());
     let mut depth = 0_usize;
@@ -1906,9 +2175,8 @@ pub fn binder_type_constraints(
                     let mut conjs = Vec::new();
                     collect_conjuncts(constraint, &mut conjs);
                     for c in conjs {
-                        if !matches!(c.kind, TypedExprKind::BoolLit(true))
-                            && expr_is_runtime_constraint(cp, c)
-                        {
+                        if !matches!(c.kind, TypedExprKind::BoolLit(true)) {
+                            check(&nt.name, c)?;
                             out.push(subst_expr_local(c, bv.id, bid, bname));
                         }
                     }
@@ -1924,9 +2192,8 @@ pub fn binder_type_constraints(
                     let mut conjs = Vec::new();
                     collect_conjuncts(&sub.constraint, &mut conjs);
                     for c in conjs {
-                        if !matches!(c.kind, TypedExprKind::BoolLit(true))
-                            && expr_is_runtime_constraint(cp, c)
-                        {
+                        if !matches!(c.kind, TypedExprKind::BoolLit(true)) {
+                            check(&sub.name, c)?;
                             let s1 = subst_expr_local(c, sub.binder.id, bid, bname);
                             out.push(subst_expr_ty_params(&s1, &tp_map));
                         }
@@ -1960,7 +2227,22 @@ pub fn binder_type_constraints(
         levels.push(out);
     }
     // A constraint can be well-formed only for values of the base type, so test the base first.
-    levels.into_iter().rev().flatten().collect()
+    Ok(levels.into_iter().rev().flatten().collect())
+}
+
+/// The type constraints of all `binders`.
+///
+/// # Errors
+/// Returns an error if a constraint is not compilable.
+pub fn binders_type_constraints(
+    cp: &CompiledProgram<'_>,
+    binders: &[(LocalId, String, Ty)],
+) -> Result<Vec<TypedExpr>, String> {
+    let mut out = Vec::new();
+    for (id, name, ty) in binders {
+        out.extend(binder_type_constraints(cp, *id, name, ty)?);
+    }
+    Ok(out)
 }
 
 /// Returns the type parameters declared by a class, trait, datatype, newtype, or subset type.
@@ -1995,6 +2277,8 @@ fn owner_extends<'a>(cp: &'a CompiledProgram<'a>, oid: DefId) -> &'a [Ty] {
         &tr.extends
     } else if let Some(dt) = cp.datatypes.get(&oid) {
         &dt.extends
+    } else if let Some(nt) = cp.newtypes.get(&oid) {
+        &nt.extends
     } else {
         &[]
     }
@@ -2041,6 +2325,30 @@ pub fn collect_transitive_traits<'a>(
     let mut visited = HashSet::new();
     let mut out = Vec::new();
     visit(cp, oid, owner_args, &mut visited, &mut out);
+    out
+}
+
+/// The compiled instance constants that `owner` inherits from its traits, with the trait and the
+/// type arguments of the trait.
+#[must_use]
+pub fn collect_inherited_consts<'a>(
+    cp: &'a CompiledProgram<'a>,
+    owner: DefId,
+    owner_args: &[Ty],
+) -> Vec<(&'a ConstHir, &'a TraitHir, Vec<Ty>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (tr, args) in collect_transitive_traits(cp, owner, owner_args) {
+        for c in &cp.program.consts {
+            if !c.is_ghost
+                && !c.is_static
+                && c.enclosing_type == Some(tr.id)
+                && seen.insert(c.name.as_str())
+            {
+                out.push((c, tr, args.clone()));
+            }
+        }
+    }
     out
 }
 
