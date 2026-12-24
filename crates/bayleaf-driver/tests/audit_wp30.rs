@@ -2776,7 +2776,7 @@ fn review_file_encodings() {
         assert_eq!(exit, ExitValue::DafnyError);
         assert!(!out.contains('\u{FEFF}'), "{out}");
     }
-    let (exit, out) = run_on_file(&["resolve"], b"// caf\xE9\nconst x: int := 1\n");
+    let (exit, out) = run_on_file(&["resolve"], b"// \xE9\nconst x: int := 1\n");
     assert_eq!(exit, ExitValue::Success, "{out}");
     let (_, out) = run_on_file(&["resolve"], b"const s: int := \"\xE9\xF0\x9F\x98\"; @@\n");
     assert_eq!(
