@@ -110,11 +110,7 @@ impl<'a> TriggerIndex<'a> {
         let mut decl_gate: Vec<Option<u32>> = Vec::with_capacity(all_decls.len());
         let mut decl_name: Vec<Option<u32>> = Vec::with_capacity(all_decls.len());
 
-        let record = |interner: &mut SymInterner<'a>,
-                      by_sym: &mut Vec<Vec<usize>>,
-                      sym: &'a str,
-                      decl_idx: usize|
-         -> u32 {
+        let mut record = |sym: &'a str, decl_idx: usize| -> u32 {
             let id = interner.intern(sym);
             let id_usize = id as usize;
             if id_usize >= by_sym.len() {
@@ -125,43 +121,17 @@ impl<'a> TriggerIndex<'a> {
         };
 
         for (idx, decl) in all_decls.iter().enumerate() {
-            match decl {
-                BoogieDecl::Sort(name) => {
-                    let nid = record(&mut interner, &mut by_sym, name.as_str(), idx);
-                    decl_name.push(Some(nid));
-                    decl_gate.push(None);
-                    decl_uses.push(Vec::new());
-                }
+            let (name, gate, uses): (Option<&'a str>, Option<&'a str>, &'a [String]) = match decl {
+                BoogieDecl::Sort(name) => (Some(name), None, &[]),
                 BoogieDecl::Const { name, uses, .. } | BoogieDecl::Function { name, uses, .. } => {
-                    let nid = record(&mut interner, &mut by_sym, name.as_str(), idx);
-                    let mut u_ids = Vec::with_capacity(uses.len());
-                    for u in uses {
-                        u_ids.push(record(&mut interner, &mut by_sym, u.as_str(), idx));
-                    }
-                    decl_name.push(Some(nid));
-                    decl_gate.push(None);
-                    decl_uses.push(u_ids);
+                    (Some(name), None, uses)
                 }
-                BoogieDecl::Axiom { uses, .. } => {
-                    let mut u_ids = Vec::with_capacity(uses.len());
-                    for u in uses {
-                        u_ids.push(record(&mut interner, &mut by_sym, u.as_str(), idx));
-                    }
-                    decl_name.push(None);
-                    decl_gate.push(None);
-                    decl_uses.push(u_ids);
-                }
-                BoogieDecl::GatedAxiom { gate, uses, .. } => {
-                    let gid = record(&mut interner, &mut by_sym, gate.as_str(), idx);
-                    let mut u_ids = Vec::with_capacity(uses.len());
-                    for u in uses {
-                        u_ids.push(record(&mut interner, &mut by_sym, u.as_str(), idx));
-                    }
-                    decl_name.push(None);
-                    decl_gate.push(Some(gid));
-                    decl_uses.push(u_ids);
-                }
-            }
+                BoogieDecl::Axiom { uses, .. } => (None, None, uses),
+                BoogieDecl::GatedAxiom { gate, uses, .. } => (None, Some(gate), uses),
+            };
+            decl_name.push(name.map(|sym| record(sym, idx)));
+            decl_gate.push(gate.map(|sym| record(sym, idx)));
+            decl_uses.push(uses.iter().map(|u| record(u, idx)).collect());
         }
 
         let well_known = WellKnownSyms {
@@ -191,7 +161,6 @@ struct PruneState<'a, 'b> {
     index: &'b TriggerIndex<'a>,
     seen_keys: BitSet,
     worklist: VecDeque<u32>,
-    bound: Vec<&'a str>,
 }
 
 impl<'a, 'b> PruneState<'a, 'b> {
@@ -200,7 +169,6 @@ impl<'a, 'b> PruneState<'a, 'b> {
             index,
             seen_keys: BitSet::new(index.interner.count),
             worklist: VecDeque::new(),
-            bound: Vec::new(),
         }
     }
 
@@ -295,51 +263,49 @@ impl<'a, 'b> PruneState<'a, 'b> {
         }
     }
 
-    fn collect_expr<'e>(&mut self, expr: &'e BoogieExpr)
-    where
-        'e: 'a,
-    {
+    /// Mark every symbol and sort referenced by `expr`, skipping variables in `bound`.
+    fn collect_expr<'e>(&mut self, expr: &'e BoogieExpr, bound: &mut Vec<&'e str>) {
         match expr {
             BoogieExpr::Var(name) => {
-                if !self.bound.contains(&name.as_str()) {
+                if !bound.contains(&name.as_str()) {
                     self.mark_symbol_tags(name.as_str());
                 }
             }
             BoogieExpr::App(name, args) => {
                 self.mark_symbol_tags(name.as_str());
                 for a in args {
-                    self.collect_expr(a);
+                    self.collect_expr(a, bound);
                 }
             }
             BoogieExpr::Unary(_, e)
             | BoogieExpr::BvZeroExtend(_, e)
             | BoogieExpr::BvExtract(_, _, e)
             | BoogieExpr::BvToInt(e)
-            | BoogieExpr::IntToBv(_, e) => self.collect_expr(e),
+            | BoogieExpr::IntToBv(_, e) => self.collect_expr(e, bound),
             BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-                self.collect_expr(l);
-                self.collect_expr(r);
+                self.collect_expr(l, bound);
+                self.collect_expr(r, bound);
             }
             BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-                self.collect_expr(c);
-                self.collect_expr(t);
-                self.collect_expr(e);
+                self.collect_expr(c, bound);
+                self.collect_expr(t, bound);
+                self.collect_expr(e, bound);
             }
             BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
                 self.collect_sort(idx_sort);
                 self.collect_sort(val_sort);
-                self.collect_expr(val);
+                self.collect_expr(val, bound);
             }
             BoogieExpr::Let(binds, body) => {
                 for (_, v) in binds {
-                    self.collect_expr(v);
+                    self.collect_expr(v, bound);
                 }
-                let prev = self.bound.len();
+                let prev = bound.len();
                 for (n, _) in binds {
-                    self.bound.push(n.as_str());
+                    bound.push(n.as_str());
                 }
-                self.collect_expr(body);
-                self.bound.truncate(prev);
+                self.collect_expr(body, bound);
+                bound.truncate(prev);
             }
             BoogieExpr::Quant {
                 vars,
@@ -347,18 +313,18 @@ impl<'a, 'b> PruneState<'a, 'b> {
                 body,
                 ..
             } => {
-                let prev = self.bound.len();
+                let prev = bound.len();
                 for (n, s) in vars {
                     self.collect_sort(s);
-                    self.bound.push(n.as_str());
+                    bound.push(n.as_str());
                 }
                 for tg in triggers {
                     for t in tg {
-                        self.collect_expr(t);
+                        self.collect_expr(t, bound);
                     }
                 }
-                self.collect_expr(body);
-                self.bound.truncate(prev);
+                self.collect_expr(body, bound);
+                bound.truncate(prev);
             }
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
@@ -375,14 +341,14 @@ pub fn prune_decls_with_index<'a>(
     plan: &VcPlan,
 ) -> PrunedDecls<'a> {
     let mut state = PruneState::new(index);
-    let mut plan_bound: Vec<&str> = Vec::new();
+    let mut bound: Vec<&str> = Vec::new();
     for (_, sort) in &plan.dsa_vars {
         state.collect_sort(sort);
     }
     for (_, def_expr) in &plan.bool_defs {
-        collect_plan_expr(&mut state, &mut plan_bound, def_expr);
+        state.collect_expr(def_expr, &mut bound);
     }
-    collect_plan_expr(&mut state, &mut plan_bound, &plan.goal_formula);
+    state.collect_expr(&plan.goal_formula, &mut bound);
 
     let mut included = BitSet::new(all_decls.len());
     while let Some(sym_id) = state.worklist.pop_front() {
@@ -419,11 +385,11 @@ pub fn prune_decls_with_index<'a>(
                     }
                     state.collect_sort(ret);
                     if let Some(b) = body {
-                        state.collect_expr(b);
+                        state.collect_expr(b, &mut bound);
                     }
                 }
                 BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
-                    state.collect_expr(expr);
+                    state.collect_expr(expr, &mut bound);
                 }
             }
         }
@@ -438,79 +404,6 @@ pub fn prune_decls_with_index<'a>(
         }
     }
     PrunedDecls { decls, indices }
-}
-
-fn collect_plan_expr<'p>(
-    state: &mut PruneState<'_, '_>,
-    bound: &mut Vec<&'p str>,
-    expr: &'p BoogieExpr,
-) {
-    match expr {
-        BoogieExpr::Var(name) => {
-            if !bound.contains(&name.as_str()) {
-                state.mark_symbol_tags(name.as_str());
-            }
-        }
-        BoogieExpr::App(name, args) => {
-            state.mark_symbol_tags(name.as_str());
-            for a in args {
-                collect_plan_expr(state, bound, a);
-            }
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e) => collect_plan_expr(state, bound, e),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-            collect_plan_expr(state, bound, l);
-            collect_plan_expr(state, bound, r);
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            collect_plan_expr(state, bound, c);
-            collect_plan_expr(state, bound, t);
-            collect_plan_expr(state, bound, e);
-        }
-        BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
-            state.collect_sort(idx_sort);
-            state.collect_sort(val_sort);
-            collect_plan_expr(state, bound, val);
-        }
-        BoogieExpr::Let(binds, body) => {
-            for (_, v) in binds {
-                collect_plan_expr(state, bound, v);
-            }
-            let prev = bound.len();
-            for (n, _) in binds {
-                bound.push(n.as_str());
-            }
-            collect_plan_expr(state, bound, body);
-            bound.truncate(prev);
-        }
-        BoogieExpr::Quant {
-            vars,
-            triggers,
-            body,
-            ..
-        } => {
-            let prev = bound.len();
-            for (n, s) in vars {
-                state.collect_sort(s);
-                bound.push(n.as_str());
-            }
-            for tg in triggers {
-                for t in tg {
-                    collect_plan_expr(state, bound, t);
-                }
-            }
-            collect_plan_expr(state, bound, body);
-            bound.truncate(prev);
-        }
-        BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _) => {}
-    }
 }
 
 #[must_use]

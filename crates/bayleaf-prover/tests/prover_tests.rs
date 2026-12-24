@@ -33,6 +33,20 @@ fn empty_pruned(decls: &[BoogieDecl]) -> PrunedDecls<'_> {
     }
 }
 
+fn konst(name: &str, sort: BoogieSort, unique: bool) -> BoogieDecl {
+    BoogieDecl::Const {
+        name: name.to_owned(),
+        sort,
+        unique,
+        uses: Vec::new(),
+    }
+}
+
+fn assert_proves(decls: &[BoogieDecl], plan: &VcPlan, pruned: &PrunedDecls<'_>, msg: &str) {
+    let cert = try_prove_unsat(decls, plan, pruned).expect(msg);
+    assert_eq!(verify_proof(decls, plan, pruned, &cert), Ok(()));
+}
+
 #[test]
 fn proves_multi_flag_bool_def_chains() {
     let decls = Vec::new();
@@ -72,32 +86,16 @@ fn proves_multi_flag_bool_def_chains() {
         ),
     );
     let pruned = empty_pruned(&decls);
-    let cert = try_prove_unsat(&decls, &plan, &pruned).expect("should prove multi-flag VC");
-    assert_eq!(verify_proof(&decls, &plan, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &plan, &pruned, "should prove multi-flag VC");
 }
 
 #[test]
 fn proves_euf_congruence_transitivity_and_unique_distinct() {
     let decls = vec![
         BoogieDecl::Sort("T".to_owned()),
-        BoogieDecl::Const {
-            name: "a".to_owned(),
-            sort: BoogieSort::Named("T".to_owned()),
-            unique: false,
-            uses: Vec::new(),
-        },
-        BoogieDecl::Const {
-            name: "b".to_owned(),
-            sort: BoogieSort::Named("T".to_owned()),
-            unique: false,
-            uses: Vec::new(),
-        },
-        BoogieDecl::Const {
-            name: "c".to_owned(),
-            sort: BoogieSort::Named("T".to_owned()),
-            unique: false,
-            uses: Vec::new(),
-        },
+        konst("a", BoogieSort::Named("T".to_owned()), false),
+        konst("b", BoogieSort::Named("T".to_owned()), false),
+        konst("c", BoogieSort::Named("T".to_owned()), false),
         BoogieDecl::Function {
             name: "f".to_owned(),
             params: vec![("x".to_owned(), BoogieSort::Named("T".to_owned()))],
@@ -118,23 +116,12 @@ fn proves_euf_congruence_transitivity_and_unique_distinct() {
         )),
     );
     let plan = mk_plan(Vec::new(), Vec::new(), goal);
-    let cert = try_prove_unsat(&decls, &plan, &pruned).expect("should prove EUF congruence");
-    assert_eq!(verify_proof(&decls, &plan, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &plan, &pruned, "should prove EUF congruence");
 
     let udecls = vec![
         BoogieDecl::Sort("Tag".to_owned()),
-        BoogieDecl::Const {
-            name: "t1".to_owned(),
-            sort: BoogieSort::Named("Tag".to_owned()),
-            unique: true,
-            uses: Vec::new(),
-        },
-        BoogieDecl::Const {
-            name: "t2".to_owned(),
-            sort: BoogieSort::Named("Tag".to_owned()),
-            unique: true,
-            uses: Vec::new(),
-        },
+        konst("t1", BoogieSort::Named("Tag".to_owned()), true),
+        konst("t2", BoogieSort::Named("Tag".to_owned()), true),
     ];
     let upruned = empty_pruned(&udecls);
     let uplan = mk_plan(
@@ -142,8 +129,7 @@ fn proves_euf_congruence_transitivity_and_unique_distinct() {
         Vec::new(),
         BoogieExpr::eq(BoogieExpr::var("t1"), BoogieExpr::var("t2")),
     );
-    let ucert = try_prove_unsat(&udecls, &uplan, &upruned).expect("should prove unique distinct");
-    assert_eq!(verify_proof(&udecls, &uplan, &upruned, &ucert), Ok(()));
+    assert_proves(&udecls, &uplan, &upruned, "should prove unique distinct");
 }
 
 #[test]
@@ -218,8 +204,7 @@ fn proves_arrays_and_define_fun_and_ground_axiom_inst() {
             BoogieExpr::var("v"),
         )),
     );
-    let cert = try_prove_unsat(&decls, &arr_same, &pruned).expect("should prove SelectStoreSame");
-    assert_eq!(verify_proof(&decls, &arr_same, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &arr_same, &pruned, "should prove SelectStoreSame");
 
     // SelectStoreDiff
     let arr_diff = mk_plan(
@@ -248,8 +233,7 @@ fn proves_arrays_and_define_fun_and_ground_axiom_inst() {
             )),
         ),
     );
-    let cert = try_prove_unsat(&decls, &arr_diff, &pruned).expect("should prove SelectStoreDiff");
-    assert_eq!(verify_proof(&decls, &arr_diff, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &arr_diff, &pruned, "should prove SelectStoreDiff");
 
     // SelectConstArray
     let const_arr = mk_plan(
@@ -264,8 +248,7 @@ fn proves_arrays_and_define_fun_and_ground_axiom_inst() {
             Box::new(BoogieExpr::var("i")),
         ),
     );
-    let cert = try_prove_unsat(&decls, &const_arr, &pruned).expect("should prove SelectConstArray");
-    assert_eq!(verify_proof(&decls, &const_arr, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &const_arr, &pruned, "should prove SelectConstArray");
 
     // Ground AxiomInst (Unbox_Int(Box_Int(x)) == x)
     let ax_plan = mk_plan(
@@ -279,8 +262,7 @@ fn proves_arrays_and_define_fun_and_ground_axiom_inst() {
             BoogieExpr::var("x"),
         )),
     );
-    let cert = try_prove_unsat(&decls, &ax_plan, &pruned).expect("should prove AxiomInst");
-    assert_eq!(verify_proof(&decls, &ax_plan, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &ax_plan, &pruned, "should prove AxiomInst");
 }
 
 #[test]
@@ -311,25 +293,14 @@ fn proves_lia_difference_logic_cycle_and_strict_int_bounds() {
         Vec::new(),
         cycle_goal,
     );
-    let cert = try_prove_unsat(&decls, &plan, &pruned).expect("should prove LIA cycle");
-    assert_eq!(verify_proof(&decls, &plan, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &plan, &pruned, "should prove LIA cycle");
 }
 
 #[test]
 fn soundness_negative_tests_return_none() {
     let decls = vec![
-        BoogieDecl::Const {
-            name: "c1".to_owned(),
-            sort: BoogieSort::Int,
-            unique: false,
-            uses: Vec::new(),
-        },
-        BoogieDecl::Const {
-            name: "c2".to_owned(),
-            sort: BoogieSort::Int,
-            unique: false,
-            uses: Vec::new(),
-        },
+        konst("c1", BoogieSort::Int, false),
+        konst("c2", BoogieSort::Int, false),
     ];
     let pruned = empty_pruned(&decls);
 
@@ -380,18 +351,8 @@ fn soundness_negative_tests_return_none() {
 #[allow(clippy::too_many_lines)]
 fn checker_rejects_every_forged_proof_variant() {
     let decls = vec![
-        BoogieDecl::Const {
-            name: "c1".to_owned(),
-            sort: BoogieSort::Int,
-            unique: false,
-            uses: Vec::new(),
-        },
-        BoogieDecl::Const {
-            name: "c2".to_owned(),
-            sort: BoogieSort::Int,
-            unique: false,
-            uses: Vec::new(),
-        },
+        konst("c1", BoogieSort::Int, false),
+        konst("c2", BoogieSort::Int, false),
         BoogieDecl::Axiom {
             expr: BoogieExpr::BoolLit(false),
             uses: Vec::new(),
@@ -410,16 +371,17 @@ fn checker_rejects_every_forged_proof_variant() {
         ),
     );
 
-    let check = |steps: Vec<ProofStep>, end: RefutationEnd| {
+    let check_plan = |plan: &VcPlan, steps: Vec<ProofStep>, end: RefutationEnd| {
         verify_proof(
             &decls,
-            &plan,
+            plan,
             &pruned_no_ax,
             &ProofCert {
                 root: Refutation { steps, end },
             },
         )
     };
+    let check = |steps: Vec<ProofStep>, end: RefutationEnd| check_plan(&plan, steps, end);
 
     // Out-of-bounds FactId
     assert!(matches!(
@@ -499,54 +461,36 @@ fn checker_rejects_every_forged_proof_variant() {
         ),
     );
     assert!(matches!(
-        verify_proof(
-            &decls,
+        check_plan(
             &int_plan,
-            &pruned_no_ax,
-            &ProofCert {
-                root: Refutation {
-                    steps: vec![ProofStep::Goal, ProofStep::AndElimLeft(FactId(0))],
-                    end: RefutationEnd::FarkasLia {
-                        terms: vec![(FactId(1), 1)],
-                    },
-                },
+            vec![ProofStep::Goal, ProofStep::AndElimLeft(FactId(0))],
+            RefutationEnd::FarkasLia {
+                terms: vec![(FactId(1), 1)],
             }
         ),
         Err(ProofError::InvalidFarkasResidual)
     ));
     assert!(matches!(
-        verify_proof(
-            &decls,
+        check_plan(
             &int_plan,
-            &pruned_no_ax,
-            &ProofCert {
-                root: Refutation {
-                    steps: vec![
-                        ProofStep::Goal,
-                        ProofStep::AndElimLeft(FactId(0)),
-                        ProofStep::AndElimRight(FactId(0)),
-                    ],
-                    end: RefutationEnd::FarkasLia {
-                        terms: vec![(FactId(1), 1), (FactId(2), 1)],
-                    },
-                },
+            vec![
+                ProofStep::Goal,
+                ProofStep::AndElimLeft(FactId(0)),
+                ProofStep::AndElimRight(FactId(0)),
+            ],
+            RefutationEnd::FarkasLia {
+                terms: vec![(FactId(1), 1), (FactId(2), 1)],
             }
         ),
         Err(ProofError::InvalidFarkasResidual)
     ));
     // Farkas i128 overflow
     assert!(matches!(
-        verify_proof(
-            &decls,
+        check_plan(
             &int_plan,
-            &pruned_no_ax,
-            &ProofCert {
-                root: Refutation {
-                    steps: vec![ProofStep::Goal, ProofStep::AndElimLeft(FactId(0))],
-                    end: RefutationEnd::FarkasLia {
-                        terms: vec![(FactId(1), i128::MAX)],
-                    },
-                },
+            vec![ProofStep::Goal, ProofStep::AndElimLeft(FactId(0))],
+            RefutationEnd::FarkasLia {
+                terms: vec![(FactId(1), i128::MAX)],
             }
         ),
         Err(ProofError::ArithmeticOverflow)
@@ -634,6 +578,5 @@ fn bool_eval_true_does_not_loop_and_false_proves() {
             BoogieExpr::int(3),
         ),
     );
-    let cert = try_prove_unsat(&decls, &unsat_false, &pruned).expect("should prove 1+1==3 false");
-    assert_eq!(verify_proof(&decls, &unsat_false, &pruned, &cert), Ok(()));
+    assert_proves(&decls, &unsat_false, &pruned, "should prove 1+1==3 false");
 }

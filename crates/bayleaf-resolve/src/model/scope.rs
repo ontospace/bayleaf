@@ -57,19 +57,15 @@ pub enum ValueDef {
 
 impl ModuleScope {
     pub fn insert_value(&mut self, name: String, def: ValueDef) {
-        match self.values.remove(&name) {
-            None => {
-                self.values.insert(name, def);
-            }
+        let def = match self.values.remove(&name) {
+            None => def,
             Some(ValueDef::Overloaded(mut list)) => {
                 list.push(def);
-                self.values.insert(name, ValueDef::Overloaded(list));
+                ValueDef::Overloaded(list)
             }
-            Some(existing) => {
-                self.values
-                    .insert(name, ValueDef::Overloaded(vec![existing, def]));
-            }
-        }
+            Some(existing) => ValueDef::Overloaded(vec![existing, def]),
+        };
+        self.values.insert(name, def);
     }
 }
 
@@ -174,13 +170,8 @@ impl Default for ResolverCtx {
 impl ResolverCtx {
     #[must_use]
     pub fn new() -> Self {
-        let root_mod = ModuleScope {
-            path: Vec::new(),
-            parent: None,
-            ..ModuleScope::default()
-        };
         Self {
-            modules: vec![root_mod],
+            modules: vec![ModuleScope::default()],
             unifier: TypeUnifier::new(),
             program: ResolvedProgram::default(),
             diagnostics: Vec::new(),
@@ -330,16 +321,9 @@ impl ResolverCtx {
         if path.is_empty() {
             return Some(start_mod);
         }
-        let mut chain = Vec::new();
-        let mut visited_mods = HashSet::new();
-        let mut cur_opt = Some(start_mod);
-        while let Some(cur) = cur_opt {
-            if visited_mods.insert(cur) {
-                chain.push(cur);
-            }
-            cur_opt = self.modules.get(cur).and_then(|m| m.parent);
-        }
-        if start_mod != 0 && !visited_mods.contains(&0) {
+        let mut chain: Vec<usize> =
+            std::iter::successors(Some(start_mod), |&cur| self.parent_module(cur)).collect();
+        if !chain.contains(&0) {
             chain.push(0);
         }
         if let Some(found) = self.lookup_module_direct(start_mod, path) {
@@ -358,17 +342,19 @@ impl ResolverCtx {
         {
             return Some(found);
         }
-        for &scope_mod in &chain {
-            if let Some(found) = self.lookup_module_via_opened(scope_mod, path) {
-                return Some(found);
-            }
-            if scope_mod != start_mod
-                && let Some(found) = self.lookup_module_direct(scope_mod, path)
-            {
-                return Some(found);
-            }
-        }
-        None
+        chain.iter().find_map(|&scope_mod| {
+            self.lookup_module_via_opened(scope_mod, path).or_else(|| {
+                if scope_mod == start_mod {
+                    None
+                } else {
+                    self.lookup_module_direct(scope_mod, path)
+                }
+            })
+        })
+    }
+
+    fn parent_module(&self, mod_idx: usize) -> Option<usize> {
+        self.modules.get(mod_idx).and_then(|m| m.parent)
     }
 
     fn lookup_module_direct(&self, scope_mod: usize, path: &[String]) -> Option<usize> {
@@ -389,27 +375,18 @@ impl ResolverCtx {
     ) -> Option<usize> {
         let first = path.first()?;
         let scope = self.modules.get(scope_mod)?;
-        for &opened in &scope.opened_imports {
-            if let Some(&sub) = self
-                .modules
-                .get(opened)
-                .and_then(|m| m.submodules.get(first))
-                && let Some(found) = self.walk_submodules(sub, path.get(1..).unwrap_or(&[]))
-            {
-                return Some(found);
-            }
-        }
-        None
+        scope.opened_imports.iter().find_map(|&opened| {
+            let &sub = self.modules.get(opened)?.submodules.get(first)?;
+            self.walk_submodules(sub, path.get(1..).unwrap_or(&[]))
+        })
     }
 
     fn lookup_module_via_opened(&self, scope_mod: usize, path: &[String]) -> Option<usize> {
         let scope = self.modules.get(scope_mod)?;
-        for &opened in &scope.opened_imports {
-            if let Some(found) = self.walk_submodules(opened, path) {
-                return Some(found);
-            }
-        }
-        None
+        scope
+            .opened_imports
+            .iter()
+            .find_map(|&opened| self.walk_submodules(opened, path))
     }
 
     fn walk_submodules(&self, mut cur: usize, rest: &[String]) -> Option<usize> {
@@ -434,19 +411,11 @@ impl ResolverCtx {
             .and_then(|m| m.default_export_view)
         {
             // Inside `target_mod` or its descendant submodules, full internal visibility applies.
-            let mut cur = Some(viewer_mod);
-            let mut depth = 0usize;
-            while let Some(c) = cur {
-                if c == target_mod {
-                    return target_mod;
-                }
-                depth += 1;
-                if depth > 64 {
-                    break;
-                }
-                cur = self.modules.get(c).and_then(|m| m.parent);
-            }
-            return def_v;
+            // simple: ancestor walk capped at 65 links.
+            let inside = std::iter::successors(Some(viewer_mod), |&c| self.parent_module(c))
+                .take(65)
+                .any(|c| c == target_mod);
+            return if inside { target_mod } else { def_v };
         }
         target_mod
     }
@@ -464,19 +433,12 @@ impl ResolverCtx {
         let Some(m) = self.modules.get(mod_idx) else {
             return false;
         };
-        if m.revealed_datatypes.contains(&dt_id) {
-            return true;
-        }
-        for &opened in &m.opened_imports {
-            if self
-                .modules
-                .get(opened)
-                .is_some_and(|om| om.revealed_datatypes.contains(&dt_id))
-            {
-                return true;
-            }
-        }
-        false
+        m.revealed_datatypes.contains(&dt_id)
+            || m.opened_imports.iter().any(|&opened| {
+                self.modules
+                    .get(opened)
+                    .is_some_and(|om| om.revealed_datatypes.contains(&dt_id))
+            })
     }
 
     #[must_use]
@@ -488,23 +450,21 @@ impl ResolverCtx {
             let m = self.lookup_module_path(mod_idx, path.get(..path.len() - 1).unwrap_or(&[]))?;
             self.effective_mod_view(mod_idx, m)
         };
-        if let Some(td) = self.lookup_type_direct(target_mod, last) {
-            return Some(td);
-        }
-        None
+        self.lookup_type_direct(target_mod, last)
     }
 
     fn lookup_type_direct(&self, target_mod: usize, name: &str) -> Option<TypeDef> {
         let scope = self.modules.get(target_mod)?;
-        if let Some(td) = scope.types.get(name) {
-            return Some(td.clone());
-        }
-        for &opened in &scope.opened_imports {
-            if let Some(td) = self.modules.get(opened).and_then(|m| m.types.get(name)) {
-                return Some(td.clone());
-            }
-        }
-        None
+        scope
+            .types
+            .get(name)
+            .or_else(|| {
+                scope
+                    .opened_imports
+                    .iter()
+                    .find_map(|&opened| self.modules.get(opened)?.types.get(name))
+            })
+            .cloned()
     }
 
     /// Emits an ambiguity diagnostic if an unqualified type name matches >=2 distinct opened-import targets.
@@ -605,25 +565,18 @@ impl ResolverCtx {
 
     #[must_use]
     pub fn lookup_value_in_mod(&self, mod_idx: usize, name: &str) -> Option<ValueDef> {
-        if let Some(vd) = self.modules[mod_idx].values.get(name) {
-            return Some(vd.clone());
-        }
-        for &opened in &self.modules[mod_idx].opened_imports {
-            if let Some(vd) = self.modules[opened].values.get(name) {
-                return Some(vd.clone());
-            }
-        }
-        if mod_idx != 0 {
-            if let Some(vd) = self.modules[0].values.get(name) {
-                return Some(vd.clone());
-            }
-            for &opened in &self.modules[0].opened_imports {
-                if let Some(vd) = self.modules[opened].values.get(name) {
-                    return Some(vd.clone());
-                }
-            }
-        }
-        None
+        let find_from = |idx: usize| {
+            let scope = &self.modules[idx];
+            scope.values.get(name).or_else(|| {
+                scope
+                    .opened_imports
+                    .iter()
+                    .find_map(|&opened| self.modules[opened].values.get(name))
+            })
+        };
+        find_from(mod_idx)
+            .or_else(|| if mod_idx == 0 { None } else { find_from(0) })
+            .cloned()
     }
 
     #[must_use]
@@ -780,11 +733,6 @@ impl LocalScope {
 
     #[must_use]
     pub fn lookup(&self, name: &str) -> Option<&LocalBinding> {
-        for frame in self.frames.iter().rev() {
-            if let Some(b) = frame.get(name) {
-                return Some(b);
-            }
-        }
-        None
+        self.frames.iter().rev().find_map(|frame| frame.get(name))
     }
 }

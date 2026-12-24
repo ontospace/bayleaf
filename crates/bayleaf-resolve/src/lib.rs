@@ -2,6 +2,8 @@ pub mod model;
 pub mod passes;
 pub mod validate;
 
+use std::collections::HashSet;
+
 use bayleaf_core::{DafnyOptions, Diagnostic};
 use bayleaf_syntax::LoadedUnit;
 
@@ -78,162 +80,83 @@ pub fn resolve_units(
 #[allow(clippy::too_many_lines)]
 fn finalize_program_types(ctx: &mut ResolverCtx) {
     let unifier = &ctx.unifier;
+    let fin = Finalizer {
+        unifier,
+        keep: HashSet::new(),
+    };
     for s in &mut ctx.program.subsets {
-        s.base = default_proxy(&unifier.resolve(&s.base));
-        s.binder.ty = default_proxy(&unifier.resolve(&s.binder.ty));
-        finalize_expr_types(unifier, &mut s.constraint);
+        fin.ty(&mut s.base);
+        fin.ty(&mut s.binder.ty);
+        fin.expr(&mut s.constraint);
         if let TypedWitness::Expr(w) = &mut s.witness {
-            finalize_expr_types(unifier, w);
+            fin.expr(w);
         }
     }
     for n in &mut ctx.program.newtypes {
-        n.base = default_proxy(&unifier.resolve(&n.base));
-        n.extends = n
-            .extends
-            .iter()
-            .map(|e| default_proxy(&unifier.resolve(e)))
-            .collect();
-        if let Some(b) = &mut n.binder {
-            b.ty = default_proxy(&unifier.resolve(&b.ty));
-        }
-        if let Some(c) = &mut n.constraint {
-            finalize_expr_types(unifier, c);
-        }
+        fin.ty(&mut n.base);
+        fin.tys(&mut n.extends);
+        fin.vars(&mut n.binder);
+        fin.exprs(&mut n.constraint);
         if let TypedWitness::Expr(w) = &mut n.witness {
-            finalize_expr_types(unifier, w);
+            fin.expr(w);
         }
     }
     for c in &mut ctx.program.classes {
-        c.extends = c
-            .extends
-            .iter()
-            .map(|e| default_proxy(&unifier.resolve(e)))
-            .collect();
-        for f in &mut c.fields {
-            f.ty = default_proxy(&unifier.resolve(&f.ty));
-        }
-        if let Some(body) = &mut c.iterator_body {
-            for s in body {
-                finalize_stmt_types_keep(unifier, &std::collections::HashSet::new(), s);
-            }
-        }
+        fin.tys(&mut c.extends);
+        fin.tys(c.fields.iter_mut().map(|f| &mut f.ty));
+        fin.stmts(c.iterator_body.iter_mut().flatten());
     }
     for t in &mut ctx.program.traits {
-        t.extends = t
-            .extends
-            .iter()
-            .map(|e| default_proxy(&unifier.resolve(e)))
-            .collect();
-        for f in &mut t.fields {
-            f.ty = default_proxy(&unifier.resolve(&f.ty));
-        }
+        fin.tys(&mut t.extends);
+        fin.tys(t.fields.iter_mut().map(|f| &mut f.ty));
     }
     for c in &mut ctx.program.consts {
-        c.ty = default_proxy(&unifier.resolve(&c.ty));
-        if let Some(init) = &mut c.init {
-            finalize_expr_types(unifier, init);
-        }
+        fin.ty(&mut c.ty);
+        fin.exprs(&mut c.init);
     }
     for o in &mut ctx.program.opaques {
-        o.extends = o
-            .extends
-            .iter()
-            .map(|e| default_proxy(&unifier.resolve(e)))
-            .collect();
+        fin.tys(&mut o.extends);
     }
     for d in &mut ctx.program.datatypes {
-        d.extends = d
-            .extends
-            .iter()
-            .map(|e| default_proxy(&unifier.resolve(e)))
-            .collect();
-        for c in &mut d.ctors {
-            for p in &mut c.params {
-                p.ty = default_proxy(&unifier.resolve(&p.ty));
-                if let Some(def) = &mut p.default {
-                    finalize_expr_types(unifier, def);
-                }
-            }
+        fin.tys(&mut d.extends);
+        for p in d.ctors.iter_mut().flat_map(|c| &mut c.params) {
+            fin.ty(&mut p.ty);
+            fin.exprs(p.default.as_deref_mut());
         }
     }
     for f in &mut ctx.program.functions {
-        let mut keep = std::collections::HashSet::new();
-        for p in &f.params {
-            collect_proxy_ids(&unifier.resolve(&p.ty), &mut keep);
-        }
-        for p in &mut f.params {
-            p.ty = default_proxy_except(&unifier.resolve(&p.ty), &keep);
-            if let Some(def) = &mut p.default {
-                finalize_expr_types_keep(unifier, &keep, def);
-            }
-        }
-        f.return_ty = default_proxy_except(&unifier.resolve(&f.return_ty), &keep);
-        if let Some(rv) = &mut f.return_var {
-            rv.ty = default_proxy_except(&unifier.resolve(&rv.ty), &keep);
-        }
-        if let Some(b) = &mut f.body {
-            finalize_expr_types_keep(unifier, &keep, b);
-        }
-        for s in &mut f.requires {
-            finalize_expr_types_keep(unifier, &keep, &mut s.expr);
-        }
-        for s in &mut f.ensures {
-            finalize_expr_types_keep(unifier, &keep, &mut s.expr);
-        }
-        for r in &mut f.reads {
-            finalize_expr_types_keep(unifier, &keep, r);
-        }
-        for d in &mut f.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                finalize_expr_types_keep(unifier, &keep, e);
-            }
-        }
-        if let Some(stmts) = &mut f.by_method {
-            for s in stmts {
-                finalize_stmt_types_keep(unifier, &keep, s);
-            }
-        }
+        let fin = Finalizer::keeping_param_proxies(unifier, &f.params);
+        fin.params(&mut f.params);
+        fin.ty(&mut f.return_ty);
+        fin.vars(&mut f.return_var);
+        fin.exprs(&mut f.body);
+        fin.exprs(
+            f.requires
+                .iter_mut()
+                .chain(&mut f.ensures)
+                .map(|s| &mut s.expr),
+        );
+        fin.exprs(&mut f.reads);
+        fin.decreases(&mut f.decreases);
+        fin.stmts(f.by_method.iter_mut().flatten());
     }
     for m in &mut ctx.program.methods {
-        let mut keep = std::collections::HashSet::new();
-        for p in &m.params {
-            collect_proxy_ids(&unifier.resolve(&p.ty), &mut keep);
-        }
-        for p in &mut m.params {
-            p.ty = default_proxy_except(&unifier.resolve(&p.ty), &keep);
-            if let Some(def) = &mut p.default {
-                finalize_expr_types_keep(unifier, &keep, def);
-            }
-        }
-        for r in &mut m.returns {
-            r.ty = default_proxy_except(&unifier.resolve(&r.ty), &keep);
-        }
-        for s in &mut m.requires {
-            finalize_expr_types_keep(unifier, &keep, &mut s.expr);
-        }
-        for s in &mut m.ensures {
-            finalize_expr_types_keep(unifier, &keep, &mut s.expr);
-        }
-        for r in &mut m.reads {
-            finalize_expr_types_keep(unifier, &keep, r);
-        }
-        for md in &mut m.modifies {
-            finalize_expr_types_keep(unifier, &keep, md);
-        }
-        for d in &mut m.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                finalize_expr_types_keep(unifier, &keep, e);
-            }
-        }
-        if let Some(stmts) = &mut m.body {
-            for s in stmts {
-                finalize_stmt_types_keep(unifier, &keep, s);
-            }
-        }
+        let fin = Finalizer::keeping_param_proxies(unifier, &m.params);
+        fin.params(&mut m.params);
+        fin.vars(&mut m.returns);
+        fin.exprs(
+            m.requires
+                .iter_mut()
+                .chain(&mut m.ensures)
+                .map(|s| &mut s.expr),
+        );
+        fin.exprs(m.reads.iter_mut().chain(&mut m.modifies));
+        fin.decreases(&mut m.decreases);
+        fin.stmts(m.body.iter_mut().flatten());
     }
 }
 
-fn collect_proxy_ids(ty: &Ty, out: &mut std::collections::HashSet<u32>) {
+fn collect_proxy_ids(ty: &Ty, out: &mut HashSet<u32>) {
     match ty {
         Ty::Proxy(id) => {
             out.insert(*id);
@@ -247,7 +170,7 @@ fn collect_proxy_ids(ty: &Ty, out: &mut std::collections::HashSet<u32>) {
     }
 }
 
-fn default_proxy_except(ty: &Ty, keep: &std::collections::HashSet<u32>) -> Ty {
+fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
     match ty {
         Ty::Proxy(id) if !keep.contains(id) => Ty::Int,
         Ty::Proxy(_) => ty.clone(),
@@ -255,601 +178,467 @@ fn default_proxy_except(ty: &Ty, keep: &std::collections::HashSet<u32>) -> Ty {
     }
 }
 
-fn default_proxy(ty: &Ty) -> Ty {
-    default_proxy_except(ty, &std::collections::HashSet::new())
+/// Writes solved types back into the HIR, defaulting unsolved proxies outside `keep` to `int`.
+struct Finalizer<'u> {
+    unifier: &'u model::unify::TypeUnifier,
+    keep: HashSet<u32>,
 }
 
-fn finalize_expr_types(unifier: &model::unify::TypeUnifier, expr: &mut TypedExpr) {
-    finalize_expr_types_keep(unifier, &std::collections::HashSet::new(), expr);
-}
-
-#[allow(clippy::too_many_lines)]
-fn finalize_expr_types_keep(
-    unifier: &model::unify::TypeUnifier,
-    keep: &std::collections::HashSet<u32>,
-    expr: &mut TypedExpr,
-) {
-    expr.ty = default_proxy_except(&unifier.resolve(&expr.ty), keep);
-    match &mut expr.kind {
-        TypedExprKind::Tuple(xs)
-        | TypedExprKind::SeqDisplay(xs)
-        | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs) => {
-            for x in xs {
-                finalize_expr_types_keep(unifier, keep, x);
-            }
+impl<'u> Finalizer<'u> {
+    fn keeping_param_proxies(
+        unifier: &'u model::unify::TypeUnifier,
+        params: &[VarDeclHir],
+    ) -> Self {
+        let mut keep = HashSet::new();
+        for p in params {
+            collect_proxy_ids(&unifier.resolve(&p.ty), &mut keep);
         }
-        TypedExprKind::DatatypeCtor {
-            type_args, args, ..
-        }
-        | TypedExprKind::NewObject {
-            type_args, args, ..
-        } => {
-            for ta in type_args {
-                *ta = default_proxy_except(&unifier.resolve(ta), keep);
-            }
-            for x in args {
-                finalize_expr_types_keep(unifier, keep, x);
-            }
-        }
-        TypedExprKind::Cast { expr: e, to } => {
-            *to = default_proxy_except(&unifier.resolve(to), keep);
-            finalize_expr_types_keep(unifier, keep, e);
-        }
-        TypedExprKind::IsType { expr: e, target } => {
-            *target = default_proxy_except(&unifier.resolve(target), keep);
-            finalize_expr_types_keep(unifier, keep, e);
-        }
-        TypedExprKind::Unary { expr: e, .. }
-        | TypedExprKind::Cardinality(e)
-        | TypedExprKind::TupleIndex { receiver: e, .. }
-        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
-        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
-        | TypedExprKind::MultiSetFrom(e)
-        | TypedExprKind::MapMember { receiver: e, .. }
-        | TypedExprKind::RealFloor(e)
-        | TypedExprKind::Old { expr: e, .. }
-        | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => finalize_expr_types_keep(unifier, keep, e),
-        TypedExprKind::Binary { left, right, .. } => {
-            finalize_expr_types_keep(unifier, keep, left);
-            finalize_expr_types_keep(unifier, keep, right);
-        }
-        TypedExprKind::PrefixEq { k, left, right, .. } => {
-            finalize_expr_types_keep(unifier, keep, k);
-            finalize_expr_types_keep(unifier, keep, left);
-            finalize_expr_types_keep(unifier, keep, right);
-        }
-        TypedExprKind::ChainedRel { first, ops } => {
-            finalize_expr_types_keep(unifier, keep, first);
-            for (_, r) in ops {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-        }
-        TypedExprKind::SeqComprehension { len, init } => {
-            finalize_expr_types_keep(unifier, keep, len);
-            finalize_expr_types_keep(unifier, keep, init);
-        }
-        TypedExprKind::MapDisplay { entries, .. } => {
-            for (k, v) in entries {
-                finalize_expr_types_keep(unifier, keep, k);
-                finalize_expr_types_keep(unifier, keep, v);
-            }
-        }
-        TypedExprKind::SetComprehension {
-            binders,
-            range,
-            term,
-            map_val,
-            triggers,
-            ..
-        } => {
-            for b in binders {
-                b.ty = default_proxy_except(&unifier.resolve(&b.ty), keep);
-            }
-            if let Some(r) = range {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            if let Some(t) = term {
-                finalize_expr_types_keep(unifier, keep, t);
-            }
-            if let Some(v) = map_val {
-                finalize_expr_types_keep(unifier, keep, v);
-            }
-            for tg in triggers {
-                for t in tg {
-                    finalize_expr_types_keep(unifier, keep, t);
-                }
-            }
-        }
-        TypedExprKind::DatatypeUpdate {
-            receiver, updates, ..
-        } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-            for (_, v) in updates {
-                finalize_expr_types_keep(unifier, keep, v);
-            }
-        }
-        TypedExprKind::FunctionCall {
-            type_args,
-            receiver,
-            prefix_k,
-            args,
-            ..
-        } => {
-            for t in type_args {
-                *t = default_proxy_except(&unifier.resolve(t), keep);
-            }
-            if let Some(r) = receiver {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            if let Some(k) = prefix_k {
-                finalize_expr_types_keep(unifier, keep, k);
-            }
-            for a in args {
-                finalize_expr_types_keep(unifier, keep, a);
-            }
-        }
-        TypedExprKind::Apply { callee, args }
-        | TypedExprKind::ArrowRequires { callee, args }
-        | TypedExprKind::ArrowReads { callee, args } => {
-            finalize_expr_types_keep(unifier, keep, callee);
-            for a in args {
-                finalize_expr_types_keep(unifier, keep, a);
-            }
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-            for i in indices {
-                finalize_expr_types_keep(unifier, keep, i);
-            }
-        }
-        TypedExprKind::IndexUpdate {
-            receiver,
-            index,
-            value,
-        } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-            finalize_expr_types_keep(unifier, keep, index);
-            finalize_expr_types_keep(unifier, keep, value);
-        }
-        TypedExprKind::Slice {
-            receiver,
-            start,
-            end,
-        } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-            if let Some(s) = start {
-                finalize_expr_types_keep(unifier, keep, s);
-            }
-            if let Some(e) = end {
-                finalize_expr_types_keep(unifier, keep, e);
-            }
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            finalize_expr_types_keep(unifier, keep, cond);
-            finalize_expr_types_keep(unifier, keep, then_branch);
-            finalize_expr_types_keep(unifier, keep, else_branch);
-        }
-        TypedExprKind::Let {
-            vars, rhs, body, ..
-        } => {
-            for v in vars {
-                v.ty = default_proxy_except(&unifier.resolve(&v.ty), keep);
-            }
-            for r in rhs {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            finalize_expr_types_keep(unifier, keep, body);
-        }
-        TypedExprKind::Match { scrutinee, cases } => {
-            finalize_expr_types_keep(unifier, keep, scrutinee);
-            for c in cases {
-                finalize_pattern_types_keep(unifier, keep, &mut c.pattern);
-                finalize_expr_types_keep(unifier, keep, &mut c.body);
-            }
-        }
-        TypedExprKind::Quantifier {
-            binders,
-            range,
-            body,
-            triggers,
-            ..
-        } => {
-            for b in binders {
-                b.ty = default_proxy_except(&unifier.resolve(&b.ty), keep);
-            }
-            if let Some(r) = range {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            finalize_expr_types_keep(unifier, keep, body);
-            for tg in triggers {
-                for t in tg {
-                    finalize_expr_types_keep(unifier, keep, t);
-                }
-            }
-        }
-        TypedExprKind::Lambda {
-            params,
-            requires,
-            reads,
-            body,
-            ..
-        } => {
-            for p in params {
-                p.ty = default_proxy_except(&unifier.resolve(&p.ty), keep);
-            }
-            for r in requires {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            for r in reads {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            finalize_expr_types_keep(unifier, keep, body);
-        }
-        TypedExprKind::StmtExpr { stmt, expr } => {
-            finalize_stmt_types_keep(unifier, keep, stmt);
-            finalize_expr_types_keep(unifier, keep, expr);
-        }
-        TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-        }
-        TypedExprKind::NewArray {
-            elem_ty,
-            dims,
-            init,
-        } => {
-            *elem_ty = default_proxy_except(&unifier.resolve(elem_ty), keep);
-            for d in dims {
-                finalize_expr_types_keep(unifier, keep, d);
-            }
-            if let Some(i) = init {
-                finalize_expr_types_keep(unifier, keep, i);
-            }
-        }
-        TypedExprKind::Unchanged { exprs, .. } => {
-            for e in exprs {
-                finalize_expr_types_keep(unifier, keep, e);
-            }
-        }
-        TypedExprKind::MemLoc {
-            receiver, indices, ..
-        } => {
-            if let Some(r) = receiver {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            for i in indices {
-                finalize_expr_types_keep(unifier, keep, i);
-            }
-        }
-        TypedExprKind::ConstRef(_, _, Some(r)) => finalize_expr_types_keep(unifier, keep, r),
-        TypedExprKind::BoolLit(_)
-        | TypedExprKind::IntLit(_)
-        | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(..)
-        | TypedExprKind::StringLit(..)
-        | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _, None)
-        | TypedExprKind::This
-        | TypedExprKind::Null
-        | TypedExprKind::Error
-        | TypedExprKind::Unreachable => {}
+        Self { unifier, keep }
     }
-}
 
-fn finalize_pattern_types_keep(
-    unifier: &model::unify::TypeUnifier,
-    keep: &std::collections::HashSet<u32>,
-    pat: &mut TypedPattern,
-) {
-    match pat {
-        TypedPattern::Wildcard(t, _) => *t = default_proxy_except(&unifier.resolve(t), keep),
-        TypedPattern::Var(v) => v.ty = default_proxy_except(&unifier.resolve(&v.ty), keep),
-        TypedPattern::Lit(e) => finalize_expr_types_keep(unifier, keep, e),
-        TypedPattern::Ctor {
-            type_args,
-            args,
-            ty,
-            ..
-        } => {
-            *ty = default_proxy_except(&unifier.resolve(ty), keep);
-            for ta in type_args {
-                *ta = default_proxy_except(&unifier.resolve(ta), keep);
-            }
-            for a in args {
-                finalize_pattern_types_keep(unifier, keep, a);
-            }
-        }
-        TypedPattern::Tuple { elems, ty, .. } => {
-            *ty = default_proxy_except(&unifier.resolve(ty), keep);
-            for e in elems {
-                finalize_pattern_types_keep(unifier, keep, e);
-            }
-        }
-        TypedPattern::Or {
-            left, right, ty, ..
-        } => {
-            *ty = default_proxy_except(&unifier.resolve(ty), keep);
-            finalize_pattern_types_keep(unifier, keep, left);
-            finalize_pattern_types_keep(unifier, keep, right);
+    fn ty(&self, ty: &mut Ty) {
+        *ty = default_proxy_except(&self.unifier.resolve(ty), &self.keep);
+    }
+
+    fn tys<'a>(&self, tys: impl IntoIterator<Item = &'a mut Ty>) {
+        for t in tys {
+            self.ty(t);
         }
     }
-}
 
-fn finalize_assign_lhs_types_keep(
-    unifier: &model::unify::TypeUnifier,
-    keep: &std::collections::HashSet<u32>,
-    lhs: &mut TypedAssignLhs,
-) {
-    match lhs {
-        TypedAssignLhs::Local(_, _, t, _) => {
-            *t = default_proxy_except(&unifier.resolve(t), keep);
-        }
-        TypedAssignLhs::Field { receiver, ty, .. } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-            *ty = default_proxy_except(&unifier.resolve(ty), keep);
-        }
-        TypedAssignLhs::Index {
-            receiver,
-            indices,
-            ty,
-            ..
-        } => {
-            finalize_expr_types_keep(unifier, keep, receiver);
-            for i in indices {
-                finalize_expr_types_keep(unifier, keep, i);
-            }
-            *ty = default_proxy_except(&unifier.resolve(ty), keep);
+    fn vars<'a>(&self, vars: impl IntoIterator<Item = &'a mut VarDeclHir>) {
+        for v in vars {
+            self.ty(&mut v.ty);
         }
     }
-}
 
-#[allow(clippy::too_many_lines)]
-fn finalize_stmt_types_keep(
-    unifier: &model::unify::TypeUnifier,
-    keep: &std::collections::HashSet<u32>,
-    stmt: &mut TypedStmt,
-) {
-    match &mut stmt.kind {
-        TypedStmtKind::Block(xs) => {
-            for s in xs {
-                finalize_stmt_types_keep(unifier, keep, s);
+    fn params(&self, params: &mut [VarDeclHir]) {
+        for p in params {
+            self.ty(&mut p.ty);
+            self.exprs(p.default.as_deref_mut());
+        }
+    }
+
+    fn exprs<'a>(&self, exprs: impl IntoIterator<Item = &'a mut TypedExpr>) {
+        for e in exprs {
+            self.expr(e);
+        }
+    }
+
+    fn decreases(&self, decreases: &mut [TypedDecreases]) {
+        for d in decreases {
+            if let TypedDecreases::Expr(e) = d {
+                self.expr(e);
             }
         }
-        TypedStmtKind::Opaque { ensures, body } => {
-            for s in ensures {
-                finalize_expr_types_keep(unifier, keep, &mut s.expr);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn expr(&self, expr: &mut TypedExpr) {
+        self.ty(&mut expr.ty);
+        match &mut expr.kind {
+            TypedExprKind::Tuple(xs)
+            | TypedExprKind::SeqDisplay(xs)
+            | TypedExprKind::SetDisplay { elems: xs, .. }
+            | TypedExprKind::MultiSetDisplay(xs)
+            | TypedExprKind::Unchanged { exprs: xs, .. } => self.exprs(xs),
+            TypedExprKind::DatatypeCtor {
+                type_args, args, ..
             }
-            for s in body {
-                finalize_stmt_types_keep(unifier, keep, s);
+            | TypedExprKind::NewObject {
+                type_args, args, ..
+            } => {
+                self.tys(type_args);
+                self.exprs(args);
             }
-        }
-        TypedStmtKind::VarDecl { vars, init } => {
-            for v in vars {
-                v.ty = default_proxy_except(&unifier.resolve(&v.ty), keep);
+            TypedExprKind::Cast { expr: e, to: ty }
+            | TypedExprKind::IsType {
+                expr: e,
+                target: ty,
+            } => {
+                self.ty(ty);
+                self.expr(e);
             }
-            if let Some(TypedVarInit::Assign(rs)) = init {
-                for r in rs {
-                    if let TypedAssignRhs::Expr(e) = r {
-                        finalize_expr_types_keep(unifier, keep, e);
-                    }
-                }
-            } else if let Some(TypedVarInit::SuchThat { predicate: e, .. }) = init {
-                finalize_expr_types_keep(unifier, keep, e);
+            TypedExprKind::Unary { expr: e, .. }
+            | TypedExprKind::Cardinality(e)
+            | TypedExprKind::TupleIndex { receiver: e, .. }
+            | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+            | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+            | TypedExprKind::MultiSetFrom(e)
+            | TypedExprKind::MapMember { receiver: e, .. }
+            | TypedExprKind::RealFloor(e)
+            | TypedExprKind::Old { expr: e, .. }
+            | TypedExprKind::Fresh { expr: e, .. }
+            | TypedExprKind::Allocated(e)
+            | TypedExprKind::FieldRead { receiver: e, .. }
+            | TypedExprKind::ArrayLength { receiver: e, .. }
+            | TypedExprKind::ConstRef(_, _, Some(e)) => self.expr(e),
+            TypedExprKind::Binary { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
             }
-        }
-        TypedStmtKind::Assign { lhs, rhs } => {
-            for l in lhs {
-                finalize_assign_lhs_types_keep(unifier, keep, l);
+            TypedExprKind::PrefixEq { k, left, right, .. } => {
+                self.expr(k);
+                self.expr(left);
+                self.expr(right);
             }
-            for r in rhs {
-                if let TypedAssignRhs::Expr(e) = r {
-                    finalize_expr_types_keep(unifier, keep, e);
-                }
+            TypedExprKind::ChainedRel { first, ops } => {
+                self.expr(first);
+                self.exprs(ops.iter_mut().map(|(_, r)| r));
             }
-        }
-        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
-            for l in lhs {
-                finalize_assign_lhs_types_keep(unifier, keep, l);
+            TypedExprKind::SeqComprehension { len, init } => {
+                self.expr(len);
+                self.expr(init);
             }
-            finalize_expr_types_keep(unifier, keep, predicate);
-        }
-        TypedStmtKind::MethodCall {
-            type_args,
-            receiver,
-            prefix_k,
-            args,
-            outs,
-            ..
-        } => {
-            for t in type_args {
-                *t = default_proxy_except(&unifier.resolve(t), keep);
-            }
-            if let Some(r) = receiver {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            if let Some(k) = prefix_k {
-                finalize_expr_types_keep(unifier, keep, k);
-            }
-            for a in args {
-                finalize_expr_types_keep(unifier, keep, a);
-            }
-            for o in outs {
-                finalize_assign_lhs_types_keep(unifier, keep, o);
-            }
-        }
-        TypedStmtKind::ExprStmt(e)
-        | TypedStmtKind::Assume { expr: e, .. }
-        | TypedStmtKind::AssumeWf { expr: e } => {
-            finalize_expr_types_keep(unifier, keep, e);
-        }
-        TypedStmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            if let Some(c) = cond {
-                finalize_expr_types_keep(unifier, keep, c);
-            }
-            for s in then_branch {
-                finalize_stmt_types_keep(unifier, keep, s);
-            }
-            if let Some(el) = else_branch {
-                finalize_stmt_types_keep(unifier, keep, el);
-            }
-        }
-        TypedStmtKind::IfCase { cases } => {
-            for (g, b, _) in cases {
-                finalize_expr_types_keep(unifier, keep, g);
-                for s in b {
-                    finalize_stmt_types_keep(unifier, keep, s);
+            TypedExprKind::MapDisplay { entries, .. } => {
+                for (k, v) in entries {
+                    self.expr(k);
+                    self.expr(v);
                 }
             }
-        }
-        TypedStmtKind::While {
-            cond,
-            invariants,
-            decreases,
-            modifies,
-            body,
-        } => {
-            if let Some(c) = cond {
-                finalize_expr_types_keep(unifier, keep, c);
+            TypedExprKind::SetComprehension {
+                binders,
+                range,
+                term,
+                map_val,
+                triggers,
+                ..
+            } => {
+                self.vars(binders);
+                self.exprs(range.as_deref_mut());
+                self.exprs(term.as_deref_mut());
+                self.exprs(map_val.as_deref_mut());
+                self.exprs(triggers.iter_mut().flatten());
             }
-            for i in invariants {
-                finalize_expr_types_keep(unifier, keep, &mut i.expr);
+            TypedExprKind::DatatypeUpdate {
+                receiver, updates, ..
+            } => {
+                self.expr(receiver);
+                self.exprs(updates.iter_mut().map(|(_, v)| v));
             }
-            for d in decreases {
-                if let TypedDecreases::Expr(e) = d {
-                    finalize_expr_types_keep(unifier, keep, e);
+            TypedExprKind::FunctionCall {
+                type_args,
+                receiver,
+                prefix_k,
+                args,
+                ..
+            } => {
+                self.tys(type_args);
+                self.exprs(receiver.as_deref_mut());
+                self.exprs(prefix_k.as_deref_mut());
+                self.exprs(args);
+            }
+            TypedExprKind::Apply { callee, args }
+            | TypedExprKind::ArrowRequires { callee, args }
+            | TypedExprKind::ArrowReads { callee, args } => {
+                self.expr(callee);
+                self.exprs(args);
+            }
+            TypedExprKind::Index { receiver, indices } => {
+                self.expr(receiver);
+                self.exprs(indices);
+            }
+            TypedExprKind::IndexUpdate {
+                receiver,
+                index,
+                value,
+            } => {
+                self.expr(receiver);
+                self.expr(index);
+                self.expr(value);
+            }
+            TypedExprKind::Slice {
+                receiver,
+                start,
+                end,
+            } => {
+                self.expr(receiver);
+                self.exprs(start.as_deref_mut());
+                self.exprs(end.as_deref_mut());
+            }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond);
+                self.expr(then_branch);
+                self.expr(else_branch);
+            }
+            TypedExprKind::Let {
+                vars, rhs, body, ..
+            } => {
+                self.vars(vars);
+                self.exprs(rhs);
+                self.expr(body);
+            }
+            TypedExprKind::Match { scrutinee, cases } => {
+                self.expr(scrutinee);
+                for c in cases {
+                    self.pattern(&mut c.pattern);
+                    self.expr(&mut c.body);
                 }
             }
-            for m in modifies {
-                finalize_expr_types_keep(unifier, keep, m);
+            TypedExprKind::Quantifier {
+                binders,
+                range,
+                body,
+                triggers,
+                ..
+            } => {
+                self.vars(binders);
+                self.exprs(range.as_deref_mut());
+                self.expr(body);
+                self.exprs(triggers.iter_mut().flatten());
             }
-            if let Some(b) = body {
-                for s in b {
-                    finalize_stmt_types_keep(unifier, keep, s);
+            TypedExprKind::Lambda {
+                params,
+                requires,
+                reads,
+                body,
+                ..
+            } => {
+                self.vars(params);
+                self.exprs(requires);
+                self.exprs(reads);
+                self.expr(body);
+            }
+            TypedExprKind::StmtExpr { stmt, expr } => {
+                self.stmt(stmt);
+                self.expr(expr);
+            }
+            TypedExprKind::NewArray {
+                elem_ty,
+                dims,
+                init,
+            } => {
+                self.ty(elem_ty);
+                self.exprs(dims);
+                self.exprs(init.as_deref_mut());
+            }
+            TypedExprKind::MemLoc {
+                receiver, indices, ..
+            } => {
+                self.exprs(receiver.as_deref_mut());
+                self.exprs(indices);
+            }
+            TypedExprKind::BoolLit(_)
+            | TypedExprKind::IntLit(_)
+            | TypedExprKind::RealLit(_)
+            | TypedExprKind::CharLit(..)
+            | TypedExprKind::StringLit(..)
+            | TypedExprKind::Local(_, _)
+            | TypedExprKind::ConstRef(_, _, None)
+            | TypedExprKind::This
+            | TypedExprKind::Null
+            | TypedExprKind::Error
+            | TypedExprKind::Unreachable => {}
+        }
+    }
+
+    fn pattern(&self, pat: &mut TypedPattern) {
+        match pat {
+            TypedPattern::Wildcard(t, _) => self.ty(t),
+            TypedPattern::Var(v) => self.ty(&mut v.ty),
+            TypedPattern::Lit(e) => self.expr(e),
+            TypedPattern::Ctor {
+                type_args,
+                args,
+                ty,
+                ..
+            } => {
+                self.ty(ty);
+                self.tys(type_args);
+                for a in args {
+                    self.pattern(a);
+                }
+            }
+            TypedPattern::Tuple { elems, ty, .. } => {
+                self.ty(ty);
+                for e in elems {
+                    self.pattern(e);
+                }
+            }
+            TypedPattern::Or {
+                left, right, ty, ..
+            } => {
+                self.ty(ty);
+                self.pattern(left);
+                self.pattern(right);
+            }
+        }
+    }
+
+    fn assign_lhs<'a>(&self, lhs: impl IntoIterator<Item = &'a mut TypedAssignLhs>) {
+        for l in lhs {
+            match l {
+                TypedAssignLhs::Local(_, _, ty, _) => self.ty(ty),
+                TypedAssignLhs::Field { receiver, ty, .. } => {
+                    self.expr(receiver);
+                    self.ty(ty);
+                }
+                TypedAssignLhs::Index {
+                    receiver,
+                    indices,
+                    ty,
+                    ..
+                } => {
+                    self.expr(receiver);
+                    self.exprs(indices);
+                    self.ty(ty);
                 }
             }
         }
-        TypedStmtKind::For {
-            var,
-            start,
-            end,
-            invariants,
-            decreases,
-            modifies,
-            body,
-            ..
-        } => {
-            var.ty = default_proxy_except(&unifier.resolve(&var.ty), keep);
-            finalize_expr_types_keep(unifier, keep, start);
-            if let Some(e) = end {
-                finalize_expr_types_keep(unifier, keep, e);
+    }
+
+    fn assign_rhs(&self, rhs: &mut [TypedAssignRhs]) {
+        for r in rhs {
+            if let TypedAssignRhs::Expr(e) = r {
+                self.expr(e);
             }
-            for i in invariants {
-                finalize_expr_types_keep(unifier, keep, &mut i.expr);
+        }
+    }
+
+    fn stmts<'a>(&self, stmts: impl IntoIterator<Item = &'a mut TypedStmt>) {
+        for s in stmts {
+            self.stmt(s);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn stmt(&self, stmt: &mut TypedStmt) {
+        match &mut stmt.kind {
+            TypedStmtKind::Block(xs) => self.stmts(xs),
+            TypedStmtKind::Opaque { ensures, body } => {
+                self.exprs(ensures.iter_mut().map(|s| &mut s.expr));
+                self.stmts(body);
             }
-            for d in decreases {
-                if let TypedDecreases::Expr(e) = d {
-                    finalize_expr_types_keep(unifier, keep, e);
+            TypedStmtKind::VarDecl { vars, init } => {
+                self.vars(vars);
+                match init {
+                    Some(TypedVarInit::Assign(rhs)) => self.assign_rhs(rhs),
+                    Some(TypedVarInit::SuchThat { predicate, .. }) => self.expr(predicate),
+                    None => {}
                 }
             }
-            for m in modifies {
-                finalize_expr_types_keep(unifier, keep, m);
+            TypedStmtKind::Assign { lhs, rhs } => {
+                self.assign_lhs(lhs);
+                self.assign_rhs(rhs);
             }
-            if let Some(b) = body {
-                for s in b {
-                    finalize_stmt_types_keep(unifier, keep, s);
+            TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+                self.assign_lhs(lhs);
+                self.expr(predicate);
+            }
+            TypedStmtKind::MethodCall {
+                type_args,
+                receiver,
+                prefix_k,
+                args,
+                outs,
+                ..
+            } => {
+                self.tys(type_args);
+                self.exprs(receiver);
+                self.exprs(prefix_k.as_deref_mut());
+                self.exprs(args);
+                self.assign_lhs(outs);
+            }
+            TypedStmtKind::ExprStmt(e)
+            | TypedStmtKind::Assume { expr: e, .. }
+            | TypedStmtKind::AssumeWf { expr: e } => self.expr(e),
+            TypedStmtKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.exprs(cond);
+                self.stmts(then_branch);
+                self.stmts(else_branch.as_deref_mut());
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (g, b, _) in cases {
+                    self.expr(g);
+                    self.stmts(b);
                 }
             }
-        }
-        TypedStmtKind::Match { scrutinee, cases } => {
-            finalize_expr_types_keep(unifier, keep, scrutinee);
-            for c in cases {
-                finalize_pattern_types_keep(unifier, keep, &mut c.pattern);
-                for s in &mut c.body {
-                    finalize_stmt_types_keep(unifier, keep, s);
+            TypedStmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                modifies,
+                body,
+            } => {
+                self.exprs(cond);
+                self.exprs(invariants.iter_mut().map(|i| &mut i.expr));
+                self.decreases(decreases);
+                self.exprs(modifies);
+                self.stmts(body.iter_mut().flatten());
+            }
+            TypedStmtKind::For {
+                var,
+                start,
+                end,
+                invariants,
+                decreases,
+                modifies,
+                body,
+                ..
+            } => {
+                self.ty(&mut var.ty);
+                self.expr(start);
+                self.exprs(end);
+                self.exprs(invariants.iter_mut().map(|i| &mut i.expr));
+                self.decreases(decreases);
+                self.exprs(modifies);
+                self.stmts(body.iter_mut().flatten());
+            }
+            TypedStmtKind::Match { scrutinee, cases } => {
+                self.expr(scrutinee);
+                for c in cases {
+                    self.pattern(&mut c.pattern);
+                    self.stmts(&mut c.body);
                 }
             }
-        }
-        TypedStmtKind::Assert { expr, by_block, .. } => {
-            finalize_expr_types_keep(unifier, keep, expr);
-            if let Some(b) = by_block {
-                for s in b {
-                    finalize_stmt_types_keep(unifier, keep, s);
+            TypedStmtKind::Assert { expr, by_block, .. } => {
+                self.expr(expr);
+                self.stmts(by_block.iter_mut().flatten());
+            }
+            TypedStmtKind::Expect { expr, msg } => {
+                self.expr(expr);
+                self.exprs(msg);
+            }
+            TypedStmtKind::Calc {
+                default_op_k,
+                lines,
+                ..
+            } => {
+                self.exprs(default_op_k);
+                for l in lines {
+                    self.expr(&mut l.expr);
+                    self.exprs(&mut l.op_k);
+                    self.stmts(l.hints.iter_mut().flatten());
                 }
             }
+            TypedStmtKind::Forall {
+                binders,
+                range,
+                ensures,
+                body,
+            } => {
+                self.vars(binders);
+                self.exprs(range);
+                self.exprs(ensures);
+                self.stmts(body.iter_mut().flatten());
+            }
+            TypedStmtKind::Return { values: xs }
+            | TypedStmtKind::Print(xs)
+            | TypedStmtKind::Yield(xs) => self.exprs(xs),
+            TypedStmtKind::Label { stmt: inner, .. } => self.stmt(inner),
+            TypedStmtKind::Reveal { .. }
+            | TypedStmtKind::Hide { .. }
+            | TypedStmtKind::Break { .. }
+            | TypedStmtKind::Continue { .. } => {}
         }
-        TypedStmtKind::Expect { expr, msg } => {
-            finalize_expr_types_keep(unifier, keep, expr);
-            if let Some(m) = msg {
-                finalize_expr_types_keep(unifier, keep, m);
-            }
-        }
-        TypedStmtKind::Calc {
-            default_op_k,
-            lines,
-            ..
-        } => {
-            if let Some(k) = default_op_k {
-                finalize_expr_types_keep(unifier, keep, k);
-            }
-            for l in lines {
-                finalize_expr_types_keep(unifier, keep, &mut l.expr);
-                if let Some(k) = &mut l.op_k {
-                    finalize_expr_types_keep(unifier, keep, k);
-                }
-                for h in &mut l.hints {
-                    for s in h {
-                        finalize_stmt_types_keep(unifier, keep, s);
-                    }
-                }
-            }
-        }
-        TypedStmtKind::Forall {
-            binders,
-            range,
-            ensures,
-            body,
-        } => {
-            for b in binders {
-                b.ty = default_proxy_except(&unifier.resolve(&b.ty), keep);
-            }
-            if let Some(r) = range {
-                finalize_expr_types_keep(unifier, keep, r);
-            }
-            for e in ensures {
-                finalize_expr_types_keep(unifier, keep, e);
-            }
-            if let Some(b) = body {
-                for s in b {
-                    finalize_stmt_types_keep(unifier, keep, s);
-                }
-            }
-        }
-        TypedStmtKind::Return { values } => {
-            for v in values {
-                finalize_expr_types_keep(unifier, keep, v);
-            }
-        }
-        TypedStmtKind::Label { stmt: inner, .. } => {
-            finalize_stmt_types_keep(unifier, keep, inner);
-        }
-        TypedStmtKind::Print(args) | TypedStmtKind::Yield(args) => {
-            for a in args {
-                finalize_expr_types_keep(unifier, keep, a);
-            }
-        }
-        TypedStmtKind::Reveal { .. }
-        | TypedStmtKind::Hide { .. }
-        | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. } => {}
     }
 }
 

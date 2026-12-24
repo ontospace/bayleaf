@@ -296,6 +296,35 @@ fn is_decomposed_prop(expr: &BoogieExpr) -> bool {
     }
 }
 
+/// Visit the immediate subterms of `expr` left to right; binders (`let`, quantifiers) are opaque.
+fn for_each_child<'a>(expr: &'a BoogieExpr, mut visit: impl FnMut(&'a BoogieExpr)) {
+    match expr {
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e)
+        | BoogieExpr::ConstArray(_, _, e) => visit(e),
+        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+            visit(l);
+            visit(r);
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            visit(c);
+            visit(t);
+            visit(e);
+        }
+        BoogieExpr::App(_, args) => args.iter().for_each(visit),
+        BoogieExpr::Let(_, _)
+        | BoogieExpr::Quant { .. }
+        | BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(_, _)
+        | BoogieExpr::Var(_) => {}
+    }
+}
+
 fn expr_size_exceeds(expr: &BoogieExpr, limit: usize) -> bool {
     let mut seen = 0_usize;
     let mut stack = vec![expr];
@@ -368,18 +397,25 @@ struct Index<'a> {
 
 struct SimpleAxiom<'a> {
     decl_idx: usize,
-    var_name: Option<&'a str>,
-    trigger_fn: Option<&'a str>,
-    trigger_arg_is_var: bool,
-    trigger_nested_fn: Option<&'a str>,
+    /// `None` for a ground axiom, which needs no instantiation term.
+    trigger: Option<Trigger<'a>>,
+}
+
+/// Single-variable pattern `func(var)` or `func(nested(var))`.
+struct Trigger<'a> {
+    var: &'a str,
+    func: &'a str,
+    nested: Option<&'a str>,
 }
 
 impl<'a> Index<'a> {
     fn build(all_decls: &'a [BoogieDecl], plan: &'a VcPlan, pruned: &PrunedDecls<'a>) -> Self {
-        let mut bool_def_idx = HashMap::with_capacity(plan.bool_defs.len());
-        for (i, (name, _)) in plan.bool_defs.iter().enumerate() {
-            bool_def_idx.insert(name.as_str(), i);
-        }
+        let bool_def_idx = plan
+            .bool_defs
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| (name.as_str(), i))
+            .collect();
         let mut define_funs = HashMap::new();
         let mut unique_consts = HashMap::new();
         let mut simple_axioms = Vec::new();
@@ -424,8 +460,8 @@ impl<'a> Index<'a> {
                 }
                 BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
                     if let Some(ax) = classify_axiom(idx, expr) {
-                        if let Some(tfn) = ax.trigger_fn {
-                            axiom_trigger_fns.insert(tfn);
+                        if let Some(trigger) = &ax.trigger {
+                            axiom_trigger_fns.insert(trigger.func);
                         }
                         simple_axioms.push(ax);
                     }
@@ -482,28 +518,24 @@ fn classify_axiom(decl_idx: usize, expr: &BoogieExpr) -> Option<SimpleAxiom<'_>>
             if args.len() != 1 {
                 return None;
             }
-            match &args[0] {
-                BoogieExpr::Var(vn) if vn == vname => Some(SimpleAxiom {
-                    decl_idx,
-                    var_name: Some(vname),
-                    trigger_fn: Some(fn_name.as_str()),
-                    trigger_arg_is_var: true,
-                    trigger_nested_fn: None,
-                }),
+            let nested = match &args[0] {
+                BoogieExpr::Var(vn) if vn == vname => None,
                 BoogieExpr::App(inner_fn, inner_args)
                     if inner_args.len() == 1
                         && matches!(&inner_args[0], BoogieExpr::Var(vn) if vn == vname) =>
                 {
-                    Some(SimpleAxiom {
-                        decl_idx,
-                        var_name: Some(vname),
-                        trigger_fn: Some(fn_name.as_str()),
-                        trigger_arg_is_var: false,
-                        trigger_nested_fn: Some(inner_fn.as_str()),
-                    })
+                    Some(inner_fn.as_str())
                 }
-                _ => None,
-            }
+                _ => return None,
+            };
+            Some(SimpleAxiom {
+                decl_idx,
+                trigger: Some(Trigger {
+                    var: vname,
+                    func: fn_name.as_str(),
+                    nested,
+                }),
+            })
         }
         BoogieExpr::Binary(
             BBinOp::Eq | BBinOp::Le | BBinOp::Lt | BBinOp::Ge | BBinOp::Gt,
@@ -511,10 +543,7 @@ fn classify_axiom(decl_idx: usize, expr: &BoogieExpr) -> Option<SimpleAxiom<'_>>
             _,
         ) => Some(SimpleAxiom {
             decl_idx,
-            var_name: None,
-            trigger_fn: None,
-            trigger_arg_is_var: false,
-            trigger_nested_fn: None,
+            trigger: None,
         }),
         _ => None,
     }
@@ -526,13 +555,6 @@ struct Budget {
 }
 
 impl Budget {
-    const fn new() -> Self {
-        Self {
-            steps_used: 0,
-            splits_used: 0,
-        }
-    }
-
     fn take_step(&mut self) -> bool {
         if self.steps_used >= MAX_STEPS_PER_VC {
             return false;
@@ -561,25 +583,16 @@ pub fn prove_plan(
         return None;
     }
     let idx = Index::build(all_decls, plan, pruned);
-    let mut budget = Budget::new();
-    let mut base_facts: Vec<BoogieExpr> = Vec::new();
-    let mut base_fact_ids: HashMap<u64, FactId> = HashMap::new();
-    let mut init_steps: Vec<ProofStep> = Vec::new();
-
-    if !budget.take_step() {
-        return None;
-    }
-    let goal_id = push_fact_raw(
-        &mut base_facts,
-        &mut base_fact_ids,
-        &mut init_steps,
-        ProofStep::Goal,
-        plan.goal_formula.clone(),
-    );
-    let _ = goal_id;
+    // The `Goal` step counts against the budget.
+    let mut budget = Budget {
+        steps_used: 1,
+        splits_used: 0,
+    };
+    let base_facts = [plan.goal_formula.clone()];
+    let base_fact_ids = HashMap::from([(hash_expr(&plan.goal_formula), FactId(0))]);
 
     let sub = solve_branch(&idx, &mut budget, &base_facts, &base_fact_ids, 0)?;
-    let mut steps = init_steps;
+    let mut steps = vec![ProofStep::Goal];
     steps.extend(sub.steps);
     Some(ProofCert {
         root: Refutation {
@@ -589,20 +602,7 @@ pub fn prove_plan(
     })
 }
 
-fn push_fact_raw(
-    facts: &mut Vec<BoogieExpr>,
-    ids: &mut HashMap<u64, FactId>,
-    steps: &mut Vec<ProofStep>,
-    step: ProofStep,
-    expr: BoogieExpr,
-) -> FactId {
-    let id = FactId(facts.len());
-    ids.entry(hash_expr(&expr)).or_insert(id);
-    facts.push(expr);
-    steps.push(step);
-    id
-}
-
+#[derive(Default)]
 struct BranchState {
     facts: Vec<BoogieExpr>,
     fact_ids: HashMap<u64, FactId>,
@@ -622,35 +622,30 @@ impl BranchState {
         Box::new(Self {
             facts: outer_facts.to_vec(),
             fact_ids: outer_ids.clone(),
-            steps: Vec::new(),
-            bool_def_fact: HashMap::new(),
-            expanded_defs: HashSet::new(),
-            instantiated: HashSet::new(),
-            emitted_unique: HashSet::new(),
-            mentioned_unique: Vec::new(),
-            seen_unique_names: HashSet::new(),
-            emitted_array: HashSet::new(),
-            emitted_eval: HashSet::new(),
+            ..Self::default()
         })
     }
 
+    /// Append a derived fact; decomposed propositions are never looked up, so stay unindexed.
+    fn push(&mut self, step: ProofStep, expr: BoogieExpr) -> FactId {
+        let id = FactId(self.facts.len());
+        if !is_decomposed_prop(&expr) {
+            self.fact_ids.entry(hash_expr(&expr)).or_insert(id);
+        }
+        self.facts.push(expr);
+        self.steps.push(step);
+        id
+    }
+
+    /// Append `expr` unless already known, returning its id and whether it was added.
     fn add(
         &mut self,
         budget: &mut Budget,
         step: ProofStep,
         expr: BoogieExpr,
     ) -> Option<(FactId, bool)> {
-        if is_decomposed_prop(&expr) {
-            if !budget.take_step() {
-                return None;
-            }
-            let id = FactId(self.facts.len());
-            self.facts.push(expr);
-            self.steps.push(step);
-            return Some((id, true));
-        }
-        let key = hash_expr(&expr);
-        if let Some(&existing) = self.fact_ids.get(&key)
+        if !is_decomposed_prop(&expr)
+            && let Some(&existing) = self.fact_ids.get(&hash_expr(&expr))
             && self.facts[existing.0] == expr
         {
             return Some((existing, false));
@@ -658,11 +653,7 @@ impl BranchState {
         if !budget.take_step() {
             return None;
         }
-        let id = FactId(self.facts.len());
-        self.fact_ids.entry(key).or_insert(id);
-        self.facts.push(expr);
-        self.steps.push(step);
-        Some((id, true))
+        Some((self.push(step, expr), true))
     }
 }
 
@@ -707,12 +698,7 @@ fn solve_branch(
         progressed |= step_eq_rewrites(idx, budget, &mut state)?;
 
         // 6. EUF equality-graph contradiction check (with explicit proof steps).
-        if let Some(end) = try_euf_contradiction(
-            &mut state.facts,
-            &mut state.fact_ids,
-            &mut state.steps,
-            budget,
-        ) {
+        if let Some(end) = try_euf_contradiction(&mut state, budget) {
             return Some(Refutation {
                 steps: state.steps,
                 end,
@@ -805,62 +791,31 @@ fn step_prop_closure(
         }
 
         // Unfold positive / negative bool_defs.
-        if let BoogieExpr::Var(ref name) = cur
+        let unfold = match &cur {
+            BoogieExpr::Var(name) => Some((name, false)),
+            BoogieExpr::Unary(BUnOp::Not, inner) => match inner.as_ref() {
+                BoogieExpr::Var(name) => Some((name, true)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((name, negated)) = unfold
             && let Some(&def_idx) = idx.bool_def_idx.get(name.as_str())
         {
             if expr_size_exceeds(&idx.plan.bool_defs[def_idx].1, 512) {
                 return StepOutcome::Abort;
             }
-            let Some(def_id) = ensure_bool_def(
-                idx,
-                def_idx,
-                &mut state.bool_def_fact,
-                budget,
-                &mut state.facts,
-                &mut state.fact_ids,
-                &mut state.steps,
-            ) else {
+            let Some(def) = ensure_bool_def(idx, def_idx, state, budget) else {
                 return StepOutcome::Abort;
             };
             let rhs = idx.plan.bool_defs[def_idx].1.clone();
-            let Some((_, added)) = state.add(
-                budget,
-                ProofStep::ExpandBoolDef {
-                    pos: cur_id,
-                    def: def_id,
-                },
-                rhs,
-            ) else {
-                return StepOutcome::Abort;
+            let (step, derived) = if negated {
+                let step = ProofStep::ExpandBoolDefNeg { neg: cur_id, def };
+                (step, BoogieExpr::not(rhs))
+            } else {
+                (ProofStep::ExpandBoolDef { pos: cur_id, def }, rhs)
             };
-            progressed |= added;
-        } else if let BoogieExpr::Unary(BUnOp::Not, ref inner) = cur
-            && let BoogieExpr::Var(ref name) = **inner
-            && let Some(&def_idx) = idx.bool_def_idx.get(name.as_str())
-        {
-            if expr_size_exceeds(&idx.plan.bool_defs[def_idx].1, 512) {
-                return StepOutcome::Abort;
-            }
-            let Some(def_id) = ensure_bool_def(
-                idx,
-                def_idx,
-                &mut state.bool_def_fact,
-                budget,
-                &mut state.facts,
-                &mut state.fact_ids,
-                &mut state.steps,
-            ) else {
-                return StepOutcome::Abort;
-            };
-            let rhs = idx.plan.bool_defs[def_idx].1.clone();
-            let Some((_, added)) = state.add(
-                budget,
-                ProofStep::ExpandBoolDefNeg {
-                    neg: cur_id,
-                    def: def_id,
-                },
-                BoogieExpr::not(rhs),
-            ) else {
+            let Some((_, added)) = state.add(budget, step, derived) else {
                 return StepOutcome::Abort;
             };
             progressed |= added;
@@ -1108,22 +1063,7 @@ fn step_define_fun_expand(
                 eq_expr,
             )?;
             progressed |= added;
-            let cur_fact = state.facts[fid.0].clone();
-            if let Some((nl, nr)) = as_eq_parts(&state.facts[eq_id.0]) {
-                let rewritten = replace_sub(&cur_fact, nl, nr);
-                if rewritten != cur_fact {
-                    progressed |= state
-                        .add(
-                            budget,
-                            ProofStep::SubstFact {
-                                fact: fid,
-                                eq: eq_id,
-                            },
-                            rewritten,
-                        )?
-                        .1;
-                }
-            }
+            progressed |= rewrite_fact_with_eq(budget, state, fid, eq_id)?;
         }
     }
     Some(progressed)
@@ -1217,87 +1157,64 @@ fn step_array_rules(budget: &mut Budget, state: &mut BranchState, start: usize) 
         }
     }
     for (fid, arr, idx_expr) in array_selects {
-        match arr {
+        let (lhs, rhs, step) = match arr {
+            BoogieExpr::Store(inner_a, write_i, write_v) if *write_i == idx_expr => {
+                let lhs = BoogieExpr::Select(
+                    Box::new(BoogieExpr::Store(
+                        inner_a.clone(),
+                        write_i.clone(),
+                        write_v.clone(),
+                    )),
+                    Box::new(idx_expr),
+                );
+                let rhs = (*write_v).clone();
+                let step = ProofStep::SelectStoreSame {
+                    arr: *inner_a,
+                    idx: *write_i,
+                    val: *write_v,
+                };
+                (lhs, rhs, step)
+            }
             BoogieExpr::Store(inner_a, write_i, write_v) => {
-                if *write_i == idx_expr {
-                    let lhs = BoogieExpr::Select(
-                        Box::new(BoogieExpr::Store(inner_a, write_i, write_v.clone())),
-                        Box::new(idx_expr),
-                    );
-                    let key = hash_expr(&lhs);
-                    if state.emitted_array.insert(key) {
-                        let eq_e = BoogieExpr::bin(BBinOp::Eq, lhs.clone(), (*write_v).clone());
-                        let BoogieExpr::Select(store_box, _) = lhs else {
-                            continue;
-                        };
-                        let BoogieExpr::Store(a_box, i_box, v_box) = *store_box else {
-                            continue;
-                        };
-                        let (eq_id, added) = state.add(
-                            budget,
-                            ProofStep::SelectStoreSame {
-                                arr: *a_box,
-                                idx: *i_box,
-                                val: *v_box,
-                            },
-                            eq_e,
-                        )?;
-                        progressed |= added;
-                        progressed |= rewrite_fact_with_eq(budget, state, fid, eq_id)?;
-                    }
-                } else if let Some(neq_id) =
-                    find_neq_fact(&state.fact_ids, &state.facts, &write_i, &idx_expr)
-                {
-                    let (ni, nj) =
-                        as_neq_parts(&state.facts[neq_id.0]).unwrap_or((&*write_i, &idx_expr));
-                    if *ni == *write_i && *nj == idx_expr {
-                        let lhs = BoogieExpr::Select(
-                            Box::new(BoogieExpr::Store(inner_a.clone(), write_i, write_v.clone())),
-                            Box::new(idx_expr.clone()),
-                        );
-                        let key = hash_expr(&lhs);
-                        if state.emitted_array.insert(key) {
-                            let rhs = BoogieExpr::Select(inner_a.clone(), Box::new(idx_expr));
-                            let eq_e = BoogieExpr::bin(BBinOp::Eq, lhs, rhs);
-                            let (eq_id, added) = state.add(
-                                budget,
-                                ProofStep::SelectStoreDiff {
-                                    arr: *inner_a,
-                                    val: *write_v,
-                                    neq: neq_id,
-                                },
-                                eq_e,
-                            )?;
-                            progressed |= added;
-                            progressed |= rewrite_fact_with_eq(budget, state, fid, eq_id)?;
-                        }
-                    }
-                }
+                let Some(neq) = find_neq_fact(&state.fact_ids, &state.facts, &write_i, &idx_expr)
+                else {
+                    continue;
+                };
+                let lhs = BoogieExpr::Select(
+                    Box::new(BoogieExpr::Store(inner_a.clone(), write_i, write_v.clone())),
+                    Box::new(idx_expr.clone()),
+                );
+                let rhs = BoogieExpr::Select(inner_a.clone(), Box::new(idx_expr));
+                let step = ProofStep::SelectStoreDiff {
+                    arr: *inner_a,
+                    val: *write_v,
+                    neq,
+                };
+                (lhs, rhs, step)
             }
             BoogieExpr::ConstArray(ks, vs, val) => {
                 let lhs = BoogieExpr::Select(
                     Box::new(BoogieExpr::ConstArray(ks.clone(), vs.clone(), val.clone())),
                     Box::new(idx_expr.clone()),
                 );
-                let key = hash_expr(&lhs);
-                if state.emitted_array.insert(key) {
-                    let eq_e = BoogieExpr::bin(BBinOp::Eq, lhs, (*val).clone());
-                    let (eq_id, added) = state.add(
-                        budget,
-                        ProofStep::SelectConstArray {
-                            idx_sort: ks,
-                            val_sort: vs,
-                            val: *val,
-                            idx: idx_expr,
-                        },
-                        eq_e,
-                    )?;
-                    progressed |= added;
-                    progressed |= rewrite_fact_with_eq(budget, state, fid, eq_id)?;
-                }
+                let rhs = (*val).clone();
+                let step = ProofStep::SelectConstArray {
+                    idx_sort: ks,
+                    val_sort: vs,
+                    val: *val,
+                    idx: idx_expr,
+                };
+                (lhs, rhs, step)
             }
-            _ => {}
+            _ => continue,
+        };
+        if !state.emitted_array.insert(hash_expr(&lhs)) {
+            continue;
         }
+        let eq = BoogieExpr::bin(BBinOp::Eq, lhs, rhs);
+        let (eq_id, added) = state.add(budget, step, eq)?;
+        progressed |= added;
+        progressed |= rewrite_fact_with_eq(budget, state, fid, eq_id)?;
     }
     Some(progressed)
 }
@@ -1316,84 +1233,58 @@ fn step_axiom_inst(
     if !idx.axiom_trigger_fns.is_empty() {
         for f in &state.facts[start..] {
             if !is_decomposed_prop(f) {
-                collect_apps_filtered(f, &idx.axiom_trigger_fns, &mut all_apps);
+                collect_apps(f, Some(&idx.axiom_trigger_fns), &mut all_apps);
             }
         }
     }
     for ax in &idx.simple_axioms {
-        if let Some(vname) = ax.var_name
-            && let Some(tfn) = ax.trigger_fn
-        {
-            let mut count = 0_usize;
-            for (name, args) in &all_apps {
-                if count >= MAX_INST_PER_AXIOM {
-                    break;
-                }
-                if name != tfn || args.len() != 1 {
-                    continue;
-                }
-                let candidate = if ax.trigger_arg_is_var {
-                    Some(&args[0])
-                } else if let (Some(inner_fn), BoogieExpr::App(an, aargs)) =
-                    (ax.trigger_nested_fn, &args[0])
-                    && an == inner_fn
-                    && aargs.len() == 1
-                {
-                    Some(&aargs[0])
-                } else {
-                    None
+        let (BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. }) =
+            &idx.all_decls[ax.decl_idx]
+        else {
+            continue;
+        };
+        let Some(trigger) = &ax.trigger else {
+            if state.instantiated.insert((ax.decl_idx, 0)) {
+                let step = ProofStep::AxiomInst {
+                    decl_idx: ax.decl_idx,
+                    subst: Vec::new(),
                 };
-                let Some(val) = candidate else {
-                    continue;
-                };
-                let ikey = (ax.decl_idx, hash_expr(val));
-                if !state.instantiated.insert(ikey) {
-                    continue;
-                }
-                let (BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. }) =
-                    &idx.all_decls[ax.decl_idx]
-                else {
-                    continue;
-                };
-                let BoogieExpr::Quant { body, .. } = expr else {
-                    continue;
-                };
-                let mut map = HashMap::new();
-                map.insert(vname, val);
-                if let Some(inst) = subst_simple(body, &map) {
-                    count += 1;
-                    progressed |= state
-                        .add(
-                            budget,
-                            ProofStep::AxiomInst {
-                                decl_idx: ax.decl_idx,
-                                subst: vec![(vname.to_owned(), val.clone())],
-                            },
-                            inst,
-                        )?
-                        .1;
-                }
+                progressed |= state.add(budget, step, expr.clone())?.1;
             }
-        } else {
-            let ikey = (ax.decl_idx, 0);
-            if !state.instantiated.insert(ikey) {
+            continue;
+        };
+        let mut count = 0_usize;
+        for (name, args) in &all_apps {
+            if count >= MAX_INST_PER_AXIOM {
+                break;
+            }
+            if name != trigger.func || args.len() != 1 {
                 continue;
             }
-            let (BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. }) =
-                &idx.all_decls[ax.decl_idx]
-            else {
+            let val = match (trigger.nested, &args[0]) {
+                (None, arg) => arg,
+                (Some(inner_fn), BoogieExpr::App(an, aargs))
+                    if an == inner_fn && aargs.len() == 1 =>
+                {
+                    &aargs[0]
+                }
+                _ => continue,
+            };
+            if !state.instantiated.insert((ax.decl_idx, hash_expr(val))) {
+                continue;
+            }
+            let BoogieExpr::Quant { body, .. } = expr else {
                 continue;
             };
-            progressed |= state
-                .add(
-                    budget,
-                    ProofStep::AxiomInst {
-                        decl_idx: ax.decl_idx,
-                        subst: Vec::new(),
-                    },
-                    expr.clone(),
-                )?
-                .1;
+            let map = HashMap::from([(trigger.var, val)]);
+            if let Some(inst) = subst_simple(body, &map) {
+                count += 1;
+                let step = ProofStep::AxiomInst {
+                    decl_idx: ax.decl_idx,
+                    subst: vec![(trigger.var.to_owned(), val.clone())],
+                };
+                progressed |= state.add(budget, step, inst)?.1;
+            }
         }
     }
     Some(progressed)
@@ -1470,13 +1361,10 @@ fn step_eq_rewrites(idx: &Index<'_>, budget: &mut Budget, state: &mut BranchStat
 fn ensure_bool_def(
     idx: &Index<'_>,
     def_idx: usize,
-    bool_def_fact: &mut HashMap<usize, FactId>,
+    state: &mut BranchState,
     budget: &mut Budget,
-    facts: &mut Vec<BoogieExpr>,
-    fact_ids: &mut HashMap<u64, FactId>,
-    steps: &mut Vec<ProofStep>,
 ) -> Option<FactId> {
-    if let Some(&fid) = bool_def_fact.get(&def_idx) {
+    if let Some(&fid) = state.bool_def_fact.get(&def_idx) {
         return Some(fid);
     }
     if !budget.take_step() {
@@ -1484,8 +1372,8 @@ fn ensure_bool_def(
     }
     let (name, expr) = &idx.plan.bool_defs[def_idx];
     let eq = BoogieExpr::bin(BBinOp::Eq, BoogieExpr::Var(name.clone()), expr.clone());
-    let fid = push_fact_raw(facts, fact_ids, steps, ProofStep::BoolDef { def_idx }, eq);
-    bool_def_fact.insert(def_idx, fid);
+    let fid = state.push(ProofStep::BoolDef { def_idx }, eq);
+    state.bool_def_fact.insert(def_idx, fid);
     Some(fid)
 }
 
@@ -1566,26 +1454,13 @@ fn as_eq_parts(expr: &BoogieExpr) -> Option<(&BoogieExpr, &BoogieExpr)> {
     }
 }
 
-fn as_neq_parts(expr: &BoogieExpr) -> Option<(&BoogieExpr, &BoogieExpr)> {
-    match expr {
-        BoogieExpr::Binary(BBinOp::Neq, l, r) => Some((l, r)),
-        BoogieExpr::Unary(BUnOp::Not, inner) => as_eq_parts(inner),
-        _ => None,
-    }
-}
-
 /// Exact proof-replaying EUF contradiction checker (with one-step congruence closure).
 #[allow(clippy::too_many_lines)]
-fn try_euf_contradiction(
-    facts: &mut Vec<BoogieExpr>,
-    fact_ids: &mut HashMap<u64, FactId>,
-    steps: &mut Vec<ProofStep>,
-    budget: &mut Budget,
-) -> Option<RefutationEnd> {
+fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option<RefutationEnd> {
     let mut adj: HashMap<u64, Vec<(u64, BoogieExpr, FactId, bool)>> = HashMap::new();
     let mut neqs: Vec<(FactId, BoogieExpr, BoogieExpr, bool)> = Vec::new();
 
-    for (fi, f) in facts.iter().enumerate() {
+    for (fi, f) in state.facts.iter().enumerate() {
         if is_decomposed_prop(f) {
             continue;
         }
@@ -1617,9 +1492,9 @@ fn try_euf_contradiction(
 
     // Only collect apps after confirming both equalities and disequalities exist.
     let mut apps: Vec<(String, Vec<BoogieExpr>)> = Vec::new();
-    for f in facts.iter() {
+    for f in &state.facts {
         if !is_decomposed_prop(f) {
-            collect_apps(f, &mut apps);
+            collect_apps(f, None, &mut apps);
         }
     }
 
@@ -1671,21 +1546,14 @@ fn try_euf_contradiction(
                     let ek_a = hash_expr(ea);
                     let ek_b = hash_expr(eb);
                     if ek_a == ek_b && ea == eb {
-                        let rid = emit_step(
-                            facts,
-                            fact_ids,
-                            steps,
-                            budget,
-                            ProofStep::Refl(ea.clone()),
-                            BoogieExpr::bin(BBinOp::Eq, ea.clone(), ea.clone()),
-                        )?;
+                        let refl = BoogieExpr::bin(BBinOp::Eq, ea.clone(), ea.clone());
+                        let rid = state.add(budget, ProofStep::Refl(ea.clone()), refl)?.0;
                         eq_fids.push(rid);
                     } else if adj.contains_key(&ek_a)
                         && adj.contains_key(&ek_b)
                         && let Some(path) = bfs_eq_path(&adj, ek_a, ek_b)
                     {
-                        let Some(eid) = replay_eq_path(ea, path, facts, fact_ids, steps, budget)
-                        else {
+                        let Some(eid) = replay_eq_path(ea, path, state, budget) else {
                             all_eq = false;
                             break;
                         };
@@ -1697,17 +1565,11 @@ fn try_euf_contradiction(
                 }
                 if all_eq {
                     let eq_expr = BoogieExpr::bin(BBinOp::Eq, lhs_app.clone(), rhs_app.clone());
-                    let cid = emit_step(
-                        facts,
-                        fact_ids,
-                        steps,
-                        budget,
-                        ProofStep::Congruence {
-                            func: func.clone(),
-                            eqs: eq_fids,
-                        },
-                        eq_expr,
-                    )?;
+                    let congruence = ProofStep::Congruence {
+                        func: func.clone(),
+                        eqs: eq_fids,
+                    };
+                    let cid = state.add(budget, congruence, eq_expr)?.0;
                     adj.entry(lk).or_default().push((rk, rhs_app, cid, false));
                     adj.entry(rk).or_default().push((lk, lhs_app, cid, true));
                 }
@@ -1728,23 +1590,16 @@ fn try_euf_contradiction(
             continue;
         }
         if let Some(path) = bfs_eq_path(&adj, lk, rk) {
-            let eq_id = replay_eq_path(&lhs, path, facts, fact_ids, steps, budget)?;
+            let eq_id = replay_eq_path(&lhs, path, state, budget)?;
             if is_distinct {
-                let neq_expr = facts[neq_id.0].clone();
-                let target_rw = replace_sub(&neq_expr, &lhs, &rhs);
+                let target_rw = replace_sub(&state.facts[neq_id.0], &lhs, &rhs);
                 let expected_rw = BoogieExpr::bin(BBinOp::Neq, rhs.clone(), rhs);
                 if target_rw == expected_rw {
-                    let rewritten = emit_step(
-                        facts,
-                        fact_ids,
-                        steps,
-                        budget,
-                        ProofStep::SubstFact {
-                            fact: neq_id,
-                            eq: eq_id,
-                        },
-                        expected_rw,
-                    )?;
+                    let subst = ProofStep::SubstFact {
+                        fact: neq_id,
+                        eq: eq_id,
+                    };
+                    let rewritten = state.add(budget, subst, expected_rw)?.0;
                     return Some(RefutationEnd::DistinctRefl(rewritten));
                 }
                 continue;
@@ -1758,36 +1613,10 @@ fn try_euf_contradiction(
     None
 }
 
-fn emit_step(
-    facts: &mut Vec<BoogieExpr>,
-    fact_ids: &mut HashMap<u64, FactId>,
-    steps: &mut Vec<ProofStep>,
-    budget: &mut Budget,
-    step: ProofStep,
-    expr: BoogieExpr,
-) -> Option<FactId> {
-    let key = hash_expr(&expr);
-    if let Some(&existing) = fact_ids.get(&key)
-        && facts[existing.0] == expr
-    {
-        return Some(existing);
-    }
-    if !budget.take_step() {
-        return None;
-    }
-    let id = FactId(facts.len());
-    fact_ids.entry(key).or_insert(id);
-    facts.push(expr);
-    steps.push(step);
-    Some(id)
-}
-
 fn replay_eq_path(
     start_expr: &BoogieExpr,
     path: Vec<(BoogieExpr, FactId, bool)>,
-    facts: &mut Vec<BoogieExpr>,
-    fact_ids: &mut HashMap<u64, FactId>,
-    steps: &mut Vec<ProofStep>,
+    state: &mut BranchState,
     budget: &mut Budget,
 ) -> Option<FactId> {
     let mut cur_id: Option<FactId> = None;
@@ -1795,14 +1624,7 @@ fn replay_eq_path(
     for (next_expr, edge_fid, flip) in path {
         let step_eq = if flip {
             let sym_expr = BoogieExpr::bin(BBinOp::Eq, cur_expr.clone(), next_expr.clone());
-            emit_step(
-                facts,
-                fact_ids,
-                steps,
-                budget,
-                ProofStep::Sym(edge_fid),
-                sym_expr,
-            )?
+            state.add(budget, ProofStep::Sym(edge_fid), sym_expr)?.0
         } else {
             edge_fid
         };
@@ -1810,17 +1632,11 @@ fn replay_eq_path(
             None => Some(step_eq),
             Some(prev) => {
                 let trans_expr = BoogieExpr::bin(BBinOp::Eq, start_expr.clone(), next_expr.clone());
-                Some(emit_step(
-                    facts,
-                    fact_ids,
-                    steps,
-                    budget,
-                    ProofStep::Trans {
-                        left: prev,
-                        right: step_eq,
-                    },
-                    trans_expr,
-                )?)
+                let trans = ProofStep::Trans {
+                    left: prev,
+                    right: step_eq,
+                };
+                Some(state.add(budget, trans, trans_expr)?.0)
             }
         };
         cur_expr = next_expr;
@@ -1873,6 +1689,14 @@ struct Lin {
 }
 
 impl Lin {
+    /// The single uninterpreted term `expr` with coefficient one.
+    fn atom(expr: &BoogieExpr) -> Self {
+        Self {
+            coeffs: BTreeMap::from([(hash_expr(expr), 1)]),
+            constant: 0,
+        }
+    }
+
     fn add_scaled(&mut self, other: &Self, scale: i128) -> Option<()> {
         self.constant = self
             .constant
@@ -1992,65 +1816,40 @@ fn find_farkas_contradiction(idx: &Index<'_>, facts: &[BoogieExpr]) -> Option<Ve
 }
 
 fn fact_to_lin(idx: &Index<'_>, fact: &BoogieExpr) -> Option<Lin> {
-    if let BoogieExpr::Unary(BUnOp::Not, inner) = fact {
-        let BoogieExpr::Binary(op, l, r) = inner.as_ref() else {
-            return None;
-        };
-        let f = match op {
-            BBinOp::Le if idx.is_provably_int(l) && idx.is_provably_int(r) => {
-                let mut out = expr_to_lin(r)?;
-                out.add_scaled(&expr_to_lin(l)?, -1)?;
-                out.constant = out.constant.checked_add(1)?;
-                out
-            }
-            BBinOp::Lt => {
-                let mut out = expr_to_lin(r)?;
-                out.add_scaled(&expr_to_lin(l)?, -1)?;
-                out
-            }
-            BBinOp::Ge if idx.is_provably_int(l) && idx.is_provably_int(r) => {
-                let mut out = expr_to_lin(l)?;
-                out.add_scaled(&expr_to_lin(r)?, -1)?;
-                out.constant = out.constant.checked_add(1)?;
-                out
-            }
-            BBinOp::Gt => {
-                let mut out = expr_to_lin(l)?;
-                out.add_scaled(&expr_to_lin(r)?, -1)?;
-                out
-            }
-            _ => return None,
-        };
-        return Some(f);
-    }
-    let BoogieExpr::Binary(op, l, r) = fact else {
-        return None;
+    let (op, l, r) = match fact {
+        BoogieExpr::Unary(BUnOp::Not, inner) => {
+            let BoogieExpr::Binary(op, l, r) = inner.as_ref() else {
+                return None;
+            };
+            let complement = match op {
+                BBinOp::Le => BBinOp::Gt,
+                BBinOp::Lt => BBinOp::Ge,
+                BBinOp::Ge => BBinOp::Lt,
+                BBinOp::Gt => BBinOp::Le,
+                _ => return None,
+            };
+            (complement, l, r)
+        }
+        BoogieExpr::Binary(op, l, r) => (*op, l, r),
+        _ => return None,
     };
-    match op {
-        BBinOp::Le => {
-            let mut out = expr_to_lin(l)?;
-            out.add_scaled(&expr_to_lin(r)?, -1)?;
-            Some(out)
-        }
-        BBinOp::Ge => {
-            let mut out = expr_to_lin(r)?;
-            out.add_scaled(&expr_to_lin(l)?, -1)?;
-            Some(out)
-        }
-        BBinOp::Lt if idx.is_provably_int(l) && idx.is_provably_int(r) => {
-            let mut out = expr_to_lin(l)?;
-            out.add_scaled(&expr_to_lin(r)?, -1)?;
-            out.constant = out.constant.checked_add(1)?;
-            Some(out)
-        }
-        BBinOp::Gt if idx.is_provably_int(l) && idx.is_provably_int(r) => {
-            let mut out = expr_to_lin(r)?;
-            out.add_scaled(&expr_to_lin(l)?, -1)?;
-            out.constant = out.constant.checked_add(1)?;
-            Some(out)
-        }
-        _ => None,
+    // `lo <= hi`, or `lo < hi` which tightens to `lo + 1 <= hi` over Int only.
+    let (lo, hi, strict) = match op {
+        BBinOp::Le => (l, r, false),
+        BBinOp::Ge => (r, l, false),
+        BBinOp::Lt => (l, r, true),
+        BBinOp::Gt => (r, l, true),
+        _ => return None,
+    };
+    if strict && !(idx.is_provably_int(l) && idx.is_provably_int(r)) {
+        return None;
     }
+    let mut out = expr_to_lin(lo)?;
+    out.add_scaled(&expr_to_lin(hi)?, -1)?;
+    if strict {
+        out.constant = out.constant.checked_add(1)?;
+    }
+    Some(out)
 }
 
 fn expr_to_lin(expr: &BoogieExpr) -> Option<Lin> {
@@ -2078,34 +1877,19 @@ fn expr_to_lin(expr: &BoogieExpr) -> Option<Lin> {
             Some(fl)
         }
         BoogieExpr::Binary(BBinOp::Mul, l, r) => {
-            if let BoogieExpr::IntLit(s) = l.as_ref()
-                && let Ok(k) = s.parse::<i128>()
-            {
-                let mut out = Lin::default();
-                out.add_scaled(&expr_to_lin(r)?, k)?;
-                return Some(out);
+            for (literal, factor) in [(l, r), (r, l)] {
+                if let BoogieExpr::IntLit(s) = literal.as_ref()
+                    && let Ok(k) = s.parse::<i128>()
+                {
+                    let mut out = Lin::default();
+                    out.add_scaled(&expr_to_lin(factor)?, k)?;
+                    return Some(out);
+                }
             }
-            if let BoogieExpr::IntLit(s) = r.as_ref()
-                && let Ok(k) = s.parse::<i128>()
-            {
-                let mut out = Lin::default();
-                out.add_scaled(&expr_to_lin(l)?, k)?;
-                return Some(out);
-            }
-            let mut coeffs = BTreeMap::new();
-            coeffs.insert(hash_expr(expr), 1);
-            Some(Lin {
-                coeffs,
-                constant: 0,
-            })
+            Some(Lin::atom(expr))
         }
         BoogieExpr::Var(_) | BoogieExpr::App(_, _) | BoogieExpr::Select(_, _) => {
-            let mut coeffs = BTreeMap::new();
-            coeffs.insert(hash_expr(expr), 1);
-            Some(Lin {
-                coeffs,
-                constant: 0,
-            })
+            Some(Lin::atom(expr))
         }
         _ => None,
     }
@@ -2178,44 +1962,18 @@ fn collect_define_fun_apps(
     idx: &Index<'_>,
     out: &mut Vec<(FactId, usize, Vec<BoogieExpr>)>,
 ) {
-    match expr {
-        BoogieExpr::Var(n) => {
-            if let Some(&(di, 0)) = idx.define_funs.get(n.as_str()) {
-                out.push((fid, di, Vec::new()));
-            }
-        }
-        BoogieExpr::App(n, args) => {
-            if let Some(&(di, arity)) = idx.define_funs.get(n.as_str())
-                && arity == args.len()
-            {
-                out.push((fid, di, args.clone()));
-            }
-            for a in args {
-                collect_define_fun_apps(a, fid, idx, out);
-            }
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => collect_define_fun_apps(e, fid, idx, out),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-            collect_define_fun_apps(l, fid, idx, out);
-            collect_define_fun_apps(r, fid, idx, out);
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            collect_define_fun_apps(c, fid, idx, out);
-            collect_define_fun_apps(t, fid, idx, out);
-            collect_define_fun_apps(e, fid, idx, out);
-        }
-        BoogieExpr::Let(_, _)
-        | BoogieExpr::Quant { .. }
-        | BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _) => {}
+    let applied = match expr {
+        BoogieExpr::Var(n) => Some((n, &[][..])),
+        BoogieExpr::App(n, args) => Some((n, args.as_slice())),
+        _ => None,
+    };
+    if let Some((n, args)) = applied
+        && let Some(&(di, arity)) = idx.define_funs.get(n.as_str())
+        && arity == args.len()
+    {
+        out.push((fid, di, args.to_vec()));
     }
+    for_each_child(expr, |child| collect_define_fun_apps(child, fid, idx, out));
 }
 
 fn collect_unique_consts_owned(
@@ -2224,47 +1982,20 @@ fn collect_unique_consts_owned(
     seen: &mut HashSet<String>,
     out: &mut Vec<(usize, BoogieSort, String)>,
 ) {
-    match expr {
-        BoogieExpr::Var(n) => {
-            if let Some(&(di, sort)) = idx.unique_consts.get(n.as_str())
-                && seen.insert(n.clone())
-            {
-                out.push((di, sort.clone(), n.clone()));
-            }
-        }
-        BoogieExpr::App(n, args) => {
-            if args.is_empty()
-                && let Some(&(di, sort)) = idx.unique_consts.get(n.as_str())
-                && seen.insert(n.clone())
-            {
-                out.push((di, sort.clone(), n.clone()));
-            }
-            for a in args {
-                collect_unique_consts_owned(a, idx, seen, out);
-            }
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => collect_unique_consts_owned(e, idx, seen, out),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-            collect_unique_consts_owned(l, idx, seen, out);
-            collect_unique_consts_owned(r, idx, seen, out);
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            collect_unique_consts_owned(c, idx, seen, out);
-            collect_unique_consts_owned(t, idx, seen, out);
-            collect_unique_consts_owned(e, idx, seen, out);
-        }
-        BoogieExpr::Let(_, _)
-        | BoogieExpr::Quant { .. }
-        | BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _) => {}
+    let constant = match expr {
+        BoogieExpr::Var(n) => Some(n),
+        BoogieExpr::App(n, args) if args.is_empty() => Some(n),
+        _ => None,
+    };
+    if let Some(n) = constant
+        && let Some(&(di, sort)) = idx.unique_consts.get(n.as_str())
+        && seen.insert(n.clone())
+    {
+        out.push((di, sort.clone(), n.clone()));
     }
+    for_each_child(expr, |child| {
+        collect_unique_consts_owned(child, idx, seen, out);
+    });
 }
 
 fn collect_selects(
@@ -2272,112 +2003,24 @@ fn collect_selects(
     fid: FactId,
     out: &mut Vec<(FactId, BoogieExpr, BoogieExpr)>,
 ) {
-    match expr {
-        BoogieExpr::Select(a, i) => {
-            out.push((fid, (**a).clone(), (**i).clone()));
-            collect_selects(a, fid, out);
-            collect_selects(i, fid, out);
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => collect_selects(e, fid, out),
-        BoogieExpr::Binary(_, l, r) => {
-            collect_selects(l, fid, out);
-            collect_selects(r, fid, out);
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            collect_selects(c, fid, out);
-            collect_selects(t, fid, out);
-            collect_selects(e, fid, out);
-        }
-        BoogieExpr::App(_, args) => {
-            for a in args {
-                collect_selects(a, fid, out);
-            }
-        }
-        BoogieExpr::Let(_, _)
-        | BoogieExpr::Quant { .. }
-        | BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _)
-        | BoogieExpr::Var(_) => {}
+    if let BoogieExpr::Select(a, i) = expr {
+        out.push((fid, (**a).clone(), (**i).clone()));
     }
+    for_each_child(expr, |child| collect_selects(child, fid, out));
 }
 
-fn collect_apps_filtered(
+/// Collect every application, or with `allowed` only those of the named functions.
+fn collect_apps(
     expr: &BoogieExpr,
-    allowed: &HashSet<&str>,
+    allowed: Option<&HashSet<&str>>,
     out: &mut Vec<(String, Vec<BoogieExpr>)>,
 ) {
-    match expr {
-        BoogieExpr::App(n, args) => {
-            if allowed.contains(n.as_str()) {
-                out.push((n.clone(), args.clone()));
-            }
-            for a in args {
-                collect_apps_filtered(a, allowed, out);
-            }
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => collect_apps_filtered(e, allowed, out),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-            collect_apps_filtered(l, allowed, out);
-            collect_apps_filtered(r, allowed, out);
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            collect_apps_filtered(c, allowed, out);
-            collect_apps_filtered(t, allowed, out);
-            collect_apps_filtered(e, allowed, out);
-        }
-        BoogieExpr::Let(_, _)
-        | BoogieExpr::Quant { .. }
-        | BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _)
-        | BoogieExpr::Var(_) => {}
+    if let BoogieExpr::App(n, args) = expr
+        && allowed.is_none_or(|names| names.contains(n.as_str()))
+    {
+        out.push((n.clone(), args.clone()));
     }
-}
-
-fn collect_apps(expr: &BoogieExpr, out: &mut Vec<(String, Vec<BoogieExpr>)>) {
-    match expr {
-        BoogieExpr::App(n, args) => {
-            out.push((n.clone(), args.clone()));
-            for a in args {
-                collect_apps(a, out);
-            }
-        }
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => collect_apps(e, out),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-            collect_apps(l, out);
-            collect_apps(r, out);
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            collect_apps(c, out);
-            collect_apps(t, out);
-            collect_apps(e, out);
-        }
-        BoogieExpr::Let(_, _)
-        | BoogieExpr::Quant { .. }
-        | BoogieExpr::BoolLit(_)
-        | BoogieExpr::IntLit(_)
-        | BoogieExpr::RealLit(_)
-        | BoogieExpr::BvLit(_, _)
-        | BoogieExpr::Var(_) => {}
-    }
+    for_each_child(expr, |child| collect_apps(child, allowed, out));
 }
 
 fn subst_simple(expr: &BoogieExpr, subst: &HashMap<&str, &BoogieExpr>) -> Option<BoogieExpr> {
@@ -2481,42 +2124,17 @@ fn is_ineq_or_not_ineq(expr: &BoogieExpr) -> bool {
 }
 
 fn expr_size(expr: &BoogieExpr) -> usize {
-    match expr {
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => 1 + expr_size(e),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => 1 + expr_size(l) + expr_size(r),
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            1 + expr_size(c) + expr_size(t) + expr_size(e)
-        }
-        BoogieExpr::App(_, args) => 1 + args.iter().map(expr_size).sum::<usize>(),
-        _ => 1,
-    }
+    let mut size = 1;
+    for_each_child(expr, |child| size += expr_size(child));
+    size
 }
 
 fn expr_contains_sub(expr: &BoogieExpr, needle: &BoogieExpr) -> bool {
-    if expr == needle {
-        return true;
+    let mut found = expr == needle;
+    if !found {
+        for_each_child(expr, |child| {
+            found = found || expr_contains_sub(child, needle);
+        });
     }
-    match expr {
-        BoogieExpr::Unary(_, e)
-        | BoogieExpr::BvZeroExtend(_, e)
-        | BoogieExpr::BvExtract(_, _, e)
-        | BoogieExpr::BvToInt(e)
-        | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => expr_contains_sub(e, needle),
-        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
-            expr_contains_sub(l, needle) || expr_contains_sub(r, needle)
-        }
-        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
-            expr_contains_sub(c, needle)
-                || expr_contains_sub(t, needle)
-                || expr_contains_sub(e, needle)
-        }
-        BoogieExpr::App(_, args) => args.iter().any(|a| expr_contains_sub(a, needle)),
-        _ => false,
-    }
+    found
 }

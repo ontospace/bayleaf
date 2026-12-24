@@ -110,6 +110,17 @@ pub(crate) fn make_lambda_canon_key(
     }
 }
 
+/// Adds `ids` to `bound`, returning those that were newly added.
+fn bind(bound: &mut HashSet<LocalId>, ids: impl IntoIterator<Item = LocalId>) -> Vec<LocalId> {
+    ids.into_iter().filter(|id| bound.insert(*id)).collect()
+}
+
+fn unbind(bound: &mut HashSet<LocalId>, added: &[LocalId]) {
+    for id in added {
+        bound.remove(id);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn collect_expr_ordered<S: BuildHasher>(
     expr: &TypedExpr,
@@ -133,14 +144,9 @@ fn collect_expr_ordered<S: BuildHasher>(
             for r in rhs {
                 collect_expr_ordered(r, bound, env, seen, out);
             }
-            let added: Vec<LocalId> = vars
-                .iter()
-                .filter_map(|v| bound.insert(v.id).then_some(v.id))
-                .collect();
+            let added = bind(bound, vars.iter().map(|v| v.id));
             collect_expr_ordered(body, bound, env, seen, out);
-            for id in added {
-                bound.remove(&id);
-            }
+            unbind(bound, &added);
         }
         TypedExprKind::Quantifier {
             binders,
@@ -149,10 +155,7 @@ fn collect_expr_ordered<S: BuildHasher>(
             triggers,
             ..
         } => {
-            let added: Vec<LocalId> = binders
-                .iter()
-                .filter_map(|b| bound.insert(b.id).then_some(b.id))
-                .collect();
+            let added = bind(bound, binders.iter().map(|b| b.id));
             if let Some(r) = range {
                 collect_expr_ordered(r, bound, env, seen, out);
             }
@@ -162,9 +165,7 @@ fn collect_expr_ordered<S: BuildHasher>(
                     collect_expr_ordered(t, bound, env, seen, out);
                 }
             }
-            for id in added {
-                bound.remove(&id);
-            }
+            unbind(bound, &added);
         }
         TypedExprKind::Lambda {
             params,
@@ -173,10 +174,7 @@ fn collect_expr_ordered<S: BuildHasher>(
             body,
             ..
         } => {
-            let added: Vec<LocalId> = params
-                .iter()
-                .filter_map(|p| bound.insert(p.id).then_some(p.id))
-                .collect();
+            let added = bind(bound, params.iter().map(|p| p.id));
             for r in requires {
                 collect_expr_ordered(r, bound, env, seen, out);
             }
@@ -184,9 +182,7 @@ fn collect_expr_ordered<S: BuildHasher>(
                 collect_expr_ordered(r, bound, env, seen, out);
             }
             collect_expr_ordered(body, bound, env, seen, out);
-            for id in added {
-                bound.remove(&id);
-            }
+            unbind(bound, &added);
         }
         TypedExprKind::SetComprehension {
             binders,
@@ -195,10 +191,7 @@ fn collect_expr_ordered<S: BuildHasher>(
             map_val,
             ..
         } => {
-            let added: Vec<LocalId> = binders
-                .iter()
-                .filter_map(|b| bound.insert(b.id).then_some(b.id))
-                .collect();
+            let added = bind(bound, binders.iter().map(|b| b.id));
             if let Some(r) = range {
                 collect_expr_ordered(r, bound, env, seen, out);
             }
@@ -208,21 +201,16 @@ fn collect_expr_ordered<S: BuildHasher>(
             if let Some(v) = map_val {
                 collect_expr_ordered(v, bound, env, seen, out);
             }
-            for id in added {
-                bound.remove(&id);
-            }
+            unbind(bound, &added);
         }
         TypedExprKind::Match { scrutinee, cases } => {
             collect_expr_ordered(scrutinee, bound, env, seen, out);
             for c in cases {
                 let mut pat_ids = HashSet::new();
                 collect_pattern_ids(&c.pattern, &mut pat_ids);
-                let added: Vec<LocalId> =
-                    pat_ids.into_iter().filter(|id| bound.insert(*id)).collect();
+                let added = bind(bound, pat_ids);
                 collect_expr_ordered(&c.body, bound, env, seen, out);
-                for id in added {
-                    bound.remove(&id);
-                }
+                unbind(bound, &added);
             }
         }
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
@@ -482,20 +470,8 @@ impl CanonEncoder<'_> {
     }
 
     fn push_ty_key(&mut self, ty: &Ty) {
-        let eff_ty;
-        let resolved = if self.ctx.active_type_param_tys.is_empty() {
-            ty
-        } else {
-            let mapping: Vec<(u32, Ty)> = self
-                .ctx
-                .active_type_param_tys
-                .iter()
-                .map(|(&id, t)| (id, t.clone()))
-                .collect();
-            eff_ty = ty.substitute_params(&mapping);
-            &eff_ty
-        };
-        self.push_resolved_ty_key(resolved);
+        let resolved = self.ctx.substitute_active_tys(ty);
+        self.push_resolved_ty_key(&resolved);
     }
 
     fn push_unary_ty_key(&mut self, prefix: &str, inner: &Ty) {
@@ -595,12 +571,45 @@ impl CanonEncoder<'_> {
         self.binders.insert(id, slot)
     }
 
-    fn restore_binder(&mut self, id: LocalId, prev: Option<usize>) {
-        if let Some(old) = prev {
-            self.binders.insert(id, old);
-        } else {
-            self.binders.remove(&id);
+    /// Runs `encode` with `vars` bound, then restores the outer bindings.
+    fn with_binders(&mut self, vars: &[VarDeclHir], encode: impl FnOnce(&mut Self)) {
+        let prev: Vec<(LocalId, Option<usize>)> = vars
+            .iter()
+            .map(|v| (v.id, self.push_binder(v.id, &v.ty)))
+            .collect();
+        encode(self);
+        for (id, old) in prev {
+            if let Some(old) = old {
+                self.binders.insert(id, old);
+            } else {
+                self.binders.remove(&id);
+            }
         }
+    }
+
+    /// Encodes each of `exprs` preceded by a space.
+    fn encode_spaced(&mut self, exprs: &[TypedExpr]) {
+        for e in exprs {
+            self.buf.push(' ');
+            self.encode_expr(e);
+        }
+    }
+
+    fn encode_indices(&mut self, indices: &[TypedExpr]) {
+        for i in indices {
+            self.buf.push('[');
+            self.encode_expr(i);
+            self.buf.push(']');
+        }
+    }
+
+    fn push_type_args(&mut self, type_args: &[Ty]) {
+        self.buf.push('[');
+        for ta in type_args {
+            self.push_ty_key(ta);
+            self.buf.push(',');
+        }
+        self.buf.push(']');
     }
 
     fn encode_expr(&mut self, expr: &TypedExpr) {
@@ -657,11 +666,7 @@ impl CanonEncoder<'_> {
                 if let Some(r) = receiver {
                     self.encode_expr(r);
                 }
-                for i in indices {
-                    self.buf.push('[');
-                    self.encode_expr(i);
-                    self.buf.push(']');
-                }
+                self.encode_indices(indices);
             }
             _ => self.encode_expr_compound(expr),
         }
@@ -701,12 +706,8 @@ impl CanonEncoder<'_> {
                 args,
                 prefix_k,
             } => {
-                let _ = write!(self.buf, "call:{}[", func.0);
-                for ta in type_args {
-                    self.push_ty_key(ta);
-                    self.buf.push(',');
-                }
-                self.buf.push(']');
+                let _ = write!(self.buf, "call:{}", func.0);
+                self.push_type_args(type_args);
                 if let Some(k) = prefix_k {
                     self.buf.push('#');
                     self.encode_expr(k);
@@ -715,34 +716,19 @@ impl CanonEncoder<'_> {
                     self.buf.push('.');
                     self.encode_expr(r);
                 }
-                for a in args {
-                    self.buf.push(' ');
-                    self.encode_expr(a);
-                }
+                self.encode_spaced(args);
             }
-            TypedExprKind::Apply { callee, args } => {
-                self.buf.push_str("apply ");
+            TypedExprKind::Apply { callee, args }
+            | TypedExprKind::ArrowRequires { callee, args }
+            | TypedExprKind::ArrowReads { callee, args } => {
+                let tag = match &expr.kind {
+                    TypedExprKind::Apply { .. } => "apply ",
+                    TypedExprKind::ArrowRequires { .. } => "req ",
+                    _ => "reads ",
+                };
+                self.buf.push_str(tag);
                 self.encode_expr(callee);
-                for a in args {
-                    self.buf.push(' ');
-                    self.encode_expr(a);
-                }
-            }
-            TypedExprKind::ArrowRequires { callee, args } => {
-                self.buf.push_str("req ");
-                self.encode_expr(callee);
-                for a in args {
-                    self.buf.push(' ');
-                    self.encode_expr(a);
-                }
-            }
-            TypedExprKind::ArrowReads { callee, args } => {
-                self.buf.push_str("reads ");
-                self.encode_expr(callee);
-                for a in args {
-                    self.buf.push(' ');
-                    self.encode_expr(a);
-                }
+                self.encode_spaced(args);
             }
             TypedExprKind::If {
                 cond,
@@ -769,14 +755,7 @@ impl CanonEncoder<'_> {
                     self.buf.push(',');
                 }
                 self.buf.push(']');
-                let prev: Vec<(LocalId, Option<usize>)> = vars
-                    .iter()
-                    .map(|v| (v.id, self.push_binder(v.id, &v.ty)))
-                    .collect();
-                self.encode_expr(body);
-                for (id, old) in prev {
-                    self.restore_binder(id, old);
-                }
+                self.with_binders(vars, |enc| enc.encode_expr(body));
             }
             TypedExprKind::Quantifier {
                 kind,
@@ -788,25 +767,20 @@ impl CanonEncoder<'_> {
                 ..
             } => {
                 let _ = write!(self.buf, "q:{kind:?}:{has_induction}");
-                let prev: Vec<(LocalId, Option<usize>)> = binders
-                    .iter()
-                    .map(|b| (b.id, self.push_binder(b.id, &b.ty)))
-                    .collect();
-                if let Some(r) = range {
-                    self.buf.push('|');
-                    self.encode_expr(r);
-                }
-                for tg in triggers {
-                    self.buf.push('{');
-                    for t in tg {
-                        self.encode_expr(t);
+                self.with_binders(binders, |enc| {
+                    if let Some(r) = range {
+                        enc.buf.push('|');
+                        enc.encode_expr(r);
                     }
-                    self.buf.push('}');
-                }
-                self.encode_expr(body);
-                for (id, old) in prev {
-                    self.restore_binder(id, old);
-                }
+                    for tg in triggers {
+                        enc.buf.push('{');
+                        for t in tg {
+                            enc.encode_expr(t);
+                        }
+                        enc.buf.push('}');
+                    }
+                    enc.encode_expr(body);
+                });
             }
             _ => self.encode_expr_containers(expr),
         }
@@ -821,16 +795,9 @@ impl CanonEncoder<'_> {
                 type_args,
                 args,
             } => {
-                let _ = write!(self.buf, "ctor:{}:{ctor_idx}[", datatype.0);
-                for ta in type_args {
-                    self.push_ty_key(ta);
-                    self.buf.push(',');
-                }
-                self.buf.push(']');
-                for a in args {
-                    self.buf.push(' ');
-                    self.encode_expr(a);
-                }
+                let _ = write!(self.buf, "ctor:{}:{ctor_idx}", datatype.0);
+                self.push_type_args(type_args);
+                self.encode_spaced(args);
             }
             TypedExprKind::DatatypeDiscriminator {
                 receiver,
@@ -869,17 +836,11 @@ impl CanonEncoder<'_> {
                     _ => "mset",
                 };
                 self.buf.push_str(tag);
-                for x in xs {
-                    self.buf.push(' ');
-                    self.encode_expr(x);
-                }
+                self.encode_spaced(xs);
             }
             TypedExprKind::SetDisplay { is_iset, elems } => {
                 let _ = write!(self.buf, "set:{is_iset}");
-                for e in elems {
-                    self.buf.push(' ');
-                    self.encode_expr(e);
-                }
+                self.encode_spaced(elems);
             }
             TypedExprKind::MapDisplay { is_imap, entries } => {
                 let _ = write!(self.buf, "map:{is_imap}");
@@ -899,11 +860,7 @@ impl CanonEncoder<'_> {
             TypedExprKind::Index { receiver, indices } => {
                 self.buf.push_str("idx ");
                 self.encode_expr(receiver);
-                for i in indices {
-                    self.buf.push('[');
-                    self.encode_expr(i);
-                    self.buf.push(']');
-                }
+                self.encode_indices(indices);
             }
             TypedExprKind::IndexUpdate {
                 receiver,
@@ -994,20 +951,12 @@ impl CanonEncoder<'_> {
                 body,
             } => {
                 let _ = write!(self.buf, "lam:{reads_star}");
-                let prev: Vec<(LocalId, Option<usize>)> = params
-                    .iter()
-                    .map(|p| (p.id, self.push_binder(p.id, &p.ty)))
-                    .collect();
-                for r in requires {
-                    self.encode_expr(r);
-                }
-                for r in reads {
-                    self.encode_expr(r);
-                }
-                self.encode_expr(body);
-                for (id, old) in prev {
-                    self.restore_binder(id, old);
-                }
+                self.with_binders(params, |enc| {
+                    for e in requires.iter().chain(reads) {
+                        enc.encode_expr(e);
+                    }
+                    enc.encode_expr(body);
+                });
             }
             TypedExprKind::SetComprehension {
                 kind,
@@ -1018,22 +967,11 @@ impl CanonEncoder<'_> {
                 ..
             } => {
                 let _ = write!(self.buf, "scomp:{kind:?}");
-                let prev: Vec<(LocalId, Option<usize>)> = binders
-                    .iter()
-                    .map(|b| (b.id, self.push_binder(b.id, &b.ty)))
-                    .collect();
-                if let Some(r) = range {
-                    self.encode_expr(r);
-                }
-                if let Some(t) = term {
-                    self.encode_expr(t);
-                }
-                if let Some(v) = map_val {
-                    self.encode_expr(v);
-                }
-                for (id, old) in prev {
-                    self.restore_binder(id, old);
-                }
+                self.with_binders(binders, |enc| {
+                    for e in [range, term, map_val].into_iter().flatten() {
+                        enc.encode_expr(e);
+                    }
+                });
             }
             TypedExprKind::Unchanged {
                 at_label, exprs, ..

@@ -90,6 +90,13 @@ export function finalizeReport(filename, verdicts) {
   return JSON.parse(wasm.finalize_report(filename, tsv))
 }
 
+const OUTCOMES = new Map([
+  ["Unsat", "Correct"],
+  ["Sat", "Errors"],
+  ["TimedOut", "TimedOut"],
+  ["OutOfResource", "OutOfResource"],
+])
+
 /**
  * Verify an in-memory Dafny file using a caller-supplied SMT solver callback.
  *
@@ -115,16 +122,7 @@ export async function verifyDafnyWasm(source, filename, solver, opts = {}) {
     })
     const firstFailed = res.failingFlags?.[0] ?? 0
     const meta = vc.assertions[firstFailed] ?? vc.assertions[0]
-    const outcome =
-      res.status === "Unsat"
-        ? "Correct"
-        : res.status === "Sat"
-          ? "Errors"
-          : res.status === "TimedOut"
-            ? "TimedOut"
-            : res.status === "OutOfResource"
-              ? "OutOfResource"
-              : "Inconclusive"
+    const outcome = OUTCOMES.get(res.status) ?? "Inconclusive"
     verdicts.push({
       member: vc.member,
       kind: vc.kind,

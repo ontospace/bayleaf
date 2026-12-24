@@ -92,8 +92,13 @@ impl HirVisitor for ExprValidator<'_> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
         match &expr.kind {
             TypedExprKind::IntLit(s) => {
-                if let Ty::BitVec(width) = expr.ty.unwrap_newtype_and_subset_base() {
-                    check_bv_literal(s, *width, expr.span, self.diags);
+                if let Ty::BitVec(width) = expr.ty.unwrap_newtype_and_subset_base()
+                    && !bv_literal_fits(s, *width)
+                {
+                    self.diags.push((
+                        expr.span,
+                        format!("literal '{s}' out of range for bv{width}"),
+                    ));
                 }
             }
             TypedExprKind::FunctionCall { func, args, .. } => {
@@ -222,12 +227,6 @@ impl HirVisitor for ExprValidator<'_> {
         check_pat_dup_vars(pat, &mut HashSet::new(), self.diags);
         check_hir_pattern_inner(self.ctx, pat, self.diags);
         walk_pattern(self, pat);
-    }
-}
-
-fn check_bv_literal(lit: &str, width: u32, span: Span, diags: &mut Vec<(Span, String)>) {
-    if !bv_literal_fits(lit, width) {
-        diags.push((span, format!("literal '{lit}' out of range for bv{width}")));
     }
 }
 

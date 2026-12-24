@@ -602,17 +602,13 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                     QuantKind::Forall => BinOp::Implies,
                     QuantKind::Exists => BinOp::And,
                 };
-                let old_body = (**body).clone();
-                **body = TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op,
-                        left: r,
-                        right: Box::new(old_body),
-                    },
-                    ty: Ty::Bool,
-                    span: expr.span,
-                };
+                **body = bool_binary(op, *r, (**body).clone(), expr.span);
             }
+
+            let flags = QuantTriggerFlags {
+                allow_matching_loop: *allow_matching_loop,
+                no_matching_loop_rewrite: *no_matching_loop_rewrite,
+            };
 
             // Split quantified conjunctions (`forall`) and disjunctions (`exists`) when `{:split false}` is absent.
             if !*no_split && triggers.is_empty() {
@@ -638,10 +634,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                             &mut part_binders,
                             &mut part_body,
                             &mut part_triggers,
-                            QuantTriggerFlags {
-                                allow_matching_loop: *allow_matching_loop,
-                                no_matching_loop_rewrite: *no_matching_loop_rewrite,
-                            },
+                            flags,
                             expr.span,
                         );
                         parts.push(TypedExpr {
@@ -661,34 +654,17 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                             span: expr.span,
                         });
                     }
-                    if let Some(mut acc) = parts.into_iter().reduce(|l, r| TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            op: join_op,
-                            left: Box::new(l),
-                            right: Box::new(r),
-                        },
-                        ty: Ty::Bool,
-                        span: expr.span,
-                    }) {
-                        acc.span = expr.span;
-                        *expr = acc;
+                    if let Some(joined) = parts
+                        .into_iter()
+                        .reduce(|l, r| bool_binary(join_op, l, r, expr.span))
+                    {
+                        *expr = joined;
                         return;
                     }
                 }
             }
 
-            finalize_quantifier_triggers(
-                ctx,
-                *kind,
-                binders,
-                body,
-                triggers,
-                QuantTriggerFlags {
-                    allow_matching_loop: *allow_matching_loop,
-                    no_matching_loop_rewrite: *no_matching_loop_rewrite,
-                },
-                expr.span,
-            );
+            finalize_quantifier_triggers(ctx, *kind, binders, body, triggers, flags, expr.span);
         }
         TypedExprKind::Lambda {
             params,
@@ -745,6 +721,18 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
     }
 }
 
+fn bool_binary(op: BinOp, left: TypedExpr, right: TypedExpr, span: Span) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        ty: Ty::Bool,
+        span,
+    }
+}
+
 fn collect_exists_disjuncts(expr: &TypedExpr, out: &mut Vec<TypedExpr>) {
     match &expr.kind {
         TypedExprKind::Binary {
@@ -779,15 +767,7 @@ fn collect_exists_disjuncts(expr: &TypedExpr, out: &mut Vec<TypedExpr>) {
             collect_exists_disjuncts(right, &mut r_disjs);
             if r_disjs.len() > 1 {
                 for r in r_disjs {
-                    out.push(TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            op: BinOp::And,
-                            left: left.clone(),
-                            right: Box::new(r),
-                        },
-                        ty: Ty::Bool,
-                        span: expr.span,
-                    });
+                    out.push(bool_binary(BinOp::And, (**left).clone(), r, expr.span));
                 }
                 return;
             }
@@ -795,15 +775,7 @@ fn collect_exists_disjuncts(expr: &TypedExpr, out: &mut Vec<TypedExpr>) {
             collect_exists_disjuncts(left, &mut l_disjs);
             if l_disjs.len() > 1 {
                 for l in l_disjs {
-                    out.push(TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            op: BinOp::And,
-                            left: Box::new(l),
-                            right: right.clone(),
-                        },
-                        ty: Ty::Bool,
-                        span: expr.span,
-                    });
+                    out.push(bool_binary(BinOp::And, l, (**right).clone(), expr.span));
                 }
                 return;
             }
@@ -900,10 +872,8 @@ fn rewrite_matching_loop_arith(
                         *ctx.next_local_id = ctx.next_local_id.saturating_add(1);
                         let name = format!("_t#{}", id.0);
                         let ty = match &arith.ty {
-                            Ty::Real => Ty::Real,
-                            Ty::BitVec(w) => Ty::BitVec(*w),
                             Ty::Int | Ty::Nat | Ty::Ordinal => Ty::Int,
-                            _ => arith.ty.clone(),
+                            other => other.clone(),
                         };
                         binders.push(VarDeclHir {
                             id,
@@ -923,15 +893,7 @@ fn rewrite_matching_loop_arith(
                             ty,
                             span,
                         };
-                        eq_guards.push(TypedExpr {
-                            kind: TypedExprKind::Binary {
-                                op: BinOp::Eq,
-                                left: Box::new(var_expr.clone()),
-                                right: Box::new(arith),
-                            },
-                            ty: Ty::Bool,
-                            span,
-                        });
+                        eq_guards.push(bool_binary(BinOp::Eq, var_expr.clone(), arith, span));
                         sub_map.insert(key, var_expr);
                     }
                 }
@@ -944,29 +906,15 @@ fn rewrite_matching_loop_arith(
     }
 
     subst_expr_by_key_in_place(body, &sub_map);
-    if let Some(guard) = eq_guards.into_iter().reduce(|l, r| TypedExpr {
-        kind: TypedExprKind::Binary {
-            op: BinOp::And,
-            left: Box::new(l),
-            right: Box::new(r),
-        },
-        ty: Ty::Bool,
-        span,
-    }) {
+    if let Some(guard) = eq_guards
+        .into_iter()
+        .reduce(|l, r| bool_binary(BinOp::And, l, r, span))
+    {
         let wrap_op = match kind {
             QuantKind::Forall => BinOp::Implies,
             QuantKind::Exists => BinOp::And,
         };
-        let prev = body.clone();
-        *body = TypedExpr {
-            kind: TypedExprKind::Binary {
-                op: wrap_op,
-                left: Box::new(guard),
-                right: Box::new(prev),
-            },
-            ty: Ty::Bool,
-            span,
-        };
+        *body = bool_binary(wrap_op, guard, body.clone(), span);
     }
 }
 
@@ -1295,7 +1243,6 @@ fn subst_expr_by_key_in_place(expr: &mut TypedExpr, sub_map: &HashMap<String, Ty
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn collect_forall_conjuncts(expr: &TypedExpr, out: &mut Vec<TypedExpr>) {
     match &expr.kind {
         TypedExprKind::Binary {
@@ -1315,21 +1262,26 @@ fn collect_forall_conjuncts(expr: &TypedExpr, out: &mut Vec<TypedExpr>) {
             collect_forall_conjuncts(right, &mut inner);
             if inner.len() > 1 {
                 for r in inner {
-                    out.push(TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            op: BinOp::Implies,
-                            left: left.clone(),
-                            right: Box::new(r),
-                        },
-                        ty: Ty::Bool,
-                        span: expr.span,
-                    });
+                    out.push(bool_binary(BinOp::Implies, (**left).clone(), r, expr.span));
                 }
             } else {
                 out.push(expr.clone());
             }
         }
         _ => out.push(expr.clone()),
+    }
+}
+
+/// Record `expr` as a trigger candidate if it mentions any bound variable.
+fn push_candidate(
+    expr: &TypedExpr,
+    bound: &HashSet<LocalId>,
+    out: &mut Vec<(TypedExpr, HashSet<LocalId>)>,
+) {
+    let mut vars = HashSet::new();
+    collect_free_locals(expr, bound, &mut vars);
+    if !vars.is_empty() {
+        out.push((expr.clone(), vars));
     }
 }
 
@@ -1341,22 +1293,14 @@ fn collect_trigger_candidates(
 ) {
     match &expr.kind {
         TypedExprKind::Index { receiver, indices } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(receiver, bound, out);
             for i in indices {
                 collect_trigger_candidates(i, bound, out);
             }
         }
         TypedExprKind::FieldRead { receiver, .. } | TypedExprKind::ArrayLength { receiver, .. } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(receiver, bound, out);
         }
         TypedExprKind::FunctionCall {
@@ -1365,11 +1309,7 @@ fn collect_trigger_candidates(
             prefix_k,
             ..
         } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             if let Some(k) = prefix_k {
                 collect_trigger_candidates(k, bound, out);
             }
@@ -1381,11 +1321,7 @@ fn collect_trigger_candidates(
             }
         }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(k, bound, out);
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
@@ -1395,10 +1331,8 @@ fn collect_trigger_candidates(
         | TypedExprKind::MapMember { receiver, .. }
         | TypedExprKind::Cardinality(receiver)
         | TypedExprKind::Cast { expr: receiver, .. } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() && !matches!(expr.kind, TypedExprKind::Cast { .. }) {
-                out.push((expr.clone(), vars));
+            if !matches!(expr.kind, TypedExprKind::Cast { .. }) {
+                push_candidate(expr, bound, out);
             }
             collect_trigger_candidates(receiver, bound, out);
         }
@@ -1409,10 +1343,8 @@ fn collect_trigger_candidates(
         | TypedExprKind::Tuple(args)
         | TypedExprKind::NewObject { args, .. }
         | TypedExprKind::Unchanged { exprs: args, .. } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() && matches!(expr.kind, TypedExprKind::DatatypeCtor { .. }) {
-                out.push((expr.clone(), vars));
+            if matches!(expr.kind, TypedExprKind::DatatypeCtor { .. }) {
+                push_candidate(expr, bound, out);
             }
             for a in args {
                 collect_trigger_candidates(a, bound, out);
@@ -1421,11 +1353,7 @@ fn collect_trigger_candidates(
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(receiver, bound, out);
             for (_, v) in updates {
                 collect_trigger_candidates(v, bound, out);
@@ -1434,11 +1362,7 @@ fn collect_trigger_candidates(
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(callee, bound, out);
             for a in args {
                 collect_trigger_candidates(a, bound, out);
@@ -1449,11 +1373,7 @@ fn collect_trigger_candidates(
             index,
             value,
         } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(receiver, bound, out);
             collect_trigger_candidates(index, bound, out);
             collect_trigger_candidates(value, bound, out);
@@ -1506,11 +1426,7 @@ fn collect_trigger_candidates(
             left,
             right,
         } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
         }
@@ -1566,11 +1482,7 @@ fn collect_trigger_candidates(
             start,
             end,
         } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(expr, bound, &mut vars);
-            if !vars.is_empty() {
-                out.push((expr.clone(), vars));
-            }
+            push_candidate(expr, bound, out);
             collect_trigger_candidates(receiver, bound, out);
             if let Some(s) = start {
                 collect_trigger_candidates(s, bound, out);
@@ -1693,6 +1605,36 @@ fn collect_free_locals_assign_lhs(
     }
 }
 
+/// Walk a nested statement list; declarations inside it do not leak into `target`.
+fn collect_free_locals_scope(
+    stmts: &[TypedStmt],
+    target: &HashSet<LocalId>,
+    out: &mut HashSet<LocalId>,
+) {
+    let mut inner = target.clone();
+    for s in stmts {
+        collect_free_locals_stmt(s, &mut inner, out);
+    }
+}
+
+fn collect_free_locals_defaults(
+    vars: &[VarDeclHir],
+    target: &HashSet<LocalId>,
+    out: &mut HashSet<LocalId>,
+) {
+    for def in vars.iter().filter_map(|v| v.default.as_ref()) {
+        collect_free_locals(def, target, out);
+    }
+}
+
+fn without_binders(ids: &HashSet<LocalId>, binders: &[VarDeclHir]) -> HashSet<LocalId> {
+    let mut remaining = ids.clone();
+    for b in binders {
+        remaining.remove(&b.id);
+    }
+    remaining
+}
+
 #[allow(clippy::too_many_lines)]
 fn collect_free_locals_stmt(
     stmt: &TypedStmt,
@@ -1700,27 +1642,15 @@ fn collect_free_locals_stmt(
     out: &mut HashSet<LocalId>,
 ) {
     match &stmt.kind {
-        TypedStmtKind::Block(xs) => {
-            let mut inner = target.clone();
-            for s in xs {
-                collect_free_locals_stmt(s, &mut inner, out);
-            }
-        }
+        TypedStmtKind::Block(xs) => collect_free_locals_scope(xs, target, out),
         TypedStmtKind::Opaque { ensures, body } => {
             for e in ensures {
                 collect_free_locals(&e.expr, target, out);
             }
-            let mut inner = target.clone();
-            for s in body {
-                collect_free_locals_stmt(s, &mut inner, out);
-            }
+            collect_free_locals_scope(body, target, out);
         }
         TypedStmtKind::VarDecl { vars, init } => {
-            for v in vars {
-                if let Some(def) = &v.default {
-                    collect_free_locals(def, target, out);
-                }
-            }
+            collect_free_locals_defaults(vars, target, out);
             match init {
                 Some(TypedVarInit::Assign(rs)) => {
                     for r in rs {
@@ -1789,10 +1719,7 @@ fn collect_free_locals_stmt(
         TypedStmtKind::Assert { expr, by_block, .. } => {
             collect_free_locals(expr, target, out);
             if let Some(blk) = by_block {
-                let mut inner = target.clone();
-                for s in blk {
-                    collect_free_locals_stmt(s, &mut inner, out);
-                }
+                collect_free_locals_scope(blk, target, out);
             }
         }
         TypedStmtKind::If {
@@ -1803,10 +1730,7 @@ fn collect_free_locals_stmt(
             if let Some(c) = cond {
                 collect_free_locals(c, target, out);
             }
-            let mut inner_t = target.clone();
-            for s in then_branch {
-                collect_free_locals_stmt(s, &mut inner_t, out);
-            }
+            collect_free_locals_scope(then_branch, target, out);
             if let Some(el) = else_branch {
                 let mut inner_e = target.clone();
                 collect_free_locals_stmt(el, &mut inner_e, out);
@@ -1815,10 +1739,7 @@ fn collect_free_locals_stmt(
         TypedStmtKind::IfCase { cases } => {
             for (g, b, _) in cases {
                 collect_free_locals(g, target, out);
-                let mut inner = target.clone();
-                for s in b {
-                    collect_free_locals_stmt(s, &mut inner, out);
-                }
+                collect_free_locals_scope(b, target, out);
             }
         }
         TypedStmtKind::While {
@@ -1843,10 +1764,7 @@ fn collect_free_locals_stmt(
                 collect_free_locals(m, target, out);
             }
             if let Some(b) = body {
-                let mut inner = target.clone();
-                for s in b {
-                    collect_free_locals_stmt(s, &mut inner, out);
-                }
+                collect_free_locals_scope(b, target, out);
             }
         }
         TypedStmtKind::For {
@@ -1918,10 +1836,7 @@ fn collect_free_locals_stmt(
                     collect_free_locals(lk, target, out);
                 }
                 for h in &l.hints {
-                    let mut inner = target.clone();
-                    for s in h {
-                        collect_free_locals_stmt(s, &mut inner, out);
-                    }
+                    collect_free_locals_scope(h, target, out);
                 }
             }
         }
@@ -1931,15 +1846,8 @@ fn collect_free_locals_stmt(
             ensures,
             body,
         } => {
-            for b in binders {
-                if let Some(def) = &b.default {
-                    collect_free_locals(def, target, out);
-                }
-            }
-            let mut inner = target.clone();
-            for b in binders {
-                inner.remove(&b.id);
-            }
+            collect_free_locals_defaults(binders, target, out);
+            let mut inner = without_binders(target, binders);
             if let Some(r) = range {
                 collect_free_locals(r, &inner, out);
             }
@@ -2092,17 +2000,11 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
         TypedExprKind::Let {
             vars, rhs, body, ..
         } => {
-            for v in vars {
-                if let Some(def) = &v.default {
-                    collect_free_locals(def, target, out);
-                }
-            }
+            collect_free_locals_defaults(vars, target, out);
             for r in rhs {
                 collect_free_locals(r, target, out);
             }
-            let bound_ids: HashSet<LocalId> = vars.iter().map(|v| v.id).collect();
-            let mut inner_target = target.clone();
-            inner_target.retain(|id| !bound_ids.contains(id));
+            let inner_target = without_binders(target, vars);
             collect_free_locals(body, &inner_target, out);
         }
         TypedExprKind::Match { scrutinee, cases } => {
@@ -2123,14 +2025,8 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
             triggers,
             ..
         } => {
-            for b in binders {
-                if let Some(def) = &b.default {
-                    collect_free_locals(def, target, out);
-                }
-            }
-            let bound_ids: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
-            let mut inner_target = target.clone();
-            inner_target.retain(|id| !bound_ids.contains(id));
+            collect_free_locals_defaults(binders, target, out);
+            let inner_target = without_binders(target, binders);
             if let Some(r) = range {
                 collect_free_locals(r, &inner_target, out);
             }
@@ -2149,14 +2045,8 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
             triggers,
             ..
         } => {
-            for b in binders {
-                if let Some(def) = &b.default {
-                    collect_free_locals(def, target, out);
-                }
-            }
-            let bound_ids: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
-            let mut inner_target = target.clone();
-            inner_target.retain(|id| !bound_ids.contains(id));
+            collect_free_locals_defaults(binders, target, out);
+            let inner_target = without_binders(target, binders);
             if let Some(r) = range {
                 collect_free_locals(r, &inner_target, out);
             }
@@ -2179,14 +2069,8 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
             body,
             ..
         } => {
-            for p in params {
-                if let Some(def) = &p.default {
-                    collect_free_locals(def, target, out);
-                }
-            }
-            let bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
-            let mut inner_target = target.clone();
-            inner_target.retain(|id| !bound_ids.contains(id));
+            collect_free_locals_defaults(params, target, out);
+            let inner_target = without_binders(target, params);
             for r in requires {
                 collect_free_locals(r, &inner_target, out);
             }
@@ -2360,19 +2244,6 @@ fn contains_expr_key(expr: &TypedExpr, needle_key: &str, is_root: bool) -> bool 
         TypedExprKind::MapDisplay { entries, .. } => entries.iter().any(|(k, v)| {
             contains_expr_key(k, needle_key, false) || contains_expr_key(v, needle_key, false)
         }),
-        TypedExprKind::DatatypeUpdate { .. }
-        | TypedExprKind::Let { .. }
-        | TypedExprKind::Match { .. }
-        | TypedExprKind::If { .. }
-        | TypedExprKind::MemLoc { .. }
-        | TypedExprKind::NewArray { .. } => contains_expr_key_compound(&expr.kind, needle_key),
-        TypedExprKind::ConstRef(_, _, Some(r)) => contains_expr_key(r, needle_key, false),
-        _ => false,
-    }
-}
-
-fn contains_expr_key_compound(kind: &TypedExprKind, needle_key: &str) -> bool {
-    match kind {
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
@@ -2549,10 +2420,7 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
             if rhs.iter().any(|r| uses_arith_on_bound(r, bound)) {
                 return true;
             }
-            let let_ids: HashSet<LocalId> = vars.iter().map(|v| v.id).collect();
-            let mut inner_bound = bound.clone();
-            inner_bound.retain(|id| !let_ids.contains(id));
-            uses_arith_on_bound(body, &inner_bound)
+            uses_arith_on_bound(body, &without_binders(bound, vars))
         }
         TypedExprKind::Match { scrutinee, cases } => {
             if uses_arith_on_bound(scrutinee, bound) {
@@ -2662,6 +2530,34 @@ pub(crate) fn write_canonical_expr_key(out: &mut String, expr: &TypedExpr) {
     write_expr_key(out, expr, &mut binders);
 }
 
+fn write_ty_list_key(out: &mut String, tys: &[Ty]) {
+    for (i, t) in tys.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_ty_key(out, t);
+    }
+}
+
+fn write_comma_exprs_key(out: &mut String, exprs: &[TypedExpr], binders: &mut Vec<LocalId>) {
+    for (i, e) in exprs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_expr_key(out, e, binders);
+    }
+}
+
+/// Write `;`-terminated statements, dropping their declarations from `binders` afterwards.
+fn write_scoped_stmts_key(out: &mut String, stmts: &[TypedStmt], binders: &mut Vec<LocalId>) {
+    let saved = binders.len();
+    for s in stmts {
+        write_stmt_key(out, s, binders);
+        out.push(';');
+    }
+    binders.truncate(saved);
+}
+
 #[allow(clippy::too_many_lines)]
 fn write_ty_key(out: &mut String, ty: &Ty) {
     match ty {
@@ -2706,12 +2602,7 @@ fn write_ty_key(out: &mut String, ty: &Ty) {
         }
         Ty::Tuple(ts) => {
             out.push('(');
-            for (i, t) in ts.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, t);
-            }
+            write_ty_list_key(out, ts);
             out.push(')');
         }
         Ty::Ghost(t) => {
@@ -2721,12 +2612,7 @@ fn write_ty_key(out: &mut String, ty: &Ty) {
         }
         Ty::Arrow { kind, params, ret } => {
             let _ = write!(out, "Fn({kind:?},");
-            for (i, p) in params.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, p);
-            }
+            write_ty_list_key(out, params);
             out.push_str("->");
             write_ty_key(out, ret);
             out.push(')');
@@ -2866,12 +2752,7 @@ fn write_pattern_key(out: &mut String, pat: &TypedPattern, binders: &mut Vec<Loc
             ..
         } => {
             let _ = write!(out, "PC({},{ctor_idx}[", datatype.0);
-            for (i, t) in type_args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, t);
-            }
+            write_ty_list_key(out, type_args);
             out.push_str("](");
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
@@ -2953,12 +2834,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
     match &stmt.kind {
         TypedStmtKind::Block(xs) => {
             out.push('{');
-            let saved = binders.len();
-            for s in xs {
-                write_stmt_key(out, s, binders);
-                out.push(';');
-            }
-            binders.truncate(saved);
+            write_scoped_stmts_key(out, xs, binders);
             out.push('}');
         }
         TypedStmtKind::VarDecl { vars, init } => {
@@ -3040,12 +2916,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             ..
         } => {
             let _ = write!(out, "mcall({}[", method.0);
-            for (i, t) in type_args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, t);
-            }
+            write_ty_list_key(out, type_args);
             out.push_str("](");
             if let Some(k) = prefix_k {
                 out.push('#');
@@ -3056,12 +2927,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 write_expr_key(out, r, binders);
                 out.push('.');
             }
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, a, binders);
-            }
+            write_comma_exprs_key(out, args, binders);
             out.push_str(")->");
             for (i, o) in outs.iter().enumerate() {
                 if i > 0 {
@@ -3089,11 +2955,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             out.push_str("){");
             let saved = binders.len();
-            for s in then_branch {
-                write_stmt_key(out, s, binders);
-                out.push(';');
-            }
-            binders.truncate(saved);
+            write_scoped_stmts_key(out, then_branch, binders);
             out.push('}');
             if let Some(el) = else_branch {
                 out.push_str("else");
@@ -3107,12 +2969,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 out.push_str("case ");
                 write_expr_key(out, g, binders);
                 out.push('{');
-                let saved = binders.len();
-                for s in b {
-                    write_stmt_key(out, s, binders);
-                    out.push(';');
-                }
-                binders.truncate(saved);
+                write_scoped_stmts_key(out, b, binders);
                 out.push('}');
             }
             out.push(')');
@@ -3142,12 +2999,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             if let Some(b) = body {
                 out.push('{');
-                let saved = binders.len();
-                for s in b {
-                    write_stmt_key(out, s, binders);
-                    out.push(';');
-                }
-                binders.truncate(saved);
+                write_scoped_stmts_key(out, b, binders);
                 out.push('}');
             }
         }
@@ -3184,10 +3036,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             if let Some(b) = body {
                 out.push('{');
-                for s in b {
-                    write_stmt_key(out, s, binders);
-                    out.push(';');
-                }
+                write_scoped_stmts_key(out, b, binders);
                 out.push('}');
             }
             binders.truncate(saved);
@@ -3201,10 +3050,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 let saved = binders.len();
                 write_pattern_key(out, &c.pattern, binders);
                 out.push_str("=>");
-                for s in &c.body {
-                    write_stmt_key(out, s, binders);
-                    out.push(';');
-                }
+                write_scoped_stmts_key(out, &c.body, binders);
                 binders.truncate(saved);
             }
             out.push(')');
@@ -3220,12 +3066,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             write_expr_key(out, expr, binders);
             if let Some(blk) = by_block {
                 out.push_str("by{");
-                let saved = binders.len();
-                for s in blk {
-                    write_stmt_key(out, s, binders);
-                    out.push(';');
-                }
-                binders.truncate(saved);
+                write_scoped_stmts_key(out, blk, binders);
                 out.push('}');
             }
             out.push(')');
@@ -3281,12 +3122,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 write_expr_key(out, &l.expr, binders);
                 for h in &l.hints {
                     out.push('{');
-                    let saved = binders.len();
-                    for s in h {
-                        write_stmt_key(out, s, binders);
-                        out.push(';');
-                    }
-                    binders.truncate(saved);
+                    write_scoped_stmts_key(out, h, binders);
                     out.push('}');
                 }
             }
@@ -3316,24 +3152,14 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             if let Some(b) = body {
                 out.push('{');
-                for s in b {
-                    write_stmt_key(out, s, binders);
-                    out.push(';');
-                }
+                write_scoped_stmts_key(out, b, binders);
                 out.push('}');
             }
             binders.truncate(saved);
             out.push(')');
         }
         TypedStmtKind::Return { values } => {
-            out.push_str("ret(");
-            for (i, v) in values.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, v, binders);
-            }
-            out.push(')');
+            write_expr_list_key(out, "ret", values, binders);
         }
         TypedStmtKind::Break { label, count } => {
             let _ = write!(out, "break({label:?},{count})");
@@ -3349,14 +3175,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             out.push(')');
         }
         TypedStmtKind::Print(args) | TypedStmtKind::Yield(args) => {
-            out.push_str("print(");
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, a, binders);
-            }
-            out.push(')');
+            write_expr_list_key(out, "print", args, binders);
         }
         TypedStmtKind::Opaque { ensures, body } => {
             out.push_str("opaque(");
@@ -3364,12 +3183,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 write_spec_clause_key(out, e, binders);
             }
             out.push('{');
-            let saved = binders.len();
-            for s in body {
-                write_stmt_key(out, s, binders);
-                out.push(';');
-            }
-            binders.truncate(saved);
+            write_scoped_stmts_key(out, body, binders);
             out.push_str("})");
         }
     }
@@ -3484,12 +3298,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             }
             for tg in triggers {
                 out.push('{');
-                for (i, t) in tg.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_expr_key(out, t, binders);
-                }
+                write_comma_exprs_key(out, tg, binders);
                 out.push('}');
             }
             binders.truncate(saved);
@@ -3542,19 +3351,9 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             args,
         } => {
             let _ = write!(out, "ctor({},{ctor_idx}[", datatype.0);
-            for (i, t) in type_args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, t);
-            }
+            write_ty_list_key(out, type_args);
             out.push_str("](");
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, a, binders);
-            }
+            write_comma_exprs_key(out, args, binders);
             out.push_str("))");
         }
         TypedExprKind::DatatypeDiscriminator {
@@ -3596,12 +3395,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             args,
         } => {
             let _ = write!(out, "call({}[", func.0);
-            for (i, t) in type_args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, t);
-            }
+            write_ty_list_key(out, type_args);
             out.push_str("](");
             if let Some(k) = prefix_k {
                 out.push('#');
@@ -3612,12 +3406,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
                 write_expr_key(out, r, binders);
                 out.push('.');
             }
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, a, binders);
-            }
+            write_comma_exprs_key(out, args, binders);
             out.push_str("))");
         }
         TypedExprKind::PrefixEq {
@@ -3720,12 +3509,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
                     binders.push(v.id);
                 }
             }
-            for (i, r) in rhs.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, r, binders);
-            }
+            write_comma_exprs_key(out, rhs, binders);
             if !*is_such_that {
                 for v in vars {
                     binders.push(v.id);
@@ -3784,12 +3568,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             write_expr_key(out, body, binders);
             for tg in triggers {
                 out.push('{');
-                for (i, t) in tg.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_expr_key(out, t, binders);
-                }
+                write_comma_exprs_key(out, tg, binders);
                 out.push('}');
             }
             binders.truncate(saved);
@@ -3870,12 +3649,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
                 write_expr_key(out, r, binders);
             }
             let _ = write!(out, ",{field:?}[");
-            for (i, idx) in indices.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, idx, binders);
-            }
+            write_comma_exprs_key(out, indices, binders);
             out.push_str("])");
         }
         TypedExprKind::ArrayLength { receiver, dim } => {
@@ -3895,19 +3669,9 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
                 class_id.map(|d| d.0),
                 ctor_id.map(|d| d.0)
             );
-            for (i, t) in type_args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_ty_key(out, t);
-            }
+            write_ty_list_key(out, type_args);
             out.push_str("](");
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, a, binders);
-            }
+            write_comma_exprs_key(out, args, binders);
             out.push_str("))");
         }
         TypedExprKind::NewArray {
@@ -3918,12 +3682,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             out.push_str("newarr(");
             write_ty_key(out, elem_ty);
             out.push('[');
-            for (i, d) in dims.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, d, binders);
-            }
+            write_comma_exprs_key(out, dims, binders);
             out.push(']');
             if let Some(i) = init {
                 out.push('=');
@@ -3933,12 +3692,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
         }
         TypedExprKind::Unchanged { at_label, exprs } => {
             let _ = write!(out, "unch({at_label:?},");
-            for (i, e) in exprs.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_expr_key(out, e, binders);
-            }
+            write_comma_exprs_key(out, exprs, binders);
             out.push(')');
         }
         TypedExprKind::Unreachable => out.push_str("unreach"),
@@ -3954,12 +3708,7 @@ fn write_expr_list_key(
 ) {
     out.push_str(tag);
     out.push('(');
-    for (i, e) in exprs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_expr_key(out, e, binders);
-    }
+    write_comma_exprs_key(out, exprs, binders);
     out.push(')');
 }
 
@@ -3974,12 +3723,7 @@ fn write_callee_args_key(
     out.push('(');
     write_expr_key(out, callee, binders);
     out.push('[');
-    for (i, a) in args.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_expr_key(out, a, binders);
-    }
+    write_comma_exprs_key(out, args, binders);
     out.push_str("])");
 }
 

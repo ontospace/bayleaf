@@ -5,22 +5,31 @@ use bayleaf_resolve::hir::{TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedStmt,
 use bayleaf_resolve::types::{LocalId, Ty};
 use bayleaf_syntax::{CompKind, QuantKind};
 
-use crate::common::CodeWriter;
 use crate::dast::{
     BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
     expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
 };
 use crate::go_gen::{
-    GoGen, emit_stmt, go_default, go_expr, go_is_type_expr, wrap_go_iife_captures,
+    GoGen, emit_stmt, go_capture, go_default, go_expr, go_exprs, go_field_owner, go_is_type_expr,
+    wrap_go_iife_captures,
 };
 use crate::go_runtime::{go_field_ident, go_ident};
+
+fn go_range_start(g: &mut GoGen<'_>, lo: &TypedExpr, lo_inc: bool) -> Result<String, String> {
+    let lo_s = go_expr(g, lo)?;
+    Ok(if lo_inc {
+        format!("new(big.Int).Set(DafnyInt({lo_s}))")
+    } else {
+        format!("new(big.Int).Add(DafnyInt({lo_s}), big.NewInt(1))")
+    })
+}
 
 fn emit_go_int_domain_step(
     g: &mut GoGen<'_>,
     dom: &BinderDomain<'_>,
     cand_var: &str,
     opens: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<(), String> {
     match dom {
         BinderDomain::IntRange {
             lo,
@@ -28,12 +37,7 @@ fn emit_go_int_domain_step(
             hi,
             hi_inc,
         } => {
-            let lo_s = go_expr(g, lo)?;
-            let start_s = if *lo_inc {
-                format!("new(big.Int).Set(DafnyInt({lo_s}))")
-            } else {
-                format!("new(big.Int).Add(DafnyInt({lo_s}), big.NewInt(1))")
-            };
+            let start_s = go_range_start(g, lo, *lo_inc)?;
             let hi_s = go_expr(g, hi)?;
             let hi_var = g.ctx.fresh_tmp("_hi");
             let cmp = if *hi_inc { "<= 0" } else { "< 0" };
@@ -41,19 +45,12 @@ fn emit_go_int_domain_step(
             opens.push(format!(
                 "for {cand_var} := {start_s}; {cand_var}.Cmp({hi_var}) {cmp}; {cand_var} = new(big.Int).Add({cand_var}, big.NewInt(1)) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntFrom { lo, lo_inc } => {
-            let lo_s = go_expr(g, lo)?;
-            let start_s = if *lo_inc {
-                format!("new(big.Int).Set(DafnyInt({lo_s}))")
-            } else {
-                format!("new(big.Int).Add(DafnyInt({lo_s}), big.NewInt(1))")
-            };
+            let start_s = go_range_start(g, lo, *lo_inc)?;
             opens.push(format!(
                 "for {cand_var} := {start_s}; ; {cand_var} = new(big.Int).Add({cand_var}, big.NewInt(1)) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntUpTo { hi, hi_inc } => {
             let hi_s = go_expr(g, hi)?;
@@ -65,7 +62,6 @@ fn emit_go_int_domain_step(
             opens.push(format!(
                 "for {cand_var} := {end_s}; ; {cand_var} = new(big.Int).Sub({cand_var}, big.NewInt(1)) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntUnbounded => {
             let k_v = g.ctx.fresh_tmp("_k");
@@ -75,10 +71,10 @@ fn emit_go_int_domain_step(
             opens.push(format!(
                 "if {k_v}.Sign() == 0 {{ {cand_var} = big.NewInt(0); {k_v} = big.NewInt(1) }} else if !{n_v} {{ {cand_var} = new(big.Int).Set({k_v}); {n_v} = true }} else {{ {cand_var} = new(big.Int).Neg({k_v}); {k_v} = new(big.Int).Add({k_v}, big.NewInt(1)); {n_v} = false }}"
             ));
-            Ok(Some(1))
         }
-        _ => Ok(None),
+        _ => {}
     }
+    Ok(())
 }
 
 fn emit_go_domain_step(
@@ -87,7 +83,7 @@ fn emit_go_domain_step(
     cand_var: &str,
     bty: &Ty,
     opens: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<(), String> {
     match dom {
         BinderDomain::Collection(coll) => {
             let cs = go_expr(g, coll)?;
@@ -105,7 +101,6 @@ fn emit_go_domain_step(
                 let cond = go_is_type_expr(g, cand_var, bty, bty)?;
                 opens.push(format!("if !({cond}) {{ continue }}"));
             }
-            Ok(Some(1))
         }
         BinderDomain::Subsets { superset, strict } => {
             let ss = go_expr(g, superset)?;
@@ -113,17 +108,15 @@ fn emit_go_domain_step(
             opens.push(format!(
                 "for _, {cand_var} := range DafnyForce({ss}).(DafnySet).Subsets({st}) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::IntRange { .. }
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
-        | BinderDomain::IntUnbounded => emit_go_int_domain_step(g, dom, cand_var, opens),
+        | BinderDomain::IntUnbounded => emit_go_int_domain_step(g, dom, cand_var, opens)?,
         BinderDomain::Bool => {
             opens.push(format!(
                 "for _, {cand_var} := range []any{{ false, true }} {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::Char => {
             let cv = g.ctx.fresh_tmp("_ch");
@@ -137,7 +130,6 @@ fn emit_go_domain_step(
                 opens.push(format!("if {cv} == 0xD800 {{ {cv} = 0xE000 }}"));
             }
             opens.push(format!("{cand_var} := DafnyChar{{Code: {cv}}}"));
-            Ok(Some(1))
         }
         BinderDomain::BitVec(w) => {
             let lim_v = g.ctx.fresh_tmp("_lim");
@@ -145,7 +137,6 @@ fn emit_go_domain_step(
             opens.push(format!(
                 "for {cand_var} := big.NewInt(0); {cand_var}.Cmp({lim_v}) < 0; {cand_var} = new(big.Int).Add({cand_var}, big.NewInt(1)) {{"
             ));
-            Ok(Some(1))
         }
         BinderDomain::NullaryDatatype(dt_id) => {
             let dt_name = g.ctx.ty_name(*dt_id);
@@ -171,9 +162,22 @@ fn emit_go_domain_step(
                 "for _, {cand_var} := range []any{{ {} }} {{",
                 items.join(", ")
             ));
-            Ok(Some(1))
         }
     }
+    Ok(())
+}
+
+fn binder_locals<'v>(
+    g: &mut GoGen<'_>,
+    vars: impl IntoIterator<Item = &'v VarDeclHir>,
+) -> Vec<(LocalId, String, Ty)> {
+    vars.into_iter()
+        .map(|v| (v.id, g.ctx.local_name(v), v.ty.clone()))
+        .collect()
+}
+
+fn binder_ids(binders: &[(LocalId, String, Ty)]) -> HashSet<LocalId> {
+    binders.iter().map(|(id, _, _)| *id).collect()
 }
 
 type GoDomainBodyFn<'a> = dyn FnMut(&mut GoGen<'_>, &[String]) -> Result<String, String> + 'a;
@@ -192,37 +196,26 @@ fn emit_go_domain_loops(
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
-    let mut closes: usize = 0;
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
-        let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
+        let unbound = binder_ids(&binders[idx..]);
         let Some((dom, next_rem)) =
             extract_binder_domain(&rem, *bid, bty, &unbound, g.ctx.cp, assign_existing)
         else {
             return Ok(None);
         };
-        let later_unbound: HashSet<LocalId> =
-            binders[idx + 1..].iter().map(|(id, _, _)| *id).collect();
+        let later_unbound = binder_ids(&binders[idx + 1..]);
         let cand_var = g.ctx.fresh_tmp("_cand");
-        let Some(added) = emit_go_domain_step(g, &dom, &cand_var, bty, &mut opens)? else {
-            return Ok(None);
-        };
-        closes += added;
+        emit_go_domain_step(g, &dom, &cand_var, bty, &mut opens)?;
         if assign_existing {
             opens.push(format!("{bname} = {cand_var};"));
         } else {
             opens.push(format!("var {bname} any = {cand_var}; _ = {bname};"));
         }
-        let mut early = Vec::new();
-        let mut later = Vec::new();
-        for c in next_rem {
-            if expr_mentions_any_local(c, &later_unbound) {
-                later.push(c);
-            } else {
-                early.push(c);
-            }
-        }
-        if !early.is_empty() && idx + 1 < binders.len() {
+        let (mut later, early): (Vec<_>, Vec<_>) = next_rem
+            .into_iter()
+            .partition(|c| expr_mentions_any_local(c, &later_unbound));
+        if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if !DafnyBool({}) {{ continue }};", go_expr(g, e)?));
             }
@@ -237,7 +230,8 @@ fn emit_go_domain_loops(
         .map(|e| Ok(format!("DafnyBool({})", go_expr(g, e)?)))
         .collect::<Result<_, String>>()?;
     let inner = inner_body(g, &guard_parts)?;
-    let close_str = "} ".repeat(closes);
+    // Each binder opened exactly one loop.
+    let close_str = "} ".repeat(binders.len());
     Ok(Some(format!("{} {inner} {close_str}", opens.join("\n"))))
 }
 
@@ -249,10 +243,7 @@ pub fn go_quantifier(
     range: Option<&TypedExpr>,
     body: &TypedExpr,
 ) -> Result<String, String> {
-    let exec_binders: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let exec_binders = binder_locals(g, binders);
     if exec_binders.is_empty() {
         return go_expr(g, body);
     }
@@ -263,7 +254,7 @@ pub fn go_quantifier(
         QuantKind::Forall => "true",
         QuantKind::Exists => "false",
     };
-    let bound: HashSet<LocalId> = exec_binders.iter().map(|(id, _, _)| *id).collect();
+    let bound = binder_ids(&exec_binders);
     let (conjs, check_expr) = quantifier_domain_parts(kind, range, body);
     let Some(loops) = emit_go_domain_loops(g, &exec_binders, conjs, false, &mut |g, rem| {
         let mut parts = rem.to_vec();
@@ -283,11 +274,7 @@ pub fn go_quantifier(
                 if let Some(b) = ce {
                     parts.push(format!("DafnyBool({})", go_expr(g, b)?));
                 }
-                if parts.is_empty() {
-                    Ok("return true".to_owned())
-                } else {
-                    Ok(format!("if {} {{ return true }}", parts.join(" && ")))
-                }
+                Ok(wrap_go_rem_guard(&parts, "return true"))
             }
             _ => Ok(String::new()),
         }
@@ -311,10 +298,7 @@ pub fn go_comprehension(
     if matches!(kind, CompKind::Iset | CompKind::Imap) {
         return Err("infinite comprehension is not supported in Go codegen".to_owned());
     }
-    let exec_binders: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let exec_binders = binder_locals(g, binders);
     let is_map = matches!(kind, CompKind::Map);
     if exec_binders.is_empty() {
         return Ok(if is_map {
@@ -323,7 +307,7 @@ pub fn go_comprehension(
             "DafnySet{}".to_owned()
         });
     }
-    let bound: HashSet<LocalId> = exec_binders.iter().map(|(id, _, _)| *id).collect();
+    let bound = binder_ids(&exec_binders);
     let mut conjs = Vec::new();
     if let Some(r) = range {
         collect_conjuncts(r, &mut conjs);
@@ -338,22 +322,18 @@ pub fn go_comprehension(
         }
     };
     let Some(loops) = emit_go_domain_loops(g, &exec_binders, conjs, false, &mut |g, rem| {
+        let head = match term {
+            Some(t) => go_expr(g, t)?,
+            None => binder_key(),
+        };
         let stmt = if is_map {
-            let k = match term {
-                Some(t) => go_expr(g, t)?,
-                None => binder_key(),
-            };
             let v = match map_val {
                 Some(e) => go_expr(g, e)?,
                 None => "nil".to_owned(),
             };
-            format!("{acc_v} = append({acc_v}, DafnyPair{{Key: {k}, Val: {v}}})")
+            format!("{acc_v} = append({acc_v}, DafnyPair{{Key: {head}, Val: {v}}})")
         } else {
-            let elem = match term {
-                Some(t) => go_expr(g, t)?,
-                None => binder_key(),
-            };
-            format!("{acc_v} = append({acc_v}, {elem})")
+            format!("{acc_v} = append({acc_v}, {head})")
         };
         Ok(wrap_go_rem_guard(rem, &stmt))
     })?
@@ -378,15 +358,11 @@ pub fn go_let_such_that(
     let Some(pred) = rhs.first() else {
         return go_expr(g, body);
     };
-    let exec_vars: Vec<(LocalId, String, Ty)> = vars
-        .iter()
-        .filter(|v| !v.is_ghost)
-        .map(|v| (v.id, g.ctx.local_name(v), v.ty.clone()))
-        .collect();
+    let exec_vars = binder_locals(g, vars.iter().filter(|v| !v.is_ghost));
     if exec_vars.is_empty() {
         return go_expr(g, body);
     }
-    let bound: HashSet<LocalId> = exec_vars.iter().map(|(id, _, _)| *id).collect();
+    let bound = binder_ids(&exec_vars);
     let mut conjs = Vec::new();
     collect_conjuncts(pred, &mut conjs);
     let mut decls = String::new();
@@ -396,11 +372,7 @@ pub fn go_let_such_that(
     }
     let bs = go_expr(g, body)?;
     let Some(loops) = emit_go_domain_loops(g, &exec_vars, conjs, true, &mut |_g, rem| {
-        if rem.is_empty() {
-            Ok(format!("return {bs}"))
-        } else {
-            Ok(format!("if {} {{ return {bs} }}", rem.join(" && ")))
-        }
+        Ok(wrap_go_rem_guard(rem, &format!("return {bs}")))
     })?
     else {
         return Err(
@@ -420,11 +392,7 @@ pub fn emit_go_such_that_stmt(
     let mut conjs = Vec::new();
     collect_conjuncts(pred, &mut conjs);
     let Some(loops) = emit_go_domain_loops(g, vars, conjs, true, &mut |_g, rem| {
-        if rem.is_empty() {
-            Ok("return".to_owned())
-        } else {
-            Ok(format!("if {} {{ return }}", rem.join(" && ")))
-        }
+        Ok(wrap_go_rem_guard(rem, "return"))
     })?
     else {
         return Err(
@@ -455,10 +423,7 @@ pub fn emit_go_forall(
     body: &[TypedStmt],
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let binder_info: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let binder_info = binder_locals(g, binders);
     let mut conjs = Vec::new();
     if let Some(r) = range {
         collect_conjuncts(r, &mut conjs);
@@ -473,12 +438,7 @@ pub fn emit_go_forall(
                 receiver, field, ..
             } => {
                 let fa = g.ctx.fresh_tmp("_fa");
-                let owner_cls = match g.ctx.cp.unwrap_ty(&receiver.ty) {
-                    Ty::Class { id, .. } => format!("*{}", g.ctx.ty_name(*id)),
-                    Ty::Trait { id, .. } => format!("I_{}", g.ctx.ty_name(*id)),
-                    _ => "any".to_owned(),
-                };
-                let is_trait = matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Trait { .. });
+                let (owner_cls, is_trait) = go_field_owner(g, &receiver.ty);
                 let Some(loops) =
                     emit_go_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
                         let rs = go_expr(g, receiver)?;
@@ -517,16 +477,10 @@ pub fn emit_go_forall(
         }
     }
     let Some(loops) = emit_go_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
-        let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("\t", 256));
-        let res = (|| -> Result<(), String> {
-            for s in body {
-                emit_stmt(g, s, all_returns, None)?;
-            }
-            Ok(())
-        })();
-        let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
-        res?;
-        let body_s = body_writer.finish();
+        let body_s = go_capture(g, |g| {
+            body.iter()
+                .try_for_each(|s| emit_stmt(g, s, all_returns, None))
+        })?;
         Ok(wrap_go_rem_guard(rem, body_s.trim()))
     })?
     else {
@@ -547,13 +501,10 @@ fn emit_go_forall_index(
     let fa = g.ctx.fresh_tmp("_fa");
     let Some(loops) = emit_go_domain_loops(g, binder_info, conjs, false, &mut |g, rem| {
         let rs = go_expr(g, receiver)?;
-        let idxs: Vec<String> = if indices.is_empty() {
+        let idxs = if indices.is_empty() {
             vec!["big.NewInt(0)".to_owned()]
         } else {
-            indices
-                .iter()
-                .map(|i| go_expr(g, i))
-                .collect::<Result<_, String>>()?
+            go_exprs(g, indices)?
         };
         let vs = go_expr(g, rhs_e)?;
         let push = format!(

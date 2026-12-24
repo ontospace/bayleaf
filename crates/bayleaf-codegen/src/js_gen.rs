@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, MethodKind, QuantKind, UnOp};
@@ -53,6 +53,16 @@ struct JsGen<'a> {
     this_override: Option<String>,
     tail_target: Option<TailTarget>,
     iter_yields: Vec<String>,
+}
+
+impl JsGen<'_> {
+    fn this_name(&self) -> &str {
+        self.this_override.as_deref().unwrap_or("this")
+    }
+}
+
+fn is_char_seq(cp: &CompiledProgram<'_>, ty: &Ty) -> bool {
+    matches!(cp.unwrap_ty(ty), Ty::Seq(inner) if matches!(cp.unwrap_ty(inner), Ty::Char))
 }
 
 const JS_PRELUDE: &str = r#""use strict";
@@ -524,12 +534,7 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
             .collect();
         let str_fields: Vec<String> = non_ghost_params
             .iter()
-            .filter(|p| {
-                matches!(
-                    g.ctx.cp.unwrap_ty(&p.ty),
-                    Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-                )
-            })
+            .filter(|p| is_char_seq(g.ctx.cp, &p.ty))
             .map(|p| format!("{}: true", sanitize_ident(&p.name, JS_RESERVED)))
             .collect();
         let str_fields_prop = if str_fields.is_empty() {
@@ -575,13 +580,7 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
 fn emit_datatype_consts(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     let prev_td = std::mem::take(&mut g.type_param_defaults);
     let mut dt_td_params = Vec::new();
-    for tp in &dt.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            dt_td_params.push(td);
-        }
-    }
+    bind_td_params(g, &dt.type_params, &mut dt_td_params);
     let dt_has_auto_init = !dt_td_params.is_empty();
     let dt_td_s = dt_td_params.join(", ");
     for c in &g.ctx.cp.program.consts {
@@ -589,19 +588,10 @@ fn emit_datatype_consts(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
             continue;
         }
         if c.is_static && enclosing_takes_tp_args(g.ctx.cp, dt.id, true) {
-            let fname = sanitize_ident(&c.name, JS_RESERVED);
-            let val = match &c.init {
-                Some(e) => js_expr(g, e)?,
-                None => js_default(g, &c.ty)?,
-            };
-            g.ctx
-                .line(&format!("static {fname}({dt_td_s}) {{ return {val}; }}"));
+            emit_static_const_factory(g, c, &dt_td_s)?;
         } else if !c.is_static && is_instance_ref_const(g.ctx.cp, c.id).is_some() {
             let fname = sanitize_ident(&c.name, JS_RESERVED);
-            let val = match &c.init {
-                Some(e) => js_expr(g, e)?,
-                None => js_default(g, &c.ty)?,
-            };
+            let val = js_const_value(g, c)?;
             if dt_has_auto_init {
                 g.ctx
                     .line(&format!("{fname}({dt_td_s}) {{ return {val}; }}"));
@@ -614,34 +604,61 @@ fn emit_datatype_consts(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
     Ok(())
 }
 
+/// Binds each auto-init type parameter to a `_td_<id>` argument, appending those names to `params`.
+fn bind_td_params(g: &mut JsGen<'_>, tps: &[TypeParamHir], params: &mut Vec<String>) {
+    for tp in tps.iter().filter(|tp| tp.is_auto_init) {
+        let td = format!("_td_{}", tp.id);
+        g.type_param_defaults.insert(tp.id, td.clone());
+        params.push(td);
+    }
+}
+
+fn js_const_value(g: &mut JsGen<'_>, c: &ConstHir) -> Result<String, String> {
+    Ok(match &c.init {
+        Some(e) => js_expr(g, e)?,
+        None => js_default(g, &c.ty)?,
+    })
+}
+
+fn emit_static_const_factory(
+    g: &mut JsGen<'_>,
+    c: &ConstHir,
+    td_params: &str,
+) -> Result<(), String> {
+    let fname = sanitize_ident(&c.name, JS_RESERVED);
+    let val = js_const_value(g, c)?;
+    g.ctx
+        .line(&format!("static {fname}({td_params}) {{ return {val}; }}"));
+    Ok(())
+}
+
+/// Emits the static consts of a generic trait or class as factories taking its type defaults.
+fn emit_static_const_factories(
+    g: &mut JsGen<'_>,
+    owner: DefId,
+    tps: &[TypeParamHir],
+) -> Result<(), String> {
+    if !enclosing_takes_tp_args(g.ctx.cp, owner, true) {
+        return Ok(());
+    }
+    let prev_td = std::mem::take(&mut g.type_param_defaults);
+    let mut td_params = Vec::new();
+    bind_td_params(g, tps, &mut td_params);
+    let td_s = td_params.join(", ");
+    for c in &g.ctx.cp.program.consts {
+        if !c.is_ghost && c.is_static && c.enclosing_type == Some(owner) {
+            emit_static_const_factory(g, c, &td_s)?;
+        }
+    }
+    g.type_param_defaults = prev_td;
+    Ok(())
+}
+
 fn emit_trait(g: &mut JsGen<'_>, tr: &TraitHir) -> Result<(), String> {
     let tname = g.ctx.ty_name(tr.id);
     g.ctx.line(&format!("class {tname} {{"));
     g.ctx.indent();
-    if enclosing_takes_tp_args(g.ctx.cp, tr.id, true) {
-        let prev_td = std::mem::take(&mut g.type_param_defaults);
-        let mut tr_td_params = Vec::new();
-        for tp in &tr.type_params {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                tr_td_params.push(td);
-            }
-        }
-        let tr_td_s = tr_td_params.join(", ");
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && c.is_static && c.enclosing_type == Some(tr.id) {
-                let fname = sanitize_ident(&c.name, JS_RESERVED);
-                let val = match &c.init {
-                    Some(e) => js_expr(g, e)?,
-                    None => js_default(g, &c.ty)?,
-                };
-                g.ctx
-                    .line(&format!("static {fname}({tr_td_s}) {{ return {val}; }}"));
-            }
-        }
-        g.type_param_defaults = prev_td;
-    }
+    emit_static_const_factories(g, tr.id, &tr.type_params)?;
     for fid in &tr.functions {
         if let Some(f) = g.ctx.cp.functions.get(fid).copied()
             && f.is_static
@@ -775,21 +792,12 @@ fn emit_class_ctor(
             }
         }
     }
-    let owner_ids: Vec<DefId> = std::iter::once(cls.id)
-        .chain(traits.iter().map(|t| t.id))
-        .collect();
-    for oid in owner_ids {
-        let inst_consts: Vec<&ConstHir> = g
-            .ctx
-            .cp
-            .program
-            .consts
-            .iter()
-            .filter(|c| !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid))
-            .collect();
-        for c in inst_consts {
+    for oid in std::iter::once(cls.id).chain(traits.iter().map(|t| t.id)) {
+        for c in g.ctx.cp.program.consts.iter().filter(|c| {
+            !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) && c.init.is_none()
+        }) {
             let fname = sanitize_ident(&c.name, JS_RESERVED);
-            if c.init.is_none() && seen_fields.insert(fname.clone()) {
+            if seen_fields.insert(fname.clone()) {
                 let val = js_default(g, &c.ty)?;
                 g.ctx.line(&format!("this.{fname} = {val};"));
             }
@@ -812,21 +820,10 @@ fn emit_class_members(
 ) -> Result<(), String> {
     let prev_td = std::mem::replace(&mut g.type_param_defaults, class_tds.clone());
     let mut seen_getters = HashSet::new();
-    let owner_ids: Vec<DefId> = std::iter::once(cls.id)
-        .chain(traits.iter().map(|t| t.id))
-        .collect();
-    for oid in owner_ids {
-        let inst_consts: Vec<&ConstHir> = g
-            .ctx
-            .cp
-            .program
-            .consts
-            .iter()
-            .filter(|c| {
-                !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) && c.init.is_some()
-            })
-            .collect();
-        for c in inst_consts {
+    for oid in std::iter::once(cls.id).chain(traits.iter().map(|t| t.id)) {
+        for c in g.ctx.cp.program.consts.iter().filter(|c| {
+            !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) && c.init.is_some()
+        }) {
             let fname = sanitize_ident(&c.name, JS_RESERVED);
             if seen_getters.insert(fname.clone())
                 && let Some(init) = &c.init
@@ -838,30 +835,7 @@ fn emit_class_members(
     }
     g.type_param_defaults = prev_td;
 
-    if enclosing_takes_tp_args(g.ctx.cp, cls.id, true) {
-        let prev_static_td = std::mem::take(&mut g.type_param_defaults);
-        let mut cls_td_params = Vec::new();
-        for tp in &cls.type_params {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                cls_td_params.push(td);
-            }
-        }
-        let cls_td_s = cls_td_params.join(", ");
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && c.is_static && c.enclosing_type == Some(cls.id) {
-                let fname = sanitize_ident(&c.name, JS_RESERVED);
-                let val = match &c.init {
-                    Some(e) => js_expr(g, e)?,
-                    None => js_default(g, &c.ty)?,
-                };
-                g.ctx
-                    .line(&format!("static {fname}({cls_td_s}) {{ return {val}; }}"));
-            }
-        }
-        g.type_param_defaults = prev_static_td;
-    }
+    emit_static_const_factories(g, cls.id, &cls.type_params)?;
 
     let mut seen_fns = HashSet::new();
     for fid in &cls.functions {
@@ -988,16 +962,81 @@ fn emit_const(g: &mut JsGen<'_>, c: &ConstHir) -> Result<(), String> {
         return Ok(());
     }
     let name = g.ctx.const_name(c.id);
-    let e = match &c.init {
-        Some(init) => js_expr(g, init)?,
-        None => js_default(g, &c.ty)?,
-    };
+    let e = js_const_value(g, c)?;
     g.ctx.line(&format!("const {name} = {e};"));
     Ok(())
 }
 
 fn emit_function(g: &mut JsGen<'_>, f: &FunctionHir, in_class: bool) -> Result<(), String> {
     emit_function_ex(g, f, in_class, false, None)
+}
+
+/// The parts of a function or method declaration that shape its JavaScript header.
+struct JsDef<'h> {
+    name: String,
+    is_static: bool,
+    enclosing_datatype: Option<DefId>,
+    type_params: &'h [TypeParamHir],
+    params: &'h [VarDeclHir],
+    ghost_locals: HashSet<LocalId>,
+}
+
+/// Emits a function or method in a fresh local scope, calling `body` with the value parameter names.
+fn emit_js_def(
+    g: &mut JsGen<'_>,
+    def: JsDef<'_>,
+    in_class: bool,
+    newtype_inst: bool,
+    class_tds: Option<&HashMap<u32, String>>,
+    body: impl FnOnce(&mut JsGen<'_>, Vec<String>) -> Result<(), String>,
+) -> Result<(), String> {
+    g.ctx.locals.clear();
+    g.ctx.local_aliases.clear();
+    let prev_td = std::mem::take(&mut g.type_param_defaults);
+    let prev_this = g.this_override.take();
+    let prev_tail = g.tail_target.take();
+    let prev_ghost = std::mem::replace(&mut g.ghost_locals, def.ghost_locals);
+
+    let mut params: Vec<String> = Vec::new();
+    if newtype_inst {
+        params.push("_this".to_owned());
+        g.this_override = Some("_this".to_owned());
+    }
+    if let Some(ctd) = class_tds {
+        g.type_param_defaults.extend(ctd.clone());
+    } else if let Some(oid) = def.enclosing_datatype
+        && enclosing_takes_tp_args(g.ctx.cp, oid, def.is_static)
+    {
+        bind_td_params(g, owner_type_params(g.ctx.cp, oid), &mut params);
+    }
+    bind_td_params(g, def.type_params, &mut params);
+    let param_names: Vec<String> = def
+        .params
+        .iter()
+        .filter(|p| !p.is_ghost)
+        .map(|p| g.ctx.local_name(p))
+        .collect();
+    params.extend(param_names.iter().cloned());
+    let prefix = if in_class {
+        if def.is_static || newtype_inst {
+            "static "
+        } else {
+            ""
+        }
+    } else {
+        "function "
+    };
+    g.ctx
+        .line(&format!("{prefix}{}({}) {{", def.name, params.join(", ")));
+    g.ctx.indent();
+    let res = body(g, param_names);
+    g.ctx.dedent();
+    g.ctx.line("}");
+    g.ghost_locals = prev_ghost;
+    g.type_param_defaults = prev_td;
+    g.this_override = prev_this;
+    g.tail_target = prev_tail;
+    res
 }
 
 fn emit_function_ex(
@@ -1007,71 +1046,30 @@ fn emit_function_ex(
     newtype_inst: bool,
     class_tds: Option<&HashMap<u32, String>>,
 ) -> Result<(), String> {
-    g.ctx.locals.clear();
-    g.ctx.local_aliases.clear();
-    let prev_td = std::mem::take(&mut g.type_param_defaults);
-    let prev_this = g.this_override.take();
-    let prev_tail = g.tail_target.take();
-    let new_ghost = f.by_method.as_deref().map_or_else(HashSet::new, |stmts| {
-        let rets: Vec<VarDeclHir> = f.return_var.iter().cloned().collect();
-        collect_ghost_locals(&f.params, &rets, stmts)
-    });
-    let prev_ghost = std::mem::replace(&mut g.ghost_locals, new_ghost);
+    let def = JsDef {
+        name: g.ctx.fn_name(f.id),
+        is_static: f.is_static,
+        enclosing_datatype: f.enclosing_datatype,
+        type_params: &f.type_params,
+        params: &f.params,
+        ghost_locals: f.by_method.as_deref().map_or_else(HashSet::new, |stmts| {
+            collect_ghost_locals(&f.params, f.return_var.as_slice(), stmts)
+        }),
+    };
+    let has_this = in_class && !f.is_static;
+    emit_js_def(g, def, in_class, newtype_inst, class_tds, |g, names| {
+        emit_function_body(g, f, has_this, newtype_inst, names)
+    })
+}
 
-    let fname = g.ctx.fn_name(f.id);
-    let mut params: Vec<String> = Vec::new();
-    if newtype_inst {
-        params.push("_this".to_owned());
+/// Opens the `while (true)` loop that self tail calls `continue`.
+fn open_js_tail_loop(g: &mut JsGen<'_>, has_this: bool, newtype_inst: bool) {
+    if has_this && !newtype_inst {
+        g.ctx.line("let _this = this;");
         g.this_override = Some("_this".to_owned());
     }
-    if let Some(ctd) = class_tds {
-        g.type_param_defaults.extend(ctd.clone());
-    } else if let Some(oid) = f.enclosing_datatype
-        && enclosing_takes_tp_args(g.ctx.cp, oid, f.is_static)
-    {
-        for tp in owner_type_params(g.ctx.cp, oid) {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                params.push(td);
-            }
-        }
-    }
-    for tp in &f.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            params.push(td);
-        }
-    }
-    let param_names: Vec<String> = f
-        .params
-        .iter()
-        .filter(|p| !p.is_ghost)
-        .map(|p| g.ctx.local_name(p))
-        .collect();
-    params.extend(param_names.iter().cloned());
-    let prefix = if in_class {
-        if f.is_static || newtype_inst {
-            "static "
-        } else {
-            ""
-        }
-    } else {
-        "function "
-    };
-    g.ctx
-        .line(&format!("{prefix}{fname}({}) {{", params.join(", ")));
+    g.ctx.line("while (true) {");
     g.ctx.indent();
-    let has_this = in_class && !f.is_static;
-    let res = emit_function_body(g, f, has_this, newtype_inst, param_names);
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ghost_locals = prev_ghost;
-    g.type_param_defaults = prev_td;
-    g.this_override = prev_this;
-    g.tail_target = prev_tail;
-    res
 }
 
 fn emit_function_body(
@@ -1082,54 +1080,41 @@ fn emit_function_body(
     param_names: Vec<String>,
 ) -> Result<(), String> {
     if let Some(stmts) = &f.by_method {
-        let rets: Vec<VarDeclHir> = f.return_var.iter().cloned().collect();
+        let rets = f.return_var.as_slice();
         let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
-        for rv in &rets {
+        for rv in rets {
             let rname = g.ctx.local_name(rv);
             let def = js_default(g, &rv.ty)?;
             g.ctx.line(&format!("let {rname} = {def};"));
         }
         let is_tail = stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, f.id, &ret_ids, stmts);
         if is_tail {
-            if has_this && !newtype_inst {
-                g.ctx.line("let _this = this;");
-                g.this_override = Some("_this".to_owned());
-            }
             g.tail_target = Some(TailTarget {
                 id: f.id,
                 ret_ids,
                 param_names,
                 has_this,
             });
-            g.ctx.line("while (true) {");
-            g.ctx.indent();
+            open_js_tail_loop(g, has_this, newtype_inst);
         }
-        emit_stmt_seq(g, stmts, &rets, is_tail)?;
-        if is_tail {
-            if let Some(rv) = &f.return_var {
-                let rname = g.ctx.local_name(rv);
-                g.ctx.line(&format!("return {rname};"));
-            }
-            g.ctx.dedent();
-            g.ctx.line("}");
-        } else if let Some(rv) = &f.return_var {
+        emit_stmt_seq(g, stmts, rets, is_tail)?;
+        if let Some(rv) = &f.return_var {
             let rname = g.ctx.local_name(rv);
             g.ctx.line(&format!("return {rname};"));
         }
+        if is_tail {
+            g.ctx.dedent();
+            g.ctx.line("}");
+        }
     } else if let Some(body) = &f.body {
         if expr_has_tail_fn_call(body, f.id) {
-            if has_this && !newtype_inst {
-                g.ctx.line("let _this = this;");
-                g.this_override = Some("_this".to_owned());
-            }
             let tail = TailTarget {
                 id: f.id,
                 ret_ids: Vec::new(),
                 param_names,
                 has_this,
             };
-            g.ctx.line("while (true) {");
-            g.ctx.indent();
+            open_js_tail_loop(g, has_this, newtype_inst);
             emit_js_tail_fn_expr(g, body, &tail)?;
             g.ctx.dedent();
             g.ctx.line("}");
@@ -1155,67 +1140,17 @@ fn emit_method_ex(
     newtype_inst: bool,
     class_tds: Option<&HashMap<u32, String>>,
 ) -> Result<(), String> {
-    g.ctx.locals.clear();
-    g.ctx.local_aliases.clear();
-    let prev_td = std::mem::take(&mut g.type_param_defaults);
-    let prev_this = g.this_override.take();
-    let prev_tail = g.tail_target.take();
-    let new_ghost = collect_ghost_locals(&m.params, &m.returns, m.body.as_deref().unwrap_or(&[]));
-    let prev_ghost = std::mem::replace(&mut g.ghost_locals, new_ghost);
-
-    let mname = g.ctx.method_name(m.id);
-    let mut params: Vec<String> = Vec::new();
-    if newtype_inst {
-        params.push("_this".to_owned());
-        g.this_override = Some("_this".to_owned());
-    }
-    if let Some(ctd) = class_tds {
-        g.type_param_defaults.extend(ctd.clone());
-    } else if let Some(oid) = m.enclosing_datatype
-        && enclosing_takes_tp_args(g.ctx.cp, oid, m.is_static)
-    {
-        for tp in owner_type_params(g.ctx.cp, oid) {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                params.push(td);
-            }
-        }
-    }
-    for tp in &m.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            params.push(td);
-        }
-    }
-    let param_names: Vec<String> = m
-        .params
-        .iter()
-        .filter(|p| !p.is_ghost)
-        .map(|p| g.ctx.local_name(p))
-        .collect();
-    params.extend(param_names.iter().cloned());
-    let prefix = if in_class {
-        if m.is_static || newtype_inst {
-            "static "
-        } else {
-            ""
-        }
-    } else {
-        "function "
+    let def = JsDef {
+        name: g.ctx.method_name(m.id),
+        is_static: m.is_static,
+        enclosing_datatype: m.enclosing_datatype,
+        type_params: &m.type_params,
+        params: &m.params,
+        ghost_locals: collect_ghost_locals(&m.params, &m.returns, m.body.as_deref().unwrap_or(&[])),
     };
-    g.ctx
-        .line(&format!("{prefix}{mname}({}) {{", params.join(", ")));
-    g.ctx.indent();
-    let res = emit_method_body(g, m, in_class, newtype_inst, param_names);
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ghost_locals = prev_ghost;
-    g.type_param_defaults = prev_td;
-    g.this_override = prev_this;
-    g.tail_target = prev_tail;
-    res
+    emit_js_def(g, def, in_class, newtype_inst, class_tds, |g, names| {
+        emit_method_body(g, m, in_class, newtype_inst, names)
+    })
 }
 
 fn emit_method_body(
@@ -1236,28 +1171,18 @@ fn emit_method_body(
     let body = m.body.as_deref().unwrap_or(&[]);
     let is_tail = stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, m.id, &ret_ids, body);
     if is_tail {
-        if has_this && !newtype_inst {
-            g.ctx.line("let _this = this;");
-            g.this_override = Some("_this".to_owned());
-        }
         g.tail_target = Some(TailTarget {
             id: m.id,
             ret_ids,
             param_names,
             has_this,
         });
-        g.ctx.line("while (true) {");
-        g.ctx.indent();
+        open_js_tail_loop(g, has_this, newtype_inst);
     }
     emit_stmt_seq(g, body, &m.returns, is_tail)?;
-    if non_ghost_rets.len() == 1 {
-        let r = g.ctx.local_name(non_ghost_rets[0]);
-        g.ctx.line(&format!("return {r};"));
-    } else if non_ghost_rets.len() > 1 {
-        let rs: Vec<String> = non_ghost_rets.iter().map(|r| g.ctx.local_name(r)).collect();
-        g.ctx.line(&format!("return [{}];", rs.join(", ")));
-    } else if is_tail {
-        g.ctx.line("return;");
+    if !non_ghost_rets.is_empty() || is_tail {
+        let names: Vec<String> = non_ghost_rets.iter().map(|r| g.ctx.local_name(r)).collect();
+        emit_js_return(g, &names);
     }
     if is_tail {
         g.ctx.dedent();
@@ -1285,15 +1210,6 @@ fn emit_stmt_seq(
     Ok(())
 }
 
-fn emit_stmt(
-    g: &mut JsGen<'_>,
-    stmt: &TypedStmt,
-    all_returns: &[VarDeclHir],
-    dafny_label: Option<String>,
-) -> Result<(), String> {
-    emit_stmt_impl(g, stmt, all_returns, false, dafny_label)
-}
-
 fn emit_stmt_impl(
     g: &mut JsGen<'_>,
     stmt: &TypedStmt,
@@ -1310,21 +1226,9 @@ fn emit_stmt_impl(
             TypedStmtKind::Block(_) | TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
         )
     {
-        let jlbl = g.ctx.fresh_tmp("_blk");
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: Some(outer_lbl.clone()),
-            break_label: jlbl.clone(),
-            continue_label: String::new(),
-            is_loop: false,
-            is_rust_for_step: false,
+        return emit_js_labeled_block(g, outer_lbl.clone(), |g| {
+            emit_stmt_impl(g, stmt, all_returns, in_tail, None)
         });
-        g.ctx.line(&format!("{jlbl}: {{"));
-        g.ctx.indent();
-        let res = emit_stmt_impl(g, stmt, all_returns, in_tail, None);
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.loop_stack.pop();
-        return res;
     }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => emit_block_stmt(g, stmts, all_returns, in_tail, dafny_label),
@@ -1411,8 +1315,12 @@ fn emit_stmt_tail(
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
-        TypedStmtKind::Break { label, count } => emit_break_stmt(g, label.as_deref(), *count),
-        TypedStmtKind::Continue { label, count } => emit_continue_stmt(g, label.as_deref(), *count),
+        TypedStmtKind::Break { label, count } => {
+            emit_js_loop_exit(g, label.as_deref(), *count, false)
+        }
+        TypedStmtKind::Continue { label, count } => {
+            emit_js_loop_exit(g, label.as_deref(), *count, true)
+        }
         TypedStmtKind::Label { label, stmt } => {
             emit_stmt_impl(g, stmt, all_returns, in_tail, Some(label.clone()))
         }
@@ -1421,10 +1329,7 @@ fn emit_stmt_tail(
                 .iter()
                 .map(|a| {
                     let s = js_expr(g, a)?;
-                    if matches!(
-                        g.ctx.cp.unwrap_ty(&a.ty),
-                        Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-                    ) {
+                    if is_char_seq(g.ctx.cp, &a.ty) {
                         Ok(format!("_dafny.printStr({s})"))
                     } else {
                         Ok(s)
@@ -1483,38 +1388,57 @@ fn emit_stmt_tail(
     }
 }
 
-fn emit_break_stmt(g: &mut JsGen<'_>, label: Option<&str>, count: usize) -> Result<(), String> {
-    if let Some(frame) = g.ctx.resolve_break_target(label, count) {
-        if label.is_some() || count > 1 {
-            let lbl = frame.break_label.clone();
-            g.ctx.line(&format!("break {lbl};"));
-        } else {
-            g.ctx.line("break;");
-        }
-        Ok(())
-    } else if label.is_none() && count <= 1 {
-        g.ctx.line("break;");
-        Ok(())
-    } else {
-        Err("unresolved `break` target in JS codegen".to_owned())
+/// Emits `break` / `continue`, naming the target label unless it is the innermost loop.
+fn emit_js_loop_exit(
+    g: &mut JsGen<'_>,
+    label: Option<&str>,
+    count: usize,
+    is_continue: bool,
+) -> Result<(), String> {
+    let keyword = if is_continue { "continue" } else { "break" };
+    if label.is_none() && count <= 1 {
+        g.ctx.line(&format!("{keyword};"));
+        return Ok(());
     }
+    let frame = if is_continue {
+        g.ctx.resolve_continue_target(label, count)
+    } else {
+        g.ctx.resolve_break_target(label, count)
+    };
+    let Some(frame) = frame else {
+        return Err(format!("unresolved `{keyword}` target in JS codegen"));
+    };
+    let target = if is_continue {
+        &frame.continue_label
+    } else {
+        &frame.break_label
+    };
+    let exit = format!("{keyword} {target};");
+    g.ctx.line(&exit);
+    Ok(())
 }
 
-fn emit_continue_stmt(g: &mut JsGen<'_>, label: Option<&str>, count: usize) -> Result<(), String> {
-    if let Some(frame) = g.ctx.resolve_continue_target(label, count) {
-        if label.is_some() || count > 1 {
-            let lbl = frame.continue_label.clone();
-            g.ctx.line(&format!("continue {lbl};"));
-        } else {
-            g.ctx.line("continue;");
-        }
-        Ok(())
-    } else if label.is_none() && count <= 1 {
-        g.ctx.line("continue;");
-        Ok(())
-    } else {
-        Err("unresolved `continue` target in JS codegen".to_owned())
-    }
+/// Wraps `body` in a labelled block that a Dafny labelled `break` can target.
+fn emit_js_labeled_block(
+    g: &mut JsGen<'_>,
+    label: String,
+    body: impl FnOnce(&mut JsGen<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let jlbl = g.ctx.fresh_tmp("_blk");
+    g.ctx.loop_stack.push(LoopFrame {
+        dafny_label: Some(label),
+        break_label: jlbl.clone(),
+        continue_label: String::new(),
+        is_loop: false,
+        is_rust_for_step: false,
+    });
+    g.ctx.line(&format!("{jlbl}: {{"));
+    g.ctx.indent();
+    let res = body(g);
+    g.ctx.dedent();
+    g.ctx.line("}");
+    g.ctx.loop_stack.pop();
+    res
 }
 
 fn emit_block_stmt(
@@ -1525,24 +1449,14 @@ fn emit_block_stmt(
     dafny_label: Option<String>,
 ) -> Result<(), String> {
     if let Some(lbl) = dafny_label {
-        let jlbl = g.ctx.fresh_tmp("_blk");
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: Some(lbl),
-            break_label: jlbl.clone(),
-            continue_label: String::new(),
-            is_loop: false,
-            is_rust_for_step: false,
-        });
-        g.ctx.line(&format!("{jlbl}: {{"));
-        g.ctx.indent();
-        let res = emit_stmt_seq(g, stmts, all_returns, in_tail);
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.loop_stack.pop();
-        res
+        emit_js_labeled_block(g, lbl, |g| emit_stmt_seq(g, stmts, all_returns, in_tail))
     } else {
         emit_stmt_seq(g, stmts, all_returns, in_tail)
     }
+}
+
+fn js_guard(g: &mut JsGen<'_>, cond: Option<&TypedExpr>) -> Result<String, String> {
+    cond.map_or_else(|| Ok("true".to_owned()), |c| js_expr(g, c))
 }
 
 fn emit_if_stmt(
@@ -1553,10 +1467,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => js_expr(g, c)?,
-    };
+    let cs = js_guard(g, cond)?;
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -1598,10 +1509,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => js_expr(g, c)?,
-    };
+    let cs = js_guard(g, cond)?;
     let lbl = g.ctx.fresh_tmp("_loop");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1637,42 +1545,34 @@ fn emit_for_stmt(
     let ss = js_expr(g, spec.start)?;
     let lbl = g.ctx.fresh_tmp("_for");
     g.ctx.line(&format!("let {vn} = {ss};"));
-    if let Some(end_e) = spec.end {
-        let es = js_expr(g, end_e)?;
-        let lim = g.ctx.fresh_tmp("_end");
-        g.ctx.line(&format!("const {lim} = {es};"));
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: spec.dafny_label.clone(),
-            break_label: lbl.clone(),
-            continue_label: lbl.clone(),
-            is_loop: true,
-            is_rust_for_step: false,
-        });
-        if spec.dir == ForDir::To {
-            g.ctx
-                .line(&format!("{lbl}: for (; {vn} < {lim}; {vn} += 1n) {{"));
-            g.ctx.indent();
-        } else {
-            g.ctx.line(&format!("{lbl}: for (; {vn} > {lim}; ) {{"));
-            g.ctx.indent();
-            g.ctx.line(&format!("{vn} -= 1n;"));
+    let limit = match spec.end {
+        Some(end_e) => {
+            let es = js_expr(g, end_e)?;
+            let lim = g.ctx.fresh_tmp("_end");
+            g.ctx.line(&format!("const {lim} = {es};"));
+            Some(lim)
         }
-    } else {
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: spec.dafny_label.clone(),
-            break_label: lbl.clone(),
-            continue_label: lbl.clone(),
-            is_loop: true,
-            is_rust_for_step: false,
-        });
-        if spec.dir == ForDir::To {
-            g.ctx.line(&format!("{lbl}: for (; ; {vn} += 1n) {{"));
-            g.ctx.indent();
-        } else {
-            g.ctx.line(&format!("{lbl}: for (; ; ) {{"));
-            g.ctx.indent();
-            g.ctx.line(&format!("{vn} -= 1n;"));
-        }
+        None => None,
+    };
+    g.ctx.loop_stack.push(LoopFrame {
+        dafny_label: spec.dafny_label.clone(),
+        break_label: lbl.clone(),
+        continue_label: lbl.clone(),
+        is_loop: true,
+        is_rust_for_step: false,
+    });
+    let up = spec.dir == ForDir::To;
+    let header = match (limit, up) {
+        (Some(lim), true) => format!("; {vn} < {lim}; {vn} += 1n"),
+        (Some(lim), false) => format!("; {vn} > {lim}; "),
+        (None, true) => format!("; ; {vn} += 1n"),
+        (None, false) => "; ; ".to_owned(),
+    };
+    g.ctx.line(&format!("{lbl}: for ({header}) {{"));
+    g.ctx.indent();
+    if !up {
+        // Downward loops step before the body because the lower bound is inclusive.
+        g.ctx.line(&format!("{vn} -= 1n;"));
     }
     let res = spec
         .body
@@ -1692,44 +1592,41 @@ fn emit_var_decl(
     if exec_vars.is_empty() {
         return Ok(());
     }
-    match init {
-        Some(TypedVarInit::Assign(rhss)) => {
-            if let Some(pairs) = exec_var_decl_inits(vars, rhss) {
-                for (v, r) in pairs {
-                    let vn = g.ctx.local_name(v);
-                    let rs = match r {
-                        TypedAssignRhs::Expr(e) => js_expr(g, e)?,
-                        TypedAssignRhs::Havoc(_) => js_default(g, &v.ty)?,
-                    };
-                    g.ctx.line(&format!("let {vn} = {rs};"));
-                }
-            } else {
-                for v in exec_vars {
-                    let vn = g.ctx.local_name(v);
-                    let def = js_default(g, &v.ty)?;
-                    g.ctx.line(&format!("let {vn} = {def};"));
-                }
-            }
+    if let Some(TypedVarInit::SuchThat { predicate, .. }) = init {
+        let mut target_vars = Vec::with_capacity(exec_vars.len());
+        for v in &exec_vars {
+            let vn = g.ctx.local_name(v);
+            let def = js_default(g, &v.ty)?;
+            g.ctx.line(&format!("let {vn} = {def};"));
+            target_vars.push((v.id, vn, v.ty.clone()));
         }
-        Some(TypedVarInit::SuchThat { predicate, .. }) => {
-            let mut target_vars = Vec::with_capacity(exec_vars.len());
-            for v in &exec_vars {
-                let vn = g.ctx.local_name(v);
-                let def = js_default(g, &v.ty)?;
-                g.ctx.line(&format!("let {vn} = {def};"));
-                target_vars.push((v.id, vn, v.ty.clone()));
-            }
-            emit_js_such_that_multi(g, &target_vars, predicate)?;
+        return emit_js_such_that_multi(g, &target_vars, predicate);
+    }
+    let pairs = match init {
+        Some(TypedVarInit::Assign(rhss)) => exec_var_decl_inits(vars, rhss),
+        _ => None,
+    };
+    if let Some(pairs) = pairs {
+        for (v, r) in pairs {
+            let vn = g.ctx.local_name(v);
+            let rs = js_rhs(g, r, &v.ty)?;
+            g.ctx.line(&format!("let {vn} = {rs};"));
         }
-        None => {
-            for v in exec_vars {
-                let vn = g.ctx.local_name(v);
-                let def = js_default(g, &v.ty)?;
-                g.ctx.line(&format!("let {vn} = {def};"));
-            }
+    } else {
+        for v in exec_vars {
+            let vn = g.ctx.local_name(v);
+            let def = js_default(g, &v.ty)?;
+            g.ctx.line(&format!("let {vn} = {def};"));
         }
     }
     Ok(())
+}
+
+fn js_rhs(g: &mut JsGen<'_>, rhs: &TypedAssignRhs, ty: &Ty) -> Result<String, String> {
+    match rhs {
+        TypedAssignRhs::Expr(e) => js_expr(g, e),
+        TypedAssignRhs::Havoc(_) => js_default(g, ty),
+    }
 }
 
 fn emit_assign(
@@ -1744,10 +1641,10 @@ fn emit_assign(
             tail_fn_assign_call(g.ctx.cp, &g.ghost_locals, tt.id, &tt.ret_ids, lhs, rhs)
     {
         let f_hir = g.ctx.cp.functions.get(&tt.id).copied();
-        let new_vals: Vec<String> = exec_call_args(f_hir.map(|f| f.params.as_slice()), fn_args)
-            .into_iter()
-            .map(|a| js_expr(g, a))
-            .collect::<Result<_, _>>()?;
+        let new_vals = js_exprs(
+            g,
+            exec_call_args(f_hir.map(|f| f.params.as_slice()), fn_args),
+        )?;
         return emit_js_tail_continue(g, &tt, recv, &new_vals);
     }
     let pairs: Vec<(&TypedAssignLhs, &TypedAssignRhs)> = lhs
@@ -1758,10 +1655,7 @@ fn emit_assign(
     let mut tmps = Vec::with_capacity(pairs.len());
     for (l, r) in &pairs {
         let tmp = g.ctx.fresh_tmp("_rhs");
-        let rs = match r {
-            TypedAssignRhs::Expr(e) => js_expr(g, e)?,
-            TypedAssignRhs::Havoc(_) => js_default(g, l.ty())?,
-        };
+        let rs = js_rhs(g, r, l.ty())?;
         g.ctx.line(&format!("const {tmp} = {rs};"));
         tmps.push(tmp);
     }
@@ -1868,10 +1762,7 @@ fn emit_method_call(
             &[],
         )
     {
-        let new_vals: Vec<String> = exec_call_args(m_hir.map(|m| m.params.as_slice()), args)
-            .into_iter()
-            .map(|a| js_expr(g, a))
-            .collect::<Result<_, _>>()?;
+        let new_vals = js_exprs(g, exec_call_args(m_hir.map(|m| m.params.as_slice()), args))?;
         return emit_js_tail_continue(g, &tt, receiver, &new_vals);
     }
     let mut cargs = Vec::new();
@@ -1886,12 +1777,7 @@ fn emit_method_call(
             .map(|(p, a)| (&p.ty, &a.ty))
             .collect();
         for (r, out) in m.returns.iter().zip(outs.iter()) {
-            let out_ty = match out {
-                TypedAssignLhs::Local(_, _, t, _)
-                | TypedAssignLhs::Field { ty: t, .. }
-                | TypedAssignLhs::Index { ty: t, .. } => t,
-            };
-            pairs.push((&r.ty, out_ty));
+            pairs.push((&r.ty, out.ty()));
         }
         let enc_args = infer_enclosing_type_args(g.ctx.cp, oid, receiver, &pairs);
         cargs.extend(js_tp_default_args(
@@ -1932,15 +1818,16 @@ fn emit_method_call(
     }
     if total_ret_slots == 0 || assigns.is_empty() {
         g.ctx.line(&format!("{call};"));
-    } else if total_ret_slots == 1 {
-        let tmp = g.ctx.fresh_tmp("_call");
-        g.ctx.line(&format!("const {tmp} = {call};"));
-        emit_single_lhs_assign(g, assigns[0].1, &tmp)?;
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("const {tmp} = {call};"));
         for (s_idx, l) in assigns {
-            emit_single_lhs_assign(g, l, &format!("{tmp}[{s_idx}]"))?;
+            let val = if total_ret_slots == 1 {
+                tmp.clone()
+            } else {
+                format!("{tmp}[{s_idx}]")
+            };
+            emit_single_lhs_assign(g, l, &val)?;
         }
     }
     Ok(())
@@ -1951,35 +1838,25 @@ fn emit_return_stmt(
     values: &[TypedExpr],
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    if values.is_empty() {
-        let exec_rets: Vec<String> = all_returns
+    let vals: Vec<String> = if values.is_empty() {
+        all_returns
             .iter()
             .filter(|r| !r.is_ghost)
             .map(|r| g.ctx.local_name(r))
-            .collect();
-        if exec_rets.is_empty() {
-            g.ctx.line("return;");
-        } else if exec_rets.len() == 1 {
-            g.ctx.line(&format!("return {};", exec_rets[0]));
-        } else {
-            g.ctx.line(&format!("return [{}];", exec_rets.join(", ")));
-        }
-        return Ok(());
-    }
-    let exec_vals = exec_return_values(all_returns, values);
-    if exec_vals.is_empty() {
-        g.ctx.line("return;");
-    } else if exec_vals.len() == 1 {
-        let v = js_expr(g, exec_vals[0])?;
-        g.ctx.line(&format!("return {v};"));
+            .collect()
     } else {
-        let vs: Vec<String> = exec_vals
-            .iter()
-            .map(|v| js_expr(g, v))
-            .collect::<Result<_, _>>()?;
-        g.ctx.line(&format!("return [{}];", vs.join(", ")));
-    }
+        js_exprs(g, exec_return_values(all_returns, values))?
+    };
+    emit_js_return(g, &vals);
     Ok(())
+}
+
+fn emit_js_return(g: &mut JsGen<'_>, values: &[String]) {
+    match values {
+        [] => g.ctx.line("return;"),
+        [v] => g.ctx.line(&format!("return {v};")),
+        _ => g.ctx.line(&format!("return [{}];", values.join(", "))),
+    }
 }
 
 fn emit_match_stmt(
@@ -1990,28 +1867,35 @@ fn emit_match_stmt(
     in_tail: bool,
 ) -> Result<(), String> {
     let sc_tmp = g.ctx.fresh_tmp("_m");
-    let raw_sc = js_expr(g, scrutinee)?;
-    let sc = if is_codatatype_ty(g.ctx.cp, &scrutinee.ty) {
-        format!("_dafny.force({raw_sc})")
-    } else {
-        raw_sc
-    };
+    let sc = js_forced_expr(g, scrutinee)?;
     g.ctx.line(&format!("const {sc_tmp} = {sc};"));
     for (idx, c) in cases.iter().enumerate() {
-        g.ctx.register_pattern_aliases(&c.pattern);
-        let mut bindings = Vec::new();
-        let cond = js_pattern_cond(g, &sc_tmp, &c.pattern, &mut bindings)?;
-        let kw = if idx == 0 { "if" } else { "} else if" };
-        g.ctx.line(&format!("{kw} ({cond}) {{"));
-        g.ctx.indent();
-        for (name, val_expr) in bindings {
-            g.ctx.line(&format!("let {name} = {val_expr};"));
-        }
+        open_js_case(g, &sc_tmp, idx, &c.pattern, "let")?;
         emit_stmt_seq(g, &c.body, all_returns, in_tail)?;
         g.ctx.dedent();
     }
     if !cases.is_empty() {
         g.ctx.line("}");
+    }
+    Ok(())
+}
+
+/// Opens the `if` / `else if` arm of a match case and declares its bindings with `decl`.
+fn open_js_case(
+    g: &mut JsGen<'_>,
+    sc_tmp: &str,
+    idx: usize,
+    pattern: &TypedPattern,
+    decl: &str,
+) -> Result<(), String> {
+    g.ctx.register_pattern_aliases(pattern);
+    let mut bindings = Vec::new();
+    let cond = js_pattern_cond(g, sc_tmp, pattern, &mut bindings)?;
+    let kw = if idx == 0 { "if" } else { "} else if" };
+    g.ctx.line(&format!("{kw} ({cond}) {{"));
+    g.ctx.indent();
+    for (name, val_expr) in bindings {
+        g.ctx.line(&format!("{decl} {name} = {val_expr};"));
     }
     Ok(())
 }
@@ -2090,18 +1974,21 @@ fn js_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("Array.isArray({scrut})")];
-            if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
-                for (c_idx, orig_idx) in ids.into_iter().enumerate() {
-                    if let Some(subpat) = elems.get(orig_idx) {
-                        let elem_access = format!("{scrut}[{c_idx}]");
-                        conds.push(js_pattern_cond(g, &elem_access, subpat, bindings)?);
-                    }
-                }
-            } else {
-                for (idx, subpat) in elems.iter().enumerate() {
-                    let elem_access = format!("{scrut}[{idx}]");
-                    conds.push(js_pattern_cond(g, &elem_access, subpat, bindings)?);
-                }
+            let compiled: Vec<(usize, &TypedPattern)> = compiled_tuple_indices(g.ctx.cp, ty)
+                .map_or_else(
+                    || elems.iter().enumerate().collect(),
+                    |ids| {
+                        ids.into_iter()
+                            .enumerate()
+                            .filter_map(|(c_idx, orig_idx)| {
+                                elems.get(orig_idx).map(|sub| (c_idx, sub))
+                            })
+                            .collect()
+                    },
+                );
+            for (idx, subpat) in compiled {
+                let elem_access = format!("{scrut}[{idx}]");
+                conds.push(js_pattern_cond(g, &elem_access, subpat, bindings)?);
             }
             Ok(conds.join(" && "))
         }
@@ -2128,23 +2015,14 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
         return Ok("null".to_owned());
     }
     let cp = g.ctx.cp;
-    match ty {
-        Ty::Subset { id, .. } => {
-            if let Some(sub) = cp.subsets.get(id).copied()
-                && let TypedWitness::Expr(w) = &sub.witness
-            {
-                return js_expr(g, w);
-            }
-        }
-        Ty::Newtype { id, .. } => {
-            if let Some(nt) = cp.newtypes.get(id).copied()
-                && let TypedWitness::Expr(w) = &nt.witness
-            {
-                return js_expr(g, w);
-            }
-        }
+    let witness = match ty {
+        Ty::Subset { id, .. } => cp.subsets.get(id).map(|sub| &sub.witness),
+        Ty::Newtype { id, .. } => cp.newtypes.get(id).map(|nt| &nt.witness),
         Ty::Ghost(inner) => return js_default_at(g, inner, depth),
-        _ => {}
+        _ => None,
+    };
+    if let Some(TypedWitness::Expr(w)) = witness {
+        return js_expr(g, w);
     }
     match cp.unwrap_ty(ty) {
         Ty::Bool => Ok("false".to_owned()),
@@ -2241,7 +2119,7 @@ fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
         TypedExprKind::ConstRef(id, _, receiver) => {
             js_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
-        TypedExprKind::This => Ok(g.this_override.clone().unwrap_or_else(|| "this".to_owned())),
+        TypedExprKind::This => Ok(g.this_name().to_owned()),
         TypedExprKind::Null => Ok("null".to_owned()),
         TypedExprKind::Tuple(elems) => js_tuple_expr(g, &expr.ty, elems),
         TypedExprKind::TupleIndex { receiver, index } => {
@@ -2315,7 +2193,7 @@ fn js_const_ref_expr(
         let recv_s = if let Some(rec) = receiver {
             format!("({})", js_expr(g, rec)?)
         } else {
-            g.this_override.as_deref().unwrap_or("this").to_owned()
+            g.this_name().to_owned()
         };
         if let Some(eid) = c.enclosing_type
             && g.ctx.cp.datatypes.contains_key(&eid)
@@ -2342,18 +2220,19 @@ fn js_const_ref_expr(
 }
 
 fn js_tuple_expr(g: &mut JsGen<'_>, ty: &Ty, elems: &[TypedExpr]) -> Result<String, String> {
-    let es: Vec<String> = if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
-        ids.into_iter()
-            .filter_map(|i| elems.get(i))
-            .map(|e| js_expr(g, e))
-            .collect::<Result<_, _>>()?
+    let es = if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
+        js_exprs(g, ids.into_iter().filter_map(|i| elems.get(i)))?
     } else {
-        elems
-            .iter()
-            .map(|e| js_expr(g, e))
-            .collect::<Result<_, _>>()?
+        js_exprs(g, elems)?
     };
     Ok(format!("_dafny.tuple({})", es.join(", ")))
+}
+
+fn js_exprs<'e>(
+    g: &mut JsGen<'_>,
+    exprs: impl IntoIterator<Item = &'e TypedExpr>,
+) -> Result<Vec<String>, String> {
+    exprs.into_iter().map(|e| js_expr(g, e)).collect()
 }
 
 fn js_unary_expr(
@@ -2363,26 +2242,17 @@ fn js_unary_expr(
     result_ty: &Ty,
 ) -> Result<String, String> {
     let ins = js_expr(g, inner)?;
-    let res = match op {
-        UnOp::Not => {
-            if matches!(g.ctx.cp.unwrap_ty(&inner.ty), Ty::BitVec(_)) {
-                return Ok(js_mask_bv(&format!("~({ins})"), &inner.ty, g.ctx.cp));
-            }
-            format!("!({ins})")
+    Ok(match op {
+        UnOp::Not if matches!(g.ctx.cp.unwrap_ty(&inner.ty), Ty::BitVec(_)) => {
+            js_mask_bv(&format!("~({ins})"), &inner.ty, g.ctx.cp)
         }
-        UnOp::Neg => {
-            if matches!(g.ctx.cp.unwrap_ty(result_ty), Ty::Real) {
-                return Ok(format!("_dafny.realNeg({ins})"));
-            }
-            format!("-({ins})")
+        UnOp::Not => format!("!({ins})"),
+        UnOp::Neg if matches!(g.ctx.cp.unwrap_ty(result_ty), Ty::Real) => {
+            format!("_dafny.realNeg({ins})")
         }
-        UnOp::BitNot => format!("~({ins})"),
-    };
-    if matches!(op, UnOp::Neg | UnOp::BitNot) {
-        Ok(js_mask_bv(&res, result_ty, g.ctx.cp))
-    } else {
-        Ok(res)
-    }
+        UnOp::Neg => js_mask_bv(&format!("-({ins})"), result_ty, g.ctx.cp),
+        UnOp::BitNot => js_mask_bv(&format!("~({ins})"), result_ty, g.ctx.cp),
+    })
 }
 
 fn js_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
@@ -2414,10 +2284,7 @@ fn js_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
 fn js_collection_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::SeqDisplay(elems) => {
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| js_expr(g, e))
-                .collect::<Result<_, String>>()?;
+            let es = js_exprs(g, elems)?;
             if expr.ty.is_string() {
                 Ok(format!(
                     "[{}].map(_dafny.charVal).join(\"\")",
@@ -2442,17 +2309,11 @@ fn js_collection_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, Str
             if *is_iset {
                 return Err("infinite set (`iset`) is not supported in JS codegen".to_owned());
             }
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| js_expr(g, e))
-                .collect::<Result<_, String>>()?;
+            let es = js_exprs(g, elems)?;
             Ok(format!("_dafny.set([{}])", es.join(", ")))
         }
         TypedExprKind::MultiSetDisplay(elems) => {
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| js_expr(g, e))
-                .collect::<Result<_, String>>()?;
+            let es = js_exprs(g, elems)?;
             Ok(format!("_dafny.ms([{}])", es.join(", ")))
         }
         TypedExprKind::MultiSetFrom(inner) => {
@@ -2501,23 +2362,21 @@ fn js_chained_rel(
     let mut prev_ty = &first.ty;
     let mut checks = Vec::with_capacity(ops.len());
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        // Every operand but the last is bound to a constant so it is evaluated once.
+        let operand = if idx + 1 < ops.len() {
             let tmp = g.ctx.fresh_tmp("_cr");
             let rs = js_expr(g, rhs)?;
             binds.push(format!("const {tmp} = {rs};"));
-            checks.push(format!(
-                "({})",
-                js_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty)?
-            ));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
+            tmp
         } else {
-            let rs = js_expr(g, rhs)?;
-            checks.push(format!(
-                "({})",
-                js_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty)?
-            ));
-        }
+            js_expr(g, rhs)?
+        };
+        checks.push(format!(
+            "({})",
+            js_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &operand, &rhs.ty)?
+        ));
+        prev_var = operand;
+        prev_ty = &rhs.ty;
     }
     Ok(format!(
         "(() => {{ {} return {}; }})()",
@@ -2570,10 +2429,7 @@ fn js_datatype_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, Strin
                 return Err("missing constructor in JS datatype".to_owned());
             };
             let cname = sanitize_ident(&ctor.name, JS_RESERVED);
-            let cargs: Vec<String> = exec_ctor_args(ctor, args)
-                .into_iter()
-                .map(|(_, a)| js_expr(g, a))
-                .collect::<Result<_, String>>()?;
+            let cargs = js_exprs(g, exec_ctor_args(ctor, args).into_iter().map(|(_, a)| a))?;
             let call = format!("{dt_name}.{cname}({})", cargs.join(", "));
             if dt.is_codatatype {
                 Ok(format!("_dafny.lazy(() => {call})"))
@@ -2639,16 +2495,17 @@ fn js_datatype_update(
     updates: &[(String, TypedExpr)],
 ) -> Result<String, String> {
     let r_s = js_expr(g, receiver)?;
-    let mut non_ghost_names = HashSet::new();
-    if let Some(dt) = g.ctx.cp.datatypes.get(&datatype) {
-        for c in &dt.ctors {
-            for p in &c.params {
-                if !p.is_ghost {
-                    non_ghost_names.insert(p.name.as_str());
-                }
-            }
-        }
-    }
+    let non_ghost_names: HashSet<&str> = g
+        .ctx
+        .cp
+        .datatypes
+        .get(&datatype)
+        .into_iter()
+        .flat_map(|dt| &dt.ctors)
+        .flat_map(|c| &c.params)
+        .filter(|p| !p.is_ghost)
+        .map(|p| p.name.as_str())
+        .collect();
     let mut upd_pairs = Vec::new();
     for (k, v) in updates {
         if non_ghost_names.is_empty() || non_ghost_names.contains(k.as_str()) {
@@ -2681,10 +2538,7 @@ fn js_call_and_heap_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, 
         } => js_fn_call_expr(g, *func, type_args, receiver.as_deref(), args, &expr.ty),
         TypedExprKind::Apply { callee, args } => {
             let cs = js_expr(g, callee)?;
-            let as_s: Vec<String> = args
-                .iter()
-                .map(|a| js_expr(g, a))
-                .collect::<Result<_, String>>()?;
+            let as_s = js_exprs(g, args)?;
             Ok(format!("({cs})({})", as_s.join(", ")))
         }
         TypedExprKind::Index { .. }
@@ -2858,11 +2712,7 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
                 recv_u,
                 Ty::Array { elem, .. } if matches!(g.ctx.cp.unwrap_ty(elem), Ty::Char)
             );
-            let is_char_seq = matches!(
-                recv_u,
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            );
-            if is_char_seq {
+            if is_char_seq(g.ctx.cp, &receiver.ty) {
                 let end_arg = match end.as_ref() {
                     None => String::new(),
                     Some(e) => format!(", Number({})", js_expr(g, e)?),
@@ -2906,16 +2756,13 @@ fn js_new_object(
         return Ok("({ _dafnyClass: \"object\", _dafnyTypes: new Set() })".to_owned());
     };
     let cname = g.ctx.ty_name(cid);
-    let cls_tds = g
+    let class_tps = g
         .ctx
         .cp
         .classes
         .get(&cid)
-        .copied()
-        .map(|cls| js_tp_default_args(g, &cls.type_params, type_args))
-        .transpose()?
-        .unwrap_or_default()
-        .join(", ");
+        .map_or(&[][..], |cls| cls.type_params.as_slice());
+    let cls_tds = js_tp_default_args(g, class_tps, type_args)?.join(", ");
     if let Some(ctor) = ctor_id {
         let ctor_hir = g.ctx.cp.methods.get(&ctor).copied();
         if ctor_hir.is_some_and(|m| m.is_ghost) {
@@ -3051,14 +2898,10 @@ fn js_control_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String
             if is_ghost_stmt_in(g.ctx.cp, stmt) {
                 return js_expr(g, inner);
             }
-            let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("  ", 256));
-            let res = (|| -> Result<String, String> {
-                emit_stmt(g, stmt, &[], None)?;
+            let (stmt_s, inner_s) = with_scratch_writer(g, |g| {
+                emit_stmt_impl(g, stmt, &[], false, None)?;
                 js_expr(g, inner)
-            })();
-            let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
-            let inner_s = res?;
-            let stmt_s = body_writer.finish();
+            })?;
             Ok(format!("(() => {{ {stmt_s} return {inner_s}; }})()"))
         }
         TypedExprKind::Quantifier {
@@ -3087,17 +2930,24 @@ fn js_control_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String
     }
 }
 
+/// Runs `emit` against an empty writer, returning what it wrote alongside its result.
+fn with_scratch_writer<T>(
+    g: &mut JsGen<'_>,
+    emit: impl FnOnce(&mut JsGen<'_>) -> Result<T, String>,
+) -> Result<(String, T), String> {
+    let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("  ", 256));
+    let res = emit(g);
+    let scratch = std::mem::replace(&mut g.ctx.writer, saved);
+    let out = res?;
+    Ok((scratch.finish(), out))
+}
+
 fn js_match_expr(
     g: &mut JsGen<'_>,
     scrutinee: &TypedExpr,
     cases: &[bayleaf_resolve::hir::TypedMatchCaseExpr],
 ) -> Result<String, String> {
-    let raw_sc = js_expr(g, scrutinee)?;
-    let sc = if is_codatatype_ty(g.ctx.cp, &scrutinee.ty) {
-        format!("_dafny.force({raw_sc})")
-    } else {
-        raw_sc
-    };
+    let sc = js_forced_expr(g, scrutinee)?;
     let sc_var = g.ctx.fresh_tmp("_m");
     let mut out = format!("(({sc_var}) => {{ ");
     for (idx, c) in cases.iter().enumerate() {
@@ -3163,8 +3013,7 @@ fn js_binary_parts(
             Ty::MultiSet(_) => Ok(format!("_dafny.msUnion({ls}, {rs})")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapUnion({ls}, {rs})")),
             Ty::Real => Ok(format!("_dafny.realAdd({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(js_mask_bv(&format!("(({ls}) + ({rs}))"), lty_raw, cp)),
-            _ => Ok(format!("(({ls}) + ({rs}))")),
+            _ => Ok(js_mask_bv(&format!("(({ls}) + ({rs}))"), lty_raw, cp)),
         },
         BinOp::Sub => match lty {
             Ty::Char => Ok(format!(
@@ -3174,29 +3023,20 @@ fn js_binary_parts(
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setDiff({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msDiff({ls}, {rs})")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapDiff({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(js_mask_bv(&format!("(({ls}) - ({rs}))"), lty_raw, cp)),
-            _ => Ok(format!("(({ls}) - ({rs}))")),
+            _ => Ok(js_mask_bv(&format!("(({ls}) - ({rs}))"), lty_raw, cp)),
         },
         BinOp::Mul => match lty {
             Ty::Real => Ok(format!("_dafny.realMul({ls}, {rs})")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setInter({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msInter({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(js_mask_bv(&format!("(({ls}) * ({rs}))"), lty_raw, cp)),
-            _ => Ok(format!("(({ls}) * ({rs}))")),
+            _ => Ok(js_mask_bv(&format!("(({ls}) * ({rs}))"), lty_raw, cp)),
         },
         BinOp::Div => match lty {
             Ty::Real => Ok(format!("_dafny.realDiv({ls}, {rs})")),
             _ => Ok(format!("_dafny.div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("_dafny.mod({ls}, {rs})")),
-        BinOp::ShiftLeft => {
-            let s = format!("(({ls}) << ({rs}))");
-            if matches!(lty, Ty::BitVec(_)) {
-                Ok(js_mask_bv(&s, lty_raw, cp))
-            } else {
-                Ok(s)
-            }
-        }
+        BinOp::ShiftLeft => Ok(js_mask_bv(&format!("(({ls}) << ({rs}))"), lty_raw, cp)),
         BinOp::ShiftRight => Ok(format!("(({ls}) >> ({rs}))")),
         BinOp::BvRotateLeft | BinOp::BvRotateRight => Ok(js_bv_rotate(op, lty_raw, ls, rs, cp)),
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
@@ -3227,43 +3067,27 @@ fn js_bv_rotate(op: BinOp, ty: &Ty, ls: &str, rs: &str, cp: &CompiledProgram<'_>
 }
 
 fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, String> {
-    match op {
-        BinOp::Lt => match lty {
-            Ty::Char => Ok(format!("(_dafny.charCode({ls}) < _dafny.charCode({rs}))")),
-            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) < 0)")),
-            Ty::Seq(_) => Ok(format!("_dafny.seqPrefix({ls}, {rs}, true)")),
-            Ty::Set(_) | Ty::ISet(_) => Ok(format!(
-                "(_dafny.len({ls}) < _dafny.len({rs}) && _dafny.setSubset({ls}, {rs}))"
-            )),
-            Ty::MultiSet(_) => Ok(format!("_dafny.msSubset({ls}, {rs}, true)")),
-            _ => Ok(format!("(({ls}) < ({rs}))")),
-        },
-        BinOp::Le => match lty {
-            Ty::Char => Ok(format!("(_dafny.charCode({ls}) <= _dafny.charCode({rs}))")),
-            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) <= 0)")),
-            Ty::Seq(_) => Ok(format!("_dafny.seqPrefix({ls}, {rs}, false)")),
-            Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setSubset({ls}, {rs})")),
-            Ty::MultiSet(_) => Ok(format!("_dafny.msSubset({ls}, {rs}, false)")),
-            _ => Ok(format!("(({ls}) <= ({rs}))")),
-        },
-        BinOp::Gt => match lty {
-            Ty::Char => Ok(format!("(_dafny.charCode({ls}) > _dafny.charCode({rs}))")),
-            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) > 0)")),
-            Ty::Set(_) | Ty::ISet(_) => Ok(format!(
-                "(_dafny.len({ls}) > _dafny.len({rs}) && _dafny.setSubset({rs}, {ls}))"
-            )),
-            Ty::MultiSet(_) => Ok(format!("_dafny.msSubset({rs}, {ls}, true)")),
-            _ => Ok(format!("(({ls}) > ({rs}))")),
-        },
-        BinOp::Ge => match lty {
-            Ty::Char => Ok(format!("(_dafny.charCode({ls}) >= _dafny.charCode({rs}))")),
-            Ty::Real => Ok(format!("(_dafny.realCmp({ls}, {rs}) >= 0)")),
-            Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setSubset({rs}, {ls})")),
-            Ty::MultiSet(_) => Ok(format!("_dafny.msSubset({rs}, {ls}, false)")),
-            _ => Ok(format!("(({ls}) >= ({rs}))")),
-        },
-        _ => Err("internal error in js_cmp_binary".to_owned()),
-    }
+    // `sub` and `sup` order the operands for containment tests.
+    let (sym, sub, sup, proper) = match op {
+        BinOp::Lt => ("<", ls, rs, true),
+        BinOp::Le => ("<=", ls, rs, false),
+        BinOp::Gt => (">", rs, ls, true),
+        BinOp::Ge => (">=", rs, ls, false),
+        _ => return Err("internal error in js_cmp_binary".to_owned()),
+    };
+    Ok(match lty {
+        Ty::Char => format!("(_dafny.charCode({ls}) {sym} _dafny.charCode({rs}))"),
+        Ty::Real => format!("(_dafny.realCmp({ls}, {rs}) {sym} 0)"),
+        Ty::Seq(_) if matches!(op, BinOp::Lt | BinOp::Le) => {
+            format!("_dafny.seqPrefix({ls}, {rs}, {proper})")
+        }
+        Ty::Set(_) | Ty::ISet(_) if proper => {
+            format!("(_dafny.len({ls}) {sym} _dafny.len({rs}) && _dafny.setSubset({sub}, {sup}))")
+        }
+        Ty::Set(_) | Ty::ISet(_) => format!("_dafny.setSubset({sub}, {sup})"),
+        Ty::MultiSet(_) => format!("_dafny.msSubset({sub}, {sup}, {proper})"),
+        _ => format!("(({ls}) {sym} ({rs}))"),
+    })
 }
 
 fn js_mask_bv(expr_s: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
@@ -3280,7 +3104,7 @@ fn js_mask_bv(expr_s: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
 
 fn js_tp_default_args(
     g: &mut JsGen<'_>,
-    tps: &[bayleaf_resolve::hir::TypeParamHir],
+    tps: &[TypeParamHir],
     type_args: &[Ty],
 ) -> Result<Vec<String>, String> {
     tps.iter()
@@ -3360,13 +3184,21 @@ fn emit_js_tail_continue(
     Ok(())
 }
 
-fn js_recv_expr(g: &mut JsGen<'_>, recv: &TypedExpr) -> Result<String, String> {
-    let rs = js_expr(g, recv)?;
-    if is_codatatype_ty(g.ctx.cp, &recv.ty) {
-        Ok(format!("_dafny.force({rs})"))
+/// Emits `expr`, forcing it first when it is a lazily built codatatype value.
+fn js_forced_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
+    let s = js_expr(g, expr)?;
+    if is_codatatype_ty(g.ctx.cp, &expr.ty) {
+        Ok(format!("_dafny.force({s})"))
     } else {
-        Ok(rs)
+        Ok(s)
     }
+}
+
+fn js_receiver_or_this(g: &mut JsGen<'_>, receiver: Option<&TypedExpr>) -> Result<String, String> {
+    Ok(match receiver {
+        Some(r) => js_forced_expr(g, r)?,
+        None => g.this_name().to_owned(),
+    })
 }
 
 fn js_member_call_expr(
@@ -3382,10 +3214,7 @@ fn js_member_call_expr(
         && !is_static
         && g.ctx.cp.newtypes.contains_key(&oid)
     {
-        let recv_s = match receiver {
-            Some(r) => js_recv_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
-        };
+        let recv_s = js_receiver_or_this(g, receiver)?;
         let all_args = if args_s.is_empty() {
             recv_s
         } else {
@@ -3396,11 +3225,10 @@ fn js_member_call_expr(
     if !is_static && let Some(recv) = receiver {
         Ok(format!(
             "({}).{member_name}({args_s})",
-            js_recv_expr(g, recv)?
+            js_forced_expr(g, recv)?
         ))
     } else if !is_static && enclosing.is_some() {
-        let this_s = g.this_override.as_deref().unwrap_or("this");
-        Ok(format!("{this_s}.{member_name}({args_s})"))
+        Ok(format!("{}.{member_name}({args_s})", g.this_name()))
     } else if let Some(oid) = enclosing {
         Ok(format!("{}.{member_name}({args_s})", g.ctx.ty_name(oid)))
     } else {
@@ -3415,12 +3243,9 @@ fn js_fn_arrow_wrapper(
     receiver: Option<&TypedExpr>,
     cargs: &mut Vec<String>,
 ) -> Result<String, String> {
-    let mut pnames = Vec::new();
-    for p in &f.params {
-        if !p.is_ghost {
-            pnames.push(format!("_p{}", pnames.len()));
-        }
-    }
+    let pnames: Vec<String> = (0..f.params.iter().filter(|p| !p.is_ghost).count())
+        .map(|i| format!("_p{i}"))
+        .collect();
     cargs.extend(pnames.iter().cloned());
     let params_s = pnames.join(", ");
     let args_s = cargs.join(", ");
@@ -3428,10 +3253,7 @@ fn js_fn_arrow_wrapper(
         && !f.is_static
         && g.ctx.cp.newtypes.contains_key(&oid)
     {
-        let rs = match receiver {
-            Some(r) => js_recv_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
-        };
+        let rs = js_receiver_or_this(g, receiver)?;
         let nname = g.ctx.ty_name(oid);
         let all_args = if args_s.is_empty() {
             "_r".to_owned()
@@ -3443,10 +3265,7 @@ fn js_fn_arrow_wrapper(
         ));
     }
     if !f.is_static && (receiver.is_some() || f.enclosing_datatype.is_some()) {
-        let rs = match receiver {
-            Some(r) => js_recv_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
-        };
+        let rs = js_receiver_or_this(g, receiver)?;
         Ok(format!(
             "((_r) => ({params_s}) => _r.{fname}({args_s}))({rs})"
         ))
@@ -3471,10 +3290,7 @@ fn emit_js_tail_fn_expr(
             ..
         } if *func == tt.id => {
             let f_hir = g.ctx.cp.functions.get(func).copied();
-            let new_vals: Vec<String> = exec_call_args(f_hir.map(|f| f.params.as_slice()), args)
-                .into_iter()
-                .map(|a| js_expr(g, a))
-                .collect::<Result<_, String>>()?;
+            let new_vals = js_exprs(g, exec_call_args(f_hir.map(|f| f.params.as_slice()), args))?;
             emit_js_tail_continue(g, tt, receiver.as_deref(), &new_vals)
         }
         TypedExprKind::If {
@@ -3510,23 +3326,10 @@ fn emit_js_tail_fn_expr(
         }
         TypedExprKind::Match { scrutinee, cases } => {
             let sc_tmp = g.ctx.fresh_tmp("_m");
-            let raw_sc = js_expr(g, scrutinee)?;
-            let sc = if is_codatatype_ty(g.ctx.cp, &scrutinee.ty) {
-                format!("_dafny.force({raw_sc})")
-            } else {
-                raw_sc
-            };
+            let sc = js_forced_expr(g, scrutinee)?;
             g.ctx.line(&format!("const {sc_tmp} = {sc};"));
             for (idx, c) in cases.iter().enumerate() {
-                g.ctx.register_pattern_aliases(&c.pattern);
-                let mut binds = Vec::new();
-                let cond = js_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
-                let kw = if idx == 0 { "if" } else { "} else if" };
-                g.ctx.line(&format!("{kw} ({cond}) {{"));
-                g.ctx.indent();
-                for (n, e) in binds {
-                    g.ctx.line(&format!("const {n} = {e};"));
-                }
+                open_js_case(g, &sc_tmp, idx, &c.pattern, "const")?;
                 emit_js_tail_fn_expr(g, &c.body, tt)?;
                 g.ctx.dedent();
             }
@@ -3942,28 +3745,25 @@ fn js_let_expr(
     let search_s = if let Some(pred) = rhs.first()
         && !exec_vars.is_empty()
     {
-        let mut conjs = Vec::new();
-        collect_conjuncts(pred, &mut conjs);
-        let lbl = g.ctx.fresh_tmp("_st");
-        let Some(loops) = emit_js_domain_loops(g, &exec_vars, conjs, true, &mut |_g, rem| {
-            if rem.is_empty() {
-                Ok(format!("break {lbl};"))
-            } else {
-                Ok(format!("if ({}) break {lbl};", rem.join(" && ")))
-            }
-        })?
-        else {
+        let Some(search) = js_such_that_search(g, &exec_vars, pred)? else {
             return Err(
                 "executable let-such-that (`:|`) with unbounded domain is not supported in JS codegen"
                     .to_owned(),
             );
         };
-        format!("{lbl}: {{ {loops} }} ")
+        format!("{search} ")
     } else {
         String::new()
     };
     let bs = js_expr(g, body)?;
     Ok(format!("(() => {{ {decls}{search_s}return {bs}; }})()"))
+}
+
+fn js_binder_info(g: &mut JsGen<'_>, binders: &[VarDeclHir]) -> Vec<(LocalId, String, Ty)> {
+    binders
+        .iter()
+        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
+        .collect()
 }
 
 fn js_quantifier(
@@ -3973,10 +3773,7 @@ fn js_quantifier(
     range: Option<&TypedExpr>,
     body: &TypedExpr,
 ) -> Result<String, String> {
-    let exec_binders: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let exec_binders = js_binder_info(g, binders);
     if exec_binders.is_empty() {
         return js_expr(g, body);
     }
@@ -4032,10 +3829,7 @@ fn js_comprehension(
     if matches!(kind, CompKind::Iset | CompKind::Imap) {
         return Err("infinite comprehension is not supported in JS codegen".to_owned());
     }
-    let exec_binders: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let exec_binders = js_binder_info(g, binders);
     let is_map = matches!(kind, CompKind::Map);
     let empty = if is_map {
         "_dafny.map([])"
@@ -4058,21 +3852,17 @@ fn js_comprehension(
         }
     };
     let Some(loops) = emit_js_domain_loops(g, &exec_binders, conjs, false, &mut |g, rem| {
+        let elem = match term {
+            Some(t) => js_expr(g, t)?,
+            None => binder_key(),
+        };
         let item_push = if is_map {
-            let k = match term {
-                Some(t) => js_expr(g, t)?,
-                None => binder_key(),
-            };
             let v = match map_val {
                 Some(e) => js_expr(g, e)?,
                 None => "null".to_owned(),
             };
-            format!("_acc.push([{k}, {v}]);")
+            format!("_acc.push([{elem}, {v}]);")
         } else {
-            let elem = match term {
-                Some(t) => js_expr(g, t)?,
-                None => binder_key(),
-            };
             format!("_acc.push({elem});")
         };
         Ok(wrap_js_rem_guard(rem, &item_push))
@@ -4090,28 +3880,42 @@ fn js_comprehension(
     ))
 }
 
+/// Builds the labelled search that leaves `vars` bound to values satisfying `pred`, or `None` when a
+/// domain is unbounded.
+fn js_such_that_search(
+    g: &mut JsGen<'_>,
+    vars: &[(LocalId, String, Ty)],
+    pred: &TypedExpr,
+) -> Result<Option<String>, String> {
+    let mut conjs = Vec::new();
+    collect_conjuncts(pred, &mut conjs);
+    let lbl = g.ctx.fresh_tmp("_st");
+    let loops = emit_js_domain_loops(g, vars, conjs, true, &mut |_g, rem| {
+        Ok(wrap_js_break(rem, &lbl))
+    })?;
+    Ok(loops.map(|loops| format!("{lbl}: {{ {loops} }}")))
+}
+
+fn wrap_js_break(rem: &[String], lbl: &str) -> String {
+    if rem.is_empty() {
+        format!("break {lbl};")
+    } else {
+        format!("if ({}) break {lbl};", rem.join(" && "))
+    }
+}
+
 fn emit_js_such_that_multi(
     g: &mut JsGen<'_>,
     vars: &[(LocalId, String, Ty)],
     pred: &TypedExpr,
 ) -> Result<(), String> {
-    let mut conjs = Vec::new();
-    collect_conjuncts(pred, &mut conjs);
-    let lbl = g.ctx.fresh_tmp("_st");
-    let Some(loops) = emit_js_domain_loops(g, vars, conjs, true, &mut |_g, rem| {
-        if rem.is_empty() {
-            Ok(format!("break {lbl};"))
-        } else {
-            Ok(format!("if ({}) break {lbl};", rem.join(" && ")))
-        }
-    })?
-    else {
+    let Some(search) = js_such_that_search(g, vars, pred)? else {
         return Err(
             "executable assign-such-that (`:|`) with unbounded domain is not supported in JS codegen"
                 .to_owned(),
         );
     };
-    g.ctx.line(&format!("{lbl}: {{ {loops} }}"));
+    g.ctx.line(&search);
     Ok(())
 }
 
@@ -4130,94 +3934,65 @@ fn emit_js_forall(
     body: &[TypedStmt],
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let binder_info: Vec<(LocalId, String, Ty)> = binders
-        .iter()
-        .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
-        .collect();
+    let binder_info = js_binder_info(g, binders);
     let mut conjs = Vec::new();
     if let Some(r) = range {
         collect_conjuncts(r, &mut conjs);
     }
+    let unbounded = || "unbounded `forall` statement is not supported in JS codegen".to_owned();
+    // A single field or array-element assignment collects every update before applying any.
     if let Some((lhs, rhs)) = unwrap_single_assign(body)
-        && lhs.len() == 1
-        && rhs.len() == 1
-        && let TypedAssignRhs::Expr(rhs_e) = &rhs[0]
+        && let [target] = lhs
+        && let [TypedAssignRhs::Expr(value)] = rhs
+        && let TypedAssignLhs::Field { receiver, .. } | TypedAssignLhs::Index { receiver, .. } =
+            target
     {
-        match &lhs[0] {
-            TypedAssignLhs::Field {
-                receiver, field, ..
-            } => {
-                let fa = g.ctx.fresh_tmp("_fa");
-                let Some(loops) =
-                    emit_js_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
-                        let rs = js_expr(g, receiver)?;
-                        let vs = js_expr(g, rhs_e)?;
-                        let push = format!("{fa}.push([{rs}, {vs}]);");
-                        Ok(wrap_js_rem_guard(rem, &push))
-                    })?
-                else {
-                    return Err(
-                        "unbounded `forall` statement is not supported in JS codegen".to_owned(),
-                    );
-                };
-                let f_ident = sanitize_ident(field, JS_RESERVED);
-                g.ctx.line(&format!("const {fa} = [];"));
-                g.ctx.line(&loops);
-                g.ctx.line(&format!(
-                    "for (const _u of {fa}) {{ _u[0].{f_ident} = _u[1]; }}"
-                ));
-                return Ok(());
-            }
-            TypedAssignLhs::Index {
-                receiver, indices, ..
-            } => {
-                let fa = g.ctx.fresh_tmp("_fa");
-                let Some(loops) =
-                    emit_js_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
-                        let rs = js_expr(g, receiver)?;
-                        let idxs: Vec<String> = if indices.is_empty() {
-                            vec!["0".to_owned()]
-                        } else {
-                            indices
-                                .iter()
-                                .map(|i| Ok(format!("Number({})", js_expr(g, i)?)))
-                                .collect::<Result<_, String>>()?
-                        };
-                        let vs = js_expr(g, rhs_e)?;
-                        let push = format!("{fa}.push([{rs}, {}, {vs}]);", idxs.join(", "));
-                        Ok(wrap_js_rem_guard(rem, &push))
-                    })?
-                else {
-                    return Err(
-                        "unbounded `forall` statement is not supported in JS codegen".to_owned(),
-                    );
-                };
-                let n = indices.len().max(1);
-                let mut chain = String::new();
-                for k in 1..=n {
-                    let _ = write!(chain, "[_u[{k}]]");
+        let indices = match target {
+            TypedAssignLhs::Index { indices, .. } => Some(indices),
+            _ => None,
+        };
+        let fa = g.ctx.fresh_tmp("_fa");
+        let Some(loops) = emit_js_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
+            let mut items = vec![js_expr(g, receiver)?];
+            if let Some(indices) = indices {
+                if indices.is_empty() {
+                    items.push("0".to_owned());
                 }
-                g.ctx.line(&format!("const {fa} = [];"));
-                g.ctx.line(&loops);
-                g.ctx.line(&format!(
-                    "for (const _u of {fa}) {{ _u[0]{chain} = _u[{}]; }}",
-                    n + 1
-                ));
-                return Ok(());
+                for i in indices {
+                    items.push(format!("Number({})", js_expr(g, i)?));
+                }
             }
-            TypedAssignLhs::Local(..) => {}
-        }
+            items.push(js_expr(g, value)?);
+            let push = format!("{fa}.push([{}]);", items.join(", "));
+            Ok(wrap_js_rem_guard(rem, &push))
+        })?
+        else {
+            return Err(unbounded());
+        };
+        // Each update is `[receiver, ...indices, value]`.
+        let (place, value_slot) = if let TypedAssignLhs::Field { field, .. } = target {
+            (format!("_u[0].{}", sanitize_ident(field, JS_RESERVED)), 1)
+        } else {
+            let n = indices.map_or(0, Vec::len).max(1);
+            let mut place = "_u[0]".to_owned();
+            for k in 1..=n {
+                let _ = write!(place, "[_u[{k}]]");
+            }
+            (place, n + 1)
+        };
+        g.ctx.line(&format!("const {fa} = [];"));
+        g.ctx.line(&loops);
+        g.ctx.line(&format!(
+            "for (const _u of {fa}) {{ {place} = _u[{value_slot}]; }}"
+        ));
+        return Ok(());
     }
     let Some(loops) = emit_js_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
-        let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("  ", 256));
-        let res = emit_stmt_seq(g, body, all_returns, false);
-        let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
-        res?;
-        let body_s = body_writer.finish();
+        let (body_s, ()) = with_scratch_writer(g, |g| emit_stmt_seq(g, body, all_returns, false))?;
         Ok(wrap_js_rem_guard(rem, body_s.trim()))
     })?
     else {
-        return Err("unbounded `forall` statement is not supported in JS codegen".to_owned());
+        return Err(unbounded());
     };
     g.ctx.line(&loops);
     Ok(())

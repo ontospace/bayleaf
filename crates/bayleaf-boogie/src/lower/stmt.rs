@@ -425,6 +425,118 @@ fn push_override_type_tags(
     prev
 }
 
+/// `$IsGoodHeap`-style assumption of the one-argument heap predicate `pred`.
+fn assume_heap_pred(pred: &str, heap: &BoogieExpr) -> BoogieCmd {
+    BoogieCmd::Assume(BoogieExpr::app(pred, vec![heap.clone()]))
+}
+
+fn is_allocated(heap: &BoogieExpr, obj: &BoogieExpr) -> BoogieExpr {
+    BoogieExpr::app(
+        "Unbox_Bool",
+        vec![BoogieExpr::app(
+            "read",
+            vec![heap.clone(), obj.clone(), BoogieExpr::var("alloc")],
+        )],
+    )
+}
+
+fn forall_o(body: BoogieExpr) -> BoogieExpr {
+    BoogieExpr::forall(
+        vec![("$o".to_owned(), BoogieSort::Ref)],
+        Vec::new(),
+        None,
+        body,
+    )
+}
+
+fn guarded(guard: Option<&BoogieExpr>, cond: BoogieExpr) -> BoogieExpr {
+    match guard {
+        Some(g) => BoogieExpr::implies(g.clone(), cond),
+        None => cond,
+    }
+}
+
+fn lower_conjunction<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    clauses: &[SpecClauseHir],
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<&BoogieExpr>,
+) -> Option<BoogieExpr> {
+    clauses
+        .iter()
+        .map(|c| lower_expr(ctx, &c.expr, env, fuel.cloned()))
+        .reduce(BoogieExpr::and)
+}
+
+fn lower_decreases_exprs<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    decreases: &[TypedDecreases],
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<&BoogieExpr>,
+) -> (Vec<BoogieExpr>, Vec<Ty>) {
+    decreases
+        .iter()
+        .filter_map(|d| {
+            let TypedDecreases::Expr(e) = d else {
+                return None;
+            };
+            Some((lower_expr(ctx, e, env, fuel.cloned()), e.ty.clone()))
+        })
+        .unzip()
+}
+
+/// Lexicographic descent of `new` below `old`; `base` is the verdict when the common prefix is equal.
+fn lex_decreases_below(
+    ctx: &LowerCtx<'_>,
+    base: bool,
+    new_decs: &[BoogieExpr],
+    new_tys: &[Ty],
+    old_decs: &[BoogieExpr],
+    old_tys: &[Ty],
+) -> BoogieExpr {
+    let mut acc = BoogieExpr::BoolLit(base);
+    for idx in (0..new_decs.len().min(old_decs.len())).rev() {
+        let n_ty = new_tys.get(idx).unwrap_or(&Ty::Int);
+        let o_ty = old_tys.get(idx).unwrap_or(&Ty::Int);
+        let lt = lower_decreases_pair_typed(ctx, &new_decs[idx], n_ty, &old_decs[idx], o_ty);
+        let eq = if ctx.sort_of_ty(n_ty) == ctx.sort_of_ty(o_ty) {
+            ctx.eq_expr(new_decs[idx].clone(), old_decs[idx].clone(), n_ty)
+        } else {
+            BoogieExpr::BoolLit(false)
+        };
+        acc = BoogieExpr::or(lt, BoogieExpr::and(eq, acc));
+    }
+    acc
+}
+
+/// Runs `lower` with `this` and the type-parameter tags rebound from the overriding member to the
+/// trait member it overrides.
+fn in_parent_scope<T>(
+    ctx: &mut LowerCtx<'_>,
+    (child_owner, child_tps): (Option<DefId>, &[bayleaf_resolve::TypeParamHir]),
+    (parent_owner, parent_tps): (Option<DefId>, &[bayleaf_resolve::TypeParamHir]),
+    parent_this: Option<&VarDeclHir>,
+    parent_env: &HashMap<LocalId, BoogieExpr>,
+    lower: impl FnOnce(&mut LowerCtx<'_>) -> T,
+) -> T {
+    let (prev_tp_tags, prev_tp_tys) =
+        push_override_type_tags(ctx, child_owner, parent_owner, child_tps, parent_tps);
+    let prev_this = ctx.cur_this.clone();
+    let prev_this_sort = ctx.cur_this_sort.clone();
+    if let Some(pt) = parent_this
+        && let Some(pe) = parent_env.get(&pt.id).cloned()
+    {
+        ctx.cur_this = Some(pe);
+        ctx.cur_this_sort = Some(ctx.sort_of_ty(&pt.ty));
+    }
+    let result = lower(ctx);
+    ctx.cur_this = prev_this;
+    ctx.cur_this_sort = prev_this_sort;
+    ctx.active_type_param_tags = prev_tp_tags;
+    ctx.active_type_param_tys = prev_tp_tys;
+    result
+}
+
 fn check_trait_override_reads<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     f: &FunctionHir,
@@ -450,15 +562,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
     if f.reads.is_empty() {
         return;
     }
-    let parent_owner = parent_f.enclosing_datatype;
-    let parent_tps = parent_f.type_params.clone();
-    let parent_reads = parent_f.reads.clone();
-    let parent_reqs = parent_f.requires.clone();
-    let parent_this = parent_f
-        .this_param
-        .as_ref()
-        .map(|pt| ctx.sort_of_ty(&pt.ty));
-    let parent_this_id = parent_f.this_param.as_ref().map(|pt| pt.id);
+    let parent_f = parent_f.clone();
     let parent_env = map_override_env(
         ctx,
         parent_f.this_param.as_ref(),
@@ -472,47 +576,26 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
     for r in &f.reads {
         child_frames.push((lower_expr(ctx, r, env, None), frame_lowered_ty(r)));
     }
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    let (parent_frames, parent_req_conj) = in_parent_scope(
         ctx,
-        f.enclosing_datatype,
-        parent_owner,
-        &f.type_params,
-        &parent_tps,
+        (f.enclosing_datatype, &f.type_params),
+        (parent_f.enclosing_datatype, &parent_f.type_params),
+        parent_f.this_param.as_ref(),
+        &parent_env,
+        |ctx| {
+            let mut frames = Vec::with_capacity(parent_f.reads.len());
+            for r in &parent_f.reads {
+                frames.push((lower_expr(ctx, r, &parent_env, None), frame_lowered_ty(r)));
+            }
+            let req = lower_conjunction(ctx, &parent_f.requires, &parent_env, None);
+            (frames, req)
+        },
     );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(pid) = parent_this_id
-        && let Some(pe) = parent_env.get(&pid).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = parent_this;
-    }
-    let mut parent_frames = Vec::with_capacity(parent_reads.len());
-    for r in &parent_reads {
-        parent_frames.push((lower_expr(ctx, r, &parent_env, None), frame_lowered_ty(r)));
-    }
-    let parent_req_conj = parent_reqs
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, None))
-        .reduce(BoogieExpr::and);
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
     let o_var = BoogieExpr::var("$o");
     let lhs = obj_in_lowered_frames(ctx, &o_var, &child_frames);
     let rhs = obj_in_lowered_frames(ctx, &o_var, &parent_frames);
-    let subset_forall = BoogieExpr::forall(
-        vec![("$o".to_owned(), BoogieSort::Ref)],
-        Vec::new(),
-        None,
-        BoogieExpr::implies(lhs, rhs),
-    );
-    let cond = if let Some(req) = parent_req_conj {
-        BoogieExpr::implies(req, subset_forall)
-    } else {
-        subset_forall
-    };
+    let subset_forall = forall_o(BoogieExpr::implies(lhs, rhs));
+    let cond = guarded(parent_req_conj.as_ref(), subset_forall);
     let meta = ctx.alloc_assert(
         f.span,
         None,
@@ -535,15 +618,7 @@ fn check_trait_override_modifies<S: BuildHasher + Clone>(
     if m.modifies.is_empty() {
         return;
     }
-    let parent_owner = parent_m.enclosing_datatype;
-    let parent_tps = parent_m.type_params.clone();
-    let parent_modifies = parent_m.modifies.clone();
-    let parent_reqs = parent_m.requires.clone();
-    let parent_this = parent_m
-        .this_param
-        .as_ref()
-        .map(|pt| ctx.sort_of_ty(&pt.ty));
-    let parent_this_id = parent_m.this_param.as_ref().map(|pt| pt.id);
+    let parent_m = parent_m.clone();
     let parent_env = map_override_env(
         ctx,
         parent_m.this_param.as_ref(),
@@ -556,41 +631,20 @@ fn check_trait_override_modifies<S: BuildHasher + Clone>(
     let o_var = BoogieExpr::var("$o");
     let heap = ctx.cur_heap.clone();
     let lhs = obj_in_frame_expr(ctx, &o_var, &m.modifies, env, heap.clone(), fuel);
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    let (rhs, parent_req_conj) = in_parent_scope(
         ctx,
-        m.enclosing_datatype,
-        parent_owner,
-        &m.type_params,
-        &parent_tps,
+        (m.enclosing_datatype, &m.type_params),
+        (parent_m.enclosing_datatype, &parent_m.type_params),
+        parent_m.this_param.as_ref(),
+        &parent_env,
+        |ctx| {
+            let rhs = obj_in_frame_expr(ctx, &o_var, &parent_m.modifies, &parent_env, heap, fuel);
+            let req = lower_conjunction(ctx, &parent_m.requires, &parent_env, fuel);
+            (rhs, req)
+        },
     );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(pid) = parent_this_id
-        && let Some(pe) = parent_env.get(&pid).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = parent_this;
-    }
-    let rhs = obj_in_frame_expr(ctx, &o_var, &parent_modifies, &parent_env, heap, fuel);
-    let parent_req_conj = parent_reqs
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, fuel.cloned()))
-        .reduce(BoogieExpr::and);
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
-    let subset_forall = BoogieExpr::forall(
-        vec![("$o".to_owned(), BoogieSort::Ref)],
-        Vec::new(),
-        None,
-        BoogieExpr::implies(lhs, rhs),
-    );
-    let cond = if let Some(req) = parent_req_conj {
-        BoogieExpr::implies(req, subset_forall)
-    } else {
-        subset_forall
-    };
+    let subset_forall = forall_o(BoogieExpr::implies(lhs, rhs));
+    let cond = guarded(parent_req_conj.as_ref(), subset_forall);
     let meta = ctx.alloc_assert(
         m.span,
         None,
@@ -623,17 +677,9 @@ fn check_concurrent_fn<S: BuildHasher + Clone>(
             .map(|r| (lower_expr(ctx, r, env, None), frame_lowered_ty(r)))
             .collect();
         let o = BoogieExpr::var("$o");
-        let not_in = BoogieExpr::not(crate::lower::expr::obj_in_lowered_frames(ctx, &o, &frames));
+        let not_in = BoogieExpr::not(obj_in_lowered_frames(ctx, &o, &frames));
         let meta = ctx.alloc_assert(f.span, None, msg, "well-formedness");
-        body.push(BoogieCmd::Assert(
-            meta,
-            BoogieExpr::forall(
-                vec![("$o".to_owned(), BoogieSort::Ref)],
-                Vec::new(),
-                None,
-                not_in,
-            ),
-        ));
+        body.push(BoogieCmd::Assert(meta, forall_o(not_in)));
     }
 }
 
@@ -659,15 +705,7 @@ fn check_concurrent_method<S: BuildHasher + Clone>(
         let heap = ctx.cur_heap.clone();
         let in_r = obj_in_frame_expr(ctx, &o, &m.reads, env, heap, fuel);
         let meta = ctx.alloc_assert(m.span, None, reads_msg, "well-formedness");
-        pre_cmds.push(BoogieCmd::Assert(
-            meta,
-            BoogieExpr::forall(
-                vec![("$o".to_owned(), BoogieSort::Ref)],
-                Vec::new(),
-                None,
-                BoogieExpr::not(in_r),
-            ),
-        ));
+        pre_cmds.push(BoogieCmd::Assert(meta, forall_o(BoogieExpr::not(in_r))));
     }
     if !m.modifies.is_empty() {
         let mod_msg = concat!(
@@ -678,15 +716,7 @@ fn check_concurrent_method<S: BuildHasher + Clone>(
         let heap = ctx.cur_heap.clone();
         let in_m = obj_in_frame_expr(ctx, &o, &m.modifies, env, heap, fuel);
         let meta = ctx.alloc_assert(m.span, None, mod_msg, "well-formedness");
-        pre_cmds.push(BoogieCmd::Assert(
-            meta,
-            BoogieExpr::forall(
-                vec![("$o".to_owned(), BoogieSort::Ref)],
-                Vec::new(),
-                None,
-                BoogieExpr::not(in_m),
-            ),
-        ));
+        pre_cmds.push(BoogieCmd::Assert(meta, forall_o(BoogieExpr::not(in_m))));
     }
 }
 
@@ -696,67 +726,38 @@ fn eval_parent_override_decreases<S: BuildHasher + Clone>(
     parent_f: &FunctionHir,
     env: &HashMap<LocalId, BoogieExpr, S>,
 ) -> (Vec<BoogieExpr>, Vec<Ty>, Option<BoogieExpr>) {
-    let parent_owner = parent_f.enclosing_datatype;
-    let parent_tps = parent_f.type_params.clone();
-    let parent_reqs = parent_f.requires.clone();
-    let parent_decs_hir = parent_f.decreases.clone();
-    let parent_reads = parent_f.reads.clone();
-    let parent_reads_star = parent_f.reads_star;
-    let parent_this = parent_f.this_param.clone();
-    let parent_params = parent_f.params.clone();
     let parent_env = map_override_env(
         ctx,
-        parent_this.as_ref(),
-        &parent_params,
+        parent_f.this_param.as_ref(),
+        &parent_f.params,
         f.this_param.as_ref(),
         ctx.cur_this.as_ref(),
         &f.params,
         env,
     );
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    in_parent_scope(
         ctx,
-        f.enclosing_datatype,
-        parent_owner,
-        &f.type_params,
-        &parent_tps,
-    );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(ref pt) = parent_this
-        && let Some(pe) = parent_env.get(&pt.id).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = Some(ctx.sort_of_ty(&pt.ty));
-    }
-    let (p_decs, p_tys): (Vec<BoogieExpr>, Vec<Ty>) = if parent_decs_hir.is_empty() {
-        default_decreases_for_member(
-            ctx,
-            &parent_reads,
-            parent_reads_star,
-            parent_this.as_ref(),
-            &parent_params,
-            &parent_env,
-        )
-    } else {
-        let mut es = Vec::new();
-        let mut ts = Vec::new();
-        for d in &parent_decs_hir {
-            if let TypedDecreases::Expr(e) = d {
-                es.push(lower_expr(ctx, e, &parent_env, None));
-                ts.push(e.ty.clone());
-            }
-        }
-        (es, ts)
-    };
-    let parent_req_conj = parent_reqs
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, None))
-        .reduce(BoogieExpr::and);
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
-    (p_decs, p_tys, parent_req_conj)
+        (f.enclosing_datatype, &f.type_params),
+        (parent_f.enclosing_datatype, &parent_f.type_params),
+        parent_f.this_param.as_ref(),
+        &parent_env,
+        |ctx| {
+            let (p_decs, p_tys) = if parent_f.decreases.is_empty() {
+                default_decreases_for_member(
+                    ctx,
+                    &parent_f.reads,
+                    parent_f.reads_star,
+                    parent_f.this_param.as_ref(),
+                    &parent_f.params,
+                    &parent_env,
+                )
+            } else {
+                lower_decreases_exprs(ctx, &parent_f.decreases, &parent_env, None)
+            };
+            let req = lower_conjunction(ctx, &parent_f.requires, &parent_env, None);
+            (p_decs, p_tys, req)
+        },
+    )
 }
 
 #[allow(clippy::too_many_lines, clippy::similar_names)]
@@ -778,49 +779,34 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
         &f.params,
         env,
     );
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    let (parent_req_conj, parent_ens) = in_parent_scope(
         ctx,
-        f.enclosing_datatype,
-        parent_f.enclosing_datatype,
-        &f.type_params,
-        &parent_f.type_params,
+        (f.enclosing_datatype, &f.type_params),
+        (parent_f.enclosing_datatype, &parent_f.type_params),
+        parent_f.this_param.as_ref(),
+        &parent_env,
+        |ctx| {
+            let req = lower_conjunction(ctx, &parent_f.requires, &parent_env, None);
+            let ens: Vec<BoogieExpr> = parent_f
+                .ensures
+                .iter()
+                .map(|ens| {
+                    let mut e_env = parent_env.clone();
+                    if let Some(rv) = &parent_f.return_var {
+                        let f_res = f
+                            .return_var
+                            .as_ref()
+                            .and_then(|fr| env.get(&fr.id).cloned());
+                        let res_e =
+                            f_res.unwrap_or_else(|| BoogieExpr::var(format!("res_{}", f.id.0)));
+                        e_env.insert(rv.id, res_e);
+                    }
+                    lower_expr(ctx, &ens.expr, &e_env, None)
+                })
+                .collect();
+            (req, ens)
+        },
     );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(pid) = parent_f.this_param.as_ref().map(|pt| pt.id)
-        && let Some(pe) = parent_env.get(&pid).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = parent_f
-            .this_param
-            .as_ref()
-            .map(|pt| ctx.sort_of_ty(&pt.ty));
-    }
-    let parent_req_conj = parent_f
-        .requires
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, None))
-        .reduce(BoogieExpr::and);
-    let parent_ens: Vec<BoogieExpr> = parent_f
-        .ensures
-        .iter()
-        .map(|ens| {
-            let mut e_env = parent_env.clone();
-            if let Some(rv) = &parent_f.return_var {
-                let f_res = f
-                    .return_var
-                    .as_ref()
-                    .and_then(|fr| env.get(&fr.id).cloned());
-                let res_e = f_res.unwrap_or_else(|| BoogieExpr::var(format!("res_{}", f.id.0)));
-                e_env.insert(rv.id, res_e);
-            }
-            lower_expr(ctx, &ens.expr, &e_env, None)
-        })
-        .collect();
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
 
     if !parent_ens.is_empty() {
         let mut check_cmds = Vec::new();
@@ -846,10 +832,7 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
             );
         }
         for (pe, p_hir) in parent_ens.into_iter().zip(&parent_f.ensures) {
-            let cond = match &child_ens_conj {
-                Some(g) => BoogieExpr::implies(g.clone(), pe),
-                None => pe,
-            };
+            let cond = guarded(child_ens_conj.as_ref(), pe);
             let meta = ctx.alloc_assert(
                 f.span,
                 Some(p_hir.span),
@@ -941,39 +924,17 @@ fn check_trait_override_function_requires<S: BuildHasher + Clone>(
         &f.params,
         env,
     );
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    let parent_req_conj = in_parent_scope(
         ctx,
-        f.enclosing_datatype,
-        parent_f.enclosing_datatype,
-        &f.type_params,
-        &parent_f.type_params,
+        (f.enclosing_datatype, &f.type_params),
+        (parent_f.enclosing_datatype, &parent_f.type_params),
+        parent_f.this_param.as_ref(),
+        &parent_env,
+        |ctx| lower_conjunction(ctx, &parent_f.requires, &parent_env, None),
     );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(pid) = parent_f.this_param.as_ref().map(|pt| pt.id)
-        && let Some(pe) = parent_env.get(&pid).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = parent_f
-            .this_param
-            .as_ref()
-            .map(|pt| ctx.sort_of_ty(&pt.ty));
-    }
-    let parent_req_conj = parent_f
-        .requires
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, None))
-        .reduce(BoogieExpr::and);
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
     for req in &f.requires {
         let child_req = lower_expr(ctx, &req.expr, env, None);
-        let cond = match &parent_req_conj {
-            Some(pr) => BoogieExpr::implies(pr.clone(), child_req),
-            None => child_req,
-        };
+        let cond = guarded(parent_req_conj.as_ref(), child_req);
         let meta = ctx.alloc_assert(
             req.span,
             None,
@@ -1003,39 +964,17 @@ fn check_trait_override_method_requires<S: BuildHasher + Clone>(
         &m.params,
         env,
     );
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    let parent_req_conj = in_parent_scope(
         ctx,
-        m.enclosing_datatype,
-        parent_m.enclosing_datatype,
-        &m.type_params,
-        &parent_m.type_params,
+        (m.enclosing_datatype, &m.type_params),
+        (parent_m.enclosing_datatype, &parent_m.type_params),
+        parent_m.this_param.as_ref(),
+        &parent_env,
+        |ctx| lower_conjunction(ctx, &parent_m.requires, &parent_env, fuel),
     );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(pid) = parent_m.this_param.as_ref().map(|pt| pt.id)
-        && let Some(pe) = parent_env.get(&pid).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = parent_m
-            .this_param
-            .as_ref()
-            .map(|pt| ctx.sort_of_ty(&pt.ty));
-    }
-    let parent_req_conj = parent_m
-        .requires
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, fuel.cloned()))
-        .reduce(BoogieExpr::and);
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
     for req in &m.requires {
         let child_req = lower_expr(ctx, &req.expr, env, fuel.cloned());
-        let cond = match &parent_req_conj {
-            Some(pr) => BoogieExpr::implies(pr.clone(), child_req),
-            None => child_req,
-        };
+        let cond = guarded(parent_req_conj.as_ref(), child_req);
         let meta = ctx.alloc_assert(
             req.span,
             None,
@@ -1071,93 +1010,40 @@ fn check_trait_override_method_contracts<S: BuildHasher + Clone>(
             parent_env.insert(pr.id, ce);
         }
     }
-    let (prev_tp_tags, prev_tp_tys) = push_override_type_tags(
+    let (parent_req_conj, parent_ens, parent_decs) = in_parent_scope(
         ctx,
-        m.enclosing_datatype,
-        parent_m.enclosing_datatype,
-        &m.type_params,
-        &parent_m.type_params,
+        (m.enclosing_datatype, &m.type_params),
+        (parent_m.enclosing_datatype, &parent_m.type_params),
+        parent_m.this_param.as_ref(),
+        &parent_env,
+        |ctx| {
+            let req = lower_conjunction(ctx, &parent_m.requires, &parent_env, fuel);
+            let ens: Vec<(BoogieExpr, Span)> = parent_m
+                .ensures
+                .iter()
+                .map(|ens| {
+                    (
+                        lower_expr(ctx, &ens.expr, &parent_env, fuel.cloned()),
+                        ens.span,
+                    )
+                })
+                .collect();
+            let skip_decs = parent_m.decreases.is_empty()
+                || parent_m
+                    .decreases
+                    .iter()
+                    .any(|d| matches!(d, TypedDecreases::Star(_)));
+            let decs = (!skip_decs)
+                .then(|| lower_decreases_exprs(ctx, &parent_m.decreases, &parent_env, fuel));
+            (req, ens, decs)
+        },
     );
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    if let Some(pid) = parent_m.this_param.as_ref().map(|pt| pt.id)
-        && let Some(pe) = parent_env.get(&pid).cloned()
-    {
-        ctx.cur_this = Some(pe);
-        ctx.cur_this_sort = parent_m
-            .this_param
-            .as_ref()
-            .map(|pt| ctx.sort_of_ty(&pt.ty));
-    }
-    let parent_req_conj = parent_m
-        .requires
-        .iter()
-        .map(|req| lower_expr(ctx, &req.expr, &parent_env, fuel.cloned()))
-        .reduce(BoogieExpr::and);
-    let parent_ens: Vec<(BoogieExpr, Span)> = parent_m
-        .ensures
-        .iter()
-        .map(|ens| {
-            (
-                lower_expr(ctx, &ens.expr, &parent_env, fuel.cloned()),
-                ens.span,
-            )
-        })
-        .collect();
-    let parent_decs: Option<(Vec<BoogieExpr>, Vec<Ty>)> = if parent_m
-        .decreases
-        .iter()
-        .any(|d| matches!(d, TypedDecreases::Star(_)))
-        || parent_m.decreases.is_empty()
-    {
-        None
-    } else {
-        let mut es = Vec::new();
-        let mut ts = Vec::new();
-        for d in &parent_m.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                es.push(lower_expr(ctx, e, &parent_env, fuel.cloned()));
-                ts.push(e.ty.clone());
-            }
-        }
-        Some((es, ts))
-    };
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.active_type_param_tags = prev_tp_tags;
-    ctx.active_type_param_tys = prev_tp_tys;
 
     if let Some((p_decs, p_tys)) = parent_decs {
-        let (c_decs, c_tys): (Vec<BoogieExpr>, Vec<Ty>) = if m.decreases.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut es = Vec::new();
-            let mut ts = Vec::new();
-            for d in &m.decreases {
-                if let TypedDecreases::Expr(e) = d {
-                    es.push(lower_expr(ctx, e, env, fuel.cloned()));
-                    ts.push(e.ty.clone());
-                }
-            }
-            (es, ts)
-        };
-        let mut acc = BoogieExpr::BoolLit(c_decs.len() >= p_decs.len());
-        let min_len = c_decs.len().min(p_decs.len());
-        for idx in (0..min_len).rev() {
-            let c_ty = c_tys.get(idx).unwrap_or(&Ty::Int);
-            let p_ty = p_tys.get(idx).unwrap_or(&Ty::Int);
-            let lt = lower_decreases_pair_typed(ctx, &c_decs[idx], c_ty, &p_decs[idx], p_ty);
-            let eq = if ctx.sort_of_ty(c_ty) == ctx.sort_of_ty(p_ty) {
-                ctx.eq_expr(c_decs[idx].clone(), p_decs[idx].clone(), c_ty)
-            } else {
-                BoogieExpr::BoolLit(false)
-            };
-            acc = BoogieExpr::or(lt, BoogieExpr::and(eq, acc));
-        }
-        let cond = match &parent_req_conj {
-            Some(pr) => BoogieExpr::implies(pr.clone(), acc),
-            None => acc,
-        };
+        let (c_decs, c_tys) = lower_decreases_exprs(ctx, &m.decreases, env, fuel);
+        let base = c_decs.len() >= p_decs.len();
+        let acc = lex_decreases_below(ctx, base, &c_decs, &c_tys, &p_decs, &p_tys);
+        let cond = guarded(parent_req_conj.as_ref(), acc);
         let meta = ctx.alloc_assert(
             m.span,
             None,
@@ -1176,11 +1062,7 @@ fn check_trait_override_method_contracts<S: BuildHasher + Clone>(
                 branch.push(BoogieCmd::Assume(tc));
             }
         }
-        let child_ens_conj = m
-            .ensures
-            .iter()
-            .map(|ens| lower_expr(ctx, &ens.expr, env, fuel.cloned()))
-            .reduce(BoogieExpr::and);
+        let child_ens_conj = lower_conjunction(ctx, &m.ensures, env, fuel);
         if let Some(pr) = &parent_req_conj {
             branch.push(BoogieCmd::Assume(pr.clone()));
         }
@@ -1225,24 +1107,9 @@ fn check_trait_override_decreases<S: BuildHasher + Clone>(
     }
     let (p_decs, p_tys, parent_req_conj) = eval_parent_override_decreases(ctx, f, &parent_f, env);
 
-    let mut acc = BoogieExpr::BoolLit(dec_exprs.len() >= p_decs.len());
-    let min_len = dec_exprs.len().min(p_decs.len());
-    for idx in (0..min_len).rev() {
-        let c_ty = dec_tys.get(idx).unwrap_or(&Ty::Int);
-        let p_ty = p_tys.get(idx).unwrap_or(&Ty::Int);
-        let lt = lower_decreases_pair_typed(ctx, &dec_exprs[idx], c_ty, &p_decs[idx], p_ty);
-        let eq = if ctx.sort_of_ty(c_ty) == ctx.sort_of_ty(p_ty) {
-            ctx.eq_expr(dec_exprs[idx].clone(), p_decs[idx].clone(), c_ty)
-        } else {
-            BoogieExpr::BoolLit(false)
-        };
-        acc = BoogieExpr::or(lt, BoogieExpr::and(eq, acc));
-    }
-    let cond = if let Some(req) = parent_req_conj {
-        BoogieExpr::implies(req, acc)
-    } else {
-        acc
-    };
+    let base = dec_exprs.len() >= p_decs.len();
+    let acc = lex_decreases_below(ctx, base, dec_exprs, dec_tys, &p_decs, &p_tys);
+    let cond = guarded(parent_req_conj.as_ref(), acc);
     let meta = ctx.alloc_assert(
         f.span,
         None,
@@ -1398,15 +1265,7 @@ pub fn eval_callee_decreases<S: BuildHasher + Clone>(
             &c_env,
         )
     } else {
-        let mut exprs = Vec::new();
-        let mut tys = Vec::new();
-        for d in &callee.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                exprs.push(lower_expr(ctx, e, &c_env, None));
-                tys.push(e.ty.clone());
-            }
-        }
-        (exprs, tys)
+        lower_decreases_exprs(ctx, &callee.decreases, &c_env, None)
     };
 
     ctx.cur_this = prev_this;
@@ -1425,20 +1284,8 @@ pub fn build_lex_decreases(
     if new_decs.is_empty() {
         return BoogieExpr::BoolLit(false);
     }
-    let min_len = new_decs.len().min(old_decs.len());
-    let mut acc = BoogieExpr::BoolLit(new_decs.len() > old_decs.len());
-    for idx in (0..min_len).rev() {
-        let n_ty = new_tys.get(idx).unwrap_or(&Ty::Int);
-        let o_ty = old_tys.get(idx).unwrap_or(&Ty::Int);
-        let lt = lower_decreases_pair_typed(ctx, &new_decs[idx], n_ty, &old_decs[idx], o_ty);
-        let eq = if ctx.sort_of_ty(n_ty) == ctx.sort_of_ty(o_ty) {
-            ctx.eq_expr(new_decs[idx].clone(), old_decs[idx].clone(), n_ty)
-        } else {
-            BoogieExpr::BoolLit(false)
-        };
-        acc = BoogieExpr::or(lt, BoogieExpr::and(eq, acc));
-    }
-    acc
+    let base = new_decs.len() > old_decs.len();
+    lex_decreases_below(ctx, base, new_decs, new_tys, old_decs, old_tys)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1662,15 +1509,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             &env,
         )
     } else {
-        let mut es = Vec::new();
-        let mut ts = Vec::new();
-        for d in &f.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                es.push(lower_expr(ctx, e, &env, None));
-                ts.push(e.ty.clone());
-            }
-        }
-        (es, ts)
+        lower_decreases_exprs(ctx, &f.decreases, &env, None)
     };
     check_trait_override_decreases(ctx, f, &env, &dec_exprs, &dec_tys, &mut body);
 
@@ -2212,6 +2051,51 @@ impl ProcBuilder<'_, '_> {
         self.locals.push((vname.clone(), sort));
         self.env.insert(id, BoogieExpr::var(&vname));
         vname
+    }
+
+    /// Declares a fresh local named after `prefix` and assigns `value` to it.
+    fn bind_local(
+        &mut self,
+        prefix: &str,
+        sort: BoogieSort,
+        value: BoogieExpr,
+        out: &mut Vec<BoogieCmd>,
+    ) -> String {
+        let name = self.ctx.fresh_var(prefix);
+        self.locals.push((name.clone(), sort));
+        out.push(BoogieCmd::Assign(vec![(name.clone(), value)]));
+        name
+    }
+
+    fn havoc_locals(&self, vars: Vec<(String, Ty)>, out: &mut Vec<BoogieCmd>) {
+        if vars.is_empty() {
+            return;
+        }
+        let uses_heap = method_uses_heap(self.ctx, self.method.id);
+        out.push(BoogieCmd::Havoc(
+            vars.iter().map(|(n, _)| n.clone()).collect(),
+        ));
+        for (name, ty) in vars {
+            assume_var_and_alloc_constraints(
+                self.ctx,
+                uses_heap,
+                &BoogieExpr::var(name),
+                &ty,
+                &self.ctx.cur_heap,
+                out,
+            );
+        }
+    }
+
+    /// Starts definite-assignment tracking for `v`.
+    fn declare_defass(&mut self, v: &VarDeclHir, out: &mut Vec<BoogieCmd>) {
+        let dvar = format!("$defass_{}", v.id.0);
+        self.locals.push((dvar.clone(), BoogieSort::Bool));
+        out.push(BoogieCmd::Assign(vec![(
+            dvar.clone(),
+            BoogieExpr::BoolLit(false),
+        )]));
+        self.tracked_defass.insert(v.id, (dvar, v.name.clone()));
     }
 
     fn emit_wf(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
@@ -3390,32 +3274,20 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     };
     if uses_heap {
         if is_twostate {
-            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-                "$IsGoodHeap",
-                vec![ctx.old_heap.clone()],
-            )));
-            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-                "$IsGoodHeap",
-                vec![ctx.cur_heap.clone()],
-            )));
+            pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.old_heap));
+            pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
             pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
                 "$HeapSucc",
                 vec![ctx.old_heap.clone(), ctx.cur_heap.clone()],
             )));
         } else {
-            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-                "$IsGoodHeap",
-                vec![ctx.cur_heap.clone()],
-            )));
+            pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
             pre_cmds.push(BoogieCmd::Assign(vec![(
                 "$Heap_old".to_owned(),
                 ctx.cur_heap.clone(),
             )]));
         }
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-            "$IsHeapAnchor",
-            vec![ctx.cur_heap.clone()],
-        )));
+        pre_cmds.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
     }
     if let Some(tp) = &m.this_param {
         let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
@@ -3575,10 +3447,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 ],
             ),
         )]));
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-            "$IsGoodHeap",
-            vec![ctx.cur_heap.clone()],
-        )));
+        pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
     }
     check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     check_trait_override_method_contracts(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
@@ -3809,17 +3678,19 @@ fn obj_modifiable_in_method(
     obj: &BoogieExpr,
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
-    let mut cond = BoogieExpr::not(BoogieExpr::app(
-        "Unbox_Bool",
-        vec![BoogieExpr::app(
-            "read",
-            vec![
-                pb.ctx.old_heap.clone(),
-                obj.clone(),
-                BoogieExpr::var("alloc"),
-            ],
-        )],
-    ));
+    let old_heap = pb.ctx.old_heap.clone();
+    obj_fresh_or_modifiable(pb, obj, &old_heap, fuel)
+}
+
+/// `obj` is unallocated in the old heap, is the object under construction, or is in the method's
+/// modifies frame evaluated in `frame_heap`.
+fn obj_fresh_or_modifiable(
+    pb: &mut ProcBuilder<'_, '_>,
+    obj: &BoogieExpr,
+    frame_heap: &BoogieExpr,
+    fuel: Option<&BoogieExpr>,
+) -> BoogieExpr {
+    let mut cond = BoogieExpr::not(is_allocated(&pb.ctx.old_heap, obj));
     if matches!(pb.method.kind, bayleaf_syntax::MethodKind::Constructor)
         && let Some(this_e) = pb.ctx.cur_this.clone()
     {
@@ -3831,7 +3702,7 @@ fn obj_modifiable_in_method(
             obj,
             &pb.method.modifies,
             &pb.env,
-            pb.ctx.old_heap.clone(),
+            frame_heap.clone(),
             fuel,
         );
         cond = BoogieExpr::or(cond, in_mod);
@@ -3867,6 +3738,91 @@ fn emit_heap_frame_preservation(
     )));
 }
 
+fn fresh_unallocated_ref(
+    pb: &mut ProcBuilder<'_, '_>,
+    prefix: &str,
+    out: &mut Vec<BoogieCmd>,
+) -> BoogieExpr {
+    let nw = pb.ctx.fresh_var(prefix);
+    pb.locals.push((nw.clone(), BoogieSort::Ref));
+    let nw_e = BoogieExpr::var(&nw);
+    out.push(BoogieCmd::Havoc(vec![nw]));
+    out.push(BoogieCmd::Assume(BoogieExpr::and(
+        BoogieExpr::neq(nw_e.clone(), BoogieExpr::var("null")),
+        BoogieExpr::not(is_allocated(&pb.ctx.cur_heap, &nw_e)),
+    )));
+    nw_e
+}
+
+fn assume_dtype_and_ref_tag(
+    ctx: &LowerCtx<'_>,
+    obj: &BoogieExpr,
+    dtype: i64,
+    ty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) {
+    out.push(BoogieCmd::Assume(BoogieExpr::eq(
+        BoogieExpr::app("dtype", vec![obj.clone()]),
+        BoogieExpr::int(dtype),
+    )));
+    if let Some(rtag) = ctx.ref_type_tag(ty) {
+        out.push(BoogieCmd::Assume(BoogieExpr::eq(
+            BoogieExpr::app("$RefTypeTag", vec![obj.clone()]),
+            BoogieExpr::int(rtag),
+        )));
+    }
+}
+
+fn assign_heap(
+    heap: &BoogieExpr,
+    obj: BoogieExpr,
+    field: BoogieExpr,
+    value: BoogieExpr,
+) -> BoogieCmd {
+    BoogieCmd::Assign(vec![(
+        "$Heap".to_owned(),
+        BoogieExpr::app("update", vec![heap.clone(), obj, field, value]),
+    )])
+}
+
+fn mark_allocated(ctx: &LowerCtx<'_>, obj: &BoogieExpr, out: &mut Vec<BoogieCmd>) {
+    let allocated = BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]);
+    out.push(assign_heap(
+        &ctx.cur_heap,
+        obj.clone(),
+        BoogieExpr::var("alloc"),
+        allocated,
+    ));
+    out.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
+}
+
+/// Fills `arr` with `value`, an expression over the bound index `$i` in `0..len`.
+fn assume_array_elements(
+    heap: &BoogieExpr,
+    arr: &BoogieExpr,
+    len: BoogieExpr,
+    value: BoogieExpr,
+) -> BoogieCmd {
+    let idx_v = BoogieExpr::var("$i");
+    let sel = BoogieExpr::Select(
+        Box::new(BoogieExpr::Select(
+            Box::new(heap.clone()),
+            Box::new(arr.clone()),
+        )),
+        Box::new(BoogieExpr::app("IndexField", vec![idx_v.clone()])),
+    );
+    let bounds = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
+        BoogieExpr::bin(BBinOp::Lt, idx_v, len),
+    );
+    BoogieCmd::Assume(BoogieExpr::forall(
+        vec![("$i".to_owned(), BoogieSort::Int)],
+        vec![vec![sel.clone()]],
+        None,
+        BoogieExpr::implies(bounds, BoogieExpr::eq(sel, value)),
+    ))
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_rhs_with_alloc(
     pb: &mut ProcBuilder<'_, '_>,
@@ -3881,44 +3837,16 @@ fn lower_rhs_with_alloc(
             args,
             ..
         } => {
-            let nw = pb.ctx.fresh_var("nw");
-            pb.locals.push((nw.clone(), BoogieSort::Ref));
-            let nw_e = BoogieExpr::var(&nw);
-            out.push(BoogieCmd::Havoc(vec![nw]));
-            out.push(BoogieCmd::Assume(BoogieExpr::and(
-                BoogieExpr::neq(nw_e.clone(), BoogieExpr::var("null")),
-                BoogieExpr::not(BoogieExpr::app(
-                    "Unbox_Bool",
-                    vec![BoogieExpr::app(
-                        "read",
-                        vec![
-                            pb.ctx.cur_heap.clone(),
-                            nw_e.clone(),
-                            BoogieExpr::var("alloc"),
-                        ],
-                    )],
-                )),
-            )));
+            let nw_e = fresh_unallocated_ref(pb, "nw", out);
             if let Some(cid) = class_id {
-                out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                    BoogieExpr::app("dtype", vec![nw_e.clone()]),
-                    BoogieExpr::int(i64::from(cid.0)),
-                )));
-                if let Some(rtag) = pb.ctx.ref_type_tag(&rhs_expr.ty) {
-                    out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                        BoogieExpr::app("$RefTypeTag", vec![nw_e.clone()]),
-                        BoogieExpr::int(rtag),
-                    )));
-                }
+                assume_dtype_and_ref_tag(pb.ctx, &nw_e, i64::from(cid.0), &rhs_expr.ty, out);
             }
 
             if let Some(cid) = ctor_id
                 && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied().cloned()
             {
-                let pre_h = pb.ctx.fresh_var("ctor_h");
-                pb.locals.push((pre_h.clone(), BoogieSort::Heap));
-                let pre_h_e = BoogieExpr::var(&pre_h);
-                out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
+                let heap = pb.ctx.cur_heap.clone();
+                let pre_h_e = BoogieExpr::var(pb.bind_local("ctor_h", BoogieSort::Heap, heap, out));
                 for a in args {
                     pb.emit_wf(a, out);
                 }
@@ -3965,32 +3893,11 @@ fn lower_rhs_with_alloc(
                     BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
                     BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
                 )));
-                out.push(BoogieCmd::Assume(BoogieExpr::app(
-                    "$IsHeapAnchor",
-                    vec![pb.ctx.cur_heap.clone()],
-                )));
-                out.push(BoogieCmd::Assume(BoogieExpr::app(
-                    "Unbox_Bool",
-                    vec![BoogieExpr::app(
-                        "read",
-                        vec![
-                            pb.ctx.cur_heap.clone(),
-                            nw_e.clone(),
-                            BoogieExpr::var("alloc"),
-                        ],
-                    )],
-                )));
+                out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
+                out.push(BoogieCmd::Assume(is_allocated(&pb.ctx.cur_heap, &nw_e)));
                 if let Some(cl_id) = class_id {
-                    out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                        BoogieExpr::app("dtype", vec![nw_e.clone()]),
-                        BoogieExpr::int(i64::from(cl_id.0)),
-                    )));
-                    if let Some(rtag) = pb.ctx.ref_type_tag(&rhs_expr.ty) {
-                        out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                            BoogieExpr::app("$RefTypeTag", vec![nw_e.clone()]),
-                            BoogieExpr::int(rtag),
-                        )));
-                    }
+                    let dtype = i64::from(cl_id.0);
+                    assume_dtype_and_ref_tag(pb.ctx, &nw_e, dtype, &rhs_expr.ty, out);
                 }
                 let o = BoogieExpr::var("$o");
                 let mut skip = BoogieExpr::eq(o.clone(), nw_e.clone());
@@ -4017,26 +3924,8 @@ fn lower_rhs_with_alloc(
                 pb.ctx.cur_this_sort = prev_this_sort;
                 pb.ctx.focal_body_preds = prev_focal_preds;
             } else {
-                out.push(BoogieCmd::Assign(vec![(
-                    "$Heap".to_owned(),
-                    BoogieExpr::app(
-                        "update",
-                        vec![
-                            pb.ctx.cur_heap.clone(),
-                            nw_e.clone(),
-                            BoogieExpr::var("alloc"),
-                            BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
-                        ],
-                    ),
-                )]));
-                out.push(BoogieCmd::Assume(BoogieExpr::app(
-                    "$IsGoodHeap",
-                    vec![pb.ctx.cur_heap.clone()],
-                )));
-                out.push(BoogieCmd::Assume(BoogieExpr::app(
-                    "$IsHeapAnchor",
-                    vec![pb.ctx.cur_heap.clone()],
-                )));
+                mark_allocated(pb.ctx, &nw_e, out);
+                out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
             }
             nw_e
         }
@@ -4081,34 +3970,9 @@ fn lower_rhs_with_alloc(
                 );
                 out.push(BoogieCmd::Assert(meta, empty_cond));
             }
-            let nw = pb.ctx.fresh_var("nw_arr");
-            pb.locals.push((nw.clone(), BoogieSort::Ref));
-            let nw_e = BoogieExpr::var(&nw);
-            out.push(BoogieCmd::Havoc(vec![nw]));
-            out.push(BoogieCmd::Assume(BoogieExpr::and(
-                BoogieExpr::neq(nw_e.clone(), BoogieExpr::var("null")),
-                BoogieExpr::not(BoogieExpr::app(
-                    "Unbox_Bool",
-                    vec![BoogieExpr::app(
-                        "read",
-                        vec![
-                            pb.ctx.cur_heap.clone(),
-                            nw_e.clone(),
-                            BoogieExpr::var("alloc"),
-                        ],
-                    )],
-                )),
-            )));
-            out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                BoogieExpr::app("dtype", vec![nw_e.clone()]),
-                BoogieExpr::int(-i64::try_from(dim_exprs.len()).unwrap_or(1)),
-            )));
-            if let Some(rtag) = pb.ctx.ref_type_tag(&rhs_expr.ty) {
-                out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                    BoogieExpr::app("$RefTypeTag", vec![nw_e.clone()]),
-                    BoogieExpr::int(rtag),
-                )));
-            }
+            let nw_e = fresh_unallocated_ref(pb, "nw_arr", out);
+            let dtype = -i64::try_from(dim_exprs.len()).unwrap_or(1);
+            assume_dtype_and_ref_tag(pb.ctx, &nw_e, dtype, &rhs_expr.ty, out);
             if dim_exprs.len() == 1 {
                 out.push(BoogieCmd::Assume(BoogieExpr::eq(
                     BoogieExpr::app("_System.array.Length", vec![nw_e.clone()]),
@@ -4123,22 +3987,7 @@ fn lower_rhs_with_alloc(
                     )));
                 }
             }
-            out.push(BoogieCmd::Assign(vec![(
-                "$Heap".to_owned(),
-                BoogieExpr::app(
-                    "update",
-                    vec![
-                        pb.ctx.cur_heap.clone(),
-                        nw_e.clone(),
-                        BoogieExpr::var("alloc"),
-                        BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
-                    ],
-                ),
-            )]));
-            out.push(BoogieCmd::Assume(BoogieExpr::app(
-                "$IsGoodHeap",
-                vec![pb.ctx.cur_heap.clone()],
-            )));
+            mark_allocated(pb.ctx, &nw_e, out);
 
             if dim_exprs.len() == 1
                 && let Some(init_e) = init
@@ -4148,30 +3997,16 @@ fn lower_rhs_with_alloc(
                 match &init_e.kind {
                     TypedExprKind::Lambda { params, body, .. } => {
                         if let Some(p) = params.first() {
-                            let idx_v = BoogieExpr::var("$i");
                             let mut lam_env = pb.env.clone();
-                            lam_env.insert(p.id, idx_v.clone());
+                            lam_env.insert(p.id, BoogieExpr::var("$i"));
                             let lbody = lower_expr(pb.ctx, body, &lam_env, fuel);
-                            let sel = BoogieExpr::Select(
-                                Box::new(BoogieExpr::Select(
-                                    Box::new(pb.ctx.cur_heap.clone()),
-                                    Box::new(nw_e.clone()),
-                                )),
-                                Box::new(BoogieExpr::app("IndexField", vec![idx_v.clone()])),
-                            );
-                            let bounds = BoogieExpr::and(
-                                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
-                                BoogieExpr::bin(BBinOp::Lt, idx_v, arr_len),
-                            );
-                            out.push(BoogieCmd::Assume(BoogieExpr::forall(
-                                vec![("$i".to_owned(), BoogieSort::Int)],
-                                vec![vec![sel.clone()]],
-                                None,
-                                BoogieExpr::implies(
-                                    bounds,
-                                    BoogieExpr::eq(sel, pb.ctx.box_expr(lbody, elem_ty)),
-                                ),
-                            )));
+                            let value = pb.ctx.box_expr(lbody, elem_ty);
+                            out.push(assume_array_elements(
+                                &pb.ctx.cur_heap,
+                                &nw_e,
+                                arr_len,
+                                value,
+                            ));
                         }
                     }
                     TypedExprKind::SeqDisplay(es) => {
@@ -4213,28 +4048,14 @@ fn lower_rhs_with_alloc(
                     }
                     _ => {
                         let linit = lower_expr(pb.ctx, init_e, &pb.env, fuel);
-                        let idx_v = BoogieExpr::var("$i");
-                        let sel = BoogieExpr::Select(
-                            Box::new(BoogieExpr::Select(
-                                Box::new(pb.ctx.cur_heap.clone()),
-                                Box::new(nw_e.clone()),
-                            )),
-                            Box::new(BoogieExpr::app("IndexField", vec![idx_v.clone()])),
-                        );
-                        let bounds = BoogieExpr::and(
-                            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
-                            BoogieExpr::bin(BBinOp::Lt, idx_v.clone(), arr_len),
-                        );
                         let app = BoogieExpr::app(
                             "Apply#1",
-                            vec![linit, BoogieExpr::app("Box_Int", vec![idx_v])],
+                            vec![
+                                linit,
+                                BoogieExpr::app("Box_Int", vec![BoogieExpr::var("$i")]),
+                            ],
                         );
-                        out.push(BoogieCmd::Assume(BoogieExpr::forall(
-                            vec![("$i".to_owned(), BoogieSort::Int)],
-                            vec![vec![sel.clone()]],
-                            None,
-                            BoogieExpr::implies(bounds, BoogieExpr::eq(sel, app)),
-                        )));
+                        out.push(assume_array_elements(&pb.ctx.cur_heap, &nw_e, arr_len, app));
                     }
                 }
             }
@@ -4391,22 +4212,13 @@ fn emit_lowered_array_write(
         out,
     );
     let boxed = pb.ctx.box_expr(lv, elem);
-    out.push(BoogieCmd::Assign(vec![(
-        "$Heap".to_owned(),
-        BoogieExpr::app(
-            "update",
-            vec![
-                pb.ctx.cur_heap.clone(),
-                lr,
-                array_index_field(lowered_indices),
-                boxed,
-            ],
-        ),
-    )]));
-    out.push(BoogieCmd::Assume(BoogieExpr::app(
-        "$IsGoodHeap",
-        vec![pb.ctx.cur_heap.clone()],
-    )));
+    out.push(assign_heap(
+        &pb.ctx.cur_heap,
+        lr,
+        array_index_field(lowered_indices),
+        boxed,
+    ));
+    out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
 }
 
 fn emit_field_write_checks(
@@ -4451,17 +4263,13 @@ fn emit_lowered_field_write(
 ) {
     emit_field_write_checks(pb, &lr, rec_span, stmt_span, fuel, out);
     let boxed = pb.ctx.box_expr(lv, ty);
-    out.push(BoogieCmd::Assign(vec![(
-        "$Heap".to_owned(),
-        BoogieExpr::app(
-            "update",
-            vec![pb.ctx.cur_heap.clone(), lr, BoogieExpr::var(fname), boxed],
-        ),
-    )]));
-    out.push(BoogieCmd::Assume(BoogieExpr::app(
-        "$IsGoodHeap",
-        vec![pb.ctx.cur_heap.clone()],
-    )));
+    out.push(assign_heap(
+        &pb.ctx.cur_heap,
+        lr,
+        BoogieExpr::var(fname),
+        boxed,
+    ));
+    out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4739,6 +4547,19 @@ fn eval_parallel_rhs(
     rhs_vals
 }
 
+fn check_rhs_defass(
+    pb: &mut ProcBuilder<'_, '_>,
+    rhs: &[TypedAssignRhs],
+    out: &mut Vec<BoogieCmd>,
+) {
+    let empty = HashSet::new();
+    for r in rhs {
+        if let TypedAssignRhs::Expr(e) = r {
+            check_expr_defass(pb, e, &empty, out);
+        }
+    }
+}
+
 fn lower_parallel_assign(
     pb: &mut ProcBuilder<'_, '_>,
     lhs: &[TypedAssignLhs],
@@ -4748,12 +4569,7 @@ fn lower_parallel_assign(
     out: &mut Vec<BoogieCmd>,
 ) {
     check_lhs_defass(pb, lhs, out);
-    let empty = HashSet::new();
-    for r in rhs {
-        if let TypedAssignRhs::Expr(e) = r {
-            check_expr_defass(pb, e, &empty, out);
-        }
-    }
+    check_rhs_defass(pb, rhs, out);
     let prepared = prepare_parallel_lhs(pb, lhs, fuel, out);
     let rhs_vals = eval_parallel_rhs(pb, lhs, rhs, &prepared, fuel, out);
 
@@ -4809,22 +4625,7 @@ fn lower_parallel_assign(
     if !pairs.is_empty() {
         out.push(BoogieCmd::Assign(pairs));
     }
-    if !havocs.is_empty() {
-        let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
-        out.push(BoogieCmd::Havoc(
-            havocs.iter().map(|(n, _)| n.clone()).collect(),
-        ));
-        for (vname, vty) in havocs {
-            assume_var_and_alloc_constraints(
-                pb.ctx,
-                uses_heap,
-                &BoogieExpr::var(vname),
-                &vty,
-                &pb.ctx.cur_heap,
-                out,
-            );
-        }
-    }
+    pb.havoc_locals(havocs, out);
     mark_lhs_defass(pb, lhs, out);
 }
 
@@ -4860,40 +4661,6 @@ fn emit_quantified_such_that_wf(
     }
 }
 
-fn method_default_frame_skip(
-    pb: &mut ProcBuilder<'_, '_>,
-    ref_heap: &BoogieExpr,
-    fuel: Option<&BoogieExpr>,
-) -> BoogieExpr {
-    let o = BoogieExpr::var("$o");
-    let mut s = BoogieExpr::not(BoogieExpr::app(
-        "Unbox_Bool",
-        vec![BoogieExpr::app(
-            "read",
-            vec![pb.ctx.old_heap.clone(), o.clone(), BoogieExpr::var("alloc")],
-        )],
-    ));
-    if matches!(pb.method.kind, bayleaf_syntax::MethodKind::Constructor)
-        && let Some(this_e) = pb.ctx.cur_this.clone()
-    {
-        s = BoogieExpr::or(s, BoogieExpr::eq(o.clone(), this_e));
-    }
-    if !pb.method.modifies.is_empty() {
-        s = BoogieExpr::or(
-            s,
-            obj_in_frame_expr(
-                pb.ctx,
-                &o,
-                &pb.method.modifies,
-                &pb.env,
-                ref_heap.clone(),
-                fuel,
-            ),
-        );
-    }
-    s
-}
-
 fn lower_var_decl_havoc(
     pb: &mut ProcBuilder<'_, '_>,
     vname: &str,
@@ -4918,13 +4685,7 @@ fn lower_var_decl_havoc(
         && !v.name.starts_with('$')
         && (pb.ctx.opts.enforce_determinism || !pb.ctx.is_auto_init_ty(vty))
     {
-        let dvar = format!("$defass_{}", v.id.0);
-        pb.locals.push((dvar.clone(), BoogieSort::Bool));
-        out.push(BoogieCmd::Assign(vec![(
-            dvar.clone(),
-            BoogieExpr::BoolLit(false),
-        )]));
-        pb.tracked_defass.insert(v.id, (dvar, v.name.clone()));
+        pb.declare_defass(v, out);
     }
 }
 
@@ -4936,12 +4697,7 @@ fn lower_var_decl_assign_init(
     out: &mut Vec<BoogieCmd>,
 ) {
     let fuel = Some(default_fuel());
-    let empty = HashSet::new();
-    for r in rhs_list {
-        if let TypedAssignRhs::Expr(e) = r {
-            check_expr_defass(pb, e, &empty, out);
-        }
-    }
+    check_rhs_defass(pb, rhs_list, out);
     let mut pairs = Vec::new();
     if lhs_names.len() >= 2
         && rhs_list.len() == 1
@@ -4949,14 +4705,9 @@ fn lower_var_decl_assign_init(
     {
         pb.ctx.ensure_tuple_arity(lhs_names.len());
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
-        let tup_var = pb.ctx.fresh_var("tup");
-        pb.locals.push((tup_var.clone(), BoogieSort::Datatype));
-        out.push(BoogieCmd::Assign(vec![(tup_var.clone(), le)]));
+        let tup_var = pb.bind_local("tup", BoogieSort::Datatype, le, out);
         for (idx, (vname, vty, vsp)) in lhs_names.iter().enumerate() {
-            let proj = BoogieExpr::app(
-                format!("_System.Tuple{}._{idx}", lhs_names.len()),
-                vec![BoogieExpr::var(&tup_var)],
-            );
+            let proj = tuple_proj(lhs_names.len(), idx, &tup_var);
             let unboxed = pb.ctx.unbox_expr(proj, vty);
             if let Some(tc) = pb.ctx.type_constraint(&unboxed, vty) {
                 let meta = pb.ctx.alloc_assert(
@@ -5137,19 +4888,20 @@ fn lower_var_decl_stmt(
                             || !pb.ctx.opts.relax_definite_assignment
                             || !pb.ctx.is_auto_init_ty(vty))
                     {
-                        let dvar = format!("$defass_{}", v.id.0);
-                        pb.locals.push((dvar.clone(), BoogieSort::Bool));
-                        out.push(BoogieCmd::Assign(vec![(
-                            dvar.clone(),
-                            BoogieExpr::BoolLit(false),
-                        )]));
-                        pb.tracked_defass.insert(v.id, (dvar, v.name.clone()));
+                        pb.declare_defass(v, out);
                     }
                 }
             }
         }
     }
     pb.ctx.in_ghost_wf = prev_ghost;
+}
+
+fn tuple_proj(arity: usize, idx: usize, tup_var: &str) -> BoogieExpr {
+    BoogieExpr::app(
+        format!("_System.Tuple{arity}._{idx}"),
+        vec![BoogieExpr::var(tup_var)],
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -5170,10 +4922,7 @@ fn lower_assign_single_rhs_expr(
 ) -> BoogieExpr {
     let fuel = Some(default_fuel());
     let (lv, rspan, src_ty) = if let Some((tup_var, rhs_sp)) = unpack.tup {
-        let proj = BoogieExpr::app(
-            format!("_System.Tuple{}._{}", unpack.lhs_len, unpack.idx),
-            vec![BoogieExpr::var(tup_var)],
-        );
+        let proj = tuple_proj(unpack.lhs_len, unpack.idx, tup_var);
         (pb.ctx.unbox_expr(proj, ty), *rhs_sp, None)
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
         let raw = lower_rhs_with_alloc(pb, e, fuel, out);
@@ -5631,10 +5380,7 @@ fn lower_assign_local_item(
     let (vname, lty, lsp) = target;
     let fuel = Some(default_fuel());
     if let Some((tup_var, rhs_sp)) = unpack.tup {
-        let proj = BoogieExpr::app(
-            format!("_System.Tuple{}._{}", unpack.lhs_len, unpack.idx),
-            vec![BoogieExpr::var(tup_var)],
-        );
+        let proj = tuple_proj(unpack.lhs_len, unpack.idx, tup_var);
         let unboxed = pb.ctx.unbox_expr(proj, lty);
         if let Some(tc) = pb.ctx.type_constraint(&unboxed, lty) {
             let meta = pb.ctx.alloc_assert(
@@ -5759,22 +5505,7 @@ fn lower_assign_target_loop(
     if !pairs.is_empty() {
         out.push(BoogieCmd::Assign(pairs));
     }
-    if !havocs.is_empty() {
-        let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
-        out.push(BoogieCmd::Havoc(
-            havocs.iter().map(|(n, _)| n.clone()).collect(),
-        ));
-        for (vname, vty) in havocs {
-            assume_var_and_alloc_constraints(
-                pb.ctx,
-                uses_heap,
-                &BoogieExpr::var(vname),
-                &vty,
-                &pb.ctx.cur_heap,
-                out,
-            );
-        }
-    }
+    pb.havoc_locals(havocs, out);
 }
 
 fn lower_assign_stmt(
@@ -5792,18 +5523,11 @@ fn lower_assign_stmt(
         return;
     }
     check_lhs_defass(pb, lhs, out);
-    let empty = HashSet::new();
-    for r in rhs {
-        if let TypedAssignRhs::Expr(e) = r {
-            check_expr_defass(pb, e, &empty, out);
-        }
-    }
+    check_rhs_defass(pb, rhs, out);
     let unpacked_tup = if is_tup && let Some(TypedAssignRhs::Expr(e)) = rhs.first() {
         pb.ctx.ensure_tuple_arity(lhs.len());
         let le = lower_rhs_with_alloc(pb, e, Some(fuel), out);
-        let tup_var = pb.ctx.fresh_var("tup");
-        pb.locals.push((tup_var.clone(), BoogieSort::Datatype));
-        out.push(BoogieCmd::Assign(vec![(tup_var.clone(), le)]));
+        let tup_var = pb.bind_local("tup", BoogieSort::Datatype, le, out);
         Some((tup_var, e.span))
     } else {
         None
@@ -5876,13 +5600,7 @@ fn realize_such_that_heap_slot(
     let lv = BoogieExpr::var(tmp);
     assume_var_and_alloc_constraints(pb.ctx, uses_heap, &lv, ty, &pb.ctx.cur_heap, out);
     let boxed = pb.ctx.box_expr(lv, ty);
-    out.push(BoogieCmd::Assign(vec![(
-        "$Heap".to_owned(),
-        BoogieExpr::app(
-            "update",
-            vec![pb.ctx.cur_heap.clone(), rec.clone(), field_key, boxed],
-        ),
-    )]));
+    out.push(assign_heap(&pb.ctx.cur_heap, rec.clone(), field_key, boxed));
 }
 
 fn realize_assign_such_that_targets(
@@ -5935,26 +5653,9 @@ fn realize_assign_such_that_targets(
         }
     }
     if mutates_heap {
-        out.push(BoogieCmd::Assume(BoogieExpr::app(
-            "$IsGoodHeap",
-            vec![pb.ctx.cur_heap.clone()],
-        )));
+        out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
     }
-    if !havocs.is_empty() {
-        out.push(BoogieCmd::Havoc(
-            havocs.iter().map(|(n, _)| n.clone()).collect(),
-        ));
-        for (n, ty) in havocs {
-            assume_var_and_alloc_constraints(
-                pb.ctx,
-                uses_heap,
-                &BoogieExpr::var(n),
-                &ty,
-                &pb.ctx.cur_heap,
-                out,
-            );
-        }
-    }
+    pb.havoc_locals(havocs, out);
 }
 
 fn lower_assign_such_that_stmt(
@@ -6537,15 +6238,7 @@ fn check_recursive_call_decreases(
             &pb.env,
         )
     } else {
-        let mut es = Vec::new();
-        let mut ts = Vec::new();
-        for d in &pb.method.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                es.push(lower_expr(pb.ctx, e, &pb.env, fuel.clone()));
-                ts.push(e.ty.clone());
-            }
-        }
-        (es, ts)
+        lower_decreases_exprs(pb.ctx, &pb.method.decreases, &pb.env, fuel.as_ref())
     };
     pb.ctx.cur_this = callee_this;
     pb.ctx.cur_this_sort = callee_this_sort;
@@ -6559,15 +6252,7 @@ fn check_recursive_call_decreases(
             c_env,
         )
     } else {
-        let mut es = Vec::new();
-        let mut ts = Vec::new();
-        for d in &callee.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                es.push(lower_expr(pb.ctx, e, c_env, fuel.clone()));
-                ts.push(e.ty.clone());
-            }
-        }
-        (es, ts)
+        lower_decreases_exprs(pb.ctx, &callee.decreases, c_env, fuel.as_ref())
     };
     if callee_is_prefix
         && let Some((_, caller_kv, _)) = &pb.k_param_ref
@@ -6743,6 +6428,33 @@ fn bind_method_call_arg(
     }
 }
 
+fn assert_call_requires(
+    ctx: &mut LowerCtx<'_>,
+    callee: &MethodHir,
+    c_env: &HashMap<LocalId, BoogieExpr>,
+    call_k_callee_expr: Option<&(TypedExpr, BoogieExpr)>,
+    sp: Span,
+    out: &mut Vec<BoogieCmd>,
+) {
+    for req in &callee.requires {
+        let eff_req = if callee.kind == bayleaf_syntax::MethodKind::LeastLemma
+            && let Some((sk_expr, _)) = call_k_callee_expr
+        {
+            crate::lower::coinduction::rewrite_least_focal(ctx, &req.expr, sk_expr)
+        } else {
+            req.expr.clone()
+        };
+        let cond = lower_assert_expr(ctx, &eff_req, c_env, Some(default_fuel()));
+        let meta = ctx.alloc_assert(
+            sp,
+            Some(req.span),
+            "a precondition for this call could not be proved",
+            "precondition violation",
+        );
+        out.push(BoogieCmd::Assert(meta, cond));
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn bind_method_call_inputs(
     pb: &mut ProcBuilder<'_, '_>,
@@ -6810,23 +6522,14 @@ fn bind_method_call_inputs(
         pb.ctx.active_type_param_tags = saved_callee_tags;
         pb.ctx.active_type_param_tys = saved_callee_tys;
         pb.ctx.focal_body_preds = saved_callee_focal;
-        for req in &callee.requires {
-            let eff_req = if callee.kind == bayleaf_syntax::MethodKind::LeastLemma
-                && let Some((sk_expr, _)) = call_k_callee_expr
-            {
-                crate::lower::coinduction::rewrite_least_focal(pb.ctx, &req.expr, sk_expr)
-            } else {
-                req.expr.clone()
-            };
-            let cond = lower_assert_expr(pb.ctx, &eff_req, &c_env, Some(default_fuel()));
-            let meta = pb.ctx.alloc_assert(
-                site.span,
-                Some(req.span),
-                "a precondition for this call could not be proved",
-                "precondition violation",
-            );
-            by_cmds.push(BoogieCmd::Assert(meta, cond));
-        }
+        assert_call_requires(
+            pb.ctx,
+            callee,
+            &c_env,
+            call_k_callee_expr,
+            site.span,
+            &mut by_cmds,
+        );
         by_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
         out.push(BoogieCmd::If {
             cond: None,
@@ -6834,23 +6537,7 @@ fn bind_method_call_inputs(
             else_cmds: Vec::new(),
         });
     } else {
-        for req in &callee.requires {
-            let eff_req = if callee.kind == bayleaf_syntax::MethodKind::LeastLemma
-                && let Some((sk_expr, _)) = call_k_callee_expr
-            {
-                crate::lower::coinduction::rewrite_least_focal(pb.ctx, &req.expr, sk_expr)
-            } else {
-                req.expr.clone()
-            };
-            let cond = lower_assert_expr(pb.ctx, &eff_req, &c_env, Some(default_fuel()));
-            let meta = pb.ctx.alloc_assert(
-                site.span,
-                Some(req.span),
-                "a precondition for this call could not be proved",
-                "precondition violation",
-            );
-            out.push(BoogieCmd::Assert(meta, cond));
-        }
+        assert_call_requires(pb.ctx, callee, &c_env, call_k_callee_expr, site.span, out);
     }
     let saved = SavedCallState {
         this: prev_this,
@@ -6967,20 +6654,15 @@ fn prepare_and_havoc_call_heap(
         return None;
     }
     let fuel = Some(default_fuel());
-    let pre_h = pb.ctx.fresh_var("call_h");
-    pb.locals.push((pre_h.clone(), BoogieSort::Heap));
-    let pre_h_e = BoogieExpr::var(&pre_h);
-    out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
+    let heap = pb.ctx.cur_heap.clone();
+    let pre_h_e = BoogieExpr::var(pb.bind_local("call_h", BoogieSort::Heap, heap, out));
     assert_callee_modifies(pb, callee, c_env, saved, fuel.as_ref(), sp, out);
     out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
     out.push(BoogieCmd::Assume(BoogieExpr::and(
         BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
         BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
     )));
-    out.push(BoogieCmd::Assume(BoogieExpr::app(
-        "$IsHeapAnchor",
-        vec![pb.ctx.cur_heap.clone()],
-    )));
+    out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
     let skip = if callee.modifies.is_empty() {
         BoogieExpr::BoolLit(false)
     } else {
@@ -7006,7 +6688,6 @@ fn bind_call_out_vars(
     c_env: &mut HashMap<LocalId, BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) -> Vec<(String, PreparedLhs)> {
-    let this_uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let mut out_vars = Vec::new();
     let mut heap_out_writes = Vec::new();
     for (idx, r) in callee.returns.iter().enumerate() {
@@ -7042,21 +6723,7 @@ fn bind_call_out_vars(
         );
         out_vars.push((vname, concrete_ty));
     }
-    if !out_vars.is_empty() {
-        out.push(BoogieCmd::Havoc(
-            out_vars.iter().map(|(n, _)| n.clone()).collect(),
-        ));
-        for (n, ty) in out_vars {
-            assume_var_and_alloc_constraints(
-                pb.ctx,
-                this_uses_heap,
-                &BoogieExpr::var(n),
-                &ty,
-                &pb.ctx.cur_heap,
-                out,
-            );
-        }
-    }
+    pb.havoc_locals(out_vars, out);
     heap_out_writes
 }
 
@@ -7283,16 +6950,14 @@ fn lower_opaque_stmt(
         }
     }
     if uses_heap && stmts_mutate_heap(body) {
-        let pre_h = pb.ctx.fresh_var("opaque_h");
-        pb.locals.push((pre_h.clone(), BoogieSort::Heap));
-        let pre_h_e = BoogieExpr::var(&pre_h);
-        out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
+        let heap = pb.ctx.cur_heap.clone();
+        let pre_h_e = BoogieExpr::var(pb.bind_local("opaque_h", BoogieSort::Heap, heap, out));
         out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
         out.push(BoogieCmd::Assume(BoogieExpr::and(
             BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
             BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
         )));
-        let skip = method_default_frame_skip(pb, &pre_h_e, Some(&fuel));
+        let skip = obj_fresh_or_modifiable(pb, &BoogieExpr::var("$o"), &pre_h_e, Some(&fuel));
         let cur_h = pb.ctx.cur_heap.clone();
         emit_heap_frame_preservation(&pre_h_e, &cur_h, skip, out);
     }
@@ -7466,10 +7131,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                             )]));
                         }
                     }
-                    out.push(BoogieCmd::Assume(BoogieExpr::app(
-                        "$IsGoodHeap",
-                        vec![pb.ctx.cur_heap.clone()],
-                    )));
+                    out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
                 }
                 let mut ye_env = pb.env.clone();
                 if let Some(tp) = pb.method.this_param.as_ref()
@@ -8254,6 +7916,96 @@ fn unwrap_single_assign_stmt(mut stmts: &[TypedStmt]) -> Option<&TypedStmt> {
     }
 }
 
+/// One symbolic instance of the heap write performed by an aggregate `forall` assignment.
+struct ForallWrite {
+    qvars: Vec<(String, BoogieSort)>,
+    guard: BoogieExpr,
+    obj: BoogieExpr,
+    field: BoogieExpr,
+    value: BoogieExpr,
+}
+
+/// Instantiates the write over bound variables named `{prefix}_{id}`; `None` for a local target.
+#[allow(clippy::too_many_arguments)]
+fn instantiate_forall_write(
+    pb: &mut ProcBuilder<'_, '_>,
+    prefix: &str,
+    binders: &[VarDeclHir],
+    range: Option<&TypedExpr>,
+    lhs: &TypedAssignLhs,
+    rhs_expr: &TypedExpr,
+    pre_heap: &BoogieExpr,
+    fuel: Option<&BoogieExpr>,
+) -> Option<ForallWrite> {
+    let mut qvars = Vec::with_capacity(binders.len());
+    let mut q_env = pb.env.clone();
+    let mut guards = Vec::new();
+    for b in binders {
+        let qname = format!("{prefix}_{}", b.id.0);
+        let qsort = pb.ctx.sort_of_ty(&b.ty);
+        let qe = BoogieExpr::var(&qname);
+        if let Some(tc) = pb.ctx.type_constraint(&qe, &b.ty) {
+            guards.push(tc);
+        }
+        if let Some(ac) = pb.ctx.binder_alloc_constraint(&qe, &b.ty, pre_heap) {
+            guards.push(ac);
+        }
+        qvars.push((qname, qsort));
+        q_env.insert(b.id, qe);
+    }
+    if let Some(r) = range {
+        guards.push(lower_expr(pb.ctx, r, &q_env, fuel.cloned()));
+    }
+    let guard = guards
+        .into_iter()
+        .reduce(BoogieExpr::and)
+        .unwrap_or(BoogieExpr::BoolLit(true));
+
+    let (obj, field, value) = match lhs {
+        TypedAssignLhs::Index {
+            receiver,
+            indices,
+            ty: lhs_ty,
+            ..
+        } => {
+            let obj = lower_expr(pb.ctx, receiver, &q_env, fuel.cloned());
+            let idx_exprs: Vec<BoogieExpr> = indices
+                .iter()
+                .map(|i| lower_expr(pb.ctx, i, &q_env, fuel.cloned()))
+                .collect();
+            let fld = array_index_field(&idx_exprs);
+            let elem_ty = match receiver.ty.unwrap_subset_base() {
+                Ty::Array { elem, .. } => (**elem).clone(),
+                _ => lhs_ty.clone(),
+            };
+            let lv = lower_expr(pb.ctx, rhs_expr, &q_env, fuel.cloned());
+            let coerced = pb.ctx.coerce_to_expected_sort(lv, &rhs_expr.ty, &elem_ty);
+            (obj, fld, pb.ctx.box_expr(coerced, &elem_ty))
+        }
+        TypedAssignLhs::Field {
+            receiver,
+            owner,
+            field,
+            ty,
+            ..
+        } => {
+            let obj = lower_expr(pb.ctx, receiver, &q_env, fuel.cloned());
+            let fname = pb.ctx.field_boogie_name(*owner, &receiver.ty, field);
+            let lv = lower_expr(pb.ctx, rhs_expr, &q_env, fuel.cloned());
+            let coerced = pb.ctx.coerce_to_expected_sort(lv, &rhs_expr.ty, ty);
+            (obj, BoogieExpr::var(fname), pb.ctx.box_expr(coerced, ty))
+        }
+        TypedAssignLhs::Local(..) => return None,
+    };
+    Some(ForallWrite {
+        qvars,
+        guard,
+        obj,
+        field,
+        value,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_aggregate_assign_forall(
     pb: &mut ProcBuilder<'_, '_>,
@@ -8316,140 +8068,31 @@ fn lower_aggregate_assign_forall(
         return;
     }
 
-    let pre_h = pb.ctx.fresh_var("fa_h");
-    pb.locals.push((pre_h.clone(), BoogieSort::Heap));
-    let pre_h_e = BoogieExpr::var(&pre_h);
-    out.push(BoogieCmd::Assign(vec![(pre_h, pb.ctx.cur_heap.clone())]));
+    let heap = pb.ctx.cur_heap.clone();
+    let pre_h_e = BoogieExpr::var(pb.bind_local("fa_h", BoogieSort::Heap, heap, out));
 
     let saved_heap = std::mem::replace(&mut pb.ctx.cur_heap, pre_h_e.clone());
-    let mut qvars = Vec::with_capacity(binders.len());
-    let mut q_env = pb.env.clone();
-    let mut guards = Vec::new();
-    for b in binders {
-        let qname = format!("fa_{}", b.id.0);
-        let qsort = pb.ctx.sort_of_ty(&b.ty);
-        let qe = BoogieExpr::var(&qname);
-        if let Some(tc) = pb.ctx.type_constraint(&qe, &b.ty) {
-            guards.push(tc);
-        }
-        if let Some(ac) = pb.ctx.binder_alloc_constraint(&qe, &b.ty, &pre_h_e) {
-            guards.push(ac);
-        }
-        qvars.push((qname, qsort));
-        q_env.insert(b.id, qe);
-    }
-    if let Some(r) = range {
-        guards.push(lower_expr(pb.ctx, r, &q_env, fuel.cloned()));
-    }
-    let guard = guards
-        .into_iter()
-        .reduce(BoogieExpr::and)
-        .unwrap_or(BoogieExpr::BoolLit(true));
-
-    let (write_obj, write_fld, rhs_boxed) = match &lhs[0] {
-        TypedAssignLhs::Index {
-            receiver,
-            indices,
-            ty: lhs_ty,
-            ..
-        } => {
-            let obj = lower_expr(pb.ctx, receiver, &q_env, fuel.cloned());
-            let idx_exprs: Vec<BoogieExpr> = indices
-                .iter()
-                .map(|i| lower_expr(pb.ctx, i, &q_env, fuel.cloned()))
-                .collect();
-            let fld = crate::lower::expr::array_index_field(&idx_exprs);
-            let elem_ty = match receiver.ty.unwrap_subset_base() {
-                Ty::Array { elem, .. } => (**elem).clone(),
-                _ => lhs_ty.clone(),
-            };
-            let lv = lower_expr(pb.ctx, rhs_expr, &q_env, fuel.cloned());
-            let coerced = pb.ctx.coerce_to_expected_sort(lv, &rhs_expr.ty, &elem_ty);
-            (obj, fld, pb.ctx.box_expr(coerced, &elem_ty))
-        }
-        TypedAssignLhs::Field {
-            receiver,
-            owner,
-            field,
-            ty,
-            ..
-        } => {
-            let obj = lower_expr(pb.ctx, receiver, &q_env, fuel.cloned());
-            let fname = pb.ctx.field_boogie_name(*owner, &receiver.ty, field);
-            let lv = lower_expr(pb.ctx, rhs_expr, &q_env, fuel.cloned());
-            let coerced = pb.ctx.coerce_to_expected_sort(lv, &rhs_expr.ty, ty);
-            (obj, BoogieExpr::var(fname), pb.ctx.box_expr(coerced, ty))
-        }
-        TypedAssignLhs::Local(..) => {
-            pb.ctx.cur_heap = saved_heap;
-            let _ = sp;
-            return;
-        }
+    let mut instantiate = |prefix| {
+        instantiate_forall_write(
+            pb, prefix, binders, range, &lhs[0], rhs_expr, &pre_h_e, fuel,
+        )
     };
-    let mut qvars2 = Vec::with_capacity(binders.len());
-    let mut q_env2 = pb.env.clone();
-    let mut guards2 = Vec::new();
-    for b in binders {
-        let qname = format!("fa2_{}", b.id.0);
-        let qsort = pb.ctx.sort_of_ty(&b.ty);
-        let qe = BoogieExpr::var(&qname);
-        if let Some(tc) = pb.ctx.type_constraint(&qe, &b.ty) {
-            guards2.push(tc);
-        }
-        if let Some(ac) = pb.ctx.binder_alloc_constraint(&qe, &b.ty, &pre_h_e) {
-            guards2.push(ac);
-        }
-        qvars2.push((qname, qsort));
-        q_env2.insert(b.id, qe);
-    }
-    if let Some(r) = range {
-        guards2.push(lower_expr(pb.ctx, r, &q_env2, fuel.cloned()));
-    }
-    let guard_two = guards2
-        .into_iter()
-        .reduce(BoogieExpr::and)
-        .unwrap_or(BoogieExpr::BoolLit(true));
-    let (write_obj2, write_fld2, rhs_boxed2) = match &lhs[0] {
-        TypedAssignLhs::Index {
-            receiver,
-            indices,
-            ty: lhs_ty,
-            ..
-        } => {
-            let obj = lower_expr(pb.ctx, receiver, &q_env2, fuel.cloned());
-            let idx_exprs: Vec<BoogieExpr> = indices
-                .iter()
-                .map(|i| lower_expr(pb.ctx, i, &q_env2, fuel.cloned()))
-                .collect();
-            let fld = crate::lower::expr::array_index_field(&idx_exprs);
-            let elem_ty = match receiver.ty.unwrap_subset_base() {
-                Ty::Array { elem, .. } => (**elem).clone(),
-                _ => lhs_ty.clone(),
-            };
-            let lv = lower_expr(pb.ctx, rhs_expr, &q_env2, fuel.cloned());
-            let coerced = pb.ctx.coerce_to_expected_sort(lv, &rhs_expr.ty, &elem_ty);
-            (obj, fld, pb.ctx.box_expr(coerced, &elem_ty))
-        }
-        TypedAssignLhs::Field {
-            receiver,
-            owner,
-            field,
-            ty,
-            ..
-        } => {
-            let obj = lower_expr(pb.ctx, receiver, &q_env2, fuel.cloned());
-            let fname = pb.ctx.field_boogie_name(*owner, &receiver.ty, field);
-            let lv = lower_expr(pb.ctx, rhs_expr, &q_env2, fuel.cloned());
-            let coerced = pb.ctx.coerce_to_expected_sort(lv, &rhs_expr.ty, ty);
-            (obj, BoogieExpr::var(fname), pb.ctx.box_expr(coerced, ty))
-        }
-        TypedAssignLhs::Local(..) => {
-            pb.ctx.cur_heap = saved_heap;
-            return;
-        }
+    // A local target must stop after one instantiation: lowering consumes fresh-name counters.
+    let Some((first, second)) =
+        instantiate("fa").and_then(|first| Some((first, instantiate("fa2")?)))
+    else {
+        pb.ctx.cur_heap = saved_heap;
+        return;
     };
+    let ForallWrite {
+        qvars,
+        guard,
+        obj: write_obj,
+        field: write_fld,
+        value: rhs_boxed,
+    } = first;
     let mut all_qvars = qvars.clone();
-    all_qvars.extend(qvars2);
+    all_qvars.extend(second.qvars);
     let uniq_meta = pb.ctx.alloc_assert(
         sp,
         None,
@@ -8464,13 +8107,13 @@ fn lower_aggregate_assign_forall(
             None,
             BoogieExpr::implies(
                 BoogieExpr::and(
-                    BoogieExpr::and(guard.clone(), guard_two),
+                    BoogieExpr::and(guard.clone(), second.guard),
                     BoogieExpr::and(
-                        BoogieExpr::eq(write_obj.clone(), write_obj2),
-                        BoogieExpr::eq(write_fld.clone(), write_fld2),
+                        BoogieExpr::eq(write_obj.clone(), second.obj),
+                        BoogieExpr::eq(write_fld.clone(), second.field),
                     ),
                 ),
-                BoogieExpr::eq(rhs_boxed.clone(), rhs_boxed2),
+                BoogieExpr::eq(rhs_boxed.clone(), second.value),
             ),
         ),
     ));
@@ -8786,12 +8429,9 @@ fn havoc_while_heap(
         BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
         BoogieExpr::app("$HeapSucc", vec![lh0_e.clone(), pb.ctx.cur_heap.clone()]),
     )));
-    out.push(BoogieCmd::Assume(BoogieExpr::app(
-        "$IsHeapAnchor",
-        vec![pb.ctx.cur_heap.clone()],
-    )));
+    out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
     let skip = if spec.modifies.is_empty() {
-        method_default_frame_skip(pb, &lh0_e, fuel.as_ref())
+        obj_fresh_or_modifiable(pb, &BoogieExpr::var("$o"), &lh0_e, fuel.as_ref())
     } else {
         obj_in_frame_expr(
             pb.ctx,
@@ -8822,12 +8462,8 @@ fn collect_mono_havoc_inits(
     let mut mono_slot_by_id: HashMap<LocalId, (String, bool)> = HashMap::new();
     for (lid, is_inc) in mono_info.monotonic {
         if let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned() {
-            let init_slot = pb.ctx.fresh_var("mono_init");
-            pb.locals.push((init_slot.clone(), BoogieSort::Int));
-            out.push(BoogieCmd::Assign(vec![(
-                init_slot.clone(),
-                BoogieExpr::var(&vname),
-            )]));
+            let value = BoogieExpr::var(&vname);
+            let init_slot = pb.bind_local("mono_init", BoogieSort::Int, value, out);
             mono_slot_by_id.insert(lid, (init_slot.clone(), is_inc));
             mono_inits.push((BoogieExpr::var(vname), BoogieExpr::var(init_slot), is_inc));
         }
@@ -8838,12 +8474,8 @@ fn collect_mono_havoc_inits(
             && kind_filter.is_none_or(|want_inc| want_inc == src_is_inc)
             && let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned()
         {
-            let init_slot = pb.ctx.fresh_var("mono_init");
-            pb.locals.push((init_slot.clone(), BoogieSort::Int));
-            out.push(BoogieCmd::Assign(vec![(
-                init_slot.clone(),
-                BoogieExpr::var(&vname),
-            )]));
+            let value = BoogieExpr::var(&vname);
+            let init_slot = pb.bind_local("mono_init", BoogieSort::Int, value, out);
             mono_copy_inits.push((
                 BoogieExpr::var(vname),
                 BoogieExpr::var(init_slot),
@@ -8881,13 +8513,8 @@ fn emit_mono_havoc_assumes(
             let init_slot = if let Some((slot, _)) = snap.mono_slot_by_id.get(&lid) {
                 slot.clone()
             } else {
-                let slot = pb.ctx.fresh_var("mono_init");
-                pb.locals.push((slot.clone(), BoogieSort::Int));
-                out.push(BoogieCmd::Assign(vec![(
-                    slot.clone(),
-                    BoogieExpr::var(&vname),
-                )]));
-                slot
+                let value = BoogieExpr::var(&vname);
+                pb.bind_local("mono_init", BoogieSort::Int, value, out)
             };
             out.push(BoogieCmd::Assume(BoogieExpr::implies(
                 BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), BoogieExpr::var(init_slot)),
@@ -8917,12 +8544,8 @@ fn havoc_while_state(
             }
         }
         if let Some((dvar, _)) = pb.tracked_defass.get(lid).cloned() {
-            let pre = pb.ctx.fresh_var("defass_pre");
-            pb.locals.push((pre.clone(), BoogieSort::Bool));
-            out.push(BoogieCmd::Assign(vec![(
-                pre.clone(),
-                BoogieExpr::var(&dvar),
-            )]));
+            let value = BoogieExpr::var(&dvar);
+            let pre = pb.bind_local("defass_pre", BoogieSort::Bool, value, out);
             havoc_vars.push(dvar.clone());
             defass_preserves.push((pre, dvar));
         }
@@ -8934,12 +8557,8 @@ fn havoc_while_state(
         collect_modified_this_fields(pb, stmts, &mut mod_fields);
         for fname in mod_fields {
             if let Some(dvar) = pb.ctor_defass_fields.get(&fname).cloned() {
-                let pre = pb.ctx.fresh_var("defass_pre");
-                pb.locals.push((pre.clone(), BoogieSort::Bool));
-                out.push(BoogieCmd::Assign(vec![(
-                    pre.clone(),
-                    BoogieExpr::var(&dvar),
-                )]));
+                let value = BoogieExpr::var(&dvar);
+                let pre = pb.bind_local("defass_pre", BoogieSort::Bool, value, out);
                 havoc_vars.push(dvar.clone());
                 defass_preserves.push((pre, dvar));
             }
@@ -8948,12 +8567,8 @@ fn havoc_while_state(
     let loop_mutates_heap =
         caller_uses_heap && (!spec.modifies.is_empty() || spec.body.is_some_and(stmts_mutate_heap));
     let loop_h0_opt = if loop_mutates_heap {
-        let lh0 = pb.ctx.fresh_var("loop_h0");
-        pb.locals.push((lh0.clone(), BoogieSort::Heap));
-        out.push(BoogieCmd::Assign(vec![(
-            lh0.clone(),
-            pb.ctx.cur_heap.clone(),
-        )]));
+        let heap = pb.ctx.cur_heap.clone();
+        let lh0 = pb.bind_local("loop_h0", BoogieSort::Heap, heap, out);
         havoc_vars.push("$Heap".to_owned());
         Some(lh0)
     } else {
@@ -9509,29 +9124,18 @@ fn collect_strict_pos_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
             collect_strict_pos_locals(left, out);
             collect_strict_pos_locals(right, out);
         }
-        TypedExprKind::Binary { op, left, right } => match op {
-            bayleaf_syntax::BinOp::Lt if is_zero(left) => {
-                if let TypedExprKind::Local(id, _) = &right.kind {
-                    out.insert(*id);
-                }
+        TypedExprKind::Binary { op, left, right } => {
+            let positive = match op {
+                bayleaf_syntax::BinOp::Lt if is_zero(left) => right,
+                bayleaf_syntax::BinOp::Gt if is_zero(right) => left,
+                bayleaf_syntax::BinOp::Le if is_one(left) => right,
+                bayleaf_syntax::BinOp::Ge if is_one(right) => left,
+                _ => return,
+            };
+            if let TypedExprKind::Local(id, _) = &positive.kind {
+                out.insert(*id);
             }
-            bayleaf_syntax::BinOp::Gt if is_zero(right) => {
-                if let TypedExprKind::Local(id, _) = &left.kind {
-                    out.insert(*id);
-                }
-            }
-            bayleaf_syntax::BinOp::Le if is_one(left) => {
-                if let TypedExprKind::Local(id, _) = &right.kind {
-                    out.insert(*id);
-                }
-            }
-            bayleaf_syntax::BinOp::Ge if is_one(right) => {
-                if let TypedExprKind::Local(id, _) = &left.kind {
-                    out.insert(*id);
-                }
-            }
-            _ => {}
-        },
+        }
         _ => {}
     }
 }
@@ -9547,9 +9151,20 @@ fn scan_mono_stmts(
     }
 }
 
-fn mark_non_countdown(countdown_ok: &mut HashMap<LocalId, Option<bool>>, id: LocalId) {
-    if let Some(entry) = countdown_ok.get_mut(&id) {
-        *entry = Some(false);
+fn mark_non_mono(
+    lhs: &[TypedAssignLhs],
+    state: &mut HashMap<LocalId, Option<MonoKind>>,
+    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
+) {
+    for l in lhs {
+        if let TypedAssignLhs::Local(id, _, _, _) = l
+            && let Some(entry) = state.get_mut(id)
+        {
+            *entry = Some(MonoKind::NonMono);
+            if let Some(cd) = countdown_ok.get_mut(id) {
+                *cd = Some(false);
+            }
+        }
     }
 }
 
@@ -9581,14 +9196,7 @@ fn scan_mono_assign(
             }
         }
     } else {
-        for l in lhs {
-            if let TypedAssignLhs::Local(id, _, _, _) = l
-                && let Some(entry) = state.get_mut(id)
-            {
-                *entry = Some(MonoKind::NonMono);
-                mark_non_countdown(countdown_ok, *id);
-            }
-        }
+        mark_non_mono(lhs, state, countdown_ok);
     }
 }
 
@@ -9606,24 +9214,10 @@ fn scan_mono_stmt(
             scan_mono_assign(lhs, rhs, state, countdown_ok, pos_guards);
         }
         TypedStmtKind::AssignSuchThat { lhs, .. } => {
-            for l in lhs {
-                if let TypedAssignLhs::Local(id, _, _, _) = l
-                    && let Some(entry) = state.get_mut(id)
-                {
-                    *entry = Some(MonoKind::NonMono);
-                    mark_non_countdown(countdown_ok, *id);
-                }
-            }
+            mark_non_mono(lhs, state, countdown_ok);
         }
         TypedStmtKind::MethodCall { outs, .. } => {
-            for o in outs {
-                if let TypedAssignLhs::Local(id, _, _, _) = o
-                    && let Some(entry) = state.get_mut(id)
-                {
-                    *entry = Some(MonoKind::NonMono);
-                    mark_non_countdown(countdown_ok, *id);
-                }
-            }
+            mark_non_mono(outs, state, countdown_ok);
         }
         TypedStmtKind::If {
             cond,

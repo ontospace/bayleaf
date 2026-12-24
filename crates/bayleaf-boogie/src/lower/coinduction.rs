@@ -4,9 +4,9 @@ use bayleaf_resolve::{DatatypeHir, DefId, FunctionHir, LocalId, Ty, TypedExpr, T
 use bayleaf_syntax::{BinOp, FunctionKind, UnOp};
 
 use crate::ir::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
-use crate::lower::LowerCtx;
 use crate::lower::decls::is_twostate_fn;
 use crate::lower::expr::lower_expr;
+use crate::lower::{LowerCtx, conjunction};
 
 /// Returns true if an unguarded call from `caller_id` to `target_id` lies on an
 /// unguarded cycle within `caller_id`'s SCC without decreasing termination guarantees.
@@ -190,24 +190,26 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
     uses.push(eq_prefix.clone());
     uses.push(eq_full.clone());
 
+    let ab_vars = vec![
+        ("a".to_owned(), BoogieSort::Datatype),
+        ("b".to_owned(), BoogieSort::Datatype),
+    ];
+    let mut ly_k_ab_vars = vec![
+        ("$ly".to_owned(), BoogieSort::LayerType),
+        ("$k".to_owned(), BoogieSort::Int),
+    ];
+    ly_k_ab_vars.extend(ab_vars.iter().cloned());
+
     ctx.decls.push(BoogieDecl::Function {
         name: eq_prefix.clone(),
-        params: vec![
-            ("$ly".to_owned(), BoogieSort::LayerType),
-            ("$k".to_owned(), BoogieSort::Int),
-            ("a".to_owned(), BoogieSort::Datatype),
-            ("b".to_owned(), BoogieSort::Datatype),
-        ],
+        params: ly_k_ab_vars.clone(),
         ret: BoogieSort::Bool,
         body: None,
         uses: uses.clone(),
     });
     ctx.decls.push(BoogieDecl::Function {
         name: eq_full.clone(),
-        params: vec![
-            ("a".to_owned(), BoogieSort::Datatype),
-            ("b".to_owned(), BoogieSort::Datatype),
-        ],
+        params: ab_vars.clone(),
         ret: BoogieSort::Bool,
         body: None,
         uses: uses.clone(),
@@ -227,12 +229,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
     );
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![
-                ("$ly".to_owned(), BoogieSort::LayerType),
-                ("$k".to_owned(), BoogieSort::Int),
-                ("a".to_owned(), BoogieSort::Datatype),
-                ("b".to_owned(), BoogieSort::Datatype),
-            ],
+            ly_k_ab_vars.clone(),
             vec![vec![step_app.clone()]],
             None,
             BoogieExpr::eq(step_app.clone(), base_app.clone()),
@@ -243,12 +240,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
     // Base axiom: k <= 0 ==> C#EqualPrefix(ly, k, a, b)
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![
-                ("$ly".to_owned(), BoogieSort::LayerType),
-                ("$k".to_owned(), BoogieSort::Int),
-                ("a".to_owned(), BoogieSort::Datatype),
-                ("b".to_owned(), BoogieSort::Datatype),
-            ],
+            ly_k_ab_vars.clone(),
             vec![vec![base_app.clone()]],
             None,
             BoogieExpr::implies(
@@ -304,11 +296,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
             };
             conj.push(field_eq);
         }
-        ctor_disj.push(
-            conj.into_iter()
-                .reduce(BoogieExpr::and)
-                .unwrap_or(BoogieExpr::BoolLit(true)),
-        );
+        ctor_disj.push(conjunction(conj));
     }
     let rhs = ctor_disj
         .into_iter()
@@ -316,12 +304,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
         .unwrap_or(BoogieExpr::BoolLit(false));
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![
-                ("$ly".to_owned(), BoogieSort::LayerType),
-                ("$k".to_owned(), BoogieSort::Int),
-                ("a".to_owned(), BoogieSort::Datatype),
-                ("b".to_owned(), BoogieSort::Datatype),
-            ],
+            ly_k_ab_vars.clone(),
             vec![vec![step_app.clone()]],
             None,
             BoogieExpr::implies(
@@ -374,10 +357,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
     let ext_eq = BoogieExpr::app(&eq_full, vec![a.clone(), b.clone()]);
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![
-                ("a".to_owned(), BoogieSort::Datatype),
-                ("b".to_owned(), BoogieSort::Datatype),
-            ],
+            ab_vars.clone(),
             vec![vec![ext_eq.clone()]],
             None,
             BoogieExpr::implies(ext_eq.clone(), BoogieExpr::eq(a.clone(), b.clone())),
@@ -398,10 +378,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
     );
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![
-                ("a".to_owned(), BoogieSort::Datatype),
-                ("b".to_owned(), BoogieSort::Datatype),
-            ],
+            ab_vars,
             vec![vec![ext_eq.clone()]],
             None,
             BoogieExpr::implies(all_k, ext_eq.clone()),
@@ -411,12 +388,7 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
 
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![
-                ("$ly".to_owned(), BoogieSort::LayerType),
-                ("$k".to_owned(), BoogieSort::Int),
-                ("a".to_owned(), BoogieSort::Datatype),
-                ("b".to_owned(), BoogieSort::Datatype),
-            ],
+            ly_k_ab_vars,
             vec![vec![base_app.clone()]],
             None,
             BoogieExpr::implies(
@@ -469,36 +441,27 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
         uses: uses.clone(),
     });
 
+    // Arguments shared by every call to `P` and `P#`, after any fuel / depth arguments.
+    let mut call_args = Vec::new();
+    if is_twostate {
+        call_args.push(BoogieExpr::var("$Heap_old"));
+    }
+    if uses_heap {
+        call_args.push(BoogieExpr::var("$Heap"));
+    }
+    call_args.extend(type_tag_vars.iter().map(|(_, tv)| tv.clone()));
+    call_args.extend(val_args.iter().cloned());
+
     let p_call_with_ly = |ly: Option<BoogieExpr>| -> BoogieExpr {
-        let mut full = Vec::new();
-        if let Some(l) = ly {
-            full.push(l);
-        }
-        if is_twostate {
-            full.push(BoogieExpr::var("$Heap_old"));
-        }
-        if uses_heap {
-            full.push(BoogieExpr::var("$Heap"));
-        }
-        for (_, tv) in type_tag_vars {
-            full.push(tv.clone());
-        }
-        full.extend(val_args.iter().cloned());
+        let full = ly.into_iter().chain(call_args.iter().cloned()).collect();
         BoogieExpr::app(&f.boogie_name, full)
     };
 
     let p_prefix_call = |ly: BoogieExpr, k_expr: BoogieExpr| -> BoogieExpr {
-        let mut full = vec![ly, k_expr];
-        if is_twostate {
-            full.push(BoogieExpr::var("$Heap_old"));
-        }
-        if uses_heap {
-            full.push(BoogieExpr::var("$Heap"));
-        }
-        for (_, tv) in type_tag_vars {
-            full.push(tv.clone());
-        }
-        full.extend(val_args.iter().cloned());
+        let full = [ly, k_expr]
+            .into_iter()
+            .chain(call_args.iter().cloned())
+            .collect();
         BoogieExpr::app(&prefix_name, full)
     };
 
@@ -628,24 +591,8 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     }
 
     // 4. Monotonicity & Limit axioms linking P and P#
-    let mut mono_args_1 = vec![BoogieExpr::var("$LZ"), BoogieExpr::var("$k1")];
-    let mut mono_args_2 = vec![BoogieExpr::var("$LZ"), BoogieExpr::var("$k2")];
-    if is_twostate {
-        mono_args_1.push(BoogieExpr::var("$Heap_old"));
-        mono_args_2.push(BoogieExpr::var("$Heap_old"));
-    }
-    if uses_heap {
-        mono_args_1.push(BoogieExpr::var("$Heap"));
-        mono_args_2.push(BoogieExpr::var("$Heap"));
-    }
-    for (_, tv) in type_tag_vars {
-        mono_args_1.push(tv.clone());
-        mono_args_2.push(tv.clone());
-    }
-    mono_args_1.extend(val_args.iter().cloned());
-    mono_args_2.extend(val_args.iter().cloned());
-    let mono_p1 = BoogieExpr::app(&prefix_name, mono_args_1);
-    let mono_p2 = BoogieExpr::app(&prefix_name, mono_args_2);
+    let mono_p1 = p_prefix_call(BoogieExpr::var("$LZ"), BoogieExpr::var("$k1"));
+    let mono_p2 = p_prefix_call(BoogieExpr::var("$LZ"), BoogieExpr::var("$k2"));
     let mut mono_qvars = vec![
         ("$k1".to_owned(), BoogieSort::Int),
         ("$k2".to_owned(), BoogieSort::Int),
@@ -665,19 +612,18 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     let p_lz = p_call_with_ly(f.is_recursive.then(|| BoogieExpr::var("$LZ")));
     let step_lz = BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]);
     let p_pref_ls_lz = p_prefix_call(step_lz, k_var.clone());
+    let head_qvars: Vec<(String, BoogieSort)> = f
+        .is_recursive
+        .then(|| ("$ly".to_owned(), BoogieSort::LayerType))
+        .into_iter()
+        .chain(req_params.iter().cloned())
+        .collect();
 
     if is_greatest {
         let p_intro_head = p_call_with_ly(
             f.is_recursive
                 .then(|| BoogieExpr::app("$LS", vec![BoogieExpr::var("$ly")])),
         );
-        let mut intro_qvars = if f.is_recursive {
-            let mut vs = vec![("$ly".to_owned(), BoogieSort::LayerType)];
-            vs.extend(req_params.iter().cloned());
-            vs
-        } else {
-            req_params.to_vec()
-        };
         let all_k = BoogieExpr::forall(
             vec![("$k".to_owned(), BoogieSort::Int)],
             vec![vec![p_pref_ls_lz.clone()]],
@@ -687,11 +633,11 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
                 p_pref_ls_lz,
             ),
         );
-        let intro_expr = if intro_qvars.is_empty() {
+        let intro_expr = if head_qvars.is_empty() {
             BoogieExpr::implies(all_k, p_intro_head)
         } else {
             BoogieExpr::forall(
-                std::mem::take(&mut intro_qvars),
+                head_qvars,
                 vec![vec![p_intro_head.clone()]],
                 None,
                 BoogieExpr::implies(all_k, p_intro_head),
@@ -735,13 +681,6 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             f.is_recursive
                 .then(|| BoogieExpr::app("$LS", vec![BoogieExpr::var("$ly")])),
         );
-        let elim_qvars = if f.is_recursive {
-            let mut vs = vec![("$ly".to_owned(), BoogieSort::LayerType)];
-            vs.extend(req_params.iter().cloned());
-            vs
-        } else {
-            req_params.to_vec()
-        };
         let exists_k = BoogieExpr::Quant {
             is_forall: false,
             vars: vec![("$k".to_owned(), BoogieSort::Int)],
@@ -752,11 +691,11 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
                 p_pref_ls_lz,
             )),
         };
-        let elim_expr = if elim_qvars.is_empty() {
+        let elim_expr = if head_qvars.is_empty() {
             BoogieExpr::implies(p_elim_head, exists_k)
         } else {
             BoogieExpr::forall(
-                elim_qvars,
+                head_qvars,
                 vec![vec![p_elim_head.clone()]],
                 None,
                 BoogieExpr::implies(p_elim_head, exists_k),
@@ -796,41 +735,35 @@ fn rewrite_focal_pos(
     is_greatest: bool,
     rewrite_codatatype_eq: bool,
 ) -> TypedExpr {
+    let rewrite = |e: &TypedExpr, pos: bool| {
+        rewrite_focal_pos(ctx, e, k_expr, pos, is_greatest, rewrite_codatatype_eq)
+    };
     let mut out = expr.clone();
     match &mut out.kind {
         TypedExprKind::Binary { op, left, right } => match op {
             BinOp::And | BinOp::Or => {
-                **left =
-                    rewrite_focal_pos(ctx, left, k_expr, pos, is_greatest, rewrite_codatatype_eq);
-                **right =
-                    rewrite_focal_pos(ctx, right, k_expr, pos, is_greatest, rewrite_codatatype_eq);
+                **left = rewrite(left, pos);
+                **right = rewrite(right, pos);
             }
             BinOp::Implies => {
-                **left =
-                    rewrite_focal_pos(ctx, left, k_expr, !pos, is_greatest, rewrite_codatatype_eq);
-                **right =
-                    rewrite_focal_pos(ctx, right, k_expr, pos, is_greatest, rewrite_codatatype_eq);
+                **left = rewrite(left, !pos);
+                **right = rewrite(right, pos);
             }
             BinOp::Explies => {
-                **left =
-                    rewrite_focal_pos(ctx, left, k_expr, pos, is_greatest, rewrite_codatatype_eq);
-                **right =
-                    rewrite_focal_pos(ctx, right, k_expr, !pos, is_greatest, rewrite_codatatype_eq);
+                **left = rewrite(left, pos);
+                **right = rewrite(right, !pos);
             }
-            BinOp::Eq if pos && rewrite_codatatype_eq && is_codatatype_expr(ctx, left) => {
+            BinOp::Eq | BinOp::Neq
+                if rewrite_codatatype_eq
+                    && pos == (*op == BinOp::Eq)
+                    && is_codatatype_expr(ctx, left) =>
+            {
+                let is_neq = *op == BinOp::Neq;
                 out.kind = TypedExprKind::PrefixEq {
                     k: Box::new(k_expr.clone()),
                     left: left.clone(),
                     right: right.clone(),
-                    is_neq: false,
-                };
-            }
-            BinOp::Neq if !pos && rewrite_codatatype_eq && is_codatatype_expr(ctx, left) => {
-                out.kind = TypedExprKind::PrefixEq {
-                    k: Box::new(k_expr.clone()),
-                    left: left.clone(),
-                    right: right.clone(),
-                    is_neq: true,
+                    is_neq,
                 };
             }
             _ => {}
@@ -839,33 +772,18 @@ fn rewrite_focal_pos(
             op: UnOp::Not,
             expr: inner,
         } => {
-            **inner =
-                rewrite_focal_pos(ctx, inner, k_expr, !pos, is_greatest, rewrite_codatatype_eq);
+            **inner = rewrite(inner, !pos);
         }
         TypedExprKind::If {
             then_branch,
             else_branch,
             ..
         } => {
-            **then_branch = rewrite_focal_pos(
-                ctx,
-                then_branch,
-                k_expr,
-                pos,
-                is_greatest,
-                rewrite_codatatype_eq,
-            );
-            **else_branch = rewrite_focal_pos(
-                ctx,
-                else_branch,
-                k_expr,
-                pos,
-                is_greatest,
-                rewrite_codatatype_eq,
-            );
+            **then_branch = rewrite(then_branch, pos);
+            **else_branch = rewrite(else_branch, pos);
         }
         TypedExprKind::Let { body, .. } => {
-            **body = rewrite_focal_pos(ctx, body, k_expr, pos, is_greatest, rewrite_codatatype_eq);
+            **body = rewrite(body, pos);
         }
         TypedExprKind::Quantifier {
             kind, range, body, ..
@@ -876,16 +794,9 @@ fn rewrite_focal_pos(
                 } else {
                     pos
                 };
-                **r = rewrite_focal_pos(
-                    ctx,
-                    r,
-                    k_expr,
-                    range_pos,
-                    is_greatest,
-                    rewrite_codatatype_eq,
-                );
+                **r = rewrite(r, range_pos);
             }
-            **body = rewrite_focal_pos(ctx, body, k_expr, pos, is_greatest, rewrite_codatatype_eq);
+            **body = rewrite(body, pos);
         }
         TypedExprKind::FunctionCall { func, prefix_k, .. } if pos && prefix_k.is_none() => {
             let matches_kind = ctx.functions_by_id.get(func).is_some_and(|f| {
@@ -1063,25 +974,13 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
     let mut type_guards = Vec::new();
     let mut ih_env = base_env.clone();
 
-    if let Some(tp) = &m.this_param {
-        let qn = format!("$coind_this_{}", tp.id.0);
-        let qs = ctx.sort_of_ty(&tp.ty);
-        let qv = BoogieExpr::var(&qn);
-        if let Some(tc) = ctx.type_constraint(&qv, &tp.ty) {
-            type_guards.push(tc);
-        }
-        if let Some(ag) = ctx.assumption_only_type_guard(&qv, &tp.ty) {
-            type_guards.push(ag);
-        }
-        if uses_heap && let Some(ac) = ctx.alloc_constraint(&qv, &tp.ty, &ctx.cur_heap) {
-            type_guards.push(ac);
-        }
-        qvars.push((qn.clone(), qs));
-        bound_names.insert(qn);
-        ih_env.insert(tp.id, qv);
-    }
-    for p in &m.params {
-        let qn = format!("$coind_p_{}", p.id.0);
+    let params = m
+        .this_param
+        .iter()
+        .map(|p| ("$coind_this_", p))
+        .chain(m.params.iter().map(|p| ("$coind_p_", p)));
+    for (prefix, p) in params {
+        let qn = format!("{prefix}{}", p.id.0);
         let qs = ctx.sort_of_ty(&p.ty);
         let qv = BoogieExpr::var(&qn);
         if let Some(tc) = ctx.type_constraint(&qv, &p.ty) {
@@ -1125,15 +1024,7 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
             .collect();
         let mut ant = type_guards.clone();
         ant.extend(req_terms);
-        let lhs = ant
-            .into_iter()
-            .reduce(BoogieExpr::and)
-            .unwrap_or(BoogieExpr::BoolLit(true));
-        let rhs = ens_terms
-            .into_iter()
-            .reduce(BoogieExpr::and)
-            .unwrap_or(BoogieExpr::BoolLit(true));
-        BoogieExpr::implies(lhs, rhs)
+        BoogieExpr::implies(conjunction(ant), conjunction(ens_terms))
     } else {
         let coind_k_id = LocalId(9_650_000 + m.id.0);
         let coind_k_name = "$coind_k".to_owned();
@@ -1167,15 +1058,8 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
         let mut ant = type_guards.clone();
         ant.push(k_guard);
         ant.extend(req_terms);
-        let lhs = ant
-            .into_iter()
-            .reduce(BoogieExpr::and)
-            .unwrap_or(BoogieExpr::BoolLit(true));
-        let rhs = ens_terms
-            .into_iter()
-            .reduce(BoogieExpr::and)
-            .unwrap_or(BoogieExpr::BoolLit(true));
-        let formula = BoogieExpr::implies(lhs.clone(), rhs);
+        let lhs = conjunction(ant);
+        let formula = BoogieExpr::implies(lhs.clone(), conjunction(ens_terms));
         let mut tr = synthesize_boogie_triggers(&lhs, &primary_bound);
         if tr.is_empty() {
             tr = synthesize_boogie_triggers(&formula, &primary_bound);
@@ -1238,15 +1122,7 @@ pub fn emit_coinduction_ih<S: std::hash::BuildHasher + Clone>(
                     };
                     conseq.push(lower_expr(ctx, &eff_ens, &ih_env, Some(ls_lz.clone())));
                 }
-                let lhs = ant
-                    .into_iter()
-                    .reduce(BoogieExpr::and)
-                    .unwrap_or(BoogieExpr::BoolLit(true));
-                let rhs = conseq
-                    .into_iter()
-                    .reduce(BoogieExpr::and)
-                    .unwrap_or(BoogieExpr::BoolLit(true));
-                let sec_formula = BoogieExpr::implies(lhs, rhs);
+                let sec_formula = BoogieExpr::implies(conjunction(ant), conjunction(conseq));
                 let sec_triggers = synthesize_boogie_triggers(&sec_formula, &bound_names);
                 out.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::forall(
                     qvars,

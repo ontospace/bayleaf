@@ -5,7 +5,7 @@ pub mod ty;
 
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
-use crate::model::ast::{Attribute, Ident, Include, Program};
+use crate::model::ast::{Attribute, Ident, Include, Program, TopDecl};
 use crate::model::token::{Token, TokenKind};
 
 const MAX_PARSER_DEPTH: usize = 256;
@@ -121,18 +121,12 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn peek_kind(&self, offset: usize) -> &TokenKind {
-        if self.pending_gt {
-            if offset == 0 {
-                return &TokenKind::Gt;
-            }
-            return self
-                .tokens
-                .get(self.pos + offset - 1)
-                .or_else(|| self.tokens.last())
-                .map_or(&TokenKind::Eof, |t| &t.kind);
+        // A pending `>` (second half of `>>`) occupies offset 0.
+        if self.pending_gt && offset == 0 {
+            return &TokenKind::Gt;
         }
         self.tokens
-            .get(self.pos + offset)
+            .get(self.pos + offset - usize::from(self.pending_gt))
             .or_else(|| self.tokens.last())
             .map_or(&TokenKind::Eof, |t| &t.kind)
     }
@@ -245,9 +239,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn try_parse_colon_label(&mut self) -> Option<Ident> {
-        if (is_ident_like(self.peek_kind(0)) || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
-            && matches!(self.peek_kind(1), TokenKind::Colon)
-        {
+        if is_ident_or_int(self.peek_kind(0)) && matches!(self.peek_kind(1), TokenKind::Colon) {
             let label = self.parse_ident_or_int("label expected");
             self.advance();
             Some(label)
@@ -258,14 +250,15 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_qualified_ident(&mut self, expected_msg: &str) -> Vec<Ident> {
         let mut parts = vec![self.parse_ident(expected_msg)];
-        while self.at(&TokenKind::Dot)
-            && (is_ident_like(self.peek_kind(1))
-                || matches!(self.peek_kind(1), TokenKind::IntLit(_)))
-        {
+        self.parse_dotted_tail(&mut parts, expected_msg);
+        parts
+    }
+
+    pub(crate) fn parse_dotted_tail(&mut self, parts: &mut Vec<Ident>, expected_msg: &str) {
+        while self.at(&TokenKind::Dot) && is_ident_or_int(self.peek_kind(1)) {
             self.advance();
             parts.push(self.parse_ident_or_int(expected_msg));
         }
-        parts
     }
 
     fn parse_attribute_name(&mut self) -> String {
@@ -304,13 +297,7 @@ impl<'a> Parser<'a> {
             if self.at(&TokenKind::LBraceColon) {
                 let start = self.advance().span;
                 let name = self.parse_attribute_name();
-                let mut args = Vec::new();
-                while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                    args.push(self.parse_expr());
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
+                let args = self.parse_expr_list_until(&TokenKind::RBrace);
                 let end = self.expect(&TokenKind::RBrace, "'}' expected to close attribute");
                 attrs.push(Attribute {
                     name,
@@ -327,16 +314,7 @@ impl<'a> Parser<'a> {
                         if is_ident_like(self.peek_kind(0))
                             && matches!(self.peek_kind(1), TokenKind::ColonEq)
                         {
-                            let n_start = self.current().span;
-                            let arg_name = self.parse_ident("attribute argument name expected");
-                            self.advance(); // :=
-                            let val = self.parse_expr();
-                            let sp = n_start.merge(crate::parser::expr::expr_span(&val));
-                            args.push(crate::model::ast::Expr::NamedArg {
-                                name: arg_name,
-                                value: Box::new(val),
-                                span: sp,
-                            });
+                            args.push(self.parse_named_arg());
                         } else {
                             args.push(self.parse_expr());
                         }
@@ -394,6 +372,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse one declaration of a declaration list, recovering if nothing was consumed.
+    pub(crate) fn parse_decl_into(
+        &mut self,
+        decls: &mut Vec<TopDecl>,
+        in_class_like: bool,
+        unexpected_msg: &str,
+    ) {
+        let prev_pos = self.pos;
+        if let Some(d) = self.parse_top_decl(in_class_like) {
+            decls.push(d);
+        } else if self.pos == prev_pos {
+            let sp = self.current().span;
+            self.error(sp, unexpected_msg);
+            self.advance();
+            self.synchronize_decl();
+        }
+    }
+
     fn parse_program(&mut self) -> Program {
         let start = self.current().span;
         let mut includes = Vec::new();
@@ -419,15 +415,7 @@ impl<'a> Parser<'a> {
 
         let mut decls = Vec::new();
         while !self.at_eof() {
-            let prev_pos = self.pos;
-            if let Some(d) = self.parse_top_decl(false) {
-                decls.push(d);
-            } else if self.pos == prev_pos {
-                let sp = self.current().span;
-                self.error(sp, "unexpected token at top level");
-                self.advance();
-                self.synchronize_decl();
-            }
+            self.parse_decl_into(&mut decls, false, "unexpected token at top level");
         }
         let end = self.current().span;
         Program {
@@ -456,6 +444,10 @@ pub(crate) fn is_reserved_type_ident(name: &str) -> bool {
 
 pub(crate) fn is_ident_like(kind: &TokenKind) -> bool {
     ident_name(kind).is_some()
+}
+
+pub(crate) fn is_ident_or_int(kind: &TokenKind) -> bool {
+    is_ident_like(kind) || matches!(kind, TokenKind::IntLit(_))
 }
 
 pub(crate) fn ident_name(kind: &TokenKind) -> Option<String> {

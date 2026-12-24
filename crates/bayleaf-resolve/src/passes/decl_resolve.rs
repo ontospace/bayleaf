@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash};
 
 use bayleaf_core::{DafnyOptions, FileId, Span};
 use bayleaf_syntax::{
@@ -14,11 +14,12 @@ use crate::model::hir::{
     MethodHir, NewtypeHir, OpaqueTypeHir, ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir,
     TypedExpr, TypedExprKind, VarDeclHir,
 };
-use crate::model::scope::{LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef};
+use crate::model::scope::{LocalBinding, LocalScope, ModuleScope, ResolverCtx, TypeDef, ValueDef};
 use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::pretype::type_param_mapping;
 
 /// Pending body/spec items paired with their AST sources for Pass 2 & Pass 3 resolution.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PendingUnits {
     pub datatypes: Vec<PendingDatatype>,
     pub classes: Vec<PendingClass>,
@@ -45,34 +46,7 @@ pub struct PendingUnits {
 impl PendingUnits {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            datatypes: Vec::new(),
-            classes: Vec::new(),
-            traits: Vec::new(),
-            newtypes: Vec::new(),
-            types: Vec::new(),
-            subsets: Vec::new(),
-            opaques: Vec::new(),
-            consts: Vec::new(),
-            functions: Vec::new(),
-            methods: Vec::new(),
-            iterators: Vec::new(),
-            imports: Vec::new(),
-            exports: Vec::new(),
-            refinements: Vec::new(),
-            resolved_refinements: Vec::new(),
-            included_files: HashSet::new(),
-            declared_modules: HashSet::new(),
-            inherited_imports: HashSet::new(),
-            replaced_targets: HashMap::new(),
-            pre_validation_diags: Vec::new(),
-        }
-    }
-}
-
-impl Default for PendingUnits {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
@@ -635,10 +609,7 @@ fn register_class(
         opts,
         pending,
     );
-    if has_attr(&c.attrs, "autocontracts") && !c.is_refining && !c.members.iter().any(|m| {
-        matches!(m, TopDecl::Function(f) if f.name.name == "Valid")
-            || matches!(m, TopDecl::Method(m) if m.name.as_ref().is_some_and(|n| n.name == "Valid"))
-    }) {
+    if needs_synthetic_valid(&c.attrs, c.is_refining, &c.members) {
         let valid_fn = synthetic_valid_fn(c.span);
         register_function(
             ctx,
@@ -651,6 +622,17 @@ fn register_class(
             pending,
         );
     }
+}
+
+/// `{:autocontracts}` declares `Valid()` on a non-refining type that lacks one.
+fn needs_synthetic_valid(attrs: &[Attribute], is_refining: bool, members: &[TopDecl]) -> bool {
+    has_attr(attrs, "autocontracts")
+        && !is_refining
+        && !members.iter().any(|m| match m {
+            TopDecl::Function(f) => f.name.name == "Valid",
+            TopDecl::Method(m) => m.name.as_ref().is_some_and(|n| n.name == "Valid"),
+            _ => false,
+        })
 }
 
 fn synthetic_valid_fn(span: Span) -> FunctionDecl {
@@ -729,10 +711,7 @@ fn register_trait(
         opts,
         pending,
     );
-    if has_attr(&t.attrs, "autocontracts") && !t.is_refining && !t.members.iter().any(|m| {
-        matches!(m, TopDecl::Function(f) if f.name.name == "Valid")
-            || matches!(m, TopDecl::Method(m) if m.name.as_ref().is_some_and(|n| n.name == "Valid"))
-    }) {
+    if needs_synthetic_valid(&t.attrs, t.is_refining, &t.members) {
         let valid_fn = synthetic_valid_fn(t.span);
         register_function(
             ctx,
@@ -1452,6 +1431,25 @@ fn collect_ancestor_mods(pending: &PendingUnits, parent_mod: usize) -> Vec<usize
     ancestor_mods
 }
 
+/// Entries of the refined ancestors' declarations; the nearest ancestor wins per key.
+fn inherited_by_key<T, K: Eq + Hash, V>(
+    items: &[T],
+    ancestor_mods: &[usize],
+    mod_of: impl Fn(&T) -> usize,
+    entry: impl Fn(&T) -> Option<(K, V)>,
+) -> HashMap<K, V> {
+    let mut inherited = HashMap::new();
+    for &anc in ancestor_mods.iter().rev() {
+        inherited.extend(
+            items
+                .iter()
+                .filter(|item| mod_of(item) == anc)
+                .filter_map(&entry),
+        );
+    }
+    inherited
+}
+
 fn refine_functions(
     pending: &mut PendingUnits,
     child_mod: usize,
@@ -1459,17 +1457,17 @@ fn refine_functions(
     ancestor_mods: &[usize],
     owner_names: &HashMap<DefId, String>,
 ) {
-    let mut parent_funcs: HashMap<(Option<String>, String), FunctionDecl> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for f in &pending.functions {
-            if f.mod_idx == anc {
-                let oname = f
-                    .enclosing_datatype
-                    .and_then(|id| owner_names.get(&id).cloned());
-                parent_funcs.insert((oname, f.decl.name.name.clone()), f.decl.clone());
-            }
-        }
-    }
+    let parent_funcs = inherited_by_key(
+        &pending.functions,
+        ancestor_mods,
+        |f| f.mod_idx,
+        |f| {
+            let oname = f
+                .enclosing_datatype
+                .and_then(|id| owner_names.get(&id).cloned());
+            Some(((oname, f.decl.name.name.clone()), f.decl.clone()))
+        },
+    );
     for pf in &mut pending.functions {
         if pf.mod_idx != child_mod {
             continue;
@@ -1543,19 +1541,18 @@ fn refine_methods(
     ancestor_mods: &[usize],
     owner_names: &HashMap<DefId, String>,
 ) {
-    let mut parent_methods: HashMap<(Option<String>, String), MethodDecl> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for m in &pending.methods {
-            if m.mod_idx == anc
-                && let Some(n) = m.decl.name.as_ref()
-            {
-                let oname = m
-                    .enclosing_datatype
-                    .and_then(|id| owner_names.get(&id).cloned());
-                parent_methods.insert((oname, n.name.clone()), m.decl.clone());
-            }
-        }
-    }
+    let parent_methods = inherited_by_key(
+        &pending.methods,
+        ancestor_mods,
+        |m| m.mod_idx,
+        |m| {
+            let name = m.decl.name.as_ref()?.name.clone();
+            let oname = m
+                .enclosing_datatype
+                .and_then(|id| owner_names.get(&id).cloned());
+            Some(((oname, name), m.decl.clone()))
+        },
+    );
     let mut method_infos: Vec<(DefId, crate::model::scope::RefinedMethodInfo)> = Vec::new();
     for pm in &mut pending.methods {
         if pm.mod_idx != child_mod {
@@ -1764,6 +1761,46 @@ fn extend_unique_ids(dst: &mut Vec<DefId>, src: &[DefId]) {
     }
 }
 
+/// Append the parent's field declarations that add at least one name the child lacks.
+fn inherit_fields(
+    child: &mut Vec<(FieldDecl, FileId, bool)>,
+    parent: &[(FieldDecl, FileId, bool)],
+) {
+    let existing: HashSet<String> = child
+        .iter()
+        .flat_map(|(f, _, _)| f.names.iter().map(|(n, _)| n.name.clone()))
+        .collect();
+    child.extend(
+        parent
+            .iter()
+            .filter(|(f, _, _)| !f.names.iter().all(|(n, _)| existing.contains(&n.name)))
+            .cloned(),
+    );
+}
+
+/// A copy of `orig` that keeps its declaration flags and leaves signature and body to be
+/// resolved again.
+fn unresolved_function_copy(orig: FunctionHir) -> FunctionHir {
+    FunctionHir {
+        is_recursive: false,
+        scc_id: None,
+        k_param: None,
+        this_param: None,
+        params: Vec::new(),
+        return_var: None,
+        return_ty: Ty::Bool,
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        reads: Vec::new(),
+        reads_star: false,
+        decreases: Vec::new(),
+        has_explicit_decreases: false,
+        body: None,
+        by_method: None,
+        ..orig
+    }
+}
+
 fn inherit_refined_class_members(
     ctx: &mut ResolverCtx,
     child_mod: usize,
@@ -1799,45 +1836,17 @@ fn inherit_refined_class_members(
             &cloned_decl.name.name,
         );
         let full_name = format!("{}.{}", pc.decl.name.name, cloned_decl.name.name);
-        push_function_to_owner(ctx, pc.id, new_id);
+        if let Some((_, functions, _)) = owner_members_mut(ctx, pc.id) {
+            functions.push(new_id);
+        }
         ctx.push_function(FunctionHir {
             id: new_id,
             module_path: child_mod_path.clone(),
-            name: orig_f_hir.name,
             full_name,
             boogie_name,
             enclosing_datatype: Some(pc.id),
-            is_static: orig_f_hir.is_static,
-            kind: orig_f_hir.kind,
-            is_ghost: orig_f_hir.is_ghost,
-            is_opaque: orig_f_hir.is_opaque,
-            is_abstemious: orig_f_hir.is_abstemious,
-            is_axiom: orig_f_hir.is_axiom,
-            is_concurrent: orig_f_hir.is_concurrent,
-            verify_disabled: orig_f_hir.verify_disabled,
-            is_recursive: false,
-            scc_id: None,
-            fuel: orig_f_hir.fuel,
-            resource_limit: orig_f_hir.resource_limit,
-            time_limit: orig_f_hir.time_limit,
-            auto_reveal_depth: orig_f_hir.auto_reveal_depth,
             type_params: tp_hirs,
-            k_param: None,
-            this_param: None,
-            params: Vec::new(),
-            return_var: None,
-            return_ty: Ty::Bool,
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            reads: Vec::new(),
-            reads_star: false,
-            decreases: Vec::new(),
-            has_explicit_decreases: false,
-            body: None,
-            by_method: None,
-            file_id: orig_f_hir.file_id,
-            is_included: orig_f_hir.is_included,
-            span: orig_f_hir.span,
+            ..unresolved_function_copy(orig_f_hir)
         });
         pending_functions.push(PendingFunction {
             id: new_id,
@@ -1877,21 +1886,16 @@ fn refine_classes(
     child_mod: usize,
     ancestor_mods: &[usize],
 ) {
-    let mut parent_classes_map: HashMap<String, PendingClass> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for c in &pending.classes {
-            if c.mod_idx == anc {
-                parent_classes_map.insert(c.decl.name.name.clone(), c.clone());
-            }
-        }
-    }
-    let parent_classes: Vec<PendingClass> = parent_classes_map.into_values().collect();
+    let parent_classes = inherited_by_key(
+        &pending.classes,
+        ancestor_mods,
+        |c| c.mod_idx,
+        |c| Some((c.decl.name.name.clone(), c.clone())),
+    );
     for pc in &mut pending.classes {
         if pc.mod_idx == child_mod
             && pc.decl.is_refining
-            && let Some(orig) = parent_classes
-                .iter()
-                .find(|c| c.decl.name.name == pc.decl.name.name)
+            && let Some(orig) = parent_classes.get(&pc.decl.name.name)
         {
             if pc.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
                 let tps = ctx
@@ -1908,20 +1912,7 @@ fn refine_classes(
                 }
             }
             ctx.program.refined_type_parents.insert(pc.id, orig.id);
-            let existing_fields: HashSet<String> = pc
-                .fields
-                .iter()
-                .flat_map(|(f, _, _)| f.names.iter().map(|(n, _)| n.name.clone()))
-                .collect();
-            for (fld, fid, inc) in &orig.fields {
-                if !fld
-                    .names
-                    .iter()
-                    .all(|(n, _)| existing_fields.contains(&n.name))
-                {
-                    pc.fields.push((fld.clone(), *fid, *inc));
-                }
-            }
+            inherit_fields(&mut pc.fields, &orig.fields);
             if pc.decl.extends.is_empty() {
                 pc.decl.extends = orig.decl.extends.clone();
             }
@@ -1936,21 +1927,16 @@ fn refine_datatypes(
     child_mod: usize,
     ancestor_mods: &[usize],
 ) {
-    let mut parent_dts_map: HashMap<String, PendingDatatype> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for d in &pending.datatypes {
-            if d.mod_idx == anc {
-                parent_dts_map.insert(d.decl.name.name.clone(), d.clone());
-            }
-        }
-    }
-    let parent_dts: Vec<PendingDatatype> = parent_dts_map.into_values().collect();
+    let parent_dts = inherited_by_key(
+        &pending.datatypes,
+        ancestor_mods,
+        |d| d.mod_idx,
+        |d| Some((d.decl.name.name.clone(), d.clone())),
+    );
     for pd in &mut pending.datatypes {
         if pd.mod_idx == child_mod
             && pd.decl.is_refining
-            && let Some(orig) = parent_dts
-                .iter()
-                .find(|d| d.decl.name.name == pd.decl.name.name)
+            && let Some(orig) = parent_dts.get(&pd.decl.name.name)
         {
             ctx.program.refined_type_parents.insert(pd.id, orig.id);
             if pd.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
@@ -1996,21 +1982,16 @@ fn refine_newtypes(
     child_mod: usize,
     ancestor_mods: &[usize],
 ) {
-    let mut parent_newtypes_map: HashMap<String, PendingNewtype> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for n in &pending.newtypes {
-            if n.mod_idx == anc {
-                parent_newtypes_map.insert(n.decl.name.name.clone(), n.clone());
-            }
-        }
-    }
-    let parent_newtypes: Vec<PendingNewtype> = parent_newtypes_map.into_values().collect();
+    let parent_newtypes = inherited_by_key(
+        &pending.newtypes,
+        ancestor_mods,
+        |n| n.mod_idx,
+        |n| Some((n.decl.name.name.clone(), n.clone())),
+    );
     for pn in &mut pending.newtypes {
         if pn.mod_idx == child_mod
             && pn.decl.is_refining
-            && let Some(orig) = parent_newtypes
-                .iter()
-                .find(|n| n.decl.name.name == pn.decl.name.name)
+            && let Some(orig) = parent_newtypes.get(&pn.decl.name.name)
         {
             ctx.program.refined_type_parents.insert(pn.id, orig.id);
             if pn.decl.base.is_none() {
@@ -2068,21 +2049,16 @@ fn refine_traits(
     child_mod: usize,
     ancestor_mods: &[usize],
 ) {
-    let mut parent_traits_map: HashMap<String, PendingTrait> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for t in &pending.traits {
-            if t.mod_idx == anc {
-                parent_traits_map.insert(t.decl.name.name.clone(), t.clone());
-            }
-        }
-    }
-    let parent_traits: Vec<PendingTrait> = parent_traits_map.into_values().collect();
+    let parent_traits = inherited_by_key(
+        &pending.traits,
+        ancestor_mods,
+        |t| t.mod_idx,
+        |t| Some((t.decl.name.name.clone(), t.clone())),
+    );
     for pt in &mut pending.traits {
         if pt.mod_idx == child_mod
             && pt.decl.is_refining
-            && let Some(orig) = parent_traits
-                .iter()
-                .find(|t| t.decl.name.name == pt.decl.name.name)
+            && let Some(orig) = parent_traits.get(&pt.decl.name.name)
         {
             if pt.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
                 let tps = ctx
@@ -2094,20 +2070,7 @@ fn refine_traits(
                 }
             }
             ctx.program.refined_type_parents.insert(pt.id, orig.id);
-            let existing_fields: HashSet<String> = pt
-                .fields
-                .iter()
-                .flat_map(|(f, _, _)| f.names.iter().map(|(n, _)| n.name.clone()))
-                .collect();
-            for (fld, fid, inc) in &orig.fields {
-                if !fld
-                    .names
-                    .iter()
-                    .all(|(n, _)| existing_fields.contains(&n.name))
-                {
-                    pt.fields.push((fld.clone(), *fid, *inc));
-                }
-            }
+            inherit_fields(&mut pt.fields, &orig.fields);
             if pt.decl.extends.is_empty() {
                 pt.decl.extends = orig.decl.extends.clone();
             }
@@ -2207,6 +2170,27 @@ fn owner_member_slices(ctx: &ResolverCtx, owner: DefId) -> (&[DefId], &[DefId], 
         .unwrap_or((&[], &[], &[]))
 }
 
+type MemberLists<'a> = (&'a mut Vec<DefId>, &'a mut Vec<DefId>, &'a mut Vec<DefId>);
+
+/// The `(consts, functions, methods)` lists of the type declaration `owner`.
+fn owner_members_mut(ctx: &mut ResolverCtx, owner: DefId) -> Option<MemberLists<'_>> {
+    let program = &mut ctx.program;
+    if let Some(h) = program.datatypes.iter_mut().find(|d| d.id == owner) {
+        return Some((&mut h.consts, &mut h.functions, &mut h.methods));
+    }
+    if let Some(h) = program.classes.iter_mut().find(|c| c.id == owner) {
+        return Some((&mut h.consts, &mut h.functions, &mut h.methods));
+    }
+    if let Some(h) = program.traits.iter_mut().find(|t| t.id == owner) {
+        return Some((&mut h.consts, &mut h.functions, &mut h.methods));
+    }
+    if let Some(h) = program.newtypes.iter_mut().find(|n| n.id == owner) {
+        return Some((&mut h.consts, &mut h.functions, &mut h.methods));
+    }
+    let h = program.opaques.iter_mut().find(|o| o.id == owner)?;
+    Some((&mut h.consts, &mut h.functions, &mut h.methods))
+}
+
 fn append_owner_members(
     ctx: &mut ResolverCtx,
     owner: DefId,
@@ -2214,27 +2198,25 @@ fn append_owner_members(
     fns: &[DefId],
     methods: &[DefId],
 ) {
-    if let Some(h) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
-        extend_unique_ids(&mut h.consts, consts);
-        extend_unique_ids(&mut h.functions, fns);
-        extend_unique_ids(&mut h.methods, methods);
-    } else if let Some(h) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
-        extend_unique_ids(&mut h.consts, consts);
-        extend_unique_ids(&mut h.functions, fns);
-        extend_unique_ids(&mut h.methods, methods);
-    } else if let Some(h) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
-        extend_unique_ids(&mut h.consts, consts);
-        extend_unique_ids(&mut h.functions, fns);
-        extend_unique_ids(&mut h.methods, methods);
-    } else if let Some(h) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
-        extend_unique_ids(&mut h.consts, consts);
-        extend_unique_ids(&mut h.functions, fns);
-        extend_unique_ids(&mut h.methods, methods);
-    } else if let Some(h) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
-        extend_unique_ids(&mut h.consts, consts);
-        extend_unique_ids(&mut h.functions, fns);
-        extend_unique_ids(&mut h.methods, methods);
+    if let Some((owner_consts, owner_fns, owner_methods)) = owner_members_mut(ctx, owner) {
+        extend_unique_ids(owner_consts, consts);
+        extend_unique_ids(owner_fns, fns);
+        extend_unique_ids(owner_methods, methods);
     }
+}
+
+/// The `candidates` whose names none of `existing` already takes.
+fn ids_with_new_names<'a>(
+    candidates: &[DefId],
+    existing: &[DefId],
+    name_of: impl Fn(DefId) -> Option<&'a str>,
+) -> Vec<DefId> {
+    let taken: HashSet<&str> = existing.iter().filter_map(|&id| name_of(id)).collect();
+    candidates
+        .iter()
+        .copied()
+        .filter(|&id| name_of(id).is_some_and(|name| !taken.contains(name)))
+        .collect()
 }
 
 fn refine_opaque_implementations(
@@ -2259,46 +2241,16 @@ fn refine_opaque_implementations(
         ctx.program.refined_type_parents.insert(child_id, orig_id);
 
         let (cids, fids, mids) = owner_member_slices(ctx, child_id);
-        let existing_const_names: HashSet<String> = cids
-            .iter()
-            .filter_map(|cid| ctx.const_decl(*cid).map(|c| c.name.clone()))
-            .collect();
-        let existing_fn_names: HashSet<String> = fids
-            .iter()
-            .filter_map(|fid| ctx.function(*fid).map(|f| f.name.clone()))
-            .collect();
-        let existing_method_names: HashSet<String> = mids
-            .iter()
-            .filter_map(|mid| ctx.method(*mid).map(|m| m.name.clone()))
-            .collect();
-
-        let new_consts: Vec<DefId> = orig_hir
-            .consts
-            .iter()
-            .copied()
-            .filter(|cid| {
-                ctx.const_decl(*cid)
-                    .is_some_and(|c| !existing_const_names.contains(&c.name))
-            })
-            .collect();
-        let new_fns: Vec<DefId> = orig_hir
-            .functions
-            .iter()
-            .copied()
-            .filter(|fid| {
-                ctx.function(*fid)
-                    .is_some_and(|f| !existing_fn_names.contains(&f.name))
-            })
-            .collect();
-        let new_methods: Vec<DefId> = orig_hir
-            .methods
-            .iter()
-            .copied()
-            .filter(|mid| {
-                ctx.method(*mid)
-                    .is_some_and(|m| !existing_method_names.contains(&m.name))
-            })
-            .collect();
+        let scope: &ResolverCtx = ctx;
+        let new_consts = ids_with_new_names(&orig_hir.consts, cids, |id| {
+            scope.const_decl(id).map(|c| c.name.as_str())
+        });
+        let new_fns = ids_with_new_names(&orig_hir.functions, fids, |id| {
+            scope.function(id).map(|f| f.name.as_str())
+        });
+        let new_methods = ids_with_new_names(&orig_hir.methods, mids, |id| {
+            scope.method(id).map(|m| m.name.as_str())
+        });
         append_owner_members(ctx, child_id, &new_consts, &new_fns, &new_methods);
     }
 }
@@ -2327,18 +2279,17 @@ fn clone_inherited_module_functions(
         .filter(|pf| pf.mod_idx == child_mod_idx && pf.enclosing_datatype.is_none())
         .map(|pf| pf.decl.name.name.clone())
         .collect();
-    let mut anc_fns: HashMap<String, PendingFunction> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for pf in &pending.functions {
-            if pf.mod_idx == anc
-                && pf.enclosing_datatype.is_none()
-                && !existing_fn_names.contains(&pf.decl.name.name)
-            {
-                anc_fns.insert(pf.decl.name.name.clone(), pf.clone());
-            }
-        }
-    }
-    for (_, orig_pf) in anc_fns {
+    let anc_fns = inherited_by_key(
+        &pending.functions,
+        ancestor_mods,
+        |pf| pf.mod_idx,
+        |pf| {
+            let name = &pf.decl.name.name;
+            (pf.enclosing_datatype.is_none() && !existing_fn_names.contains(name))
+                .then(|| (name.clone(), pf.clone()))
+        },
+    );
+    for orig_pf in anc_fns.into_values() {
         let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
             continue;
         };
@@ -2346,45 +2297,16 @@ fn clone_inherited_module_functions(
         let mut cloned_decl = orig_pf.decl;
         cloned_decl.is_refining = false;
         let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
-        let boogie_name = make_boogie_name(child_mod_path, None, &orig_f_hir.name);
+        let name = orig_f_hir.name.clone();
+        let boogie_name = make_boogie_name(child_mod_path, None, &name);
         ctx.push_function(FunctionHir {
             id: new_id,
             module_path: child_mod_path.to_vec(),
-            name: orig_f_hir.name.clone(),
-            full_name: orig_f_hir.name.clone(),
+            full_name: name.clone(),
             boogie_name,
             enclosing_datatype: None,
-            is_static: orig_f_hir.is_static,
-            kind: orig_f_hir.kind,
-            is_ghost: orig_f_hir.is_ghost,
-            is_opaque: orig_f_hir.is_opaque,
-            is_abstemious: orig_f_hir.is_abstemious,
-            is_axiom: orig_f_hir.is_axiom,
-            is_concurrent: orig_f_hir.is_concurrent,
-            verify_disabled: orig_f_hir.verify_disabled,
-            is_recursive: false,
-            scc_id: None,
-            fuel: orig_f_hir.fuel,
-            resource_limit: orig_f_hir.resource_limit,
-            time_limit: orig_f_hir.time_limit,
-            auto_reveal_depth: orig_f_hir.auto_reveal_depth,
             type_params: tp_hirs,
-            k_param: None,
-            this_param: None,
-            params: Vec::new(),
-            return_var: None,
-            return_ty: Ty::Bool,
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            reads: Vec::new(),
-            reads_star: false,
-            decreases: Vec::new(),
-            has_explicit_decreases: false,
-            body: None,
-            by_method: None,
-            file_id: orig_f_hir.file_id,
-            is_included: orig_f_hir.is_included,
-            span: orig_f_hir.span,
+            ..unresolved_function_copy(orig_f_hir)
         });
         pending.functions.push(PendingFunction {
             id: new_id,
@@ -2395,7 +2317,7 @@ fn clone_inherited_module_functions(
         });
         ctx.modules[child_mod_idx]
             .values
-            .insert(orig_f_hir.name, ValueDef::Function(new_id));
+            .insert(name, ValueDef::Function(new_id));
     }
 }
 
@@ -2412,19 +2334,17 @@ fn clone_inherited_module_methods(
         .filter(|pm| pm.mod_idx == child_mod_idx && pm.enclosing_datatype.is_none())
         .filter_map(|pm| pm.decl.name.as_ref().map(|n| n.name.clone()))
         .collect();
-    let mut anc_methods: HashMap<String, PendingMethod> = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        for pm in &pending.methods {
-            if pm.mod_idx == anc
-                && pm.enclosing_datatype.is_none()
-                && let Some(mname) = pm.decl.name.as_ref().map(|n| &n.name)
-                && !existing_m_names.contains(mname)
-            {
-                anc_methods.insert(mname.clone(), pm.clone());
-            }
-        }
-    }
-    for (_, orig_pm) in anc_methods {
+    let anc_methods = inherited_by_key(
+        &pending.methods,
+        ancestor_mods,
+        |pm| pm.mod_idx,
+        |pm| {
+            let name = &pm.decl.name.as_ref()?.name;
+            (pm.enclosing_datatype.is_none() && !existing_m_names.contains(name))
+                .then(|| (name.clone(), pm.clone()))
+        },
+    );
+    for orig_pm in anc_methods.into_values() {
         let Some(orig_m_hir) = ctx.method(orig_pm.id).cloned() else {
             continue;
         };
@@ -2432,29 +2352,17 @@ fn clone_inherited_module_methods(
         let mut cloned_decl = orig_pm.decl;
         cloned_decl.is_refining = false;
         let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
-        let boogie_name = make_boogie_name(child_mod_path, None, &orig_m_hir.name);
+        let name = orig_m_hir.name.clone();
+        let boogie_name = make_boogie_name(child_mod_path, None, &name);
         ctx.push_method(MethodHir {
             id: new_id,
             module_path: child_mod_path.to_vec(),
-            name: orig_m_hir.name.clone(),
-            full_name: orig_m_hir.name.clone(),
+            full_name: name.clone(),
             boogie_name,
             enclosing_datatype: None,
-            is_static: orig_m_hir.is_static,
-            kind: orig_m_hir.kind,
-            is_ghost: orig_m_hir.is_ghost,
-            is_test: orig_m_hir.is_test,
-            is_opaque: orig_m_hir.is_opaque,
-            is_axiom: orig_m_hir.is_axiom,
-            is_concurrent: orig_m_hir.is_concurrent,
-            verify_disabled: orig_m_hir.verify_disabled,
             is_recursive: false,
             scc_id: None,
-            induction_disabled: orig_m_hir.induction_disabled,
             induction_vars: Vec::new(),
-            resource_limit: orig_m_hir.resource_limit,
-            time_limit: orig_m_hir.time_limit,
-            auto_reveal_depth: orig_m_hir.auto_reveal_depth,
             type_params: tp_hirs,
             k_param: None,
             this_param: None,
@@ -2470,9 +2378,7 @@ fn clone_inherited_module_methods(
             has_explicit_decreases: false,
             body: None,
             refined_own_body_span: None,
-            file_id: orig_m_hir.file_id,
-            is_included: orig_m_hir.is_included,
-            span: orig_m_hir.span,
+            ..orig_m_hir
         });
         pending.methods.push(PendingMethod {
             id: new_id,
@@ -2483,7 +2389,7 @@ fn clone_inherited_module_methods(
         });
         ctx.modules[child_mod_idx]
             .values
-            .insert(orig_m_hir.name, ValueDef::Method(new_id));
+            .insert(name, ValueDef::Method(new_id));
     }
 }
 
@@ -2845,7 +2751,7 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
     let raw_mod_count = ctx.modules.len();
     for m in 0..raw_mod_count {
         if !ctx.modules[m].is_export_view && !ctx.modules[m].exports.is_empty() {
-            let def_v = build_export_view_for_module_opt(ctx, m, &[], None);
+            let def_v = build_export_view_for_module(ctx, m, &[], None);
             ctx.modules[m].default_export_view = Some(def_v);
         }
     }
@@ -2895,7 +2801,7 @@ fn resolve_imports_fixed_point(
                 if !ctx.modules[target_idx].exports.is_empty() || !imp.export_sets.is_empty() {
                     let set_names: Vec<String> =
                         imp.export_sets.iter().map(|i| i.name.clone()).collect();
-                    build_export_view_for_module(ctx, target_idx, &set_names, imp.span)
+                    build_export_view_for_module(ctx, target_idx, &set_names, Some(imp.span))
                 } else {
                     target_idx
                 };
@@ -3202,6 +3108,42 @@ fn propagate_export_fn_sigs_to_importers(ctx: &mut ResolverCtx) {
     }
 }
 
+/// The owner's type parameters overlaid with the member's own.
+fn combined_type_params(
+    pending: &PendingUnits,
+    owner: Option<DefId>,
+    own: &HashMap<String, u32>,
+) -> HashMap<String, u32> {
+    let mut combined = owner.map_or_else(HashMap::new, |id| type_param_map_for_owner(pending, id));
+    combined.extend(own.clone());
+    combined
+}
+
+fn is_predicate_kind(kind: FunctionKind) -> bool {
+    matches!(
+        kind,
+        FunctionKind::Predicate
+            | FunctionKind::PredicateMethod
+            | FunctionKind::LeastPredicate
+            | FunctionKind::GreatestPredicate
+            | FunctionKind::TwostatePredicate
+    )
+}
+
+fn resolve_export_ty(
+    ctx: &mut ResolverCtx,
+    view_idx: usize,
+    type_params: &HashMap<String, u32>,
+    te: Option<&TypeExpr>,
+    osubst: &[(DefId, Ty)],
+) -> Ty {
+    let ty = match te {
+        Some(t) => resolve_type_expr(ctx, view_idx, type_params, t),
+        None => ctx.unifier.fresh_proxy(),
+    };
+    ty.substitute_opaques(osubst)
+}
+
 fn populate_export_fn_sig(
     ctx: &mut ResolverCtx,
     pending: &PendingUnits,
@@ -3212,34 +3154,19 @@ fn populate_export_fn_sig(
     let Some(pf) = pending.functions.iter().find(|pf| pf.id == fid) else {
         return;
     };
-    let mut combined_tp = pf
-        .enclosing_datatype
-        .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
-    combined_tp.extend(pf.type_param_map.clone());
-    let mut params = Vec::with_capacity(pf.decl.params.len());
-    for p in &pf.decl.params {
-        let mut ty = match &p.ty {
-            Some(t) => resolve_type_expr(ctx, view_idx, &combined_tp, t),
-            None => ctx.unifier.fresh_proxy(),
-        };
-        if !osubst.is_empty() {
-            ty = ty.substitute_opaques(osubst);
+    let combined_tp = combined_type_params(pending, pf.enclosing_datatype, &pf.type_param_map);
+    let params = pf
+        .decl
+        .params
+        .iter()
+        .map(|p| resolve_export_ty(ctx, view_idx, &combined_tp, p.ty.as_ref(), osubst))
+        .collect();
+    let ret_ty = match &pf.decl.return_type {
+        Some(t) if !is_predicate_kind(pf.decl.kind) => {
+            resolve_export_ty(ctx, view_idx, &combined_tp, Some(t), osubst)
         }
-        params.push(ty);
-    }
-    let mut ret_ty = match pf.decl.kind {
-        FunctionKind::Predicate
-        | FunctionKind::PredicateMethod
-        | FunctionKind::LeastPredicate
-        | FunctionKind::GreatestPredicate
-        | FunctionKind::TwostatePredicate => Ty::Bool,
-        _ => pf.decl.return_type.as_ref().map_or(Ty::Bool, |t| {
-            resolve_type_expr(ctx, view_idx, &combined_tp, t)
-        }),
+        _ => Ty::Bool,
     };
-    if !osubst.is_empty() {
-        ret_ty = ret_ty.substitute_opaques(osubst);
-    }
     ctx.export_fn_sigs.insert((view_idx, fid), (params, ret_ty));
 }
 
@@ -3253,32 +3180,19 @@ fn populate_export_method_sig(
     let Some(pm) = pending.methods.iter().find(|pm| pm.id == mid) else {
         return;
     };
-    let mut combined_tp = pm
-        .enclosing_datatype
-        .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
-    combined_tp.extend(pm.type_param_map.clone());
-    let mut params = Vec::with_capacity(pm.decl.params.len());
-    for p in &pm.decl.params {
-        let mut ty = match &p.ty {
-            Some(t) => resolve_type_expr(ctx, view_idx, &combined_tp, t),
-            None => ctx.unifier.fresh_proxy(),
-        };
-        if !osubst.is_empty() {
-            ty = ty.substitute_opaques(osubst);
-        }
-        params.push(ty);
-    }
-    let mut rets = Vec::with_capacity(pm.decl.returns.len());
-    for r in &pm.decl.returns {
-        let mut ty = match &r.ty {
-            Some(t) => resolve_type_expr(ctx, view_idx, &combined_tp, t),
-            None => ctx.unifier.fresh_proxy(),
-        };
-        if !osubst.is_empty() {
-            ty = ty.substitute_opaques(osubst);
-        }
-        rets.push(ty);
-    }
+    let combined_tp = combined_type_params(pending, pm.enclosing_datatype, &pm.type_param_map);
+    let params = pm
+        .decl
+        .params
+        .iter()
+        .map(|p| resolve_export_ty(ctx, view_idx, &combined_tp, p.ty.as_ref(), osubst))
+        .collect();
+    let rets = pm
+        .decl
+        .returns
+        .iter()
+        .map(|r| resolve_export_ty(ctx, view_idx, &combined_tp, r.ty.as_ref(), osubst))
+        .collect();
     ctx.export_method_sigs
         .insert((view_idx, mid), (params, rets));
 }
@@ -3299,26 +3213,14 @@ fn populate_export_const_ty(
     let Some(te) = &pc.decl.ty else {
         return;
     };
-    let mut ty = resolve_type_expr(ctx, view_idx, &owner_tp, te);
-    if !osubst.is_empty() {
-        ty = ty.substitute_opaques(osubst);
-    }
+    let ty = resolve_export_ty(ctx, view_idx, &owner_tp, Some(te), osubst);
     ctx.export_const_tys.insert((view_idx, cid), ty);
-}
-
-fn build_export_view_for_module(
-    ctx: &mut ResolverCtx,
-    target_mod: usize,
-    requested_sets: &[String],
-    imp_span: Span,
-) -> usize {
-    build_export_view_for_module_opt(ctx, target_mod, requested_sets, Some(imp_span))
 }
 
 fn isolate_abstract_import_view(ctx: &mut ResolverCtx, source_idx: usize) -> usize {
     let cloned = ctx.modules[source_idx].clone();
     let new_idx = ctx.modules.len();
-    ctx.modules.push(crate::model::scope::ModuleScope {
+    ctx.modules.push(ModuleScope {
         is_export_view: true,
         export_source_mod: cloned.export_source_mod.or(Some(source_idx)),
         cached_export_views: HashMap::new(),
@@ -3350,34 +3252,23 @@ fn isolate_abstract_import_view(ctx: &mut ResolverCtx, source_idx: usize) -> usi
             ctx.datatype_owner_mod.insert(new_id, new_idx);
         }
     }
-    if !id_remap.is_empty() {
-        let val_keys: Vec<String> = ctx.modules[new_idx].values.keys().cloned().collect();
-        for vk in val_keys {
-            if let Some(vd) = ctx.modules[new_idx].values.get_mut(&vk) {
-                match vd {
-                    ValueDef::DatatypeCtor { datatype, .. } => {
-                        if let Some(&nid) = id_remap.get(datatype) {
-                            *datatype = nid;
-                        }
-                    }
-                    ValueDef::Overloaded(cands) => {
-                        for c in cands {
-                            if let ValueDef::DatatypeCtor { datatype, .. } = c
-                                && let Some(&nid) = id_remap.get(datatype)
-                            {
-                                *datatype = nid;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+    for value in ctx.modules[new_idx].values.values_mut() {
+        let candidates = match value {
+            ValueDef::Overloaded(cands) => cands.as_mut_slice(),
+            single => std::slice::from_mut(single),
+        };
+        for candidate in candidates {
+            if let ValueDef::DatatypeCtor { datatype, .. } = candidate
+                && let Some(&new_id) = id_remap.get(datatype)
+            {
+                *datatype = new_id;
             }
         }
     }
     new_idx
 }
 
-fn build_export_view_for_module_opt(
+fn build_export_view_for_module(
     ctx: &mut ResolverCtx,
     target_mod: usize,
     requested_sets: &[String],
@@ -3391,7 +3282,7 @@ fn build_export_view_for_module_opt(
     }
     let view_idx = ctx.modules.len();
     let target_path = ctx.modules[target_mod].path.clone();
-    ctx.modules.push(crate::model::scope::ModuleScope {
+    ctx.modules.push(ModuleScope {
         path: target_path,
         parent: ctx.modules[target_mod].parent,
         is_export_view: true,
@@ -3470,6 +3361,18 @@ fn collect_active_export_indices(
     expanded
 }
 
+fn expose_ctors(
+    dt: &DatatypeHir,
+    target_vals: &HashMap<String, ValueDef>,
+    view_values: &mut HashMap<String, ValueDef>,
+) {
+    for c in &dt.ctors {
+        if let Some(cv) = target_vals.get(&c.name) {
+            view_values.insert(c.name.clone(), cv.clone());
+        }
+    }
+}
+
 fn apply_export_provides_item(
     item: &bayleaf_syntax::ExportItem,
     target_types: &HashMap<String, TypeDef>,
@@ -3518,11 +3421,7 @@ fn apply_export_provides_item(
             && let Some(dt) = dts.iter().find(|d| d.id == *dt_id)
         {
             view_revealed_dts.insert(*dt_id);
-            for c in &dt.ctors {
-                if let Some(cv) = target_vals.get(&c.name) {
-                    view_values.insert(c.name.clone(), cv.clone());
-                }
-            }
+            expose_ctors(dt, target_vals, view_values);
         }
     }
     if let Some(vd) = target_vals.get(first) {
@@ -3558,11 +3457,7 @@ fn apply_export_reveals_item(
         if let TypeDef::Datatype(dt_id) = td {
             view_revealed_dts.insert(*dt_id);
             if let Some(dt) = dts.iter().find(|d| d.id == *dt_id) {
-                for c in &dt.ctors {
-                    if let Some(cv) = target_vals.get(&c.name) {
-                        view_values.insert(c.name.clone(), cv.clone());
-                    }
-                }
+                expose_ctors(dt, target_vals, view_values);
             }
         }
         view_types.insert(first.clone(), td.clone());
@@ -4171,6 +4066,37 @@ fn resolve_type_synonyms_pass(
     record_refined_opaque_tys(ctx, pending);
 }
 
+/// Keep `ty` for `id` only while every recorded type for that `id` agrees.
+fn record_unique(map: &mut HashMap<DefId, Option<Ty>>, id: DefId, ty: &Ty) {
+    let slot = map.entry(id).or_insert_with(|| Some(ty.clone()));
+    if slot.as_ref() != Some(ty) {
+        *slot = None;
+    }
+}
+
+/// The unapplied type named by a datatype, subset type or newtype definition.
+fn concrete_named_ty(ctx: &ResolverCtx, td: &TypeDef) -> Option<Ty> {
+    match td {
+        TypeDef::Datatype(did) => ctx.datatype(*did).map(|d| Ty::Datatype {
+            id: d.id,
+            name: d.name.clone(),
+            args: Vec::new(),
+        }),
+        TypeDef::Subset(sid) => ctx.subset(*sid).map(|s| Ty::Subset {
+            id: s.id,
+            name: s.name.clone(),
+            base: Box::new(s.base.clone()),
+            args: Vec::new(),
+        }),
+        TypeDef::Newtype { id, name, base } => Some(Ty::Newtype {
+            id: *id,
+            name: name.clone(),
+            base: Box::new(base.clone()),
+        }),
+        _ => None,
+    }
+}
+
 fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     let mut refiners_of: HashMap<usize, usize> = HashMap::new();
     for &(_child_mod, parent_mod) in &pending.resolved_refinements {
@@ -4201,37 +4127,13 @@ fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     Some(rhs.clone())
                 }
                 TypeDef::Opaque(oid) if *oid == po.id => continue,
-                TypeDef::Datatype(did) => ctx.datatype(*did).map(|d| Ty::Datatype {
-                    id: d.id,
-                    name: d.name.clone(),
-                    args: Vec::new(),
-                }),
-                TypeDef::Subset(sid) => ctx.subset(*sid).map(|s| Ty::Subset {
-                    id: s.id,
-                    name: s.name.clone(),
-                    base: Box::new(s.base.clone()),
-                    args: Vec::new(),
-                }),
-                TypeDef::Newtype { id, name, base } => Some(Ty::Newtype {
-                    id: *id,
-                    name: name.clone(),
-                    base: Box::new(base.clone()),
-                }),
-                _ => None,
+                other => concrete_named_ty(ctx, other),
             };
             let Some(rhs) = rhs_opt else {
                 refined.insert(po.id, None);
                 continue;
             };
-            match refined.get_mut(&po.id) {
-                None => {
-                    refined.insert(po.id, Some(rhs));
-                }
-                Some(slot) if slot.as_ref() != Some(&rhs) => {
-                    *slot = None;
-                }
-                Some(_) => {}
-            }
+            record_unique(&mut refined, po.id, &rhs);
         }
     }
     for (orig_id, concrete) in refined {
@@ -4246,15 +4148,7 @@ fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 && !matches!(rhs, Ty::Proxy(_) | Ty::Error)
                 && !matches!(rhs, Ty::Opaque { id: oid, .. } if oid == id)
             {
-                match syn_map.get_mut(id) {
-                    None => {
-                        syn_map.insert(*id, Some(rhs.clone()));
-                    }
-                    Some(slot) if slot.as_ref() != Some(rhs) => {
-                        *slot = None;
-                    }
-                    Some(_) => {}
-                }
+                record_unique(&mut syn_map, *id, rhs);
             }
         }
     }
@@ -4317,58 +4211,49 @@ fn record_refined_opaque_subst(
     opaque_id: DefId,
     concrete_td: &TypeDef,
 ) {
-    match concrete_td {
-        TypeDef::Opaque(oid) if *oid == opaque_id => {}
+    let ty = match concrete_td {
         TypeDef::Synonym { params, rhs, .. } if !params.is_empty() => {
-            let tp_ids: Vec<u32> = params.iter().map(|tp| tp.id).collect();
-            let plist = &mut ctx.modules[child_mod].param_opaque_subst;
-            if !plist.iter().any(|(id, _, _)| *id == opaque_id) {
-                plist.push((opaque_id, tp_ids, rhs.clone()));
-            }
+            let tp_ids = params.iter().map(|tp| tp.id).collect();
+            let list = &mut ctx.modules[child_mod].param_opaque_subst;
+            add_missing_param_subst(list, opaque_id, tp_ids, rhs.clone());
+            return;
         }
-        TypeDef::Synonym { rhs, .. } => {
-            let list = &mut ctx.modules[child_mod].opaque_subst;
-            if !list.iter().any(|(id, _)| *id == opaque_id) {
-                list.push((opaque_id, rhs.clone()));
-            }
-        }
-        TypeDef::Subset(sid) => {
-            if let Some(ty) = ctx.subset(*sid).map(|s| Ty::Subset {
-                id: s.id,
-                name: s.name.clone(),
-                base: Box::new(s.base.clone()),
-                args: Vec::new(),
-            }) {
-                let list = &mut ctx.modules[child_mod].opaque_subst;
-                if !list.iter().any(|(id, _)| *id == opaque_id) {
-                    list.push((opaque_id, ty));
-                }
-            }
-        }
-        TypeDef::Newtype { id, name, base } => {
-            let ty = Ty::Newtype {
-                id: *id,
-                name: name.clone(),
-                base: Box::new(base.clone()),
-            };
-            let list = &mut ctx.modules[child_mod].opaque_subst;
-            if !list.iter().any(|(id, _)| *id == opaque_id) {
-                list.push((opaque_id, ty));
-            }
-        }
-        TypeDef::Datatype(did) => {
-            if let Some(ty) = ctx.datatype(*did).map(|d| Ty::Datatype {
-                id: d.id,
-                name: d.name.clone(),
-                args: Vec::new(),
-            }) {
-                let list = &mut ctx.modules[child_mod].opaque_subst;
-                if !list.iter().any(|(id, _)| *id == opaque_id) {
-                    list.push((opaque_id, ty));
-                }
-            }
-        }
-        _ => {}
+        TypeDef::Synonym { rhs, .. } => Some(rhs.clone()),
+        other => concrete_named_ty(ctx, other),
+    };
+    if let Some(ty) = ty {
+        add_missing_subst(&mut ctx.modules[child_mod].opaque_subst, opaque_id, ty);
+    }
+}
+
+fn add_missing_subst(list: &mut Vec<(DefId, Ty)>, oid: DefId, ty: Ty) {
+    if !list.iter().any(|(id, _)| *id == oid) {
+        list.push((oid, ty));
+    }
+}
+
+fn add_missing_param_subst(
+    list: &mut Vec<(DefId, Vec<u32>, Ty)>,
+    oid: DefId,
+    tp_ids: Vec<u32>,
+    ty: Ty,
+) {
+    if !list.iter().any(|(id, _, _)| *id == oid) {
+        list.push((oid, tp_ids, ty));
+    }
+}
+
+/// Add the substitutions for opaque types that `scope` does not already define.
+fn merge_missing_substs(
+    scope: &mut ModuleScope,
+    substs: Vec<(DefId, Ty)>,
+    param_substs: Vec<(DefId, Vec<u32>, Ty)>,
+) {
+    for (oid, ty) in substs {
+        add_missing_subst(&mut scope.opaque_subst, oid, ty);
+    }
+    for (oid, tp_ids, ty) in param_substs {
+        add_missing_param_subst(&mut scope.param_opaque_subst, oid, tp_ids, ty);
     }
 }
 
@@ -4417,19 +4302,12 @@ fn resync_refined_module_types(
             }
         }
         let parent_subst = ctx.modules[parent_mod].opaque_subst.clone();
-        for (oid, ty) in parent_subst {
-            let list = &mut ctx.modules[child_mod].opaque_subst;
-            if !list.iter().any(|(id, _)| *id == oid) {
-                list.push((oid, ty));
-            }
-        }
         let parent_param_subst = ctx.modules[parent_mod].param_opaque_subst.clone();
-        for (oid, tp_ids, ty) in parent_param_subst {
-            let plist = &mut ctx.modules[child_mod].param_opaque_subst;
-            if !plist.iter().any(|(id, _, _)| *id == oid) {
-                plist.push((oid, tp_ids, ty));
-            }
-        }
+        merge_missing_substs(
+            &mut ctx.modules[child_mod],
+            parent_subst,
+            parent_param_subst,
+        );
     }
     inherit_refined_import_substs(ctx, pending);
 }
@@ -4460,18 +4338,7 @@ fn inherit_refined_import_substs(ctx: &mut ResolverCtx, pending: &PendingUnits) 
                 inherited_param.extend(m.param_opaque_subst.iter().cloned());
             }
         }
-        let list = &mut ctx.modules[child_mod].opaque_subst;
-        for (oid, ty) in inherited {
-            if !list.iter().any(|(id, _)| *id == oid) {
-                list.push((oid, ty));
-            }
-        }
-        let plist = &mut ctx.modules[child_mod].param_opaque_subst;
-        for (oid, tp_ids, ty) in inherited_param {
-            if !plist.iter().any(|(id, _, _)| *id == oid) {
-                plist.push((oid, tp_ids, ty));
-            }
-        }
+        merge_missing_substs(&mut ctx.modules[child_mod], inherited, inherited_param);
     }
 }
 
@@ -4482,12 +4349,12 @@ fn resolve_datatype_ctors_and_extends(ctx: &mut ResolverCtx, pending: &PendingUn
         for c in &pd.decl.ctors {
             let mut fields = Vec::with_capacity(c.params.len());
             for (p_idx, p) in c.params.iter().enumerate() {
-                let mut ty = p.ty.as_ref().map_or(Ty::Error, |t| {
-                    resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, t)
-                });
-                if !pd_subst.is_empty() {
-                    ty = ty.substitute_opaques(&pd_subst);
-                }
+                let ty =
+                    p.ty.as_ref()
+                        .map_or(Ty::Error, |t| {
+                            resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, t)
+                        })
+                        .substitute_opaques(&pd_subst);
                 let name = p.name.as_ref().map_or_else(
                     || format!("__anon_{}_{p_idx}", c.name.name),
                     |id_n| id_n.name.clone(),
@@ -4609,7 +4476,9 @@ fn register_const(
         None => ctx.unifier.fresh_proxy(),
     };
     if let Some(owner) = enclosing_type {
-        push_const_to_owner(ctx, owner, id);
+        if let Some((consts, _, _)) = owner_members_mut(ctx, owner) {
+            consts.push(id);
+        }
     } else {
         ctx.modules[mod_idx].insert_value(c.name.name.clone(), ValueDef::Const(id));
     }
@@ -4646,58 +4515,9 @@ fn enclosing_type_name(ctx: &ResolverCtx, type_id: DefId) -> Option<String> {
         .or_else(|| ctx.opaque(type_id).map(|o| o.name.clone()))
 }
 
-fn push_const_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
-    if let Some(d) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
-        d.consts.push(id);
-    } else if let Some(c) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
-        c.consts.push(id);
-    } else if let Some(t) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
-        t.consts.push(id);
-    } else if let Some(n) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
-        n.consts.push(id);
-    } else if let Some(o) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
-        o.consts.push(id);
-    }
-}
-
-fn push_function_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
-    if let Some(d) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
-        d.functions.push(id);
-    } else if let Some(c) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
-        c.functions.push(id);
-    } else if let Some(t) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
-        t.functions.push(id);
-    } else if let Some(n) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
-        n.functions.push(id);
-    } else if let Some(o) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
-        o.functions.push(id);
-    }
-}
-
-fn push_method_to_owner(ctx: &mut ResolverCtx, owner: DefId, id: DefId) {
-    if let Some(d) = ctx.program.datatypes.iter_mut().find(|d| d.id == owner) {
-        d.methods.push(id);
-    } else if let Some(c) = ctx.program.classes.iter_mut().find(|c| c.id == owner) {
-        c.methods.push(id);
-    } else if let Some(t) = ctx.program.traits.iter_mut().find(|t| t.id == owner) {
-        t.methods.push(id);
-    } else if let Some(n) = ctx.program.newtypes.iter_mut().find(|n| n.id == owner) {
-        n.methods.push(id);
-    } else if let Some(o) = ctx.program.opaques.iter_mut().find(|o| o.id == owner) {
-        o.methods.push(id);
-    }
-}
-
 fn validate_function_params(ctx: &mut ResolverCtx, f: &FunctionDecl) {
     check_incompatible_attrs(ctx, &f.attrs);
-    let is_pred = matches!(
-        f.kind,
-        FunctionKind::Predicate
-            | FunctionKind::PredicateMethod
-            | FunctionKind::LeastPredicate
-            | FunctionKind::GreatestPredicate
-            | FunctionKind::TwostatePredicate
-    );
+    let is_pred = is_predicate_kind(f.kind);
     let mut seen_params = HashSet::new();
     for p in &f.params {
         if p.is_older && !is_pred {
@@ -4743,7 +4563,9 @@ fn register_function(
     );
     let (tp_hirs, tp_map) = build_type_params(ctx, &f.type_params);
     if let Some(dt_id) = enclosing_datatype {
-        push_function_to_owner(ctx, dt_id, id);
+        if let Some((_, functions, _)) = owner_members_mut(ctx, dt_id) {
+            functions.push(id);
+        }
     } else {
         ctx.modules[mod_idx].insert_value(f.name.name.clone(), ValueDef::Function(id));
     }
@@ -4895,7 +4717,9 @@ fn register_method(
     );
     let (tp_hirs, tp_map) = build_type_params(ctx, &m.type_params);
     if let Some(dt_id) = enclosing_datatype {
-        push_method_to_owner(ctx, dt_id, id);
+        if let Some((_, _, methods)) = owner_members_mut(ctx, dt_id) {
+            methods.push(id);
+        }
     } else {
         ctx.modules[mod_idx].insert_value(mname.clone(), ValueDef::Method(id));
     }
@@ -4963,28 +4787,14 @@ fn register_method(
 
 fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option<VarDeclHir> {
     let ty = if let Some(dt) = ctx.datatype(type_id) {
-        let args = dt
-            .type_params
-            .iter()
-            .map(|tp| Ty::TypeParam {
-                id: tp.id,
-                name: tp.name.clone(),
-            })
-            .collect();
+        let args = type_param_args(&dt.type_params);
         Ty::Datatype {
             id: type_id,
             name: dt.name.clone(),
             args,
         }
     } else if let Some(cl) = ctx.class_decl(type_id) {
-        let args = cl
-            .type_params
-            .iter()
-            .map(|tp| Ty::TypeParam {
-                id: tp.id,
-                name: tp.name.clone(),
-            })
-            .collect();
+        let args = type_param_args(&cl.type_params);
         Ty::Class {
             id: type_id,
             name: cl.name.clone(),
@@ -4992,14 +4802,7 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
             nullable: false,
         }
     } else if let Some(tr) = ctx.trait_decl(type_id) {
-        let args = tr
-            .type_params
-            .iter()
-            .map(|tp| Ty::TypeParam {
-                id: tp.id,
-                name: tp.name.clone(),
-            })
-            .collect();
+        let args = type_param_args(&tr.type_params);
         Ty::Trait {
             id: type_id,
             name: tr.name.clone(),
@@ -5014,14 +4817,7 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
         }
     } else {
         let op = ctx.opaque(type_id)?;
-        let args = op
-            .type_params
-            .iter()
-            .map(|tp| Ty::TypeParam {
-                id: tp.id,
-                name: tp.name.clone(),
-            })
-            .collect();
+        let args = type_param_args(&op.type_params);
         Ty::Opaque {
             id: type_id,
             name: op.name.clone(),
@@ -5071,10 +4867,7 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     populate_function_signatures(ctx, pending);
     populate_method_signatures(ctx, pending);
     for pf in &pending.functions {
-        let mut combined_tp = pf
-            .enclosing_datatype
-            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
-        combined_tp.extend(pf.type_param_map.clone());
+        let combined_tp = combined_type_params(pending, pf.enclosing_datatype, &pf.type_param_map);
         register_type_param_bounds(ctx, pf.mod_idx, &combined_tp, &pf.decl.type_params);
     }
     for pt in &pending.traits {
@@ -5328,23 +5121,27 @@ fn populate_subset_and_const_signatures(ctx: &mut ResolverCtx, pending: &Pending
     }
 }
 
+/// `(name, id)` of each explicitly declared type parameter, in declaration order.
+fn declared_type_param_ids(
+    params: &[TypeParam],
+    tp_map: &HashMap<String, u32>,
+) -> Vec<(String, u32)> {
+    params
+        .iter()
+        .filter_map(|tp| {
+            tp_map
+                .get(&tp.name.name)
+                .map(|&id| (tp.name.name.clone(), id))
+        })
+        .collect()
+}
+
 fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     for pf in &pending.functions {
-        let mut combined_tp = pf
-            .enclosing_datatype
-            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
-        combined_tp.extend(pf.type_param_map.clone());
+        let mut combined_tp =
+            combined_type_params(pending, pf.enclosing_datatype, &pf.type_param_map);
         let allow_implicit = pf.decl.type_params.is_empty();
-        let ordered_tps: Vec<(String, u32)> = pf
-            .decl
-            .type_params
-            .iter()
-            .filter_map(|tp| {
-                combined_tp
-                    .get(&tp.name.name)
-                    .map(|&id| (tp.name.name.clone(), id))
-            })
-            .collect();
+        let ordered_tps = declared_type_param_ids(&pf.decl.type_params, &combined_tp);
         let mut extra_tps: Vec<TypeParamHir> = Vec::new();
         let mut params = Vec::with_capacity(pf.decl.params.len());
         for p in &pf.decl.params {
@@ -5376,22 +5173,16 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 span: p.span,
             });
         }
-        let return_ty = match pf.decl.kind {
-            FunctionKind::Predicate
-            | FunctionKind::PredicateMethod
-            | FunctionKind::LeastPredicate
-            | FunctionKind::GreatestPredicate
-            | FunctionKind::TwostatePredicate => Ty::Bool,
-            _ => pf.decl.return_type.as_ref().map_or(Ty::Bool, |t| {
-                resolve_type_expr_impl(
-                    ctx,
-                    pf.mod_idx,
-                    &mut combined_tp,
-                    allow_implicit.then_some(&mut extra_tps),
-                    &ordered_tps,
-                    t,
-                )
-            }),
+        let return_ty = match &pf.decl.return_type {
+            Some(t) if !is_predicate_kind(pf.decl.kind) => resolve_type_expr_impl(
+                ctx,
+                pf.mod_idx,
+                &mut combined_tp,
+                allow_implicit.then_some(&mut extra_tps),
+                &ordered_tps,
+                t,
+            ),
+            _ => Ty::Bool,
         };
         let return_var = pf.decl.return_name.as_ref().map(|rn| VarDeclHir {
             id: ctx.alloc_local(),
@@ -5467,21 +5258,10 @@ fn resolve_method_param_list(
 
 fn populate_method_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     for pm in &pending.methods {
-        let mut combined_tp = pm
-            .enclosing_datatype
-            .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
-        combined_tp.extend(pm.type_param_map.clone());
+        let mut combined_tp =
+            combined_type_params(pending, pm.enclosing_datatype, &pm.type_param_map);
         let allow_implicit = pm.decl.type_params.is_empty();
-        let ordered_tps: Vec<(String, u32)> = pm
-            .decl
-            .type_params
-            .iter()
-            .filter_map(|tp| {
-                combined_tp
-                    .get(&tp.name.name)
-                    .map(|&id| (tp.name.name.clone(), id))
-            })
-            .collect();
+        let ordered_tps = declared_type_param_ids(&pm.decl.type_params, &combined_tp);
         let mut extra_tps: Vec<TypeParamHir> = Vec::new();
         let params = resolve_method_param_list(
             ctx,
@@ -5547,55 +5327,20 @@ pub fn check_extends_and_overrides(
     let mut errors: Vec<(Span, String)> = Vec::new();
     check_trait_cycles_and_revealed_extends(ctx, pending, &mut errors);
 
-    for ch in &ctx.program.classes {
-        check_type_trait_overrides(
-            ctx,
-            ch.span,
-            &ch.extends,
-            &ch.functions,
-            &ch.methods,
-            &mut errors,
-        );
-    }
-    for dt in &ctx.program.datatypes {
-        check_type_trait_overrides(
-            ctx,
-            dt.span,
-            &dt.extends,
-            &dt.functions,
-            &dt.methods,
-            &mut errors,
-        );
-    }
-    for nt in &ctx.program.newtypes {
-        check_type_trait_overrides(
-            ctx,
-            nt.span,
-            &nt.extends,
-            &nt.functions,
-            &nt.methods,
-            &mut errors,
-        );
-    }
-    for op in &ctx.program.opaques {
-        check_type_trait_overrides(
-            ctx,
-            op.span,
-            &op.extends,
-            &op.functions,
-            &op.methods,
-            &mut errors,
-        );
-    }
-    for tr in &ctx.program.traits {
-        check_type_trait_overrides(
-            ctx,
-            tr.span,
-            &tr.extends,
-            &tr.functions,
-            &tr.methods,
-            &mut errors,
-        );
+    let program = &ctx.program;
+    let classes = program.classes.iter();
+    let datatypes = program.datatypes.iter();
+    let newtypes = program.newtypes.iter();
+    let opaques = program.opaques.iter();
+    let traits = program.traits.iter();
+    let owners = classes
+        .map(|t| (t.span, &t.extends, &t.functions, &t.methods))
+        .chain(datatypes.map(|t| (t.span, &t.extends, &t.functions, &t.methods)))
+        .chain(newtypes.map(|t| (t.span, &t.extends, &t.functions, &t.methods)))
+        .chain(opaques.map(|t| (t.span, &t.extends, &t.functions, &t.methods)))
+        .chain(traits.map(|t| (t.span, &t.extends, &t.functions, &t.methods)));
+    for (span, extends, functions, methods) in owners {
+        check_type_trait_overrides(ctx, span, extends, functions, methods, &mut errors);
     }
 
     check_variance_constraints(ctx, pending, &mut errors);
@@ -5698,15 +5443,36 @@ fn check_type_trait_overrides(
         let Some(tr) = ctx.trait_decl(*tid) else {
             continue;
         };
-        let ext_map: Vec<(u32, Ty)> = tr
-            .type_params
-            .iter()
-            .map(|tp| tp.id)
-            .zip(ext_args.iter().cloned())
-            .collect();
+        let ext_map = type_param_mapping(&tr.type_params, ext_args);
         check_trait_fn_overrides(ctx, &tr.functions, functions, &ext_map, errors);
         check_trait_method_overrides(ctx, &tr.methods, methods, &ext_map, errors);
     }
+}
+
+/// `ext_map` plus the renaming of the trait member's type parameters to the override's.
+fn override_mapping(
+    ext_map: &[(u32, Ty)],
+    trait_tps: &[TypeParamHir],
+    impl_tps: &[TypeParamHir],
+) -> Vec<(u32, Ty)> {
+    let mut mapping = ext_map.to_vec();
+    mapping.extend(
+        trait_tps
+            .iter()
+            .map(|tp| tp.id)
+            .zip(type_param_args(impl_tps)),
+    );
+    mapping
+}
+
+fn type_param_args(type_params: &[TypeParamHir]) -> Vec<Ty> {
+    type_params
+        .iter()
+        .map(|tp| Ty::TypeParam {
+            id: tp.id,
+            name: tp.name.clone(),
+        })
+        .collect()
 }
 
 fn check_trait_fn_overrides(
@@ -5739,16 +5505,7 @@ fn check_trait_fn_overrides(
                 ));
                 continue;
             }
-            let mut fn_map = ext_map.to_vec();
-            for (ttp, ctp) in tfn.type_params.iter().zip(cfn.type_params.iter()) {
-                fn_map.push((
-                    ttp.id,
-                    Ty::TypeParam {
-                        id: ctp.id,
-                        name: ctp.name.clone(),
-                    },
-                ));
-            }
+            let fn_map = override_mapping(ext_map, &tfn.type_params, &cfn.type_params);
             for (idx, (cp, tp)) in cfn.params.iter().zip(tfn.params.iter()).enumerate() {
                 let c_ty = ctx.unifier.resolve(&cp.ty);
                 let t_ty = ctx.unifier.resolve(&tp.ty.substitute_params(&fn_map));
@@ -5812,16 +5569,7 @@ fn check_trait_method_overrides(
                 ));
                 continue;
             }
-            let mut m_map = ext_map.to_vec();
-            for (ttp, ctp) in tm.type_params.iter().zip(cm.type_params.iter()) {
-                m_map.push((
-                    ttp.id,
-                    Ty::TypeParam {
-                        id: ctp.id,
-                        name: ctp.name.clone(),
-                    },
-                ));
-            }
+            let m_map = override_mapping(ext_map, &tm.type_params, &cm.type_params);
             for (idx, (cp, tp)) in cm.params.iter().zip(tm.params.iter()).enumerate() {
                 let c_ty = ctx.unifier.resolve(&cp.ty);
                 let t_ty = ctx.unifier.resolve(&tp.ty.substitute_params(&m_map));
@@ -6027,55 +5775,40 @@ fn ty_violates_variance(
                 || ty_violates_variance(ctx, ret, pol, tp_id, decl_var)
         }
         Ty::Trait { id, args, .. } => {
-            let tps = ctx
-                .trait_decl(*id)
-                .map_or(&[][..], |t| t.type_params.as_slice());
-            args.iter().enumerate().any(|(i, a)| {
-                let pv = tps
-                    .get(i)
-                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
-                    .unwrap_or(TypeVariance::Nonvariant);
-                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
-            })
+            let tps = ctx.trait_decl(*id).map(|t| t.type_params.as_slice());
+            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
         }
         Ty::Datatype { id, args, .. } => {
-            let tps = ctx
-                .datatype(*id)
-                .map_or(&[][..], |d| d.type_params.as_slice());
-            args.iter().enumerate().any(|(i, a)| {
-                let pv = tps
-                    .get(i)
-                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
-                    .unwrap_or(TypeVariance::Nonvariant);
-                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
-            })
+            let tps = ctx.datatype(*id).map(|d| d.type_params.as_slice());
+            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
         }
         Ty::Class { id, args, .. } => {
-            let tps = ctx
-                .class_decl(*id)
-                .map_or(&[][..], |c| c.type_params.as_slice());
-            args.iter().enumerate().any(|(i, a)| {
-                let pv = tps
-                    .get(i)
-                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
-                    .unwrap_or(TypeVariance::Nonvariant);
-                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
-            })
+            let tps = ctx.class_decl(*id).map(|c| c.type_params.as_slice());
+            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
         }
         Ty::Opaque { id, args, .. } => {
-            let tps = ctx
-                .opaque(*id)
-                .map_or(&[][..], |o| o.type_params.as_slice());
-            args.iter().enumerate().any(|(i, a)| {
-                let pv = tps
-                    .get(i)
-                    .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
-                    .unwrap_or(TypeVariance::Nonvariant);
-                ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
-            })
+            let tps = ctx.opaque(*id).map(|o| o.type_params.as_slice());
+            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
         }
         _ => false,
     }
+}
+
+fn args_violate_variance(
+    ctx: &ResolverCtx,
+    args: &[Ty],
+    type_params: Option<&[TypeParamHir]>,
+    pol: VarPolarity,
+    tp_id: u32,
+    decl_var: TypeVariance,
+) -> bool {
+    args.iter().enumerate().any(|(i, a)| {
+        let pv = type_params
+            .and_then(|tps| tps.get(i))
+            .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
+            .unwrap_or(TypeVariance::Nonvariant);
+        ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
+    })
 }
 
 fn is_override_return_compat(ctx: &ResolverCtx, sub: &Ty, sup: &Ty) -> bool {
@@ -6227,31 +5960,37 @@ fn fill_omitted_named_args(
     }
 }
 
-fn resolve_primitive_type(ctx: &mut ResolverCtx, name: &str, span: Span) -> Ty {
+fn keyword_type(ctx: &ResolverCtx, name: &str) -> Option<Ty> {
     match name {
-        "bool" => Ty::Bool,
-        "int" => Ty::Int,
-        "nat" => Ty::Nat,
-        "real" => Ty::Real,
-        "char" => Ty::Char,
-        "string" => Ty::string(),
-        "ORDINAL" => Ty::Ordinal,
-        "field" if ctx.referrers => Ty::Field,
-        "object" => Ty::Object { nullable: false },
-        "object?" => Ty::Object { nullable: true },
-        other => parse_bv_type(other).unwrap_or_else(|| {
+        "bool" => Some(Ty::Bool),
+        "int" => Some(Ty::Int),
+        "nat" => Some(Ty::Nat),
+        "real" => Some(Ty::Real),
+        "char" => Some(Ty::Char),
+        "string" => Some(Ty::string()),
+        "ORDINAL" => Some(Ty::Ordinal),
+        "field" if ctx.referrers => Some(Ty::Field),
+        "object" => Some(Ty::Object { nullable: false }),
+        "object?" => Some(Ty::Object { nullable: true }),
+        _ => None,
+    }
+}
+
+fn resolve_primitive_type(ctx: &mut ResolverCtx, name: &str, span: Span) -> Ty {
+    keyword_type(ctx, name)
+        .or_else(|| parse_bv_type(name))
+        .unwrap_or_else(|| {
             if ctx.report_unresolved_types
                 && span != Span::dummy()
                 && !ctx.included_files.contains(&span.file)
             {
                 ctx.error(
                     span,
-                    format!("Type or type parameter is not declared in this scope: {other}"),
+                    format!("Type or type parameter is not declared in this scope: {name}"),
                 );
             }
             Ty::Error
-        }),
-    }
+        })
 }
 
 fn arg_or_proxy(ctx: &mut ResolverCtx, resolved_args: &[Ty], idx: usize) -> Ty {
@@ -6267,17 +6006,10 @@ fn resolve_builtin_type_name(
     resolved_args: &[Ty],
     implicit_tps: Option<&mut Vec<TypeParamHir>>,
 ) -> Option<Ty> {
+    if let Some(ty) = keyword_type(ctx, name) {
+        return Some(ty);
+    }
     match name {
-        "bool" => Some(Ty::Bool),
-        "int" => Some(Ty::Int),
-        "nat" => Some(Ty::Nat),
-        "real" => Some(Ty::Real),
-        "char" => Some(Ty::Char),
-        "string" => Some(Ty::string()),
-        "ORDINAL" => Some(Ty::Ordinal),
-        "field" if ctx.referrers => Some(Ty::Field),
-        "object" => Some(Ty::Object { nullable: false }),
-        "object?" => Some(Ty::Object { nullable: true }),
         "seq" => Some(Ty::Seq(Box::new(arg_or_proxy(ctx, resolved_args, 0)))),
         "set" => Some(Ty::Set(Box::new(arg_or_proxy(ctx, resolved_args, 0)))),
         "iset" => Some(Ty::ISet(Box::new(arg_or_proxy(ctx, resolved_args, 0)))),
@@ -6322,9 +6054,7 @@ fn resolve_ref_type_def(
                     implicit_tps,
                     ordered_tps,
                 );
-                let mapping: Vec<(u32, Ty)> =
-                    tps.into_iter().map(|tp| tp.id).zip(resolved_args).collect();
-                base.substitute_params(&mapping)
+                base.substitute_params(&type_param_mapping(&tps, &resolved_args))
             };
             Ty::Newtype {
                 id,
@@ -6418,12 +6148,7 @@ fn resolve_named_type_def(
                 implicit_tps,
                 ordered_tps,
             );
-            let mapping: Vec<(u32, Ty)> = tps
-                .iter()
-                .map(|tp| tp.id)
-                .zip(resolved_args.iter().cloned())
-                .collect();
-            let sub_base = base.substitute_params(&mapping);
+            let sub_base = base.substitute_params(&type_param_mapping(&tps, &resolved_args));
             Ty::Subset {
                 id,
                 name,
@@ -6464,12 +6189,7 @@ fn resolve_named_type_def(
                 implicit_tps,
                 ordered_tps,
             );
-            let mapping: Vec<(u32, Ty)> = params
-                .into_iter()
-                .map(|tp| tp.id)
-                .zip(resolved_args)
-                .collect();
-            rhs.substitute_params(&mapping)
+            rhs.substitute_params(&type_param_mapping(&params, &resolved_args))
         }
         other => resolve_ref_type_def(
             ctx,
@@ -6921,15 +6641,9 @@ pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
     }
     add_trait_override_func_edges(&ctx.program, &id_to_idx, &mut func_edges);
 
-    let sccs = tarjan_scc(n_funcs, &func_edges);
-    for (scc_id, comp) in sccs.iter().enumerate() {
-        let is_rec = comp.len() > 1 || (comp.len() == 1 && func_edges[comp[0]].contains(&comp[0]));
-        for &idx in comp {
-            if is_rec {
-                ctx.program.functions[idx].is_recursive = true;
-                ctx.program.functions[idx].scc_id = Some(scc_id);
-            }
-        }
+    for (idx, scc_id) in recursive_nodes(&func_edges) {
+        ctx.program.functions[idx].is_recursive = true;
+        ctx.program.functions[idx].scc_id = Some(scc_id);
     }
 
     let n_methods = ctx.program.methods.len();
@@ -6958,16 +6672,20 @@ pub fn compute_recursion_sccs(ctx: &mut ResolverCtx) {
     }
     add_trait_override_meth_edges(&ctx.program, &m_id_to_idx, &mut meth_edges);
 
-    let m_sccs = tarjan_scc(n_methods, &meth_edges);
-    for (scc_id, comp) in m_sccs.iter().enumerate() {
-        let is_rec = comp.len() > 1 || (comp.len() == 1 && meth_edges[comp[0]].contains(&comp[0]));
-        for &idx in comp {
-            if is_rec {
-                ctx.program.methods[idx].is_recursive = true;
-                ctx.program.methods[idx].scc_id = Some(scc_id);
-            }
-        }
+    for (idx, scc_id) in recursive_nodes(&meth_edges) {
+        ctx.program.methods[idx].is_recursive = true;
+        ctx.program.methods[idx].scc_id = Some(scc_id);
     }
+}
+
+/// `(node, scc_id)` for every node that lies on a call cycle.
+fn recursive_nodes(edges: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    tarjan_scc(edges.len(), edges)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, comp)| comp.len() > 1 || comp.iter().any(|&i| edges[i].contains(&i)))
+        .flat_map(|(scc_id, comp)| comp.into_iter().map(move |idx| (idx, scc_id)))
+        .collect()
 }
 
 fn is_exact_self_result_call(
@@ -7329,18 +7047,12 @@ fn collect_stmt_calls(
 ) {
     use crate::model::hir::TypedStmtKind;
     match &stmt.kind {
-        TypedStmtKind::Block(xs) => {
-            for s in xs {
-                collect_stmt_calls(s, funcs, methods.as_deref_mut());
-            }
-        }
+        TypedStmtKind::Block(xs) => collect_stmt_slice_calls(xs, funcs, methods),
         TypedStmtKind::Opaque { ensures, body } => {
             for e in ensures {
                 collect_expr_calls(&e.expr, funcs, methods.as_deref_mut());
             }
-            for s in body {
-                collect_stmt_calls(s, funcs, methods.as_deref_mut());
-            }
+            collect_stmt_slice_calls(body, funcs, methods);
         }
         TypedStmtKind::VarDecl { vars, init } => {
             for v in vars {

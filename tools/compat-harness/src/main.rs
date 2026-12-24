@@ -54,24 +54,20 @@ fn default_corpus_dir() -> PathBuf {
 }
 
 fn find_stdlib_doo() -> Option<PathBuf> {
-    if let Ok(env_doo) = env::var("BAYLEAF_STDLIB_DOO") {
-        let p = PathBuf::from(env_doo);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    for candidate in [
-        "/opt/homebrew/opt/dafny/libexec/DafnyStandardLibraries.doo",
-        "/usr/local/opt/dafny/libexec/DafnyStandardLibraries.doo",
-        "/opt/homebrew/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
-        "/usr/local/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
+    env::var("BAYLEAF_STDLIB_DOO")
+        .ok()
+        .into_iter()
+        .chain(
+            [
+                "/opt/homebrew/opt/dafny/libexec/DafnyStandardLibraries.doo",
+                "/usr/local/opt/dafny/libexec/DafnyStandardLibraries.doo",
+                "/opt/homebrew/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
+                "/usr/local/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
+            ]
+            .map(str::to_owned),
+        )
+        .map(PathBuf::from)
+        .find(|p| p.exists())
 }
 
 fn find_bayleaf_bin() -> PathBuf {
@@ -131,17 +127,18 @@ fn check_stdlib(bayleaf_bin: &Path, doo_path: &Path) -> bool {
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let smoke_only = args.iter().any(|a| a == "--smoke-only");
-    let bench = args.iter().any(|a| a == "--bench");
-    let upstream_parse = args.iter().any(|a| a == "--upstream-parse");
-    let verify_lit = args.iter().any(|a| a == "--verify-lit");
-    let comp_lit = args.iter().any(|a| a == "--comp-lit");
-    let verify_mode = args.iter().any(|a| a == "--verify");
-    let mutation_mode = args.iter().any(|a| a == "--mutation");
-    let bench_verify = args.iter().any(|a| a == "--bench-verify");
-    let bench_parity = args.iter().any(|a| a == "--bench-parity");
-    let compare_dafny = args.iter().any(|a| a == "--compare-dafny");
-    let allow_failures = args.iter().any(|a| a == "--allow-failures");
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let smoke_only = has("--smoke-only");
+    let bench = has("--bench");
+    let upstream_parse = has("--upstream-parse");
+    let verify_lit = has("--verify-lit");
+    let comp_lit = has("--comp-lit");
+    let verify_mode = has("--verify");
+    let mutation_mode = has("--mutation");
+    let bench_verify = has("--bench-verify");
+    let bench_parity = has("--bench-parity");
+    let compare_dafny = has("--compare-dafny");
+    let allow_failures = has("--allow-failures");
     let seeds_count = parse_seeds_arg(&args);
     let targets = parse_targets_arg(&args);
 

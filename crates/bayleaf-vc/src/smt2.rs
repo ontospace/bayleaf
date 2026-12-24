@@ -103,6 +103,12 @@ impl<'a> DeclSmtCache<'a> {
         slot.get_or_init(|| render_single_decl(&self.decls[idx]))
             .as_str()
     }
+
+    fn entries(&self, indices: impl Iterator<Item = usize>) -> Vec<(&'a BoogieDecl, &str)> {
+        indices
+            .map(|idx| (&self.decls[idx], self.get(idx)))
+            .collect()
+    }
 }
 
 fn render_single_decl(decl: &BoogieDecl) -> String {
@@ -296,7 +302,59 @@ fn write_plan_tail(out: &mut String, plan: &VcPlan) {
     out.push_str(")\n(check-sat)\n");
 }
 
-fn write_distinct_groups(out: &mut String, distinct_by_sort: &BTreeMap<String, Vec<String>>) {
+/// Emit every non-axiom declaration in dependency order: sorts, constants and their `distinct`
+/// groups, uninterpreted functions, then defined functions (so order never breaks).
+///
+/// `shared` holds already-declared decls whose `unique` constants must join any `distinct` group
+/// that `decls` extends.
+fn write_decls_before_axioms<'d, T: AsRef<str>>(
+    out: &mut String,
+    decls: &[(&'d BoogieDecl, T)],
+    shared: impl Iterator<Item = &'d BoogieDecl>,
+) {
+    let mut declared_sorts: HashSet<&str> = HashSet::new();
+    for (decl, rendered) in decls {
+        if let BoogieDecl::Sort(name) = decl
+            && declared_sorts.insert(name.as_str())
+        {
+            out.push_str(rendered.as_ref());
+        }
+    }
+
+    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (decl, rendered) in decls {
+        if let BoogieDecl::Const {
+            name, sort, unique, ..
+        } = decl
+        {
+            out.push_str(rendered.as_ref());
+            if *unique {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                distinct_by_sort
+                    .entry(sname)
+                    .or_default()
+                    .push(smt_sym(name));
+            }
+        }
+    }
+    if !distinct_by_sort.is_empty() {
+        for decl in shared {
+            if let BoogieDecl::Const {
+                name,
+                sort,
+                unique: true,
+                ..
+            } = decl
+            {
+                let mut sname = String::new();
+                write_smt_sort(&mut sname, sort);
+                if let Some(group) = distinct_by_sort.get_mut(&sname) {
+                    group.push(smt_sym(name));
+                }
+            }
+        }
+    }
     for syms in distinct_by_sort.values() {
         if syms.len() >= 2 {
             out.push_str("(assert (distinct ");
@@ -308,6 +366,150 @@ fn write_distinct_groups(out: &mut String, distinct_by_sort: &BTreeMap<String, V
             }
             out.push_str("))\n");
         }
+    }
+
+    for (decl, rendered) in decls {
+        if matches!(decl, BoogieDecl::Function { body: None, .. }) {
+            out.push_str(rendered.as_ref());
+        }
+    }
+    for (decl, rendered) in decls {
+        if matches!(decl, BoogieDecl::Function { body: Some(_), .. }) {
+            out.push_str(rendered.as_ref());
+        }
+    }
+}
+
+const fn is_axiom(decl: &BoogieDecl) -> bool {
+    matches!(
+        decl,
+        BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+    )
+}
+
+fn write_decls<T: AsRef<str>>(out: &mut String, decls: &[(&BoogieDecl, T)]) {
+    write_decls_before_axioms(out, decls, std::iter::empty());
+    for (decl, rendered) in decls {
+        if is_axiom(decl) {
+            out.push_str(rendered.as_ref());
+        }
+    }
+}
+
+/// Emit an axiom used by the batch members in `members`, guarding it by their selectors
+/// unless it is a core axiom or shared by all `batch_len` members.
+fn write_batch_axiom(
+    out: &mut String,
+    rendered: &str,
+    members: &[usize],
+    batch_len: usize,
+    is_core: bool,
+) {
+    if batch_len == 1 || is_core || members.len() == batch_len {
+        out.push_str(rendered);
+    } else if let Some(inner) = rendered
+        .strip_prefix("(assert ")
+        .and_then(|s| s.strip_suffix(")\n"))
+    {
+        if members.len() == 1 {
+            let _ = writeln!(out, "(assert (=> bayleaf_batch_{} {inner}))", members[0]);
+        } else {
+            out.push_str("(assert (=> (or");
+            for &k in members {
+                let _ = write!(out, " bayleaf_batch_{k}");
+            }
+            let _ = writeln!(out, ") {inner}))");
+        }
+    } else {
+        out.push_str(rendered);
+    }
+}
+
+/// Declare one selector per batch member and require exactly one of them.
+fn write_batch_selectors(out: &mut String, batch_len: usize) {
+    if batch_len <= 1 {
+        return;
+    }
+    for k in 0..batch_len {
+        let _ = writeln!(out, "(declare-const bayleaf_batch_{k} Bool)");
+    }
+    out.push_str("(assert (or");
+    for k in 0..batch_len {
+        let _ = write!(out, " bayleaf_batch_{k}");
+    }
+    out.push_str("))\n");
+    for i in 0..batch_len {
+        for j in (i + 1)..batch_len {
+            let _ = writeln!(
+                out,
+                "(assert (not (and bayleaf_batch_{i} bayleaf_batch_{j})))"
+            );
+        }
+    }
+}
+
+/// Emit each member's prefixed variables and definitions, then the selector-guarded goals.
+fn write_batch_plans(out: &mut String, items: &[(&VcPlan, &PrunedDecls<'_>)]) {
+    let mut prefixes = Vec::with_capacity(items.len());
+    let mut local_sets = Vec::with_capacity(items.len());
+    for (k, (plan, _)) in items.iter().enumerate() {
+        let prefix = format!("b{k}_");
+        let mut locals: HashSet<&str> =
+            HashSet::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
+        for (vname, _) in &plan.dsa_vars {
+            locals.insert(vname.as_str());
+        }
+        for (bname, _) in &plan.bool_defs {
+            locals.insert(bname.as_str());
+        }
+        for (vname, vsort) in &plan.dsa_vars {
+            out.push_str("(declare-const ");
+            write_smt_sym_prefixed(out, &prefix, vname);
+            out.push(' ');
+            write_smt_sort(out, vsort);
+            out.push_str(")\n");
+        }
+        for (bname, _) in &plan.bool_defs {
+            out.push_str("(declare-const ");
+            write_smt_sym_prefixed(out, &prefix, bname);
+            out.push_str(" Bool)\n");
+        }
+        let mut shadowed = Vec::new();
+        for (bname, bdef) in &plan.bool_defs {
+            out.push_str("(assert (= ");
+            write_smt_sym_prefixed(out, &prefix, bname);
+            out.push(' ');
+            write_smt_expr_prefixed(out, bdef, &prefix, &locals, &mut shadowed);
+            out.push_str("))\n");
+        }
+        prefixes.push(prefix);
+        local_sets.push(locals);
+    }
+
+    let mut shadowed = Vec::new();
+    if items.len() == 1 {
+        out.push_str("(assert ");
+        write_smt_expr_prefixed(
+            out,
+            &items[0].0.goal_formula,
+            &prefixes[0],
+            &local_sets[0],
+            &mut shadowed,
+        );
+        out.push_str(")\n(check-sat)\n");
+    } else {
+        for (k, (plan, _)) in items.iter().enumerate() {
+            let _ = write!(out, "(assert (=> bayleaf_batch_{k} ");
+            write_smt_expr_prefixed(
+                out,
+                &plan.goal_formula,
+                &prefixes[k],
+                &local_sets[k],
+                &mut shadowed,
+            );
+            out.push_str("))\n");
+        }
+        out.push_str("(check-sat)\n");
     }
 }
 
@@ -328,53 +530,7 @@ pub fn emit_shared_preamble(
     out.push('\n');
     out.push_str(CORE_SORTS_HEADER);
 
-    let mut declared_sorts: HashSet<&str> = HashSet::new();
-    for &idx in shared_indices {
-        if let BoogieDecl::Sort(name) = &cache.decls[idx]
-            && !is_core_sort_name(name)
-            && declared_sorts.insert(name.as_str())
-        {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for &idx in shared_indices {
-        if let BoogieDecl::Const {
-            name, sort, unique, ..
-        } = &cache.decls[idx]
-        {
-            out.push_str(cache.get(idx));
-            if *unique {
-                let mut sname = String::new();
-                write_smt_sort(&mut sname, sort);
-                distinct_by_sort
-                    .entry(sname)
-                    .or_default()
-                    .push(smt_sym(name));
-            }
-        }
-    }
-    write_distinct_groups(&mut out, &distinct_by_sort);
-
-    for &idx in shared_indices {
-        if matches!(cache.decls[idx], BoogieDecl::Function { body: None, .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-    for &idx in shared_indices {
-        if matches!(cache.decls[idx], BoogieDecl::Function { body: Some(_), .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-    for &idx in shared_indices {
-        if matches!(
-            cache.decls[idx],
-            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
-        ) {
-            out.push_str(cache.get(idx));
-        }
-    }
+    write_decls(&mut out, &cache.entries(shared_indices.iter().copied()));
     out
 }
 
@@ -394,94 +550,21 @@ fn write_delta_decls<S: std::hash::BuildHasher>(
             }
         }
     }
-    let delta_indices: Vec<usize> = decl_members.keys().copied().collect();
 
-    let mut declared_sorts: HashSet<&str> = HashSet::new();
-    for &idx in &delta_indices {
-        if let BoogieDecl::Sort(name) = &cache.decls[idx]
-            && !is_core_sort_name(name)
-            && declared_sorts.insert(name.as_str())
-        {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    let mut delta_unique_sorts: HashSet<String> = HashSet::new();
-    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for &idx in &delta_indices {
-        if let BoogieDecl::Const {
-            name, sort, unique, ..
-        } = &cache.decls[idx]
-        {
-            out.push_str(cache.get(idx));
-            if *unique {
-                let mut sname = String::new();
-                write_smt_sort(&mut sname, sort);
-                delta_unique_sorts.insert(sname.clone());
-                distinct_by_sort
-                    .entry(sname)
-                    .or_default()
-                    .push(smt_sym(name));
-            }
-        }
-    }
-    if !delta_unique_sorts.is_empty() {
-        for &idx in shared_indices {
-            if let BoogieDecl::Const {
-                name,
-                sort,
-                unique: true,
-                ..
-            } = &cache.decls[idx]
-            {
-                let mut sname = String::new();
-                write_smt_sort(&mut sname, sort);
-                if delta_unique_sorts.contains(&sname) {
-                    distinct_by_sort
-                        .entry(sname)
-                        .or_default()
-                        .push(smt_sym(name));
-                }
-            }
-        }
-        write_distinct_groups(out, &distinct_by_sort);
-    }
-
-    for &idx in &delta_indices {
-        if matches!(cache.decls[idx], BoogieDecl::Function { body: None, .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-    for &idx in &delta_indices {
-        if matches!(cache.decls[idx], BoogieDecl::Function { body: Some(_), .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-    for &idx in &delta_indices {
-        if matches!(
-            cache.decls[idx],
-            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
-        ) {
-            let rendered = cache.get(idx);
-            let members = decl_members.get(&idx).map_or(&[][..], Vec::as_slice);
-            if items.len() == 1 || idx < core_decl_count || members.len() == items.len() {
-                out.push_str(rendered);
-            } else if let Some(inner) = rendered
-                .strip_prefix("(assert ")
-                .and_then(|s| s.strip_suffix(")\n"))
-            {
-                if members.len() == 1 {
-                    let _ = writeln!(out, "(assert (=> bayleaf_batch_{} {inner}))", members[0]);
-                } else {
-                    out.push_str("(assert (=> (or");
-                    for &k in members {
-                        let _ = write!(out, " bayleaf_batch_{k}");
-                    }
-                    let _ = writeln!(out, ") {inner}))");
-                }
-            } else {
-                out.push_str(rendered);
-            }
+    write_decls_before_axioms(
+        out,
+        &cache.entries(decl_members.keys().copied()),
+        shared_indices.iter().map(|&idx| &cache.decls[idx]),
+    );
+    for (&idx, members) in &decl_members {
+        if is_axiom(&cache.decls[idx]) {
+            write_batch_axiom(
+                out,
+                cache.get(idx),
+                members,
+                items.len(),
+                idx < core_decl_count,
+            );
         }
     }
 }
@@ -497,25 +580,7 @@ pub fn emit_batched_smt2_delta<S: std::hash::BuildHasher>(
 ) -> String {
     debug_assert!(!items.is_empty());
     let mut out = String::with_capacity(8_192);
-    if items.len() > 1 {
-        for k in 0..items.len() {
-            let _ = writeln!(out, "(declare-const bayleaf_batch_{k} Bool)");
-        }
-        out.push_str("(assert (or");
-        for k in 0..items.len() {
-            let _ = write!(out, " bayleaf_batch_{k}");
-        }
-        out.push_str("))\n");
-        for i in 0..items.len() {
-            for j in (i + 1)..items.len() {
-                let _ = writeln!(
-                    out,
-                    "(assert (not (and bayleaf_batch_{i} bayleaf_batch_{j})))"
-                );
-            }
-        }
-    }
-
+    write_batch_selectors(&mut out, items.len());
     write_delta_decls(
         &mut out,
         items,
@@ -524,68 +589,7 @@ pub fn emit_batched_smt2_delta<S: std::hash::BuildHasher>(
         cache,
         core_decl_count,
     );
-
-    let mut prefixes = Vec::with_capacity(items.len());
-    let mut local_sets = Vec::with_capacity(items.len());
-    for (k, (plan, _)) in items.iter().enumerate() {
-        let prefix = format!("b{k}_");
-        let mut locals: HashSet<&str> =
-            HashSet::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
-        for (vname, _) in &plan.dsa_vars {
-            locals.insert(vname.as_str());
-        }
-        for (bname, _) in &plan.bool_defs {
-            locals.insert(bname.as_str());
-        }
-        for (vname, vsort) in &plan.dsa_vars {
-            out.push_str("(declare-const ");
-            write_smt_sym_prefixed(&mut out, &prefix, vname);
-            out.push(' ');
-            write_smt_sort(&mut out, vsort);
-            out.push_str(")\n");
-        }
-        for (bname, _) in &plan.bool_defs {
-            out.push_str("(declare-const ");
-            write_smt_sym_prefixed(&mut out, &prefix, bname);
-            out.push_str(" Bool)\n");
-        }
-        let mut shadowed = Vec::new();
-        for (bname, bdef) in &plan.bool_defs {
-            out.push_str("(assert (= ");
-            write_smt_sym_prefixed(&mut out, &prefix, bname);
-            out.push(' ');
-            write_smt_expr_prefixed(&mut out, bdef, &prefix, &locals, &mut shadowed);
-            out.push_str("))\n");
-        }
-        prefixes.push(prefix);
-        local_sets.push(locals);
-    }
-
-    let mut shadowed = Vec::new();
-    if items.len() == 1 {
-        out.push_str("(assert ");
-        write_smt_expr_prefixed(
-            &mut out,
-            &items[0].0.goal_formula,
-            &prefixes[0],
-            &local_sets[0],
-            &mut shadowed,
-        );
-        out.push_str(")\n(check-sat)\n");
-    } else {
-        for (k, (plan, _)) in items.iter().enumerate() {
-            let _ = write!(out, "(assert (=> bayleaf_batch_{k} ");
-            write_smt_expr_prefixed(
-                &mut out,
-                &plan.goal_formula,
-                &prefixes[k],
-                &local_sets[k],
-                &mut shadowed,
-            );
-            out.push_str("))\n");
-        }
-        out.push_str("(check-sat)\n");
-    }
+    write_batch_plans(&mut out, items);
     out
 }
 
@@ -614,73 +618,13 @@ pub fn emit_smt2_cached(
 ) -> String {
     let mut out = String::with_capacity(32_768);
     write_header_options(&mut out, plan, opts);
-
-    let mut declared_sorts: HashSet<&str> = HashSet::new();
-    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
-        if let BoogieDecl::Sort(name) = decl
-            && !is_core_sort_name(name)
-            && declared_sorts.insert(name.as_str())
-        {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    // 1. Declare uninterpreted Consts + distinct groups.
-    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
-        if let BoogieDecl::Const {
-            name, sort, unique, ..
-        } = decl
-        {
-            out.push_str(cache.get(idx));
-            if *unique {
-                let mut sname = String::new();
-                write_smt_sort(&mut sname, sort);
-                distinct_by_sort
-                    .entry(sname)
-                    .or_default()
-                    .push(smt_sym(name));
-            }
-        }
-    }
-    for syms in distinct_by_sort.values() {
-        if syms.len() >= 2 {
-            out.push_str("(assert (distinct ");
-            for (i, sym) in syms.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push_str(sym);
-            }
-            out.push_str("))\n");
-        }
-    }
-
-    // 2. Declare uninterpreted Functions (before defined functions so order never breaks).
-    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
-        if matches!(decl, BoogieDecl::Function { body: None, .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    // 3. Emit defined Functions (define-fun).
-    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
-        if matches!(decl, BoogieDecl::Function { body: Some(_), .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    // 4. Emit Axioms.
-    for (&idx, &decl) in pruned.indices.iter().zip(&pruned.decls) {
-        if matches!(
-            decl,
-            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
-        ) {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    // 5. Declare DSA variables, bool defs, and goal.
+    let decls: Vec<_> = pruned
+        .indices
+        .iter()
+        .zip(&pruned.decls)
+        .map(|(&idx, &decl)| (decl, cache.get(idx)))
+        .collect();
+    write_decls(&mut out, &decls);
     write_plan_tail(&mut out, plan);
     out
 }
@@ -690,7 +634,6 @@ pub fn emit_smt2_cached(
 /// Sound for `UNSAT`: if this query is `UNSAT`, every VC in `items` is guaranteed `UNSAT` under
 /// its own pruned axioms (a user axiom from member `j` never leaks into member `i`).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn emit_batched_smt2(
     items: &[(&VcPlan, &PrunedDecls<'_>)],
     cache: &DeclSmtCache<'_>,
@@ -708,168 +651,25 @@ pub fn emit_batched_smt2(
             decl_members.entry(idx).or_default().push(k);
         }
     }
-    let union_indices: Vec<usize> = decl_members.keys().copied().collect();
 
-    if items.len() > 1 {
-        for k in 0..items.len() {
-            let _ = writeln!(out, "(declare-const bayleaf_batch_{k} Bool)");
-        }
-        out.push_str("(assert (or");
-        for k in 0..items.len() {
-            let _ = write!(out, " bayleaf_batch_{k}");
-        }
-        out.push_str("))\n");
-        for i in 0..items.len() {
-            for j in (i + 1)..items.len() {
-                let _ = writeln!(
-                    out,
-                    "(assert (not (and bayleaf_batch_{i} bayleaf_batch_{j})))"
-                );
-            }
-        }
-    }
-
-    let mut declared_sorts: HashSet<&str> = HashSet::new();
-    for &idx in &union_indices {
-        let decl = &cache.decls[idx];
-        if let BoogieDecl::Sort(name) = decl
-            && !is_core_sort_name(name)
-            && declared_sorts.insert(name.as_str())
-        {
-            out.push_str(cache.get(idx));
-        }
-    }
-
-    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for &idx in &union_indices {
-        let decl = &cache.decls[idx];
-        if let BoogieDecl::Const {
-            name, sort, unique, ..
-        } = decl
-        {
-            out.push_str(cache.get(idx));
-            if *unique {
-                let mut sname = String::new();
-                write_smt_sort(&mut sname, sort);
-                distinct_by_sort
-                    .entry(sname)
-                    .or_default()
-                    .push(smt_sym(name));
-            }
-        }
-    }
-    for syms in distinct_by_sort.values() {
-        if syms.len() >= 2 {
-            out.push_str("(assert (distinct ");
-            for (i, sym) in syms.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push_str(sym);
-            }
-            out.push_str("))\n");
-        }
-    }
-
-    for &idx in &union_indices {
-        if matches!(cache.decls[idx], BoogieDecl::Function { body: None, .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-    for &idx in &union_indices {
-        if matches!(cache.decls[idx], BoogieDecl::Function { body: Some(_), .. }) {
-            out.push_str(cache.get(idx));
-        }
-    }
-    for &idx in &union_indices {
-        if matches!(
-            cache.decls[idx],
-            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
-        ) {
-            let rendered = cache.get(idx);
-            let members = decl_members.get(&idx).map_or(&[][..], Vec::as_slice);
-            if items.len() == 1 || idx < core_decl_count || members.len() == items.len() {
-                out.push_str(rendered);
-            } else if let Some(inner) = rendered
-                .strip_prefix("(assert ")
-                .and_then(|s| s.strip_suffix(")\n"))
-            {
-                if members.len() == 1 {
-                    let _ = writeln!(out, "(assert (=> bayleaf_batch_{} {inner}))", members[0]);
-                } else {
-                    out.push_str("(assert (=> (or");
-                    for &k in members {
-                        let _ = write!(out, " bayleaf_batch_{k}");
-                    }
-                    let _ = writeln!(out, ") {inner}))");
-                }
-            } else {
-                out.push_str(rendered);
-            }
-        }
-    }
-
-    let mut prefixes = Vec::with_capacity(items.len());
-    let mut local_sets = Vec::with_capacity(items.len());
-    for (k, (plan, _)) in items.iter().enumerate() {
-        let prefix = format!("b{k}_");
-        let mut locals: HashSet<&str> =
-            HashSet::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
-        for (vname, _) in &plan.dsa_vars {
-            locals.insert(vname.as_str());
-        }
-        for (bname, _) in &plan.bool_defs {
-            locals.insert(bname.as_str());
-        }
-        for (vname, vsort) in &plan.dsa_vars {
-            out.push_str("(declare-const ");
-            write_smt_sym_prefixed(&mut out, &prefix, vname);
-            out.push(' ');
-            write_smt_sort(&mut out, vsort);
-            out.push_str(")\n");
-        }
-        for (bname, _) in &plan.bool_defs {
-            out.push_str("(declare-const ");
-            write_smt_sym_prefixed(&mut out, &prefix, bname);
-            out.push_str(" Bool)\n");
-        }
-        let mut shadowed = Vec::new();
-        for (bname, bdef) in &plan.bool_defs {
-            out.push_str("(assert (= ");
-            write_smt_sym_prefixed(&mut out, &prefix, bname);
-            out.push(' ');
-            write_smt_expr_prefixed(&mut out, bdef, &prefix, &locals, &mut shadowed);
-            out.push_str("))\n");
-        }
-        prefixes.push(prefix);
-        local_sets.push(locals);
-    }
-
-    let mut shadowed = Vec::new();
-    if items.len() == 1 {
-        out.push_str("(assert ");
-        write_smt_expr_prefixed(
-            &mut out,
-            &items[0].0.goal_formula,
-            &prefixes[0],
-            &local_sets[0],
-            &mut shadowed,
-        );
-        out.push_str(")\n(check-sat)\n");
-    } else {
-        for (k, (plan, _)) in items.iter().enumerate() {
-            let _ = write!(out, "(assert (=> bayleaf_batch_{k} ");
-            write_smt_expr_prefixed(
+    write_batch_selectors(&mut out, items.len());
+    write_decls_before_axioms(
+        &mut out,
+        &cache.entries(decl_members.keys().copied()),
+        std::iter::empty(),
+    );
+    for (&idx, members) in &decl_members {
+        if is_axiom(&cache.decls[idx]) {
+            write_batch_axiom(
                 &mut out,
-                &plan.goal_formula,
-                &prefixes[k],
-                &local_sets[k],
-                &mut shadowed,
+                cache.get(idx),
+                members,
+                items.len(),
+                idx < core_decl_count,
             );
-            out.push_str("))\n");
         }
-        out.push_str("(check-sat)\n");
     }
+    write_batch_plans(&mut out, items);
     out
 }
 
@@ -877,66 +677,12 @@ pub fn emit_batched_smt2(
 pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -> String {
     let mut out = String::with_capacity(16_384);
     write_header_options(&mut out, plan, opts);
-
-    let mut declared_sorts: HashSet<&str> = HashSet::new();
-    for decl in &pruned.decls {
-        if let BoogieDecl::Sort(name) = decl
-            && !is_core_sort_name(name)
-            && declared_sorts.insert(name.as_str())
-        {
-            out.push_str(&render_single_decl(decl));
-        }
-    }
-
-    let mut distinct_by_sort: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for decl in &pruned.decls {
-        if let BoogieDecl::Const {
-            name, sort, unique, ..
-        } = decl
-        {
-            out.push_str(&render_single_decl(decl));
-            if *unique {
-                let mut sname = String::new();
-                write_smt_sort(&mut sname, sort);
-                distinct_by_sort
-                    .entry(sname)
-                    .or_default()
-                    .push(smt_sym(name));
-            }
-        }
-    }
-    for syms in distinct_by_sort.values() {
-        if syms.len() >= 2 {
-            out.push_str("(assert (distinct ");
-            for (i, sym) in syms.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push_str(sym);
-            }
-            out.push_str("))\n");
-        }
-    }
-
-    for decl in &pruned.decls {
-        if matches!(decl, BoogieDecl::Function { body: None, .. }) {
-            out.push_str(&render_single_decl(decl));
-        }
-    }
-    for decl in &pruned.decls {
-        if matches!(decl, BoogieDecl::Function { body: Some(_), .. }) {
-            out.push_str(&render_single_decl(decl));
-        }
-    }
-    for decl in &pruned.decls {
-        if matches!(
-            decl,
-            BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
-        ) {
-            out.push_str(&render_single_decl(decl));
-        }
-    }
-
+    let decls: Vec<_> = pruned
+        .decls
+        .iter()
+        .map(|&decl| (decl, render_single_decl(decl)))
+        .collect();
+    write_decls(&mut out, &decls);
     write_plan_tail(&mut out, plan);
     out
 }
@@ -1104,204 +850,8 @@ fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn write_smt_expr(out: &mut String, expr: &BoogieExpr) {
-    match expr {
-        BoogieExpr::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
-        BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => out.push_str(s),
-        BoogieExpr::BvLit(val, w) => {
-            let _ = write!(out, "(_ bv{val} {w})");
-        }
-        BoogieExpr::BvZeroExtend(k, inner) => {
-            let _ = write!(out, "((_ zero_extend {k}) ");
-            write_smt_expr(out, inner);
-            out.push(')');
-        }
-        BoogieExpr::BvExtract(hi, lo, inner) => {
-            let _ = write!(out, "((_ extract {hi} {lo}) ");
-            write_smt_expr(out, inner);
-            out.push(')');
-        }
-        BoogieExpr::BvToInt(inner) => {
-            out.push_str("(bv2nat ");
-            write_smt_expr(out, inner);
-            out.push(')');
-        }
-        BoogieExpr::IntToBv(w, inner) => {
-            let _ = write!(out, "((_ int2bv {w}) ");
-            write_smt_expr(out, inner);
-            out.push(')');
-        }
-        BoogieExpr::Var(name) => write_smt_sym(out, name),
-        BoogieExpr::App(name, args) => {
-            if args.is_empty() {
-                write_smt_sym(out, name);
-            } else {
-                out.push('(');
-                write_smt_sym(out, name);
-                for a in args {
-                    out.push(' ');
-                    write_smt_expr(out, a);
-                }
-                out.push(')');
-            }
-        }
-        BoogieExpr::Unary(op, inner) => {
-            out.push_str(match op {
-                BUnOp::Not => "(not ",
-                BUnOp::Neg => "(- ",
-                BUnOp::BvNot => "(bvnot ",
-                BUnOp::BvNeg => "(bvneg ",
-            });
-            write_smt_expr(out, inner);
-            out.push(')');
-        }
-        BoogieExpr::Binary(op, l, r) => {
-            let sym = match op {
-                BBinOp::Equiv | BBinOp::Eq => "=",
-                BBinOp::Implies => "=>",
-                BBinOp::And => "and",
-                BBinOp::Or => "or",
-                BBinOp::Neq => "distinct",
-                BBinOp::Lt => "<",
-                BBinOp::Le => "<=",
-                BBinOp::Gt => ">",
-                BBinOp::Ge => ">=",
-                BBinOp::Add => "+",
-                BBinOp::Sub => "-",
-                BBinOp::Mul => "*",
-                BBinOp::Div => "div",
-                BBinOp::RealDiv => "/",
-                BBinOp::Mod => "mod",
-                BBinOp::BvAdd => "bvadd",
-                BBinOp::BvSub => "bvsub",
-                BBinOp::BvMul => "bvmul",
-                BBinOp::BvUDiv => "bvudiv",
-                BBinOp::BvURem => "bvurem",
-                BBinOp::BvAnd => "bvand",
-                BBinOp::BvOr => "bvor",
-                BBinOp::BvXor => "bvxor",
-                BBinOp::BvShl => "bvshl",
-                BBinOp::BvLShr => "bvlshr",
-                BBinOp::BvULt => "bvult",
-                BBinOp::BvULe => "bvule",
-                BBinOp::BvUGt => "bvugt",
-                BBinOp::BvUGe => "bvuge",
-            };
-            out.push('(');
-            out.push_str(sym);
-            out.push(' ');
-            write_smt_expr(out, l);
-            out.push(' ');
-            write_smt_expr(out, r);
-            out.push(')');
-        }
-        BoogieExpr::Ite(c, t, e) => {
-            out.push_str("(ite ");
-            write_smt_expr(out, c);
-            out.push(' ');
-            write_smt_expr(out, t);
-            out.push(' ');
-            write_smt_expr(out, e);
-            out.push(')');
-        }
-        BoogieExpr::Select(arr, idx) => {
-            out.push_str("(select ");
-            write_smt_expr(out, arr);
-            out.push(' ');
-            write_smt_expr(out, idx);
-            out.push(')');
-        }
-        BoogieExpr::Store(arr, idx, val) => {
-            out.push_str("(store ");
-            write_smt_expr(out, arr);
-            out.push(' ');
-            write_smt_expr(out, idx);
-            out.push(' ');
-            write_smt_expr(out, val);
-            out.push(')');
-        }
-        BoogieExpr::ConstArray(idx_sort, val_sort, val) => {
-            out.push_str("((as const (Array ");
-            write_smt_sort(out, idx_sort);
-            out.push(' ');
-            write_smt_sort(out, val_sort);
-            out.push_str(")) ");
-            write_smt_expr(out, val);
-            out.push(')');
-        }
-        BoogieExpr::Let(binds, body) => {
-            out.push_str("(let (");
-            for (i, (n, v)) in binds.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push('(');
-                write_smt_sym(out, n);
-                out.push(' ');
-                write_smt_expr(out, v);
-                out.push(')');
-            }
-            out.push_str(") ");
-            write_smt_expr(out, body);
-            out.push(')');
-        }
-        BoogieExpr::Quant {
-            is_forall,
-            vars,
-            triggers,
-            weight,
-            body,
-        } => {
-            if vars.is_empty() {
-                write_smt_expr(out, body);
-                return;
-            }
-            out.push_str(if *is_forall { "(forall (" } else { "(exists (" });
-            for (i, (n, s)) in vars.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push('(');
-                write_smt_sym(out, n);
-                out.push(' ');
-                write_smt_sort(out, s);
-                out.push(')');
-            }
-            out.push_str(") ");
-            let valid_triggers: Vec<&[BoogieExpr]> = triggers
-                .iter()
-                .filter_map(|tg| {
-                    if !tg.is_empty() && tg.iter().all(is_valid_smt_pattern) {
-                        Some(tg.as_slice())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !valid_triggers.is_empty() || weight.is_some() {
-                out.push_str("(! ");
-                write_smt_expr(out, body);
-                if let Some(w) = weight {
-                    let _ = write!(out, " :weight {w}");
-                }
-                for tg in valid_triggers {
-                    out.push_str(" :pattern (");
-                    for (i, t) in tg.iter().enumerate() {
-                        if i > 0 {
-                            out.push(' ');
-                        }
-                        write_smt_expr(out, t);
-                    }
-                    out.push(')');
-                }
-                out.push(')');
-            } else {
-                write_smt_expr(out, body);
-            }
-            out.push(')');
-        }
-    }
+    write_smt_expr_prefixed(out, expr, "", &HashSet::new(), &mut Vec::new());
 }
 
 fn is_valid_smt_pattern(expr: &BoogieExpr) -> bool {

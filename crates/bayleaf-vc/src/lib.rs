@@ -5,10 +5,6 @@ pub mod smt2;
 pub mod wp;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::Ordering;
 
 pub use bayleaf_boogie::AssertMeta;
 use bayleaf_boogie::{BoogieCmd, BoogieDecl, BoogieProc, BoogieProgram};
@@ -40,6 +36,47 @@ pub struct VerificationCondition {
     pub flag_names: Vec<String>,
 }
 
+/// Lower one procedure to its VC plans; `smt2` is left empty for the caller to materialize.
+fn lower_proc_plans<'a>(
+    boogie: &'a BoogieProgram,
+    trigger_index: &TriggerIndex<'a>,
+    proc_decl: &BoogieProc,
+    split_every_assert: bool,
+) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
+    let cfg = build_cfg(&proc_decl.body);
+    let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
+    generate_vc_plans(&dsa, split_every_assert)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut plan)| {
+            plan.resource_limit = proc_decl.resource_limit;
+            plan.time_limit = proc_decl.time_limit;
+            let pruned = prune_decls_with_index(&boogie.decls, trigger_index, &plan);
+            let vc_name = if idx == 0 {
+                proc_decl.name.clone()
+            } else {
+                format!("{}#split{idx}", proc_decl.name)
+            };
+            let (assertions, flag_names): (Vec<_>, Vec<_>) =
+                plan.assertions.iter().cloned().unzip();
+            let vc = VerificationCondition {
+                name: vc_name,
+                verbose_name: proc_decl.verbose_name.clone(),
+                member_name: proc_decl.member_name.clone(),
+                kind: proc_decl.kind,
+                span: proc_decl.span,
+                time_limit: plan.time_limit,
+                smt2: String::new(),
+                uses_shared: false,
+                smt2_delta: String::new(),
+                assertions,
+                flag_names,
+            };
+            (vc, plan, pruned)
+        })
+        .collect()
+}
+
 fn lower_proc_to_vcs<'a>(
     boogie: &'a BoogieProgram,
     trigger_index: &TriggerIndex<'a>,
@@ -47,43 +84,79 @@ fn lower_proc_to_vcs<'a>(
     proc_decl: &BoogieProc,
     opts: &DafnyOptions,
     split_every_assert: bool,
-    out: &mut Vec<VerificationCondition>,
-) {
-    let cfg = build_cfg(&proc_decl.body);
-    let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-    let plans = generate_vc_plans(&dsa, split_every_assert);
-    for (idx, mut plan) in plans.into_iter().enumerate() {
-        plan.resource_limit = proc_decl.resource_limit;
-        plan.time_limit = proc_decl.time_limit;
-        let pruned = prune_decls_with_index(&boogie.decls, trigger_index, &plan);
-        let smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
-        let vc_name = if idx == 0 {
-            proc_decl.name.clone()
-        } else {
-            format!("{}#split{idx}", proc_decl.name)
-        };
-        let (assertions, flag_names): (Vec<_>, Vec<_>) = plan.assertions.into_iter().unzip();
-        out.push(VerificationCondition {
-            name: vc_name,
-            verbose_name: proc_decl.verbose_name.clone(),
-            member_name: proc_decl.member_name.clone(),
-            kind: proc_decl.kind,
-            span: proc_decl.span,
-            time_limit: plan.time_limit,
-            smt2,
-            uses_shared: false,
-            smt2_delta: String::new(),
-            assertions,
-            flag_names,
-        });
-    }
+) -> Vec<VerificationCondition> {
+    lower_proc_plans(boogie, trigger_index, proc_decl, split_every_assert)
+        .into_iter()
+        .map(|(mut vc, plan, pruned)| {
+            vc.smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
+            vc
+        })
+        .collect()
 }
 
-struct BuiltBatch {
-    smt2: String,
-    smt2_delta: String,
-    uses_shared: bool,
-    is_solo: bool,
+/// Run `job` for every index below `count` on up to `workers` threads, returning results in index
+/// order. Always sequential on `wasm32`.
+fn parallel_map<T: Send>(count: usize, workers: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if workers > 1 {
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let next_idx = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(slot) = slots.get(idx) else {
+                                break;
+                            };
+                            let result = job(idx);
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(result);
+                            }
+                        }
+                    });
+                }
+            });
+            return slots
+                .into_iter()
+                .filter_map(|slot| slot.into_inner().ok().flatten())
+                .collect();
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = workers;
+    (0..count).map(job).collect()
+}
+
+/// Lower every procedure with `lower_one`, in parallel for more than three, keeping proc order.
+fn flat_map_procs<T: Send>(
+    procs: &[&BoogieProc],
+    lower_one: impl Fn(&BoogieProc) -> Vec<T> + Sync,
+) -> Vec<T> {
+    let workers = if procs.len() <= 3 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(6)
+            .min(procs.len())
+    };
+    parallel_map(procs.len(), workers, |i| lower_one(procs[i]))
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn split_every_assert(opts: &DafnyOptions) -> bool {
+    opts.isolate_assertions
+        || opts
+            .boogie_options
+            .iter()
+            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert")
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +181,26 @@ pub struct PreparedVerification<'a> {
 }
 
 impl<'a> PreparedVerification<'a> {
+    fn unbatched(
+        boogie: &'a BoogieProgram,
+        vcs: Vec<VerificationCondition>,
+        plans: Vec<(VcPlan, PrunedDecls<'a>)>,
+        decl_cache: DeclSmtCache<'a>,
+    ) -> Self {
+        Self {
+            vcs,
+            batches: Vec::new(),
+            shared_preamble: String::new(),
+            boogie_decls: &boogie.decls,
+            core_decl_count: boogie.core_decl_count,
+            shared_indices: Vec::new(),
+            shared_set: HashSet::new(),
+            eligible_shared: Vec::new(),
+            plans,
+            decl_cache,
+        }
+    }
+
     /// All declarations from the source [`BoogieProgram`].
     #[must_use]
     pub const fn boogie_decls(&self) -> &'a [BoogieDecl] {
@@ -176,11 +269,7 @@ impl<'a> PreparedVerification<'a> {
             return;
         }
         vc.uses_shared = false;
-        if vc.smt2.is_empty()
-            && let Some((plan, pruned)) = self.plans.get(vc_idx)
-        {
-            vc.smt2 = emit_smt2_cached(plan, pruned, &self.decl_cache, opts);
-        }
+        self.materialize_vc_smt2(vc_idx, opts);
     }
 }
 
@@ -191,8 +280,9 @@ fn compute_shared_decls(
     let custom_opts = !opts.solver_options.is_empty()
         || !opts.boogie_options.is_empty()
         || opts.resource_limit.is_some();
+    let nothing_shared = || (Vec::new(), HashSet::new(), vec![false; plans.len()]);
     if custom_opts || plans.len() < 2 {
-        return (Vec::new(), HashSet::new(), vec![false; plans.len()]);
+        return nothing_shared();
     }
     let candidate_idxs: Vec<usize> = plans
         .iter()
@@ -203,7 +293,7 @@ fn compute_shared_decls(
         })
         .collect();
     if candidate_idxs.len() < 2 {
-        return (Vec::new(), HashSet::new(), vec![false; plans.len()]);
+        return nothing_shared();
     }
 
     // Count how many candidate VCs include each declaration index.
@@ -230,7 +320,7 @@ fn compute_shared_decls(
             .filter_map(|(&d, &c)| (c >= threshold).then_some(d))
             .collect();
         if clustered.len() < 16 {
-            return (Vec::new(), HashSet::new(), vec![false; plans.len()]);
+            return nothing_shared();
         }
         clustered
     };
@@ -253,7 +343,7 @@ fn compute_shared_decls(
         .collect();
     let eligible_count = eligible.iter().filter(|&&ok| ok).count();
     if eligible_count < 2 {
-        return (Vec::new(), HashSet::new(), vec![false; plans.len()]);
+        return nothing_shared();
     }
     (shared_vec, shared_set, eligible)
 }
@@ -338,11 +428,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     skip_eager_smt2: bool,
     skip_proc_names: Option<&HashSet<String, S>>,
 ) -> PreparedVerification<'a> {
-    let split_every_assert = opts.isolate_assertions
-        || opts
-            .boogie_options
-            .iter()
-            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
+    let split_every_assert = split_every_assert(opts);
     let retain_ast_plans = skip_proc_names.is_some();
     let allow_batching = !opts.strict_fresh_solver
         && opts.solver_log.is_none()
@@ -353,7 +439,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
         .procs
         .iter()
         .filter(|p| {
-            should_verify_proc(p, opts, sources)
+            proc_matches_filters(p, opts, sources)
                 && skip_proc_names.is_none_or(|skip| !skip.contains(&p.name))
                 && (member_prefixes.is_empty()
                     || member_prefixes
@@ -363,38 +449,17 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
         .collect();
     let decl_cache = DeclSmtCache::new(&boogie.decls);
     if procs.is_empty() {
-        return PreparedVerification {
-            vcs: Vec::new(),
-            batches: Vec::new(),
-            shared_preamble: String::new(),
-            boogie_decls: &boogie.decls,
-            core_decl_count: boogie.core_decl_count,
-            shared_indices: Vec::new(),
-            shared_set: HashSet::new(),
-            eligible_shared: Vec::new(),
-            plans: Vec::new(),
-            decl_cache,
-        };
+        return PreparedVerification::unbatched(boogie, Vec::new(), Vec::new(), decl_cache);
     }
     if !allow_batching && !retain_ast_plans {
         let vcs = generate_vcs(boogie, opts, sources);
-        return PreparedVerification {
-            vcs,
-            batches: Vec::new(),
-            shared_preamble: String::new(),
-            boogie_decls: &boogie.decls,
-            core_decl_count: boogie.core_decl_count,
-            shared_indices: Vec::new(),
-            shared_set: HashSet::new(),
-            eligible_shared: Vec::new(),
-            plans: Vec::new(),
-            decl_cache,
-        };
+        return PreparedVerification::unbatched(boogie, vcs, Vec::new(), decl_cache);
     }
 
     let trigger_index = TriggerIndex::build(&boogie.decls);
-    let lowered: Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> =
-        lower_procs_plans(boogie, &trigger_index, &procs, split_every_assert);
+    let lowered = flat_map_procs(&procs, |proc_decl| {
+        lower_proc_plans(boogie, &trigger_index, proc_decl, split_every_assert)
+    });
     let mut vcs = Vec::with_capacity(lowered.len());
     let mut plans = Vec::with_capacity(lowered.len());
     for (vc, plan, pruned) in lowered {
@@ -408,18 +473,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
                 vcs[idx].smt2 = emit_smt2_cached(&plans[idx].0, &plans[idx].1, &decl_cache, opts);
             }
         }
-        return PreparedVerification {
-            vcs,
-            batches: Vec::new(),
-            shared_preamble: String::new(),
-            boogie_decls: &boogie.decls,
-            core_decl_count: boogie.core_decl_count,
-            shared_indices: Vec::new(),
-            shared_set: HashSet::new(),
-            eligible_shared: Vec::new(),
-            plans,
-            decl_cache,
-        };
+        return PreparedVerification::unbatched(boogie, vcs, plans, decl_cache);
     }
 
     let (shared_indices, shared_set, eligible_shared) = compute_shared_decls(&plans, opts);
@@ -521,137 +575,58 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
         }
     }
 
-    let mut batches: Vec<VcBatch> = Vec::with_capacity(batch_groups.len());
-    let plans_ref = &plans;
-    let cache_ref = &decl_cache;
-    let shared_indices_ref = &shared_indices;
-    let shared_set_ref = &shared_set;
-    let eligible_ref = &eligible_shared;
     let has_shared = !shared_preamble.is_empty();
-    let slots: Vec<Mutex<Option<BuiltBatch>>> =
-        (0..batch_groups.len()).map(|_| Mutex::new(None)).collect();
-    let slots_ref = &slots;
-    let groups_ref = &batch_groups;
-    let next_idx = AtomicUsize::new(0);
-    let next_ref = &next_idx;
-    let workers = batch_groups.len().min(max_batches).max(1);
-
+    let workers = batch_groups.len().min(max_batches);
     let build_one = |bi: usize| {
-        let members = &groups_ref[bi];
-        let all_shared = has_shared && members.iter().all(|&i| eligible_ref[i]);
-        if skip_eager_smt2 {
-            if let Ok(mut g) = slots_ref[bi].lock() {
-                *g = Some(BuiltBatch {
-                    smt2: String::new(),
-                    smt2_delta: String::new(),
-                    uses_shared: all_shared,
-                    is_solo: members.len() == 1,
-                });
-            }
-            return;
-        }
-        if members.len() == 1 {
-            let i = members[0];
-            let s = emit_smt2_cached(&plans_ref[i].0, &plans_ref[i].1, cache_ref, opts);
-            let delta = if all_shared {
-                emit_vc_delta_smt2(
-                    &plans_ref[i].0,
-                    &plans_ref[i].1,
-                    shared_set_ref,
-                    shared_indices_ref,
-                    cache_ref,
-                )
+        let members = &batch_groups[bi];
+        let uses_shared = has_shared && members.iter().all(|&i| eligible_shared[i]);
+        let (smt2, smt2_delta) = if skip_eager_smt2 {
+            (String::new(), String::new())
+        } else if let [i] = members[..] {
+            let (plan, pruned) = &plans[i];
+            let smt2 = emit_smt2_cached(plan, pruned, &decl_cache, opts);
+            let delta = if uses_shared {
+                emit_vc_delta_smt2(plan, pruned, &shared_set, &shared_indices, &decl_cache)
             } else {
                 String::new()
             };
-            if let Ok(mut g) = slots_ref[bi].lock() {
-                *g = Some(BuiltBatch {
-                    smt2: s,
-                    smt2_delta: delta,
-                    uses_shared: all_shared,
-                    is_solo: true,
-                });
-            }
+            (smt2, delta)
         } else {
             let items: Vec<(&VcPlan, &PrunedDecls<'a>)> = members
                 .iter()
-                .map(|&i| (&plans_ref[i].0, &plans_ref[i].1))
+                .map(|&i| (&plans[i].0, &plans[i].1))
                 .collect();
-            let s = emit_batched_smt2(&items, cache_ref, core_decl_count, opts);
-            let delta = if all_shared {
+            let smt2 = emit_batched_smt2(&items, &decl_cache, core_decl_count, opts);
+            let delta = if uses_shared {
                 emit_batched_smt2_delta(
                     &items,
-                    shared_set_ref,
-                    shared_indices_ref,
-                    cache_ref,
+                    &shared_set,
+                    &shared_indices,
+                    &decl_cache,
                     core_decl_count,
                 )
             } else {
                 String::new()
             };
-            if let Ok(mut g) = slots_ref[bi].lock() {
-                *g = Some(BuiltBatch {
-                    smt2: s,
-                    smt2_delta: delta,
-                    uses_shared: all_shared,
-                    is_solo: false,
-                });
-            }
+            (smt2, delta)
+        };
+        VcBatch {
+            vc_indices: members.clone(),
+            smt2,
+            uses_shared,
+            smt2_delta,
         }
     };
+    let batches = parallel_map(batch_groups.len(), workers, build_one);
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if workers == 1 {
-            for bi in 0..batch_groups.len() {
-                build_one(bi);
+    for batch in &batches {
+        if let [i] = batch.vc_indices[..] {
+            let vc = &mut vcs[i];
+            vc.smt2.clone_from(&batch.smt2);
+            if batch.uses_shared {
+                vc.uses_shared = true;
+                vc.smt2_delta.clone_from(&batch.smt2_delta);
             }
-        } else {
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(move || {
-                        loop {
-                            let bi = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if bi >= groups_ref.len() {
-                                break;
-                            }
-                            build_one(bi);
-                        }
-                    });
-                }
-            });
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (workers, next_ref, groups_ref);
-        for bi in 0..batch_groups.len() {
-            build_one(bi);
-        }
-    }
-
-    for (members, slot) in batch_groups.into_iter().zip(slots) {
-        if let Some(BuiltBatch {
-            smt2,
-            smt2_delta,
-            uses_shared,
-            is_solo,
-        }) = slot.into_inner().ok().flatten()
-        {
-            if is_solo && members.len() == 1 {
-                let vc = &mut vcs[members[0]];
-                vc.smt2.clone_from(&smt2);
-                if uses_shared {
-                    vc.uses_shared = true;
-                    vc.smt2_delta.clone_from(&smt2_delta);
-                }
-            }
-            batches.push(VcBatch {
-                vc_indices: members,
-                smt2,
-                uses_shared,
-                smt2_delta,
-            });
         }
     }
 
@@ -669,102 +644,6 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     }
 }
 
-fn lower_procs_plans<'a>(
-    boogie: &'a BoogieProgram,
-    trigger_index: &TriggerIndex<'a>,
-    procs: &[&BoogieProc],
-    split_every_assert: bool,
-) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
-    let lower_one = |proc_decl: &BoogieProc| {
-        let mut local = Vec::new();
-        let cfg = build_cfg(&proc_decl.body);
-        let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-        let plans = generate_vc_plans(&dsa, split_every_assert);
-        for (idx, mut plan) in plans.into_iter().enumerate() {
-            plan.resource_limit = proc_decl.resource_limit;
-            plan.time_limit = proc_decl.time_limit;
-            let pruned = prune_decls_with_index(&boogie.decls, trigger_index, &plan);
-            let vc_name = if idx == 0 {
-                proc_decl.name.clone()
-            } else {
-                format!("{}#split{idx}", proc_decl.name)
-            };
-            let (assertions, flag_names): (Vec<_>, Vec<_>) =
-                plan.assertions.iter().cloned().unzip();
-            let vc = VerificationCondition {
-                name: vc_name,
-                verbose_name: proc_decl.verbose_name.clone(),
-                member_name: proc_decl.member_name.clone(),
-                kind: proc_decl.kind,
-                span: proc_decl.span,
-                time_limit: plan.time_limit,
-                smt2: String::new(),
-                uses_shared: false,
-                smt2_delta: String::new(),
-                assertions,
-                flag_names,
-            };
-            local.push((vc, plan, pruned));
-        }
-        local
-    };
-
-    if procs.len() <= 3 {
-        let mut out = Vec::new();
-        for proc_decl in procs {
-            out.append(&mut lower_one(proc_decl));
-        }
-        return out;
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut out = Vec::new();
-        for proc_decl in procs {
-            out.append(&mut lower_one(proc_decl));
-        }
-        return out;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let workers = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get)
-            .min(6)
-            .min(procs.len())
-            .max(1);
-        let next_idx = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)>>> =
-            (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
-        let next_ref = &next_idx;
-        let slots_ref = &slots;
-
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(move || {
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&proc_decl) = procs.get(idx) else {
-                            break;
-                        };
-                        let local = lower_one(proc_decl);
-                        if let Ok(mut guard) = slots_ref[idx].lock() {
-                            *guard = local;
-                        }
-                    }
-                });
-            }
-        });
-
-        let mut out = Vec::with_capacity(procs.len());
-        for slot in slots {
-            if let Ok(mut vec) = slot.into_inner() {
-                out.append(&mut vec);
-            }
-        }
-        out
-    }
-}
-
 /// Generate SMT-LIB2 verification conditions from a [`BoogieProgram`].
 #[must_use]
 pub fn generate_vcs(
@@ -772,103 +651,27 @@ pub fn generate_vcs(
     opts: &DafnyOptions,
     sources: &SourceMap,
 ) -> Vec<VerificationCondition> {
-    let split_every_assert = opts.isolate_assertions
-        || opts
-            .boogie_options
-            .iter()
-            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
+    let split_every_assert = split_every_assert(opts);
     let procs: Vec<&BoogieProc> = boogie
         .procs
         .iter()
-        .filter(|p| should_verify_proc(p, opts, sources))
+        .filter(|p| proc_matches_filters(p, opts, sources))
         .collect();
     if procs.is_empty() {
         return Vec::new();
     }
     let trigger_index = TriggerIndex::build(&boogie.decls);
     let decl_cache = DeclSmtCache::new(&boogie.decls);
-    if procs.len() <= 3 {
-        let mut out = Vec::new();
-        for proc_decl in procs {
-            lower_proc_to_vcs(
-                boogie,
-                &trigger_index,
-                &decl_cache,
-                proc_decl,
-                opts,
-                split_every_assert,
-                &mut out,
-            );
-        }
-        return out;
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut out = Vec::new();
-        for proc_decl in procs {
-            lower_proc_to_vcs(
-                boogie,
-                &trigger_index,
-                &decl_cache,
-                proc_decl,
-                opts,
-                split_every_assert,
-                &mut out,
-            );
-        }
-        return out;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let workers = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get)
-            .min(6)
-            .min(procs.len())
-            .max(1);
-        let next_idx = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Vec<VerificationCondition>>> =
-            (0..procs.len()).map(|_| Mutex::new(Vec::new())).collect();
-        let procs_ref = &procs;
-        let index_ref = &trigger_index;
-        let cache_ref = &decl_cache;
-        let next_ref = &next_idx;
-        let slots_ref = &slots;
-
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(move || {
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&proc_decl) = procs_ref.get(idx) else {
-                            break;
-                        };
-                        let mut local_out = Vec::new();
-                        lower_proc_to_vcs(
-                            boogie,
-                            index_ref,
-                            cache_ref,
-                            proc_decl,
-                            opts,
-                            split_every_assert,
-                            &mut local_out,
-                        );
-                        if let Ok(mut guard) = slots_ref[idx].lock() {
-                            *guard = local_out;
-                        }
-                    }
-                });
-            }
-        });
-
-        let mut out = Vec::with_capacity(procs.len());
-        for slot in slots {
-            if let Ok(mut vec) = slot.into_inner() {
-                out.append(&mut vec);
-            }
-        }
-        out
-    }
+    flat_map_procs(&procs, |proc_decl| {
+        lower_proc_to_vcs(
+            boogie,
+            &trigger_index,
+            &decl_cache,
+            proc_decl,
+            opts,
+            split_every_assert,
+        )
+    })
 }
 
 /// Generate isolated per-assertion SMT-LIB2 verification conditions for a single Boogie procedure.
@@ -878,31 +681,12 @@ pub fn generate_isolated_vcs_for_proc(
     proc_name: &str,
     opts: &DafnyOptions,
 ) -> Vec<VerificationCondition> {
-    let mut out = Vec::new();
-    if let Some(proc_decl) = program.procs.iter().find(|p| p.name == proc_name) {
-        let trigger_index = TriggerIndex::build(&program.decls);
-        let decl_cache = DeclSmtCache::new(&program.decls);
-        lower_proc_to_vcs(
-            program,
-            &trigger_index,
-            &decl_cache,
-            proc_decl,
-            opts,
-            true,
-            &mut out,
-        );
-    }
-    out
-}
-
-/// Check whether `proc_decl` passes the current include/symbol/position filters.
-#[must_use]
-pub fn proc_matches_filters(
-    proc_decl: &BoogieProc,
-    opts: &DafnyOptions,
-    sources: &SourceMap,
-) -> bool {
-    should_verify_proc(proc_decl, opts, sources)
+    let Some(proc_decl) = program.procs.iter().find(|p| p.name == proc_name) else {
+        return Vec::new();
+    };
+    let trigger_index = TriggerIndex::build(&program.decls);
+    let decl_cache = DeclSmtCache::new(&program.decls);
+    lower_proc_to_vcs(program, &trigger_index, &decl_cache, proc_decl, opts, true)
 }
 
 /// Check whether `body` contains any `split_here` or `focus` assertion marker.
@@ -929,7 +713,13 @@ pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
     })
 }
 
-fn should_verify_proc(proc_decl: &BoogieProc, opts: &DafnyOptions, sources: &SourceMap) -> bool {
+/// Check whether `proc_decl` passes the current include/symbol/position filters.
+#[must_use]
+pub fn proc_matches_filters(
+    proc_decl: &BoogieProc,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+) -> bool {
     if proc_decl.is_included && !opts.verify_included_files {
         return false;
     }
@@ -984,14 +774,13 @@ fn matches_filter_position(
     };
     // Strip optional trailing `:col` if preceded by `:line`, then parse `:line` or `:start-end`.
     if let Some((left, right)) = fp.rsplit_once(':') {
-        if let Ok(col_or_line) = right.parse::<u32>() {
+        if let Ok(last) = right.parse::<u32>() {
             if let Some((file_part, line_part)) = left.rsplit_once(':')
                 && let Ok(line) = line_part.parse::<u32>()
             {
-                let _ = col_or_line;
                 return path_matches(file_part) && start_line <= line && line <= end_line;
             }
-            return path_matches(left) && start_line <= col_or_line && col_or_line <= end_line;
+            return path_matches(left) && start_line <= last && last <= end_line;
         }
         if let Some((s_str, e_str)) = right.split_once('-')
             && let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>())

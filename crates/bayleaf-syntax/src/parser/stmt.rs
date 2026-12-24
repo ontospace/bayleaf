@@ -5,7 +5,7 @@ use crate::model::ast::{
     Pattern, QuantKind, SpecClause, Stmt, VarInit,
 };
 use crate::model::token::TokenKind;
-use crate::parser::{Parser, is_ident_like};
+use crate::parser::{Parser, is_ident_like, is_ident_or_int};
 
 impl Parser<'_> {
     pub(crate) fn parse_block_stmt(&mut self) -> BlockStmt {
@@ -85,20 +85,7 @@ impl Parser<'_> {
             TokenKind::KwReturn => {
                 self.advance();
                 let _attrs = self.parse_attributes();
-                let mut values = Vec::new();
-                if !self.at(&TokenKind::Semi) {
-                    loop {
-                        let prev_new = self.allow_top_level_new;
-                        self.allow_top_level_new = self.at(&TokenKind::KwNew);
-                        let val = self.parse_expr();
-                        self.allow_top_level_new = prev_new;
-                        let _ret_attrs = self.parse_attributes();
-                        values.push(val);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                }
+                let values = self.parse_return_values();
                 let end = self.expect(&TokenKind::Semi, "';' expected after return");
                 Stmt::Return {
                     values,
@@ -107,20 +94,7 @@ impl Parser<'_> {
             }
             TokenKind::KwYield => {
                 self.advance();
-                let mut values = Vec::new();
-                if !self.at(&TokenKind::Semi) {
-                    loop {
-                        let prev_new = self.allow_top_level_new;
-                        self.allow_top_level_new = self.at(&TokenKind::KwNew);
-                        let val = self.parse_expr();
-                        self.allow_top_level_new = prev_new;
-                        let _ret_attrs = self.parse_attributes();
-                        values.push(val);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                }
+                let values = self.parse_return_values();
                 let end = self.expect(&TokenKind::Semi, "';' expected after yield");
                 Stmt::Yield {
                     values,
@@ -131,8 +105,7 @@ impl Parser<'_> {
                 self.advance();
                 let _attrs = self.parse_attributes();
                 let mut count = 1_usize;
-                let label = if (is_ident_like(self.peek_kind(0))
-                    || matches!(self.peek_kind(0), TokenKind::IntLit(_)))
+                let label = if is_ident_or_int(self.peek_kind(0))
                     && matches!(self.peek_kind(1), TokenKind::Semi)
                 {
                     Some(self.parse_ident_or_int("label expected"))
@@ -163,9 +136,7 @@ impl Parser<'_> {
             TokenKind::KwContinue => {
                 self.advance();
                 let _attrs = self.parse_attributes();
-                let label = if is_ident_like(self.peek_kind(0))
-                    || matches!(self.peek_kind(0), TokenKind::IntLit(_))
-                {
+                let label = if is_ident_or_int(self.peek_kind(0)) {
                     Some(self.parse_ident_or_int("label expected"))
                 } else {
                     None
@@ -225,6 +196,34 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_return_values(&mut self) -> Vec<Expr> {
+        let mut values = Vec::new();
+        if !self.at(&TokenKind::Semi) {
+            loop {
+                let prev_new = self.allow_top_level_new;
+                self.allow_top_level_new = self.at(&TokenKind::KwNew);
+                let val = self.parse_expr();
+                self.allow_top_level_new = prev_new;
+                let _ret_attrs = self.parse_attributes();
+                values.push(val);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        values
+    }
+
+    /// End a statement whose `;` is optional when it closed with a `by` block.
+    fn end_stmt(&mut self, skip_semi: bool, msg: &str) -> Span {
+        if skip_semi {
+            let _ = self.eat(&TokenKind::Semi);
+            self.prev_span()
+        } else {
+            self.expect(&TokenKind::Semi, msg)
+        }
+    }
+
     fn parse_var_decl_stmt(&mut self, is_ghost: bool, start: Span) -> Stmt {
         self.advance(); // var
         let mut attrs = self.parse_attributes();
@@ -232,22 +231,9 @@ impl Parser<'_> {
         attrs.extend(self.parse_attributes());
         let mut skip_semi = false;
         let init = if self.at(&TokenKind::ColonEq) || self.at(&TokenKind::ColonMinus) {
-            let is_elephant = self.eat(&TokenKind::ColonMinus);
-            if !is_elephant {
-                self.advance();
-            }
+            let is_elephant = self.advance().kind == TokenKind::ColonMinus;
             let rhs = self.parse_assign_rhs_list(is_elephant);
-            if rhs.last().is_some_and(|r| {
-                matches!(
-                    r,
-                    AssignRhs::Expect {
-                        by_block: Some(_),
-                        ..
-                    }
-                )
-            }) {
-                skip_semi = true;
-            }
+            skip_semi = ends_with_by_block(&rhs);
             if self.at(&TokenKind::LBraceColon) {
                 attrs.extend(self.parse_attributes());
             }
@@ -273,12 +259,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let end = if skip_semi {
-            let _ = self.eat(&TokenKind::Semi);
-            self.prev_span()
-        } else {
-            self.expect(&TokenKind::Semi, "';' expected after variable declaration")
-        };
+        let end = self.end_stmt(skip_semi, "';' expected after variable declaration");
         Stmt::VarDecl {
             attrs,
             is_ghost,
@@ -359,20 +340,9 @@ impl Parser<'_> {
             lhs.push(self.parse_expr());
         }
         if self.at(&TokenKind::ColonEq) || self.at(&TokenKind::ColonMinus) {
-            let is_elephant = self.eat(&TokenKind::ColonMinus);
-            if !is_elephant {
-                self.advance();
-            }
+            let is_elephant = self.advance().kind == TokenKind::ColonMinus;
             let rhs = self.parse_assign_rhs_list(is_elephant);
-            let mut skip_semi = rhs.last().is_some_and(|r| {
-                matches!(
-                    r,
-                    AssignRhs::Expect {
-                        by_block: Some(_),
-                        ..
-                    }
-                )
-            });
+            let mut skip_semi = ends_with_by_block(&rhs);
             if self.at(&TokenKind::LBraceColon) {
                 let _ = self.parse_attributes();
             }
@@ -380,12 +350,7 @@ impl Parser<'_> {
                 let _ = self.parse_block_stmt();
                 skip_semi = true;
             }
-            let end = if skip_semi {
-                let _ = self.eat(&TokenKind::Semi);
-                self.prev_span()
-            } else {
-                self.expect(&TokenKind::Semi, "';' expected after assignment")
-            };
+            let end = self.end_stmt(skip_semi, "';' expected after assignment");
             Stmt::Assign {
                 lhs,
                 rhs,
@@ -449,17 +414,9 @@ impl Parser<'_> {
             };
         }
 
-        let is_paren_star = self.at(&TokenKind::LParen)
-            && matches!(self.peek_kind(1), TokenKind::Star)
-            && matches!(self.peek_kind(2), TokenKind::RParen);
-        let is_binding = !is_paren_star && self.looks_like_binding_guard();
+        let is_binding = !self.at_paren_star() && self.looks_like_binding_guard();
         let mut guard_vars = Vec::new();
-        let cond = if self.eat(&TokenKind::Star) {
-            None
-        } else if is_paren_star {
-            self.advance();
-            self.advance();
-            self.advance();
+        let cond = if self.eat_star_guard() {
             None
         } else if is_binding {
             guard_vars = self.parse_bound_var_list(false);
@@ -541,24 +498,9 @@ impl Parser<'_> {
         let _attrs = self.parse_attributes();
         let is_alt_braced =
             self.at(&TokenKind::LBrace) && matches!(self.peek_kind(1), TokenKind::KwCase);
-        if is_alt_braced {
-            // Alternative `while { case ... }`
-            self.advance();
-            let cases = self.parse_case_branches("'=>' expected in while case");
-            let end = self.expect(&TokenKind::RBrace, "'}' expected");
-            return desugar_while_cases(Vec::new(), cases, start.merge(end));
-        }
-        let is_paren_star = self.at(&TokenKind::LParen)
-            && matches!(self.peek_kind(1), TokenKind::Star)
-            && matches!(self.peek_kind(2), TokenKind::RParen);
-        let cond = if self.eat(&TokenKind::Star) {
-            None
-        } else if is_paren_star {
-            self.advance();
-            self.advance();
-            self.advance();
-            None
-        } else if self.eat(&TokenKind::Ellipsis)
+        let cond = if self.eat_star_guard()
+            || is_alt_braced
+            || self.eat(&TokenKind::Ellipsis)
             || self.at(&TokenKind::KwInvariant)
             || self.at(&TokenKind::KwDecreases)
             || self.at(&TokenKind::KwModifies)
@@ -566,11 +508,7 @@ impl Parser<'_> {
         {
             None
         } else {
-            let prev_semi = self.allow_stmt_expr_semi;
-            self.allow_stmt_expr_semi = true;
-            let c = self.parse_expr();
-            self.allow_stmt_expr_semi = prev_semi;
-            Some(c)
+            Some(self.parse_expr_with_stmt_semi(true))
         };
         let specs = self.parse_spec_clauses();
         if self.at(&TokenKind::LBrace) && matches!(self.peek_kind(1), TokenKind::KwCase) {
@@ -583,11 +521,7 @@ impl Parser<'_> {
             let end = self.prev_span();
             return desugar_while_cases(specs, cases, start.merge(end));
         }
-        let body = if self.at(&TokenKind::LBrace) {
-            Some(self.parse_block_stmt())
-        } else {
-            None
-        };
+        let body = self.parse_optional_block();
         let end = self.prev_span();
         Stmt::While {
             cond,
@@ -617,11 +551,7 @@ impl Parser<'_> {
             Some(self.parse_expr())
         };
         let specs = self.parse_spec_clauses();
-        let body = if self.at(&TokenKind::LBrace) {
-            Some(self.parse_block_stmt())
-        } else {
-            None
-        };
+        let body = self.parse_optional_block();
         let end = self.prev_span();
         Stmt::For {
             var: Box::new(var),
@@ -637,10 +567,7 @@ impl Parser<'_> {
     fn parse_match_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // match
         let _attrs = self.parse_attributes();
-        let prev_semi = self.allow_stmt_expr_semi;
-        self.allow_stmt_expr_semi = true;
-        let scrutinee = self.parse_expr();
-        self.allow_stmt_expr_semi = prev_semi;
+        let scrutinee = self.parse_expr_with_stmt_semi(true);
         let braced = self.eat(&TokenKind::LBrace);
         let mut cases = Vec::new();
         while self.at(&TokenKind::KwCase) {
@@ -648,14 +575,7 @@ impl Parser<'_> {
             let attrs = self.parse_attributes();
             let pattern = self.parse_pattern();
             self.expect(&TokenKind::FatArrow, "'=>' expected after case pattern");
-            let mut body = Vec::new();
-            while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                let prev = self.pos;
-                body.push(self.parse_stmt());
-                if self.pos == prev {
-                    self.advance();
-                }
-            }
+            let body = self.parse_case_body();
             let c_end = self.prev_span();
             cases.push(MatchCaseStmt {
                 attrs,
@@ -762,23 +682,13 @@ impl Parser<'_> {
     pub(crate) fn parse_calc_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // calc
         let _attrs = self.parse_attributes();
-        let (op, op_k) = match self.try_parse_calc_op() {
-            Some((o, k)) => (Some(o), k),
-            None => (None, None),
-        };
+        let (op, op_k) = self.parse_calc_op();
         self.expect(&TokenKind::LBrace, "'{' expected in calc");
         let mut lines = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let expr = self.parse_expr();
             self.expect(&TokenKind::Semi, "';' expected after calc expression");
-            let (line_op, line_op_k) = if self.at(&TokenKind::RBrace) {
-                (None, None)
-            } else {
-                match self.try_parse_calc_op() {
-                    Some((o, k)) => (Some(o), k),
-                    None => (None, None),
-                }
-            };
+            let (line_op, line_op_k) = self.parse_calc_op();
             let mut hints = Vec::new();
             while self.at(&TokenKind::LBrace) || self.at(&TokenKind::KwCalc) {
                 if self.at(&TokenKind::LBrace) {
@@ -808,19 +718,19 @@ impl Parser<'_> {
         }
     }
 
-    fn try_parse_calc_op(&mut self) -> Option<(String, Option<Expr>)> {
+    fn parse_calc_op(&mut self) -> (Option<String>, Option<Expr>) {
         let op = match self.peek_kind(0) {
-            TokenKind::EqEq => Some("=="),
-            TokenKind::Neq => Some("!="),
-            TokenKind::Lt => Some("<"),
-            TokenKind::Le => Some("<="),
-            TokenKind::Gt => Some(">"),
-            TokenKind::Ge => Some(">="),
-            TokenKind::Implies => Some("==>"),
-            TokenKind::Explies => Some("<=="),
-            TokenKind::Equiv => Some("<==>"),
-            _ => None,
-        }?;
+            TokenKind::EqEq => "==",
+            TokenKind::Neq => "!=",
+            TokenKind::Lt => "<",
+            TokenKind::Le => "<=",
+            TokenKind::Gt => ">",
+            TokenKind::Ge => ">=",
+            TokenKind::Implies => "==>",
+            TokenKind::Explies => "<==",
+            TokenKind::Equiv => "<==>",
+            _ => return (None, None),
+        };
         self.advance();
         let mut op_k = None;
         if (op == "==" || op == "!=") && self.eat(&TokenKind::Hash) {
@@ -830,7 +740,7 @@ impl Parser<'_> {
         } else if op == "<" && self.at(&TokenKind::Le) {
             self.advance();
         }
-        Some((op.to_owned(), op_k))
+        (Some(op.to_owned()), op_k)
     }
 
     fn parse_forall_stmt(&mut self) -> Stmt {
@@ -897,6 +807,30 @@ impl Parser<'_> {
             body,
             span: start.merge(end),
         }
+    }
+
+    pub(crate) fn parse_optional_block(&mut self) -> Option<BlockStmt> {
+        self.at(&TokenKind::LBrace).then(|| self.parse_block_stmt())
+    }
+
+    fn at_paren_star(&self) -> bool {
+        self.at(&TokenKind::LParen)
+            && matches!(self.peek_kind(1), TokenKind::Star)
+            && matches!(self.peek_kind(2), TokenKind::RParen)
+    }
+
+    /// Consume a nondeterministic guard, `*` or `(*)`, if present.
+    fn eat_star_guard(&mut self) -> bool {
+        if self.eat(&TokenKind::Star) {
+            return true;
+        }
+        if !self.at_paren_star() {
+            return false;
+        }
+        self.advance();
+        self.advance();
+        self.advance();
+        true
     }
 
     pub(crate) fn parse_bound_var_list(&mut self, allow_domain: bool) -> Vec<BoundVar> {
@@ -1171,6 +1105,18 @@ impl Parser<'_> {
         Pattern::Wildcard(sp)
     }
 
+    fn parse_case_body(&mut self) -> Vec<Stmt> {
+        let mut body = Vec::new();
+        while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let prev = self.pos;
+            body.push(self.parse_stmt());
+            if self.pos == prev {
+                self.advance();
+            }
+        }
+        body
+    }
+
     fn parse_case_branches(
         &mut self,
         arrow_msg: &str,
@@ -1180,14 +1126,7 @@ impl Parser<'_> {
             let c_start = self.prev_span();
             let (guard_vars, guard) = self.parse_case_guard_expr();
             self.expect(&TokenKind::FatArrow, arrow_msg);
-            let mut body = Vec::new();
-            while !self.at(&TokenKind::KwCase) && !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                let prev = self.pos;
-                body.push(self.parse_stmt());
-                if self.pos == prev {
-                    self.advance();
-                }
-            }
+            let body = self.parse_case_body();
             let c_end = self.prev_span();
             cases.push((guard_vars, guard, body, c_start.merge(c_end)));
         }
@@ -1195,36 +1134,44 @@ impl Parser<'_> {
     }
 }
 
+const fn ends_with_by_block(rhs: &[AssignRhs]) -> bool {
+    matches!(
+        rhs.last(),
+        Some(AssignRhs::Expect {
+            by_block: Some(_),
+            ..
+        })
+    )
+}
+
 fn desugar_while_cases(
     specs: Vec<SpecClause>,
     cases: Vec<(Vec<BoundVar>, Expr, Vec<Stmt>, Span)>,
     span: Span,
 ) -> Stmt {
-    let mut cond: Option<Expr> = None;
-    for (guard_vars, guard, _, c_span) in &cases {
-        let disjunct = if guard_vars.is_empty() {
-            guard.clone()
-        } else {
-            Expr::Quantifier {
-                kind: QuantKind::Exists,
-                attrs: Vec::new(),
-                binders: guard_vars.clone(),
-                range: None,
-                body: Box::new(guard.clone()),
-                span: *c_span,
+    let cond = cases
+        .iter()
+        .map(|(guard_vars, guard, _, c_span)| {
+            if guard_vars.is_empty() {
+                guard.clone()
+            } else {
+                Expr::Quantifier {
+                    kind: QuantKind::Exists,
+                    attrs: Vec::new(),
+                    binders: guard_vars.clone(),
+                    range: None,
+                    body: Box::new(guard.clone()),
+                    span: *c_span,
+                }
             }
-        };
-        cond = Some(match cond {
-            None => disjunct,
-            Some(prev) => Expr::Binary {
-                op: BinOp::Or,
-                left: Box::new(prev),
-                right: Box::new(disjunct),
-                span,
-            },
-        });
-    }
-    let cond = cond.unwrap_or(Expr::BoolLit(false, span));
+        })
+        .reduce(|left, right| Expr::Binary {
+            op: BinOp::Or,
+            left: Box::new(left),
+            right: Box::new(right),
+            span,
+        })
+        .unwrap_or(Expr::BoolLit(false, span));
     let if_case = Stmt::IfCase { cases, span };
     Stmt::While {
         cond: Some(cond),

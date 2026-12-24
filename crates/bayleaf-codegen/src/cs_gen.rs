@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
-    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
@@ -69,6 +69,123 @@ fn cs_method_name(g: &CsGen<'_>, mid: DefId) -> String {
         return format!("_m_{raw}");
     }
     raw
+}
+
+/// Parameter declarations for the auto-init type descriptors among `tps`.
+fn td_param_decls(tps: &[TypeParamHir]) -> Vec<String> {
+    tps.iter()
+        .filter(|tp| tp.is_auto_init)
+        .map(|tp| format!("object? _td_{}", tp.id))
+        .collect()
+}
+
+/// [`td_param_decls`], also making each descriptor the in-scope default for its type parameter.
+fn bind_td_params(g: &mut CsGen<'_>, tps: &[TypeParamHir]) -> Vec<String> {
+    for tp in tps.iter().filter(|tp| tp.is_auto_init) {
+        g.type_param_defaults
+            .insert(tp.id, format!("_td_{}", tp.id));
+    }
+    td_param_decls(tps)
+}
+
+fn identity_ty_args(tps: &[TypeParamHir]) -> Vec<Ty> {
+    tps.iter()
+        .map(|tp| Ty::TypeParam {
+            id: tp.id,
+            name: tp.name.clone(),
+        })
+        .collect()
+}
+
+fn is_string_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> bool {
+    matches!(cp.unwrap_ty(ty), Ty::Seq(inner) if matches!(cp.unwrap_ty(inner), Ty::Char))
+}
+
+/// C# type used to cast a receiver before accessing a member declared by `owner`.
+fn cs_owner_type(g: &CsGen<'_>, owner: Option<DefId>) -> String {
+    owner.map_or_else(
+        || "object".to_owned(),
+        |id| {
+            if g.ctx.cp.traits.contains_key(&id) {
+                format!("I_{}", g.ctx.ty_name(id))
+            } else {
+                g.ctx.ty_name(id)
+            }
+        },
+    )
+}
+
+fn cs_this(g: &CsGen<'_>) -> String {
+    g.this_override.as_deref().unwrap_or("this").to_owned()
+}
+
+fn cs_receiver_or_this(g: &mut CsGen<'_>, receiver: Option<&TypedExpr>) -> Result<String, String> {
+    match receiver {
+        Some(r) => cs_expr(g, r),
+        None => Ok(cs_this(g)),
+    }
+}
+
+fn cs_exprs<'e>(
+    g: &mut CsGen<'_>,
+    exprs: impl IntoIterator<Item = &'e TypedExpr>,
+) -> Result<Vec<String>, String> {
+    exprs.into_iter().map(|e| cs_expr(g, e)).collect()
+}
+
+/// Boolean condition of an `if`/`while` guard; `*` is `true`.
+fn cs_guard(g: &mut CsGen<'_>, cond: Option<&TypedExpr>) -> Result<String, String> {
+    match cond {
+        None => Ok("true".to_owned()),
+        Some(c) => Ok(format!("DafnyBool({})", cs_expr(g, c)?)),
+    }
+}
+
+fn cs_const_value(g: &mut CsGen<'_>, c: &ConstHir) -> Result<String, String> {
+    match &c.init {
+        Some(e) => cs_expr(g, e),
+        None => cs_default(g, &c.ty),
+    }
+}
+
+/// Declares `var` initialized to its type's default value and returns its C# name.
+fn emit_default_local(g: &mut CsGen<'_>, var: &VarDeclHir) -> Result<String, String> {
+    let name = g.ctx.local_name(var);
+    let def = cs_default(g, &var.ty)?;
+    g.ctx.line(&format!("object? {name} = {def};"));
+    Ok(name)
+}
+
+/// `return` statement for zero, one, or several (packed into an array) result expressions.
+fn emit_cs_return_line(g: &mut CsGen<'_>, values: &[String]) {
+    match values {
+        [] => g.ctx.line("return;"),
+        [value] => g.ctx.line(&format!("return {value};")),
+        _ => g.ctx.line(&format!(
+            "return new object?[] {{ {} }};",
+            values.join(", ")
+        )),
+    }
+}
+
+/// Static consts of a generic type take its type descriptors, so they are emitted as methods.
+fn emit_generic_static_consts(
+    g: &mut CsGen<'_>,
+    owner: DefId,
+    tps: &[TypeParamHir],
+) -> Result<(), String> {
+    let prev_td = std::mem::take(&mut g.type_param_defaults);
+    let td_s = bind_td_params(g, tps).join(", ");
+    for c in &g.ctx.cp.program.consts {
+        if !c.is_ghost && c.is_static && c.enclosing_type == Some(owner) {
+            let fname = cs_ident(&c.name);
+            let val = cs_const_value(g, c)?;
+            g.ctx
+                .line(&format!("public static object? {fname}({td_s}) => {val};"));
+        }
+    }
+    g.type_param_defaults = prev_td;
+    Ok(())
 }
 
 /// Emit a complete self-contained C# file targeting .NET 8+.
@@ -157,10 +274,7 @@ fn emit_top_consts(g: &mut CsGen<'_>, opts: &CodegenOptions) -> Result<(), Strin
         .line(&format!("_unicodeChar = {};", opts.unicode_char));
     for c in &ordered {
         let name = g.ctx.const_name(c.id);
-        let val = match &c.init {
-            Some(e) => cs_expr(g, e)?,
-            None => cs_default(g, &c.ty)?,
-        };
+        let val = cs_const_value(g, c)?;
         g.ctx.line(&format!("{name} = {val};"));
     }
     g.ctx.dedent();
@@ -193,25 +307,25 @@ fn emit_cs_main(g: &mut CsGen<'_>, opts: &CodegenOptions) {
         g.ctx
             .line("Console.WriteLine($\"Test summary: {passed} passed, {failed} failed\");");
         g.ctx.line("return failed > 0 ? 1 : 0;");
-    } else if let Some(main_m) = g.ctx.cp.main_method {
-        let mname = g.ctx.method_name(main_m.id);
-        let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "DafnySeq.FromItems(DafnyStr.FromString(\"\"))"
-        } else {
-            ""
-        };
-        if let Some(cid) = main_m.enclosing_datatype {
-            let cname = g.ctx.ty_name(cid);
-            if main_m.is_static {
-                g.ctx.line(&format!("{cname}.{mname}({arg});"));
-            } else {
-                g.ctx.line(&format!("new {cname}().{mname}({arg});"));
-            }
-        } else {
-            g.ctx.line(&format!("{mname}({arg});"));
-        }
-        g.ctx.line("return 0;");
     } else {
+        if let Some(main_m) = g.ctx.cp.main_method {
+            let mname = g.ctx.method_name(main_m.id);
+            let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
+                "DafnySeq.FromItems(DafnyStr.FromString(\"\"))"
+            } else {
+                ""
+            };
+            if let Some(cid) = main_m.enclosing_datatype {
+                let cname = g.ctx.ty_name(cid);
+                if main_m.is_static {
+                    g.ctx.line(&format!("{cname}.{mname}({arg});"));
+                } else {
+                    g.ctx.line(&format!("new {cname}().{mname}({arg});"));
+                }
+            } else {
+                g.ctx.line(&format!("{mname}({arg});"));
+            }
+        }
         g.ctx.line("return 0;");
     }
     g.ctx.dedent();
@@ -221,17 +335,7 @@ fn emit_cs_main(g: &mut CsGen<'_>, opts: &CodegenOptions) {
 fn emit_datatype(g: &mut CsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     let dt_name = g.ctx.ty_name(dt.id);
     let unwrapped = is_erasable_wrapper_dt(g.ctx.cp, dt);
-    let traits = collect_transitive_traits(
-        g.ctx.cp,
-        dt.id,
-        &dt.type_params
-            .iter()
-            .map(|tp| Ty::TypeParam {
-                id: tp.id,
-                name: tp.name.clone(),
-            })
-            .collect::<Vec<_>>(),
-    );
+    let traits = collect_transitive_traits(g.ctx.cp, dt.id, &identity_ty_args(&dt.type_params));
     let mut rt_types = vec![format!("\"{}\"", escape_string_lit(&dt_name, false))];
     let mut iface_list = Vec::new();
     for (tr, _) in &traits {
@@ -338,12 +442,7 @@ fn emit_datatype_ctor(
     let fields: Vec<String> = non_ghost.iter().map(|p| cs_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost
         .iter()
-        .filter(|p| {
-            matches!(
-                g.ctx.cp.unwrap_ty(&p.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            )
-        })
+        .filter(|p| is_string_ty(g.ctx.cp, &p.ty))
         .map(|p| format!("\"{}\"", escape_string_lit(&cs_ident(&p.name), false)))
         .collect();
     let fnames_lit: Vec<String> = fields
@@ -430,14 +529,7 @@ fn emit_datatype_ctor(
 
 fn emit_datatype_consts(g: &mut CsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     let prev_td = std::mem::take(&mut g.type_param_defaults);
-    let mut dt_td_params = Vec::new();
-    for tp in &dt.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            dt_td_params.push(format!("object? {td}"));
-        }
-    }
+    let dt_td_params = bind_td_params(g, &dt.type_params);
     let dt_has_auto_init = !dt_td_params.is_empty();
     let dt_td_s = dt_td_params.join(", ");
     for c in &g.ctx.cp.program.consts {
@@ -446,19 +538,13 @@ fn emit_datatype_consts(g: &mut CsGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
         }
         if c.is_static && enclosing_takes_tp_args(g.ctx.cp, dt.id, true) {
             let fname = cs_ident(&c.name);
-            let val = match &c.init {
-                Some(e) => cs_expr(g, e)?,
-                None => cs_default(g, &c.ty)?,
-            };
+            let val = cs_const_value(g, c)?;
             g.ctx.line(&format!(
                 "public static object? {fname}({dt_td_s}) => {val};"
             ));
         } else if !c.is_static && is_instance_ref_const(g.ctx.cp, c.id).is_some() {
             let fname = cs_ident(&c.name);
-            let val = match &c.init {
-                Some(e) => cs_expr(g, e)?,
-                None => cs_default(g, &c.ty)?,
-            };
+            let val = cs_const_value(g, c)?;
             if dt_has_auto_init {
                 g.ctx
                     .line(&format!("public object? {fname}({dt_td_s}) => {val};"));
@@ -477,29 +563,7 @@ fn emit_trait(g: &mut CsGen<'_>, tr: &TraitHir) -> Result<(), String> {
     g.ctx.line(&format!("public static class {tname} {{"));
     g.ctx.indent();
     if enclosing_takes_tp_args(g.ctx.cp, tr.id, true) {
-        let prev_td = std::mem::take(&mut g.type_param_defaults);
-        let mut tr_td_params = Vec::new();
-        for tp in &tr.type_params {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                tr_td_params.push(format!("object? {td}"));
-            }
-        }
-        let tr_td_s = tr_td_params.join(", ");
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && c.is_static && c.enclosing_type == Some(tr.id) {
-                let fname = cs_ident(&c.name);
-                let val = match &c.init {
-                    Some(e) => cs_expr(g, e)?,
-                    None => cs_default(g, &c.ty)?,
-                };
-                g.ctx.line(&format!(
-                    "public static object? {fname}({tr_td_s}) => {val};"
-                ));
-            }
-        }
-        g.type_param_defaults = prev_td;
+        emit_generic_static_consts(g, tr.id, &tr.type_params)?;
     }
     for fid in &tr.functions {
         if let Some(f) = g.ctx.cp.functions.get(fid).copied()
@@ -548,12 +612,7 @@ fn emit_trait_interface(g: &mut CsGen<'_>, tr: &TraitHir, tname: &str) {
         if !c.is_ghost && !c.is_static && c.enclosing_type == Some(tr.id) {
             let cname = cs_ident(&c.name);
             if enclosing_takes_tp_args(g.ctx.cp, tr.id, false) {
-                let mut ps = Vec::new();
-                for tp in &tr.type_params {
-                    if tp.is_auto_init {
-                        ps.push(format!("object? _td_{}", tp.id));
-                    }
-                }
+                let ps = td_param_decls(&tr.type_params);
                 g.ctx.line(&format!("object? {cname}({});", ps.join(", ")));
             } else {
                 g.ctx.line(&format!("object? {cname} {{ get; }}"));
@@ -566,12 +625,7 @@ fn emit_trait_interface(g: &mut CsGen<'_>, tr: &TraitHir, tname: &str) {
             && !f.is_static
         {
             let fname = g.ctx.fn_name(f.id);
-            let mut ps = Vec::new();
-            for tp in &f.type_params {
-                if tp.is_auto_init {
-                    ps.push(format!("object? _td_{}", tp.id));
-                }
-            }
+            let mut ps = td_param_decls(&f.type_params);
             for p in &f.params {
                 if !p.is_ghost {
                     ps.push(format!("object? {}", cs_ident(&p.name)));
@@ -586,12 +640,7 @@ fn emit_trait_interface(g: &mut CsGen<'_>, tr: &TraitHir, tname: &str) {
             && !m.is_static
         {
             let mname = cs_method_name(g, m.id);
-            let mut ps = Vec::new();
-            for tp in &m.type_params {
-                if tp.is_auto_init {
-                    ps.push(format!("object? _td_{}", tp.id));
-                }
-            }
+            let mut ps = td_param_decls(&m.type_params);
             for p in &m.params {
                 if !p.is_ghost {
                     ps.push(format!("object? {}", cs_ident(&p.name)));
@@ -662,8 +711,6 @@ fn emit_class_ctor(
     };
     let display_esc = escape_string_lit(&display_cls, false);
     let prev_td = std::mem::take(&mut g.type_param_defaults);
-    let mut ctor_td_params = Vec::new();
-    let mut td_map = HashMap::new();
     let mut rt_types = vec![format!("\"{}\"", escape_string_lit(cname, false))];
     for tr in traits {
         rt_types.push(format!(
@@ -684,79 +731,65 @@ fn emit_class_ctor(
     for tp in &cls.type_params {
         if tp.is_auto_init {
             g.ctx.line(&format!("public object? _td_{};", tp.id));
-            ctor_td_params.push(format!("object? _td_{}", tp.id));
-            let fref = format!("this._td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, fref.clone());
-            td_map.insert(tp.id, fref);
+            g.type_param_defaults
+                .insert(tp.id, format!("this._td_{}", tp.id));
         }
     }
-    let identity_args: Vec<Ty> = cls
-        .type_params
-        .iter()
-        .map(|tp| Ty::TypeParam {
-            id: tp.id,
-            name: tp.name.clone(),
-        })
-        .collect();
     let mut tr_td_inits = Vec::new();
-    for (tr, tr_args) in collect_transitive_traits(g.ctx.cp, cls.id, &identity_args) {
+    for (tr, tr_args) in
+        collect_transitive_traits(g.ctx.cp, cls.id, &identity_ty_args(&cls.type_params))
+    {
         for (tr_tp, arg) in tr.type_params.iter().zip(tr_args.iter()) {
             if tr_tp.is_auto_init {
                 g.ctx.line(&format!("public object? _td_{};", tr_tp.id));
                 let val = cs_default(g, arg)?;
                 tr_td_inits.push((tr_tp.id, val));
-                let fref = format!("this._td_{}", tr_tp.id);
-                g.type_param_defaults.insert(tr_tp.id, fref.clone());
-                td_map.insert(tr_tp.id, fref);
+                g.type_param_defaults
+                    .insert(tr_tp.id, format!("this._td_{}", tr_tp.id));
             }
         }
     }
-    let mut seen_fields = HashSet::new();
-    let mut field_inits = Vec::new();
-    for fld in cls
+    let cp = g.ctx.cp;
+    let fields = cls
         .fields
         .iter()
         .chain(traits.iter().flat_map(|t| t.fields.iter()))
-    {
-        if !fld.is_ghost {
-            let fname = cs_ident(&fld.name);
-            if seen_fields.insert(fname.clone()) {
-                g.ctx
-                    .line(&format!("public object? {fname} {{ get; set; }}"));
-                let fdef = cs_default(g, &fld.ty)?;
-                field_inits.push((fname, fdef));
-            }
+        .filter(|fld| !fld.is_ghost)
+        .map(|fld| (&fld.name, &fld.ty));
+    let uninit_consts = std::iter::once(cls.id)
+        .chain(traits.iter().map(|t| t.id))
+        .flat_map(|oid| {
+            cp.program.consts.iter().filter(move |c| {
+                !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) && c.init.is_none()
+            })
+        })
+        .map(|c| (&c.name, &c.ty));
+    let mut seen_fields = HashSet::new();
+    let mut field_inits = Vec::new();
+    for (name, ty) in fields.chain(uninit_consts) {
+        let fname = cs_ident(name);
+        if seen_fields.insert(fname.clone()) {
+            g.ctx
+                .line(&format!("public object? {fname} {{ get; set; }}"));
+            let def = cs_default(g, ty)?;
+            field_inits.push((fname, def));
         }
     }
-    for oid in std::iter::once(cls.id).chain(traits.iter().map(|t| t.id)) {
-        for c in g.ctx.cp.program.consts.iter().filter(|c| {
-            !c.is_ghost && !c.is_static && c.enclosing_type == Some(oid) && c.init.is_none()
-        }) {
-            let fname = cs_ident(&c.name);
-            if seen_fields.insert(fname.clone()) {
-                g.ctx
-                    .line(&format!("public object? {fname} {{ get; set; }}"));
-                let val = cs_default(g, &c.ty)?;
-                field_inits.push((fname, val));
-            }
-        }
-    }
-    emit_class_ctor_body(g, cls, cname, &ctor_td_params, tr_td_inits, field_inits);
-    g.type_param_defaults = prev_td;
-    Ok(td_map)
+    emit_class_ctor_body(g, cls, cname, tr_td_inits, field_inits);
+    Ok(std::mem::replace(&mut g.type_param_defaults, prev_td))
 }
 
 fn emit_class_ctor_body(
     g: &mut CsGen<'_>,
     cls: &ClassHir,
     cname: &str,
-    ctor_td_params: &[String],
     tr_td_inits: Vec<(u32, String)>,
     field_inits: Vec<(String, String)>,
 ) {
     if cls.is_iterator {
         g.ctx.line("private IEnumerator<object?>? _gen;");
     }
+    let ctor_td_params = td_param_decls(&cls.type_params);
     g.ctx
         .line(&format!("public {cname}({}) {{", ctor_td_params.join(", ")));
     g.ctx.indent();
@@ -799,29 +832,7 @@ fn emit_class_members(
     g.type_param_defaults = prev_td;
 
     if enclosing_takes_tp_args(g.ctx.cp, cls.id, true) {
-        let prev_static_td = std::mem::take(&mut g.type_param_defaults);
-        let mut cls_td_params = Vec::new();
-        for tp in &cls.type_params {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                cls_td_params.push(format!("object? {td}"));
-            }
-        }
-        let cls_td_s = cls_td_params.join(", ");
-        for c in &g.ctx.cp.program.consts {
-            if !c.is_ghost && c.is_static && c.enclosing_type == Some(cls.id) {
-                let fname = cs_ident(&c.name);
-                let val = match &c.init {
-                    Some(e) => cs_expr(g, e)?,
-                    None => cs_default(g, &c.ty)?,
-                };
-                g.ctx.line(&format!(
-                    "public static object? {fname}({cls_td_s}) => {val};"
-                ));
-            }
-        }
-        g.type_param_defaults = prev_static_td;
+        emit_generic_static_consts(g, cls.id, &cls.type_params)?;
     }
 
     let mut seen_fns = HashSet::new();
@@ -888,12 +899,7 @@ fn emit_cs_iterator_methods(
         g.ctx.locals.clear();
         g.ctx.local_aliases.clear();
         let mname = g.ctx.method_name(ctor_m.id);
-        let mut params = Vec::new();
-        for tp in &ctor_m.type_params {
-            if tp.is_auto_init {
-                params.push(format!("object? _td_{}", tp.id));
-            }
-        }
+        let mut params = td_param_decls(&ctor_m.type_params);
         let non_ghost_p: Vec<&VarDeclHir> = ctor_m.params.iter().filter(|p| !p.is_ghost).collect();
         for p in &non_ghost_p {
             params.push(format!("object? {}", g.ctx.local_name(p)));
@@ -941,6 +947,60 @@ fn emit_cs_iterator_methods(
     Ok(())
 }
 
+/// Generator state opened by [`begin_member`]; the `prev_*` values are restored after the body.
+struct MemberFrame {
+    params: Vec<String>,
+    value_names: Vec<String>,
+    prev_td: HashMap<u32, String>,
+    prev_this: Option<String>,
+}
+
+/// Resets local naming and binds the receiver, type descriptors, and value parameters.
+fn begin_member(
+    g: &mut CsGen<'_>,
+    class_tds: Option<&HashMap<u32, String>>,
+    explicit_self: bool,
+    enclosing: Option<DefId>,
+    is_static: bool,
+    type_params: &[TypeParamHir],
+    value_params: &[VarDeclHir],
+) -> MemberFrame {
+    g.ctx.locals.clear();
+    g.ctx.local_aliases.clear();
+    let prev_td = std::mem::take(&mut g.type_param_defaults);
+    if let Some(tds) = class_tds {
+        g.type_param_defaults.extend(tds.clone());
+    }
+    let mut params = Vec::new();
+    if explicit_self {
+        params.push("object? _self".to_owned());
+    }
+    let cp = g.ctx.cp;
+    if let Some(oid) = enclosing
+        && enclosing_takes_tp_args(cp, oid, is_static)
+    {
+        params.extend(bind_td_params(g, owner_type_params(cp, oid)));
+    }
+    params.extend(bind_td_params(g, type_params));
+    let mut value_names = Vec::new();
+    for p in value_params.iter().filter(|p| !p.is_ghost) {
+        let pn = g.ctx.local_name(p);
+        params.push(format!("object? {pn}"));
+        value_names.push(pn);
+    }
+    let prev_this = if explicit_self {
+        g.this_override.replace("_self".to_owned())
+    } else {
+        g.this_override.clone()
+    };
+    MemberFrame {
+        params,
+        value_names,
+        prev_td,
+        prev_this,
+    }
+}
+
 fn emit_function_ex(
     g: &mut CsGen<'_>,
     f: &FunctionHir,
@@ -948,49 +1008,22 @@ fn emit_function_ex(
     explicit_self: bool,
     class_tds: Option<&HashMap<u32, String>>,
 ) -> Result<(), String> {
-    g.ctx.locals.clear();
-    g.ctx.local_aliases.clear();
-    let prev_td = std::mem::take(&mut g.type_param_defaults);
-    if let Some(tds) = class_tds {
-        g.type_param_defaults.extend(tds.clone());
-    }
+    let MemberFrame {
+        params,
+        value_names,
+        prev_td,
+        prev_this,
+    } = begin_member(
+        g,
+        class_tds,
+        explicit_self,
+        f.enclosing_datatype,
+        f.is_static,
+        &f.type_params,
+        &f.params,
+    );
     let fname = g.ctx.fn_name(f.id);
-    let mut params = Vec::new();
     let is_static = !in_class || explicit_self || f.is_static;
-    if explicit_self {
-        params.push("object? _self".to_owned());
-    }
-    if let Some(oid) = f.enclosing_datatype
-        && enclosing_takes_tp_args(g.ctx.cp, oid, f.is_static)
-    {
-        for tp in owner_type_params(g.ctx.cp, oid) {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                params.push(format!("object? {td}"));
-            }
-        }
-    }
-    for tp in &f.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            params.push(format!("object? {td}"));
-        }
-    }
-    let mut tail_param_names = Vec::new();
-    for p in &f.params {
-        if !p.is_ghost {
-            let pn = g.ctx.local_name(p);
-            tail_param_names.push(pn.clone());
-            params.push(format!("object? {pn}"));
-        }
-    }
-    let prev_this = if explicit_self {
-        g.this_override.replace("_self".to_owned())
-    } else {
-        g.this_override.clone()
-    };
     let prev_ghost = if let Some(stmts) = &f.by_method {
         std::mem::replace(
             &mut g.ghost_locals,
@@ -1005,7 +1038,7 @@ fn emit_function_ex(
         params.join(", ")
     ));
     g.ctx.indent();
-    emit_function_body(g, f, !is_static, &tail_param_names)?;
+    emit_function_body(g, f, !is_static, &value_names)?;
     g.ctx.dedent();
     g.ctx.line("}");
     g.ghost_locals = prev_ghost;
@@ -1024,34 +1057,18 @@ fn emit_function_body(
         let rets: Vec<VarDeclHir> = f.return_var.iter().cloned().collect();
         for rv in &rets {
             if !rv.is_ghost {
-                let rn = g.ctx.local_name(rv);
-                let def = cs_default(g, &rv.ty)?;
-                g.ctx.line(&format!("object? {rn} = {def};"));
+                emit_default_local(g, rv)?;
             }
         }
         let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
-        let has_tail = stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, f.id, &ret_ids, stmts);
-        if has_tail {
-            let prev_this = if has_implicit_this {
-                g.ctx.line("object? _this = this;");
-                g.this_override.replace("_this".to_owned())
-            } else {
-                g.this_override.clone()
-            };
-            let prev_tail = g.tail_target.replace(TailTarget {
+        if stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, f.id, &ret_ids, stmts) {
+            let tt = TailTarget {
                 id: f.id,
                 ret_ids,
                 param_names: tail_param_names.to_vec(),
                 has_this: !f.is_static,
-            });
-            g.ctx.line("while (true) {");
-            g.ctx.indent();
-            emit_stmt_seq(g, stmts, &rets, true)?;
-            g.ctx.line("break;");
-            g.ctx.dedent();
-            g.ctx.line("}");
-            g.tail_target = prev_tail;
-            g.this_override = prev_this;
+            };
+            emit_cs_tail_stmt_loop(g, tt, has_implicit_this, stmts, &rets)?;
         } else {
             emit_stmt_seq(g, stmts, &rets, false)?;
         }
@@ -1063,12 +1080,7 @@ fn emit_function_body(
         }
     } else if let Some(body) = &f.body {
         if expr_has_tail_fn_call(body, f.id) && !tail_param_names.is_empty() {
-            let prev_this = if has_implicit_this {
-                g.ctx.line("object? _this = this;");
-                g.this_override.replace("_this".to_owned())
-            } else {
-                g.this_override.clone()
-            };
+            let prev_this = bind_tail_this(g, has_implicit_this);
             let tt = TailTarget {
                 id: f.id,
                 ret_ids: Vec::new(),
@@ -1092,6 +1104,37 @@ fn emit_function_body(
     Ok(())
 }
 
+/// Copies `this` into a reassignable `_this` for a tail-call loop; returns the override to restore.
+fn bind_tail_this(g: &mut CsGen<'_>, has_implicit_this: bool) -> Option<String> {
+    if has_implicit_this {
+        g.ctx.line("object? _this = this;");
+        g.this_override.replace("_this".to_owned())
+    } else {
+        g.this_override.clone()
+    }
+}
+
+/// Emits `stmts` as a loop in which tail self-calls to `tt` become `continue`.
+fn emit_cs_tail_stmt_loop(
+    g: &mut CsGen<'_>,
+    tt: TailTarget,
+    has_implicit_this: bool,
+    stmts: &[TypedStmt],
+    all_returns: &[VarDeclHir],
+) -> Result<(), String> {
+    let prev_this = bind_tail_this(g, has_implicit_this);
+    let prev_tail = g.tail_target.replace(tt);
+    g.ctx.line("while (true) {");
+    g.ctx.indent();
+    emit_stmt_seq(g, stmts, all_returns, true)?;
+    g.ctx.line("break;");
+    g.ctx.dedent();
+    g.ctx.line("}");
+    g.tail_target = prev_tail;
+    g.this_override = prev_this;
+    Ok(())
+}
+
 fn emit_method_ex(
     g: &mut CsGen<'_>,
     m: &MethodHir,
@@ -1099,49 +1142,22 @@ fn emit_method_ex(
     explicit_self: bool,
     class_tds: Option<&HashMap<u32, String>>,
 ) -> Result<(), String> {
-    g.ctx.locals.clear();
-    g.ctx.local_aliases.clear();
-    let prev_td = std::mem::take(&mut g.type_param_defaults);
-    if let Some(tds) = class_tds {
-        g.type_param_defaults.extend(tds.clone());
-    }
+    let MemberFrame {
+        params,
+        value_names,
+        prev_td,
+        prev_this,
+    } = begin_member(
+        g,
+        class_tds,
+        explicit_self,
+        m.enclosing_datatype,
+        m.is_static,
+        &m.type_params,
+        &m.params,
+    );
     let mname = cs_method_name(g, m.id);
-    let mut params = Vec::new();
     let is_static = !in_class || explicit_self || m.is_static;
-    if explicit_self {
-        params.push("object? _self".to_owned());
-    }
-    if let Some(oid) = m.enclosing_datatype
-        && enclosing_takes_tp_args(g.ctx.cp, oid, m.is_static)
-    {
-        for tp in owner_type_params(g.ctx.cp, oid) {
-            if tp.is_auto_init {
-                let td = format!("_td_{}", tp.id);
-                g.type_param_defaults.insert(tp.id, td.clone());
-                params.push(format!("object? {td}"));
-            }
-        }
-    }
-    for tp in &m.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            g.type_param_defaults.insert(tp.id, td.clone());
-            params.push(format!("object? {td}"));
-        }
-    }
-    let mut tail_param_names = Vec::new();
-    for p in &m.params {
-        if !p.is_ghost {
-            let pn = g.ctx.local_name(p);
-            tail_param_names.push(pn.clone());
-            params.push(format!("object? {pn}"));
-        }
-    }
-    let prev_this = if explicit_self {
-        g.this_override.replace("_self".to_owned())
-    } else {
-        g.this_override.clone()
-    };
     let prev_ghost = if let Some(body) = &m.body {
         std::mem::replace(
             &mut g.ghost_locals,
@@ -1158,7 +1174,7 @@ fn emit_method_ex(
         params.join(", ")
     ));
     g.ctx.indent();
-    emit_method_body(g, m, &rets, !is_static, tail_param_names)?;
+    emit_method_body(g, m, &rets, !is_static, value_names)?;
     g.ctx.dedent();
     g.ctx.line("}");
     g.ghost_locals = prev_ghost;
@@ -1175,45 +1191,25 @@ fn emit_method_body(
     tail_param_names: Vec<String>,
 ) -> Result<(), String> {
     for r in rets {
-        let rn = g.ctx.local_name(r);
-        let def = cs_default(g, &r.ty)?;
-        g.ctx.line(&format!("object? {rn} = {def};"));
+        emit_default_local(g, r)?;
     }
     if let Some(body) = &m.body {
         let ret_ids: Vec<LocalId> = rets.iter().map(|r| r.id).collect();
-        let has_tail = stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, m.id, &ret_ids, body);
-        if has_tail {
-            let prev_this = if has_implicit_this {
-                g.ctx.line("object? _this = this;");
-                g.this_override.replace("_this".to_owned())
-            } else {
-                g.this_override.clone()
-            };
-            let prev_tail = g.tail_target.replace(TailTarget {
+        if stmts_have_tail_self_call(g.ctx.cp, &g.ghost_locals, m.id, &ret_ids, body) {
+            let tt = TailTarget {
                 id: m.id,
                 ret_ids,
                 param_names: tail_param_names,
                 has_this: !m.is_static,
-            });
-            g.ctx.line("while (true) {");
-            g.ctx.indent();
-            emit_stmt_seq(g, body, &m.returns, true)?;
-            g.ctx.line("break;");
-            g.ctx.dedent();
-            g.ctx.line("}");
-            g.tail_target = prev_tail;
-            g.this_override = prev_this;
+            };
+            emit_cs_tail_stmt_loop(g, tt, has_implicit_this, body, &m.returns)?;
         } else {
             emit_stmt_seq(g, body, &m.returns, false)?;
         }
     }
-    if rets.len() == 1 {
-        let rn = g.ctx.local_name(rets[0]);
-        g.ctx.line(&format!("return {rn};"));
-    } else if rets.len() > 1 {
-        let rs: Vec<String> = rets.iter().map(|r| g.ctx.local_name(r)).collect();
-        g.ctx
-            .line(&format!("return new object?[] {{ {} }};", rs.join(", ")));
+    if !rets.is_empty() {
+        let names: Vec<String> = rets.iter().map(|r| g.ctx.local_name(r)).collect();
+        emit_cs_return_line(g, &names);
     }
     Ok(())
 }
@@ -1259,10 +1255,7 @@ fn emit_stmt_tail(
             then_branch,
             else_branch,
         } => {
-            let cs = match cond {
-                None => "true".to_owned(),
-                Some(c) => format!("DafnyBool({})", cs_expr(g, c)?),
-            };
+            let cs = cs_guard(g, cond.as_ref())?;
             g.ctx.line(&format!("if ({cs}) {{"));
             g.ctx.indent();
             emit_stmt_seq(g, then_branch, all_returns, true)?;
@@ -1279,25 +1272,7 @@ fn emit_stmt_tail(
             Ok(true)
         }
         TypedStmtKind::Match { scrutinee, cases } => {
-            let sc_tmp = g.ctx.fresh_tmp("_m");
-            let sc = cs_expr(g, scrutinee)?;
-            g.ctx.line(&format!("object? {sc_tmp} = DafnyForce({sc});"));
-            for (idx, c) in cases.iter().enumerate() {
-                g.ctx.register_pattern_aliases(&c.pattern);
-                let kw = if idx == 0 { "if" } else { "} else if" };
-                let mut binds = Vec::new();
-                let cond = cs_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
-                g.ctx.line(&format!("{kw} ({cond}) {{"));
-                g.ctx.indent();
-                for (n, e) in binds {
-                    g.ctx.line(&format!("object? {n} = {e};"));
-                }
-                emit_stmt_seq(g, &c.body, all_returns, true)?;
-                g.ctx.dedent();
-            }
-            if !cases.is_empty() {
-                g.ctx.line("}");
-            }
+            emit_match_stmt(g, scrutinee, cases, all_returns, true)?;
             Ok(true)
         }
         TypedStmtKind::MethodCall {
@@ -1344,16 +1319,13 @@ fn emit_cs_tail_continue(
     receiver: Option<&TypedExpr>,
     args: &[&TypedExpr],
 ) -> Result<(), String> {
-    let mut vals = Vec::with_capacity(args.len());
-    for a in args {
-        vals.push(cs_expr(g, a)?);
-    }
+    let mut vals = cs_exprs(g, args.iter().copied())?;
     let mut names = tt.param_names.clone();
     if tt.has_this
         && let Some(recv) = receiver
     {
         let rv = cs_expr(g, recv)?;
-        let this_s = g.this_override.as_deref().unwrap_or("this").to_owned();
+        let this_s = cs_this(g);
         if rv != this_s {
             names.push(this_s);
             vals.push(rv);
@@ -1421,15 +1393,7 @@ fn emit_cs_tail_fn_expr(
             let sc = cs_expr(g, scrutinee)?;
             g.ctx.line(&format!("object? {sc_tmp} = DafnyForce({sc});"));
             for (idx, c) in cases.iter().enumerate() {
-                g.ctx.register_pattern_aliases(&c.pattern);
-                let kw = if idx == 0 { "if" } else { "} else if" };
-                let mut binds = Vec::new();
-                let cond = cs_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
-                g.ctx.line(&format!("{kw} ({cond}) {{"));
-                g.ctx.indent();
-                for (n, e) in binds {
-                    g.ctx.line(&format!("object? {n} = {e};"));
-                }
+                open_match_arm(g, idx, &sc_tmp, &c.pattern)?;
                 emit_cs_tail_fn_expr(g, &c.body, tt)?;
                 g.ctx.dedent();
             }
@@ -1459,7 +1423,7 @@ pub(crate) fn emit_stmt(
     if let Some(ref lbl) = dafny_label
         && !matches!(
             stmt.kind,
-            TypedStmtKind::Block(_) | TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
+            TypedStmtKind::While { .. } | TypedStmtKind::For { .. }
         )
     {
         let brk = g.ctx.fresh_tmp("_brk");
@@ -1489,7 +1453,7 @@ fn emit_stmt_inner(
     dafny_label: Option<String>,
 ) -> Result<(), String> {
     match &stmt.kind {
-        TypedStmtKind::Block(stmts) => emit_block_stmt(g, stmts, all_returns, dafny_label),
+        TypedStmtKind::Block(stmts) => emit_stmt_seq(g, stmts, all_returns, false),
         TypedStmtKind::VarDecl { vars, init } => emit_var_decl(g, vars, init.as_ref()),
         TypedStmtKind::Assign { lhs, rhs } => emit_assign(g, lhs, rhs),
         TypedStmtKind::MethodCall {
@@ -1539,7 +1503,7 @@ fn emit_stmt_inner(
             emit_for_stmt(g, &spec, all_returns)
         }
         TypedStmtKind::Match { scrutinee, cases } => {
-            emit_match_stmt(g, scrutinee, cases, all_returns)
+            emit_match_stmt(g, scrutinee, cases, all_returns, false)
         }
         _ => emit_stmt_misc(g, stmt, all_returns),
     }
@@ -1635,10 +1599,7 @@ fn emit_print_stmt(g: &mut CsGen<'_>, args: &[TypedExpr]) -> Result<(), String> 
         .iter()
         .map(|a| {
             let s = cs_expr(g, a)?;
-            if matches!(
-                g.ctx.cp.unwrap_ty(&a.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            ) {
+            if is_string_ty(g.ctx.cp, &a.ty) {
                 Ok(format!("DafnyPrintStr({s})"))
             } else {
                 Ok(s)
@@ -1649,34 +1610,6 @@ fn emit_print_stmt(g: &mut CsGen<'_>, args: &[TypedExpr]) -> Result<(), String> 
     Ok(())
 }
 
-fn emit_block_stmt(
-    g: &mut CsGen<'_>,
-    stmts: &[TypedStmt],
-    all_returns: &[VarDeclHir],
-    dafny_label: Option<String>,
-) -> Result<(), String> {
-    if let Some(lbl) = dafny_label {
-        let brk = g.ctx.fresh_tmp("_brk");
-        g.ctx.loop_stack.push(LoopFrame {
-            dafny_label: Some(lbl),
-            break_label: brk.clone(),
-            continue_label: String::new(),
-            is_loop: false,
-            is_rust_for_step: false,
-        });
-        g.ctx.line("{");
-        g.ctx.indent();
-        emit_stmt_seq(g, stmts, all_returns, false)?;
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.line(&format!("{brk}: ;"));
-        g.ctx.loop_stack.pop();
-    } else {
-        emit_stmt_seq(g, stmts, all_returns, false)?;
-    }
-    Ok(())
-}
-
 fn emit_if_stmt(
     g: &mut CsGen<'_>,
     cond: Option<&TypedExpr>,
@@ -1684,10 +1617,7 @@ fn emit_if_stmt(
     else_branch: Option<&TypedStmt>,
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", cs_expr(g, c)?),
-    };
+    let cs = cs_guard(g, cond)?;
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, false)?;
@@ -1728,10 +1658,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", cs_expr(g, c)?),
-    };
+    let cs = cs_guard(g, cond)?;
     let brk = g.ctx.fresh_tmp("_brk");
     let step_lbl = g.ctx.fresh_tmp("_cont");
     g.ctx.loop_stack.push(LoopFrame {
@@ -1823,44 +1750,30 @@ fn emit_var_decl(
     if exec.is_empty() {
         return Ok(());
     }
-    match init {
-        Some(TypedVarInit::Assign(rhss)) => {
-            if let Some(pairs) = exec_var_decl_inits(vars, rhss) {
-                for (v, r) in pairs {
-                    if g.ghost_locals.contains(&v.id) {
-                        continue;
-                    }
-                    let vn = g.ctx.local_name(v);
-                    let rs = match r {
-                        TypedAssignRhs::Expr(e) => cs_expr(g, e)?,
-                        TypedAssignRhs::Havoc(_) => cs_default(g, &v.ty)?,
-                    };
-                    g.ctx.line(&format!("object? {vn} = {rs};"));
-                }
-            } else {
-                for v in exec {
-                    let vn = g.ctx.local_name(v);
-                    let def = cs_default(g, &v.ty)?;
-                    g.ctx.line(&format!("object? {vn} = {def};"));
-                }
+    let pairs = match init {
+        Some(TypedVarInit::Assign(rhss)) => exec_var_decl_inits(vars, rhss),
+        _ => None,
+    };
+    if let Some(pairs) = pairs {
+        for (v, r) in pairs {
+            if g.ghost_locals.contains(&v.id) {
+                continue;
             }
+            let vn = g.ctx.local_name(v);
+            let rs = match r {
+                TypedAssignRhs::Expr(e) => cs_expr(g, e)?,
+                TypedAssignRhs::Havoc(_) => cs_default(g, &v.ty)?,
+            };
+            g.ctx.line(&format!("object? {vn} = {rs};"));
         }
-        Some(TypedVarInit::SuchThat { predicate, .. }) => {
-            let mut info = Vec::with_capacity(exec.len());
-            for v in exec {
-                let vn = g.ctx.local_name(v);
-                let def = cs_default(g, &v.ty)?;
-                g.ctx.line(&format!("object? {vn} = {def};"));
-                info.push((v.id, vn, v.ty.clone()));
-            }
-            emit_cs_such_that_stmt(g, &info, predicate)?;
+    } else {
+        let mut declared = Vec::with_capacity(exec.len());
+        for v in exec {
+            let vn = emit_default_local(g, v)?;
+            declared.push((v.id, vn, v.ty.clone()));
         }
-        None => {
-            for v in exec {
-                let vn = g.ctx.local_name(v);
-                let def = cs_default(g, &v.ty)?;
-                g.ctx.line(&format!("object? {vn} = {def};"));
-            }
+        if let Some(TypedVarInit::SuchThat { predicate, .. }) = init {
+            emit_cs_such_that_stmt(g, &declared, predicate)?;
         }
     }
     Ok(())
@@ -1989,9 +1902,10 @@ fn emit_method_call(
         m_hir.map_or(&[][..], |m| m.type_params.as_slice()),
         type_args,
     )?);
-    for a in exec_call_args(m_hir.map(|m| m.params.as_slice()), args) {
-        cargs.push(cs_expr(g, a)?);
-    }
+    cargs.extend(cs_exprs(
+        g,
+        exec_call_args(m_hir.map(|m| m.params.as_slice()), args),
+    )?);
     let call = cs_member_call_expr(
         g,
         &mname,
@@ -2028,38 +1942,16 @@ fn emit_return_stmt(
     values: &[TypedExpr],
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    if values.is_empty() {
-        let exec_rets: Vec<String> = all_returns
+    let results: Vec<String> = if values.is_empty() {
+        all_returns
             .iter()
             .filter(|r| !r.is_ghost)
             .map(|r| g.ctx.local_name(r))
-            .collect();
-        if exec_rets.is_empty() {
-            g.ctx.line("return;");
-        } else if exec_rets.len() == 1 {
-            g.ctx.line(&format!("return {};", exec_rets[0]));
-        } else {
-            g.ctx.line(&format!(
-                "return new object?[] {{ {} }};",
-                exec_rets.join(", ")
-            ));
-        }
-        return Ok(());
-    }
-    let exec_vals = exec_return_values(all_returns, values);
-    if exec_vals.is_empty() {
-        g.ctx.line("return;");
-    } else if exec_vals.len() == 1 {
-        let v = cs_expr(g, exec_vals[0])?;
-        g.ctx.line(&format!("return {v};"));
+            .collect()
     } else {
-        let vs: Vec<String> = exec_vals
-            .iter()
-            .map(|v| cs_expr(g, v))
-            .collect::<Result<_, _>>()?;
-        g.ctx
-            .line(&format!("return new object?[] {{ {} }};", vs.join(", ")));
-    }
+        cs_exprs(g, exec_return_values(all_returns, values))?
+    };
+    emit_cs_return_line(g, &results);
     Ok(())
 }
 
@@ -2068,25 +1960,37 @@ fn emit_match_stmt(
     scrutinee: &TypedExpr,
     cases: &[bayleaf_resolve::hir::TypedMatchCaseStmt],
     all_returns: &[VarDeclHir],
+    in_tail: bool,
 ) -> Result<(), String> {
     let sc_tmp = g.ctx.fresh_tmp("_m");
     let sc = cs_expr(g, scrutinee)?;
     g.ctx.line(&format!("object? {sc_tmp} = DafnyForce({sc});"));
     for (idx, c) in cases.iter().enumerate() {
-        g.ctx.register_pattern_aliases(&c.pattern);
-        let kw = if idx == 0 { "if" } else { "} else if" };
-        let mut binds = Vec::new();
-        let cond = cs_pattern_cond(g, &sc_tmp, &c.pattern, &mut binds)?;
-        g.ctx.line(&format!("{kw} ({cond}) {{"));
-        g.ctx.indent();
-        for (name, e) in binds {
-            g.ctx.line(&format!("object? {name} = {e};"));
-        }
-        emit_stmt_seq(g, &c.body, all_returns, false)?;
+        open_match_arm(g, idx, &sc_tmp, &c.pattern)?;
+        emit_stmt_seq(g, &c.body, all_returns, in_tail)?;
         g.ctx.dedent();
     }
     if !cases.is_empty() {
         g.ctx.line("}");
+    }
+    Ok(())
+}
+
+/// Opens the `if`/`else if` arm for `pattern` and declares its bindings; the caller dedents.
+fn open_match_arm(
+    g: &mut CsGen<'_>,
+    idx: usize,
+    scrut: &str,
+    pattern: &TypedPattern,
+) -> Result<(), String> {
+    g.ctx.register_pattern_aliases(pattern);
+    let kw = if idx == 0 { "if" } else { "} else if" };
+    let mut binds = Vec::new();
+    let cond = cs_pattern_cond(g, scrut, pattern, &mut binds)?;
+    g.ctx.line(&format!("{kw} ({cond}) {{"));
+    g.ctx.indent();
+    for (name, e) in binds {
+        g.ctx.line(&format!("object? {name} = {e};"));
     }
     Ok(())
 }
@@ -2133,16 +2037,11 @@ fn cs_pattern_cond(
         }
         TypedPattern::Tuple { elems, ty, .. } => {
             let mut conds = vec![format!("({scrut} is DafnyTuple)")];
-            if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
-                for (c_idx, orig_idx) in ids.into_iter().enumerate() {
-                    if let Some(sub) = elems.get(orig_idx) {
-                        let access = format!("DafnyForce(((DafnyTuple){scrut}!).Elems[{c_idx}])");
-                        conds.push(cs_pattern_cond(g, &access, sub, bindings)?);
-                    }
-                }
-            } else {
-                for (i, sub) in elems.iter().enumerate() {
-                    let access = format!("DafnyForce(((DafnyTuple){scrut}!).Elems[{i}])");
+            let ids =
+                compiled_tuple_indices(g.ctx.cp, ty).unwrap_or_else(|| (0..elems.len()).collect());
+            for (c_idx, orig_idx) in ids.into_iter().enumerate() {
+                if let Some(sub) = elems.get(orig_idx) {
+                    let access = format!("DafnyForce(((DafnyTuple){scrut}!).Elems[{c_idx}])");
                     conds.push(cs_pattern_cond(g, &access, sub, bindings)?);
                 }
             }
@@ -2372,16 +2271,7 @@ fn cs_const_ref_expr(
 ) -> Result<String, String> {
     if let Some(c) = is_instance_ref_const(g.ctx.cp, id) {
         let fname = cs_ident(&c.name);
-        let owner = c.enclosing_type.map_or_else(
-            || "object".to_owned(),
-            |eid| {
-                if g.ctx.cp.traits.contains_key(&eid) {
-                    format!("I_{}", g.ctx.ty_name(eid))
-                } else {
-                    g.ctx.ty_name(eid)
-                }
-            },
-        );
+        let owner = cs_owner_type(g, c.enclosing_type);
         let recv_s = if let Some(rec) = receiver {
             format!("(({owner})DafnyForce({})!)", cs_expr(g, rec)?)
         } else if let Some(ovr) = &g.this_override {
@@ -2414,20 +2304,11 @@ fn cs_const_ref_expr(
 }
 
 fn cs_tuple_expr(g: &mut CsGen<'_>, ty: &Ty, elems: &[TypedExpr]) -> Result<String, String> {
-    let es: Vec<String> = if let Some(ids) = compiled_tuple_indices(g.ctx.cp, ty) {
-        let mut out = Vec::with_capacity(ids.len());
-        for i in ids {
-            if let Some(e) = elems.get(i) {
-                out.push(cs_expr(g, e)?);
-            }
-        }
-        out
-    } else {
-        elems
-            .iter()
-            .map(|e| cs_expr(g, e))
-            .collect::<Result<_, _>>()?
-    };
+    let compiled: Vec<&TypedExpr> = compiled_tuple_indices(g.ctx.cp, ty).map_or_else(
+        || elems.iter().collect(),
+        |ids| ids.into_iter().filter_map(|i| elems.get(i)).collect(),
+    );
+    let es = cs_exprs(g, compiled)?;
     Ok(format!("new DafnyTuple({})", es.join(", ")))
 }
 
@@ -2458,14 +2339,8 @@ fn cs_unary_expr(
 fn cs_collection_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::SeqDisplay(elems) => {
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| cs_expr(g, e))
-                .collect::<Result<_, _>>()?;
-            if matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            ) {
+            let es = cs_exprs(g, elems)?;
+            if is_string_ty(g.ctx.cp, &expr.ty) {
                 let parts: Vec<String> = es
                     .into_iter()
                     .map(|e| format!("DafnyCharCode({e})"))
@@ -2485,11 +2360,7 @@ fn cs_collection_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Str
             let f_v = g.ctx.fresh_tmp("_f");
             let i_v = g.ctx.fresh_tmp("_i");
             let acc_v = g.ctx.fresh_tmp("_acc");
-            let is_str = matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            );
-            if is_str {
+            if is_string_ty(g.ctx.cp, &expr.ty) {
                 Ok(format!(
                     "((Func<object?>)(() => {{ int {n_v} = (int)DafnyInt({ls}); var {f_v} = (DafnyFn)DafnyForce({is})!; var {acc_v} = new int[{n_v}]; for (int {i_v} = 0; {i_v} < {n_v}; {i_v}++) {acc_v}[{i_v}] = DafnyCharCode({f_v}.Apply((BigInteger){i_v})); return DafnyStr.FromUnits({acc_v}); }}))()"
                 ))
@@ -2503,17 +2374,11 @@ fn cs_collection_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Str
             if *is_iset {
                 return Err("infinite set (`iset`) is not supported in C# codegen".to_owned());
             }
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| cs_expr(g, e))
-                .collect::<Result<_, _>>()?;
+            let es = cs_exprs(g, elems)?;
             Ok(format!("DafnySet.FromItems({})", es.join(", ")))
         }
         TypedExprKind::MultiSetDisplay(elems) => {
-            let es: Vec<String> = elems
-                .iter()
-                .map(|e| cs_expr(g, e))
-                .collect::<Result<_, _>>()?;
+            let es = cs_exprs(g, elems)?;
             Ok(format!("DafnyMultiSet.FromItems({})", es.join(", ")))
         }
         TypedExprKind::MultiSetFrom(inner) => {
@@ -2629,10 +2494,7 @@ fn cs_datatype_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Strin
                 return Err("missing constructor in C# datatype".to_owned());
             };
             let cname = cs_ident(&ctor.name);
-            let cargs: Vec<String> = exec_ctor_args(ctor, args)
-                .into_iter()
-                .map(|(_, a)| cs_expr(g, a))
-                .collect::<Result<_, _>>()?;
+            let cargs = cs_exprs(g, exec_ctor_args(ctor, args).into_iter().map(|(_, a)| a))?;
             let call = format!("new {dt_name}._C_{cname}({})", cargs.join(", "));
             if dt.is_codatatype {
                 Ok(wrap_cs_free_captures(
@@ -2781,10 +2643,7 @@ fn cs_call_and_heap_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, 
         } => cs_fn_call_expr(g, *func, type_args, receiver.as_deref(), args, &expr.ty),
         TypedExprKind::Apply { callee, args } => {
             let cs = cs_expr(g, callee)?;
-            let as_s: Vec<String> = args
-                .iter()
-                .map(|a| cs_expr(g, a))
-                .collect::<Result<_, _>>()?;
+            let as_s = cs_exprs(g, args)?;
             Ok(format!(
                 "((DafnyFn)DafnyForce({cs})!).Apply({})",
                 as_s.join(", ")
@@ -2888,9 +2747,10 @@ fn cs_fn_call_expr(
     {
         return cs_fn_arrow_wrapper(g, f, &fname, receiver, expr_ty, &mut cargs);
     }
-    for a in exec_call_args(f_hir.map(|f| f.params.as_slice()), args) {
-        cargs.push(cs_expr(g, a)?);
-    }
+    cargs.extend(cs_exprs(
+        g,
+        exec_call_args(f_hir.map(|f| f.params.as_slice()), args),
+    )?);
     cs_member_call_expr(
         g,
         &fname,
@@ -2914,10 +2774,7 @@ fn cs_member_call_expr(
         && !is_static
         && g.ctx.cp.newtypes.contains_key(&oid)
     {
-        let recv_s = match receiver {
-            Some(r) => cs_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
-        };
+        let recv_s = cs_receiver_or_this(g, receiver)?;
         let all_args = if args_s.is_empty() {
             recv_s
         } else {
@@ -2926,39 +2783,19 @@ fn cs_member_call_expr(
         return Ok(format!("{}.{member_name}({all_args})", g.ctx.ty_name(oid)));
     }
     if !is_static && let Some(recv) = receiver {
-        let owner = enclosing.map_or_else(
-            || "object".to_owned(),
-            |eid| {
-                if g.ctx.cp.traits.contains_key(&eid) {
-                    format!("I_{}", g.ctx.ty_name(eid))
-                } else {
-                    g.ctx.ty_name(eid)
-                }
-            },
-        );
+        let owner = cs_owner_type(g, enclosing);
         Ok(format!(
             "(({owner})DafnyForce({})!).{member_name}({args_s})",
             cs_expr(g, recv)?
         ))
     } else if !is_static && enclosing.is_some() {
-        g.this_override.as_ref().map_or_else(
-            || Ok(format!("this.{member_name}({args_s})")),
+        Ok(g.this_override.as_ref().map_or_else(
+            || format!("this.{member_name}({args_s})"),
             |ovr| {
-                let owner = enclosing.map_or_else(
-                    || "object".to_owned(),
-                    |eid| {
-                        if g.ctx.cp.traits.contains_key(&eid) {
-                            format!("I_{}", g.ctx.ty_name(eid))
-                        } else {
-                            g.ctx.ty_name(eid)
-                        }
-                    },
-                );
-                Ok(format!(
-                    "(({owner})DafnyForce({ovr})!).{member_name}({args_s})"
-                ))
+                let owner = cs_owner_type(g, enclosing);
+                format!("(({owner})DafnyForce({ovr})!).{member_name}({args_s})")
             },
-        )
+        ))
     } else if let Some(oid) = enclosing {
         Ok(format!("{}.{member_name}({args_s})", g.ctx.ty_name(oid)))
     } else {
@@ -2974,29 +2811,15 @@ fn cs_fn_arrow_wrapper(
     expr_ty: &Ty,
     cargs: &mut Vec<String>,
 ) -> Result<String, String> {
-    let disp = match g.ctx.cp.unwrap_ty(expr_ty) {
-        Ty::Arrow { params, ret, .. } => {
-            escape_string_lit(&cs_arrow_display_name(g.ctx.cp, params, ret), false)
-        }
-        _ => "Function".to_owned(),
-    };
-    let mut pnames = Vec::new();
-    for p in &f.params {
-        if !p.is_ghost {
-            let idx = pnames.len();
-            pnames.push(format!("_fa[{idx}]"));
-        }
-    }
-    cargs.extend(pnames);
+    let disp = cs_fn_display(g.ctx.cp, expr_ty);
+    let arity = f.params.iter().filter(|p| !p.is_ghost).count();
+    cargs.extend((0..arity).map(|idx| format!("_fa[{idx}]")));
     let args_s = cargs.join(", ");
     if let Some(oid) = f.enclosing_datatype
         && !f.is_static
         && g.ctx.cp.newtypes.contains_key(&oid)
     {
-        let rs = match receiver {
-            Some(r) => cs_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
-        };
+        let rs = cs_receiver_or_this(g, receiver)?;
         let nname = g.ctx.ty_name(oid);
         let rv = g.ctx.fresh_tmp("_r");
         let all_args = if args_s.is_empty() {
@@ -3009,20 +2832,8 @@ fn cs_fn_arrow_wrapper(
         ));
     }
     if !f.is_static && (receiver.is_some() || f.enclosing_datatype.is_some()) {
-        let rs = match receiver {
-            Some(r) => cs_expr(g, r)?,
-            None => g.this_override.as_deref().unwrap_or("this").to_owned(),
-        };
-        let owner = f.enclosing_datatype.map_or_else(
-            || "object".to_owned(),
-            |eid| {
-                if g.ctx.cp.traits.contains_key(&eid) {
-                    format!("I_{}", g.ctx.ty_name(eid))
-                } else {
-                    g.ctx.ty_name(eid)
-                }
-            },
-        );
+        let rs = cs_receiver_or_this(g, receiver)?;
+        let owner = cs_owner_type(g, f.enclosing_datatype);
         let rv = g.ctx.fresh_tmp("_r");
         Ok(format!(
             "((Func<object?, object?>)({rv} => new DafnyFn(_fa => (({owner})DafnyForce({rv})!).{fname}({args_s}), \"{disp}\")))({rs})"
@@ -3037,9 +2848,18 @@ fn cs_fn_arrow_wrapper(
     }
 }
 
+fn cs_fn_display(cp: &CompiledProgram<'_>, ty: &Ty) -> String {
+    match cp.unwrap_ty(ty) {
+        Ty::Arrow { params, ret, .. } => {
+            escape_string_lit(&cs_arrow_display_name(cp, params, ret), false)
+        }
+        _ => "Function".to_owned(),
+    }
+}
+
 fn cs_tp_default_args(
     g: &mut CsGen<'_>,
-    tps: &[bayleaf_resolve::hir::TypeParamHir],
+    tps: &[TypeParamHir],
     type_args: &[Ty],
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -3066,10 +2886,7 @@ fn cs_index_and_member_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<Strin
                 let i0 = cs_expr(g, &indices[0])?;
                 return Ok(format!("DafnySeqAt({rs}, {i0})"));
             }
-            let idxs: Vec<String> = indices
-                .iter()
-                .map(|i| cs_expr(g, i))
-                .collect::<Result<_, _>>()?;
+            let idxs = cs_exprs(g, indices)?;
             Ok(format!(
                 "((DafnyArray)DafnyForce({rs})!).Get({})",
                 idxs.join(", ")
@@ -3099,10 +2916,7 @@ fn cs_index_and_member_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<Strin
                 None => "null".to_owned(),
                 Some(e) => cs_expr(g, e)?,
             };
-            let is_str = matches!(
-                g.ctx.cp.unwrap_ty(&expr.ty),
-                Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-            );
+            let is_str = is_string_ty(g.ctx.cp, &expr.ty);
             Ok(format!("DafnySeqSlice({rs}, {ss}, {es}, {is_str})"))
         }
         TypedExprKind::MapMember { receiver, member } => {
@@ -3140,10 +2954,10 @@ fn cs_new_object(
             return Ok(alloc);
         }
         let mname = cs_method_name(g, ctor);
-        let cargs: Vec<String> = exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args)
-            .into_iter()
-            .map(|a| cs_expr(g, a))
-            .collect::<Result<_, _>>()?;
+        let cargs = cs_exprs(
+            g,
+            exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args),
+        )?;
         let obj = g.ctx.fresh_tmp("_o");
         Ok(format!(
             "((Func<object?>)(() => {{ var {obj} = {alloc}; {obj}.{mname}({}); return {obj}; }}))()",
@@ -3152,6 +2966,13 @@ fn cs_new_object(
     } else {
         Ok(alloc)
     }
+}
+
+/// Expression building a one-dimensional `DafnyArray` from the sequence `es`, using local `sv`.
+fn cs_array_from_seq(sv: &str, es: &str) -> String {
+    format!(
+        "((Func<object?>)(() => {{ var {sv} = DafnyForce({es}); if ({sv} is DafnyStr _st) {{ var _a = new object?[_st.Length]; for (int _i = 0; _i < _a.Length; _i++) _a[_i] = _st.At(_i); return new DafnyArray(_a, new int[] {{ _a.Length }}); }} var _q = (DafnySeq){sv}!; return new DafnyArray(_q.Elems.ToArray(), new int[] {{ _q.Count }}); }}))()"
+    )
 }
 
 fn cs_new_array(
@@ -3166,9 +2987,7 @@ fn cs_new_array(
             Some(e) => {
                 let sv = g.ctx.fresh_tmp("_sv");
                 let es = cs_expr(g, e)?;
-                Ok(format!(
-                    "((Func<object?>)(() => {{ var {sv} = DafnyForce({es}); if ({sv} is DafnyStr _st) {{ var _a = new object?[_st.Length]; for (int _i = 0; _i < _a.Length; _i++) _a[_i] = _st.At(_i); return new DafnyArray(_a, new int[] {{ _a.Length }}); }} var _q = (DafnySeq){sv}!; return new DafnyArray(_q.Elems.ToArray(), new int[] {{ _q.Count }}); }}))()"
-                ))
+                Ok(cs_array_from_seq(&sv, &es))
             }
         };
     }
@@ -3179,9 +2998,7 @@ fn cs_new_array(
         {
             let es = cs_expr(g, e)?;
             let sv = g.ctx.fresh_tmp("_s");
-            return Ok(format!(
-                "((Func<object?>)(() => {{ var {sv} = DafnyForce({es}); if ({sv} is DafnyStr _st) {{ var _a = new object?[_st.Length]; for (int _i = 0; _i < _a.Length; _i++) _a[_i] = _st.At(_i); return new DafnyArray(_a, new int[] {{ _a.Length }}); }} var _q = (DafnySeq){sv}!; return new DafnyArray(_q.Elems.ToArray(), new int[] {{ _q.Count }}); }}))()"
-            ));
+            return Ok(cs_array_from_seq(&sv, &es));
         }
         let n_v = g.ctx.fresh_tmp("_n");
         let a_v = g.ctx.fresh_tmp("_a");
@@ -3297,12 +3114,7 @@ fn cs_control_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, String
                 let _ = write!(decls, "object? {pn} = _la[{i}]; ");
             }
             let bs = cs_expr(g, body)?;
-            let disp = match g.ctx.cp.unwrap_ty(&expr.ty) {
-                Ty::Arrow { params, ret, .. } => {
-                    escape_string_lit(&cs_arrow_display_name(g.ctx.cp, params, ret), false)
-                }
-                _ => "Function".to_owned(),
-            };
+            let disp = cs_fn_display(g.ctx.cp, &expr.ty);
             let fn_e = format!("new DafnyFn(_la => {{ {decls}return {bs}; }}, \"{disp}\")");
             Ok(wrap_cs_free_captures(g, body, &bound, &fn_e))
         }

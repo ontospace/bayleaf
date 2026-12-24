@@ -350,6 +350,23 @@ impl Writer {
     fn write_str(&mut self, s: &str) {
         self.write_bytes(s.as_bytes());
     }
+
+    fn write_opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
+        match v {
+            None => self.write_u8(0),
+            Some(v) => {
+                self.write_u8(1);
+                f(self, v);
+            }
+        }
+    }
+
+    fn write_list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        self.write_u64(items.len() as u64);
+        for item in items {
+            f(self, item);
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -400,6 +417,26 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.read_bytes()?).ok()
     }
 
+    /// `None` means corrupt input; `Some(None)` is an encoded absent value.
+    #[allow(clippy::option_option)]
+    fn read_opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        match self.read_u8()? {
+            0 => Some(None),
+            1 => f(self).map(Some),
+            _ => None,
+        }
+    }
+
+    fn read_list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let len = self.read_usize()?;
+        // The length is untrusted, so it only bounds the preallocation.
+        let mut items = Vec::with_capacity(len.min(1024));
+        for _ in 0..len {
+            items.push(f(self)?);
+        }
+        Some(items)
+    }
+
     const fn ensure_eof(&self) -> bool {
         self.pos == self.bytes.len()
     }
@@ -408,102 +445,114 @@ impl<'a> Reader<'a> {
 fn encode_program_entry(entry: &ProgramCacheEntry) -> Vec<u8> {
     let mut w = Writer::new(1024);
     w.write_raw(PROG_CACHE_MAGIC);
-    w.write_u64(entry.manifest.len() as u64);
-    for (p, sha) in &entry.manifest {
+    w.write_list(&entry.manifest, |w, (p, sha)| {
         w.write_str(&p.to_string_lossy());
         w.write_str(sha);
-    }
+    });
     w.write_str(&entry.primary_basename);
     w.write_u8(entry.exit as u8);
     w.write_bytes(&entry.diag_stdout);
     w.write_bytes(&entry.summary_stdout);
-    w.write_u64(entry.log_members.len() as u64);
-    for m in &entry.log_members {
-        w.write_str(&m.name);
-        w.write_str(&m.kind);
-        w.write_u8(match m.outcome {
-            LogMemberOutcome::Correct => 0,
-            LogMemberOutcome::Errors => 1,
-            LogMemberOutcome::TimedOut => 2,
-            LogMemberOutcome::OutOfResource => 3,
-            LogMemberOutcome::Inconclusive => 4,
-        });
-        w.write_u64(m.duration_micros);
-        w.write_u64(m.resource_count);
-        w.write_u64(m.assertions.len() as u64);
-        for a in &m.assertions {
-            w.write_str(a);
-        }
-        write_opt_span(&mut w, m.span.as_ref());
-        w.write_u64(m.assertion_details.len() as u64);
-        for d in &m.assertion_details {
-            w.write_str(&d.file);
-            w.write_u64(d.line as u64);
-            w.write_u64(d.column as u64);
-            w.write_str(&d.message);
-            w.write_bool(d.failed);
-            write_opt_span(&mut w, d.related.as_ref());
-            match d.related_message.as_deref() {
-                None => w.write_u8(0),
-                Some(rm) => {
-                    w.write_u8(1);
-                    w.write_str(rm);
-                }
-            }
-        }
-        match m.counterexample.as_ref() {
-            None => w.write_u8(0),
-            Some(ce) => {
-                w.write_u8(1);
-                w.write_str(&ce.raw);
-                w.write_u64(ce.bindings.len() as u64);
-                for b in &ce.bindings {
-                    w.write_str(&b.name);
-                    w.write_str(&b.value);
-                }
-            }
-        }
-    }
+    w.write_list(&entry.log_members, write_member);
     w.buf
 }
 
-fn write_opt_span(w: &mut Writer, sp: Option<&LogSpan>) {
-    match sp {
-        None => w.write_u8(0),
-        Some(s) => {
-            w.write_u8(1);
-            w.write_str(&s.file);
-            w.write_u64(s.line as u64);
-            w.write_u64(s.column as u64);
-        }
-    }
+fn write_member(w: &mut Writer, m: &LogMemberResult) {
+    w.write_str(&m.name);
+    w.write_str(&m.kind);
+    w.write_u8(match m.outcome {
+        LogMemberOutcome::Correct => 0,
+        LogMemberOutcome::Errors => 1,
+        LogMemberOutcome::TimedOut => 2,
+        LogMemberOutcome::OutOfResource => 3,
+        LogMemberOutcome::Inconclusive => 4,
+    });
+    w.write_u64(m.duration_micros);
+    w.write_u64(m.resource_count);
+    w.write_list(&m.assertions, |w, a| w.write_str(a));
+    w.write_opt(m.span.as_ref(), write_span);
+    w.write_list(&m.assertion_details, |w, d| {
+        w.write_str(&d.file);
+        w.write_u64(d.line as u64);
+        w.write_u64(d.column as u64);
+        w.write_str(&d.message);
+        w.write_bool(d.failed);
+        w.write_opt(d.related.as_ref(), write_span);
+        w.write_opt(d.related_message.as_deref(), Writer::write_str);
+    });
+    w.write_opt(m.counterexample.as_ref(), |w, ce| {
+        w.write_str(&ce.raw);
+        w.write_list(&ce.bindings, |w, b| {
+            w.write_str(&b.name);
+            w.write_str(&b.value);
+        });
+    });
 }
 
-fn read_opt_span(r: &mut Reader<'_>) -> Result<Option<LogSpan>, ()> {
-    match r.read_u8().ok_or(())? {
-        0 => Ok(None),
-        1 => Ok(Some(LogSpan {
-            file: r.read_str().ok_or(())?,
-            line: r.read_usize().ok_or(())?,
-            column: r.read_usize().ok_or(())?,
-        })),
-        _ => Err(()),
-    }
+fn write_span(w: &mut Writer, s: &LogSpan) {
+    w.write_str(&s.file);
+    w.write_u64(s.line as u64);
+    w.write_u64(s.column as u64);
 }
 
-#[allow(clippy::too_many_lines)]
+fn read_span(r: &mut Reader<'_>) -> Option<LogSpan> {
+    Some(LogSpan {
+        file: r.read_str()?,
+        line: r.read_usize()?,
+        column: r.read_usize()?,
+    })
+}
+
+fn read_member(r: &mut Reader<'_>) -> Option<LogMemberResult> {
+    let name = r.read_str()?;
+    let kind = r.read_str()?;
+    let outcome = match r.read_u8()? {
+        0 => LogMemberOutcome::Correct,
+        1 => LogMemberOutcome::Errors,
+        2 => LogMemberOutcome::TimedOut,
+        3 => LogMemberOutcome::OutOfResource,
+        4 => LogMemberOutcome::Inconclusive,
+        _ => return None,
+    };
+    Some(LogMemberResult {
+        name,
+        kind,
+        outcome,
+        duration_micros: r.read_u64()?,
+        resource_count: r.read_u64()?,
+        assertions: r.read_list(Reader::read_str)?,
+        span: r.read_opt(read_span)?,
+        assertion_details: r.read_list(|r| {
+            Some(LogAssertionDetail {
+                file: r.read_str()?,
+                line: r.read_usize()?,
+                column: r.read_usize()?,
+                message: r.read_str()?,
+                failed: r.read_bool()?,
+                related: r.read_opt(read_span)?,
+                related_message: r.read_opt(Reader::read_str)?,
+            })
+        })?,
+        counterexample: r.read_opt(|r| {
+            Some(LogCounterexample {
+                raw: r.read_str()?,
+                bindings: r.read_list(|r| {
+                    Some(LogBinding {
+                        name: r.read_str()?,
+                        value: r.read_str()?,
+                    })
+                })?,
+            })
+        })?,
+    })
+}
+
 fn decode_program_entry(bytes: &[u8]) -> Option<ProgramCacheEntry> {
     let mut r = Reader::new(bytes);
     if r.read_exact(PROG_CACHE_MAGIC.len())? != PROG_CACHE_MAGIC {
         return None;
     }
-    let manifest_len = r.read_usize()?;
-    let mut manifest = Vec::with_capacity(manifest_len.min(1024));
-    for _ in 0..manifest_len {
-        let path = PathBuf::from(r.read_str()?);
-        let sha = r.read_str()?;
-        manifest.push((path, sha));
-    }
+    let manifest = r.read_list(|r| Some((PathBuf::from(r.read_str()?), r.read_str()?)))?;
     let primary_basename = r.read_str()?;
     let exit = match r.read_u8()? {
         0 => ExitValue::Success,
@@ -516,85 +565,8 @@ fn decode_program_entry(bytes: &[u8]) -> Option<ProgramCacheEntry> {
     };
     let diag_stdout = r.read_bytes()?;
     let summary_stdout = r.read_bytes()?;
-    let member_len = r.read_usize()?;
-    let mut log_members = Vec::with_capacity(member_len.min(4096));
-    for _ in 0..member_len {
-        let name = r.read_str()?;
-        let kind = r.read_str()?;
-        let outcome = match r.read_u8()? {
-            0 => LogMemberOutcome::Correct,
-            1 => LogMemberOutcome::Errors,
-            2 => LogMemberOutcome::TimedOut,
-            3 => LogMemberOutcome::OutOfResource,
-            4 => LogMemberOutcome::Inconclusive,
-            _ => return None,
-        };
-        let duration_micros = r.read_u64()?;
-        let resource_count = r.read_u64()?;
-        let asserts_len = r.read_usize()?;
-        let mut assertions = Vec::with_capacity(asserts_len.min(4096));
-        for _ in 0..asserts_len {
-            assertions.push(r.read_str()?);
-        }
-        let span = read_opt_span(&mut r).ok()?;
-        let details_len = r.read_usize()?;
-        let mut assertion_details = Vec::with_capacity(details_len.min(4096));
-        for _ in 0..details_len {
-            let file = r.read_str()?;
-            let line = r.read_usize()?;
-            let column = r.read_usize()?;
-            let message = r.read_str()?;
-            let failed = r.read_bool()?;
-            let related = read_opt_span(&mut r).ok()?;
-            let related_message = match r.read_u8()? {
-                0 => None,
-                1 => Some(r.read_str()?),
-                _ => return None,
-            };
-            assertion_details.push(LogAssertionDetail {
-                file,
-                line,
-                column,
-                message,
-                failed,
-                related,
-                related_message,
-            });
-        }
-        let counterexample = match r.read_u8()? {
-            0 => None,
-            1 => {
-                let raw = r.read_str()?;
-                let bind_len = r.read_usize()?;
-                let mut bindings = Vec::with_capacity(bind_len.min(4096));
-                for _ in 0..bind_len {
-                    let bname = r.read_str()?;
-                    let bval = r.read_str()?;
-                    bindings.push(LogBinding {
-                        name: bname,
-                        value: bval,
-                    });
-                }
-                Some(LogCounterexample { raw, bindings })
-            }
-            _ => return None,
-        };
-        log_members.push(LogMemberResult {
-            name,
-            kind,
-            outcome,
-            duration_micros,
-            resource_count,
-            assertions,
-            span,
-            assertion_details,
-            counterexample,
-        });
-    }
-    if !r.ensure_eof() {
-        return None;
-    }
-    Some(ProgramCacheEntry {
+    let log_members = r.read_list(read_member)?;
+    r.ensure_eof().then_some(ProgramCacheEntry {
         manifest,
         primary_basename,
         exit,

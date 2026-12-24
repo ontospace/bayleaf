@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::model::hir::ResolvedProgram;
+use crate::model::hir::{ResolvedProgram, TypeParamHir};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 
@@ -54,63 +54,23 @@ pub fn lookup_member_type_on_ty(
             {
                 return Some(Ty::Bool);
             }
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(&dt.type_params, args);
             for c in &dt.ctors {
                 if let Some(f) = c.params.iter().find(|p| p.name == member_name) {
                     return Some(f.ty.substitute_params(&mapping));
                 }
             }
-            if let Some(ty) =
-                lookup_consts_and_fns(program, &dt.consts, &dt.functions, &mapping, member_name)
-            {
-                return Some(ty);
-            }
-            let mut visited = HashSet::new();
-            for ext in &dt.extends {
-                if let Some(ty) = lookup_in_trait_chain(
-                    program,
-                    &ext.substitute_params(&mapping),
-                    member_name,
-                    &mut visited,
-                ) {
-                    return Some(ty);
-                }
-            }
-            None
+            lookup_consts_and_fns(program, &dt.consts, &dt.functions, &mapping, member_name)
+                .or_else(|| lookup_in_parents(program, &dt.extends, &mapping, member_name))
         }
         Ty::Class { id, args, .. } => {
             let cl = program.classes.iter().find(|c| c.id == *id)?;
-            let mapping: Vec<(u32, Ty)> = cl
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(&cl.type_params, args);
             if let Some(f) = cl.fields.iter().find(|f| f.name == member_name) {
                 return Some(f.ty.substitute_params(&mapping));
             }
-            if let Some(ty) =
-                lookup_consts_and_fns(program, &cl.consts, &cl.functions, &mapping, member_name)
-            {
-                return Some(ty);
-            }
-            let mut visited = HashSet::new();
-            for ext in &cl.extends {
-                if let Some(ty) = lookup_in_trait_chain(
-                    program,
-                    &ext.substitute_params(&mapping),
-                    member_name,
-                    &mut visited,
-                ) {
-                    return Some(ty);
-                }
-            }
-            None
+            lookup_consts_and_fns(program, &cl.consts, &cl.functions, &mapping, member_name)
+                .or_else(|| lookup_in_parents(program, &cl.extends, &mapping, member_name))
         }
         base_ty @ Ty::Trait { .. } => {
             let mut visited = HashSet::new();
@@ -118,58 +78,47 @@ pub fn lookup_member_type_on_ty(
         }
         Ty::Newtype { id, .. } => {
             let nt = program.newtypes.iter().find(|n| n.id == *id)?;
-            if let Some(ty) =
-                lookup_consts_and_fns(program, &nt.consts, &nt.functions, &[], member_name)
-            {
-                return Some(ty);
-            }
-            let mut visited = HashSet::new();
-            for ext in &nt.extends {
-                if let Some(ty) = lookup_in_trait_chain(program, ext, member_name, &mut visited) {
-                    return Some(ty);
-                }
-            }
-            None
+            lookup_consts_and_fns(program, &nt.consts, &nt.functions, &[], member_name)
+                .or_else(|| lookup_in_parents(program, &nt.extends, &[], member_name))
         }
         Ty::Opaque { id, args, .. } => {
             let op = program.opaques.iter().find(|o| o.id == *id)?;
-            let mapping: Vec<(u32, Ty)> = op
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
-            if let Some(ty) =
-                lookup_consts_and_fns(program, &op.consts, &op.functions, &mapping, member_name)
-            {
-                return Some(ty);
-            }
-            let mut visited = HashSet::new();
-            for ext in &op.extends {
-                if let Some(ty) = lookup_in_trait_chain(
-                    program,
-                    &ext.substitute_params(&mapping),
-                    member_name,
-                    &mut visited,
-                ) {
-                    return Some(ty);
-                }
-            }
-            None
+            let mapping = type_param_mapping(&op.type_params, args);
+            lookup_consts_and_fns(program, &op.consts, &op.functions, &mapping, member_name)
+                .or_else(|| lookup_in_parents(program, &op.extends, &mapping, member_name))
         }
         Ty::TypeParam { id, .. } => {
-            if let Some(bounds) = program.type_param_bounds.get(id) {
-                let mut visited = HashSet::new();
-                for b in bounds {
-                    if let Some(ty) = lookup_in_trait_chain(program, b, member_name, &mut visited) {
-                        return Some(ty);
-                    }
-                }
-            }
-            None
+            let bounds = program.type_param_bounds.get(id)?;
+            lookup_in_parents(program, bounds, &[], member_name)
         }
         _ => None,
     }
+}
+
+/// Pair each declared type parameter with the type argument at the same position.
+pub(crate) fn type_param_mapping(type_params: &[TypeParamHir], args: &[Ty]) -> Vec<(u32, Ty)> {
+    type_params
+        .iter()
+        .map(|tp| tp.id)
+        .zip(args.iter().cloned())
+        .collect()
+}
+
+fn lookup_in_parents(
+    program: &ResolvedProgram,
+    parents: &[Ty],
+    mapping: &[(u32, Ty)],
+    member_name: &str,
+) -> Option<Ty> {
+    let mut visited = HashSet::new();
+    parents.iter().find_map(|parent| {
+        lookup_in_trait_chain(
+            program,
+            &parent.substitute_params(mapping),
+            member_name,
+            &mut visited,
+        )
+    })
 }
 
 fn lookup_in_trait_chain(
@@ -185,31 +134,20 @@ fn lookup_in_trait_chain(
         return None;
     }
     let tr = program.traits.iter().find(|t| t.id == *id)?;
-    let mapping: Vec<(u32, Ty)> = tr
-        .type_params
-        .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect();
+    let mapping = type_param_mapping(&tr.type_params, args);
     if let Some(f) = tr.fields.iter().find(|f| f.name == member_name) {
         return Some(f.ty.substitute_params(&mapping));
     }
-    if let Some(ty) =
-        lookup_consts_and_fns(program, &tr.consts, &tr.functions, &mapping, member_name)
-    {
-        return Some(ty);
-    }
-    for ext in &tr.extends {
-        if let Some(ty) = lookup_in_trait_chain(
-            program,
-            &ext.substitute_params(&mapping),
-            member_name,
-            visited,
-        ) {
-            return Some(ty);
-        }
-    }
-    None
+    lookup_consts_and_fns(program, &tr.consts, &tr.functions, &mapping, member_name).or_else(|| {
+        tr.extends.iter().find_map(|ext| {
+            lookup_in_trait_chain(
+                program,
+                &ext.substitute_params(&mapping),
+                member_name,
+                visited,
+            )
+        })
+    })
 }
 
 fn lookup_consts_and_fns(
@@ -219,18 +157,14 @@ fn lookup_consts_and_fns(
     mapping: &[(u32, Ty)],
     member_name: &str,
 ) -> Option<Ty> {
-    for cid in consts {
-        if let Some(c) = program.consts.iter().find(|c| c.id == *cid)
-            && c.name == member_name
-        {
-            return Some(c.ty.substitute_params(mapping));
-        }
-    }
-    for fid in functions {
-        if let Some(f) = program.functions.iter().find(|f| f.id == *fid)
-            && f.name == member_name
-        {
-            let arrow = Ty::Arrow {
+    let const_ty = consts.iter().find_map(|cid| {
+        let c = program.consts.iter().find(|c| c.id == *cid)?;
+        (c.name == member_name).then(|| c.ty.substitute_params(mapping))
+    });
+    const_ty.or_else(|| {
+        functions.iter().find_map(|fid| {
+            let f = program.functions.iter().find(|f| f.id == *fid)?;
+            (f.name == member_name).then(|| Ty::Arrow {
                 kind: bayleaf_syntax::ArrowKind::Pure,
                 params: f
                     .params
@@ -238,75 +172,48 @@ fn lookup_consts_and_fns(
                     .map(|p| p.ty.substitute_params(mapping))
                     .collect(),
                 ret: Box::new(f.return_ty.substitute_params(mapping)),
-            };
-            return Some(arrow);
-        }
-    }
-    None
+            })
+        })
+    })
 }
 
 /// Check whether `sub_ty` implements or extends `target_trait` (transitively).
 #[must_use]
 pub fn implements_trait(program: &ResolvedProgram, sub_ty: &Ty, target_trait: DefId) -> bool {
+    let base_ty = sub_ty.unwrap_subset_base();
     let mut visited = HashSet::new();
-    match sub_ty.unwrap_subset_base() {
+    let parents = match base_ty {
+        Ty::Trait { .. } => {
+            return trait_contains(program, base_ty, target_trait, &mut visited);
+        }
         Ty::Class { id, .. } => program
             .classes
             .iter()
             .find(|c| c.id == *id)
-            .is_some_and(|c| {
-                c.extends
-                    .iter()
-                    .any(|e| trait_contains(program, e, target_trait, &mut visited))
-            }),
-        Ty::Trait { id, .. } => {
-            *id == target_trait
-                || program
-                    .traits
-                    .iter()
-                    .find(|t| t.id == *id)
-                    .is_some_and(|t| {
-                        t.extends
-                            .iter()
-                            .any(|e| trait_contains(program, e, target_trait, &mut visited))
-                    })
-        }
-        Ty::Datatype { id, .. } => {
-            program
-                .datatypes
-                .iter()
-                .find(|d| d.id == *id)
-                .is_some_and(|d| {
-                    d.extends
-                        .iter()
-                        .any(|e| trait_contains(program, e, target_trait, &mut visited))
-                })
-        }
+            .map(|c| &c.extends),
+        Ty::Datatype { id, .. } => program
+            .datatypes
+            .iter()
+            .find(|d| d.id == *id)
+            .map(|d| &d.extends),
         Ty::Newtype { id, .. } => program
             .newtypes
             .iter()
             .find(|n| n.id == *id)
-            .is_some_and(|n| {
-                n.extends
-                    .iter()
-                    .any(|e| trait_contains(program, e, target_trait, &mut visited))
-            }),
+            .map(|n| &n.extends),
         Ty::Opaque { id, .. } => program
             .opaques
             .iter()
             .find(|o| o.id == *id)
-            .is_some_and(|o| {
-                o.extends
-                    .iter()
-                    .any(|e| trait_contains(program, e, target_trait, &mut visited))
-            }),
-        Ty::TypeParam { id, .. } => program.type_param_bounds.get(id).is_some_and(|bounds| {
-            bounds
-                .iter()
-                .any(|b| trait_contains(program, b, target_trait, &mut visited))
-        }),
-        _ => false,
-    }
+            .map(|o| &o.extends),
+        Ty::TypeParam { id, .. } => program.type_param_bounds.get(id),
+        _ => None,
+    };
+    parents.is_some_and(|parents| {
+        parents
+            .iter()
+            .any(|e| trait_contains(program, e, target_trait, &mut visited))
+    })
 }
 
 fn trait_contains(

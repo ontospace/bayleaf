@@ -51,34 +51,18 @@ impl VcAggregate {
         self.total_rlimit = self.total_rlimit.saturating_add(rlimit);
 
         let outcome = match status {
-            Z3Status::Unsat => {
-                self.pass_count += 1;
-                LogMemberOutcome::Correct
-            }
-            Z3Status::Sat => {
-                self.fail_count += 1;
-                LogMemberOutcome::Errors
-            }
-            Z3Status::TimedOut => {
-                self.fail_count += 1;
-                LogMemberOutcome::TimedOut
-            }
-            Z3Status::OutOfResource => {
-                self.fail_count += 1;
-                LogMemberOutcome::OutOfResource
-            }
-            Z3Status::Unknown => {
-                self.fail_count += 1;
-                LogMemberOutcome::Inconclusive
-            }
+            Z3Status::Unsat => LogMemberOutcome::Correct,
+            Z3Status::Sat => LogMemberOutcome::Errors,
+            Z3Status::TimedOut => LogMemberOutcome::TimedOut,
+            Z3Status::OutOfResource => LogMemberOutcome::OutOfResource,
+            Z3Status::Unknown => LogMemberOutcome::Inconclusive,
         };
-        if outcome != LogMemberOutcome::Correct {
+        if outcome == LogMemberOutcome::Correct {
+            self.pass_count += 1;
+        } else {
+            self.fail_count += 1;
             self.worst_outcome = outcome;
         }
-    }
-
-    const fn sample_count(&self) -> usize {
-        self.pass_count + self.fail_count
     }
 }
 
@@ -119,17 +103,14 @@ pub fn run_measure_complexity(
 
     for iter_idx in 0..iterations {
         let seed = base_seed.wrapping_add(iter_idx as u64);
-        let mut iter_opts = opts.clone();
-        iter_opts.no_cache = true;
+        let mut iter_opts = base_vc_opts.clone();
         iter_opts.random_seed = Some(seed);
 
         let iter_vcs: Vec<VerificationCondition> =
             base_vcs.iter().map(|vc| with_seed(vc, seed)).collect();
         let report = solve_vcs_detailed(&iter_vcs, &iter_opts);
-        for (vc_idx, res) in report.results.iter().enumerate() {
-            if let Some(entry) = stats.get_mut(vc_idx) {
-                entry.record(res.status, res.duration_micros, res.resource_count);
-            }
+        for (entry, res) in stats.iter_mut().zip(&report.results) {
+            entry.record(res.status, res.duration_micros, res.resource_count);
         }
     }
 
@@ -164,7 +145,7 @@ fn report_and_finish(
     let mut log_members = Vec::with_capacity(stats.len());
 
     for entry in stats {
-        let samples = entry.sample_count();
+        let samples = entry.pass_count + entry.fail_count;
         let denom = u64::try_from(samples).unwrap_or(1).max(1);
         let (min_ms, min_rl) = if samples == 0 {
             (0, 0)

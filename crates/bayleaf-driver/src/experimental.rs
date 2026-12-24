@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -8,7 +9,7 @@ use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{AuditReportFormat, DafnyOptions, ExitValue, SourceMap, Span};
 use bayleaf_resolve::hir::{
     FunctionHir, MethodHir, ResolvedProgram, SpecClauseHir, SpecKind, TypedExpr, TypedExprKind,
-    TypedStmt, TypedStmtKind,
+    TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use bayleaf_resolve::types::Ty;
 use bayleaf_rewrite::rewrite_program;
@@ -17,9 +18,19 @@ use bayleaf_syntax::{BinOp, MethodKind, UnOp};
 use bayleaf_vc::generate_vcs;
 
 use crate::pipeline::{
-    escape_html, format_dafny_ty, format_location, load_and_parse, resolve_loaded,
+    LoadedProgram, escape_html, format_dafny_ty, format_location, load_and_parse, resolve_loaded,
     validate_options, write_file_creating_parents,
 };
+
+fn load_resolved(
+    opts: &DafnyOptions,
+    stdin_override: Option<String>,
+    stdout: &mut impl io::Write,
+) -> Result<(LoadedProgram, ResolvedProgram), ExitValue> {
+    let program = load_and_parse(opts, stdin_override, stdout, "<input>")?;
+    let resolved = resolve_loaded(&program, opts, stdout)?;
+    Ok((program, resolved))
+}
 
 /// Execute `bayleaf doc`.
 pub fn run_doc(
@@ -27,12 +38,8 @@ pub fn run_doc(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let program = match load_and_parse(opts, stdin_override, stdout, "<input>") {
-        Ok(p) => p,
-        Err(exit) => return exit,
-    };
-    let resolved = match resolve_loaded(&program, opts, stdout) {
-        Ok(r) => r,
+    let (program, resolved) = match load_resolved(opts, stdin_override, stdout) {
+        Ok(loaded) => loaded,
         Err(exit) => return exit,
     };
 
@@ -71,18 +78,30 @@ fn extract_doc_comment(sources: &SourceMap, span: Span) -> String {
     doc_lines.join(" ")
 }
 
+fn push_doc_comment(out: &mut String, sources: &SourceMap, span: Span) {
+    let doc = extract_doc_comment(sources, span);
+    if !doc.is_empty() {
+        let _ = writeln!(out, "  - {doc}");
+    }
+}
+
+fn format_params(params: &[VarDeclHir]) -> String {
+    let params: Vec<String> = params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, format_dafny_ty(&p.ty)))
+        .collect();
+    params.join(", ")
+}
+
 fn render_doc_markdown(title: &str, resolved: &ResolvedProgram, sources: &SourceMap) -> String {
     let mut out = format!("# Dafny Documentation: {title}\n\n");
 
     if !resolved.datatypes.is_empty() {
         out.push_str("## Datatypes\n\n");
         for dt in &resolved.datatypes {
-            let doc = extract_doc_comment(sources, dt.span);
             let ctors: Vec<&str> = dt.ctors.iter().map(|c| c.name.as_str()).collect();
             let _ = writeln!(out, "- **{}** (`{}`)", dt.name, ctors.join(" | "));
-            if !doc.is_empty() {
-                let _ = writeln!(out, "  - {doc}");
-            }
+            push_doc_comment(&mut out, sources, dt.span);
         }
         out.push('\n');
     }
@@ -90,18 +109,12 @@ fn render_doc_markdown(title: &str, resolved: &ResolvedProgram, sources: &Source
     if !resolved.classes.is_empty() || !resolved.traits.is_empty() {
         out.push_str("## Classes and Traits\n\n");
         for tr in &resolved.traits {
-            let doc = extract_doc_comment(sources, tr.span);
             let _ = writeln!(out, "- **trait {}**", tr.name);
-            if !doc.is_empty() {
-                let _ = writeln!(out, "  - {doc}");
-            }
+            push_doc_comment(&mut out, sources, tr.span);
         }
         for cls in &resolved.classes {
-            let doc = extract_doc_comment(sources, cls.span);
             let _ = writeln!(out, "- **class {}**", cls.name);
-            if !doc.is_empty() {
-                let _ = writeln!(out, "  - {doc}");
-            }
+            push_doc_comment(&mut out, sources, cls.span);
         }
         out.push('\n');
     }
@@ -111,24 +124,16 @@ fn render_doc_markdown(title: &str, resolved: &ResolvedProgram, sources: &Source
         if f.is_included {
             continue;
         }
-        let doc = extract_doc_comment(sources, f.span);
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", p.name, format_dafny_ty(&p.ty)))
-            .collect();
         let _ = writeln!(
             out,
             "- `{}`({}) -> `{}` (requires: {}, ensures: {})",
             f.full_name,
-            params.join(", "),
+            format_params(&f.params),
             format_dafny_ty(&f.return_ty),
             f.requires.len(),
             f.ensures.len()
         );
-        if !doc.is_empty() {
-            let _ = writeln!(out, "  - {doc}");
-        }
+        push_doc_comment(&mut out, sources, f.span);
     }
     out.push('\n');
 
@@ -137,23 +142,15 @@ fn render_doc_markdown(title: &str, resolved: &ResolvedProgram, sources: &Source
         if m.is_included {
             continue;
         }
-        let doc = extract_doc_comment(sources, m.span);
-        let params: Vec<String> = m
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", p.name, format_dafny_ty(&p.ty)))
-            .collect();
         let _ = writeln!(
             out,
             "- `{}`({}) (requires: {}, ensures: {})",
             m.full_name,
-            params.join(", "),
+            format_params(&m.params),
             m.requires.len(),
             m.ensures.len()
         );
-        if !doc.is_empty() {
-            let _ = writeln!(out, "  - {doc}");
-        }
+        push_doc_comment(&mut out, sources, m.span);
     }
     out
 }
@@ -173,30 +170,26 @@ pub fn run_generate_tests(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let program = match load_and_parse(opts, stdin_override, stdout, "<input>") {
-        Ok(p) => p,
-        Err(exit) => return exit,
-    };
-    let resolved = match resolve_loaded(&program, opts, stdout) {
-        Ok(r) => r,
+    let (program, resolved) = match load_resolved(opts, stdin_override, stdout) {
+        Ok(loaded) => loaded,
         Err(exit) => return exit,
     };
 
-    let mut ce_notes = Vec::new();
     let rewritten = rewrite_program(&resolved, opts);
-    {
-        let mut ce_opts = opts.clone();
-        ce_opts.extract_counterexample = true;
-        ce_opts.no_cache = true;
-        let boogie = translate_to_boogie(&rewritten, &ce_opts);
-        let vcs = generate_vcs(&boogie, &ce_opts, &program.sources);
-        let report = solve_vcs_detailed(&vcs, &ce_opts);
-        for (vc, res) in vcs.iter().zip(report.results.iter()) {
-            if let Some(ce) = &res.counterexample {
-                ce_notes.push((vc.member_name.clone(), ce.replace('\n', " | ")));
-            }
-        }
-    }
+    let mut ce_opts = opts.clone();
+    ce_opts.extract_counterexample = true;
+    ce_opts.no_cache = true;
+    let boogie = translate_to_boogie(&rewritten, &ce_opts);
+    let vcs = generate_vcs(&boogie, &ce_opts, &program.sources);
+    let report = solve_vcs_detailed(&vcs, &ce_opts);
+    let ce_notes: Vec<(String, String)> = vcs
+        .iter()
+        .zip(&report.results)
+        .filter_map(|(vc, res)| {
+            let ce = res.counterexample.as_ref()?;
+            Some((vc.member_name.clone(), ce.replace('\n', " | ")))
+        })
+        .collect();
 
     let out = render_generated_tests(&program.primary_basename, &resolved, &ce_notes);
     emit_output_or_stdout(opts.output_path.as_deref(), &out, stdout)
@@ -319,12 +312,8 @@ pub fn run_find_dead_code(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let program = match load_and_parse(opts, stdin_override, stdout, "<input>") {
-        Ok(p) => p,
-        Err(exit) => return exit,
-    };
-    let resolved = match resolve_loaded(&program, opts, stdout) {
-        Ok(r) => r,
+    let (program, resolved) = match load_resolved(opts, stdin_override, stdout) {
+        Ok(loaded) => loaded,
         Err(exit) => return exit,
     };
 
@@ -340,13 +329,7 @@ pub fn run_find_dead_code(
             && !m.is_axiom
             && method_precondition_is_vacuous(&resolved, m, opts, &program.sources)
         {
-            findings.push((
-                m.span,
-                format!(
-                    "Precondition of `{}` is unsatisfiable (vacuous dead code)",
-                    m.full_name
-                ),
-            ));
+            findings.push(vacuous_precondition_finding(m.span, &m.full_name));
         }
     }
     for f in &resolved.functions {
@@ -363,13 +346,7 @@ pub fn run_find_dead_code(
             && !f.is_axiom
             && function_precondition_is_vacuous(&resolved, f, opts, &program.sources)
         {
-            findings.push((
-                f.span,
-                format!(
-                    "Precondition of `{}` is unsatisfiable (vacuous dead code)",
-                    f.full_name
-                ),
-            ));
+            findings.push(vacuous_precondition_finding(f.span, &f.full_name));
         }
     }
 
@@ -383,6 +360,26 @@ pub fn run_find_dead_code(
         findings.len()
     );
     ExitValue::Success
+}
+
+fn vacuous_precondition_finding(span: Span, full_name: &str) -> (Span, String) {
+    (
+        span,
+        format!("Precondition of `{full_name}` is unsatisfiable (vacuous dead code)"),
+    )
+}
+
+/// Equality of two constant boolean or integer-literal expressions.
+fn eval_const_eq(left: &TypedExpr, right: &TypedExpr) -> Option<bool> {
+    if let (Some(a), Some(b)) = (eval_const_bool(left), eval_const_bool(right)) {
+        Some(a == b)
+    } else if let (TypedExprKind::IntLit(a), TypedExprKind::IntLit(b)) = (&left.kind, &right.kind) {
+        let pa = a.replace('_', "").parse::<i128>().ok()?;
+        let pb = b.replace('_', "").parse::<i128>().ok()?;
+        Some(pa == pb)
+    } else {
+        None
+    }
 }
 
 fn eval_const_bool(expr: &TypedExpr) -> Option<bool> {
@@ -413,32 +410,8 @@ fn eval_const_bool(expr: &TypedExpr) -> Option<bool> {
                 (Some(false), Some(true)) => Some(false),
                 _ => None,
             },
-            BinOp::Equiv | BinOp::Eq => {
-                if let (Some(a), Some(b)) = (eval_const_bool(left), eval_const_bool(right)) {
-                    Some(a == b)
-                } else if let (TypedExprKind::IntLit(a), TypedExprKind::IntLit(b)) =
-                    (&left.kind, &right.kind)
-                {
-                    let pa = a.replace('_', "").parse::<i128>().ok()?;
-                    let pb = b.replace('_', "").parse::<i128>().ok()?;
-                    Some(pa == pb)
-                } else {
-                    None
-                }
-            }
-            BinOp::Neq => {
-                if let (Some(a), Some(b)) = (eval_const_bool(left), eval_const_bool(right)) {
-                    Some(a != b)
-                } else if let (TypedExprKind::IntLit(a), TypedExprKind::IntLit(b)) =
-                    (&left.kind, &right.kind)
-                {
-                    let pa = a.replace('_', "").parse::<i128>().ok()?;
-                    let pb = b.replace('_', "").parse::<i128>().ok()?;
-                    Some(pa != pb)
-                } else {
-                    None
-                }
-            }
+            BinOp::Equiv | BinOp::Eq => eval_const_eq(left, right),
+            BinOp::Neq => eval_const_eq(left, right).map(|eq| !eq),
             _ => None,
         },
         _ => None,
@@ -536,37 +509,25 @@ fn scan_dead_stmts(stmts: &[TypedStmt], out: &mut Vec<(Span, String)>) -> bool {
         match &s.kind {
             TypedStmtKind::Return { .. }
             | TypedStmtKind::Break { .. }
-            | TypedStmtKind::Continue { .. } => {
-                terminated = true;
-            }
+            | TypedStmtKind::Continue { .. } => terminated = true,
             TypedStmtKind::Assert { expr, by_block, .. } => {
                 scan_dead_expr(expr, out);
                 if let Some(b) = by_block {
                     let _ = scan_dead_stmts(b, out);
                 }
-                if eval_const_bool(expr) == Some(false) {
-                    terminated = true;
-                }
+                terminated = eval_const_bool(expr) == Some(false);
             }
             TypedStmtKind::Assume { expr, .. } => {
                 scan_dead_expr(expr, out);
-                if eval_const_bool(expr) == Some(false) {
-                    terminated = true;
-                }
+                terminated = eval_const_bool(expr) == Some(false);
             }
-            TypedStmtKind::Block(inner) => {
-                if scan_dead_stmts(inner, out) {
-                    terminated = true;
-                }
-            }
+            TypedStmtKind::Block(inner) => terminated = scan_dead_stmts(inner, out),
             TypedStmtKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                if scan_dead_if(cond.as_ref(), then_branch, else_branch.as_deref(), out) {
-                    terminated = true;
-                }
+                terminated = scan_dead_if(cond.as_ref(), then_branch, else_branch.as_deref(), out);
             }
             TypedStmtKind::IfCase { cases } => {
                 let mut all_term = !cases.is_empty();
@@ -578,9 +539,7 @@ fn scan_dead_stmts(stmts: &[TypedStmt], out: &mut Vec<(Span, String)>) -> bool {
                         all_term = false;
                     }
                 }
-                if all_term {
-                    terminated = true;
-                }
+                terminated = all_term;
             }
             TypedStmtKind::While { cond, body, .. } => {
                 if let Some(c) = cond {
@@ -612,10 +571,8 @@ fn scan_dead_stmts(stmts: &[TypedStmt], out: &mut Vec<(Span, String)>) -> bool {
                     let _ = scan_dead_stmts(&c.body, out);
                 }
             }
-            TypedStmtKind::Label { stmt: inner, .. }
-                if scan_dead_stmts(std::slice::from_ref(inner.as_ref()), out) =>
-            {
-                terminated = true;
+            TypedStmtKind::Label { stmt: inner, .. } => {
+                terminated = scan_dead_stmts(std::slice::from_ref(inner.as_ref()), out);
             }
             _ => {}
         }
@@ -683,6 +640,21 @@ fn check_probe_vacuity(
     !rep.results.is_empty() && rep.results.iter().all(|r| r.status == Z3Status::Unsat)
 }
 
+/// The probe postcondition: it verifies only if the preconditions are contradictory.
+const fn ensures_false(span: Span) -> SpecClauseHir {
+    SpecClauseHir {
+        kind: SpecKind::Ensures,
+        is_free: false,
+        label: None,
+        expr: TypedExpr {
+            kind: TypedExprKind::BoolLit(false),
+            ty: Ty::Bool,
+            span,
+        },
+        span,
+    }
+}
+
 fn method_precondition_is_vacuous(
     resolved: &ResolvedProgram,
     m: &MethodHir,
@@ -691,17 +663,7 @@ fn method_precondition_is_vacuous(
 ) -> bool {
     let mut probe = m.clone();
     probe.body = Some(Vec::new());
-    probe.ensures = vec![SpecClauseHir {
-        kind: SpecKind::Ensures,
-        is_free: false,
-        label: None,
-        expr: TypedExpr {
-            kind: TypedExprKind::BoolLit(false),
-            ty: Ty::Bool,
-            span: m.span,
-        },
-        span: m.span,
-    }];
+    probe.ensures = vec![ensures_false(m.span)];
     check_probe_vacuity(resolved, probe, opts, sources)
 }
 
@@ -740,17 +702,7 @@ fn function_precondition_is_vacuous(
         requires: f.requires.clone(),
         has_explicit_reads: false,
         reads_star: false,
-        ensures: vec![SpecClauseHir {
-            kind: SpecKind::Ensures,
-            is_free: false,
-            label: None,
-            expr: TypedExpr {
-                kind: TypedExprKind::BoolLit(false),
-                ty: Ty::Bool,
-                span: f.span,
-            },
-            span: f.span,
-        }],
+        ensures: vec![ensures_false(f.span)],
         reads: Vec::new(),
         modifies: Vec::new(),
         decreases: Vec::new(),
@@ -808,14 +760,11 @@ pub fn run_merge_coverage_reports(opts: &DafnyOptions, stdout: &mut impl io::Wri
                 }
                 continue;
             }
-            let Some(key) = cols.first().cloned() else {
-                continue;
-            };
-            match merged.get_mut(&key) {
-                None => {
-                    merged.insert(key, cols);
+            match merged.entry(cols[0].clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(cols);
                 }
-                Some(existing) => merge_csv_row(existing, &cols),
+                Entry::Occupied(mut slot) => merge_csv_row(slot.get_mut(), &cols),
             }
         }
     }
@@ -912,11 +861,12 @@ fn format_csv_record(cols: &[String]) -> String {
 }
 
 fn is_header_row(cols: &[String]) -> bool {
-    let Some(c0) = cols.first() else {
-        return false;
-    };
-    let lower = c0.to_ascii_lowercase();
-    lower == "location" || lower == "file" || lower == "member" || lower == "name"
+    cols.first().is_some_and(|c0| {
+        matches!(
+            c0.to_ascii_lowercase().as_str(),
+            "location" | "file" | "member" | "name"
+        )
+    })
 }
 
 fn merge_csv_row(existing: &mut [String], incoming: &[String]) {

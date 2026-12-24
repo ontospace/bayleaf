@@ -590,6 +590,24 @@ fn check_ast_extract_counts(pending: &PendingUnits, diags: &mut Vec<(Span, Strin
     }
 }
 
+fn check_expect_arity(
+    lhs_len: usize,
+    rhs: &[AssignRhs],
+    span: Span,
+    diags: &mut Vec<(Span, String)>,
+) {
+    let has_expect = rhs.iter().any(|r| matches!(r, AssignRhs::Expect { .. }));
+    if has_expect && ((lhs_len == 0 && rhs.len() > 1) || (lhs_len > 1 && rhs.len() == 1)) {
+        diags.push((
+            span,
+            format!(
+                "number of lhs ({lhs_len}) must match number of rhs ({})",
+                rhs.len()
+            ),
+        ));
+    }
+}
+
 fn walk_ast_extract_stmts(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
     for s in stmts {
         match s {
@@ -599,19 +617,7 @@ fn walk_ast_extract_stmts(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
                 span,
                 ..
             } => {
-                let has_expect = rhs.iter().any(|r| matches!(r, AssignRhs::Expect { .. }));
-                if has_expect
-                    && ((vars.is_empty() && rhs.len() > 1) || (vars.len() > 1 && rhs.len() == 1))
-                {
-                    diags.push((
-                        *span,
-                        format!(
-                            "number of lhs ({}) must match number of rhs ({})",
-                            vars.len(),
-                            rhs.len()
-                        ),
-                    ));
-                }
+                check_expect_arity(vars.len(), rhs, *span, diags);
                 for r in rhs {
                     if let AssignRhs::Expr(Expr::StmtExpr { stmt, .. }) = r {
                         walk_ast_extract_stmts(std::slice::from_ref(stmt.as_ref()), diags);
@@ -619,19 +625,7 @@ fn walk_ast_extract_stmts(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
                 }
             }
             Stmt::Assign { lhs, rhs, span } => {
-                let has_expect = rhs.iter().any(|r| matches!(r, AssignRhs::Expect { .. }));
-                if has_expect
-                    && ((lhs.is_empty() && rhs.len() > 1) || (lhs.len() > 1 && rhs.len() == 1))
-                {
-                    diags.push((
-                        *span,
-                        format!(
-                            "number of lhs ({}) must match number of rhs ({})",
-                            lhs.len(),
-                            rhs.len()
-                        ),
-                    ));
-                }
+                check_expect_arity(lhs.len(), rhs, *span, diags);
             }
             Stmt::Block(b)
             | Stmt::While { body: Some(b), .. }
@@ -755,14 +749,41 @@ fn check_ast_flow_and_tests(
                 .collect();
             let mut labels = FlowLabels {
                 all: req_labels,
-                breakable: HashSet::new(),
-                loops: HashSet::new(),
+                ..FlowLabels::default()
             };
             check_ast_expr_assert_labels(body, &mut labels, opts, diags);
         }
         if let Some(bm) = &pf.decl.by_method {
             let mut labels = FlowLabels::default();
             check_ast_stmts_flow(&bm.stmts, 0, &mut labels, true, false, opts, diags);
+        }
+    }
+}
+
+fn check_assign_rhs_flow(
+    rhs: &[AssignRhs],
+    span: Span,
+    in_ghost: bool,
+    has_out_params: bool,
+    opts: &DafnyOptions,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for r in rhs {
+        match r {
+            AssignRhs::Havoc(sp) if opts.enforce_determinism && !in_ghost => {
+                diags.push((
+                    *sp,
+                    "nondeterministic assignment forbidden by the --enforce-determinism option"
+                        .to_owned(),
+                ));
+            }
+            AssignRhs::BindOrReturn(_) if !has_out_params => {
+                diags.push((
+                    span,
+                    "A method containing a :- statement must have an out-parameter".to_owned(),
+                ));
+            }
+            _ => {}
         }
     }
 }
@@ -905,8 +926,7 @@ fn check_ast_stmts_flow(
                 if let Some(b) = by_block {
                     let mut inner_labels = FlowLabels {
                         all: labels.all.clone(),
-                        breakable: HashSet::new(),
-                        loops: HashSet::new(),
+                        ..FlowLabels::default()
                     };
                     check_ast_stmts_flow(
                         &b.stmts,
@@ -983,8 +1003,7 @@ fn check_ast_stmts_flow(
             } => {
                 let mut inner_labels = FlowLabels {
                     all: labels.all.clone(),
-                    breakable: HashSet::new(),
-                    loops: HashSet::new(),
+                    ..FlowLabels::default()
                 };
                 check_ast_stmts_flow(
                     &b.stmts,
@@ -1027,48 +1046,20 @@ fn check_ast_stmts_flow(
                             }
                         }
                         VarInit::Assign(rhs) => {
-                            for r in rhs {
-                                match r {
-                                    AssignRhs::Havoc(sp)
-                                        if opts.enforce_determinism && !eff_ghost =>
-                                    {
-                                        diags.push((
-                                            *sp,
-                                            "nondeterministic assignment forbidden by the --enforce-determinism option".to_owned(),
-                                        ));
-                                    }
-                                    AssignRhs::BindOrReturn(_) if !has_out_params => {
-                                        diags.push((
-                                            *span,
-                                            "A method containing a :- statement must have an out-parameter".to_owned(),
-                                        ));
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            check_assign_rhs_flow(
+                                rhs,
+                                *span,
+                                eff_ghost,
+                                has_out_params,
+                                opts,
+                                diags,
+                            );
                         }
                     }
                 }
             }
             Stmt::Assign { rhs, span, .. } => {
-                for r in rhs {
-                    match r {
-                        AssignRhs::Havoc(sp) if opts.enforce_determinism && !in_ghost => {
-                            diags.push((
-                                *sp,
-                                "nondeterministic assignment forbidden by the --enforce-determinism option".to_owned(),
-                            ));
-                        }
-                        AssignRhs::BindOrReturn(_) if !has_out_params => {
-                            diags.push((
-                                *span,
-                                "A method containing a :- statement must have an out-parameter"
-                                    .to_owned(),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
+                check_assign_rhs_flow(rhs, *span, in_ghost, has_out_params, opts, diags);
             }
             Stmt::AssignSuchThat { span, .. } if opts.enforce_determinism && !in_ghost => {
                 diags.push((
@@ -1097,54 +1088,40 @@ fn check_ast_expr_assert_labels(
             stmt, expr: inner, ..
         } => {
             let mut added_lbl = None;
-            match stmt.as_ref() {
-                Stmt::Assert {
-                    label,
-                    by_block,
-                    span,
-                    ..
-                } => {
-                    if let Some(lbl) = label {
-                        if labels.all.insert(lbl.name.clone()) {
-                            added_lbl = Some(lbl.name.clone());
-                        } else {
-                            diags.push((
-                                *span,
-                                format!("assert label shadows a dominating label: {}", lbl.name),
-                            ));
-                        }
-                    }
-                    if let Some(b) = by_block {
-                        let mut inner_labels = FlowLabels {
-                            all: labels.all.clone(),
-                            breakable: HashSet::new(),
-                            loops: HashSet::new(),
-                        };
-                        check_ast_stmts_flow(
-                            &b.stmts,
-                            0,
-                            &mut inner_labels,
-                            true,
-                            true,
-                            opts,
-                            diags,
-                        );
+            if let Stmt::Assert {
+                label,
+                by_block,
+                span,
+                ..
+            } = stmt.as_ref()
+            {
+                if let Some(lbl) = label {
+                    if labels.all.insert(lbl.name.clone()) {
+                        added_lbl = Some(lbl.name.clone());
+                    } else {
+                        diags.push((
+                            *span,
+                            format!("assert label shadows a dominating label: {}", lbl.name),
+                        ));
                     }
                 }
-                Stmt::Block(b) => {
-                    check_ast_stmts_flow(&b.stmts, 0, labels, true, true, opts, diags);
+                if let Some(b) = by_block {
+                    let mut inner_labels = FlowLabels {
+                        all: labels.all.clone(),
+                        ..FlowLabels::default()
+                    };
+                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, true, true, opts, diags);
                 }
-                other => {
-                    check_ast_stmts_flow(
-                        std::slice::from_ref(other),
-                        0,
-                        labels,
-                        true,
-                        true,
-                        opts,
-                        diags,
-                    );
-                }
+            } else {
+                check_ast_stmts_flow(
+                    std::slice::from_ref(stmt.as_ref()),
+                    0,
+                    labels,
+                    true,
+                    true,
+                    opts,
+                    diags,
+                );
             }
             check_ast_expr_assert_labels(inner, labels, opts, diags);
             if let Some(l) = added_lbl {

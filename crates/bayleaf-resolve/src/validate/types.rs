@@ -4,7 +4,7 @@ use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{ArrowKind, BinOp, Expr, UnOp};
 
 use crate::model::hir::{
-    NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
+    DatatypeHir, NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
@@ -37,7 +37,9 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
     for n in &ctx.program.newtypes {
         if !is_inc(pending, n.span) {
             let base = ctx.unifier.resolve(&n.base);
-            if has_non_numeric_proxy(&ctx.unifier, &base) && !has_error_ty(&base) {
+            if has_non_numeric_proxy_excluding(&ctx.unifier, &base, &HashSet::new())
+                && !has_error_ty(&base)
+            {
                 diags.push((
                     n.span,
                     format!("base type of newtype '{}' is not fully determined", n.name),
@@ -128,48 +130,50 @@ struct PreFinalizeChecker<'a> {
     diags: &'a mut Vec<(Span, String)>,
 }
 
+impl PreFinalizeChecker<'_> {
+    fn check_ty(&mut self, ty: &Ty, span: Span) {
+        let resolved = self.unifier.resolve(ty);
+        if has_non_numeric_proxy_excluding(self.unifier, &resolved, self.param_proxies)
+            && !has_error_ty(&resolved)
+        {
+            self.diags.push((
+                span,
+                format!("the type ('{resolved}') of this variable or expression is underspecified"),
+            ));
+        }
+    }
+
+    fn check_subset_args(&mut self, ty: &Ty, span: Span) {
+        let resolved = self.unifier.resolve(ty);
+        if has_subset_arg_proxy(self.unifier, &resolved, self.param_proxies)
+            && !has_error_ty(&resolved)
+        {
+            self.diags.push((
+                span,
+                format!("the type ('{resolved}') of this variable is underspecified"),
+            ));
+        }
+    }
+}
+
 impl HirVisitor for PreFinalizeChecker<'_> {
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
         match &stmt.kind {
             TypedStmtKind::VarDecl { vars, .. } => {
                 for v in vars {
                     if vars.len() == 1 && v.name == "_" {
-                        check_pre_finalize_ty(
-                            self.unifier,
-                            &v.ty,
-                            v.span,
-                            self.param_proxies,
-                            self.diags,
-                        );
+                        self.check_ty(&v.ty, v.span);
                     } else {
-                        check_pre_finalize_subset_args(
-                            self.unifier,
-                            &v.ty,
-                            v.span,
-                            self.param_proxies,
-                            self.diags,
-                        );
+                        self.check_subset_args(&v.ty, v.span);
                     }
                 }
             }
             TypedStmtKind::For { var, .. } => {
-                check_pre_finalize_ty(
-                    self.unifier,
-                    &var.ty,
-                    var.span,
-                    self.param_proxies,
-                    self.diags,
-                );
+                self.check_ty(&var.ty, var.span);
             }
             TypedStmtKind::Forall { binders, .. } => {
                 for b in binders {
-                    check_pre_finalize_ty(
-                        self.unifier,
-                        &b.ty,
-                        b.span,
-                        self.param_proxies,
-                        self.diags,
-                    );
+                    self.check_ty(&b.ty, b.span);
                 }
             }
             _ => {}
@@ -179,20 +183,8 @@ impl HirVisitor for PreFinalizeChecker<'_> {
 
     fn visit_pattern(&mut self, pat: &TypedPattern) {
         match pat {
-            TypedPattern::Var(v) => check_pre_finalize_subset_args(
-                self.unifier,
-                &v.ty,
-                v.span,
-                self.param_proxies,
-                self.diags,
-            ),
-            TypedPattern::Wildcard(ty, span) => check_pre_finalize_subset_args(
-                self.unifier,
-                ty,
-                *span,
-                self.param_proxies,
-                self.diags,
-            ),
+            TypedPattern::Var(v) => self.check_subset_args(&v.ty, v.span),
+            TypedPattern::Wildcard(ty, span) => self.check_subset_args(ty, *span),
             _ => {}
         }
         walk_pattern(self, pat);
@@ -202,13 +194,7 @@ impl HirVisitor for PreFinalizeChecker<'_> {
         match &expr.kind {
             TypedExprKind::Lambda { params, .. } => {
                 for p in params {
-                    check_pre_finalize_ty(
-                        self.unifier,
-                        &p.ty,
-                        p.span,
-                        self.param_proxies,
-                        self.diags,
-                    );
+                    self.check_ty(&p.ty, p.span);
                 }
             }
             TypedExprKind::Quantifier { binders, .. } => {
@@ -234,13 +220,7 @@ impl HirVisitor for PreFinalizeChecker<'_> {
             }
             TypedExprKind::SetComprehension { binders, .. } => {
                 for b in binders {
-                    check_pre_finalize_ty(
-                        self.unifier,
-                        &b.ty,
-                        b.span,
-                        self.param_proxies,
-                        self.diags,
-                    );
+                    self.check_ty(&b.ty, b.span);
                 }
             }
             TypedExprKind::ConstRef(..) => {
@@ -259,48 +239,11 @@ impl HirVisitor for PreFinalizeChecker<'_> {
                     && is_pure_empty_collection_expr(left)
                     && is_pure_empty_collection_expr(right) =>
             {
-                check_pre_finalize_ty(
-                    self.unifier,
-                    &left.ty,
-                    left.span,
-                    self.param_proxies,
-                    self.diags,
-                );
+                self.check_ty(&left.ty, left.span);
             }
             _ => {}
         }
         walk_expr(self, expr);
-    }
-}
-
-fn has_non_numeric_proxy(unifier: &TypeUnifier, ty: &Ty) -> bool {
-    let r = unifier.resolve(ty);
-    match r {
-        Ty::Proxy(id) => !unifier.is_numeric_proxy(id),
-        Ty::Seq(t)
-        | Ty::Set(t)
-        | Ty::ISet(t)
-        | Ty::MultiSet(t)
-        | Ty::Newtype { base: t, .. }
-        | Ty::Ghost(t)
-        | Ty::Array { elem: t, .. } => has_non_numeric_proxy(unifier, &t),
-        Ty::Map(k, v) | Ty::IMap(k, v) => {
-            has_non_numeric_proxy(unifier, &k) || has_non_numeric_proxy(unifier, &v)
-        }
-        Ty::Tuple(es) => es.iter().any(|e| has_non_numeric_proxy(unifier, e)),
-        Ty::Datatype { args, .. }
-        | Ty::Class { args, .. }
-        | Ty::Trait { args, .. }
-        | Ty::Opaque { args, .. } => args.iter().any(|a| has_non_numeric_proxy(unifier, a)),
-        Ty::Subset { base, args, .. } => {
-            has_non_numeric_proxy(unifier, &base)
-                || args.iter().any(|a| has_non_numeric_proxy(unifier, a))
-        }
-        Ty::Arrow { params, ret, .. } => {
-            params.iter().any(|p| has_non_numeric_proxy(unifier, p))
-                || has_non_numeric_proxy(unifier, &ret)
-        }
-        _ => false,
     }
 }
 
@@ -411,24 +354,6 @@ fn has_non_numeric_proxy_excluding(
     }
 }
 
-fn check_pre_finalize_ty(
-    unifier: &TypeUnifier,
-    ty: &Ty,
-    span: Span,
-    param_proxies: &HashSet<u32>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    let resolved = unifier.resolve(ty);
-    if has_non_numeric_proxy_excluding(unifier, &resolved, param_proxies)
-        && !has_error_ty(&resolved)
-    {
-        diags.push((
-            span,
-            format!("the type ('{resolved}') of this variable or expression is underspecified"),
-        ));
-    }
-}
-
 fn is_pure_empty_collection_expr(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::SeqDisplay(es)
@@ -475,22 +400,6 @@ fn has_subset_arg_proxy(unifier: &TypeUnifier, ty: &Ty, param_proxies: &HashSet<
                 || has_subset_arg_proxy(unifier, &ret, param_proxies)
         }
         _ => false,
-    }
-}
-
-fn check_pre_finalize_subset_args(
-    unifier: &TypeUnifier,
-    ty: &Ty,
-    span: Span,
-    param_proxies: &HashSet<u32>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    let resolved = unifier.resolve(ty);
-    if has_subset_arg_proxy(unifier, &resolved, param_proxies) && !has_error_ty(&resolved) {
-        diags.push((
-            span,
-            format!("the type ('{resolved}') of this variable is underspecified"),
-        ));
     }
 }
 
@@ -908,6 +817,14 @@ pub(super) fn ty_mentions_def_id(ty: &Ty, target: DefId) -> bool {
     }
 }
 
+fn type_param_mapping(dt: &DatatypeHir, args: &[Ty]) -> Vec<(u32, Ty)> {
+    dt.type_params
+        .iter()
+        .map(|tp| tp.id)
+        .zip(args.iter().cloned())
+        .collect()
+}
+
 fn supports_equality_rec(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
@@ -974,12 +891,7 @@ fn supports_equality_rec(
             if !visited.insert(*id) {
                 return true;
             }
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().all(|c| {
                 c.params.iter().all(|p| {
                     let concrete = p.ty.substitute_params(&mapping);
@@ -1103,12 +1015,7 @@ fn supports_auto_init_rec(
             if !visited.insert(key.clone()) {
                 return dt.is_codatatype;
             }
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().any(|c| {
                 c.params.iter().all(|p| {
                     supports_auto_init_rec(
@@ -1175,12 +1082,7 @@ fn supports_nonempty_rec(
             if visited.len() >= 16 || !visited.insert(key.clone()) {
                 return dt.is_codatatype;
             }
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().any(|c| {
                 c.params.iter().all(|p| {
                     supports_nonempty_rec(ctx, meta, &p.ty.substitute_params(&mapping), visited)
@@ -1238,12 +1140,7 @@ fn contains_no_refs_rec(
             if !visited.insert(*id) {
                 return true;
             }
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().all(|c| {
                 c.params.iter().all(|p| {
                     contains_no_refs_rec(ctx, meta, &p.ty.substitute_params(&mapping), visited)
@@ -1272,12 +1169,7 @@ fn is_finite_ty_rec(ctx: &ResolverCtx, ty: &Ty, visited: &mut HashSet<DefId>) ->
             if dt.is_codatatype || !visited.insert(*id) {
                 return false;
             }
-            let mapping: Vec<(u32, Ty)> = dt
-                .type_params
-                .iter()
-                .map(|tp| tp.id)
-                .zip(args.iter().cloned())
-                .collect();
+            let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().all(|c| {
                 c.params.iter().all(|p| {
                     let pt = p.ty.substitute_params(&mapping);
@@ -1297,26 +1189,21 @@ pub(super) fn ty_satisfies_trait(
     bound_trait: DefId,
     bound_nullable: bool,
 ) -> bool {
+    let any_extends = |exts: Option<&Vec<DefId>>| {
+        exts.is_some_and(|exts| {
+            exts.iter()
+                .any(|&t| trait_extends_rec(meta, t, bound_trait))
+        })
+    };
     match ty.unwrap_subset_base() {
         Ty::Trait { id, nullable, .. } => {
-            (!*nullable || bound_nullable)
-                && (*id == bound_trait || trait_extends_rec(meta, *id, bound_trait))
+            (!*nullable || bound_nullable) && trait_extends_rec(meta, *id, bound_trait)
         }
         Ty::Class { id, nullable, .. } => {
-            (!*nullable || bound_nullable)
-                && meta.class_extends.get(id).is_some_and(|exts| {
-                    exts.iter()
-                        .any(|&t| t == bound_trait || trait_extends_rec(meta, t, bound_trait))
-                })
+            (!*nullable || bound_nullable) && any_extends(meta.class_extends.get(id))
         }
-        Ty::Datatype { id, .. } => meta.datatype_extends.get(id).is_some_and(|exts| {
-            exts.iter()
-                .any(|&t| t == bound_trait || trait_extends_rec(meta, t, bound_trait))
-        }),
-        Ty::Newtype { id, .. } => meta.newtype_extends.get(id).is_some_and(|exts| {
-            exts.iter()
-                .any(|&t| t == bound_trait || trait_extends_rec(meta, t, bound_trait))
-        }),
+        Ty::Datatype { id, .. } => any_extends(meta.datatype_extends.get(id)),
+        Ty::Newtype { id, .. } => any_extends(meta.newtype_extends.get(id)),
         Ty::TypeParam { .. } | Ty::Proxy(_) | Ty::Error => true,
         _ => false,
     }

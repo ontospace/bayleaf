@@ -13,8 +13,8 @@ use crate::dast::{
 };
 use crate::rust_gen::{
     ImplKind, RustGen, emit_function_ex, emit_method_ex, emit_method_stmt, fmt_type_params_decl,
-    fmt_type_params_use, has_unused_dt_type_param, is_boxed_field, rust_cast_str, rust_default,
-    rust_expr, rust_ty, setup_proxy_type_params,
+    fmt_type_params_use, has_unused_dt_type_param, is_boxed_field, push_type_default_params,
+    rust_cast_str, rust_default, rust_expr, rust_ty, setup_proxy_type_params,
 };
 
 pub const RUST_POLY_PRELUDE: &str = r#"
@@ -922,6 +922,19 @@ fn convert_field_for_dt(conv: &DtConvCtx<'_>, val_s: &str, ty: &Ty, by_ref: bool
     }
 }
 
+/// Clones the forward and inverse converters into a `move` closure's scope.
+fn converter_clone_binds(tp_count: usize) -> String {
+    let binds: Vec<String> = (0..tp_count)
+        .flat_map(|i| {
+            [
+                format!("let _f{i} = _f{i}.clone();"),
+                format!("let _inv{i} = _inv{i}.clone();"),
+            ]
+        })
+        .collect();
+    binds.join(" ")
+}
+
 fn convert_tuple_field_for_dt(
     conv: &DtConvCtx<'_>,
     val_s: &str,
@@ -951,27 +964,18 @@ fn convert_nested_dt_field(conv: &DtConvCtx<'_>, val_s: &str, args: &[Ty]) -> St
         .iter()
         .map(|a| rust_ty_with_tp_map(conv.cp, conv.ctx, a, conv.new_map, conv.covariant))
         .collect();
+    let c_binds = converter_clone_binds(conv.tp_map.len());
     let mut closures = Vec::with_capacity(args.len() * 2);
     for a in args {
         let old_a = rust_ty_with_tp_map(conv.cp, conv.ctx, a, &HashMap::new(), conv.covariant);
         let new_a = rust_ty_with_tp_map(conv.cp, conv.ctx, a, conv.new_map, conv.covariant);
         let fwd = convert_field_for_dt(conv, "_x", a, true);
         let inv = convert_field_for_dt(&flipped, "_x", a, true);
-        let c_binds: Vec<String> = (0..conv.tp_map.len())
-            .flat_map(|i| {
-                [
-                    format!("let _f{i} = _f{i}.clone();"),
-                    format!("let _inv{i} = _inv{i}.clone();"),
-                ]
-            })
-            .collect();
         closures.push(format!(
-            "{{ {} Rc::new(move |_x: &{old_a}| {fwd}) }}",
-            c_binds.join(" ")
+            "{{ {c_binds} Rc::new(move |_x: &{old_a}| {fwd}) }}"
         ));
         closures.push(format!(
-            "{{ {} Rc::new(move |_x: &{new_a}| {inv}) }}",
-            c_binds.join(" ")
+            "{{ {c_binds} Rc::new(move |_x: &{new_a}| {inv}) }}"
         ));
     }
     format!(
@@ -1011,18 +1015,11 @@ fn convert_arrow_field_for_dt(
         ret,
         false,
     );
-    let c_binds: Vec<String> = (0..conv.tp_map.len())
-        .flat_map(|i| {
-            [
-                format!("let _f{i} = _f{i}.clone();"),
-                format!("let _inv{i} = _inv{i}.clone();"),
-            ]
-        })
-        .collect();
+    let c_binds = converter_clone_binds(conv.tp_map.len());
     format!(
         "{{ let _fn = {val_s}{clone_suffix}; if _fn.is_null() {{ DafnyFn::<dyn Fn({}) -> {new_rty}>::null() }} else {{ {} DafnyFn::<dyn Fn({}) -> {new_rty}>::new(Rc::new(move |{}| {rconv})) }} }}",
         new_ptys.join(", "),
-        c_binds.join(" "),
+        c_binds,
         new_ptys.join(", "),
         arg_binds.join(", ")
     )
@@ -1111,19 +1108,7 @@ fn rust_ty_with_tp_map(
                 format!("DafnyRef<DafnyMdArray<{ety}>>")
             }
         }
-        Ty::Trait { id, args, .. } => {
-            let base = ctx.ty_name(*id);
-            if args.is_empty() {
-                base
-            } else {
-                let ps: Vec<String> = args
-                    .iter()
-                    .map(|a| rust_ty_with_tp_map(cp, ctx, a, new_map, true))
-                    .collect();
-                format!("{base}<{}>", ps.join(", "))
-            }
-        }
-        Ty::Datatype { id, args, .. } => {
+        Ty::Datatype { id, args, .. } | Ty::Trait { id, args, .. } => {
             let base = ctx.ty_name(*id);
             if args.is_empty() {
                 base
@@ -1599,6 +1584,23 @@ fn find_imp_method<'a>(
         .find(|m| !m.is_static && m.name == target_name)
 }
 
+/// The dispatcher's parameter list, and each forwarded argument with its type.
+fn trait_dispatch_params(
+    g: &mut RustGen<'_>,
+    type_params: &[TypeParamHir],
+    params: &[VarDeclHir],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut sig_params = vec!["&self".to_owned()];
+    let mut arg_forwards = push_type_default_params(g, type_params, &mut sig_params);
+    for p in params.iter().filter(|p| !p.is_ghost) {
+        let pname = sanitize_ident(&p.name, RUST_RESERVED);
+        let pty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
+        sig_params.push(format!("{pname}: {pty}"));
+        arg_forwards.push((format!("{pname}.clone()"), pty));
+    }
+    (sig_params, arg_forwards)
+}
+
 fn emit_trait_instance_fn(
     g: &mut RustGen<'_>,
     _tr: &TraitHir,
@@ -1624,25 +1626,7 @@ fn emit_trait_instance_fn(
         .collect();
     sig_tys.push(&f.return_ty);
     let (prev_proxies, tp_decl) = setup_proxy_type_params(&mut g.ctx, &f.type_params, &sig_tys);
-    let mut sig_params = vec!["&self".to_owned()];
-    let mut arg_forwards = Vec::new();
-    for tp in &f.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            let tp_ty = sanitize_ident(&tp.name, RUST_RESERVED);
-            g.type_param_defaults.insert(tp.id, format!("{td}.clone()"));
-            sig_params.push(format!("{td}: {tp_ty}"));
-            arg_forwards.push((td, tp_ty));
-        }
-    }
-    for p in &f.params {
-        if !p.is_ghost {
-            let pname = sanitize_ident(&p.name, RUST_RESERVED);
-            let pty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
-            sig_params.push(format!("{pname}: {pty}"));
-            arg_forwards.push((format!("{pname}.clone()"), pty));
-        }
-    }
+    let (sig_params, arg_forwards) = trait_dispatch_params(g, &f.type_params, &f.params);
     let ret_ty = rust_ty(g.ctx.cp, &g.ctx, &f.return_ty);
     let fn_targs_pass = if f.type_params.is_empty() {
         String::new()
@@ -1776,25 +1760,7 @@ fn emit_trait_instance_method(
         .map(|p| &p.ty)
         .collect();
     let (prev_proxies, tp_decl) = setup_proxy_type_params(&mut g.ctx, &m.type_params, &sig_tys);
-    let mut sig_params = vec!["&self".to_owned()];
-    let mut arg_forwards = Vec::new();
-    for tp in &m.type_params {
-        if tp.is_auto_init {
-            let td = format!("_td_{}", tp.id);
-            let tp_ty = sanitize_ident(&tp.name, RUST_RESERVED);
-            g.type_param_defaults.insert(tp.id, format!("{td}.clone()"));
-            sig_params.push(format!("{td}: {tp_ty}"));
-            arg_forwards.push((td, tp_ty));
-        }
-    }
-    for p in &m.params {
-        if !p.is_ghost {
-            let pname = sanitize_ident(&p.name, RUST_RESERVED);
-            let pty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
-            sig_params.push(format!("{pname}: {pty}"));
-            arg_forwards.push((format!("{pname}.clone()"), pty));
-        }
-    }
+    let (sig_params, arg_forwards) = trait_dispatch_params(g, &m.type_params, &m.params);
     let non_ghost_rets: Vec<&VarDeclHir> = m.returns.iter().filter(|r| !r.is_ghost).collect();
     let ret_tys: Vec<String> = non_ghost_rets
         .iter()

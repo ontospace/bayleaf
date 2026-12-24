@@ -37,13 +37,10 @@ struct ScopeTarget {
 #[must_use]
 pub fn build_cfg(body: &[BoogieCmd]) -> Vec<BasicBlock> {
     let mut builder = CfgBuilder {
-        blocks: vec![BasicBlock {
-            id: 0,
-            cmds: Vec::new(),
-            term: Terminator::Exit,
-        }],
+        blocks: Vec::new(),
         scopes: Vec::new(),
     };
+    builder.new_block();
     let tail = builder.lower_seq(body, Some(0));
     if let Some(t) = tail {
         builder.blocks[t].term = Terminator::Exit;
@@ -117,44 +114,28 @@ impl CfgBuilder {
             }
             BoogieCmd::Label(lbl, inner) => {
                 let exit_bb = self.new_block();
-                self.scopes.push(ScopeTarget {
-                    label: Some(lbl.clone()),
-                    break_bb: exit_bb,
-                    continue_bb: None,
-                    broke: false,
-                    continued: false,
-                });
-                let tail = self.lower_unreachable_until_continue_target(inner);
-                if let Some(t) = tail {
-                    self.blocks[t].term = Terminator::Jump(exit_bb);
-                }
-                let broke = self.scopes.pop().is_some_and(|s| s.broke);
-                (tail.is_some() || broke).then_some(exit_bb)
+                self.lower_in_scope(Some(lbl.clone()), exit_bb, None, |b| {
+                    b.lower_unreachable_until_continue_target(inner)
+                })
             }
             _ => None,
         }
     }
 
     fn lower_continue_target(&mut self, cur: Option<usize>) -> Option<usize> {
-        let Some(entry) = self
+        let Some((cont_bb, continued)) = self
             .scopes
-            .iter_mut()
+            .iter()
             .rev()
-            .find(|s| s.continue_bb.is_some())
+            .find_map(|s| s.continue_bb.map(|bb| (bb, s.continued)))
         else {
             return cur;
         };
-        let Some(cont_bb) = entry.continue_bb else {
-            return cur;
-        };
-        let was_continued = entry.continued;
         if let Some(bb) = cur {
             self.blocks[bb].term = Terminator::Jump(cont_bb);
             Some(cont_bb)
-        } else if was_continued {
-            Some(cont_bb)
         } else {
-            None
+            continued.then_some(cont_bb)
         }
     }
 
@@ -172,44 +153,28 @@ impl CfgBuilder {
         }
     }
 
-    fn lower_loop_scope(
+    /// Run `lower` inside a break/continue scope; the scope's fall-through and breaks reach
+    /// `break_bb`, which is returned when either exists.
+    fn lower_in_scope(
         &mut self,
-        label: Option<&String>,
-        body: &[BoogieCmd],
-        cur: usize,
+        label: Option<String>,
+        break_bb: usize,
+        continue_bb: Option<usize>,
+        lower: impl FnOnce(&mut Self) -> Option<usize>,
     ) -> Option<usize> {
-        let break_bb = self.new_block();
-        let continue_bb = self.new_block();
         self.scopes.push(ScopeTarget {
-            label: label.cloned(),
+            label,
             break_bb,
-            continue_bb: Some(continue_bb),
+            continue_bb,
             broke: false,
             continued: false,
         });
-        let tail = self.lower_seq(body, Some(cur));
+        let tail = lower(self);
         if let Some(t) = tail {
             self.blocks[t].term = Terminator::Jump(break_bb);
         }
         let broke = self.scopes.pop().is_some_and(|s| s.broke);
         (tail.is_some() || broke).then_some(break_bb)
-    }
-
-    fn lower_label_scope(&mut self, lbl: &str, inner: &BoogieCmd, cur: usize) -> Option<usize> {
-        let exit_bb = self.new_block();
-        self.scopes.push(ScopeTarget {
-            label: Some(lbl.to_owned()),
-            break_bb: exit_bb,
-            continue_bb: None,
-            broke: false,
-            continued: false,
-        });
-        let tail = self.lower_cmd(inner, cur);
-        if let Some(t) = tail {
-            self.blocks[t].term = Terminator::Jump(exit_bb);
-        }
-        let broke = self.scopes.pop().is_some_and(|s| s.broke);
-        (tail.is_some() || broke).then_some(exit_bb)
     }
 
     fn lower_cmd(&mut self, cmd: &BoogieCmd, cur: usize) -> Option<usize> {
@@ -243,9 +208,18 @@ impl CfgBuilder {
             }
             BoogieCmd::Block(inner) => self.lower_seq(inner, Some(cur)),
             BoogieCmd::LoopScope { label, body } => {
-                self.lower_loop_scope(label.as_ref(), body, cur)
+                let break_bb = self.new_block();
+                let continue_bb = self.new_block();
+                self.lower_in_scope(label.clone(), break_bb, Some(continue_bb), |b| {
+                    b.lower_seq(body, Some(cur))
+                })
             }
-            BoogieCmd::Label(lbl, inner) => self.lower_label_scope(lbl, inner, cur),
+            BoogieCmd::Label(lbl, inner) => {
+                let exit_bb = self.new_block();
+                self.lower_in_scope(Some(lbl.clone()), exit_bb, None, |b| {
+                    b.lower_cmd(inner, cur)
+                })
+            }
             BoogieCmd::Break(lbl) => {
                 let target = self.scopes.iter_mut().rev().find(|s| {
                     lbl.as_ref()

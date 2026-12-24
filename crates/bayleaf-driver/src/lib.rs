@@ -11,7 +11,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use bayleaf_boogie::{
     AssertMeta, BoogieCmd, BoogieProc, BoogieProgram, format_boogie_program, translate_to_boogie,
@@ -23,13 +25,13 @@ use bayleaf_core::{
 };
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
-    SolveReport, SolverVerdict, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
-    lookup_structural_vc_cache, solve_vc_batches_ast, solve_vcs_detailed, solve_vcs_detailed_ast,
-    store_structural_vc_unsat,
+    AstVcDetailedOutcome, SolveReport, SolverVerdict, VcSolveResult, Z3Status, active_z3_version,
+    can_use_ast_path, lookup_structural_vc_cache, solve_vc_batches_ast, solve_vcs_detailed,
+    solve_vcs_detailed_ast, store_structural_vc_unsat,
 };
 use bayleaf_vc::{
-    VerificationCondition, generate_isolated_vcs_for_proc, prepare_vcs_batched,
-    prepare_vcs_for_ast_subset, proc_has_split_or_focus, proc_matches_filters,
+    PreparedVerification, VerificationCondition, generate_isolated_vcs_for_proc,
+    prepare_vcs_batched, prepare_vcs_for_ast_subset, proc_has_split_or_focus, proc_matches_filters,
 };
 
 use dep_hash::MemberDepHashes;
@@ -37,9 +39,14 @@ use inc_cache::{
     MemberCache, ProgramCache, ProgramCacheEntry, can_use_member_cache, can_use_program_cache,
 };
 
-use pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents, write_log_formats};
+use pipeline::{
+    load_and_parse, resolve_loaded, write_diagnostic, write_file_creating_parents,
+    write_log_formats,
+};
 
 const DAFNY_COMPAT_VERSION: &str = "4.11.0";
+const WARNINGS_FAILED_MSG: &[u8] =
+    b"Compilation failed because warnings were found and --allow-warnings is false\n";
 
 static EXIT_WHEN_VERIFY_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -134,15 +141,19 @@ pub fn run_with_options(
     }
 }
 
-use std::sync::OnceLock;
-use std::time::Instant;
-
-static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
-
 fn profile_enabled() -> bool {
+    static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
     *PROFILE_ENABLED.get_or_init(|| {
         std::env::var("BAYLEAF_PROFILE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
+}
+
+fn exit_if_requested(exit: ExitValue, stdout: &mut impl io::Write) -> ExitValue {
+    if EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed) {
+        let _ = stdout.flush();
+        std::process::exit(exit as i32);
+    }
+    exit
 }
 
 #[allow(clippy::too_many_lines)]
@@ -176,65 +187,38 @@ fn run_resolve_or_verify(
                 "{{\"profile\":\"bayleaf\",\"cache_tier\":\"program\",\"total_us\":{total_us},\"inc_hits\":0,\"inc_misses\":0,\"vc_cache_hits\":0,\"vc_cache_misses\":0}}"
             );
         }
-        if EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed) {
-            let _ = stdout.flush();
-            std::process::exit(entry.exit as i32);
-        }
-        return entry.exit;
+        return exit_if_requested(entry.exit, stdout);
     }
 
+    let elapsed_us = |since: Instant| {
+        if prof { since.elapsed().as_micros() } else { 0 }
+    };
+    // A program-cache entry replays these diagnostics, so capture them when caching.
     let mut resolve_diag_buf: Vec<u8> = Vec::new();
-    let program = if use_prog_cache {
-        match load_and_parse(opts, stdin_override, &mut resolve_diag_buf, "<input>") {
-            Ok(p) => p,
-            Err(exit) => {
-                let _ = stdout.write_all(&resolve_diag_buf);
-                return exit;
-            }
-        }
-    } else {
-        match load_and_parse(opts, stdin_override, stdout, "<input>") {
-            Ok(p) => p,
-            Err(exit) => return exit,
-        }
+    let front_end = {
+        let mut sink: &mut dyn io::Write = if use_prog_cache {
+            &mut resolve_diag_buf
+        } else {
+            &mut *stdout
+        };
+        load_and_parse(opts, stdin_override, &mut sink, "<input>").and_then(|program| {
+            let load_parse_us = elapsed_us(t_total);
+            let t_resolve = Instant::now();
+            let resolved = resolve_loaded(&program, opts, &mut sink)?;
+            Ok((program, resolved, load_parse_us, elapsed_us(t_resolve)))
+        })
     };
-    let load_parse_us = if prof {
-        t_total.elapsed().as_micros()
-    } else {
-        0
+    let _ = stdout.write_all(&resolve_diag_buf);
+    let (program, resolved, load_parse_us, resolve_us) = match front_end {
+        Ok(f) => f,
+        Err(exit) => return exit,
     };
-
-    let t_resolve = Instant::now();
-    let resolved = if use_prog_cache {
-        match resolve_loaded(&program, opts, &mut resolve_diag_buf) {
-            Ok(r) => r,
-            Err(exit) => {
-                let _ = stdout.write_all(&resolve_diag_buf);
-                return exit;
-            }
-        }
-    } else {
-        match resolve_loaded(&program, opts, stdout) {
-            Ok(r) => r,
-            Err(exit) => return exit,
-        }
-    };
-    let resolve_us = if prof {
-        t_resolve.elapsed().as_micros()
-    } else {
-        0
-    };
-    if use_prog_cache && !resolve_diag_buf.is_empty() {
-        let _ = stdout.write_all(&resolve_diag_buf);
-    }
 
     let has_warnings = !resolved.warnings.is_empty();
 
     if opts.command == Command::Resolve {
         if has_warnings && !opts.allow_warnings {
-            let _ = stdout.write_all(
-                b"Compilation failed because warnings were found and --allow-warnings is false\n",
-            );
+            let _ = stdout.write_all(WARNINGS_FAILED_MSG);
             return ExitValue::DafnyError;
         }
         let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
@@ -244,9 +228,7 @@ fn run_resolve_or_verify(
     if opts.no_verify {
         let _ = stdout.write_all(format_verify_summary(0, 0).as_bytes());
         if has_warnings && !opts.allow_warnings {
-            let _ = stdout.write_all(
-                b"Compilation failed because warnings were found and --allow-warnings is false\n",
-            );
+            let _ = stdout.write_all(WARNINGS_FAILED_MSG);
             return ExitValue::DafnyError;
         }
         return ExitValue::Success;
@@ -254,59 +236,31 @@ fn run_resolve_or_verify(
 
     let t_rewrite = Instant::now();
     let rewritten = rewrite_program(&resolved, opts);
-    let rewrite_us = if prof {
-        t_rewrite.elapsed().as_micros()
-    } else {
-        0
-    };
+    let rewrite_us = elapsed_us(t_rewrite);
 
     let mut verify_diag_buf: Vec<u8> = Vec::new();
-    let mut verify_summary_buf: Vec<u8> = Vec::new();
-    let mut captured_logs: Option<Vec<LogMemberResult>> = use_prog_cache.then(Vec::new);
-    let exit = if use_prog_cache {
-        let e = verify_rewritten_program_profiled_captured(
-            &rewritten,
-            &program.sources,
-            &program.primary_basename,
-            opts,
-            &mut verify_diag_buf,
-            &mut verify_summary_buf,
-            captured_logs.as_mut(),
-            false,
-            prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
-        );
-        let _ = stdout.write_all(&verify_diag_buf);
-        if let Some(ref members) = captured_logs
-            && let Err(log_exit) =
-                write_log_formats(opts, &program.primary_basename, members, stdout)
-        {
-            return log_exit;
-        }
-        let _ = stdout.write_all(&verify_summary_buf);
-        e
-    } else {
-        verify_rewritten_program_profiled(
-            &rewritten,
-            &program.sources,
-            &program.primary_basename,
-            opts,
-            stdout,
-            false,
-            prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
-        )
-    };
+    let (exit, summary, log_members) = verify_collecting_logs(
+        &rewritten,
+        &program.sources,
+        opts,
+        &mut verify_diag_buf,
+        prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
+    );
+    let _ = stdout.write_all(&verify_diag_buf);
+    if let Err(log_exit) = write_log_formats(opts, &program.primary_basename, &log_members, stdout)
+    {
+        return log_exit;
+    }
+    let mut summary_stdout = summary.into_bytes();
+    let _ = stdout.write_all(&summary_stdout);
     let final_exit = if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
-        let msg = b"Compilation failed because warnings were found and --allow-warnings is false\n";
-        let _ = stdout.write_all(msg);
-        if use_prog_cache {
-            verify_summary_buf.extend_from_slice(msg);
-        }
+        let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+        summary_stdout.extend_from_slice(WARNINGS_FAILED_MSG);
         ExitValue::DafnyError
     } else {
         exit
     };
     if let Some((ref cache, ref key)) = prog_cache_ctx
-        && let Some(log_members) = captured_logs
         && log_members.iter().all(|m| {
             matches!(
                 m.outcome,
@@ -324,16 +278,12 @@ fn run_resolve_or_verify(
                 primary_basename: program.primary_basename.clone(),
                 exit: final_exit,
                 diag_stdout,
-                summary_stdout: verify_summary_buf,
+                summary_stdout,
                 log_members,
             },
         );
     }
-    if EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed) {
-        let _ = stdout.flush();
-        std::process::exit(final_exit as i32);
-    }
-    final_exit
+    exit_if_requested(final_exit, stdout)
 }
 
 fn build_program_manifest(
@@ -347,25 +297,23 @@ fn build_program_manifest(
         }
         paths.insert(f.path.clone());
     }
-    for p in &opts.inputs {
-        paths.insert(p.clone());
-    }
-    for p in &opts.libraries {
-        paths.insert(p.clone());
-    }
-    if let Some(p) = &opts.prelude {
-        paths.insert(p.clone());
-    }
+    paths.extend(
+        opts.inputs
+            .iter()
+            .chain(&opts.libraries)
+            .chain(&opts.prelude)
+            .cloned(),
+    );
     if paths.is_empty() {
         return None;
     }
-    let mut manifest = Vec::with_capacity(paths.len());
-    for p in paths {
-        let bytes = fs::read(&p).ok()?;
-        let sha = hash_hex(&bytes);
-        manifest.push((p, sha));
-    }
-    Some(manifest)
+    paths
+        .into_iter()
+        .map(|p| {
+            let sha = hash_hex(&fs::read(&p).ok()?);
+            Some((p, sha))
+        })
+        .collect()
 }
 
 pub(crate) fn verify_rewritten_program(
@@ -374,66 +322,25 @@ pub(crate) fn verify_rewritten_program(
     primary_basename: &str,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
-    exit_when_done: bool,
 ) -> ExitValue {
-    verify_rewritten_program_profiled(
-        rewritten,
-        sources,
-        primary_basename,
-        opts,
-        stdout,
-        exit_when_done,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn verify_rewritten_program_profiled(
-    rewritten: &bayleaf_rewrite::RewrittenProgram,
-    sources: &SourceMap,
-    primary_basename: &str,
-    opts: &DafnyOptions,
-    stdout: &mut impl io::Write,
-    exit_when_done: bool,
-    prof_hdr: Option<(Instant, u128, u128, u128)>,
-) -> ExitValue {
-    let mut summary_buf: Vec<u8> = Vec::new();
-    let mut log_members: Vec<LogMemberResult> = Vec::new();
-    let exit = verify_rewritten_program_profiled_captured(
-        rewritten,
-        sources,
-        primary_basename,
-        opts,
-        stdout,
-        &mut summary_buf,
-        Some(&mut log_members),
-        false,
-        prof_hdr,
-    );
+    let (exit, summary, log_members) =
+        verify_collecting_logs(rewritten, sources, opts, stdout, None);
     if let Err(log_exit) = write_log_formats(opts, primary_basename, &log_members, stdout) {
         return log_exit;
     }
-    let _ = stdout.write_all(&summary_buf);
-    if exit_when_done {
-        let _ = stdout.flush();
-        std::process::exit(exit as i32);
-    }
+    let _ = stdout.write_all(summary.as_bytes());
     exit
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn verify_rewritten_program_profiled_captured(
+/// Verify, writing diagnostics to `diag_out`; returns the exit value, summary text, and log rows.
+#[allow(clippy::too_many_lines)]
+fn verify_collecting_logs(
     rewritten: &bayleaf_rewrite::RewrittenProgram,
     sources: &SourceMap,
-    primary_basename: &str,
     opts: &DafnyOptions,
     diag_out: &mut impl io::Write,
-    summary_out: &mut impl io::Write,
-    captured_logs: Option<&mut Vec<LogMemberResult>>,
-    exit_when_done: bool,
     prof_hdr: Option<(Instant, u128, u128, u128)>,
-) -> ExitValue {
-    let _ = (primary_basename, exit_when_done);
+) -> (ExitValue, String, Vec<LogMemberResult>) {
     let t_boogie = Instant::now();
     let boogie = translate_to_boogie(rewritten, opts);
     let boogie_us = prof_hdr.map_or(0, |_| t_boogie.elapsed().as_micros());
@@ -445,17 +352,14 @@ fn verify_rewritten_program_profiled_captured(
             "Error writing bprint file '{}': {err}",
             bprint_path.display()
         );
-        return ExitValue::PreprocessingError;
+        return (ExitValue::PreprocessingError, String::new(), Vec::new());
     }
 
-    let z3_ver = can_use_member_cache(opts).then(|| active_z3_version(opts));
-    let member_cache = z3_ver
-        .as_deref()
-        .map(|v| MemberCache::new(v, opts))
+    let member_cache = can_use_member_cache(opts)
+        .then(|| MemberCache::new(&active_z3_version(opts), opts))
         .filter(MemberCache::is_enabled);
     let mut tier2_hits: HashMap<String, u64> = HashMap::new();
     let mut tier2_misses: HashMap<String, String> = HashMap::new();
-    let mut skip_proc_names: HashSet<String> = HashSet::new();
     if let Some(ref mcache) = member_cache {
         let dep_hashes = MemberDepHashes::compute(&rewritten.program, opts);
         for proc_decl in &boogie.procs {
@@ -468,13 +372,13 @@ fn verify_rewritten_program_profiled_captured(
                 let mkey = mcache.key_for(&proc_decl.name, proc_decl.kind, dep_hash);
                 if let Some(rlimit) = mcache.lookup_correct(&mkey) {
                     tier2_hits.insert(proc_decl.name.clone(), rlimit);
-                    skip_proc_names.insert(proc_decl.name.clone());
                 } else {
                     tier2_misses.insert(proc_decl.name.clone(), mkey);
                 }
             }
         }
     }
+    let skip_proc_names: HashSet<String> = tier2_hits.keys().cloned().collect();
     let inc_hits = tier2_hits.len();
     let inc_misses = tier2_misses.len();
 
@@ -515,29 +419,10 @@ fn verify_rewritten_program_profiled_captured(
             let mut prover_entries: Vec<(usize, u64)> = Vec::new();
             let mut remaining_idxs: Vec<usize> = Vec::new();
             for (vc_idx, slot) in results.iter_mut().enumerate() {
-                let proved = if let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) {
-                    let t_p = Instant::now();
-                    let ok = bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
-                        .is_some();
-                    if prof_hdr.is_some() {
-                        prover_us += t_p.elapsed().as_micros();
-                    }
-                    ok
-                } else {
-                    false
-                };
-                if proved {
+                if try_fast_prove(&prepared, vc_idx, prof_hdr.is_some(), &mut prover_us) {
                     prover_unsat += 1;
                     prover_entries.push((vc_idx, 0));
-                    *slot = Some(VcSolveResult {
-                        vc_index: vc_idx,
-                        status: Z3Status::Unsat,
-                        failing_assertions: Vec::new(),
-                        duration_micros: 0,
-                        resource_count: 0,
-                        error_detail: None,
-                        counterexample: None,
-                    });
+                    *slot = Some(unsat_result(vc_idx, 0, 0));
                 } else {
                     remaining_idxs.push(vc_idx);
                 }
@@ -546,31 +431,12 @@ fn verify_rewritten_program_profiled_captured(
                 store_structural_vc_unsat(&prepared, &prover_entries, opts);
             }
             if !remaining_idxs.is_empty() {
-                let ast_out = solve_vcs_detailed_ast(&prepared, &remaining_idxs, opts);
-                ast_vc_ok = ast_out.ast_ok;
-                ast_vc_fb = ast_out.ast_fallback;
-                vc_cache_hits = ast_out.cache_hits;
-                vc_cache_misses = ast_out.cache_misses;
-                let mut smt_idxs: Vec<usize> = Vec::new();
-                for (orig_idx, opt) in remaining_idxs.into_iter().zip(ast_out.results) {
-                    if let Some(res) = opt {
-                        results[orig_idx] = Some(res);
-                    } else {
-                        prepared.materialize_vc_smt2(orig_idx, opts);
-                        smt_idxs.push(orig_idx);
-                    }
-                }
-                if !smt_idxs.is_empty() {
-                    let fallback_vcs: Vec<VerificationCondition> = smt_idxs
-                        .iter()
-                        .map(|&idx| prepared.vcs[idx].clone())
-                        .collect();
-                    let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
-                    for (orig_idx, mut res) in smt_idxs.into_iter().zip(fb_report.results) {
-                        res.vc_index = orig_idx;
-                        results[orig_idx] = Some(res);
-                    }
-                }
+                let ast =
+                    solve_with_smt_fallback(&mut prepared, remaining_idxs, opts, &mut results);
+                ast_vc_ok = ast.ast_ok;
+                ast_vc_fb = ast.ast_fallback;
+                vc_cache_hits = ast.cache_hits;
+                vc_cache_misses = ast.cache_misses;
             }
             finalize_solve_report(results)
         } else {
@@ -588,34 +454,17 @@ fn verify_rewritten_program_profiled_captured(
             vec![None; prepared.vcs.len()]
         };
         let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
-        let mut is_cached = vec![false; prepared.vcs.len()];
         let mut prover_entries: Vec<(usize, u64)> = Vec::new();
         for (vc_idx, hit) in cached_hits.into_iter().enumerate() {
             if let Some(res) = hit {
-                is_cached[vc_idx] = true;
                 vc_cache_hits += 1;
                 results[vc_idx] = Some(res);
-            } else if use_ast_prep && let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) {
-                let t_p = Instant::now();
-                let proved = bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
-                    .is_some();
-                if prof_hdr.is_some() {
-                    prover_us += t_p.elapsed().as_micros();
-                }
-                if proved {
-                    is_cached[vc_idx] = true;
-                    prover_unsat += 1;
-                    prover_entries.push((vc_idx, 0));
-                    results[vc_idx] = Some(VcSolveResult {
-                        vc_index: vc_idx,
-                        status: Z3Status::Unsat,
-                        failing_assertions: Vec::new(),
-                        duration_micros: 0,
-                        resource_count: 0,
-                        error_detail: None,
-                        counterexample: None,
-                    });
-                }
+            } else if use_ast_prep
+                && try_fast_prove(&prepared, vc_idx, prof_hdr.is_some(), &mut prover_us)
+            {
+                prover_unsat += 1;
+                prover_entries.push((vc_idx, 0));
+                results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
             }
         }
         if !prover_entries.is_empty() {
@@ -630,7 +479,7 @@ fn verify_rewritten_program_profiled_captured(
                 .vc_indices
                 .iter()
                 .copied()
-                .filter(|&vi| !is_cached[vi])
+                .filter(|&vi| results[vi].is_none())
                 .collect();
             if uncached.is_empty() {
                 continue;
@@ -659,15 +508,8 @@ fn verify_rewritten_program_profiled_captured(
                     for &vc_idx in &batch.vc_indices {
                         vc_cache_misses += 1;
                         batch_unsat_entries.push((vc_idx, per_rlim));
-                        results[vc_idx] = Some(VcSolveResult {
-                            vc_index: vc_idx,
-                            status: Z3Status::Unsat,
-                            failing_assertions: Vec::new(),
-                            duration_micros: bres.duration_micros / n,
-                            resource_count: per_rlim,
-                            error_detail: None,
-                            counterexample: None,
-                        });
+                        results[vc_idx] =
+                            Some(unsat_result(vc_idx, bres.duration_micros / n, per_rlim));
                     }
                 } else {
                     fallback_indices.extend_from_slice(&batch.vc_indices);
@@ -680,31 +522,11 @@ fn verify_rewritten_program_profiled_captured(
         fallback_count = fallback_indices.len();
         if !fallback_indices.is_empty() {
             let t_fallback = Instant::now();
-            let ast_fb = solve_vcs_detailed_ast(&prepared, &fallback_indices, opts);
-            ast_vc_ok = ast_fb.ast_ok;
-            ast_vc_fb = ast_fb.ast_fallback;
-            vc_cache_hits += ast_fb.cache_hits;
-            vc_cache_misses += ast_fb.cache_misses;
-            let mut smt_fallback_indices: Vec<usize> = Vec::new();
-            for (orig_idx, solved_opt) in fallback_indices.into_iter().zip(ast_fb.results) {
-                if let Some(res) = solved_opt {
-                    results[orig_idx] = Some(res);
-                } else {
-                    prepared.materialize_vc_smt2(orig_idx, opts);
-                    smt_fallback_indices.push(orig_idx);
-                }
-            }
-            if !smt_fallback_indices.is_empty() {
-                let fallback_vcs: Vec<VerificationCondition> = smt_fallback_indices
-                    .iter()
-                    .map(|&idx| prepared.vcs[idx].clone())
-                    .collect();
-                let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
-                for (orig_idx, mut res) in smt_fallback_indices.into_iter().zip(fb_report.results) {
-                    res.vc_index = orig_idx;
-                    results[orig_idx] = Some(res);
-                }
-            }
+            let ast = solve_with_smt_fallback(&mut prepared, fallback_indices, opts, &mut results);
+            ast_vc_ok = ast.ast_ok;
+            ast_vc_fb = ast.ast_fallback;
+            vc_cache_hits += ast.cache_hits;
+            vc_cache_misses += ast.cache_misses;
             fallback_solve_us = prof_hdr.map_or(0, |_| t_fallback.elapsed().as_micros());
         }
         finalize_solve_report(results)
@@ -716,21 +538,16 @@ fn verify_rewritten_program_profiled_captured(
     if let Some(ref mcache) = member_cache
         && !tier2_misses.is_empty()
     {
-        let mut proc_vc_state: HashMap<&str, (usize, bool, u64)> = HashMap::new();
+        let mut proc_vc_state: HashMap<&str, (bool, u64)> = HashMap::new();
         for (vc, res) in vcs.iter().zip(report.results.iter()) {
-            let pname = base_proc_name(&vc.name);
-            let entry = proc_vc_state.entry(pname).or_insert((0, true, 0));
-            entry.0 += 1;
-            if res.status != Z3Status::Unsat || res.error_detail.is_some() {
-                entry.1 = false;
-            }
-            entry.2 = entry.2.saturating_add(res.resource_count);
+            let (all_unsat, total_rlim) = proc_vc_state
+                .entry(base_proc_name(&vc.name))
+                .or_insert((true, 0));
+            *all_unsat &= res.status == Z3Status::Unsat && res.error_detail.is_none();
+            *total_rlim = total_rlim.saturating_add(res.resource_count);
         }
-        for (pname, (count, all_unsat, total_rlim)) in proc_vc_state {
-            if count > 0
-                && all_unsat
-                && let Some(mkey) = tier2_misses.get(pname)
-            {
+        for (pname, (all_unsat, total_rlim)) in proc_vc_state {
+            if all_unsat && let Some(mkey) = tier2_misses.get(pname) {
                 mcache.store_correct(mkey, total_rlim);
             }
         }
@@ -783,7 +600,6 @@ fn verify_rewritten_program_profiled_captured(
                 proc_decl,
                 cached_rlim,
                 sources,
-                opts,
                 &to_log_span,
             ));
             continue;
@@ -800,6 +616,14 @@ fn verify_rewritten_program_profiled_captured(
                 .map(|a| format_assert_desc(a, sources))
                 .collect();
 
+            let failing: Vec<usize> = if res.status != Z3Status::Sat {
+                Vec::new()
+            } else if res.failing_assertions.is_empty() {
+                (0..vc.assertions.len().min(1)).collect()
+            } else {
+                res.failing_assertions.clone()
+            };
+
             let outcome = match res.status {
                 Z3Status::Unsat => {
                     verified_count += 1;
@@ -807,41 +631,22 @@ fn verify_rewritten_program_profiled_captured(
                 }
                 Z3Status::Sat => {
                     let mut vc_errors = 0_usize;
-                    let indices: Vec<usize> = if res.failing_assertions.is_empty() {
-                        (0..vc.assertions.len().min(1)).collect()
-                    } else {
-                        res.failing_assertions.clone()
-                    };
-                    for idx in indices {
-                        if let Some(meta) = vc.assertions.get(idx) {
-                            vc_errors += 1;
-                            let mut diag = Diagnostic::error(meta.span, meta.message.clone());
-                            if let Some(rel) = meta.related {
-                                let rel_msg = meta
-                                    .related_message
-                                    .as_deref()
-                                    .unwrap_or("this proposition could not be proved");
-                                diag = diag.with_related(rel, rel_msg);
-                            }
-                            let rendered = diag.render(
-                                sources,
-                                opts.use_basename_for_filename,
-                                opts.show_snippets,
-                            );
-                            let _ = diag_out.write_all(rendered.as_bytes());
+                    for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
+                        vc_errors += 1;
+                        let mut diag = Diagnostic::error(meta.span, meta.message.clone());
+                        if let Some(rel) = meta.related {
+                            let rel_msg = meta
+                                .related_message
+                                .as_deref()
+                                .unwrap_or("this proposition could not be proved");
+                            diag = diag.with_related(rel, rel_msg);
                         }
+                        write_diagnostic(&diag, sources, opts, diag_out);
                     }
                     if vc_errors == 0 {
                         vc_errors = 1;
                         let diag = Diagnostic::error(vc.span, "verification failed");
-                        let _ = diag_out.write_all(
-                            diag.render(
-                                sources,
-                                opts.use_basename_for_filename,
-                                opts.show_snippets,
-                            )
-                            .as_bytes(),
-                        );
+                        write_diagnostic(&diag, sources, opts, diag_out);
                     }
                     error_count += vc_errors;
                     if opts.extract_counterexample
@@ -858,21 +663,13 @@ fn verify_rewritten_program_profiled_captured(
                         "Verification of '{}' timed out after {secs} seconds. (the limit can be increased using --verification-time-limit)",
                         vc.member_name
                     );
-                    let diag = Diagnostic::error(vc.span, msg);
-                    let _ = diag_out.write_all(
-                        diag.render(sources, opts.use_basename_for_filename, opts.show_snippets)
-                            .as_bytes(),
-                    );
+                    write_diagnostic(&Diagnostic::error(vc.span, msg), sources, opts, diag_out);
                     LogMemberOutcome::TimedOut
                 }
                 Z3Status::OutOfResource => {
                     out_of_resource_count += 1;
                     let msg = format!("Verification out of resource ({})", vc.member_name);
-                    let diag = Diagnostic::error(vc.span, msg);
-                    let _ = diag_out.write_all(
-                        diag.render(sources, opts.use_basename_for_filename, opts.show_snippets)
-                            .as_bytes(),
-                    );
+                    write_diagnostic(&Diagnostic::error(vc.span, msg), sources, opts, diag_out);
                     LogMemberOutcome::OutOfResource
                 }
                 Z3Status::Unknown => {
@@ -881,44 +678,16 @@ fn verify_rewritten_program_profiled_captured(
                         .error_detail
                         .clone()
                         .unwrap_or_else(|| "Verification inconclusive".to_owned());
-                    let diag = Diagnostic::error(vc.span, msg);
-                    let _ = diag_out.write_all(
-                        diag.render(sources, opts.use_basename_for_filename, opts.show_snippets)
-                            .as_bytes(),
-                    );
+                    write_diagnostic(&Diagnostic::error(vc.span, msg), sources, opts, diag_out);
                     LogMemberOutcome::Inconclusive
                 }
             };
 
-            let failed_indices: HashSet<usize> = if res.status == Z3Status::Sat {
-                if res.failing_assertions.is_empty() {
-                    (0..vc.assertions.len().min(1)).collect()
-                } else {
-                    res.failing_assertions.iter().copied().collect()
-                }
-            } else {
-                HashSet::new()
-            };
             let assertion_details: Vec<LogAssertionDetail> = vc
                 .assertions
                 .iter()
                 .enumerate()
-                .map(|(idx, a)| {
-                    let sp = to_log_span(a.span).unwrap_or_else(|| LogSpan {
-                        file: "<unknown>".to_owned(),
-                        line: 1,
-                        column: 1,
-                    });
-                    LogAssertionDetail {
-                        file: sp.file,
-                        line: sp.line,
-                        column: sp.column,
-                        message: a.message.clone(),
-                        failed: failed_indices.contains(&idx),
-                        related: a.related.and_then(&to_log_span),
-                        related_message: a.related_message.clone(),
-                    }
-                })
+                .map(|(idx, a)| log_assertion_detail(a, failing.contains(&idx), &to_log_span))
                 .collect();
             let member_span = to_log_span(vc.span);
             let member_ce = if res.status == Z3Status::Sat {
@@ -941,33 +710,87 @@ fn verify_rewritten_program_profiled_captured(
         }
     }
 
-    if let Some(out_logs) = captured_logs {
-        out_logs.extend(log_members);
-    }
-
-    let _ = summary_out.write_all(
-        format_verify_summary_full(
-            verified_count,
-            error_count,
-            timeout_count,
-            out_of_resource_count,
-        )
-        .as_bytes(),
+    let summary = format_verify_summary_full(
+        verified_count,
+        error_count,
+        timeout_count,
+        out_of_resource_count,
     );
-    if error_count == 0 && timeout_count == 0 && out_of_resource_count == 0 {
+    let exit = if error_count == 0 && timeout_count == 0 && out_of_resource_count == 0 {
         ExitValue::Success
     } else {
         ExitValue::VerificationError
+    };
+    (exit, summary, log_members)
+}
+
+/// Try the pure-Rust fast path on VC `vc_idx`, adding the time spent to `prover_us`.
+fn try_fast_prove(
+    prepared: &PreparedVerification<'_>,
+    vc_idx: usize,
+    profiling: bool,
+    prover_us: &mut u128,
+) -> bool {
+    let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) else {
+        return false;
+    };
+    let start = Instant::now();
+    let proved = bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned).is_some();
+    if profiling {
+        *prover_us += start.elapsed().as_micros();
+    }
+    proved
+}
+
+/// Solve `indices` on the AST path, sending VCs it cannot handle to the SMT-LIB pipe.
+fn solve_with_smt_fallback(
+    prepared: &mut PreparedVerification<'_>,
+    indices: Vec<usize>,
+    opts: &DafnyOptions,
+    results: &mut [Option<VcSolveResult>],
+) -> AstVcDetailedOutcome {
+    let mut ast = solve_vcs_detailed_ast(prepared, &indices, opts);
+    let mut smt_indices: Vec<usize> = Vec::new();
+    for (orig_idx, solved) in indices.into_iter().zip(std::mem::take(&mut ast.results)) {
+        if let Some(res) = solved {
+            results[orig_idx] = Some(res);
+        } else {
+            prepared.materialize_vc_smt2(orig_idx, opts);
+            smt_indices.push(orig_idx);
+        }
+    }
+    if !smt_indices.is_empty() {
+        let fallback_vcs: Vec<VerificationCondition> = smt_indices
+            .iter()
+            .map(|&idx| prepared.vcs[idx].clone())
+            .collect();
+        let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
+        for (orig_idx, mut res) in smt_indices.into_iter().zip(fb_report.results) {
+            res.vc_index = orig_idx;
+            results[orig_idx] = Some(res);
+        }
+    }
+    ast
+}
+
+const fn unsat_result(vc_index: usize, duration_micros: u64, resource_count: u64) -> VcSolveResult {
+    VcSolveResult {
+        vc_index,
+        status: Z3Status::Unsat,
+        failing_assertions: Vec::new(),
+        duration_micros,
+        resource_count,
+        error_detail: None,
+        counterexample: None,
     }
 }
 
 fn finalize_solve_report(results: Vec<Option<VcSolveResult>>) -> SolveReport {
-    let mut overall = SolverVerdict::Unsat;
-    let finalized: Vec<VcSolveResult> = results
+    let results: Vec<VcSolveResult> = results
         .into_iter()
         .enumerate()
         .map(|(idx, opt)| {
-            let item = opt.unwrap_or_else(|| VcSolveResult {
+            opt.unwrap_or_else(|| VcSolveResult {
                 vc_index: idx,
                 status: Z3Status::Unknown,
                 failing_assertions: Vec::new(),
@@ -975,23 +798,17 @@ fn finalize_solve_report(results: Vec<Option<VcSolveResult>>) -> SolveReport {
                 resource_count: 0,
                 error_detail: Some("missing VC result".to_owned()),
                 counterexample: None,
-            });
-            match item.status {
-                Z3Status::Unsat => {}
-                Z3Status::Sat => overall = SolverVerdict::Sat,
-                Z3Status::TimedOut | Z3Status::OutOfResource | Z3Status::Unknown => {
-                    if overall == SolverVerdict::Unsat {
-                        overall = SolverVerdict::Unknown;
-                    }
-                }
-            }
-            item
+            })
         })
         .collect();
-    SolveReport {
-        verdict: overall,
-        results: finalized,
-    }
+    let verdict = if results.iter().any(|r| r.status == Z3Status::Sat) {
+        SolverVerdict::Sat
+    } else if results.iter().all(|r| r.status == Z3Status::Unsat) {
+        SolverVerdict::Unsat
+    } else {
+        SolverVerdict::Unknown
+    };
+    SolveReport { verdict, results }
 }
 
 fn format_assert_desc(a: &AssertMeta, sources: &SourceMap) -> String {
@@ -1039,14 +856,33 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
     }
 }
 
+fn log_assertion_detail(
+    a: &AssertMeta,
+    failed: bool,
+    to_log_span: &impl Fn(Span) -> Option<LogSpan>,
+) -> LogAssertionDetail {
+    let sp = to_log_span(a.span).unwrap_or_else(|| LogSpan {
+        file: "<unknown>".to_owned(),
+        line: 1,
+        column: 1,
+    });
+    LogAssertionDetail {
+        file: sp.file,
+        line: sp.line,
+        column: sp.column,
+        message: a.message.clone(),
+        failed,
+        related: a.related.and_then(to_log_span),
+        related_message: a.related_message.clone(),
+    }
+}
+
 fn build_cached_log_member(
     proc_decl: &BoogieProc,
     cached_rlim: u64,
     sources: &SourceMap,
-    opts: &DafnyOptions,
     to_log_span: &impl Fn(Span) -> Option<LogSpan>,
 ) -> LogMemberResult {
-    let _ = opts;
     let mut asserts = Vec::new();
     collect_proc_asserts(&proc_decl.body, &mut asserts);
     let assertions_desc: Vec<String> = asserts
@@ -1055,22 +891,7 @@ fn build_cached_log_member(
         .collect();
     let assertion_details: Vec<LogAssertionDetail> = asserts
         .iter()
-        .map(|a| {
-            let sp = to_log_span(a.span).unwrap_or_else(|| LogSpan {
-                file: "<unknown>".to_owned(),
-                line: 1,
-                column: 1,
-            });
-            LogAssertionDetail {
-                file: sp.file,
-                line: sp.line,
-                column: sp.column,
-                message: a.message.clone(),
-                failed: false,
-                related: a.related.and_then(to_log_span),
-                related_message: a.related_message.clone(),
-            }
-        })
+        .map(|a| log_assertion_detail(a, false, to_log_span))
         .collect();
     LogMemberResult {
         name: proc_decl.member_name.clone(),
@@ -1133,11 +954,14 @@ fn retry_timed_out_large_vcs_isolated(
             .enumerate()
             .map(|(idx, meta)| (meta.id, idx))
             .collect();
-        let wanted_ids: HashSet<usize> = assert_idx_by_id.keys().copied().collect();
         let iso_vcs: Vec<VerificationCondition> =
             generate_isolated_vcs_for_proc(boogie, proc_name, &iso_opts)
                 .into_iter()
-                .filter(|ivc| ivc.assertions.iter().any(|a| wanted_ids.contains(&a.id)))
+                .filter(|ivc| {
+                    ivc.assertions
+                        .iter()
+                        .any(|a| assert_idx_by_id.contains_key(&a.id))
+                })
                 .collect();
         if iso_vcs.is_empty() {
             continue;

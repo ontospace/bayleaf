@@ -48,8 +48,7 @@ pub struct DeclHashCache<'a> {
 impl<'a> DeclHashCache<'a> {
     #[must_use]
     pub fn new(decls: &'a [BoogieDecl]) -> Self {
-        let mut hashes = Vec::with_capacity(decls.len());
-        hashes.resize_with(decls.len(), OnceLock::new);
+        let hashes = vec![OnceLock::new(); decls.len()];
         Self { decls, hashes }
     }
 
@@ -185,13 +184,11 @@ impl UnsatCache {
         let tag = lines.next()?.trim();
         match tag {
             "unsat" => {
-                let rlimit = lines
+                let resource_count = lines
                     .next()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(0);
-                Some(CachedVcVerdict::Unsat {
-                    resource_count: rlimit,
-                })
+                Some(CachedVcVerdict::Unsat { resource_count })
             }
             "sat" if allow_sat => {
                 let rlimit = lines.next()?.trim().parse::<u64>().ok()?;
@@ -199,11 +196,10 @@ impl UnsatCache {
                 let failing_assertions = if flags_line.is_empty() {
                     Vec::new()
                 } else {
-                    let mut parsed = Vec::new();
-                    for tok in flags_line.split(',') {
-                        parsed.push(tok.trim().parse::<usize>().ok()?);
-                    }
-                    parsed
+                    flags_line
+                        .split(',')
+                        .map(|tok| tok.trim().parse::<usize>().ok())
+                        .collect::<Option<Vec<_>>>()?
                 };
                 Some(CachedVcVerdict::Sat {
                     failing_assertions,
@@ -215,29 +211,22 @@ impl UnsatCache {
     }
 
     pub fn store_unsat(&self, key: &str, resource_count: u64) {
-        if !self.enabled {
-            return;
-        }
-        let payload = format!("unsat\n{resource_count}\n");
-        self.write_entry(key, &payload);
+        self.write_entry(key, &format!("unsat\n{resource_count}\n"));
     }
 
     pub fn store_sat(&self, key: &str, failing_assertions: &[usize], resource_count: u64) {
-        if !self.enabled {
-            return;
-        }
-        let mut flags = String::new();
-        for (i, idx) in failing_assertions.iter().enumerate() {
-            if i > 0 {
-                flags.push(',');
-            }
-            let _ = write!(flags, "{idx}");
-        }
-        let payload = format!("sat\n{resource_count}\n{flags}\n");
-        self.write_entry(key, &payload);
+        let flags = failing_assertions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        self.write_entry(key, &format!("sat\n{resource_count}\n{flags}\n"));
     }
 
     fn write_entry(&self, key: &str, payload: &str) {
+        if !self.enabled {
+            return;
+        }
         let path = self.entry_path(key);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

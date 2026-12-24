@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use crate::common::JAVA_RESERVED;
 use crate::dast::{escape_string_lit, sanitize_ident};
 
@@ -35,14 +33,10 @@ pub fn clean_java_int_lit(s: &str) -> String {
     let digits = if stripped.is_empty() { "0" } else { stripped };
     digits.parse::<i64>().map_or_else(
         |_| format!("new BigInteger(\"{digits}\")"),
-        |n| {
-            if n == 0 {
-                "BigInteger.ZERO".to_owned()
-            } else if n == 1 {
-                "BigInteger.ONE".to_owned()
-            } else {
-                format!("BigInteger.valueOf({n}L)")
-            }
+        |n| match n {
+            0 => "BigInteger.ZERO".to_owned(),
+            1 => "BigInteger.ONE".to_owned(),
+            _ => format!("BigInteger.valueOf({n}L)"),
         },
     )
 }
@@ -51,15 +45,8 @@ pub fn java_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
     raw_units.map_or_else(
         || format!("DafnyStr.fromString(\"{}\")", escape_string_lit(s, false)),
         |units| {
-            let mut arr = String::from("DafnyStr.fromUnits(new int[]{");
-            for (i, &u) in units.iter().enumerate() {
-                if i > 0 {
-                    arr.push_str(", ");
-                }
-                let _ = write!(arr, "{u}");
-            }
-            arr.push_str("})");
-            arr
+            let units: Vec<String> = units.iter().map(u16::to_string).collect();
+            format!("DafnyStr.fromUnits(new int[]{{{}}})", units.join(", "))
         },
     )
 }

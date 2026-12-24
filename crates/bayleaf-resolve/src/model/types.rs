@@ -235,21 +235,17 @@ impl Ty {
         if mapping.is_empty() {
             return self.clone();
         }
-        match self {
-            Self::Opaque { id, args, .. } => {
-                if let Some((_, tp_ids, rep)) = mapping.iter().find(|(oid, _, _)| oid == id) {
-                    let tp_map: Vec<(u32, Self)> = tp_ids
-                        .iter()
-                        .copied()
-                        .zip(args.iter().map(|a| a.substitute_param_opaques(mapping)))
-                        .collect();
-                    rep.substitute_params(&tp_map)
-                } else {
-                    self.map_children(&mut |child| child.substitute_param_opaques(mapping))
-                }
-            }
-            _ => self.map_children(&mut |child| child.substitute_param_opaques(mapping)),
+        if let Self::Opaque { id, args, .. } = self
+            && let Some((_, tp_ids, rep)) = mapping.iter().find(|(oid, _, _)| oid == id)
+        {
+            let tp_map: Vec<(u32, Self)> = tp_ids
+                .iter()
+                .copied()
+                .zip(args.iter().map(|a| a.substitute_param_opaques(mapping)))
+                .collect();
+            return rep.substitute_params(&tp_map);
         }
+        self.map_children(&mut |child| child.substitute_param_opaques(mapping))
     }
 
     #[must_use]
@@ -257,13 +253,12 @@ impl Ty {
         if mapping.is_empty() {
             return self.clone();
         }
-        match self {
-            Self::Opaque { id, .. } => mapping.iter().find(|(oid, _)| oid == id).map_or_else(
-                || self.map_children(&mut |child| child.substitute_opaques(mapping)),
-                |(_, rep)| rep.clone(),
-            ),
-            _ => self.map_children(&mut |child| child.substitute_opaques(mapping)),
+        if let Self::Opaque { id, .. } = self
+            && let Some((_, rep)) = mapping.iter().find(|(oid, _)| oid == id)
+        {
+            return rep.clone();
         }
+        self.map_children(&mut |child| child.substitute_opaques(mapping))
     }
 }
 
@@ -285,12 +280,7 @@ impl fmt::Display for Ty {
             Self::IMap(k, v) => write!(f, "imap<{k}, {v}>"),
             Self::Tuple(elems) => {
                 f.write_str("(")?;
-                for (i, e) in elems.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{e}")?;
-                }
+                write_comma_separated(f, elems)?;
                 f.write_str(")")
             }
             Self::Ghost(t) => write!(f, "ghost {t}"),
@@ -301,29 +291,14 @@ impl fmt::Display for Ty {
                     ArrowKind::Total => "~>",
                 };
                 f.write_str("(")?;
-                for (i, p) in params.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{p}")?;
-                }
+                write_comma_separated(f, params)?;
                 write!(f, ") {sym} {ret}")
             }
             Self::Datatype { name, args, .. }
             | Self::Subset { name, args, .. }
             | Self::Opaque { name, args, .. } => {
                 f.write_str(name)?;
-                if !args.is_empty() {
-                    f.write_str("<")?;
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            f.write_str(", ")?;
-                        }
-                        write!(f, "{a}")?;
-                    }
-                    f.write_str(">")?;
-                }
-                Ok(())
+                write_type_args(f, args)
             }
             Self::Newtype { name, .. } | Self::TypeParam { name, .. } => f.write_str(name),
             Self::Class {
@@ -342,17 +317,7 @@ impl fmt::Display for Ty {
                 if *nullable {
                     f.write_str("?")?;
                 }
-                if !args.is_empty() {
-                    f.write_str("<")?;
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            f.write_str(", ")?;
-                        }
-                        write!(f, "{a}")?;
-                    }
-                    f.write_str(">")?;
-                }
-                Ok(())
+                write_type_args(f, args)
             }
             Self::Array {
                 dims,
@@ -382,4 +347,23 @@ impl fmt::Display for Ty {
             Self::Error => f.write_str("<error>"),
         }
     }
+}
+
+fn write_comma_separated(f: &mut fmt::Formatter<'_>, tys: &[Ty]) -> fmt::Result {
+    for (i, ty) in tys.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{ty}")?;
+    }
+    Ok(())
+}
+
+fn write_type_args(f: &mut fmt::Formatter<'_>, args: &[Ty]) -> fmt::Result {
+    if args.is_empty() {
+        return Ok(());
+    }
+    f.write_str("<")?;
+    write_comma_separated(f, args)?;
+    f.write_str(">")
 }

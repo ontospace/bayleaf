@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use bayleaf_resolve::types::Ty;
 
 use crate::common::GO_RESERVED;
@@ -39,15 +37,8 @@ pub fn go_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
     raw_units.map_or_else(
         || format!("DafnyStrFromString(\"{}\")", escape_string_lit(s, false)),
         |units| {
-            let mut arr = String::from("DafnyStrFromUnits([]rune{");
-            for (i, &u) in units.iter().enumerate() {
-                if i > 0 {
-                    arr.push_str(", ");
-                }
-                let _ = write!(arr, "{u}");
-            }
-            arr.push_str("})");
-            arr
+            let units: Vec<String> = units.iter().map(u16::to_string).collect();
+            format!("DafnyStrFromUnits([]rune{{{}}})", units.join(", "))
         },
     )
 }

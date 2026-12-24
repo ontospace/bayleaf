@@ -53,23 +53,25 @@ impl Drop for TempCase {
     }
 }
 
-fn parse_profile_u64(stderr: &str, field: &str) -> Option<u64> {
-    let needle = format!("\"{field}\":");
+fn profile_field<'a>(stderr: &'a str, field: &str) -> Option<&'a str> {
     let line = stderr
         .lines()
         .find(|l| l.contains("\"profile\":\"bayleaf\""))?;
-    let rest = line.split_once(&needle)?.1;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<u64>().ok()
+    Some(line.split_once(&format!("\"{field}\":"))?.1)
+}
+
+fn leading_number<T: std::str::FromStr>(s: &str) -> Option<T> {
+    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn parse_profile_u64(stderr: &str, field: &str) -> Option<u64> {
+    leading_number(profile_field(stderr, field)?)
 }
 
 fn parse_profile_str<'a>(stderr: &'a str, field: &str) -> Option<&'a str> {
-    let needle = format!("\"{field}\":\"");
-    let line = stderr
-        .lines()
-        .find(|l| l.contains("\"profile\":\"bayleaf\""))?;
-    let rest = line.split_once(&needle)?.1;
-    rest.split_once('"').map(|(v, _)| v)
+    let value = profile_field(stderr, field)?.strip_prefix('"')?;
+    value.split_once('"').map(|(v, _)| v)
 }
 
 fn json_line(stdout: &str) -> &str {
@@ -83,8 +85,7 @@ fn find_member_line(json_txt: &str, name: &str) -> Option<usize> {
     let needle = format!("\"name\":\"{name}\"");
     let rest = json_txt.split_once(&needle)?.1;
     let line_part = rest.split_once("\"line\":")?.1;
-    let digits: String = line_part.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<usize>().ok()
+    leading_number(line_part)
 }
 
 fn verify_file(case: &TempCase, file: &Path, extra: &[&str]) -> (i32, String, String) {
