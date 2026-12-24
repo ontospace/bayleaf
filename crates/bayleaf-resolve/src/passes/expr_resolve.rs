@@ -6949,7 +6949,7 @@ fn resolve_ident_pattern(
 ) -> TypedPattern {
     if let Ty::Datatype {
         id: dt_id, args, ..
-    } = exp
+    } = exp.unwrap_subset_base()
         && (ctx.module_reveals_datatype(scope.mod_idx, *dt_id)
             || ctx.included_files.contains(&ident.span.file))
         && let Some(dt) = ctx.datatype(*dt_id)

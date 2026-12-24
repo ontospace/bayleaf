@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -11,9 +11,9 @@ use bayleaf_resolve::hir::{
     FunctionHir, MethodHir, ResolvedProgram, SpecClauseHir, SpecKind, TypedExpr, TypedExprKind,
     TypedStmt, TypedStmtKind, VarDeclHir,
 };
-use bayleaf_resolve::types::Ty;
+use bayleaf_resolve::types::{DefId, Ty};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{Z3Status, parallel_map_with, solve_vcs_detailed};
+use bayleaf_smt::{Z3Status, solve_vcs_detailed};
 use bayleaf_syntax::{BinOp, MethodKind, UnOp};
 use bayleaf_vc::generate_vcs;
 
@@ -329,7 +329,7 @@ pub fn run_find_dead_code(
         .filter(|f| needs_function_probe(f))
         .map(function_probe);
     let probes: Vec<MethodHir> = method_probes.chain(function_probes).collect();
-    let mut vacuous = probe_vacuity(&resolved, &probes, opts, &program.sources).into_iter();
+    let mut vacuous = probe_vacuity(&resolved, probes, opts, &program.sources).into_iter();
 
     let mut findings: Vec<(Span, String)> = Vec::new();
     for m in &resolved.methods {
@@ -629,59 +629,51 @@ fn needs_function_probe(f: &FunctionHir) -> bool {
     !f.is_included && !f.is_axiom && !f.requires.is_empty()
 }
 
-/// Whether each probe verifies, in probe order.
-///
-/// Every probe gets a program of its own, because lowering several together would change the
-/// generated names in their VCs. The threads share the work and each reuses one program copy.
+/// Whether each probe verifies, in probe order. One program holds all probes.
 fn probe_vacuity(
     resolved: &ResolvedProgram,
-    probes: &[MethodHir],
+    mut probes: Vec<MethodHir>,
     opts: &DafnyOptions,
     sources: &SourceMap,
 ) -> Vec<bool> {
     if probes.is_empty() {
         return Vec::new();
     }
-    let mut base = resolved.clone();
-    base.methods.clear();
-    for func in &mut base.functions {
+    let mut program = resolved.clone();
+    // A precondition can call a lemma. With an id of its own, no probe is the target of that call,
+    // so no probe can use the `ensures false` of another one.
+    for probe in &mut probes {
+        probe.id = DefId(program.next_def_id);
+        program.next_def_id = program.next_def_id.saturating_add(1);
+    }
+    let names: Vec<String> = probes.iter().map(|p| p.full_name.clone()).collect();
+    program.methods = probes;
+    for func in &mut program.functions {
         func.is_included = true;
     }
 
     let mut probe_opts = opts.clone();
     probe_opts.no_cache = true;
-    // The probes already use the cores, so each one solves its few VCs in turn.
-    probe_opts.cores = Some("1".to_owned());
     probe_opts.verify_included_files = false;
     probe_opts.filter_symbol.clear();
     probe_opts.filter_position.clear();
 
-    let mut pool_opts = opts.clone();
-    if opts.solver_log.is_some() {
-        // Every probe rewrites the log file; in turn, the last probe always wins.
-        pool_opts.cores = Some("1".to_owned());
+    let rewritten = rewrite_program(&program, &probe_opts);
+    let boogie = translate_to_boogie(&rewritten, &probe_opts);
+    let mut vacuous: HashMap<&str, bool> = HashMap::new();
+    let mut vcs = generate_vcs(&boogie, &probe_opts, sources);
+    let probe_names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    vcs.retain(|vc| probe_names.contains(vc.member_name.as_str()));
+    for result in solve_vcs_detailed(&vcs, &probe_opts).results {
+        let verified = vacuous
+            .entry(&vcs[result.vc_index].member_name)
+            .or_insert(true);
+        *verified &= result.status == Z3Status::Unsat;
     }
-    parallel_map_with(
-        &pool_opts,
-        probes.len(),
-        || base.clone(),
-        |single, idx| probe_is_vacuous(single, &probes[idx], &probe_opts, sources),
-    )
-}
-
-fn probe_is_vacuous(
-    single: &mut ResolvedProgram,
-    probe: &MethodHir,
-    probe_opts: &DafnyOptions,
-    sources: &SourceMap,
-) -> bool {
-    single.methods = vec![probe.clone()];
-    let rewritten = rewrite_program(single, probe_opts);
-    let boogie = translate_to_boogie(&rewritten, probe_opts);
-    let mut vcs = generate_vcs(&boogie, probe_opts, sources);
-    vcs.retain(|vc| vc.member_name == probe.full_name);
-    let rep = solve_vcs_detailed(&vcs, probe_opts);
-    !rep.results.is_empty() && rep.results.iter().all(|r| r.status == Z3Status::Unsat)
+    names
+        .iter()
+        .map(|name| vacuous.get(name.as_str()) == Some(&true))
+        .collect()
 }
 
 /// The probe postcondition: it verifies only if the preconditions are contradictory.

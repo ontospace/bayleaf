@@ -991,3 +991,33 @@ method TestDynamicDispatch() {
     let (exit, out) = verify_src(src, &[]);
     assert_eq!(exit, ExitValue::Success, "out={out}");
 }
+
+/// `case Leaf` on a value of a subset type names the constructor. It once bound a new variable, so
+/// the case matched every value.
+#[test]
+fn constructor_without_arguments_matches_through_a_subset_type() {
+    let decls = "
+datatype H = Leaf | Node(val: int, left: H)
+predicate Valid(t: H) { true }
+type T = t: H | Valid(t) witness Leaf
+type S = t: T | t != Node(3, Leaf) witness Leaf
+datatype O = Some(t: T) | GhostSome(ghost u: T)
+function InT(t: T): int { match t case Leaf => 0 case Node(_, _) => 1 }
+function InS(t: S): int { match t case Leaf => 0 case Node(_, _) => 1 }
+function InPair(p: (T, int)): int { match p case (Leaf, _) => 0 case (Node(_, _), _) => 1 }
+ghost function InField(o: O): int { match o case Some(Leaf) => 0 case GhostSome(Leaf) => 0 case _ => 1 }
+";
+    let valid = format!(
+        "{decls}
+lemma Good() ensures InT(Node(1, Leaf)) == InS(Node(1, Leaf)) == InPair((Node(1, Leaf), 2)) == 1 {{}}
+lemma GoodField() ensures InField(Some(Node(1, Leaf))) == InField(GhostSome(Node(1, Leaf))) == 1 {{}}
+"
+    );
+    let (exit, out) = verify_src(&valid, &["--no-cache"]);
+    assert_eq!(exit, ExitValue::Success, "out={out}");
+
+    let contradiction =
+        format!("{decls}\nlemma Bad(t: T) requires InT(t) != 0 ensures false {{}}\n");
+    let (exit, out) = verify_src(&contradiction, &["--no-cache"]);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+}
