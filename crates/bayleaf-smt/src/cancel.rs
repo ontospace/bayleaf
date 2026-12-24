@@ -124,7 +124,10 @@ pub(crate) fn interruptible<R>(f: impl FnOnce() -> R) -> R {
     let handle = context.handle();
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| token.interrupt_until_done(&done, || handle.interrupt()));
+        // Without a watcher the current check runs to its limit, but no later one starts.
+        let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+            token.interrupt_until_done(&done, || handle.interrupt());
+        });
         let _finished = Finished {
             token: &token,
             done: &done,

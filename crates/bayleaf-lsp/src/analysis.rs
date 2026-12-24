@@ -66,6 +66,8 @@ pub struct IncludeSet {
     checkable: bool,
     files: Vec<IncludedFile>,
     units: Vec<LoadedUnit>,
+    /// What [`Self::include_targets`] gave when the files were loaded.
+    targets: Vec<PathBuf>,
 }
 
 impl IncludeSet {
@@ -107,12 +109,17 @@ impl IncludeSet {
         for unit in &mut units {
             unit.is_root = false;
         }
-        Ok(Self {
+        let mut set = Self {
             checkable: opts.libraries.is_empty() && requested.iter().all(is_plain),
             requested,
             files,
             units,
-        })
+            targets: Vec::new(),
+        };
+        set.targets = set.include_targets();
+        let paths: HashSet<&Path> = set.files.iter().map(|f| f.path.as_path()).collect();
+        set.checkable &= set.targets.iter().all(|t| paths.contains(t.as_path()));
+        Ok(set)
     }
 
     /// Register the files again, which gives them the file ids that the parsed units refer to.
@@ -122,12 +129,8 @@ impl IncludeSet {
         }
     }
 
-    /// Whether loading again would give the same files with the same contents.
-    pub fn is_current(&self) -> bool {
-        if !self.checkable {
-            return false;
-        }
-        let paths: HashSet<&Path> = self.files.iter().map(|f| f.path.as_path()).collect();
+    /// The file that each include in the set leads to now.
+    fn include_targets(&self) -> Vec<PathBuf> {
         let nested = self
             .units
             .iter()
@@ -136,12 +139,19 @@ impl IncludeSet {
                 let base = unit.path.parent().unwrap_or_else(|| Path::new("."));
                 unit.program.includes.iter().map(|inc| base.join(&inc.path))
             });
-        // A link that now points to another file changes the closure, not only the contents.
         self.requested
             .iter()
             .cloned()
             .chain(nested)
-            .all(|path| paths.contains(canonical(&path).as_path()))
+            .map(|path| canonical(&path))
+            .collect()
+    }
+
+    /// Whether loading again would give the same files with the same contents.
+    pub fn is_current(&self) -> bool {
+        // A link that now points to another file changes the closure, not only the contents.
+        self.checkable
+            && self.include_targets() == self.targets
             && self
                 .files
                 .iter()
@@ -409,6 +419,29 @@ mod tests {
         let reloaded = run_front_end(&opts, &uri, edited, Some(set));
         let (_, sources) = resolved(&reloaded);
         assert!(sources.files().iter().any(|f| f.text.contains("x + 1")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_file_of_the_set_makes_the_includes_stale() {
+        let dir = TempDir::new();
+        dir.write("x.dfy", "function X(): int { 1 }\n");
+        dir.write("y.dfy", "function Y(): int { 2 }\n");
+        let link = |target: &str, name: &str| {
+            let _ = fs::remove_file(dir.0.join(name));
+            std::os::unix::fs::symlink(dir.0.join(target), dir.0.join(name)).expect("link");
+        };
+        link("x.dfy", "a.dfy");
+        link("y.dfy", "b.dfy");
+        let text = "include \"a.dfy\"\ninclude \"b.dfy\"\nmethod M() { assert X() == 1; }\n";
+        let front = run_front_end(&uncached(), &dir.uri("main.dfy"), text, None);
+        let set = front.includes.expect("includes");
+        assert!(set.is_current());
+
+        link("y.dfy", "a.dfy");
+        assert!(!set.is_current());
+        let reloaded = run_front_end(&uncached(), &dir.uri("main.dfy"), text, Some(set));
+        assert!(matches!(reloaded.outcome, FrontEndOutcome::Rejected(_)));
     }
 
     #[test]

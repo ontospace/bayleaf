@@ -95,10 +95,7 @@ pub fn serve(
             next_revision: 0,
             shutdown_requested: false,
         };
-        let exit = server.run().unwrap_or(ExitValue::DafnyError);
-        // The scope waits for the worker, so stop its solve.
-        server.cancel_all();
-        exit
+        server.run().unwrap_or(ExitValue::DafnyError)
     })
 }
 
@@ -380,12 +377,21 @@ impl<W: Write> Server<'_, W> {
             job.token.cancel();
         }
     }
+}
 
+impl<W> Server<'_, W> {
     fn cancel_all(&mut self) {
         self.pending.clear();
         if let Some(job) = &self.running {
             job.token.cancel();
         }
+    }
+}
+
+/// The scope in [`serve`] waits for the worker, so stop its solve, also after a panic.
+impl<W> Drop for Server<'_, W> {
+    fn drop(&mut self) {
+        self.cancel_all();
     }
 }
 
