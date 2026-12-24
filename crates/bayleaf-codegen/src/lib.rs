@@ -22,6 +22,7 @@ mod visit;
 
 use std::path::PathBuf;
 
+use bayleaf_core::GeneralTraits;
 use bayleaf_resolve::hir::ResolvedProgram;
 
 use dast::{CompiledProgram, SourceNames, sanitize_ident};
@@ -77,6 +78,7 @@ pub struct CodegenOptions {
     pub unicode_char: bool,
     /// Dafny's Rust backend rejects each program without this option.
     pub enforce_determinism: bool,
+    pub general_traits: GeneralTraits,
 }
 
 /// Generated source artifact(s) ready to write to disk.
@@ -110,6 +112,7 @@ pub fn compile_with_sources(
         program,
         &opts.test_filters,
         opts.optimize_erasable_datatype_wrappers,
+        opts.general_traits,
     );
     compiled.sources = sources;
     let file_stem = if opts.target == Target::Java {

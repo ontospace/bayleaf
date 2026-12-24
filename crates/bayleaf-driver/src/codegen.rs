@@ -73,6 +73,7 @@ pub fn run_codegen(
         optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
+        general_traits: opts.general_traits,
     };
     let sources = SourceNames {
         map: &program.sources,

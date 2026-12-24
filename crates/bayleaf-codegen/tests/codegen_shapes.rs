@@ -7,7 +7,7 @@ use bayleaf_codegen::dast::{
     CompiledProgram, escape_go_rune_lit, method_is_compiled, sanitize_ident,
 };
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
-use bayleaf_core::{DafnyOptions, FileId, SourceMap, Span};
+use bayleaf_core::{DafnyOptions, FileId, GeneralTraits, SourceMap, Span};
 use bayleaf_resolve::hir::{
     DatatypeCtorHir, DatatypeFieldHir, MethodHir, ResolvedProgram, TypedAssignLhs, TypedAssignRhs,
     TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
@@ -37,6 +37,7 @@ fn options(target: Target, stem: &str) -> CodegenOptions {
         optimize_erasable_datatype_wrappers: true,
         unicode_char: true,
         enforce_determinism: true,
+        general_traits: GeneralTraits::Legacy,
     }
 }
 

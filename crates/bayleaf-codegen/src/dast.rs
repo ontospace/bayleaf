@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-use bayleaf_core::{FileId, SourceMap, Span};
+use bayleaf_core::{FileId, GeneralTraits, SourceMap, Span};
+use bayleaf_resolve::datatypes::DatatypeRules;
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FieldHir, FunctionHir, MethodHir, NewtypeHir,
     ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
@@ -9,7 +10,7 @@ use bayleaf_resolve::hir::{
     TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::{ArrowKind, BinOp, QuantKind, UnOp};
+use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
 use crate::visit::for_each_child;
@@ -40,13 +41,13 @@ pub struct CompiledProgram<'a> {
     pub sources: Option<SourceNames<'a>>,
     /// For each trait function and method, the members of other types that override it.
     pub overrides: HashMap<DefId, Vec<DefId>>,
-    grounding: HashMap<DefId, Grounding>,
+    datatype_rules: DatatypeRules,
 }
 
 impl<'a> CompiledProgram<'a> {
     #[must_use]
     pub fn build(program: &'a ResolvedProgram, test_filters: &[String]) -> Self {
-        Self::build_with_options(program, test_filters, true)
+        Self::build_with_options(program, test_filters, true, GeneralTraits::Legacy)
     }
 
     #[must_use]
@@ -54,6 +55,7 @@ impl<'a> CompiledProgram<'a> {
         program: &'a ResolvedProgram,
         test_filters: &[String],
         optimize_erasable_datatype_wrappers: bool,
+        general_traits: GeneralTraits,
     ) -> Self {
         let datatypes: HashMap<DefId, &'a DatatypeHir> =
             program.datatypes.iter().map(|d| (d.id, d)).collect();
@@ -115,6 +117,9 @@ impl<'a> CompiledProgram<'a> {
             )
         });
 
+        let datatype_rules = DatatypeRules::for_compilation(program, general_traits, |id| {
+            (subsets.get(&id)).is_some_and(|s| matches!(s.witness, TypedWitness::Expr(_)))
+        });
         let mut compiled = Self {
             program,
             datatypes,
@@ -130,10 +135,9 @@ impl<'a> CompiledProgram<'a> {
             optimize_erasable_datatype_wrappers,
             sources: None,
             overrides: HashMap::new(),
-            grounding: HashMap::new(),
+            datatype_rules,
         };
         compiled.overrides = compute_overrides(&compiled);
-        compiled.grounding = GroundingSearch::run(&compiled);
         compiled
     }
 
@@ -1427,215 +1431,6 @@ fn compute_overrides(cp: &CompiledProgram<'_>) -> HashMap<DefId, Vec<DefId>> {
     overrides
 }
 
-/// The constructor that Dafny uses to build the default value of an inductive datatype.
-struct Grounding {
-    ctor_idx: usize,
-    /// For each type parameter, whether the default value contains a value of it.
-    uses_type_param: Vec<bool>,
-}
-
-/// Dafny's `SccStratosphereCheck`: the choice for one datatype can depend on the choices already
-/// made for others, so the order of the search is part of the result.
-struct GroundingSearch<'c, 'a> {
-    cp: &'c CompiledProgram<'a>,
-    started_modules: HashSet<&'c [String]>,
-    found: HashMap<DefId, Grounding>,
-}
-
-/// Tarjan's algorithm with the visiting order of Dafny's `Graph.ComputeSCCs`.
-struct SccSearch<'g> {
-    successors: &'g HashMap<DefId, Vec<DefId>>,
-    number: HashMap<DefId, usize>,
-    stack: Vec<DefId>,
-    components: Vec<Vec<DefId>>,
-}
-
-impl SccSearch<'_> {
-    fn visit(&mut self, v: DefId) -> usize {
-        let number = self.number.len();
-        self.number.insert(v, number);
-        self.stack.push(v);
-        let successors = self.successors;
-        let mut low = number;
-        for w in successors.get(&v).into_iter().flatten() {
-            match self.number.get(w) {
-                None => low = low.min(self.visit(*w)),
-                Some(n) if self.stack.contains(w) => low = low.min(*n),
-                Some(_) => {}
-            }
-        }
-        if low == number
-            && let Some(start) = self.stack.iter().position(|x| *x == v)
-        {
-            let mut members = self.stack.split_off(start);
-            members.reverse();
-            self.components.push(members);
-        }
-        low
-    }
-}
-
-impl<'c, 'a> GroundingSearch<'c, 'a> {
-    fn run(cp: &'c CompiledProgram<'a>) -> HashMap<DefId, Grounding> {
-        let mut search = Self {
-            cp,
-            started_modules: HashSet::new(),
-            found: HashMap::new(),
-        };
-        for dt in &cp.program.datatypes {
-            search.ground_module(&dt.module_path);
-        }
-        search.found
-    }
-
-    fn ground_module(&mut self, module: &'c [String]) {
-        if !self.started_modules.insert(module) {
-            return;
-        }
-        let datatypes: Vec<&'c DatatypeHir> = (self.cp.program.datatypes.iter())
-            .filter(|d| d.module_path == module && !d.is_codatatype)
-            .collect();
-        let mut successors = HashMap::new();
-        for dt in &datatypes {
-            let mut out = Vec::new();
-            for p in dt.ctors.iter().flat_map(|c| &c.params) {
-                self.collect_dependencies(module, &p.ty, &mut out);
-            }
-            successors.insert(dt.id, out);
-        }
-        let mut scc = SccSearch {
-            successors: &successors,
-            number: HashMap::new(),
-            stack: Vec::new(),
-            components: Vec::new(),
-        };
-        // Dafny adds a vertex when it is first a datatype with a constructor or a dependency.
-        let vertices = (datatypes.iter())
-            .flat_map(|d| std::iter::once(d.id).chain(successors[&d.id].iter().copied()));
-        for id in vertices {
-            if !scc.number.contains_key(&id) {
-                scc.visit(id);
-            }
-        }
-        for component in scc.components {
-            loop {
-                let mut progress = false;
-                for id in &component {
-                    if !self.found.contains_key(id)
-                        && let Some(dt) = self.cp.datatypes.get(id).copied()
-                        && let Some(g) = self.find_grounding(dt)
-                    {
-                        self.found.insert(*id, g);
-                        progress = true;
-                    }
-                }
-                if !progress {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// The type after synonyms, ghost markers, subset types and newtypes are removed.
-    fn collect_dependencies(&self, module: &[String], ty: &Ty, out: &mut Vec<DefId>) {
-        if let Ty::Datatype { id, args, .. } = self.cp.unwrap_ty(ty)
-            && let Some(dt) = self.cp.datatypes.get(id)
-            && !dt.is_codatatype
-            && dt.module_path == module
-        {
-            out.push(*id);
-            for a in args {
-                self.collect_dependencies(module, a, out);
-            }
-        }
-    }
-
-    fn find_grounding(&mut self, dt: &DatatypeHir) -> Option<Grounding> {
-        let mut best: Option<(usize, HashSet<u32>)> = None;
-        for (idx, ctor) in dt.ctors.iter().enumerate() {
-            let mut used = HashSet::new();
-            if !(ctor.params.iter()).all(|p| self.can_be_constructed(&p.ty, &mut used)) {
-                continue;
-            }
-            let is_better = best.as_ref().is_none_or(|(b, b_used)| {
-                (ctor.is_ghost && !dt.ctors[*b].is_ghost) || used.len() < b_used.len()
-            });
-            if is_better {
-                best = Some((idx, used));
-            }
-        }
-        best.map(|(ctor_idx, used)| Grounding {
-            ctor_idx,
-            uses_type_param: (dt.type_params.iter())
-                .map(|tp| used.contains(&tp.id))
-                .collect(),
-        })
-    }
-
-    /// Dafny's `CheckCanBeConstructed`.
-    fn can_be_constructed(&mut self, ty: &Ty, used: &mut HashSet<u32>) -> bool {
-        match ty {
-            Ty::Ghost(inner) => self.can_be_constructed(inner, used),
-            Ty::TypeParam { id, .. } => {
-                used.insert(*id);
-                true
-            }
-            Ty::Opaque { id, .. } => (self.cp.program.refined_opaque_tys.get(id))
-                .is_none_or(|concrete| self.can_be_constructed(concrete, used)),
-            Ty::Subset { id, args, base, .. } => {
-                let has_witness = (self.cp.subsets.get(id))
-                    .is_some_and(|s| matches!(s.witness, TypedWitness::Expr(_)));
-                if has_witness {
-                    for a in args {
-                        collect_type_params(a, used);
-                    }
-                    true
-                } else {
-                    let map: HashMap<u32, Ty> = (owner_type_params(self.cp, *id).iter())
-                        .map(|tp| tp.id)
-                        .zip(args.iter().cloned())
-                        .collect();
-                    self.can_be_constructed(&subst_ty_params(base, &map), used)
-                }
-            }
-            Ty::Arrow {
-                kind: ArrowKind::Pure,
-                ret,
-                ..
-            } => self.can_be_constructed(ret, used),
-            Ty::Tuple(elems) => elems.iter().all(|e| self.can_be_constructed(e, used)),
-            Ty::Datatype { id, args, .. } => {
-                let Some(dt) = self.cp.datatypes.get(id).copied() else {
-                    return true;
-                };
-                if dt.is_codatatype {
-                    for a in args {
-                        collect_type_params(a, used);
-                    }
-                    return true;
-                }
-                self.ground_module(&dt.module_path);
-                let Some(grounding) = self.found.get(id) else {
-                    return false;
-                };
-                let relevant = grounding.uses_type_param.clone();
-                (args.iter().zip(relevant)).all(|(a, r)| !r || self.can_be_constructed(a, used))
-            }
-            _ => true,
-        }
-    }
-}
-
-fn collect_type_params(ty: &Ty, out: &mut HashSet<u32>) {
-    if let Ty::TypeParam { id, .. } = ty {
-        out.insert(*id);
-    }
-    let _ = ty.map_children(&mut |child| {
-        collect_type_params(child, out);
-        child.clone()
-    });
-}
-
 /// The compiled constructor that Dafny uses for the default value of `dt`.
 ///
 /// There is none if Dafny uses a ghost constructor. A program cannot read such a default value.
@@ -1644,16 +1439,7 @@ pub fn choose_grounding_ctor<'a>(
     cp: &CompiledProgram<'_>,
     dt: &'a DatatypeHir,
 ) -> Option<&'a DatatypeCtorHir> {
-    let ctor = if dt.is_codatatype {
-        dt.ctors
-            .iter()
-            .find(|c| c.is_ghost)
-            .or_else(|| dt.ctors.first())
-    } else {
-        cp.grounding
-            .get(&dt.id)
-            .and_then(|g| dt.ctors.get(g.ctor_idx))
-    };
+    let ctor = cp.datatype_rules.usable_grounding_ctor(dt);
     ctor.filter(|c| !c.is_ghost)
 }
 
