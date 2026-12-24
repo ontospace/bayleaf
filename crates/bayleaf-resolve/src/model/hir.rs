@@ -584,6 +584,15 @@ impl TypedAssignLhs {
             Self::Local(_, _, ty, _) | Self::Field { ty, .. } | Self::Index { ty, .. } => ty,
         }
     }
+
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Local(_, _, _, span) | Self::Field { span, .. } | Self::Index { span, .. } => {
+                *span
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

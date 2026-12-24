@@ -401,3 +401,48 @@ method V3(l: List<nat>, arr: array<nat>) { var m := MapY(l, x => x + 1); var s :
     );
     assert_eq!(exit, ExitValue::Success, "{out}");
 }
+
+#[test]
+fn bug_a_007_result_of_a_generic_call_has_the_target_type() {
+    assert_error_lines(
+        r"method Id<T>(x: T) returns (r: T) ensures r == x { r := x; }
+class Box<T> { static method SM(x: T) returns (r: T) ensures r == x { r := x; } }
+method B5(n: int) { var r: nat := Id(n - 5); }
+method B6(n: int) { var r: nat := Id(n - 5); assert n >= 5; }
+method B7(n: int) { var r: nat; r := Id(n - 5); }
+method B8(n: int) returns (r: nat) { r := Id(n - 5); }
+method A7() { var r := Box<nat>.SM(-4); }
+method A8() { var r: nat := Box.SM(-4); }
+",
+        &[3, 4, 5, 6, 7, 8],
+    );
+}
+
+#[test]
+fn bug_a_007_result_of_a_call_has_the_target_type() {
+    assert_error_lines(
+        r"method M() returns (x: int) ensures x == -1 { return -1; }
+method P() returns (x: int, y: int) ensures x == 1 && y == -1 { return 1, -1; }
+method Id<T>(x: T) returns (r: T) ensures r == x { r := x; }
+class C { var f: nat constructor() {} static method S() returns (x: int) ensures x == -1 { return -1; } }
+method J1() { var r: nat := M(); assert false; }
+method J2() { var r: nat; r := M(); assert false; }
+method J3() { var a: nat, b: nat := P(); assert false; }
+method J4(c: C) modifies c { c.f := M(); assert false; }
+method J5(a: array<nat>) requires a.Length > 0 modifies a { a[0] := M(); assert false; }
+method J6() returns (r: nat) { r := M(); }
+method J7() returns (r: nat) { r := C.S(); }
+method J8() { var r: int := M(); var s := M(); assert s == -1; var t: nat, u: int := P(); assert t == 1 && u == -1; }
+method J9(s: seq<int>) { var t: seq<nat> := Id<seq<int>>(s); }
+method Ja(s: seq<nat>) { var t: seq<nat> := Id<seq<int>>(s); assert t == s; }
+method Jb(n: nat) { var t: nat := Id<int>(n); assert t == n; var u: int := Id<nat>(n); assert u >= 0; }
+trait Tr extends object { } class D extends Tr { constructor() {} }
+method Mk() returns (t: Tr) { t := new D(); }
+method MkD() returns (t: D) { t := new D(); }
+method Mn() returns (t: D?) ensures t == null { t := null; }
+method Jc() { var t: Tr := MkD(); var d: D? := MkD(); var x: Tr? := Mk(); }
+method Jd() { var t: D := Mn(); assert false; }
+",
+        &[5, 6, 7, 8, 9, 10, 11, 13, 21],
+    );
+}

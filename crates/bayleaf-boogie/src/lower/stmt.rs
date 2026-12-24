@@ -6989,6 +6989,18 @@ fn prepare_and_havoc_call_heap(
     Some(std::mem::replace(&mut pb.ctx.old_heap, pre_h_e))
 }
 
+/// A result of a call that is assigned after the postconditions of the call are assumed.
+struct CallOutWrite {
+    result: String,
+    result_ty: Ty,
+    lhs: PreparedLhs,
+    lhs_ty: Ty,
+    span: Span,
+}
+
+/// Binds the results of a call. A result has the type that the callee declares for it, and not the
+/// type of the variable that receives it. If the two are different, the result goes to a temporary
+/// variable, and [`write_call_outs`] checks it against the type of the target.
 fn bind_call_out_vars(
     pb: &mut ProcBuilder<'_, '_>,
     callee: &MethodHir,
@@ -6996,55 +7008,75 @@ fn bind_call_out_vars(
     prepared_outs: &[PreparedLhs],
     c_env: &mut HashMap<LocalId, BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
-) -> Vec<(String, PreparedLhs)> {
+) -> Vec<CallOutWrite> {
+    let type_args = pb.ctx.call_type_args(
+        callee.enclosing_datatype,
+        site.owner_args,
+        &callee.type_params,
+        site.type_args,
+    );
     let mut out_vars = Vec::new();
-    let mut heap_out_writes = Vec::new();
+    let mut writes = Vec::new();
     for (idx, r) in callee.returns.iter().enumerate() {
-        let (vname, concrete_ty) = match prepared_outs.get(idx) {
-            Some(PreparedLhs::Local { vname, .. }) => {
-                let lty = match site.outs.get(idx) {
-                    Some(TypedAssignLhs::Local(_, _, ty, _)) => ty.clone(),
-                    _ => r.ty.clone(),
-                };
-                (vname.clone(), lty)
+        let result_ty = r.ty.substitute_params(&type_args);
+        let lhs = prepared_outs
+            .get(idx)
+            .filter(|l| !matches!(l, PreparedLhs::Other));
+        let result = match (lhs, site.outs.get(idx)) {
+            (Some(PreparedLhs::Local { vname, .. }), Some(target)) if *target.ty() == result_ty => {
+                vname.clone()
             }
-            Some(prep_lhs) => {
-                let oty = match prep_lhs {
-                    PreparedLhs::Field { ty, .. } => ty.clone(),
-                    PreparedLhs::Index { elem, .. } => elem.clone(),
-                    PreparedLhs::Local { .. } | PreparedLhs::Other => r.ty.clone(),
-                };
+            (lhs, target) => {
                 let tmp = pb.ctx.fresh_var("call_out");
-                pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(&oty)));
-                heap_out_writes.push((tmp.clone(), prep_lhs.clone()));
-                (tmp, oty)
-            }
-            None => {
-                let tmp = pb.ctx.fresh_var("call_out");
-                pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(&r.ty)));
-                (tmp, r.ty.clone())
+                pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(&result_ty)));
+                if let (Some(lhs), Some(target)) = (lhs, target) {
+                    writes.push(CallOutWrite {
+                        result: tmp.clone(),
+                        result_ty: result_ty.clone(),
+                        lhs: lhs.clone(),
+                        lhs_ty: target.ty().clone(),
+                        span: target.span(),
+                    });
+                }
+                tmp
             }
         };
         c_env.insert(
             r.id,
             pb.ctx
-                .coerce_to_expected_sort(BoogieExpr::var(&vname), &concrete_ty, &r.ty),
+                .coerce_to_expected_sort(BoogieExpr::var(&result), &result_ty, &r.ty),
         );
-        out_vars.push((vname, concrete_ty));
+        out_vars.push((result, result_ty));
     }
     pb.havoc_locals(out_vars, out);
-    heap_out_writes
+    writes
 }
 
-fn write_call_heap_outs(
+fn write_call_outs(
     pb: &mut ProcBuilder<'_, '_>,
-    heap_out_writes: Vec<(String, PreparedLhs)>,
+    writes: Vec<CallOutWrite>,
     sp: Span,
     fuel: &BoogieExpr,
     out: &mut Vec<BoogieCmd>,
 ) {
-    for (tmp, prep_lhs) in heap_out_writes {
-        let lv = BoogieExpr::var(tmp);
+    let mut checked = Vec::with_capacity(writes.len());
+    for w in writes {
+        let lv = pb
+            .ctx
+            .coerce_to_expected_sort(BoogieExpr::var(w.result), &w.result_ty, &w.lhs_ty);
+        if let Some(tc) = pb.ctx.assert_type_constraint(&lv, &w.result_ty, &w.lhs_ty) {
+            let meta = pb.ctx.alloc_assert(
+                w.span,
+                None,
+                format!("value might not satisfy type '{}'", w.lhs_ty),
+                "well-formedness",
+            );
+            out.push(BoogieCmd::Assert(meta, tc));
+        }
+        emit_invariant_ref_assert(pb.ctx, &lv, &w.result_ty, &w.lhs_ty, w.span, None, out);
+        checked.push((lv, w.lhs));
+    }
+    for (lv, prep_lhs) in checked {
         match prep_lhs {
             PreparedLhs::Field {
                 rec,
@@ -7086,7 +7118,10 @@ fn write_call_heap_outs(
                     out,
                 );
             }
-            PreparedLhs::Local { .. } | PreparedLhs::Other => {}
+            PreparedLhs::Local { vname, .. } => {
+                out.push(BoogieCmd::Assign(vec![(vname, lv)]));
+            }
+            PreparedLhs::Other => {}
         }
     }
 }
@@ -7124,7 +7159,7 @@ fn lower_method_call_stmt(
         (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma)
             .then(|| std::mem::replace(&mut pb.ctx.old_heap, pb.ctx.cur_heap.clone()))
     });
-    let heap_out_writes = bind_call_out_vars(pb, &callee, site, &prepared_outs, &mut c_env, out);
+    let out_writes = bind_call_out_vars(pb, &callee, site, &prepared_outs, &mut c_env, out);
     for ens in &callee.ensures {
         let eff_ens = if callee.kind == bayleaf_syntax::MethodKind::GreatestLemma
             && let Some((sk_expr, _)) = &call_k_callee_expr
@@ -7148,7 +7183,7 @@ fn lower_method_call_stmt(
     pb.ctx.active_type_param_tags = saved.tp_tags;
     pb.ctx.active_type_param_tys = saved.tp_tys;
     pb.ctx.focal_body_preds = saved.focal_preds;
-    write_call_heap_outs(pb, heap_out_writes, site.span, &fuel, out);
+    write_call_outs(pb, out_writes, site.span, &fuel, out);
     if !callee_is_ghost {
         mark_lhs_defass(pb, site.outs, out);
     }
