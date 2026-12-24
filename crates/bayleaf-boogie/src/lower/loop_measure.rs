@@ -6,7 +6,7 @@ use bayleaf_core::Span;
 use bayleaf_resolve::{Ty, TypedExpr, TypedExprKind};
 use bayleaf_syntax::{BinOp, UnOp};
 
-use crate::ir::ast::{BBinOp, BoogieExpr};
+use crate::ir::ast::{BBinOp, BoogieExpr, BoogieSort};
 use crate::lower::LowerCtx;
 
 /// The position that Dafny gives to `expr`: a binary expression has the position of its operator.
@@ -508,6 +508,40 @@ impl MeasureStep {
             bound: None,
         }
     }
+}
+
+/// The axiom of Dafny's prelude that a sequence without some of its middle elements has a smaller
+/// rank. The prelude of bayleaf does not have it, because it makes proofs about other sequences
+/// slow, so only a loop that measures a sequence assumes it.
+pub(super) fn sequence_rank_fact() -> BoogieExpr {
+    let var = |name: &str| BoogieExpr::var(name);
+    let rank = |seq: BoogieExpr| BoogieExpr::app("Seq#Rank", vec![seq]);
+    let part = |name: &str, end: &str| BoogieExpr::app(name, vec![var("s"), var(end)]);
+    let shorter = rank(BoogieExpr::app(
+        "Seq#Append",
+        vec![part("Seq#Take", "i"), part("Seq#Drop", "j")],
+    ));
+    let length = BoogieExpr::app("Seq#Length", vec![var("s")]);
+    let in_range = and(
+        and(
+            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), var("i")),
+            BoogieExpr::bin(BBinOp::Lt, var("i"), var("j")),
+        ),
+        BoogieExpr::bin(BBinOp::Le, var("j"), length),
+    );
+    BoogieExpr::forall(
+        vec![
+            ("s".to_owned(), BoogieSort::Seq),
+            ("i".to_owned(), BoogieSort::Int),
+            ("j".to_owned(), BoogieSort::Int),
+        ],
+        vec![vec![shorter.clone()]],
+        None,
+        BoogieExpr::implies(
+            in_range,
+            BoogieExpr::bin(BBinOp::Lt, shorter, rank(var("s"))),
+        ),
+    )
 }
 
 /// The measure is strictly smaller than before. An empty measure never decreases.

@@ -18,6 +18,7 @@ use crate::lower::expr::{
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases, origin,
+    sequence_rank_fact,
 };
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
@@ -9182,6 +9183,10 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     pb.ctx.in_ghost_wf = prev_ghost;
 
     let measure = loop_measure(pb, spec, bound.is_some());
+    let is_seq = |e: &TypedExpr| matches!(e.ty.unwrap_newtype_and_subset_base(), Ty::Seq(_));
+    if measure.as_ref().is_some_and(|m| m.exprs.iter().any(is_seq)) {
+        out.push(BoogieCmd::Assume(sequence_rank_fact()));
+    }
     let initial = measure.as_ref().map(|m| m.save(pb, "decr_init", out));
 
     let modified_ids = spec.body.map_or_else(BTreeSet::new, |stmts| {

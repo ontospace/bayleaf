@@ -457,3 +457,36 @@ fn bug_a_028_strict_decrease() {
         "0 verified, 1 error",
     );
 }
+
+/// BUG-A-028: a sequence is smaller after the removal of an element from its middle.
+#[test]
+fn bug_a_028_sequence_without_a_middle_element() {
+    check(
+        r"type Word = seq<int>
+method Middle(s: seq<int>) {
+  var t := s;
+  while t != [] {
+    var i := |t| / 2;
+    t := t[..i] + t[i + 1..];
+  }
+}
+method Explicit(s: Word) {
+  var t: Word := s;
+  while |t| > 2
+    decreases t
+  {
+    t := t[..1] + t[2..];
+  }
+}
+method Nothing(s: seq<int>) {
+  var t := s;
+  while t != [] {
+    var i := |t| / 2;
+    t := t[..i] + t[i..];
+  }
+}
+",
+        &[(19, 2, NOT_PROVED)],
+        "2 verified, 1 error",
+    );
+}
