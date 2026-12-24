@@ -6,8 +6,7 @@
 
 use bayleaf_core::{Diagnostic, Span};
 
-use crate::lexer::operator_text;
-use crate::model::token::TokenKind;
+use crate::model::token::{TokenKind, operator_text};
 use crate::parser::{Parser, is_ident_like, is_reserved_type_ident};
 
 /// Tokens that must be consumed after a syntax error before the next one is reported.

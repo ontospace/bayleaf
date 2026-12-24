@@ -1,6 +1,6 @@
 use bayleaf_core::{Diagnostic, FileId, Span};
 
-use crate::model::token::{Token, TokenKind};
+use crate::model::token::{OPERATORS, Token, TokenKind};
 
 /// Lex a Dafny source string into tokens and diagnostics.
 #[must_use]
@@ -8,67 +8,6 @@ pub fn lex(file: FileId, text: &str, unicode_char: bool) -> (Vec<Token>, Vec<Dia
     let mut lexer = Lexer::new(file, text, unicode_char);
     lexer.run();
     (lexer.tokens, lexer.diagnostics)
-}
-
-/// Operators and punctuation; longer spellings precede their prefixes (longest match wins).
-const OPERATORS: &[(&str, TokenKind)] = &[
-    ("<==>", TokenKind::Equiv),
-    ("==>", TokenKind::Implies),
-    ("<==", TokenKind::Explies),
-    ("-->", TokenKind::PartialArrow),
-    ("...", TokenKind::Ellipsis),
-    ("!in", TokenKind::BangIn),
-    ("&&", TokenKind::AndAnd),
-    ("||", TokenKind::OrOr),
-    ("==", TokenKind::EqEq),
-    ("!=", TokenKind::Neq),
-    ("<=", TokenKind::Le),
-    (">=", TokenKind::Ge),
-    (":=", TokenKind::ColonEq),
-    (":|", TokenKind::ColonBar),
-    (":-", TokenKind::ColonMinus),
-    ("::", TokenKind::ColonColon),
-    ("..", TokenKind::DotDot),
-    ("->", TokenKind::Arrow),
-    ("~>", TokenKind::TotalArrow),
-    ("=>", TokenKind::FatArrow),
-    ("!!", TokenKind::BangBang),
-    ("<<", TokenKind::ShiftLeft),
-    (">>", TokenKind::ShiftRight),
-    ("{:", TokenKind::LBraceColon),
-    ("(", TokenKind::LParen),
-    (")", TokenKind::RParen),
-    ("{", TokenKind::LBrace),
-    ("}", TokenKind::RBrace),
-    ("[", TokenKind::LBracket),
-    ("]", TokenKind::RBracket),
-    (",", TokenKind::Comma),
-    (":", TokenKind::Colon),
-    (";", TokenKind::Semi),
-    (".", TokenKind::Dot),
-    ("=", TokenKind::Eq),
-    ("<", TokenKind::Lt),
-    (">", TokenKind::Gt),
-    ("!", TokenKind::Bang),
-    ("+", TokenKind::Plus),
-    ("-", TokenKind::Minus),
-    ("*", TokenKind::Star),
-    ("/", TokenKind::Slash),
-    ("%", TokenKind::Percent),
-    ("&", TokenKind::Amp),
-    ("|", TokenKind::Pipe),
-    ("^", TokenKind::Caret),
-    ("@", TokenKind::At),
-    ("#", TokenKind::Hash),
-    ("`", TokenKind::Backtick),
-];
-
-/// The spelling of an operator or punctuation token.
-pub(crate) fn operator_text(kind: &TokenKind) -> Option<&'static str> {
-    OPERATORS
-        .iter()
-        .find(|(_, op)| op == kind)
-        .map(|(text, _)| *text)
 }
 
 struct Lexer<'a> {
