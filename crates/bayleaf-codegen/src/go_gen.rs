@@ -2213,13 +2213,23 @@ fn emit_assign(
             continue;
         }
         let Some(r) = rhs.get(i) else { continue };
+        // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+        // constructor can change the heap that the target reads.
+        let first = match lhs {
+            [_] => Some(prepare_go_lhs(g, l, true)?),
+            _ => None,
+        };
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = match r {
             TypedAssignRhs::Expr(e) => go_expr(g, e)?,
             TypedAssignRhs::Havoc(_) => go_default(g, l.ty())?,
         };
         go_declare(g, &tmp, &rs);
-        pairs.push((prepare_go_lhs(g, l, false)?, tmp));
+        let target = match first {
+            Some(target) => target,
+            None => prepare_go_lhs(g, l, false)?,
+        };
+        pairs.push((target, tmp));
     }
     for (target, tmp) in pairs {
         write_go_lhs(g, target, &tmp);

@@ -1779,6 +1779,12 @@ fn emit_assign(
         .zip(rhs.iter())
         .filter(|(l, _)| !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l))
         .collect();
+    // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+    // constructor can change the heap that the target reads.
+    let mut targets = Vec::with_capacity(pairs.len());
+    if let ([_], [(l, _)]) = (lhs, pairs.as_slice()) {
+        targets.push(prepare_js_lhs_target(g, l, true)?);
+    }
     let mut tmps = Vec::with_capacity(pairs.len());
     for (l, r) in &pairs {
         let tmp = g.ctx.fresh_tmp("_rhs");
@@ -1788,9 +1794,10 @@ fn emit_assign(
     }
     // Evaluate all LHS receivers and index expressions before any mutation so
     // simultaneous updates (e.g. `m[a, b], a := ...`) see pre-assignment values.
-    let mut targets = Vec::with_capacity(pairs.len());
-    for (l, _) in &pairs {
-        targets.push(prepare_js_lhs_target(g, l, false)?);
+    if targets.is_empty() {
+        for (l, _) in &pairs {
+            targets.push(prepare_js_lhs_target(g, l, false)?);
+        }
     }
     for (target, t) in targets.into_iter().zip(tmps.iter()) {
         write_js_lhs_target(g, target, t);

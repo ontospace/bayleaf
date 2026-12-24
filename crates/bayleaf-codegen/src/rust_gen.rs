@@ -3234,6 +3234,14 @@ fn emit_assign(
         .zip(rhs.iter())
         .filter(|(l, _)| !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l))
         .collect();
+    // A constructor on the right side can change the heap that a receiver reads: see
+    // `emit_method_call_outs`.
+    let mut targets = Vec::with_capacity(pairs.len());
+    if let ([TypedAssignLhs::Field { receiver, .. }], [(l, _)]) = (lhs, pairs.as_slice())
+        && !is_stable_expr(receiver)
+    {
+        targets.push(prepare_rust_lhs_target(g, l)?);
+    }
     let mut vals = Vec::with_capacity(pairs.len());
     for (idx, (l, r)) in pairs.iter().enumerate() {
         let tmp = g.ctx.fresh_tmp(&format!("_rhs_{idx}"));
@@ -3241,9 +3249,10 @@ fn emit_assign(
         g.ctx.line(&format!("let {tmp} = {rs};"));
         vals.push(tmp);
     }
-    let mut targets = Vec::with_capacity(pairs.len());
-    for (l, _) in &pairs {
-        targets.push(prepare_rust_lhs_target(g, l)?);
+    if targets.is_empty() {
+        for (l, _) in &pairs {
+            targets.push(prepare_rust_lhs_target(g, l)?);
+        }
     }
     for (target, val) in targets.into_iter().zip(vals.iter()) {
         write_rust_lhs_target(g, target, val);
@@ -5471,6 +5480,20 @@ fn emit_rust_tail_continue(
     Ok(())
 }
 
+/// The element that `call` of the function `init` gives. The function can have another result type
+/// than the elements: that of `_ => null` is `object?`.
+fn init_elem(
+    g: &mut RustGen<'_>,
+    call: &str,
+    init: &TypedExpr,
+    elem_ty: &Ty,
+) -> Result<String, String> {
+    match g.ctx.cp.unwrap_ty(&init.ty) {
+        Ty::Arrow { ret, .. } => crate::rust_poly::rust_coerce(g, call, &ret.clone(), elem_ty),
+        _ => Ok(call.to_owned()),
+    }
+}
+
 fn rust_new_array_expr(
     g: &mut RustGen<'_>,
     elem_ty: &Ty,
@@ -5491,8 +5514,9 @@ fn rust_new_array_expr(
             }
             Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. }) => {
                 let f_s = rust_expr(g, e)?;
+                let elem = init_elem(g, "_f(DafnyInt::len_of(_i))", e, elem_ty)?;
                 Ok(format!(
-                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| _f(DafnyInt::len_of(_i))).collect::<Vec<_>>() }})"
+                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| {elem}).collect::<Vec<_>>() }})"
                 ))
             }
             _ => {
@@ -5533,10 +5557,9 @@ fn rust_new_array_expr(
             .map(|v| format!("DafnyInt::len_of({v})"))
             .collect();
         let closes = "}".repeat(dim_vars.len());
-        format!(
-            "{loop_head}_data.push({f_tmp}({})); {closes} _data",
-            call_args.join(", ")
-        )
+        let call = format!("{f_tmp}({})", call_args.join(", "));
+        let elem = init_elem(g, &call, e, elem_ty)?;
+        format!("{loop_head}_data.push({elem}); {closes} _data")
     } else {
         let val = rust_default(g, elem_ty)?;
         let prods: Vec<String> = dim_vars

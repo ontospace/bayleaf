@@ -312,3 +312,148 @@ method Main() {
         "1[0, 20, 0]\n[5, 9, 9][0, 20, 0]\n[5, 20, 9]\n[5, 7, 9]0\n[8, 7, 9]2\n020\n",
     );
 }
+
+/// BUG-C-018: the target of `new C()` when the constructor changes the heap.
+#[test]
+fn bug_c_018_targets_of_new_objects() {
+    let src = r#"class C { var n: nat var os: array<D?> constructor () ensures fresh(os) { n := 0; os := new D?[4](_ => null); } }
+class D { var id: int constructor (c: C, k: int) modifies c { id := k; new; c.n := c.n + 1; } }
+class E { var next: D? var other: D? constructor () { next := null; other := null; } }
+method Show(a: array<D?>) { var i := 0; while i < a.Length { if a[i] == null { print "-"; } else { print a[i].id; } i := i + 1; } print "\n"; }
+function Num(c: C): nat reads c { c.n }
+datatype R = Ok(v: int) | Bad { predicate IsFailure() { Bad? } function PropagateFailure(): R { this } function Extract(): int requires Ok? { v } }
+method Try(c: C) returns (r: R) modifies c { c.n := c.n + 1; r := Ok(7); }
+method Main() {
+  var c := new C(); var a := new D?[4](_ => null);
+  a[c.n] := new D(c, 1); Show(a);
+  c.n := 0; a[Num(c)] := new D(c, 4); Show(a);
+  c.n := 0; c.os[c.n] := new D(c, 5); Show(c.os);
+  var e0 := new E(); var e1 := new E(); var es := new E[2](i => if i == 0 then e0 else e1);
+  c.n := 0; es[c.n].next := new D(c, 8); print e0.next == null, e1.next == null, "\n";
+  e0.other := new D(c, 9); print e0.other.id, "\n";
+  var b := new int[4](_ => 0); c.n := 0; var r := Go(c, b); print b[..], r, "\n";
+}
+method Go(c: C, b: array<int>) returns (r: R) requires b.Length == 4 modifies c, b { c.n := 0; b[c.n] :- Try(c); r := Bad; }
+"#;
+    check(
+        MANAGED,
+        src,
+        "1---\n4---\n5---\nfalsetrue\n9\n[7, 0, 0, 0]R.Bad\n",
+    );
+    check(
+        &["rs"],
+        src,
+        "-1--\n-4--\n-5--\nfalsetrue\n9\n[7, 0, 0, 0]R.Bad\n",
+    );
+}
+
+/// BUG-C-003: statements after which the end of a method cannot be reached.
+#[test]
+fn bug_c_003_returns_at_the_end_of_all_statements() {
+    check(
+        MANAGED,
+        r#"datatype T = A | B(n: int)
+method Endless() returns (r: int) decreases * { for i := 0 to * { if i == 5 { return i; } } }
+method Down() returns (r: int) decreases * { for i := 3 downto * { if i == -2 { return i; } } }
+method NoBreak(x: int) returns (r: int) decreases * { while true decreases * { if x == 0 { return 1; } else { return 2; } } }
+method Cases(x: int) returns (r: int) { if { case x < 0 => return -1; case x >= 0 => return 1; } }
+method Mat(t: T) returns (r: int) { match t { case A => return 0; case B(n) => return n; } }
+method Mat2(t: T) returns (r: int) { match t { case A => return 0; case B(_) => } r := 5; }
+method Lab(x: int) returns (r: int) { label L: { if x > 0 { break L; } return 3; } r := 4; }
+method Blk(x: int) returns (r: int, s: int) { { if x > 0 { return 1, 2; } else { { return 3, 4; } } } }
+method Two(x: int) returns (r: int) { if x == 0 { return 0; } else if x == 1 { return 10; } else { return 20; } }
+method Main() decreases * {
+  var a := Endless(); var b := Down(); var c := NoBreak(0); var d := Cases(-4); var e := Mat(B(9)); var f := Mat2(B(1));
+  var g := Lab(0); var h := Lab(1); var i, j := Blk(0); var k := Two(1);
+  print a, b, c, d, e, f, g, h, i, j, k, "\n";
+}
+"#,
+        "5-21-195343410\n",
+    );
+}
+
+/// BUG-C-018, BUG-C-025: targets, quantifiers and endless loops in one program.
+#[test]
+fn bug_c_025_order_and_binders_together() {
+    let src = r#"class C { var n: nat constructor () { n := 0; } }
+class D { constructor (c: C) modifies c { c.n := c.n + 1; } }
+predicate P(x: int) { x > 0 }
+method Endless() returns (r: int) decreases * {
+  for i := 0 to * { if i == 5 { return i; } }
+}
+method Endless2() decreases * {
+  var k := 0;
+  while true decreases * { k := k + 1; if k == 3 { break; } }
+  print k, "\n";
+  for i := 10 downto * { if i == -2 { break; } }
+  label L: while true decreases * { while true decreases * { break L; } }
+  print "end\n";
+}
+method Main() decreases * {
+  var c := new C(); var d0 := new D(c); var arr := new D[3](_ => d0);
+  c.n := 0;
+  arr[c.n] := new D(c); print arr[0] == d0, arr[1] == d0, c.n, "\n";
+  var s := {1, 2, 3}; var q := [4, 0];
+  print forall x :: x in q ==> P(x), exists x :: x in q && !P(x), "\n";
+  var r := Endless(); print r, "\n"; Endless2();
+  var m := map[1 := {2, 1}, 0 := {}]; print m[1 := m[0]], " ", forall k | k in m :: k in m[k], "\n";
+}
+"#;
+    check(
+        &["js", "go"],
+        src,
+        "falsetrue1\nfalsetrue\n5\n3\nend\nmap[1 := {}, 0 := {}] false\n",
+    );
+    check(
+        &["py", "java", "cs"],
+        src,
+        "falsetrue1\nfalsetrue\n5\n3\nend\nmap[0 := {}, 1 := {}] false\n",
+    );
+}
+
+/// BUG-C-018: arrays that a function fills with `null`.
+#[test]
+fn bug_c_018_arrays_of_null() {
+    check(
+        &["js", "py", "go", "cs"],
+        r#"class D { var id: int constructor (k: int) { id := k; } }
+trait T { function F(): int }
+class K extends T { constructor () {} function F(): int { 3 } }
+method Main() {
+  var d := new D(4); var k := new K();
+  var a := new D?[3](_ => null); a[1] := d; print a[0] == null, a[1] == d, a[1].id, "\n";
+  var m := new D?[2, 2]((x, y) => null); m[1, 0] := d; print m[0, 0] == null, m[1, 0].id, "\n";
+  var t := new T?[2](_ => null); t[0] := k; print t[1] == null, t[0].F(), "\n";
+  var o := new object?[2](_ => null); o[0] := d; print o[1] == null, o[0] == d, "\n";
+  var b := new D[2](_ => d); print b[1].id, "\n";
+  var e := new T[2](_ => k); print e[1].F(), "\n";
+  var aa := new array?<int>[2](_ => null); aa[1] := new int[1](_ => 6); print aa[0] == null, aa[1][0], "\n";
+}
+"#,
+        "truetrue4\ntrue4\ntrue3\ntruetrue\n4\n3\ntrue6\n",
+    );
+}
+
+/// BUG-C-018: arrays of `null` in Rust. The Rust code of Dafny for this program does not compile, so
+/// the expected text is that of its other targets.
+#[test]
+fn bug_c_018_arrays_of_null_in_rust() {
+    check(
+        &["rs"],
+        r#"class D { var id: int constructor (k: int) { id := k; } }
+trait T { function F(): int }
+class K extends T { constructor () {} function F(): int { 3 } }
+method Main() {
+  var d := new D(4); var k := new K();
+  var a := new D?[3](_ => null); a[1] := d; print a[0] == null, a[1] == d, a[1].id, "\n";
+  var m := new D?[2, 2]((x, y) => null); m[1, 0] := d; print m[0, 0] == null, m[1, 0].id, "\n";
+  var t := new T?[2](_ => null); t[0] := k; print t[1] == null, t[0].F(), "\n";
+  var o := new object?[2](_ => null); o[0] := d; print o[1] == null, o[0] == d, "\n";
+  var b := new D[2](_ => d); print b[1].id, "\n";
+  var e := new T[2](_ => k); print e[1].F(), "\n";
+  var aa := new array?<int>[2](_ => null); aa[1] := new int[1](_ => 6); print aa[0] == null, aa[1][0], "\n";
+}
+"#,
+        "truetrue4\ntrue4\ntrue3\ntruetrue\n4\n3\ntrue6\n",
+    );
+}

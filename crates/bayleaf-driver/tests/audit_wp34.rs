@@ -1,6 +1,9 @@
 //! Output parity of compiled programs with Dafny 4.11.0: halts, program arguments and `test`
 //! (WP-34).
 
+// The programs in the strings are Dafny code with braces.
+#![allow(clippy::literal_string_with_formatting_args)]
+
 mod audit_support;
 
 use audit_support::{MANAGED, check, check_files};
@@ -180,8 +183,8 @@ class K { static method {:test} Ks() {} }
             ),
             (
                 "lib.dfy",
-                r#"method {:test} InLib() { }
-"#,
+                r"method {:test} InLib() { }
+",
             ),
         ],
         &[],

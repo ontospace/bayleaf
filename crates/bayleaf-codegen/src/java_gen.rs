@@ -1873,6 +1873,8 @@ fn emit_for_stmt(
         is_rust_for_step: false,
         is_targeted: false,
     });
+    // Java rejects a statement after a loop that has no condition and no `break`.
+    let forever = "DafnyBool(true)";
     if let Some(end_e) = spec.end {
         let es = format!("DafnyInt({})", java_expr(g, end_e)?);
         let ev = g.ctx.fresh_tmp("_end");
@@ -1888,11 +1890,11 @@ fn emit_for_stmt(
         }
     } else if spec.dir == ForDir::To {
         g.ctx.line(&format!(
-            "{loop_lbl}: for (BigInteger {vn} = {ss}; ; {vn} = {vn}.add(BigInteger.ONE)) {{"
+            "{loop_lbl}: for (BigInteger {vn} = {ss}; {forever}; {vn} = {vn}.add(BigInteger.ONE)) {{"
         ));
     } else {
         g.ctx.line(&format!(
-            "{loop_lbl}: for (BigInteger {vn} = ({ss}).subtract(BigInteger.ONE); ; {vn} = {vn}.subtract(BigInteger.ONE)) {{"
+            "{loop_lbl}: for (BigInteger {vn} = ({ss}).subtract(BigInteger.ONE); {forever}; {vn} = {vn}.subtract(BigInteger.ONE)) {{"
         ));
     }
     g.ctx.indent();
@@ -2040,13 +2042,23 @@ fn emit_assign(
             continue;
         }
         let Some(r) = rhs.get(i) else { continue };
+        // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+        // constructor can change the heap that the target reads.
+        let first = match lhs {
+            [_] => Some(prepare_java_lhs(g, l, true)?),
+            _ => None,
+        };
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = match r {
             TypedAssignRhs::Expr(e) => java_expr(g, e)?,
             TypedAssignRhs::Havoc(_) => java_default(g, l.ty())?,
         };
         java_declare(g, &tmp, &rs);
-        pairs.push((prepare_java_lhs(g, l, false)?, tmp));
+        let target = match first {
+            Some(target) => target,
+            None => prepare_java_lhs(g, l, false)?,
+        };
+        pairs.push((target, tmp));
     }
     for (target, tmp) in pairs {
         write_java_lhs(g, target, &tmp);

@@ -197,9 +197,9 @@ method Main() {
             ),
             (
                 "lib2.dfy",
-                r#"function W(): int { 5 }
+                r"function W(): int { 5 }
 type Small = x: int | 10 <= x < 20 witness W() + 5
-"#,
+",
             ),
         ],
         &[],

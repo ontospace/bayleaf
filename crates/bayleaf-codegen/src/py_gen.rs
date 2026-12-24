@@ -1739,10 +1739,20 @@ fn emit_assign(
             continue;
         }
         let Some(r) = rhs.get(i) else { continue };
+        // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+        // constructor can change the heap that the target reads.
+        let first = match lhs {
+            [_] => Some(prepare_py_lhs(g, l, true)?),
+            _ => None,
+        };
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = py_rhs(g, r, l.ty())?;
         g.ctx.line(&format!("{tmp} = {rs}"));
-        pairs.push((prepare_py_lhs(g, l, false)?, tmp));
+        let target = match first {
+            Some(target) => target,
+            None => prepare_py_lhs(g, l, false)?,
+        };
+        pairs.push((target, tmp));
     }
     for (target, tmp) in pairs {
         write_py_lhs(g, target, &tmp);
