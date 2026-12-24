@@ -236,6 +236,8 @@ pub struct FunctionHir {
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,
     pub by_method: Option<Vec<TypedStmt>>,
+    /// The `by` keyword of a `by method` body.
+    pub by_span: Option<Span>,
     pub file_id: FileId,
     pub is_included: bool,
     pub span: Span,

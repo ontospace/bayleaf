@@ -116,3 +116,86 @@ method M(x: int) { assert (x, 1 nonincreases to x, true); }
         &[(3, 27), (4, 27), (6, 13), (7, 13), (10, 28), (13, 19)],
     );
 }
+
+#[test]
+fn par_58_by_method_body_must_return_the_value_of_the_function() {
+    let out = assert_errors(
+        r"function F(): int { 1 } by method { return 2; }
+function H2(x: nat): (r: int) { x } by method { return x + 1; }
+function Ok(x: nat): (r: int) ensures r >= 0 { x } by method { r := x; }
+function Rec(n: nat): nat { if n == 0 then 0 else 1 + Rec(n - 1) } by method { var i := 0; while i < n { i := i + 1; } return i; }
+function RecOk(n: nat): nat { if n == 0 then 0 else 1 + RecOk(n - 1) }
+  by method { var i, a := 0, 0; while i < n invariant i <= n && a == RecOk(i) { i, a := i + 1, a + 1; } return a; }
+class C { var v: int function G(): int reads this { v } by method { return v; } function B(): int reads this { v } by method { return v + 1; }
+  static function S<T>(x: T, y: T): T { x } by method { return y; } }
+function Gen<T>(x: T): T { x } by method { return x; }
+opaque function Op(x: int): int { x + 1 } by method { return x + 1; }
+opaque function Op2(x: int): int { x + 1 } by method { reveal Op2(); return x + 1; }
+function Seq(n: nat): seq<int> { seq(n, i => i) } by method { var s := []; return s; }
+predicate P(x: int) { x > 0 } by method { if x > 0 { return true; } return true; }
+function Req(x: int): int requires x > 0 { x } by method { assert x > 0; if x == 3 { return 4; } return x; }
+function Mult(x: int): int ensures Mult(x) > 0 { 1 } by method { return 1; }
+datatype D = D(a: int) { function M(): int { a } by method { return a; } function W(): int { a } by method { return 0; } }
+",
+        &[
+            (1, 36),
+            (2, 48),
+            (4, 119),
+            (7, 127),
+            (8, 56),
+            (10, 54),
+            (12, 75),
+            (13, 68),
+            (14, 85),
+            (16, 109),
+        ],
+    );
+    assert_eq!(
+        positions(&out, "): Related"),
+        [
+            (1, 24),
+            (2, 36),
+            (4, 67),
+            (7, 115),
+            (8, 44),
+            (10, 42),
+            (12, 50),
+            (13, 30),
+            (14, 47),
+            (16, 97)
+        ],
+        "{out}"
+    );
+}
+
+#[test]
+fn par_58_by_method_has_only_the_postcondition_of_dafny() {
+    let out = assert_errors(
+        r"function Q(x: int): (r: int) ensures r == 1 { 1 } by method { return 2; }
+function Q1(x: int): (r: int) ensures r == 1 { 1 }
+  /* c */ by /* d */ method { if x == 1 { return 1; } return 3; }
+function Q2(x: int): int ensures Q2(x) >= 0 { if x > 0 then x else 0 } by method { if x > 0 { return x; } return 0; }
+function Q3(x: int): (r: nat) requires x >= 0 { x } by method { return x + 1; }
+function Q4(x: int): (r: nat) requires x >= 0 { x } by method { r := x; }
+function Q5(x: int): (r: seq<int>) ensures |r| == 2 { [x, x] } by method { var s := [x]; r := s + [x]; }
+function Q6(x: int): set<int> { {x, 1} } by method { return {1, x}; }
+function Q7(x: int): map<int, int> { map[x := 1] } by method { var m := map[]; m := m[x := 1]; return m; }
+trait Tr { function T1(): int { 5 } by method { return 5; } }
+class K extends Tr { var a: array<int> constructor() { a := new int[3]; }
+  function Sum(n: nat): int requires n <= a.Length reads this, a { if n == 0 then 0 else Sum(n - 1) + a[n - 1] }
+  by method { var i := 0; var s := 0; while i < n invariant 0 <= i <= n && s == Sum(i) { s := s + a[i]; i := i + 1; } return s; } }
+datatype Lst<T> = Nil | Cons(h: T, t: Lst<T>) {
+  function Len(): nat { match this case Nil => 0 case Cons(_, t) => 1 + t.Len() }
+  by method { var c := this; var n := 0; while c.Cons? invariant n + c.Len() == Len() decreases c { n := n + 1; c := c.t; } return n; } }
+function {:fuel 2} Fact(n: nat): nat { if n == 0 then 1 else n * Fact(n - 1) } by method { var i, a := 0, 1; while i < n invariant i <= n && a == Fact(i) { i := i + 1; a := a * i; } return a; }
+newtype B = x: int | 0 <= x < 256 { function NN(): int { this as int } by method { return this as int; } function NB(): int { this as int } by method { return 0; } }
+predicate PQ<T(==)>(s: seq<T>, y: T) { y in s } by method { for i := 0 to |s| invariant y !in s[..i] { if s[i] == y { return true; } } return false; }
+",
+        &[(1, 62), (3, 54), (5, 64), (18, 152)],
+    );
+    assert_eq!(
+        positions(&out, "): Related"),
+        [(1, 50), (3, 10), (5, 52), (18, 140)],
+        "{out}"
+    );
+}

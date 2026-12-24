@@ -262,6 +262,8 @@ pub struct FunctionDecl {
     pub specs: Vec<SpecClause>,
     pub body: Option<Expr>,
     pub by_method: Option<BlockStmt>,
+    /// The `by` keyword of a `by method` body.
+    pub by_span: Option<Span>,
     pub span: Span,
 }
 

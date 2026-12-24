@@ -1008,12 +1008,14 @@ impl Parser<'_> {
         });
         let mut body = None;
         let mut by_method = None;
+        let mut by_token = None;
         let mut by_span = None;
         if self.eat(&TokenKind::LBrace) {
             body = Some(self.parse_expr_with(true, true));
             self.expect(&TokenKind::RBrace);
             if self.at(&TokenKind::KwBy) {
                 let by_tok = self.advance().span;
+                by_token = Some(by_tok);
                 self.expect(&TokenKind::KwMethod);
                 by_method = Some(self.parse_block_stmt());
                 by_span = Some(by_tok.merge(self.prev_span()));
@@ -1036,6 +1038,7 @@ impl Parser<'_> {
             k_type,
             specs,
             body,
+            by_span: by_token,
             by_method,
             span: head.keyword.merge(end),
         }

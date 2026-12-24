@@ -658,6 +658,7 @@ fn synthetic_valid_fn(span: Span) -> FunctionDecl {
         specs: Vec::new(),
         body: None,
         by_method: None,
+        by_span: None,
         span,
     }
 }
@@ -797,6 +798,7 @@ fn build_iterator_valid_fn(
         has_explicit_decreases: false,
         body: None,
         by_method: None,
+        by_span: None,
         file_id,
         is_included: true,
         span,
@@ -1801,6 +1803,7 @@ fn unresolved_function_copy(orig: FunctionHir) -> FunctionHir {
         has_explicit_decreases: false,
         body: None,
         by_method: None,
+        by_span: None,
         ..orig
     }
 }
@@ -4656,6 +4659,7 @@ fn register_function(
         has_explicit_decreases: false,
         body: None,
         by_method: None,
+        by_span: None,
         file_id,
         is_included,
         span: f.span,

@@ -3,10 +3,11 @@ use std::hash::BuildHasher;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    ClassHir, DefId, FunctionHir, LocalId, MethodHir, SpecClauseHir, Ty, TypedAssignLhs,
-    TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, VarDeclHir,
+    ClassHir, DefId, FunctionHir, LocalId, MethodHir, SpecClauseHir, SpecKind, Ty, TypeParamHir,
+    TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
+use bayleaf_syntax::BinOp;
 
 use crate::ir::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::LowerCtx;
@@ -1843,10 +1844,88 @@ fn emit_invariant_ref_assert(
     }
 }
 
+/// The result variable of a `by method` body.
+fn by_method_result(f: &FunctionHir) -> VarDeclHir {
+    f.return_var.clone().unwrap_or_else(|| VarDeclHir {
+        id: LocalId(9_000_000 + f.id.0),
+        name: "#result".to_owned(),
+        ty: f.return_ty.clone(),
+        is_ghost: false,
+        is_assumption: false,
+        is_new: false,
+        is_older: false,
+        default: None,
+        span: f.span,
+    })
+}
+
+/// The postcondition `r == F(params)` of a `by method` body.
+fn by_method_postcondition(
+    ctx: &LowerCtx<'_>,
+    f: &FunctionHir,
+    result: &VarDeclHir,
+) -> SpecClauseHir {
+    let span = f.by_span.unwrap_or(f.span);
+    let typed = |kind, ty: &Ty| TypedExpr {
+        kind,
+        ty: ty.clone(),
+        span,
+    };
+    let own_args = |params: &[TypeParamHir]| -> Vec<Ty> {
+        params
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect()
+    };
+    let call = typed(
+        TypedExprKind::FunctionCall {
+            func: f.id,
+            owner_args: f
+                .enclosing_datatype
+                .map_or_else(Vec::new, |owner| own_args(ctx.type_params_of(owner))),
+            type_args: own_args(&f.type_params),
+            receiver: f
+                .this_param
+                .as_ref()
+                .map(|tp| Box::new(typed(TypedExprKind::This, &tp.ty))),
+            args: f
+                .params
+                .iter()
+                .map(|p| typed(TypedExprKind::Local(p.id, p.name.clone()), &p.ty))
+                .collect(),
+            prefix_k: None,
+        },
+        &f.return_ty,
+    );
+    SpecClauseHir {
+        kind: SpecKind::Ensures,
+        is_free: false,
+        label: None,
+        expr: typed(
+            TypedExprKind::Binary {
+                op: BinOp::Eq,
+                left: Box::new(typed(
+                    TypedExprKind::Local(result.id, result.name.clone()),
+                    &result.ty,
+                )),
+                right: Box::new(call),
+            },
+            &Ty::Bool,
+        ),
+        span,
+    }
+}
+
 pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let Some(stmts) = &f.by_method else {
         return;
     };
+    let result = by_method_result(f);
+    // As in Dafny, this is the only postcondition: it implies the ones of the function.
+    let postcondition = by_method_postcondition(ctx, f, &result);
     let synthetic = MethodHir {
         id: f.id,
         module_path: f.module_path.clone(),
@@ -1872,9 +1951,9 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         type_params: f.type_params.clone(),
         this_param: f.this_param.clone(),
         params: f.params.clone(),
-        returns: f.return_var.iter().cloned().collect(),
+        returns: vec![result],
         requires: f.requires.clone(),
-        ensures: f.ensures.clone(),
+        ensures: vec![postcondition],
         reads: f.reads.clone(),
         has_explicit_reads: true,
         reads_star: f.reads_star,

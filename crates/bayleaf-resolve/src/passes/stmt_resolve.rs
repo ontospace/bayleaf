@@ -1275,6 +1275,7 @@ fn resolve_function_bodies(
             target.has_explicit_decreases = has_explicit_decreases;
             target.body = body;
             target.by_method = by_method;
+            target.by_span = pf.decl.by_span;
         }
         generalize_fn_signature_proxies(ctx, pf.id);
     }
