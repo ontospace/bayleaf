@@ -10,6 +10,7 @@ use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
 use crate::ast_bridge::{AstBridgeFallback, AstEnv};
+use crate::cancel::{interruptible, is_cancelled};
 use crate::z3::{
     SplitBudget, Z3EvalOutput, Z3Status, format_counterexample, inconclusive_status, split_chunks,
     split_query_ms, split_verdict,
@@ -93,7 +94,7 @@ fn with_z3_context_models<R: Send + Sync>(models: bool, f: impl FnOnce() -> R + 
     let mut cfg = Config::new();
     cfg.set_model_generation(models);
     cfg.set_bool_param_value("auto_config", false);
-    z3::with_z3_config(&cfg, f)
+    z3::with_z3_config(&cfg, || interruptible(f))
 }
 
 #[derive(Debug)]
@@ -283,8 +284,19 @@ pub(crate) fn set_ast_params(solver: &Solver, cap_ms: Option<u64>, opts: &DafnyO
     solver.set_params(&params).is_ok()
 }
 
+/// Run `solver.check()`, or return `Unknown` at once when the current solve was cancelled.
+///
+/// One evaluation runs several checks, and an interrupt only reaches the one in progress.
+fn checked(solver: &Solver) -> SatResult {
+    if is_cancelled() {
+        SatResult::Unknown
+    } else {
+        solver.check()
+    }
+}
+
 pub(crate) fn check_status(solver: &Solver) -> Z3Status {
-    match solver.check() {
+    match checked(solver) {
         SatResult::Unsat => Z3Status::Unsat,
         SatResult::Sat => Z3Status::Sat,
         SatResult::Unknown => Z3Status::Unknown,
@@ -293,7 +305,7 @@ pub(crate) fn check_status(solver: &Solver) -> Z3Status {
 
 /// Check and classify, returning `(status, incomplete_single)`.
 fn check_with_reason(solver: &Solver, flag_count: usize, rlimit: u64) -> (Z3Status, bool) {
-    match solver.check() {
+    match checked(solver) {
         SatResult::Unsat => (Z3Status::Unsat, false),
         SatResult::Sat => (Z3Status::Sat, false),
         SatResult::Unknown => map_unknown_reason(solver, flag_count, rlimit),
@@ -478,7 +490,7 @@ impl AstVc<'_> {
                         }
                 },
             );
-            ok && matches!(solver.check(), SatResult::Unsat)
+            ok && matches!(checked(&solver), SatResult::Unsat)
         })
     }
 }
@@ -489,10 +501,7 @@ fn check_smt2_with_arith_solver_6(
     cap_ms: u64,
     extra_flag: Option<&str>,
 ) -> bool {
-    let mut cfg = Config::new();
-    cfg.set_model_generation(false);
-    cfg.set_bool_param_value("auto_config", false);
-    z3::with_z3_config(&cfg, || {
+    with_batch_z3_context(|| {
         let solver = Solver::new();
         let mut params =
             build_solver_params_with_timeout(&solver, options, (cap_ms > 0).then_some(cap_ms));
@@ -506,7 +515,7 @@ fn check_smt2_with_arith_solver_6(
         if let Some(flag) = extra_flag {
             solver.assert(Bool::new_const(flag));
         }
-        matches!(solver.check(), SatResult::Unsat)
+        matches!(checked(&solver), SatResult::Unsat)
     })
 }
 
@@ -555,7 +564,7 @@ impl VcAttempt {
     }
 
     fn has_retry_budget(self) -> bool {
-        self.rem_budget_ms().is_none_or(|r| r >= 200)
+        !is_cancelled() && self.rem_budget_ms().is_none_or(|r| r >= 200)
     }
 
     /// Re-solve an inconclusive first check. `retry(incremental, cap_ms)` returns `None`
@@ -574,6 +583,13 @@ impl VcAttempt {
             fast_capped,
             ..
         } = self;
+        let mut retry = |incremental, cap_ms| {
+            if is_cancelled() {
+                None
+            } else {
+                retry(incremental, cap_ms)
+            }
+        };
         let fast_unknown_multi =
             flag_count > 1 && matches!(status, Z3Status::Unknown) && fast_elapsed_ms < 500;
         let large_multi_timeout = flag_count > 8
@@ -1026,7 +1042,7 @@ impl InProcZ3Worker {
                         && AstEnv::load_standalone_vc(all_decls, plan, pruned, &fresh).is_ok()
                     {
                         fresh.push();
-                        let _ = fresh.check();
+                        let _ = checked(&fresh);
                         return extract_model_counterexample(&fresh);
                     }
                     return None;
@@ -1041,7 +1057,7 @@ impl InProcZ3Worker {
                     {
                         fresh.push();
                         fresh.assert(Bool::new_const(flag_name.as_str()));
-                        let _ = fresh.check();
+                        let _ = checked(&fresh);
                         return extract_model_counterexample(&fresh);
                     }
                 }
@@ -1083,7 +1099,7 @@ impl VcSolver {
             }
             if self.load_base(&parsed.body, &parsed.options) {
                 self.solver.push();
-                let _ = self.solver.check();
+                let _ = checked(&self.solver);
             }
         } else if used_split
             && let Some(&fidx) = failing_flags.first()
@@ -1093,7 +1109,7 @@ impl VcSolver {
         {
             self.solver.push();
             self.solver.assert(Bool::new_const(flag_name.as_str()));
-            let _ = self.solver.check();
+            let _ = checked(&self.solver);
         }
         extract_model_counterexample(&self.solver)
     }
@@ -1186,7 +1202,7 @@ impl VcSolver {
         let _ = set_ast_params(&self.solver, Some(q_ms), vc.opts);
         self.solver.push();
         self.solver.assert(make_flag_or_expr(slice));
-        let sub_status = match self.solver.check() {
+        let sub_status = match checked(&self.solver) {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
             SatResult::Unknown => {
@@ -1249,7 +1265,7 @@ impl VcSolver {
                     return RangeEvalOutcome::err(other);
                 }
                 self.solver.assert(make_flag_or_expr(slice));
-                match self.solver.check() {
+                match checked(&self.solver) {
                     SatResult::Unsat => RangeEvalOutcome::ok(Vec::new(), None),
                     SatResult::Sat => RangeEvalOutcome::ok(
                         vec![start],
@@ -1335,7 +1351,7 @@ impl VcSolver {
         let _ = self.solver.set_params(&params);
         self.solver.push();
         self.solver.assert(make_flag_or_expr(slice));
-        let sub_status = match self.solver.check() {
+        let sub_status = match checked(&self.solver) {
             SatResult::Unsat => Z3Status::Unsat,
             SatResult::Sat => Z3Status::Sat,
             SatResult::Unknown => {
@@ -1424,7 +1440,7 @@ impl VcSolver {
             return RangeEvalOutcome::err(warm_status);
         }
         self.solver.assert(make_flag_or_expr(slice));
-        match self.solver.check() {
+        match checked(&self.solver) {
             SatResult::Unsat => RangeEvalOutcome::ok(Vec::new(), None),
             SatResult::Sat => RangeEvalOutcome::ok(
                 vec![flag_idx],

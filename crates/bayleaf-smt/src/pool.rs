@@ -10,6 +10,7 @@ use bayleaf_vc::{PrunedDecls, VcPlan, VerificationCondition};
 
 use crate::ast_bridge::AstEnv;
 use crate::cache::{CachedVcVerdict, DeclHashCache, UnsatCache};
+use crate::cancel::{current_token, is_cancelled, with_inherited_token};
 use crate::inproc::{
     InProcZ3Worker, check_status, inproc_z3_version, read_rlimit_count, set_ast_params,
     with_batch_z3_context, with_dafny_z3_context,
@@ -95,17 +96,56 @@ fn elapsed_micros(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Stack size for threads that lower or prove expressions, which recurse on expression depth.
+/// This is the usual size for a main thread; the default for other threads is only 2 MiB.
+pub const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Run `worker` on `count` threads, inline when only one is needed.
 fn run_workers(count: usize, worker: impl Fn() + Sync) {
     if count == 1 {
         worker();
     } else {
+        let token = current_token();
         std::thread::scope(|scope| {
+            let mut started = 0_usize;
             for _ in 0..count {
-                scope.spawn(&worker);
+                let thread = std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, || with_inherited_token(token.as_ref(), &worker));
+                started += usize::from(thread.is_ok());
+            }
+            // The workers share one queue, so any one of them can do all of the work.
+            if started == 0 {
+                worker();
             }
         });
     }
+}
+
+/// Run `job` for every index below `count` on the threads that `--cores` allows, returning
+/// results in index order. Each thread builds its own `state` with `init`.
+pub fn parallel_map_with<S, T: Send + Sync>(
+    opts: &DafnyOptions,
+    count: usize,
+    init: impl Fn() -> S + Sync,
+    job: impl Fn(&mut S, usize) -> T + Sync,
+) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let next_pos = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<T>> = (0..count).map(|_| OnceLock::new()).collect();
+    run_workers(choose_worker_count(opts, count), || {
+        let mut state = init();
+        loop {
+            let idx = next_pos.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = slots.get(idx) else {
+                break;
+            };
+            let _ = slot.set(job(&mut state, idx));
+        }
+    });
+    slots.into_iter().filter_map(OnceLock::into_inner).collect()
 }
 
 /// Check one batch on the warm preamble solver when possible, else standalone.
@@ -306,7 +346,7 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
 }
 
 /// Drain `order`, answering each VC from the cache, external Z3, or in-process Z3.
-fn run_vc_worker(
+pub(crate) fn run_vc_worker(
     vcs: &[VerificationCondition],
     order: &[usize],
     next_pos: &AtomicUsize,
@@ -316,7 +356,7 @@ fn run_vc_worker(
     opts: &DafnyOptions,
 ) {
     let mut worker: Option<Z3Worker> = None;
-    loop {
+    while !is_cancelled() {
         let pos = next_pos.fetch_add(1, Ordering::Relaxed);
         let Some(&vc_idx) = order.get(pos) else {
             break;
@@ -360,6 +400,7 @@ fn run_vc_worker(
                 if let Some(ref k) = cache_key
                     && eval.status == Z3Status::Unsat
                     && eval.error_detail.is_none()
+                    && !is_cancelled()
                 {
                     cache.store_unsat(k, eval.resource_count);
                 }
@@ -458,12 +499,14 @@ pub fn lookup_structural_vc_cache(
 }
 
 /// Persist `Unsat` results discovered via disjunctive batching into the Tier 3 structural cache.
+///
+/// Like every cache write, this stores nothing once the solve was cancelled.
 pub fn store_structural_vc_unsat(
     prepared: &bayleaf_vc::PreparedVerification<'_>,
     entries: &[(usize, u64)],
     opts: &DafnyOptions,
 ) {
-    if entries.is_empty() || !can_use_ast_path(opts) {
+    if entries.is_empty() || !can_use_ast_path(opts) || is_cancelled() {
         return;
     }
     let cache = UnsatCache::new(&inproc_z3_version(), opts);
@@ -541,7 +584,7 @@ pub fn solve_vc_batches_ast(
             };
             let mut smt_fallback_solver: Option<Solver> = None;
 
-            loop {
+            while !is_cancelled() {
                 let idx = next_pos.fetch_add(1, Ordering::Relaxed);
                 let Some(batch) = batches.get(idx) else {
                     break;
@@ -684,61 +727,65 @@ pub fn solve_vcs_detailed_ast(
     let miss_cnt = AtomicUsize::new(0);
     let slots = vec![OnceLock::new(); vc_indices.len()];
 
-    let run_worker = || loop {
-        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
-        let Some(&local_idx) = order.get(pos) else {
-            break;
-        };
-        let vc_idx = vc_indices[local_idx];
-        let started = Instant::now();
-        let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) else {
-            fb_cnt.fetch_add(1, Ordering::Relaxed);
-            continue;
-        };
-        if plan.resource_limit.is_some() {
-            fb_cnt.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        let cache_key = cache
-            .is_enabled()
-            .then(|| cache.structural_key_for(plan, pruned, &decl_hashes));
-        if let Some(ref k) = cache_key {
-            if let Some(cached) = cache.lookup_cached(k, allow_sat) {
-                hit_cnt.fetch_add(1, Ordering::Relaxed);
-                let res = VcSolveResult::from_cached(vc_idx, cached, elapsed_micros(started));
-                let _ = slots[local_idx].set(res);
+    let run_worker = || {
+        while !is_cancelled() {
+            let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+            let Some(&local_idx) = order.get(pos) else {
+                break;
+            };
+            let vc_idx = vc_indices[local_idx];
+            let started = Instant::now();
+            let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) else {
+                fb_cnt.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            if plan.resource_limit.is_some() {
+                fb_cnt.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            miss_cnt.fetch_add(1, Ordering::Relaxed);
-        }
-        let flag_names = &prepared.vcs[vc_idx].flag_names;
-        let need_models = flag_names.len() > 1 || opts.extract_counterexample;
-        let eval_res = if need_models {
-            with_dafny_z3_context(|| {
-                InProcZ3Worker::new().eval_vc_ast(all_decls, plan, pruned, flag_names, opts)
-            })
-        } else {
-            with_batch_z3_context(|| {
-                InProcZ3Worker::new().eval_vc_ast(all_decls, plan, pruned, flag_names, opts)
-            })
-        };
-        match eval_res {
-            Ok(eval) => {
-                ok_cnt.fetch_add(1, Ordering::Relaxed);
-                if let Some(ref k) = cache_key
-                    && eval.error_detail.is_none()
-                {
-                    if eval.status == Z3Status::Unsat {
-                        cache.store_unsat(k, eval.resource_count);
-                    } else if eval.status == Z3Status::Sat && allow_sat && !eval.from_incomplete {
-                        cache.store_sat(k, &eval.failing_flags, eval.resource_count);
-                    }
+            let cache_key = cache
+                .is_enabled()
+                .then(|| cache.structural_key_for(plan, pruned, &decl_hashes));
+            if let Some(ref k) = cache_key {
+                if let Some(cached) = cache.lookup_cached(k, allow_sat) {
+                    hit_cnt.fetch_add(1, Ordering::Relaxed);
+                    let res = VcSolveResult::from_cached(vc_idx, cached, elapsed_micros(started));
+                    let _ = slots[local_idx].set(res);
+                    continue;
                 }
-                let res = VcSolveResult::from_eval(vc_idx, eval, elapsed_micros(started));
-                let _ = slots[local_idx].set(res);
+                miss_cnt.fetch_add(1, Ordering::Relaxed);
             }
-            Err(_) => {
-                fb_cnt.fetch_add(1, Ordering::Relaxed);
+            let flag_names = &prepared.vcs[vc_idx].flag_names;
+            let need_models = flag_names.len() > 1 || opts.extract_counterexample;
+            let eval_res = if need_models {
+                with_dafny_z3_context(|| {
+                    InProcZ3Worker::new().eval_vc_ast(all_decls, plan, pruned, flag_names, opts)
+                })
+            } else {
+                with_batch_z3_context(|| {
+                    InProcZ3Worker::new().eval_vc_ast(all_decls, plan, pruned, flag_names, opts)
+                })
+            };
+            match eval_res {
+                Ok(eval) => {
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref k) = cache_key
+                        && eval.error_detail.is_none()
+                        && !is_cancelled()
+                    {
+                        if eval.status == Z3Status::Unsat {
+                            cache.store_unsat(k, eval.resource_count);
+                        } else if eval.status == Z3Status::Sat && allow_sat && !eval.from_incomplete
+                        {
+                            cache.store_sat(k, &eval.failing_flags, eval.resource_count);
+                        }
+                    }
+                    let res = VcSolveResult::from_eval(vc_idx, eval, elapsed_micros(started));
+                    let _ = slots[local_idx].set(res);
+                }
+                Err(_) => {
+                    fb_cnt.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     };
@@ -751,5 +798,31 @@ pub fn solve_vcs_detailed_ast(
         ast_fallback: fb_cnt.load(Ordering::Relaxed),
         cache_hits: hit_cnt.load(Ordering::Relaxed),
         cache_misses: miss_cnt.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_map_keeps_index_order_and_honors_cores() {
+        for (cores, max_states) in [("1", 1), ("4", 4)] {
+            let opts = DafnyOptions {
+                cores: Some(cores.to_owned()),
+                ..DafnyOptions::default()
+            };
+            let states = AtomicUsize::new(0);
+            let out = parallel_map_with(
+                &opts,
+                100,
+                || states.fetch_add(1, Ordering::Relaxed),
+                |_, idx| idx * 2,
+            );
+            assert_eq!(out, (0..100).map(|i| i * 2).collect::<Vec<_>>());
+            assert!(states.into_inner() <= max_states, "cores={cores}");
+        }
+        let none: Vec<usize> = parallel_map_with(&DafnyOptions::default(), 0, || (), |(), idx| idx);
+        assert_eq!(none, Vec::<usize>::new());
     }
 }

@@ -1,23 +1,23 @@
+mod analysis;
 pub mod json;
 pub mod protocol;
+mod server;
 
-use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 
-use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{
     DafnyOptions, Diagnostic, ExitValue, FileId, Severity, SourceFile, SourceMap, Span,
 };
-use bayleaf_resolve::{ResolvedProgram, VarDeclHir, resolve_units};
-use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{Z3Status, solve_vcs_detailed};
-use bayleaf_syntax::{LoadedUnit, lex, load_program_with_includes, parse};
-use bayleaf_vc::generate_vcs;
+use bayleaf_resolve::{ResolvedProgram, VarDeclHir};
 
+use analysis::{AnalysisInputs, Findings, IncludeSet};
 use json::Json;
 use protocol::{read_message, write_message};
+use server::{Event, RequestOrder, serve, verify_job};
 
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 
@@ -44,11 +44,16 @@ struct SymbolEntry {
     verifiable: bool,
 }
 
-#[derive(Debug, Clone)]
 struct DocumentState {
     text: String,
     version: i64,
     symbols: Vec<SymbolEntry>,
+    /// Identifies the analysis of this text, also across a close and reopen.
+    revision: u64,
+    inputs: AnalysisInputs,
+    includes: Option<IncludeSet>,
+    /// The published result; `None` while verification is pending.
+    findings: Option<Findings>,
 }
 
 struct CursorWord {
@@ -57,140 +62,70 @@ struct CursorWord {
 }
 
 /// Start the Dafny Language Server Protocol (LSP) stdio loop.
+///
+/// Requests are answered while verification runs.
 #[must_use]
 pub fn run_stdio_server(opts: &DafnyOptions) -> ExitValue {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-    run_server_io(opts, &mut reader, &mut writer)
+    let (events, inbox) = mpsc::channel();
+    // Detached: a client can keep stdin open after the server decides to stop.
+    let reader_events = events.clone();
+    let reader = thread::Builder::new()
+        .name("lsp-reader".to_owned())
+        .spawn(move || {
+            read_events(&mut io::BufReader::new(io::stdin()), &reader_events);
+        });
+    if reader.is_err() {
+        return ExitValue::DafnyError;
+    }
+    let mut writer = io::stdout().lock();
+    serve(
+        opts,
+        RequestOrder::Interactive,
+        events,
+        inbox,
+        &mut writer,
+        &|job| verify_job(opts, job),
+    )
 }
 
 /// Run the LSP JSON-RPC server against arbitrary buffered input/output streams.
-#[allow(clippy::too_many_lines)]
+///
+/// This is for scripted sessions: each message waits until the diagnostics of the text before it
+/// are published, so the transcript does not depend on timing. After a write error, this returns
+/// when `reader` delivers its next message or ends.
 pub fn run_server_io(
     opts: &DafnyOptions,
-    reader: &mut impl BufRead,
+    reader: &mut (impl BufRead + Send),
     writer: &mut impl Write,
 ) -> ExitValue {
-    let mut docs: HashMap<String, DocumentState> = HashMap::new();
-    let mut shutdown_requested = false;
+    let (events, inbox) = mpsc::channel();
+    thread::scope(|scope| {
+        let reader_events = events.clone();
+        scope.spawn(move || read_events(reader, &reader_events));
+        serve(
+            opts,
+            RequestOrder::AfterVerification,
+            events,
+            inbox,
+            writer,
+            &|job| verify_job(opts, job),
+        )
+    })
+}
 
+/// Forward messages until `exit`, the end of the input, or a server that stopped listening.
+fn read_events(reader: &mut impl BufRead, events: &Sender<Event>) {
     loop {
-        let msg = match read_message(reader) {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                return exit_status(shutdown_requested);
+        let (event, is_last) = match read_message(reader) {
+            Ok(Some(msg)) => {
+                let is_exit = msg.get("method").and_then(Json::as_str) == Some("exit");
+                (Event::Message(msg), is_exit)
             }
-            Err(_) => return ExitValue::DafnyError,
+            Ok(None) => (Event::InputClosed, true),
+            Err(_) => (Event::InputBroken, true),
         };
-
-        let id = msg.get("id").cloned();
-        let method = msg
-            .get("method")
-            .and_then(Json::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let params = msg.get("params");
-
-        let write_res = match method.as_str() {
-            "initialize" => id.map_or(Ok(()), |req_id| {
-                let result = Json::object(vec![
-                    (
-                        "capabilities",
-                        Json::object(vec![
-                            ("textDocumentSync", Json::Int(1)),
-                            ("hoverProvider", Json::Bool(true)),
-                            ("definitionProvider", Json::Bool(true)),
-                            ("documentSymbolProvider", Json::Bool(true)),
-                        ]),
-                    ),
-                    (
-                        "serverInfo",
-                        Json::object(vec![
-                            ("name", Json::Str("bayleaf-lsp".to_owned())),
-                            ("version", Json::Str(env!("CARGO_PKG_VERSION").to_owned())),
-                        ]),
-                    ),
-                ]);
-                send_response(writer, req_id, result)
-            }),
-            "initialized" => Ok(()),
-            "shutdown" => {
-                shutdown_requested = true;
-                id.map_or(Ok(()), |req_id| send_response(writer, req_id, Json::Null))
-            }
-            "exit" => return exit_status(shutdown_requested),
-            "textDocument/didOpen" => {
-                if let Some(td) = params.and_then(|p| p.get("textDocument"))
-                    && let Some(uri) = td.get("uri").and_then(Json::as_str)
-                    && let Some(text) = td.get("text").and_then(Json::as_str)
-                {
-                    let version = td.get("version").and_then(Json::as_i64).unwrap_or(0);
-                    analyze_and_publish(opts, &mut docs, uri, version, text, writer)
-                } else {
-                    Ok(())
-                }
-            }
-            "textDocument/didChange" => {
-                if let Some(p) = params
-                    && let Some(td) = p.get("textDocument")
-                    && let Some(uri) = td.get("uri").and_then(Json::as_str)
-                    && let Some(changes) = p.get("contentChanges").and_then(Json::as_array)
-                    && let Some(last) = changes.last()
-                    && let Some(text) = last.get("text").and_then(Json::as_str)
-                {
-                    let version = td.get("version").and_then(Json::as_i64).unwrap_or(0);
-                    analyze_and_publish(opts, &mut docs, uri, version, text, writer)
-                } else {
-                    Ok(())
-                }
-            }
-            "textDocument/didSave" => {
-                if let Some(p) = params
-                    && let Some(uri) = document_uri(params)
-                    && let Some(doc) = docs.get(uri)
-                {
-                    let version = doc.version;
-                    let text = p
-                        .get("text")
-                        .and_then(Json::as_str)
-                        .unwrap_or(&doc.text)
-                        .to_owned();
-                    analyze_and_publish(opts, &mut docs, uri, version, &text, writer)
-                } else {
-                    Ok(())
-                }
-            }
-            "textDocument/didClose" => document_uri(params).map_or(Ok(()), |uri| {
-                docs.remove(uri);
-                publish_diagnostics(writer, uri, Vec::new())
-            }),
-            "textDocument/documentSymbol" => id.map_or(Ok(()), |req_id| {
-                let uri = document_uri(params).unwrap_or("");
-                let result = build_document_symbols(docs.get(uri));
-                send_response(writer, req_id, result)
-            }),
-            "textDocument/hover" => id.map_or(Ok(()), |req_id| {
-                let result = handle_hover(&docs, params);
-                send_response(writer, req_id, result)
-            }),
-            "textDocument/definition" => id.map_or(Ok(()), |req_id| {
-                let result = handle_definition(&docs, params);
-                send_response(writer, req_id, result)
-            }),
-            _ => id.map_or(Ok(()), |req_id| {
-                send_error_response(
-                    writer,
-                    req_id,
-                    JSONRPC_METHOD_NOT_FOUND,
-                    &format!("Method not found: {method}"),
-                )
-            }),
-        };
-
-        if write_res.is_err() {
-            return ExitValue::DafnyError;
+        if events.send(event).is_err() || is_last {
+            return;
         }
     }
 }
@@ -247,106 +182,16 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn analyze_and_publish(
-    opts: &DafnyOptions,
-    docs: &mut HashMap<String, DocumentState>,
-    uri: &str,
-    version: i64,
-    text: &str,
-    writer: &mut impl Write,
-) -> io::Result<()> {
-    let (doc_path, is_stdin) =
-        uri_to_path(uri).map_or_else(|| (PathBuf::from(uri), true), |p| (p, false));
-    let mut sources = SourceMap::new();
-    let file_id = sources.add_file(&doc_path, is_stdin, text.to_owned());
-
-    let (tokens, lex_diags) = lex(file_id, text, opts.unicode_char);
-    let (program, parse_diags) = parse(&tokens, opts);
-
-    let mut lsp_diags = Vec::new();
-    let mut symbols = Vec::new();
-    let mut failed_members = BTreeSet::new();
-
-    if !lex_diags.is_empty() || !parse_diags.is_empty() {
-        lsp_diags.extend(
-            lex_diags
-                .iter()
-                .chain(&parse_diags)
-                .map(|d| diag_to_lsp(d, &sources)),
-        );
-    } else {
-        let base_dir = doc_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let include_paths: Vec<PathBuf> = program
-            .includes
-            .iter()
-            .map(|inc| base_dir.join(&inc.path))
-            .collect();
-        let loaded = load_program_with_includes(&mut sources, &include_paths, None, opts);
-
-        if loaded.diagnostics.is_empty() {
-            let root_norm = fs::canonicalize(&doc_path).unwrap_or_else(|_| doc_path.clone());
-            let mut units = Vec::with_capacity(1 + loaded.units.len());
-            units.push(LoadedUnit {
-                file_id,
-                path: doc_path,
-                is_root: true,
-                is_library: false,
-                program,
-            });
-            for mut unit in loaded.units {
-                let unit_norm = fs::canonicalize(&unit.path).unwrap_or_else(|_| unit.path.clone());
-                if unit_norm == root_norm {
-                    continue;
-                }
-                unit.is_root = false;
-                units.push(unit);
-            }
-
-            match resolve_units(&units, opts) {
-                Err(diags) => {
-                    lsp_diags.extend(diags.iter().map(|d| diag_to_lsp(d, &sources)));
-                }
-                Ok(resolved) => {
-                    collect_symbols(&resolved, file_id, &sources, &mut symbols);
-                    verify_resolved(
-                        &resolved,
-                        opts,
-                        &sources,
-                        &mut lsp_diags,
-                        &mut failed_members,
-                    );
-                }
-            }
-        } else {
-            lsp_diags.extend(loaded.diagnostics.iter().map(|d| diag_to_lsp(d, &sources)));
-        }
-    }
-
-    let published = publish_doc_status(writer, uri, version, lsp_diags, &symbols, &failed_members);
-    docs.insert(
-        uri.to_owned(),
-        DocumentState {
-            text: text.to_owned(),
-            version,
-            symbols,
-        },
-    );
-    published
-}
-
 fn publish_doc_status(
     writer: &mut impl Write,
     uri: &str,
     version: i64,
-    lsp_diags: Vec<LspDiag>,
     symbols: &[SymbolEntry],
-    failed_members: &BTreeSet<String>,
+    findings: &Findings,
 ) -> io::Result<()> {
-    let diag_json: Vec<Json> = lsp_diags
-        .into_iter()
+    let diag_json: Vec<Json> = findings
+        .diags
+        .iter()
         .map(|d| {
             Json::object(vec![
                 (
@@ -355,7 +200,7 @@ fn publish_doc_status(
                 ),
                 ("severity", Json::Int(d.severity)),
                 ("source", Json::Str("bayleaf".to_owned())),
-                ("message", Json::Str(d.message)),
+                ("message", Json::Str(d.message.clone())),
             ])
         })
         .collect();
@@ -365,7 +210,7 @@ fn publish_doc_status(
         .iter()
         .filter(|s| s.verifiable)
         .map(|s| {
-            let status = if failed_members.contains(&s.full_name) {
+            let status = if findings.failed_members.contains(&s.full_name) {
                 5
             } else {
                 4
@@ -414,35 +259,6 @@ fn qualify_symbol(module_path: &[String], name: &str) -> String {
         name.to_owned()
     } else {
         format!("{}.{name}", module_path.join("."))
-    }
-}
-
-fn verify_resolved(
-    resolved: &ResolvedProgram,
-    opts: &DafnyOptions,
-    sources: &SourceMap,
-    lsp_diags: &mut Vec<LspDiag>,
-    failed_members: &mut BTreeSet<String>,
-) {
-    let rewritten = rewrite_program(resolved, opts);
-    let boogie = translate_to_boogie(&rewritten, opts);
-    let vcs = generate_vcs(&boogie, opts, sources);
-    let report = solve_vcs_detailed(&vcs, opts);
-    for (vc, res) in vcs.iter().zip(report.results.iter()) {
-        if res.status != Z3Status::Unsat {
-            failed_members.insert(vc.member_name.clone());
-            if res.failing_assertions.is_empty() {
-                let d = Diagnostic::error(vc.span, "verification failed");
-                lsp_diags.push(diag_to_lsp(&d, sources));
-            } else {
-                for &idx in &res.failing_assertions {
-                    if let Some(meta) = vc.assertions.get(idx) {
-                        let d = Diagnostic::error(meta.span, meta.message.clone());
-                        lsp_diags.push(diag_to_lsp(&d, sources));
-                    }
-                }
-            }
-        }
     }
 }
 
