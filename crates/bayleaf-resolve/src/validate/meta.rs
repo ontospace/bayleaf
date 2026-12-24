@@ -725,7 +725,7 @@ impl ValidationMeta {
             type_param_reqs,
             tp_chars,
             opaque_chars,
-            datatype_rules: DatatypeRules::new(&ctx.program.datatypes, |id| {
+            datatype_rules: DatatypeRules::new(&ctx.program, opts.general_traits, |id| {
                 matches!(
                     subset_witness.get(&id),
                     Some(WitnessKind::Compiled | WitnessKind::Ghost)

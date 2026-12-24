@@ -1264,7 +1264,11 @@ fn check_stmt_sem(
                 sc
             };
             if let Some(c) = cond {
-                check_expr_sem(ctx, meta, eff_sc, ghosts, c, diags);
+                let is_erased = stmts_are_erased(ctx, meta, ghosts, then_branch)
+                    && else_branch.as_deref().is_none_or(|eb| {
+                        stmts_are_erased(ctx, meta, ghosts, std::slice::from_ref(eb))
+                    });
+                check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, c, diags);
             }
             for s in then_branch {
                 check_stmt_sem(ctx, meta, eff_sc, ret_meta, ghosts, s, diags);
@@ -1274,6 +1278,9 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::IfCase { cases } => {
+            let is_erased = cases
+                .iter()
+                .all(|(_, body, _)| stmts_are_erased(ctx, meta, ghosts, body));
             for (g, body, _) in cases {
                 let ghost_body = expr_references_ghost(ctx, meta, ghosts, g)
                     && stmts_are_ghost_only(ctx, meta, ghosts, body);
@@ -1285,7 +1292,7 @@ fn check_stmt_sem(
                 } else {
                     sc
                 };
-                check_expr_sem(ctx, meta, eff_sc, ghosts, g, diags);
+                check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, g, diags);
                 for s in body {
                     check_stmt_sem(ctx, meta, eff_sc, ret_meta, ghosts, s, diags);
                 }
@@ -1314,7 +1321,13 @@ fn check_stmt_sem(
                 sc
             };
             if let Some(c) = cond {
-                check_expr_sem(ctx, meta, eff_sc, ghosts, c, diags);
+                let is_erased = body
+                    .as_ref()
+                    .is_some_and(|b| stmts_are_erased(ctx, meta, ghosts, b))
+                    && !decreases
+                        .iter()
+                        .any(|d| matches!(d, TypedDecreases::Star(_)));
+                check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, c, diags);
             }
             let spec_sc = SemCtx {
                 in_ghost: true,
@@ -1385,7 +1398,17 @@ fn check_stmt_sem(
             } else {
                 sc
             };
-            check_expr_sem(ctx, meta, eff_sc, ghosts, scrutinee, diags);
+            let is_erased = cases
+                .iter()
+                .all(|c| stmts_are_erased(ctx, meta, ghosts, &c.body));
+            check_expr_sem(
+                ctx,
+                meta,
+                guard_sc(eff_sc, is_erased),
+                ghosts,
+                scrutinee,
+                diags,
+            );
             for c in cases {
                 check_pattern_sem(&c.pattern, ghosts);
                 for s in &c.body {
@@ -1671,6 +1694,46 @@ fn check_bind_or_return_ghost(
             span,
             "The IsFailure member may not be ghost in a non-ghost method".to_owned(),
         ));
+    }
+}
+
+/// The context of a guard. If the compiler erases all that the guard controls, it erases the guard.
+const fn guard_sc(sc: SemCtx, is_erased: bool) -> SemCtx {
+    SemCtx {
+        in_ghost: sc.in_ghost || is_erased,
+        ..sc
+    }
+}
+
+/// Whether the compiler erases `stmts`. Unlike [`stmts_are_ghost_only`], this is false for a jump
+/// and for the declaration of a variable that is not ghost.
+fn stmts_are_erased(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    ghosts: &HashSet<LocalId>,
+    stmts: &[TypedStmt],
+) -> bool {
+    stmts_are_ghost_only(ctx, meta, ghosts, stmts) && !stmts.iter().any(has_compiled_part)
+}
+
+fn has_compiled_part(stmt: &TypedStmt) -> bool {
+    let any = |stmts: &[TypedStmt]| stmts.iter().any(has_compiled_part);
+    match &stmt.kind {
+        TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => true,
+        TypedStmtKind::VarDecl { vars, .. } => vars.iter().any(|v| !v.is_ghost),
+        TypedStmtKind::Opaque { body, .. } | TypedStmtKind::Block(body) => any(body),
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => any(then_branch) || else_branch.as_deref().is_some_and(has_compiled_part),
+        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| any(body)),
+        TypedStmtKind::While { body, .. } | TypedStmtKind::For { body, .. } => {
+            body.as_deref().is_some_and(any)
+        }
+        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| any(&c.body)),
+        TypedStmtKind::Label { stmt, .. } => has_compiled_part(stmt),
+        _ => false,
     }
 }
 

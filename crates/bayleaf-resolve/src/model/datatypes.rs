@@ -4,11 +4,13 @@
 //! constructor gives a default value and which type parameters matter for equality, and then looks
 //! only at the type arguments of an instance.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::mem;
 
+use bayleaf_core::GeneralTraits;
 use bayleaf_syntax::ArrowKind;
 
-use super::hir::{DatatypeCtorHir, DatatypeFieldHir, DatatypeHir};
+use super::hir::{DatatypeCtorHir, DatatypeHir, ResolvedProgram, TraitHir};
 use super::types::{DefId, Ty};
 use crate::passes::decl_resolve::tarjan_scc;
 
@@ -34,16 +36,18 @@ struct DatatypeFacts {
 #[derive(Debug, Clone, Default)]
 pub struct DatatypeRules {
     facts: HashMap<DefId, DatatypeFacts>,
+    reference_traits: HashSet<DefId>,
 }
 
 impl DatatypeRules {
     /// `has_witness` tells whether a subset type declares a witness expression.
     #[must_use]
-    pub fn new<'a>(
-        datatypes: impl IntoIterator<Item = &'a DatatypeHir>,
+    pub fn new(
+        program: &ResolvedProgram,
+        general_traits: GeneralTraits,
         has_witness: impl Fn(DefId) -> bool,
     ) -> Self {
-        let datatypes: Vec<&DatatypeHir> = datatypes.into_iter().collect();
+        let datatypes: Vec<&DatatypeHir> = program.datatypes.iter().collect();
         let index: HashMap<DefId, usize> = datatypes
             .iter()
             .enumerate()
@@ -52,13 +56,17 @@ impl DatatypeRules {
         let edges: Vec<Vec<usize>> = datatypes
             .iter()
             .map(|dt| {
-                let mut targets = BTreeSet::new();
+                let mut targets = Vec::new();
                 if !dt.is_codatatype {
+                    // Dafny finishes the imported modules first.
                     for ty in field_types(dt) {
-                        collect_inductive(ty, &datatypes, &index, &mut targets);
+                        add_imported(ty, dt, &datatypes, &index, &mut targets);
+                    }
+                    for ty in field_types(dt) {
+                        add_dependencies(ty, dt, &datatypes, &index, &mut targets);
                     }
                 }
-                targets.into_iter().collect()
+                targets
             })
             .collect();
 
@@ -76,10 +84,11 @@ impl DatatypeRules {
                     (dt.id, facts)
                 })
                 .collect(),
+            reference_traits: reference_traits(&program.traits, general_traits),
         };
-        // Components come with their dependencies first.
-        for mut component in tarjan_scc(datatypes.len(), &edges) {
-            component.sort_unstable();
+        // Components come with their dependencies first. The order in a component is also that of
+        // Dafny; it can decide which constructor is found first.
+        for component in tarjan_scc(datatypes.len(), &edges) {
             let component: Vec<&DatatypeHir> = component
                 .into_iter()
                 .map(|i| datatypes[i])
@@ -91,10 +100,14 @@ impl DatatypeRules {
         rules
     }
 
-    /// The constructor that Dafny uses for a default value.
-    #[must_use]
-    pub fn grounding_ctor<'d>(&self, dt: &'d DatatypeHir) -> Option<&'d DatatypeCtorHir> {
-        dt.ctors.get(self.facts.get(&dt.id)?.grounding_ctor)
+    /// The constructor that Dafny uses for a default value, or `None` if no constructor of an
+    /// inductive datatype can build a value.
+    fn usable_grounding_ctor<'d>(&self, dt: &'d DatatypeHir) -> Option<&'d DatatypeCtorHir> {
+        let facts = self.facts.get(&dt.id)?;
+        if !facts.is_codatatype && facts.grounding_params.is_none() {
+            return None;
+        }
+        dt.ctors.get(facts.grounding_ctor)
     }
 
     #[must_use]
@@ -185,9 +198,12 @@ impl DatatypeRules {
                         .all(|(&needed, a)| !needed || self.can_construct(a, has_witness, used))
                 })
             }
+            // Null is a value only of a reference type.
+            Ty::Trait { id, .. } => self.reference_traits.contains(id),
             _ => true,
         }
     }
+
     fn find_equality_support(&mut self, component: &[&DatatypeHir]) {
         let is_never = component.iter().any(|dt| {
             dt.ctors.iter().any(|c| {
@@ -221,7 +237,10 @@ impl DatatypeRules {
     fn never_supports_equality(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Arrow { .. } | Ty::Ghost(_) => true,
-            Ty::Seq(t) | Ty::Map(_, t) => self.never_supports_equality(t),
+            Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => self.never_supports_equality(t),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                self.never_supports_equality(k) || self.never_supports_equality(v)
+            }
             Ty::Tuple(es) => es.iter().any(|e| self.never_supports_equality(e)),
             Ty::Subset { base, .. } | Ty::Newtype { base, .. } => {
                 self.never_supports_equality(base)
@@ -245,8 +264,12 @@ impl DatatypeRules {
             Ty::TypeParam { id, .. } => {
                 needed.insert(*id);
             }
-            // A map domain supports equality in any case.
-            Ty::Seq(t) | Ty::Map(_, t) => self.add_equality_params(t, needed),
+            // Dafny infers `(==)` for a parameter used as set element or map key.
+            Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => self.add_equality_params(t, needed),
+            Ty::Map(k, v) | Ty::IMap(k, v) => {
+                self.add_equality_params(k, needed);
+                self.add_equality_params(v, needed);
+            }
             Ty::Tuple(es) => es.iter().for_each(|e| self.add_equality_params(e, needed)),
             Ty::Subset { base, .. } | Ty::Newtype { base, .. } => {
                 self.add_equality_params(base, needed);
@@ -288,104 +311,239 @@ impl DatatypeRules {
     }
 }
 
-/// Visits a type through the grounding constructors, each datatype instance once.
-///
-/// A codatatype may contain itself, but not with other type arguments: Dafny gives up in that
-/// case. Because an instance is visited once, a path between two instances of one codatatype can
-/// stay hidden, so [`holds_for_grounding_ctors`] also starts at each of them.
-#[derive(Default)]
-pub struct GroundingWalk {
-    seen: HashMap<DefId, HashSet<Vec<Ty>>>,
-    codatatypes: HashSet<DefId>,
-    on_path: HashSet<DefId>,
+/// How a type can give a value without an initializer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DefaultValue {
+    /// The type may be empty.
+    None,
+    /// The type has a value, but compiled code cannot make it.
+    Ghost,
+    Compiled,
 }
 
-impl GroundingWalk {
-    /// Whether `holds` accepts all fields of the grounding constructor for the instance `args`.
-    pub fn visit(
-        &mut self,
-        rules: &DatatypeRules,
-        dt: &DatatypeHir,
-        args: &[Ty],
-        mut holds: impl FnMut(&DatatypeFieldHir, &Ty, &mut Self) -> bool,
-    ) -> bool {
-        let Some(ctor) = rules.grounding_ctor(dt) else {
+/// What [`has_default`] must know about declarations.
+pub trait DefaultValues {
+    fn rules(&self) -> &DatatypeRules;
+    /// `None` if the current module cannot see the constructors.
+    fn datatype(&self, id: DefId) -> Option<&DatatypeHir>;
+    /// The answer for a type parameter, an opaque type, a subset type or a newtype.
+    fn declared(&self, ty: &Ty) -> DefaultValue;
+}
+
+/// Whether `ty` has a default value that is at least `needed`, by the rule of Dafny.
+///
+/// A datatype has a default if the fields of its grounding constructor have one. A codatatype may
+/// contain itself, but not with other type arguments: Dafny gives up in that case.
+pub fn has_default(decls: &impl DefaultValues, ty: &Ty, needed: DefaultValue) -> bool {
+    let mut walk = DefaultWalk {
+        decls,
+        seen: HashSet::new(),
+        path: Vec::new(),
+        codata_args: HashMap::new(),
+        has_two_instances: false,
+        follows_paths: false,
+        budget: 1 << 20,
+    };
+    if !walk.holds(ty, needed) {
+        return false;
+    }
+    if !walk.has_two_instances {
+        return true;
+    }
+    // A path can connect two instances of one codatatype and be hidden by an earlier visit.
+    walk.follows_paths = true;
+    walk.seen.clear();
+    walk.holds(ty, needed)
+}
+
+struct DefaultWalk<'a, D> {
+    decls: &'a D,
+    /// Instances that need no second visit: ever, or on the current path if `follows_paths`.
+    seen: HashSet<(DefId, Vec<Ty>, DefaultValue)>,
+    /// The codatatypes on the current path, with arguments from [`without_constraints`].
+    path: Vec<(DefId, Vec<Ty>)>,
+    codata_args: HashMap<DefId, Vec<Ty>>,
+    has_two_instances: bool,
+    follows_paths: bool,
+    /// Limit for the total size of the visited instances. Only artificial types reach it.
+    budget: usize,
+}
+
+impl<D: DefaultValues> DefaultWalk<'_, D> {
+    fn holds(&mut self, ty: &Ty, needed: DefaultValue) -> bool {
+        match ty {
+            Ty::Class { nullable, .. } | Ty::Trait { nullable, .. } | Ty::Object { nullable } => {
+                *nullable
+            }
+            Ty::Field => false,
+            Ty::Tuple(es) => es.iter().all(|e| self.holds(e, needed)),
+            Ty::Ghost(t) => self.holds(t, needed.min(DefaultValue::Ghost)),
+            Ty::Arrow {
+                kind: ArrowKind::Pure,
+                ret,
+                ..
+            } => self.holds(ret, needed),
+            Ty::TypeParam { .. } | Ty::Opaque { .. } | Ty::Subset { .. } | Ty::Newtype { .. } => {
+                self.decls.declared(ty) >= needed
+            }
+            Ty::Datatype { id, args, .. } => {
+                let decls = self.decls;
+                decls
+                    .datatype(*id)
+                    .is_some_and(|dt| self.instance_holds(dt, args, needed))
+            }
+            _ => true,
+        }
+    }
+
+    fn instance_holds(&mut self, dt: &DatatypeHir, args: &[Ty], needed: DefaultValue) -> bool {
+        let rules = self.decls.rules();
+        let Some(ctor) = rules.usable_grounding_ctor(dt) else {
             return false;
         };
-        let instances = self.seen.entry(dt.id).or_default();
-        let is_new = instances.insert(args.to_vec());
-        if dt.is_codatatype && self.on_path.contains(&dt.id) {
-            return !is_new;
-        }
-        if !is_new {
-            return true;
-        }
+        let size = 1 + args.iter().map(ty_size).sum::<usize>();
+        let Some(budget) = self.budget.checked_sub(size) else {
+            return false;
+        };
+        self.budget = budget;
         if dt.is_codatatype {
-            self.codatatypes.insert(dt.id);
-            self.on_path.insert(dt.id);
+            let first_args = self
+                .codata_args
+                .entry(dt.id)
+                .or_insert_with(|| args.to_vec());
+            self.has_two_instances |= first_args != args;
+            let args: Vec<Ty> = args.iter().map(without_constraints).collect();
+            if let Some((_, on_path)) = self.path.iter().find(|(id, _)| *id == dt.id) {
+                return *on_path == args;
+            }
+            self.path.push((dt.id, args));
         }
+        let is_new = self.seen.insert((dt.id, args.to_vec(), needed));
+        let ok = !is_new || self.fields_hold(dt, ctor, args, needed);
+        if dt.is_codatatype {
+            self.path.pop();
+        }
+        ok
+    }
+
+    fn fields_hold(
+        &mut self,
+        dt: &DatatypeHir,
+        ctor: &DatatypeCtorHir,
+        args: &[Ty],
+        needed: DefaultValue,
+    ) -> bool {
+        let outer = (self.follows_paths && dt.is_codatatype).then(|| mem::take(&mut self.seen));
         let mapping: Vec<(u32, Ty)> = dt
             .type_params
             .iter()
             .map(|p| p.id)
             .zip(args.iter().cloned())
             .collect();
-        let ok = ctor
-            .params
-            .iter()
-            .all(|p| holds(p, &p.ty.substitute_params(&mapping), self));
-        if dt.is_codatatype {
-            self.on_path.remove(&dt.id);
+        let ok = ctor.params.iter().all(|p| {
+            let needed = if p.is_ghost {
+                needed.min(DefaultValue::Ghost)
+            } else {
+                needed
+            };
+            self.holds(&p.ty.substitute_params(&mapping), needed)
+        });
+        if let Some(outer) = outer {
+            self.seen = outer;
         }
         ok
     }
 }
 
-/// Decide a query that holds for a datatype if it holds for the fields of its grounding
-/// constructor. `holds` must use [`GroundingWalk::visit`] for datatypes.
-pub fn holds_for_grounding_ctors(
-    ty: &Ty,
-    mut holds: impl FnMut(&Ty, &mut GroundingWalk) -> bool,
-) -> bool {
-    let mut walk = GroundingWalk::default();
-    if !holds(ty, &mut walk) {
-        return false;
+/// Dafny ignores constraints when it compares the instances of a codatatype.
+fn without_constraints(ty: &Ty) -> Ty {
+    match ty.unwrap_subset_base() {
+        Ty::Nat => Ty::Int,
+        base => {
+            let mut plain = base.map_children(&mut without_constraints);
+            match &mut plain {
+                Ty::Class { nullable, .. }
+                | Ty::Trait { nullable, .. }
+                | Ty::Array { nullable, .. }
+                | Ty::Object { nullable } => *nullable = true,
+                Ty::Arrow { kind, .. } => *kind = ArrowKind::Pure,
+                _ => {}
+            }
+            plain
+        }
     }
-    let GroundingWalk {
-        mut seen,
-        codatatypes,
-        ..
-    } = walk;
-    codatatypes
-        .into_iter()
-        .filter_map(|id| seen.remove(&id).map(|instances| (id, instances)))
-        .filter(|(_, instances)| instances.len() > 1)
-        .flat_map(|(id, instances)| instances.into_iter().map(move |args| (id, args)))
-        .all(|(id, args)| {
-            let name = String::new();
-            let instance = Ty::Datatype { id, name, args };
-            holds(&instance, &mut GroundingWalk::default())
-        })
+}
+
+fn ty_size(ty: &Ty) -> usize {
+    let mut size = 1;
+    for_each_part(ty, &mut |part| size += ty_size(part));
+    size
+}
+
+/// The traits whose values are references. In legacy mode, these are all traits.
+fn reference_traits(traits: &[TraitHir], general_traits: GeneralTraits) -> HashSet<DefId> {
+    if general_traits == GeneralTraits::Legacy {
+        return traits.iter().map(|t| t.id).collect();
+    }
+    let mut found = HashSet::new();
+    loop {
+        let before = found.len();
+        for t in traits {
+            let is_reference = t.extends.iter().any(|e| match e.unwrap_subset_base() {
+                Ty::Object { .. } => true,
+                Ty::Trait { id, .. } => found.contains(id),
+                _ => false,
+            });
+            if is_reference {
+                found.insert(t.id);
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
 }
 
 fn field_types(dt: &DatatypeHir) -> impl Iterator<Item = &Ty> {
     dt.ctors.iter().flat_map(|c| &c.params).map(|p| &p.ty)
 }
 
-fn collect_inductive(
+/// The dependencies of `dt` in its own module: the type of a field if it is an inductive datatype,
+/// and then its type arguments. Dafny does not look into other types, for example `seq`.
+fn add_dependencies(
     ty: &Ty,
+    dt: &DatatypeHir,
     datatypes: &[&DatatypeHir],
     index: &HashMap<DefId, usize>,
-    out: &mut BTreeSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    if let Ty::Datatype { id, args, .. } = ty.unwrap_subset_base()
+        && let Some(&i) = index.get(id)
+        && !datatypes[i].is_codatatype
+        && datatypes[i].module_path == dt.module_path
+    {
+        out.push(i);
+        for arg in args {
+            add_dependencies(arg, dt, datatypes, index, out);
+        }
+    }
+}
+
+fn add_imported(
+    ty: &Ty,
+    dt: &DatatypeHir,
+    datatypes: &[&DatatypeHir],
+    index: &HashMap<DefId, usize>,
+    out: &mut Vec<usize>,
 ) {
     if let Ty::Datatype { id, .. } = ty
         && let Some(&i) = index.get(id)
-        && !datatypes[i].is_codatatype
+        && datatypes[i].module_path != dt.module_path
     {
-        out.insert(i);
+        out.push(i);
     }
     for_each_part(ty, &mut |part| {
-        collect_inductive(part, datatypes, index, out)
+        add_imported(part, dt, datatypes, index, out)
     });
 }
 

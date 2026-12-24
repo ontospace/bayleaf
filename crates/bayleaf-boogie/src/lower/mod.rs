@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_resolve::datatypes::{DatatypeRules, GroundingWalk, holds_for_grounding_ctors};
+use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::{
     ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
     TraitHir, Ty, TypeParamHir,
@@ -233,13 +233,44 @@ fn collect_type_param_flags(
     (no_ref, auto_init)
 }
 
+impl DefaultValues for LowerCtx<'_> {
+    fn rules(&self) -> &DatatypeRules {
+        &self.datatype_rules
+    }
+
+    fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
+        self.datatypes_by_id.get(&id).copied()
+    }
+
+    fn declared(&self, ty: &Ty) -> DefaultValue {
+        let has_default = match ty {
+            Ty::TypeParam { id, .. } => self.auto_init_type_params.contains(id),
+            Ty::Opaque { id, .. } => self.auto_init_opaques.contains(id),
+            Ty::Newtype { id, .. } => self
+                .newtypes_by_id
+                .get(id)
+                .is_none_or(|nt| !matches!(nt.witness, bayleaf_resolve::TypedWitness::Star)),
+            Ty::Subset { id, .. } => self
+                .subsets_by_id
+                .get(id)
+                .is_none_or(|s| !matches!(s.witness, bayleaf_resolve::TypedWitness::Star)),
+            _ => false,
+        };
+        if has_default {
+            DefaultValue::Compiled
+        } else {
+            DefaultValue::None
+        }
+    }
+}
+
 impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
         let datatypes_by_id = prog.program.datatypes.iter().map(|d| (d.id, d)).collect();
         let subsets_by_id: HashMap<DefId, &SubsetTypeHir> =
             prog.program.subsets.iter().map(|s| (s.id, s)).collect();
-        let datatype_rules = DatatypeRules::new(&prog.program.datatypes, |id| {
+        let datatype_rules = DatatypeRules::new(&prog.program, opts.general_traits, |id| {
             subsets_by_id
                 .get(&id)
                 .is_some_and(|s| matches!(s.witness, bayleaf_resolve::TypedWitness::Expr(_)))
@@ -625,62 +656,7 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn is_auto_init_ty(&self, ty: &Ty) -> bool {
-        holds_for_grounding_ctors(ty, |ty, walk| self.is_auto_init_ty_rec(ty, walk))
-    }
-
-    fn is_auto_init_ty_rec(&self, ty: &Ty, walk: &mut GroundingWalk) -> bool {
-        match ty {
-            Ty::Bool
-            | Ty::Int
-            | Ty::Nat
-            | Ty::Real
-            | Ty::Char
-            | Ty::BitVec(_)
-            | Ty::Ordinal
-            | Ty::Set(_)
-            | Ty::ISet(_)
-            | Ty::MultiSet(_)
-            | Ty::Seq(_)
-            | Ty::Map(_, _)
-            | Ty::IMap(_, _)
-            | Ty::Ghost(_)
-            | Ty::Error => true,
-            Ty::Tuple(es) => es.iter().all(|e| self.is_auto_init_ty_rec(e, walk)),
-            Ty::Arrow { kind, ret, .. } => match kind {
-                bayleaf_syntax::ArrowKind::Pure => self.is_auto_init_ty_rec(ret, walk),
-                bayleaf_syntax::ArrowKind::Partial | bayleaf_syntax::ArrowKind::Total => true,
-            },
-            Ty::Class { nullable, .. }
-            | Ty::Array { nullable, .. }
-            | Ty::Trait { nullable, .. }
-            | Ty::Object { nullable } => *nullable,
-            Ty::TypeParam { id, .. } => self.auto_init_type_params.contains(id),
-            Ty::Opaque { id, .. } => self.auto_init_opaques.contains(id),
-            Ty::Newtype { id, base, .. } => {
-                if let Some(nt) = self.newtypes_by_id.get(id) {
-                    !matches!(nt.witness, bayleaf_resolve::TypedWitness::Star)
-                        && (matches!(nt.witness, bayleaf_resolve::TypedWitness::Expr(_))
-                            || self.is_auto_init_ty_rec(&nt.base, walk))
-                } else {
-                    self.is_auto_init_ty_rec(base, walk)
-                }
-            }
-            Ty::Subset { id, base, .. } => {
-                if let Some(sub) = self.subsets_by_id.get(id) {
-                    !matches!(sub.witness, bayleaf_resolve::TypedWitness::Star)
-                        && (matches!(sub.witness, bayleaf_resolve::TypedWitness::Expr(_))
-                            || self.is_auto_init_ty_rec(&sub.base, walk))
-                } else {
-                    self.is_auto_init_ty_rec(base, walk)
-                }
-            }
-            Ty::Datatype { id, args, .. } => self.datatypes_by_id.get(id).is_some_and(|dt| {
-                walk.visit(&self.datatype_rules, dt, args, |_, ty, walk| {
-                    self.is_auto_init_ty_rec(ty, walk)
-                })
-            }),
-            _ => false,
-        }
+        has_default(self, ty, DefaultValue::Compiled)
     }
 
     #[must_use]

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_syntax::{ArrowKind, BinOp, Expr, UnOp};
+use bayleaf_syntax::{BinOp, Expr, UnOp};
 
-use crate::model::datatypes::{EqualitySupport, GroundingWalk, holds_for_grounding_ctors};
+use crate::model::datatypes::{
+    DatatypeRules, DefaultValue, DefaultValues, EqualitySupport, has_default,
+};
 use crate::model::hir::{
     DatatypeHir, NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
 };
@@ -883,18 +885,18 @@ pub(super) fn supports_equality_operator(
     if supports_equality_tp_arg(ctx, meta, ty) {
         return true;
     }
-    let Ty::Datatype { id, args, .. } = ty.unwrap_subset_base() else {
+    let Ty::Datatype { id, .. } = ty.unwrap_subset_base() else {
         return false;
     };
     let Some(dt) = ctx.datatype(*id).filter(|dt| !dt.is_codatatype) else {
         return false;
     };
-    let mapping = type_param_mapping(dt, args);
+    // As in Dafny, the type arguments do not count: a field of type `T` needs `T(==)`.
     let mut compiled_ctors = dt.ctors.iter().filter(|c| !c.is_ghost).peekable();
     compiled_ctors.peek().is_some()
-        && compiled_ctors.flat_map(|c| &c.params).all(|p| {
-            !p.is_ghost && supports_equality_tp_arg(ctx, meta, &p.ty.substitute_params(&mapping))
-        })
+        && compiled_ctors
+            .flat_map(|c| &c.params)
+            .all(|p| !p.is_ghost && supports_equality_tp_arg(ctx, meta, &p.ty))
 }
 
 pub(super) fn supports_equality(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
@@ -923,122 +925,71 @@ pub(super) fn supports_auto_init_in_mod(
     viewer_mod: Option<usize>,
     ty: &Ty,
 ) -> bool {
-    holds_for_grounding_ctors(ty, |ty, walk| {
-        supports_auto_init_rec(ctx, meta, viewer_mod, ty, walk)
-    })
-}
-
-fn supports_auto_init_rec(
-    ctx: &ResolverCtx,
-    meta: &ValidationMeta,
-    viewer_mod: Option<usize>,
-    ty: &Ty,
-    walk: &mut GroundingWalk,
-) -> bool {
-    match ty {
-        Ty::Bool
-        | Ty::Int
-        | Ty::Nat
-        | Ty::Real
-        | Ty::Char
-        | Ty::BitVec(_)
-        | Ty::Ordinal
-        | Ty::Field
-        | Ty::Seq(_)
-        | Ty::Set(_)
-        | Ty::ISet(_)
-        | Ty::MultiSet(_)
-        | Ty::Map(_, _)
-        | Ty::IMap(_, _)
-        | Ty::Proxy(_)
-        | Ty::Error => true,
-        Ty::Class { nullable, .. }
-        | Ty::Trait { nullable, .. }
-        | Ty::Array { nullable, .. }
-        | Ty::Object { nullable } => *nullable,
-        Ty::Tuple(es) => es
-            .iter()
-            .all(|e| supports_auto_init_rec(ctx, meta, viewer_mod, e, walk)),
-        Ty::Subset { id, base, .. } => {
-            match meta.subset_witness.get(id).copied().unwrap_or_default() {
-                WitnessKind::Star | WitnessKind::Ghost => false,
-                WitnessKind::Compiled => true,
-                WitnessKind::Default => supports_auto_init_rec(ctx, meta, viewer_mod, base, walk),
-            }
-        }
-        Ty::Newtype { id, base, .. } => {
-            match meta.newtype_witness.get(id).copied().unwrap_or_default() {
-                WitnessKind::Star | WitnessKind::Ghost => false,
-                WitnessKind::Compiled => true,
-                WitnessKind::Default => supports_auto_init_rec(ctx, meta, viewer_mod, base, walk),
-            }
-        }
-        Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.auto_init),
-        Ty::TypeParam { id, .. } => meta.has_tp_char(*id, |c| c.auto_init),
-        Ty::Datatype { id, args, .. } => {
-            if let Some(vm) = viewer_mod
-                && !ctx.module_reveals_datatype(vm, *id)
-            {
-                return false;
-            }
-            let Some(dt) = ctx.datatype(*id) else {
-                return true;
-            };
-            walk.visit(&meta.datatype_rules, dt, args, |field, ty, walk| {
-                if field.is_ghost {
-                    supports_nonempty(ctx, meta, ty)
-                } else {
-                    supports_auto_init_rec(ctx, meta, viewer_mod, ty, walk)
-                }
-            })
-        }
-        Ty::Arrow { kind, ret, .. } => {
-            *kind != ArrowKind::Pure || supports_auto_init_rec(ctx, meta, viewer_mod, ret, walk)
-        }
-        Ty::Ghost(t) => supports_auto_init_rec(ctx, meta, viewer_mod, t, walk),
-    }
+    let decls = Declarations {
+        ctx,
+        meta,
+        viewer_mod,
+    };
+    has_default(&decls, ty, DefaultValue::Compiled)
 }
 
 pub(super) fn supports_nonempty(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    holds_for_grounding_ctors(ty, |ty, walk| supports_nonempty_rec(ctx, meta, ty, walk))
+    let decls = Declarations {
+        ctx,
+        meta,
+        viewer_mod: None,
+    };
+    has_default(&decls, ty, DefaultValue::Ghost)
 }
 
-fn supports_nonempty_rec(
-    ctx: &ResolverCtx,
-    meta: &ValidationMeta,
-    ty: &Ty,
-    walk: &mut GroundingWalk,
-) -> bool {
-    match ty {
-        Ty::Opaque { id, .. } => meta
-            .opaque_chars
-            .get(id)
-            .is_some_and(|c| c.nonempty || c.auto_init),
-        Ty::TypeParam { id, .. } => meta.has_tp_char(*id, |c| c.nonempty || c.auto_init),
-        Ty::Subset { id, base, .. } => {
-            match meta.subset_witness.get(id).copied().unwrap_or_default() {
-                WitnessKind::Star => false,
-                WitnessKind::Compiled | WitnessKind::Ghost => true,
-                WitnessKind::Default => supports_nonempty_rec(ctx, meta, base, walk),
+struct Declarations<'a> {
+    ctx: &'a ResolverCtx,
+    meta: &'a ValidationMeta,
+    viewer_mod: Option<usize>,
+}
+
+impl DefaultValues for Declarations<'_> {
+    fn rules(&self) -> &DatatypeRules {
+        &self.meta.datatype_rules
+    }
+
+    fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
+        let is_visible = self
+            .viewer_mod
+            .is_none_or(|m| self.ctx.module_reveals_datatype(m, id));
+        self.ctx.datatype(id).filter(|_| is_visible)
+    }
+
+    fn declared(&self, ty: &Ty) -> DefaultValue {
+        let from_flags = |auto_init: bool, nonempty: bool| match (auto_init, nonempty) {
+            (true, _) => DefaultValue::Compiled,
+            (_, true) => DefaultValue::Ghost,
+            _ => DefaultValue::None,
+        };
+        let witness = match ty {
+            Ty::Opaque { id, .. } => {
+                let chars = self.meta.opaque_chars.get(id);
+                return from_flags(
+                    chars.is_some_and(|c| c.auto_init),
+                    chars.is_some_and(|c| c.nonempty),
+                );
             }
-        }
-        Ty::Newtype { id, base, .. } => {
-            match meta.newtype_witness.get(id).copied().unwrap_or_default() {
-                WitnessKind::Star => false,
-                WitnessKind::Compiled | WitnessKind::Ghost => true,
-                WitnessKind::Default => supports_nonempty_rec(ctx, meta, base, walk),
+            Ty::TypeParam { id, .. } => {
+                return from_flags(
+                    self.meta.has_tp_char(*id, |c| c.auto_init),
+                    self.meta.has_tp_char(*id, |c| c.nonempty),
+                );
             }
+            Ty::Subset { id, .. } => self.meta.subset_witness.get(id),
+            Ty::Newtype { id, .. } => self.meta.newtype_witness.get(id),
+            _ => None,
+        };
+        match witness.copied().unwrap_or_default() {
+            WitnessKind::Star => DefaultValue::None,
+            WitnessKind::Ghost => DefaultValue::Ghost,
+            // Without a clause, the verifier checks that the default of the base type fits.
+            WitnessKind::Compiled | WitnessKind::Default => DefaultValue::Compiled,
         }
-        Ty::Tuple(es) => es.iter().all(|e| supports_nonempty_rec(ctx, meta, e, walk)),
-        Ty::Datatype { id, args, .. } => {
-            let Some(dt) = ctx.datatype(*id) else {
-                return true;
-            };
-            walk.visit(&meta.datatype_rules, dt, args, |_, ty, walk| {
-                supports_nonempty_rec(ctx, meta, ty, walk)
-            })
-        }
-        _ => true,
     }
 }
 
@@ -1080,11 +1031,10 @@ fn contains_no_refs_rec(
         Ty::Tuple(es) => es
             .iter()
             .all(|e| contains_no_refs_rec(ctx, meta, e, in_field, visited)),
-        Ty::Arrow { kind, params, ret } => {
-            *kind == ArrowKind::Pure
-                && params
-                    .iter()
-                    .all(|p| contains_no_refs_rec(ctx, meta, p, in_field, visited))
+        Ty::Arrow { params, ret, .. } => {
+            params
+                .iter()
+                .all(|p| contains_no_refs_rec(ctx, meta, p, in_field, visited))
                 && contains_no_refs_rec(ctx, meta, ret, in_field, visited)
         }
         Ty::Datatype { id, args, .. } => {
@@ -1289,10 +1239,7 @@ pub(super) fn check_def_type_args(
         if matches!(arg, Ty::Proxy(_) | Ty::Error) {
             continue;
         }
-        if req.eq
-            && !(in_ghost && matches!(arg, Ty::TypeParam { .. }))
-            && !supports_equality_tp_arg(ctx, meta, arg)
-        {
+        if req.eq && !in_ghost && !supports_equality_tp_arg(ctx, meta, arg) {
             diags.push((
                 span,
                 format!(
@@ -1306,7 +1253,12 @@ pub(super) fn check_def_type_args(
                 format!("type parameter passed to '{def_name}' must be nonempty (got '{arg}')"),
             ));
         }
-        if req.auto_init && !supports_auto_init(ctx, meta, arg) {
+        let has_default = if in_ghost {
+            supports_nonempty
+        } else {
+            supports_auto_init
+        };
+        if req.auto_init && !has_default(ctx, meta, arg) {
             diags.push((
                 span,
                 format!("type parameter passed to '{def_name}' must be auto-init (got '{arg}')"),
@@ -1437,7 +1389,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use bayleaf_core::SourceMap;
-    use bayleaf_syntax::load_program_with_includes;
+    use bayleaf_syntax::{ArrowKind, load_program_with_includes};
 
     use super::*;
     use crate::passes::decl_resolve::{
@@ -1549,7 +1501,7 @@ mod tests {
                     let has_default = default || !wrap.is_empty();
                     assert_eq!(supports_auto_init(ctx, meta, &ty), has_default);
                     assert_eq!(contains_no_references(ctx, meta, &ty), no_refs);
-                    assert!(supports_nonempty(ctx, meta, &ty));
+                    assert_eq!(supports_nonempty(ctx, meta, &ty), has_default);
                     if wrap.is_empty() {
                         assert_eq!(is_finite_ty(ctx, &ty), finite);
                     }
@@ -1690,6 +1642,71 @@ datatype HasEmpty = HasEmpty(e: Empty)
             ("HasEmpty", &[], false),
         ];
         assert_verdicts(src, supports_nonempty, nonempty);
+    }
+
+    #[test]
+    fn default_values_agree_with_dafny_on_special_types() {
+        let src = "
+class C {}
+type NoClause = c: C | true
+datatype FromArray = A1(a: array<int>) | A2(n: int)
+datatype FromNoClause = N1(s: NoClause) | N2(n: int)
+datatype GhostClass = GhostClass(ghost c: C, n: int)
+datatype Endless = Endless(d: Endless)
+datatype EndlessGrow<T> = EndlessGrow(g: EndlessGrow<(T, T)>)
+codatatype V = V(a: S<int>, b: S<bool>)
+codatatype S<T> = S(t: T, v: V)
+codatatype Nats<T> = Nats(t: T, s: Nats<nat>)
+";
+        let auto_init: &[(&str, &[&str], bool)] = &[
+            ("FromArray", &[], true),
+            ("FromNoClause", &[], true),
+            ("GhostClass", &[], false),
+            ("Endless", &[], false),
+            ("EndlessGrow", &["int"], false),
+            ("V", &[], true),
+            ("S", &["int"], false),
+            ("Nats", &["int"], true),
+        ];
+        assert_verdicts(src, supports_auto_init, auto_init);
+    }
+
+    #[test]
+    fn declaration_order_decides_as_in_dafny() {
+        let first = "datatype A = A1(b: B) | A2(c: C)\n";
+        let second = "datatype B = B1(a: A) | B2\n";
+        for (src, expected) in [
+            (format!("class C {{}}\n{first}{second}"), true),
+            (format!("class C {{}}\n{second}{first}"), false),
+        ] {
+            assert_verdicts(&src, supports_auto_init, &[("A", &[], expected)]);
+        }
+
+        // A sequence is no dependency, so its elements count only if they are declared before.
+        let user = "datatype A = A(s: seq<B>, n: int)\n";
+        let element = "datatype B = B(ghost g: int)\n";
+        for (src, expected) in [
+            (format!("{user}{element}"), true),
+            (format!("{element}{user}"), false),
+        ] {
+            assert_verdicts(&src, supports_equality, &[("A", &[], expected)]);
+        }
+        let src = "
+datatype Expr = Call(f: int, args: seq<Arg>) | Lit(n: int)
+datatype Arg = Arg(e: Expr, ghost ty: int)
+";
+        let cases: &[(&str, &[&str], bool)] = &[("Expr", &[], true), ("Arg", &[], false)];
+        assert_verdicts(src, supports_equality, cases);
+    }
+
+    #[test]
+    fn default_value_of_a_type_that_doubles_ends() {
+        let mut src = String::new();
+        for i in 0..40 {
+            let _ = writeln!(src, "datatype D{i}<T> = D{i}(d: D{}<(T, T)>)", i + 1);
+        }
+        src.push_str("datatype D40<T> = D40(t: T)\n");
+        assert_verdicts(&src, supports_auto_init, &[("D0", &["int"], false)]);
     }
 
     #[test]
