@@ -2775,7 +2775,7 @@ fn resolve_var_decl_stmt(
     resolve_var_decl_exprs(ctx, scope, attrs, is_ghost, vars, init, span)
 }
 
-fn ty_has_proxy(ty: &Ty) -> bool {
+pub(crate) fn ty_has_proxy(ty: &Ty) -> bool {
     if matches!(ty, Ty::Proxy(_)) {
         return true;
     }
@@ -5152,17 +5152,22 @@ fn resolve_method_callee(
         Expr::Member {
             receiver, member, ..
         } => {
-            let type_path_opt: Option<Vec<String>> = match receiver.as_ref() {
-                Expr::TypeAppliedIdent { ident, .. } => Some(vec![ident.name.clone()]),
-                _ => try_extract_module_path(receiver),
-            };
+            let (type_path_opt, receiver_ta) =
+                crate::passes::expr_resolve::extract_receiver_type_path(ctx, scope, receiver, true);
             if let Some(mod_path) = type_path_opt {
                 let shadowed_by_local = mod_path.len() == 1 && scope.lookup(&mod_path[0]).is_some();
                 if !shadowed_by_local
                     && let Some(tdef) = ctx.lookup_type_def(scope.mod_idx, &mod_path)
                 {
                     let mid = lookup_method_in_typedef(ctx, &tdef, &member.name)?;
-                    return Some((mid, None, None, Vec::new()));
+                    let decl = ctx.method(mid).and_then(|m| m.enclosing_datatype);
+                    let owner_args = crate::passes::expr_resolve::typedef_owner_args(
+                        ctx,
+                        &tdef,
+                        decl,
+                        &receiver_ta,
+                    );
+                    return Some((mid, None, None, owner_args));
                 }
                 if !shadowed_by_local
                     && let Some(raw_t_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
@@ -5401,7 +5406,7 @@ fn try_resolve_method_call(
     let (m_id, receiver, target_mod, extra_type_args) = resolve_method_callee(ctx, scope, callee)?;
     let m = MethodSig::new(ctx.method(m_id)?);
     let rk = prefix_k.map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
-    let targs: Vec<Ty> = if type_args.is_empty() {
+    let mut targs: Vec<Ty> = if type_args.is_empty() {
         m.type_params
             .iter()
             .map(|_| ctx.unifier.fresh_proxy())
@@ -5450,6 +5455,17 @@ fn try_resolve_method_call(
         .export_sig
         .as_ref()
         .map_or_else(|| m.returns.clone(), |(_, er)| er.clone());
+    if type_args.is_empty() {
+        let tp_ids: Vec<u32> = m.type_params.iter().map(|tp| tp.id).collect();
+        let param_tys: Vec<Ty> = m.params.iter().map(|p| p.ty.clone()).collect();
+        targs =
+            crate::passes::expr_resolve::widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs);
+        for (id, ty) in &mut substs.mapping {
+            if let Some(i) = tp_ids.iter().position(|tp| tp == id) {
+                *ty = targs[i].clone();
+            }
+        }
+    }
     let sub_returns: Vec<Ty> = raw_rets
         .iter()
         .map(|r| {

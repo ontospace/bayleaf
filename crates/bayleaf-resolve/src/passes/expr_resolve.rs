@@ -12,6 +12,7 @@ use crate::model::scope::{
 };
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::resolve_type_expr;
+use crate::passes::stmt_resolve::ty_has_proxy;
 
 fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     let m = &ctx.modules[mod_idx];
@@ -476,6 +477,10 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
         (Ty::MultiSet(x), Ty::MultiSet(y)) => {
             common_supertype(program, x, y).map(|t| Ty::MultiSet(Box::new(t)))
         }
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => Some(Ty::Map(
+            Box::new(common_supertype(program, k1, k2)?),
+            Box::new(common_supertype(program, v1, v2)?),
+        )),
         _ => None,
     }
 }
@@ -3237,7 +3242,18 @@ fn typedef_fn_owner_args(
     fid: DefId,
     receiver_ta: &[Ty],
 ) -> Vec<Ty> {
-    let Some(decl) = ctx.function(fid).and_then(|f| f.enclosing_datatype) else {
+    let decl = ctx.function(fid).and_then(|f| f.enclosing_datatype);
+    typedef_owner_args(ctx, tdef, decl, receiver_ta)
+}
+
+/// The type arguments of `decl`, the type that declares a member, in `T<receiver_ta>.member`.
+pub(crate) fn typedef_owner_args(
+    ctx: &mut ResolverCtx,
+    tdef: &TypeDef,
+    decl: Option<DefId>,
+    receiver_ta: &[Ty],
+) -> Vec<Ty> {
+    let Some(decl) = decl else {
         return Vec::new();
     };
     typedef_instance_ty(ctx, tdef, receiver_ta)
@@ -3598,7 +3614,7 @@ fn lookup_fn_on_ty(
     None
 }
 
-fn extract_receiver_type_path(
+pub(crate) fn extract_receiver_type_path(
     ctx: &mut ResolverCtx,
     scope: &LocalScope,
     receiver: &Expr,
@@ -5156,6 +5172,93 @@ fn build_fn_call_type_mapping(
     mapping
 }
 
+/// The type arguments that Dafny infers for a call. Unification gives each type parameter the type
+/// of the first argument; here it gets a common supertype of all of them. For example, `T` is `C?`
+/// in `Same(c, null)` with `predicate Same<T>(a: T, b: T)`.
+///
+/// A `nat` stays a `nat`, as in Dafny: an argument that can be negative is an error.
+pub(crate) fn widen_type_args(
+    ctx: &mut ResolverCtx,
+    tp_ids: &[u32],
+    params: &[Ty],
+    args: &[TypedExpr],
+    targs: &[Ty],
+) -> Vec<Ty> {
+    let null_ty = Ty::Object { nullable: true };
+    let arg_tys: Vec<Ty> = args.iter().map(|a| ctx.unifier.resolve(&a.ty)).collect();
+    let mut out = Vec::with_capacity(targs.len());
+    for (tp, targ) in tp_ids.iter().zip(targs) {
+        let mut cur = ctx.unifier.resolve(targ);
+        if !matches!(targ, Ty::Proxy(_)) {
+            // The context gives the type, so each argument must have it.
+            out.push(cur);
+            continue;
+        }
+        let direct = |p: &Ty| matches!(p, Ty::TypeParam { id, .. } if id == tp);
+        for ((p, a), a_ty) in params.iter().zip(args).zip(&arg_tys) {
+            if !direct(p) {
+                // `Cons(n, tail)` with a `nat` and a `Stream<int>` is a `Stream<int>`.
+                if matches!(cur, Ty::Nat)
+                    && ty_mentions_tp(p, *tp)
+                    && p.substitute_params(&[(*tp, Ty::Int)]) == *a_ty
+                {
+                    cur = Ty::Int;
+                }
+                continue;
+            }
+            if matches!(a.kind, TypedExprKind::Null) {
+                if matches!(cur, Ty::Proxy(_)) {
+                    let _ = ctx.unifier.unify(&cur, &null_ty);
+                    cur = null_ty.clone();
+                } else {
+                    cur = into_nullable(cur);
+                }
+            } else if cur.unwrap_subset_base() != a_ty.unwrap_subset_base()
+                && !is_int_or_nat(&cur)
+                && !ty_has_proxy(&cur)
+                && !ty_has_proxy(a_ty)
+            {
+                let is_nullable = is_nullable_ref(&cur) || is_nullable_ref(a_ty);
+                cur = common_supertype(&ctx.program, &cur, a_ty).unwrap_or(cur);
+                if is_nullable {
+                    cur = into_nullable(cur);
+                }
+            }
+        }
+        out.push(cur);
+    }
+    out
+}
+
+fn is_int_or_nat(ty: &Ty) -> bool {
+    matches!(ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
+}
+
+/// `C?` for `C`. Each other type stays the same.
+fn into_nullable(ty: Ty) -> Ty {
+    match ty {
+        Ty::Class { id, name, args, .. } => Ty::Class {
+            id,
+            name,
+            args,
+            nullable: true,
+        },
+        Ty::Trait { id, name, args, .. } => Ty::Trait {
+            id,
+            name,
+            args,
+            nullable: true,
+        },
+        Ty::Array { dims, elem, .. } => Ty::Array {
+            dims,
+            elem,
+            nullable: true,
+        },
+        Ty::Object { .. } => Ty::Object { nullable: true },
+        other => other,
+    }
+}
+
 fn resolve_fn_call_target_in_mod(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -5206,13 +5309,18 @@ fn resolve_fn_call_target_in_mod(
         })
         .collect();
     let raw_ret = export_sig.map_or(return_ty, |(_, er)| er);
-    let mut ret_ty = ctx.unifier.resolve(&raw_ret).substitute_params(&mapping);
-    if !osubst.is_empty() {
-        ret_ty = ret_ty.substitute_opaques(&osubst);
-    }
-    if !p_osubst.is_empty() {
-        ret_ty = ret_ty.substitute_param_opaques(&p_osubst);
-    }
+    let raw_ret = ctx.unifier.resolve(&raw_ret);
+    let instantiate_ret = |mapping: &[(u32, Ty)]| {
+        let mut ret_ty = raw_ret.substitute_params(mapping);
+        if !osubst.is_empty() {
+            ret_ty = ret_ty.substitute_opaques(&osubst);
+        }
+        if !p_osubst.is_empty() {
+            ret_ty = ret_ty.substitute_param_opaques(&p_osubst);
+        }
+        ret_ty
+    };
+    let ret_ty = instantiate_ret(&mapping);
     if let Some(exp) = spec.expected {
         let _ = ctx.unifier.unify(&ret_ty, exp);
     }
@@ -5225,12 +5333,26 @@ fn resolve_fn_call_target_in_mod(
         &mapping,
         spec.args,
     );
-    let owner_args: Vec<Ty> = mapping[..mapping.len() - tp_ids.len().min(targs.len())]
+    let own_start = mapping.len() - tp_ids.len().min(targs.len());
+    let owner_args: Vec<Ty> = mapping[..own_start]
         .iter()
         .map(|(_, t)| ctx.unifier.resolve(t))
         .collect();
-    let final_targs: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
-    let final_ret = ctx.unifier.resolve(&ret_ty);
+    let inferred: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
+    let (final_targs, final_ret) = if spec.type_args.is_empty() {
+        let param_tys: Vec<Ty> = subst_params.iter().map(|p| p.ty.clone()).collect();
+        let widened = widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs);
+        let ret_ty = if widened == inferred {
+            ret_ty
+        } else {
+            let mut wide_mapping = mapping[..own_start].to_vec();
+            wide_mapping.extend(tp_ids.iter().copied().zip(widened.iter().cloned()));
+            instantiate_ret(&wide_mapping)
+        };
+        (widened, ctx.unifier.resolve(&ret_ty))
+    } else {
+        (inferred, ctx.unifier.resolve(&ret_ty))
+    };
     TypedExpr {
         kind: TypedExprKind::FunctionCall {
             func: fid,
@@ -5312,7 +5434,13 @@ fn resolve_ctor_call_target(
         &mapping,
         spec.args,
     );
-    let final_targs: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
+    let final_targs: Vec<Ty> = if spec.type_args.is_empty() {
+        let tp_ids: Vec<u32> = type_params.iter().map(|tp| tp.id).collect();
+        let param_tys: Vec<Ty> = ctor_params.iter().map(|p| p.ty.clone()).collect();
+        widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs)
+    } else {
+        targs.iter().map(|t| ctx.unifier.resolve(t)).collect()
+    };
     instantiate_ctor(ctx, datatype, ctor_idx, &final_targs, r_args, spec.span)
 }
 

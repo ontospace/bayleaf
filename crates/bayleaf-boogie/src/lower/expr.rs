@@ -9,8 +9,8 @@ use bayleaf_resolve::{
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
 use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
-use crate::lower::LowerCtx;
 use crate::lower::loop_measure::{MeasureStep, measure_at_most, measure_decreases};
+use crate::lower::{LowerCtx, type_param_mapping};
 
 pub(crate) fn array_index_field(indices: &[BoogieExpr]) -> BoogieExpr {
     let mut iter = indices.iter();
@@ -2769,6 +2769,14 @@ fn ensure_requires_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
         arity,
         BoogieSort::Bool,
     )
+}
+
+/// Declares `Requires` for the arities that [`LowerCtx::type_constraint`] used.
+pub(super) fn ensure_partial_arrow_decls(ctx: &mut LowerCtx<'_>) {
+    let used = ctx.partial_arrow_arities.get();
+    for arity in (0..u32::BITS).filter(|a| used & (1 << a) != 0) {
+        ensure_requires_decl(ctx, arity as usize);
+    }
 }
 
 fn ensure_reads_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
@@ -6378,8 +6386,15 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     {
         c_env.insert(tp.id, t_e);
     }
+    let mapping = ctx.call_type_args(
+        callee.enclosing_datatype,
+        owner_args,
+        &callee.type_params,
+        type_args,
+    );
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
+        wf_argument_type(ctx, a, &la, &p.ty, &mapping, out);
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
     }
     let owner_tags = ctx.owner_tag_args(callee.enclosing_datatype, callee.is_static, owner_args);
@@ -7897,12 +7912,31 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
     call_args.push(coerced);
 }
 
+/// Checks that argument `a`, with the value `value`, has the type of its parameter in this call.
+fn wf_argument_type(
+    ctx: &LowerCtx<'_>,
+    a: &TypedExpr,
+    value: &BoogieExpr,
+    param_ty: &Ty,
+    type_args: &[(u32, Ty)],
+    out: &mut Vec<WfItem>,
+) {
+    if let Some((ty, constraint)) = ctx.argument_constraint(value, a, param_ty, type_args) {
+        out.push(WfItem::Assert(
+            a.span,
+            format!("argument might not satisfy parameter type '{ty}'"),
+            constraint,
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wf_function_call_args<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     callee: &bayleaf_resolve::FunctionHir,
     uses_heap: bool,
     args: &[TypedExpr],
+    type_args: &[(u32, Ty)],
     env: &HashMap<LocalId, BoogieExpr, S>,
     call_args: &mut Vec<BoogieExpr>,
     out: &mut Vec<WfItem>,
@@ -7939,19 +7973,11 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
             ));
         }
         let coerced = if let Some(p) = callee.params.get(i) {
+            wf_argument_type(ctx, a, &la, &p.ty, type_args, out);
             ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
         } else {
             la
         };
-        if let Some(p) = callee.params.get(i)
-            && let Some(tc) = ctx.assert_type_constraint(&coerced, &a.ty, &p.ty)
-        {
-            out.push(WfItem::Assert(
-                a.span,
-                format!("argument might not satisfy parameter type '{}'", p.ty),
-                tc,
-            ));
-        }
         call_args.push(coerced);
     }
 }
@@ -8025,7 +8051,22 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
     {
         wf_function_call_receiver(ctx, callee, uses_heap, r, env, &mut call_args, out);
     }
-    wf_function_call_args(ctx, callee, uses_heap, args, env, &mut call_args, out);
+    let mapping = ctx.call_type_args(
+        callee.enclosing_datatype,
+        owner_args,
+        &callee.type_params,
+        type_args,
+    );
+    wf_function_call_args(
+        ctx,
+        callee,
+        uses_heap,
+        args,
+        &mapping,
+        env,
+        &mut call_args,
+        out,
+    );
     if !callee.requires.is_empty() {
         let req = BoogieExpr::app(
             format!("{}#requires", callee.boogie_name),
@@ -8038,7 +8079,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         ));
     }
     wf_check_callee_decreases(ctx, expr, callee, was_co, current_fn, env, out);
-    if !callee.type_params.is_empty() && ty_contains_type_param(&callee.return_ty) {
+    if !mapping.is_empty() && ty_contains_type_param(&callee.return_ty) {
         let call_expr = lower_expr(ctx, expr, env, fuel.cloned());
         if let Some(tc) = ctx.type_constraint(&call_expr, &expr.ty) {
             let can_call = BoogieExpr::app(format!("{}#canCall", callee.boogie_name), call_args);
@@ -8118,6 +8159,35 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     }
 }
 
+/// Checks that each new value in a datatype update has the type of its field.
+fn wf_datatype_update_values<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    datatype: DefId,
+    result_ty: &Ty,
+    updates: &[(String, TypedExpr)],
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    out: &mut Vec<WfItem>,
+) {
+    let Some(&dt) = ctx.datatypes_by_id.get(&datatype) else {
+        return;
+    };
+    let mapping = match result_ty.unwrap_subset_base() {
+        Ty::Datatype { args, .. } => type_param_mapping(&dt.type_params, args),
+        _ => Vec::new(),
+    };
+    for (name, value) in updates {
+        let field = dt
+            .ctors
+            .iter()
+            .flat_map(|c| &c.params)
+            .find(|p| p.name == *name);
+        if let Some(field) = field {
+            let lv = lower_expr(ctx, value, env, None);
+            wf_argument_type(ctx, value, &lv, &field.ty, &mapping, out);
+        }
+    }
+}
+
 fn wf_apply_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -8133,6 +8203,12 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
     for a in args {
         wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+    }
+    if let Ty::Arrow { params, .. } = callee.ty.unwrap_subset_base() {
+        for (param_ty, a) in params.iter().zip(args) {
+            let la = lower_expr(ctx, a, env, None);
+            wf_argument_type(ctx, a, &la, param_ty, &[], out);
+        }
     }
     if let Ty::Arrow { kind, params, .. } = callee.ty.unwrap_subset_base()
         && !matches!(kind, ArrowKind::Pure)
@@ -8533,7 +8609,10 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
 ) {
     match &expr.kind {
         TypedExprKind::DatatypeCtor {
-            datatype, args: xs, ..
+            datatype,
+            ctor_idx,
+            type_args,
+            args: xs,
         } => {
             let is_co_ctor = ctx
                 .datatypes_by_id
@@ -8545,6 +8624,15 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                 wf_expr_inner(ctx, x, env, current_fn, fuel, out);
             }
             ctx.in_codatatype_ctor = prev;
+            if let Some(&dt) = ctx.datatypes_by_id.get(datatype)
+                && let Some(ctor) = dt.ctors.get(*ctor_idx)
+            {
+                let mapping = type_param_mapping(&dt.type_params, type_args);
+                for (field, x) in ctor.params.iter().zip(xs) {
+                    let lx = lower_expr(ctx, x, env, None);
+                    wf_argument_type(ctx, x, &lx, &field.ty, &mapping, out);
+                }
+            }
         }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
@@ -8615,6 +8703,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
             for (_, v) in updates {
                 wf_expr_inner(ctx, v, env, current_fn, fuel, out);
             }
+            wf_datatype_update_values(ctx, *datatype, &expr.ty, updates, env, out);
             if let Some(&dt) = ctx.datatypes_by_id.get(datatype)
                 && dt.ctors.len() > 1
             {

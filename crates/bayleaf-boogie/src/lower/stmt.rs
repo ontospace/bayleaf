@@ -4115,8 +4115,8 @@ fn lower_rhs_with_alloc(
         TypedExprKind::NewObject {
             class_id,
             ctor_id,
+            type_args,
             args,
-            ..
         } => {
             let nw_e = fresh_unallocated_ref(pb, "nw", out);
             if let Some(cid) = class_id {
@@ -4136,13 +4136,16 @@ fn lower_rhs_with_alloc(
                 if let Some(tp) = &callee.this_param {
                     c_env.insert(tp.id, nw_e.clone());
                 }
+                let mapping = pb
+                    .ctx
+                    .call_type_args(callee.enclosing_datatype, type_args, &[], &[]);
                 for (p, a) in callee.params.iter().zip(args.iter()) {
                     let la = lower_expr(pb.ctx, a, &pb.env, fuel.clone());
-                    if let Some(tc) = pb.ctx.assert_type_constraint(&la, &a.ty, &p.ty) {
+                    if let Some((ty, tc)) = pb.ctx.argument_constraint(&la, a, &p.ty, &mapping) {
                         let meta = pb.ctx.alloc_assert(
                             a.span,
                             Some(p.span),
-                            format!("argument might not satisfy parameter type '{}'", p.ty),
+                            format!("argument might not satisfy parameter type '{ty}'"),
                             "well-formedness",
                         );
                         out.push(BoogieCmd::Assert(meta, tc));
@@ -6634,12 +6637,19 @@ fn bind_method_call_this_and_args(
         next_this_sort = Some(pb.ctx.sort_of_ty(&tp.ty));
     }
     let caller_uses_heap = method_uses_heap(pb.ctx, pb.method.id);
+    let mapping = pb.ctx.call_type_args(
+        callee.enclosing_datatype,
+        site.owner_args,
+        &callee.type_params,
+        site.type_args,
+    );
     for (idx, p) in callee.params.iter().enumerate() {
         bind_method_call_arg(
             pb,
             callee.kind,
             p,
             site.args.get(idx),
+            &mapping,
             caller_uses_heap,
             fuel.as_ref(),
             &mut arg_binds,
@@ -6663,6 +6673,7 @@ fn bind_method_call_arg(
     callee_kind: bayleaf_syntax::MethodKind,
     p: &VarDeclHir,
     arg: Option<&TypedExpr>,
+    type_args: &[(u32, Ty)],
     caller_uses_heap: bool,
     fuel: Option<&BoogieExpr>,
     arg_binds: &mut Vec<(String, BoogieExpr)>,
@@ -6691,16 +6702,16 @@ fn bind_method_call_arg(
             );
             out.push(BoogieCmd::Assert(meta, old_alloc));
         }
-        let coerced = pb.ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
-        if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &a.ty, &p.ty) {
+        if let Some((ty, tc)) = pb.ctx.argument_constraint(&la, a, &p.ty, type_args) {
             let meta = pb.ctx.alloc_assert(
                 a.span,
                 Some(p.span),
-                format!("argument might not satisfy parameter type '{}'", p.ty),
+                format!("argument might not satisfy parameter type '{ty}'"),
                 "well-formedness",
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
+        let coerced = pb.ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
         let in_tmp = pb.ctx.fresh_var("call_arg");
         pb.locals.push((in_tmp.clone(), pb.ctx.sort_of_ty(&p.ty)));
         arg_binds.push((in_tmp.clone(), coerced));

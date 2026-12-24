@@ -13,7 +13,7 @@ use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::{
     ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
-    TraitHir, Ty, TypeParamHir,
+    TraitHir, Ty, TypeParamHir, TypedExpr, TypedExprKind,
 };
 use bayleaf_rewrite::RewrittenProgram;
 
@@ -67,6 +67,8 @@ pub struct LowerCtx<'a> {
     pub bv_widths: BTreeSet<u32>,
     pub apply_arities: BTreeSet<usize>,
     pub requires_arities: BTreeSet<usize>,
+    /// The arities of the partial arrow types that have a constraint, one bit for each.
+    partial_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
@@ -183,6 +185,59 @@ pub(super) fn heap_monotonic_axiom(
             BoogieExpr::implies(BoogieExpr::and(heap_succ, at_h), at_k),
         ),
         uses,
+    }
+}
+
+/// The two types have the same values. The kind of an arrow type (`->`, `-->`, `~>`) is not part of
+/// the comparison: the preconditions of calls depend on it, and not the type of the result.
+fn same_value_type(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (
+            Ty::Arrow {
+                params: p1,
+                ret: r1,
+                ..
+            },
+            Ty::Arrow {
+                params: p2,
+                ret: r2,
+                ..
+            },
+        ) => p1 == p2 && r1 == r2,
+        _ => a == b,
+    }
+}
+
+/// The value of `e` has type `e.ty` because of checks at other places: where a variable or a field
+/// gets its value, at the result of a function, or at the arguments of a call. The types of
+/// displays and of arithmetic come from the context, so those expressions are not in this list.
+fn has_checked_type(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::Local(..)
+        | TypedExprKind::This
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::FieldRead { .. }
+        | TypedExprKind::FunctionCall { .. }
+        | TypedExprKind::DatatypeCtor { .. } => true,
+        TypedExprKind::Apply { callee, .. } => has_checked_type(callee),
+        TypedExprKind::TupleIndex { receiver, .. }
+        | TypedExprKind::DatatypeUpdate { receiver, .. }
+        | TypedExprKind::DatatypeDestructor { receiver, .. }
+        | TypedExprKind::Index { receiver, .. }
+        | TypedExprKind::Slice { receiver, .. } => has_checked_type(receiver),
+        TypedExprKind::Lambda { params, body, .. } => match &e.ty {
+            Ty::Arrow {
+                params: param_tys,
+                ret,
+                ..
+            } => {
+                **ret == body.ty
+                    && params.iter().map(|p| &p.ty).eq(param_tys)
+                    && has_checked_type(body)
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -378,6 +433,7 @@ impl<'a> LowerCtx<'a> {
             bv_widths: BTreeSet::new(),
             apply_arities: (0..=6).collect(),
             requires_arities: BTreeSet::new(),
+            partial_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
             lambda_handles: HashMap::new(),
@@ -1264,6 +1320,83 @@ impl<'a> LowerCtx<'a> {
         self.type_constraint(expr, dst_ty)
     }
 
+    /// The type of a parameter for one call, and the obligation that `arg` has this type. `value`
+    /// is the lowered argument and has the sort of its own type, not the sort of the parameter: a
+    /// parameter of type `T` takes a box, which says nothing about the type argument.
+    pub(super) fn argument_constraint(
+        &self,
+        value: &BoogieExpr,
+        arg: &TypedExpr,
+        param_ty: &Ty,
+        type_args: &[(u32, Ty)],
+    ) -> Option<(Ty, BoogieExpr)> {
+        let ty = param_ty.substitute_params(type_args);
+        if same_value_type(&arg.ty, &ty) && has_checked_type(arg) {
+            return None;
+        }
+        if let Some(fields) = self.constructor_constraint(value, arg, &ty) {
+            return fields.map(|constraint| (ty, constraint));
+        }
+        let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, &ty);
+        let constraint = self.assert_type_constraint(&value, &arg.ty, &ty)?;
+        Some((ty, constraint))
+    }
+
+    /// For a constructor call: the obligation that each argument has the type that its field has in
+    /// `ty`. The outer `Option` is `None` for each other expression.
+    fn constructor_constraint(
+        &self,
+        value: &BoogieExpr,
+        arg: &TypedExpr,
+        ty: &Ty,
+    ) -> Option<Option<BoogieExpr>> {
+        let TypedExprKind::DatatypeCtor {
+            datatype,
+            ctor_idx,
+            args,
+            ..
+        } = &arg.kind
+        else {
+            return None;
+        };
+        let Ty::Datatype {
+            id, args: ty_args, ..
+        } = ty
+        else {
+            return None;
+        };
+        let dt = self
+            .datatypes_by_id
+            .get(datatype)
+            .filter(|_| id == datatype)?;
+        let mapping = type_param_mapping(&dt.type_params, ty_args);
+        let mut acc = None;
+        for (field, a) in dt.ctors.get(*ctor_idx)?.params.iter().zip(args) {
+            let field_value =
+                BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![value.clone()]);
+            let field_value = self.coerce_to_expected_sort(field_value, &field.ty, &a.ty);
+            if let Some((_, c)) = self.argument_constraint(&field_value, a, &field.ty, &mapping) {
+                conjoin(&mut acc, c);
+            }
+        }
+        Some(acc)
+    }
+
+    /// The type arguments of a call: those of the type that declares the member, then its own.
+    pub(super) fn call_type_args(
+        &self,
+        owner: Option<DefId>,
+        owner_args: &[Ty],
+        type_params: &[TypeParamHir],
+        type_args: &[Ty],
+    ) -> Vec<(u32, Ty)> {
+        let mut mapping = owner.map_or_else(Vec::new, |id| {
+            type_param_mapping(self.type_params_of(id), owner_args)
+        });
+        mapping.extend(type_param_mapping(type_params, type_args));
+        mapping
+    }
+
     #[allow(clippy::too_many_lines)]
     fn type_constraint_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
         match ty {
@@ -1455,7 +1588,7 @@ impl<'a> LowerCtx<'a> {
                         )
                     })
             }
-            Ty::Arrow { params, ret, .. } if depth < 4 && params.len() <= 6 => {
+            Ty::Arrow { params, ret, kind } if depth < 4 && params.len() <= 6 => {
                 let mut qvars = Vec::with_capacity(params.len());
                 let mut call_args = vec![expr.clone()];
                 let mut param_guards = Vec::new();
@@ -1470,10 +1603,19 @@ impl<'a> LowerCtx<'a> {
                     qvars.push((pname, BoogieSort::Box));
                     call_args.push(pv);
                 }
-                let app = BoogieExpr::app(format!("Apply#{}", params.len()), call_args);
+                let app = BoogieExpr::app(format!("Apply#{}", params.len()), call_args.clone());
                 let unboxed_ret = self.unbox_expr(app.clone(), ret);
                 self.type_constraint_at(&unboxed_ret, ret, depth + 1)
                     .map(|rc| {
+                        if *kind != bayleaf_syntax::ArrowKind::Pure {
+                            // A partial function has a result only where `requires` holds.
+                            let arities = &self.partial_arrow_arities;
+                            arities.set(arities.get() | 1 << params.len());
+                            param_guards.push(BoogieExpr::app(
+                                format!("Requires#{}", params.len()),
+                                call_args,
+                            ));
+                        }
                         let body =
                             if let Some(pg) = param_guards.into_iter().reduce(BoogieExpr::and) {
                                 BoogieExpr::implies(pg, rc)
@@ -2008,6 +2150,7 @@ impl<'a> LowerCtx<'a> {
 pub fn translate_to_boogie(program: &RewrittenProgram, opts: &DafnyOptions) -> BoogieProgram {
     let mut ctx = LowerCtx::new(program, opts);
     decls::lower_all_declarations(&mut ctx);
+    expr::ensure_partial_arrow_decls(&mut ctx);
     for proc in &mut ctx.procs {
         intervals::assume_loop_bounds(proc, opts.disable_nonlinear_arithmetic);
     }

@@ -39,6 +39,16 @@ fn assert_errors(src: &str, expected: &[(u32, u32)]) -> String {
     out
 }
 
+/// As [`assert_errors`], but compares only the lines. bayleaf and Dafny select a different token of
+/// some expressions, such as `f` or `.` in `c.f`.
+fn assert_error_lines(src: &str, expected: &[u32]) {
+    let (exit, out) = verify_src(src);
+    let mut lines: Vec<u32> = positions(&out, "): Error").iter().map(|p| p.0).collect();
+    lines.dedup();
+    assert_eq!(lines, expected, "{out}");
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+}
+
 #[test]
 fn par_49_decreases_to_has_the_larger_value_on_the_left() {
     assert_errors(
@@ -198,4 +208,196 @@ predicate PQ<T(==)>(s: seq<T>, y: T) { y in s } by method { for i := 0 to |s| in
         [(1, 50), (3, 10), (5, 52), (18, 140)],
         "{out}"
     );
+}
+
+#[test]
+fn par_95_argument_has_the_instantiated_parameter_type() {
+    assert_error_lines(
+        r"function IdF<T>(x: T): T { x }
+method Id<T>(x: T) returns (r: T) ensures r == x { r := x; }
+lemma Lem<T(!new)>(x: T) ensures exists y: T :: y == x { }
+class Box<T> { var v: T const c: T
+  constructor(x: T) ensures v == x && c == x { v := x; c := x; }
+  method Set(x: T) returns (r: T) modifies this ensures r == x { v := x; r := x; }
+  function Get(x: T): T { x }
+  static method SM(x: T) returns (r: T) ensures r == x { r := x; }
+  static function SF(x: T): T { x } }
+datatype Opt<T> = None | Some(v: T) { function Or(d: T): T { d } method Mm(d: T) returns (r: T) ensures r == d { r := d; } }
+datatype N = N(n: nat)
+method A1() ensures false { var r: nat := Id<nat>(-4); assert r == -4; assert r >= 0; }
+method A2() ensures false { var r: nat := IdF<nat>(-4); assert r == -4; assert r >= 0; }
+method A3() ensures false { Lem<nat>(-4); assert false; }
+method A4() ensures false { var b := new Box<nat>(-4); assert b.v == -4; assert b.v >= 0; }
+method A5(b: Box<nat>) modifies b ensures false { var r := b.Set(-4); assert r == -4; }
+method A6(b: Box<nat>) ensures false { var r := b.Get(-4); assert r == -4; }
+method A7() ensures false { var r := Box<nat>.SM(-4); assert r == -4; }
+method A8() ensures false { var r := Box<nat>.SF(-4); assert r == -4; }
+method A9(o: Opt<nat>) ensures false { var r := o.Or(-4); assert r == -4; }
+method B1(o: Opt<nat>) ensures false { var r := o.Mm(-4); assert r == -4; }
+method B2() ensures false { var o: Opt<nat> := Some(-4); assert o.v == -4; assert o.v >= 0; }
+method B3() ensures false { var o := Opt<nat>.Some(-4); assert o.v == -4; assert o.v >= 0; }
+method B4() ensures false { var n := N(-4); assert n.n == -4; assert n.n >= 0; }
+method B5(n: nat) ensures false { var r: nat := Id(n - 5); assert r == n - 5; assert r >= 0; assert false; }
+",
+        &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+    );
+}
+
+#[test]
+fn par_95_collections_and_inferred_type_arguments() {
+    assert_error_lines(
+        r"function SeqF<T>(x: seq<T>): seq<T> { x }
+method SeqM<T>(x: seq<T>) returns (r: seq<T>) ensures r == x { r := x; }
+method SetM<T>(x: set<T>) returns (r: set<T>) ensures r == x { r := x; }
+method MapM<K,V>(x: map<K,V>) returns (r: map<K,V>) ensures r == x { r := x; }
+method Ms<T>(x: multiset<T>) returns (r: multiset<T>) ensures r == x { r := x; }
+method Tup<T>(x: (T, int)) returns (r: (T, int)) ensures r == x { r := x; }
+datatype Opt<T> = None | Some(v: T)
+method OptM<T>(x: Opt<T>) returns (r: Opt<T>) ensures r == x { r := x; }
+method Two<T>(x: T, y: T) returns (r: T) ensures r == y { r := y; }
+type Even = x: int | x % 2 == 0
+class K { constructor() {} }
+method C1(i: int) { var r := SeqF<nat>([1, i]); }
+method C2(i: int) { var r := SeqM<nat>([1, i]); }
+method C3(i: int) { var r := SetM<nat>({1, i}); }
+method C4(i: int) { var r := MapM<nat, nat>(map[1 := i]); }
+method C5(i: int) { var r := MapM<nat, nat>(map[i := 1]); }
+method C6(i: int) { var r := Ms<nat>(multiset{i}); }
+method C7(i: int) { var r := Tup<nat>((i, 1)); }
+method C8(i: int) { var r := OptM<nat>(Some(i)); }
+method C9(i: int) { var r := Two<Even>(2, i); }
+method D1(k: K?) { var r := Two<K>(k, k); }
+method D2(i: int, n: nat) { var r := Two(n, i); }
+method D3(i: int, n: nat) { var r: nat := Two(n, i); }
+method D4(f: nat -> int, i: int) { var r := f(i); }
+function D5(i: int): nat { SeqF<nat>([i])[0] }
+method D6(i: int, e: Even) { var r := Two<Even>(e, e); var s := Two<nat>(3, 4); var o := OptM<nat>(Some(2)); var q := SeqM<nat>([1,2]); }
+method G<T>(x: T) returns (r: T) ensures r == x { var y := Two<T>(x, x); r := Two(x, y); var z := SeqM<T>([x]); }
+method D7<T>(s: seq<T>) returns (r: seq<T>) { r := SeqM(s); var t := SeqM(s + s); var u := OptM(if |s| > 0 then Some(s[0]) else None); }
+",
+        &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 25],
+    );
+}
+
+#[test]
+fn par_95_constructor_and_function_value_arguments() {
+    assert_error_lines(
+        r"class Box<T> { var v: T constructor(x: T) { v := x; } }
+datatype Opt<T> = None | Some(v: T)
+datatype N = N(n: nat, m: int)
+function IdF<T>(x: T): T { x }
+method E1(b: Box<nat>, i: int) modifies b { b.v := i; }
+method E2(a: array<nat>, i: int) requires a.Length > 0 modifies a { a[0] := i; }
+method E3(s: seq<nat>, i: int) requires |s| > 0 { var t := s[0 := i]; }
+method E4(o: Opt<nat>, i: int) requires o.Some? { var t := o.(v := i); }
+method E5(n: N, i: int) { var t := n.(n := i); }
+method E6(i: int) { var t := IdF(N(i, 1)); }
+method E7(i: int) { assert N(i, 1).m == 1; }
+function E8(i: int): N { N(i, 2) }
+function E9(i: int): Opt<nat> { Some(i) }
+method F1(i: int) { var s: seq<N> := [N(i, 1)]; }
+method F2(i: int) { var o := Opt<nat>.Some(i); }
+method F3(i: int) { var f: nat -> nat := IdF<nat>; var r := f(i); }
+method F4(i: int) { var f := (x: nat) => x; var r := f(i); }
+method F5(m: map<nat, nat>, i: int) { var t := m[i := 1]; var u := m[1 := i]; }
+codatatype St<T> = Cons(h: T, t: St<T>)
+function Up(i: nat): St<nat> { Cons(i, Up(i + 1)) }
+function UpG<T>(i: T): St<T> { Cons(i, UpG(i)) }
+function Bad(i: int): St<nat> { Cons(i, Bad(i + 1)) }
+datatype L<T> = Nil | C(h: T, t: L<T>)
+function Map<A, B>(f: A -> B, l: L<A>): L<B> { match l case Nil => Nil case C(h, t) => C(f(h), Map(f, t)) }
+function App<A>(l: L<A>, r: L<A>): L<A> { match l case Nil => r case C(h, t) => C(h, App(t, r)) }
+function Rg(n: nat): L<nat> { if n == 0 then Nil else C(n, Rg(n - 1)) }
+method F6(n: nat) { var l := App(Rg(n), C(3, Nil)); var m := Map(x => x + 1, l); }
+",
+        &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 22],
+    );
+}
+
+#[test]
+fn par_95_inherited_members_and_valid_programs() {
+    assert_error_lines(
+        r"trait Tr<U> extends object { method TM(x: U) returns (r: U) ensures r == x { r := x; } function TF(x: U): U { x } }
+class C<T> extends Tr<seq<T>> { constructor() {} }
+class CN extends Tr<nat> { constructor() {} }
+class Box<T> { var v: T constructor(x: T) ensures v == x { v := x; } method Set(x: T) modifies this ensures v == x { v := x; } }
+datatype Opt<T> = None | Some(v: T)
+datatype L<T> = Nil | C(h: T, t: L<T>)
+type Pos = x: int | x > 0 witness 1
+function IdF<T>(x: T): T { x }
+method Id<T>(x: T) returns (r: T) ensures r == x { r := x; }
+method T1(c: C<nat>, i: int) { var r := c.TM([1, i]); }
+method T2(c: C<nat>, i: int) { var r := c.TF([1, i]); }
+method T3(c: CN, i: int) { var r := c.TM(i); }
+method T4(c: CN, i: int) { var r := c.TF(i); }
+method T5(c: C<nat>, d: CN) { var r := c.TM([1, 2]); var s := d.TM(3); var t := c.TF([4]); var u := d.TF(4); }
+method V1(b: Box<nat>, o: Opt<nat>, s: seq<nat>, m: map<int, nat>, k: int) modifies b requires k in m && |s| > 0 && o.Some? {
+  var a := Id<nat>(b.v); var a1 := Id<nat>(o.v); var a2 := Id<nat>(s[0]); var a3 := Id<nat>(m[k]);
+  var b1 := Id<nat>(3); var b2 := Id<nat>(b1); var b3 := IdF<nat>(IdF<nat>(3)); var b4 := IdF<nat>(b.v); b.Set(s[0]); b.Set(o.v); }
+method V2(s: seq<Pos>, l: L<Pos>) { if s != [] { var x := Id<Pos>(s[0]); var y: L<Pos> := C(s[0], l); var z := IdF<seq<Pos>>(s[1..]); } }
+method V3(f: nat -> nat, x: nat) { var a := Id<nat>(f(x)); var g := Id<nat -> nat>(f); var h := Id<nat -> nat>(y => y + 1); var o := Some(f(x)); }
+method V4(s: set<Pos>, ms: multiset<nat>) { for i := 0 to 3 { var q := Id<nat>(i); } var t := IdF<set<Pos>>(s); var u := IdF<multiset<nat>>(ms); if p :| p in s { var v := Id<Pos>(p); } }
+function Filt<T>(s: seq<T>, p: T -> bool): seq<T> { if s == [] then [] else (if p(s[0]) then [s[0]] else []) + Filt(s[1..], p) }
+function MapS<A, B>(f: A --> B, s: seq<A>): seq<B> requires forall x :: x in s ==> f.requires(x) { if s == [] then [] else [f(s[0])] + MapS(f, s[1..]) }
+method V5(s: seq<nat>) { var a: seq<nat> := Filt(s, x => x > 2); var b: seq<nat> := Filt<nat>(s, x => x > 2); var c := MapS((x: nat) => x + 1, s); var d := MapS<nat, nat>((x: nat) requires x >= 0 => x + 1, s); }
+method V6(a: array<nat>) requires a.Length > 1 modifies a { a[0] := Id<nat>(a[1]); var b := Id<array<nat>>(a); var c := Id<object>(a); }
+method V7(x: int) requires x > 0 { var a := Id<Pos>(x); var b := new Box<Pos>(x); var c: Opt<Pos> := Some(x); var d := Id<Opt<Pos>>(Some(x)); }
+method W1(f: nat -> int) ensures false { var r := f(-4); }
+function Bad(x: int): int requires false { x }
+method W2(s: seq<int>) { var a: seq<nat> := Filt(s, x => x >= 0); }
+method W3(l: L<int>) { var a: L<nat> := l; }
+",
+        &[10, 11, 12, 13, 26, 28, 29],
+    );
+}
+
+#[test]
+fn par_95_calls_in_expressions_and_updates() {
+    assert_error_lines(
+        r"datatype N = N(n: nat, m: int)
+datatype Opt<T> = None | Some(v: T)
+lemma Lem<T(!new)>(x: T) ensures exists y: T :: y == x { }
+lemma LS<T>(s: seq<T>, x: T) requires x in s { }
+function Id<T>(x: T): T { x }
+lemma NatPos(x: nat) ensures x >= 0 {}
+method M1(i: int) ensures i >= 0 { ghost var t := (Lem<nat>(i); i); }
+function M2(i: int): int { NatPos(i); i }
+function M3(i: int): int { Lem<nat>(i); i }
+method M4(n: N) ensures false { assert n.(n := -1).n == -1; }
+method M5(o: Opt<nat>) requires o.Some? { var t := o.(v := -1).v; }
+iterator It<T>(x: T) yields (y: int) { }
+method M6() { var it := new It<nat>(-1); }
+method M7() { var it := new It<nat>(1); }
+method M8(i: int) { var x := forall k: nat :: Id<nat>(k) >= 0; var y := Id<Opt<nat>>(None); calc { 1; { NatPos(3); } 1; } }
+method M9(s: seq<int>) { assert forall k: int :: 0 <= k < |s| ==> Id<nat>(s[k]) == s[k]; }
+method N2(s: seq<int>) requires forall x <- s :: x >= 0 requires 3 in s { LS<nat>(s, 3); var o: seq<Opt<nat>> := [Some(3), None]; }
+method N3(a: Opt<Opt<nat>>, i: int) { var x: Opt<Opt<nat>> := Some(Some(i)); }
+method N4(n: nat, r: real) { var x := Some(n - 1); var y := Some((n, r)); var z := N(n + 1, -1); var w := N(n - 1, 0); }
+",
+        &[7, 8, 9, 10, 11, 13, 16, 17, 18, 19],
+    );
+}
+
+/// All of these programs verify in Dafny.
+#[test]
+fn par_95_inferred_type_arguments_are_a_common_supertype() {
+    let (exit, out) = verify_src(
+        r"class C { }
+predicate Same<A(==)>(a: A, b: A) { a == b }
+method CheckEq<T(==)>(x: T, y: T) returns (b: bool) { b := x == y; }
+method V1(c: C, d: C?, m: map<C, int>, n: map<C?, int>, a: array<int>, b: array?<int>) {
+  var r0 := Same(c, c) && Same(c, d) && Same(d, c) && Same(c, null) && Same(m, n) && Same(a, b) && Same(b, a);
+  var r1 := CheckEq(c, null); r1 := CheckEq(null, c); r1 := CheckEq(c, d); r1 := CheckEq(d, c); r1 := CheckEq(a, b); r1 := CheckEq(m, n); }
+function Apply<T, U>(op: T --> U): () { () }
+datatype D = O | LD(c: D, thunk: () -> D) { function E(d: D): () { Apply((x: D) requires x.LD? => x.(c := d)) } }
+codatatype Stream<T> = Cons(head: T, tail: Stream<T>)
+greatest predicate Never<S>(s: Stream<S>) { match s case Cons(_, t) => Never(t) }
+function From(i: int): Stream<int> { Cons(i, From(i + 1)) }
+lemma V2(n: nat) { var b := Never(Cons(n, From(3))); }
+datatype List<A> = Nil | LCons(head: A, tail: List<A>)
+function MapY<A, B>(xs: List<A>, f: A -> B): List<B> { match xs case Nil => Nil case LCons(x, t) => LCons(f(x), MapY(t, f)) }
+method V3(l: List<nat>, arr: array<nat>) { var m := MapY(l, x => x + 1); var s := MapY<nat, nat>(l, x => x); var t := MapY(LCons(arr[..], Nil), q => |q|); }
+",
+    );
+    assert_eq!(exit, ExitValue::Success, "{out}");
 }
