@@ -15,6 +15,7 @@ pub mod py_gen;
 mod py_runtime;
 pub mod rust_gen;
 mod rust_poly;
+mod rust_tables;
 mod target_limits;
 mod test_main;
 mod visit;

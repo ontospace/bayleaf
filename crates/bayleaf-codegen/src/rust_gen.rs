@@ -74,6 +74,8 @@ pub(crate) struct RustGen<'a> {
     pub(crate) in_scope_type_params: HashSet<String>,
     /// The expression for `this`.
     pub(crate) this_override: Option<String>,
+    /// Values of a type parameter change to and from `DafnyObject`, not only by name.
+    pub(crate) erases_type_params: bool,
     tail_target: Option<RustTailTarget>,
 }
 
@@ -1048,6 +1050,7 @@ fn new_rust_gen<'a>(cp: &'a CompiledProgram<'a>, opts: &CodegenOptions) -> RustG
         type_param_defaults: HashMap::new(),
         in_scope_type_params: HashSet::new(),
         this_override: None,
+        erases_type_params: false,
         tail_target: None,
     }
 }
@@ -1542,6 +1545,7 @@ fn emit_datatype_impl(
     tp_use: &str,
 ) -> Result<(), String> {
     crate::rust_poly::emit_datatype_convert(g, dt, name, tp_use);
+    crate::rust_tables::emit_tables(g, dt.id, name);
     let inst_consts: Vec<&ConstHir> = g
         .ctx
         .cp
@@ -1755,6 +1759,7 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
         "impl{tp_unbounded} DafnyClassName for {name}{tp_use} {{ fn dafny_class_name() -> &'static str {{ \"{display_esc}\" }} fn dafny_type_tags() -> &'static [&'static str] {{ {tags_lit} }} }}"
     ));
     emit_class_impl(g, cls, &[], &name, &tp_use)?;
+    crate::rust_tables::emit_tables(g, cls.id, &name);
     g.ctx.blank();
     Ok(())
 }

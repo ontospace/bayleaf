@@ -16,10 +16,19 @@ use crate::rust_gen::{
     has_unused_dt_type_param, is_boxed_field, push_type_default_params, rust_cast_str,
     rust_default, rust_expr, rust_ty, setup_proxy_type_params,
 };
+use crate::rust_tables::{
+    emit_const_table_call, emit_function_table_call, emit_method_table_call, emit_table_struct,
+    tables_of,
+};
+use crate::target_limits::type_param_cast;
 
 pub const RUST_POLY_PRELUDE: &str = r#"
+type DafnyTables = fn(u32) -> std::option::Option<&'static dyn Any>;
+fn dafny_no_tables(_trait: u32) -> std::option::Option<&'static dyn Any> { std::option::Option::None }
+
 trait DafnyDyn: Any {
     fn as_any(&self) -> &dyn Any;
+    fn dafny_table(&self, tr: u32) -> std::option::Option<&'static dyn Any>;
     fn dafny_has_type(&self, tag: &str) -> bool;
     fn dafny_is_ref(&self) -> bool;
     fn dafny_ptr_addr(&self) -> usize;
@@ -36,9 +45,11 @@ impl DafnyClassName for u8 {
 
 struct DafnyRefDyn<T: DafnyClassName + 'static> {
     inner: DafnyRef<T>,
+    tables: DafnyTables,
 }
 impl<T: DafnyClassName + 'static> DafnyDyn for DafnyRefDyn<T> {
     fn as_any(&self) -> &dyn Any { self }
+    fn dafny_table(&self, tr: u32) -> std::option::Option<&'static dyn Any> { (self.tables)(tr) }
     fn dafny_has_type(&self, tag: &str) -> bool {
         tag == "object" || T::dafny_type_tags().contains(&tag)
     }
@@ -61,9 +72,11 @@ impl<T: DafnyClassName + 'static> DafnyDyn for DafnyRefDyn<T> {
 struct DafnyValDyn<T: Clone + PartialEq + Ord + DafnyPrint + 'static> {
     val: T,
     tags: &'static [&'static str],
+    tables: DafnyTables,
 }
 impl<T: Clone + PartialEq + Ord + DafnyPrint + 'static> DafnyDyn for DafnyValDyn<T> {
     fn as_any(&self) -> &dyn Any { self }
+    fn dafny_table(&self, tr: u32) -> std::option::Option<&'static dyn Any> { (self.tables)(tr) }
     fn dafny_has_type(&self, tag: &str) -> bool { self.tags.contains(&tag) }
     fn dafny_is_ref(&self) -> bool { false }
     fn dafny_ptr_addr(&self) -> usize { 0 }
@@ -91,19 +104,27 @@ impl Default for DafnyObject {
 impl DafnyObject {
     fn null() -> Self { Self(std::option::Option::None) }
     fn is_null(&self) -> bool { self.0.is_none() }
-    fn plain() -> Self { Self::from_ref(DafnyRef::new(0_u8)) }
-    fn from_ref<T: DafnyClassName + 'static>(r: DafnyRef<T>) -> Self {
+    fn plain() -> Self { Self::from_ref(DafnyRef::new(0_u8), dafny_no_tables) }
+    fn from_ref<T: DafnyClassName + 'static>(r: DafnyRef<T>, tables: DafnyTables) -> Self {
         if r.is_null() {
             Self::null()
         } else {
-            Self(std::option::Option::Some(Rc::new(DafnyRefDyn { inner: r })))
+            Self(std::option::Option::Some(Rc::new(DafnyRefDyn { inner: r, tables })))
         }
     }
     fn from_val<T: Clone + PartialEq + Ord + DafnyPrint + 'static>(
         v: T,
         tags: &'static [&'static str],
+        tables: DafnyTables,
     ) -> Self {
-        Self(std::option::Option::Some(Rc::new(DafnyValDyn { val: v, tags })))
+        Self(std::option::Option::Some(Rc::new(DafnyValDyn { val: v, tags, tables })))
+    }
+    /// The method table of a trait, if the object has one. The code of the trait cannot name the
+    /// type of such an object.
+    fn table<V: 'static>(&self, tr: u32) -> std::option::Option<&'static V> {
+        self.0.as_ref().and_then(|d| d.dafny_table(tr)).map(|t| {
+            t.downcast_ref::<V>().expect("invalid generic trait specialization")
+        })
     }
     fn has_type(&self, tag: &str) -> bool {
         self.0.as_ref().is_some_and(|d| d.dafny_has_type(tag))
@@ -459,7 +480,11 @@ fn rust_coerce_pair(
     let cp = g.ctx.cp;
     match (src, dst) {
         (Ty::Class { .. } | Ty::Array { .. }, Ty::Object { .. } | Ty::Trait { .. }) => {
-            let obj = format!("DafnyObject::from_ref({expr_s})");
+            let tables = match src {
+                Ty::Class { id, .. } => tables_of(g, *id, &rust_inner_ref_ty(cp, &g.ctx, src)),
+                _ => "dafny_no_tables".to_owned(),
+            };
+            let obj = format!("DafnyObject::from_ref({expr_s}, {tables})");
             Ok(wrap_obj_to_target(cp, &g.ctx, &obj, dst))
         }
         (
@@ -467,7 +492,8 @@ fn rust_coerce_pair(
             Ty::Object { .. } | Ty::Trait { .. },
         ) => {
             let tags = format_tags_slice_lit(&type_tags_for_def(cp, *id));
-            let obj = format!("DafnyObject::from_val({expr_s}, {tags})");
+            let tables = tables_of(g, *id, src_rust);
+            let obj = format!("DafnyObject::from_val::<{src_rust}>({expr_s}, {tags}, {tables})");
             Ok(wrap_obj_to_target(cp, &g.ctx, &obj, dst))
         }
         (Ty::Trait { .. }, Ty::Object { .. }) => Ok(format!("({expr_s}).0")),
@@ -550,6 +576,15 @@ fn rust_coerce_pair(
                 id: i2, args: a2, ..
             },
         ) if i1 == i2 && a1.len() == a2.len() => rust_coerce_datatype(g, expr_s, *i1, a1, a2),
+        (Ty::TypeParam { .. }, Ty::Object { .. }) if g.erases_type_params => Ok(format!(
+            "DafnyObject::from_val::<{src_rust}>({expr_s}, &[], dafny_no_tables)"
+        )),
+        (Ty::Object { .. }, Ty::TypeParam { .. }) if g.erases_type_params => {
+            Ok(format!("({expr_s}).downcast_val::<{dst_rust}>()"))
+        }
+        (Ty::TypeParam { name, .. }, Ty::Trait { .. } | Ty::Object { .. }) => {
+            Err(type_param_cast(cp, name, dst))
+        }
         (Ty::TypeParam { .. }, _) | (_, Ty::TypeParam { .. }) => Ok(format!(
             "dafny_coerce_any::<{src_rust}, {dst_rust}>({expr_s})"
         )),
@@ -1157,6 +1192,7 @@ pub fn emit_trait_wrapper_and_impl(g: &mut RustGen<'_>, tr: &TraitHir) -> Result
         ": Clone + Ord + Default + DafnyPrint + 'static",
     );
     let prev_owner = g.owner_def_id.replace(tr.id);
+    emit_table_struct(g, tr);
     g.ctx
         .line(&format!("impl{member_bounds} {name}{tp_use} {{"));
     g.ctx.indent();
@@ -1264,7 +1300,9 @@ fn find_trait_implementors<'a>(
     out
 }
 
-fn resolve_impl_for_trait(
+/// The type arguments with which the code of `tr` can name an implementor. There are none if the
+/// trait type does not give them all; such an implementor has method tables.
+pub fn resolve_impl_for_trait(
     cp: &CompiledProgram<'_>,
     imp_id: DefId,
     imp_tps: &[TypeParamHir],
@@ -1323,21 +1361,25 @@ pub fn emit_inherited_trait_this_binding(
     let Some(tr) = g.ctx.cp.traits.get(&tr_id).copied() else {
         return;
     };
+    let tables = g.owner_def_id.map_or_else(
+        || "dafny_no_tables".to_owned(),
+        |id| tables_of(g, id, "Self"),
+    );
     let obj_expr = match g.impl_kind {
-        ImplKind::Class => "DafnyObject::from_ref(_dafny_this.clone())".to_owned(),
+        ImplKind::Class => format!("DafnyObject::from_ref(_dafny_this.clone(), {tables})"),
         ImplKind::Datatype => {
             let tags = g.owner_def_id.map_or_else(
                 || "&[]".to_owned(),
                 |oid| format_tags_slice_lit(&type_tags_for_def(g.ctx.cp, oid)),
             );
-            format!("DafnyObject::from_val(self.clone(), {tags})")
+            format!("DafnyObject::from_val(self.clone(), {tags}, {tables})")
         }
         ImplKind::Newtype => {
             let tags = g.owner_def_id.map_or_else(
                 || "&[]".to_owned(),
                 |oid| format_tags_slice_lit(&type_tags_for_def(g.ctx.cp, oid)),
             );
-            format!("DafnyObject::from_val(_this.clone(), {tags})")
+            format!("DafnyObject::from_val(_this.clone(), {tags}, {tables})")
         }
         ImplKind::None => return,
     };
@@ -1361,12 +1403,13 @@ fn emit_trait_members(g: &mut RustGen<'_>, tr: &TraitHir) -> Result<(), String> 
     let imps = find_trait_implementors(g.ctx.cp, tr);
     let super_traits = collect_transitive_traits(g.ctx.cp, tr.id, &[]);
     let mut seen_fields: HashSet<String> = HashSet::new();
-    emit_trait_fields_for_owner(g, tr, tr, &[], &imps, &mut seen_fields);
+    emit_trait_fields_for_owner(g, tr, tr, &imps, &mut seen_fields)?;
     for (st, st_args) in &super_traits {
         let subst = trait_tp_subst_map(st, st_args);
         let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
-        emit_trait_fields_for_owner(g, tr, st, st_args, &imps, &mut seen_fields);
+        let res = emit_trait_fields_for_owner(g, tr, st, &imps, &mut seen_fields);
         g.ctx.tp_subst = prev_subst;
+        res?;
     }
     let mut seen_fns: HashSet<String> = HashSet::new();
     emit_trait_fns_for_owner(g, tr, tr, true, &imps, &mut seen_fns)?;
@@ -1393,10 +1436,9 @@ fn emit_trait_fields_for_owner(
     g: &mut RustGen<'_>,
     tr: &TraitHir,
     owner: &TraitHir,
-    _owner_args: &[Ty],
     imps: &[TraitImplMatch<'_>],
     seen_fields: &mut HashSet<String>,
-) {
+) -> Result<(), String> {
     for c in g
         .ctx
         .cp
@@ -1406,9 +1448,10 @@ fn emit_trait_fields_for_owner(
         .filter(|c| !c.is_ghost && !c.is_static && c.enclosing_type == Some(owner.id))
     {
         if seen_fields.insert(c.name.clone()) {
-            emit_trait_field_accessors(g, tr, &c.name, &c.ty, imps);
+            emit_trait_field_accessors(g, tr, owner, &c.name, &c.ty, imps)?;
         }
     }
+    Ok(())
 }
 
 fn emit_trait_fns_for_owner(
@@ -1431,7 +1474,7 @@ fn emit_trait_fns_for_owner(
                 emit_function_ex(g, f, ImplKind::None, None)?;
             }
         } else if seen_fns.insert(f.name.clone()) {
-            emit_trait_instance_fn(g, tr, f, imps)?;
+            emit_trait_instance_fn(g, tr, owner, f, imps)?;
         }
     }
     Ok(())
@@ -1457,7 +1500,7 @@ fn emit_trait_methods_for_owner(
                 emit_method_ex(g, m, ImplKind::None, None)?;
             }
         } else if seen_ms.insert(m.name.clone()) {
-            emit_trait_instance_method(g, tr, m, imps)?;
+            emit_trait_instance_method(g, tr, owner, m, imps)?;
         }
     }
     Ok(())
@@ -1510,11 +1553,12 @@ pub fn cls_has_computed_const(cp: &CompiledProgram<'_>, cls_id: DefId, field_nam
 
 fn emit_trait_field_accessors(
     g: &mut RustGen<'_>,
-    _tr: &TraitHir,
+    tr: &TraitHir,
+    owner: &TraitHir,
     raw_name: &str,
     fty: &Ty,
     imps: &[TraitImplMatch<'_>],
-) {
+) -> Result<(), String> {
     let fname = sanitize_ident(raw_name, RUST_RESERVED);
     let rty = rust_ty(g.ctx.cp, &g.ctx, fty);
     g.ctx.line(&format!("fn _get_{fname}(&self) -> {rty} {{"));
@@ -1539,13 +1583,15 @@ fn emit_trait_field_accessors(
             ));
         }
     }
+    let res = emit_const_table_call(g, tr, owner, raw_name);
     g.ctx
         .line("unreachable!(\"invalid trait field read target\")");
     g.ctx.dedent();
     g.ctx.line("}");
+    res
 }
 
-fn find_imp_function<'a>(
+pub fn find_imp_function<'a>(
     cp: &'a CompiledProgram<'a>,
     fn_ids: &[DefId],
     target_name: &str,
@@ -1556,7 +1602,7 @@ fn find_imp_function<'a>(
         .find(|f| !f.is_static && f.name == target_name)
 }
 
-fn find_imp_method<'a>(
+pub fn find_imp_method<'a>(
     cp: &'a CompiledProgram<'a>,
     m_ids: &[DefId],
     target_name: &str,
@@ -1584,9 +1630,27 @@ fn trait_dispatch_params(
     (sig_params, arg_forwards)
 }
 
+/// `this` in a member that `tr` inherits from `owner`: the same object as a value of `owner`.
+fn owner_view(g: &RustGen<'_>, tr: &TraitHir, owner: &TraitHir) -> String {
+    if tr.id == owner.id {
+        return "self.clone()".to_owned();
+    }
+    let args: Vec<Ty> = (owner.type_params.iter())
+        .map(|tp| {
+            let ty = Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            };
+            subst_ty_params(&ty, &g.ctx.tp_subst)
+        })
+        .collect();
+    trait_wrap_ctor(g.ctx.cp, &g.ctx, owner.id, &args, "self.0.clone()")
+}
+
 fn emit_trait_instance_fn(
     g: &mut RustGen<'_>,
-    _tr: &TraitHir,
+    tr: &TraitHir,
+    owner: &TraitHir,
     f: &FunctionHir,
     imps: &[TraitImplMatch<'_>],
 ) -> Result<(), String> {
@@ -1624,7 +1688,9 @@ fn emit_trait_instance_fn(
     for m in imps {
         emit_trait_fn_arm(g, f, m, &fn_targs_pass, &arg_forwards, &ret_ty);
     }
+    g.this_override = Some(owner_view(g, tr, owner));
     let fallback_res = (|| -> Result<(), String> {
+        emit_function_table_call(g, tr, owner, f)?;
         if f.body.is_some() || f.by_method.is_some() {
             g.ctx.locals.clear();
             for p in &f.params {
@@ -1720,7 +1786,8 @@ fn emit_trait_fn_arm(
 
 fn emit_trait_instance_method(
     g: &mut RustGen<'_>,
-    _tr: &TraitHir,
+    tr: &TraitHir,
+    owner: &TraitHir,
     m: &MethodHir,
     imps: &[TraitImplMatch<'_>],
 ) -> Result<(), String> {
@@ -1767,7 +1834,10 @@ fn emit_trait_instance_method(
     for imp_match in imps {
         emit_trait_method_arm(g, m, imp_match, &m_targs_pass, &arg_forwards, &ret_tys);
     }
-    let fallback_res = emit_trait_method_fallback(g, m, &non_ghost_rets);
+    let fallback_res = emit_method_table_call(g, tr, owner, m).and_then(|()| {
+        g.this_override = Some(owner_view(g, tr, owner));
+        emit_trait_method_fallback(g, m, &non_ghost_rets)
+    });
     g.ctx.dedent();
     g.ctx.line("}");
     g.ctx.blank();

@@ -1,6 +1,7 @@
 //! The programs that Dafny's Java and Rust backends reject, with the messages of Dafny.
 
 use bayleaf_core::{Diagnostic, Span};
+use bayleaf_resolve::types::{DefId, Ty};
 
 use crate::dast::CompiledProgram;
 
@@ -59,17 +60,54 @@ pub fn unsupported_operation(
     )
 }
 
+/// The error of Dafny's Rust backend for the cast of a value of a type parameter to its bound.
+pub fn type_param_cast(cp: &CompiledProgram<'_>, type_param: &str, to: &Ty) -> String {
+    let to = match to {
+        Ty::Trait { id, args, .. } => dyn_trait_name(cp, *id, args),
+        _ => "::dafny_runtime::Any".to_owned(),
+    };
+    let coercion = unsupported(&format!(
+        "Coercion from _{type_param} to ::dafny_runtime::Object<dyn {to}>"
+    ));
+    format!("(0,-1): Error: {coercion} not yet implemented")
+}
+
+fn dyn_trait_name(cp: &CompiledProgram<'_>, id: DefId, args: &[Ty]) -> String {
+    let Some(tr) = cp.traits.get(&id) else {
+        return String::new();
+    };
+    let module = if tr.module_path.is_empty() {
+        "_module".to_owned()
+    } else {
+        tr.module_path.join("::")
+    };
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| match cp.unwrap_ty(arg) {
+            Ty::Int => "::dafny_runtime::DafnyInt".to_owned(),
+            Ty::TypeParam { name, .. } => format!("_{name}"),
+            Ty::Trait { id, args, .. } => format!(
+                "::dafny_runtime::Object<dyn {}>",
+                dyn_trait_name(cp, *id, args)
+            ),
+            other => other.to_string(),
+        })
+        .collect();
+    let args = if args.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", args.join(", "))
+    };
+    format!("crate::{module}::{}{args}", tr.name)
+}
+
 /// The error of Dafny's Rust backend for a language feature that it does not support.
 pub fn unsupported_feature(cp: &CompiledProgram<'_>, at: Span, name: &str) -> String {
     error_at(cp, at, &feature(name))
 }
 
 /// The error of Dafny's Rust backend for `new C` of a class without a constructor.
-pub fn object_without_constructor(
-    cp: &CompiledProgram<'_>,
-    at: Span,
-    ty: &bayleaf_resolve::types::Ty,
-) -> String {
+pub fn object_without_constructor(cp: &CompiledProgram<'_>, at: Span, ty: &Ty) -> String {
     // Dafny reports the token `new`.
     let at = Span::new(at.file, at.start, at.start.saturating_add(3).min(at.end));
     error_at(
