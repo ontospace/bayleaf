@@ -6,6 +6,7 @@ pub mod inproc;
 pub mod pool;
 pub mod prepared;
 pub mod solver;
+mod strategy;
 pub mod z3;
 
 pub use cache::resolve_cache_root;

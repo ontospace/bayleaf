@@ -203,7 +203,7 @@ mod tests {
         result
     }
 
-    /// After the first check, which has a 2 s cap, the retries could use the full time limit.
+    /// The attempts after the first one could each use the full time limit.
     #[test]
     fn cancelled_evaluation_has_no_verdict_and_no_cache_entry() {
         let dir = std::env::temp_dir().join(format!("bayleaf-cancel-{}", std::process::id()));

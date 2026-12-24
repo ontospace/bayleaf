@@ -478,9 +478,8 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
         println!("  {count:>4}  {bucket}");
     }
     if !failures.is_empty() {
-        let shown = failures.len().min(50);
-        println!("First {shown} failures:");
-        for (rel, bucket) in failures.iter().take(shown) {
+        println!("All {} failures:", failures.len());
+        for (rel, bucket) in &failures {
             println!("  {rel} -> {bucket}");
         }
     }
@@ -602,10 +601,7 @@ pub fn run_comp_lit(
         );
         if !failed_names.is_empty() {
             any_failed = true;
-            println!(
-                "  First failures ({target}): {}",
-                failed_names[..failed_names.len().min(10)].join(", ")
-            );
+            println!("  Failures ({target}): {}", failed_names.join(", "));
         }
     }
     if any_failed && !allow_failures {
