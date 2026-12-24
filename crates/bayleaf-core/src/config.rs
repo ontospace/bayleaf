@@ -954,7 +954,7 @@ mod tests {
 
         let opts = parse_cli_args(["build", "a.dfy", "--", "b.dfy"]).expect("parse");
         assert_eq!(opts.inputs.len(), 2);
-        assert!(opts.program_args.is_empty());
+        assert_eq!(opts.program_args, Vec::<String>::new());
         assert!(parse_cli_args(["build", "a.dfy", "--foo"]).is_err());
     }
 }

@@ -69,13 +69,17 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
             .for_each(|e| f(e)),
         TypedExprKind::ChainedRel { first, ops } => {
             f(first);
-            ops.iter().for_each(|(_, r)| f(r));
+            for (_, r) in ops {
+                f(r);
+            }
         }
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
         } => {
             f(receiver);
-            updates.iter().for_each(|(_, v)| f(v));
+            for (_, v) in updates {
+                f(v);
+            }
         }
         TypedExprKind::FunctionCall {
             receiver,
@@ -132,21 +136,29 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
         }
         TypedExprKind::Match { scrutinee, cases } => {
             f(scrutinee);
-            cases.iter().for_each(|c| f(&c.body));
+            for c in cases {
+                f(&c.body);
+            }
         }
         TypedExprKind::Quantifier { range, body, .. } => {
-            range.iter().for_each(|e| f(e));
+            if let Some(e) = range {
+                f(e);
+            }
             f(body);
         }
         TypedExprKind::MemLoc {
             receiver, indices, ..
         } => {
-            receiver.iter().for_each(|e| f(e));
+            if let Some(e) = receiver {
+                f(e);
+            }
             indices.iter().for_each(f);
         }
         TypedExprKind::NewArray { dims, init, .. } => {
             dims.iter().for_each(&mut *f);
-            init.iter().for_each(|e| f(e));
+            if let Some(e) = init {
+                f(e);
+            }
         }
     }
 }

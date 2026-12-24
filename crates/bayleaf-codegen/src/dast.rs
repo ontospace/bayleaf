@@ -1580,15 +1580,15 @@ impl<'c, 'a> GroundingSearch<'c, 'a> {
                 used.insert(*id);
                 true
             }
-            Ty::Opaque { id, .. } => match self.cp.program.refined_opaque_tys.get(id) {
-                Some(concrete) => self.can_be_constructed(concrete, used),
-                None => true,
-            },
+            Ty::Opaque { id, .. } => (self.cp.program.refined_opaque_tys.get(id))
+                .is_none_or(|concrete| self.can_be_constructed(concrete, used)),
             Ty::Subset { id, args, base, .. } => {
                 let has_witness = (self.cp.subsets.get(id))
                     .is_some_and(|s| matches!(s.witness, TypedWitness::Expr(_)));
                 if has_witness {
-                    args.iter().for_each(|a| collect_type_params(a, used));
+                    for a in args {
+                        collect_type_params(a, used);
+                    }
                     true
                 } else {
                     let map: HashMap<u32, Ty> = (owner_type_params(self.cp, *id).iter())
@@ -1609,15 +1609,17 @@ impl<'c, 'a> GroundingSearch<'c, 'a> {
                     return true;
                 };
                 if dt.is_codatatype {
-                    args.iter().for_each(|a| collect_type_params(a, used));
+                    for a in args {
+                        collect_type_params(a, used);
+                    }
                     return true;
                 }
                 self.ground_module(&dt.module_path);
                 let Some(grounding) = self.found.get(id) else {
                     return false;
                 };
-                let uses = grounding.uses_type_param.clone();
-                (args.iter().zip(uses)).all(|(a, u)| !u || self.can_be_constructed(a, used))
+                let relevant = grounding.uses_type_param.clone();
+                (args.iter().zip(relevant)).all(|(a, r)| !r || self.can_be_constructed(a, used))
             }
             _ => true,
         }
@@ -1643,7 +1645,10 @@ pub fn choose_grounding_ctor<'a>(
     dt: &'a DatatypeHir,
 ) -> Option<&'a DatatypeCtorHir> {
     let ctor = if dt.is_codatatype {
-        dt.ctors.iter().find(|c| c.is_ghost).or(dt.ctors.first())
+        dt.ctors
+            .iter()
+            .find(|c| c.is_ghost)
+            .or_else(|| dt.ctors.first())
     } else {
         cp.grounding
             .get(&dt.id)

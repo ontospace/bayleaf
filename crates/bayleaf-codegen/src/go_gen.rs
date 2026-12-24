@@ -140,11 +140,11 @@ fn collect_go_captures_all_locals(g: &GoGen<'_>, code: &str) -> Vec<String> {
 }
 
 fn push_this_capture(g: &GoGen<'_>, code: &str, caps: &mut Vec<String>) {
-    if g.this_override.as_deref() == Some("_dafny_this")
-        && contains_ident_token(code, "_dafny_this")
-        && !caps.iter().any(|c| c == "_dafny_this")
+    if let Some(this) = &g.this_override
+        && contains_ident_token(code, this)
+        && !caps.contains(this)
     {
-        caps.push("_dafny_this".to_owned());
+        caps.push(this.clone());
     }
 }
 
@@ -334,7 +334,7 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     g.ctx.blank();
     g.ctx.line("import (");
     g.ctx.indent();
-    for pkg in ["fmt", "math/big", "os", "sort", "strings", "unicode/utf16"] {
+    for pkg in ["fmt", "math/big", "os", "strings", "unicode/utf16"] {
         g.ctx.line(&format!("\"{pkg}\""));
     }
     g.ctx.dedent();
@@ -437,18 +437,18 @@ fn emit_static_consts(
 
 impl<'a> TestTarget<'a> for GoGen<'a> {
     const SYNTAX: TestSyntax = TestSyntax {
-        begin: r#"_success := true"#,
-        try_open: r#"DafnyTry(func() {"#,
+        begin: r"_success := true",
+        try_open: r"DafnyTry(func() {",
         catch: &[
-            r#"}, func(_msg string) {"#,
+            r"}, func(_msg string) {",
             r#"    fmt.Print("FAILED\n\t" + _msg + "\n")"#,
-            r#"    _success = false"#,
-            r#"})"#,
+            r"    _success = false",
+            r"})",
         ],
-        if_open: (r#"if "#, r#" {"#),
-        if_else: r#"} else {"#,
-        if_close: r#"}"#,
-        fail: r#"_success = false"#,
+        if_open: (r"if ", r" {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false",
         finish: (r#"if !_success { panic(DafnyHalt(""#, r#"")) }"#),
     };
 

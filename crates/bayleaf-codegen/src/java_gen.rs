@@ -433,18 +433,18 @@ pub(crate) fn is_name_used(cp: &CompiledProgram<'_>, name: &str) -> bool {
 
 impl<'a> TestTarget<'a> for JavaGen<'a> {
     const SYNTAX: TestSyntax = TestSyntax {
-        begin: r#"boolean _success = true;"#,
-        try_open: r#"try {"#,
+        begin: r"boolean _success = true;",
+        try_open: r"try {",
         catch: &[
-            r#"} catch (DafnyHalt _e) {"#,
+            r"} catch (DafnyHalt _e) {",
             r#"    System.out.print("FAILED\n\t" + _e.getMessage() + "\n");"#,
-            r#"    _success = false;"#,
-            r#"}"#,
+            r"    _success = false;",
+            r"}",
         ],
-        if_open: (r#"if ("#, r#") {"#),
-        if_else: r#"} else {"#,
-        if_close: r#"}"#,
-        fail: r#"_success = false;"#,
+        if_open: (r"if (", r") {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false;",
         finish: (r#"if (!_success) throw new DafnyHalt(""#, r#"");"#),
     };
 
@@ -625,6 +625,11 @@ fn emit_datatype_ctor(
     ));
     g.ctx.line(&format!(
         "@Override public String _tag() {{ return \"{raw_cname}\"; }}"
+    ));
+    let tag_index = dt.ctors.iter().position(|c| std::ptr::eq(c, ctor));
+    g.ctx.line(&format!(
+        "@Override public int _tagIndex() {{ return {}; }}",
+        tag_index.unwrap_or(0)
     ));
     g.ctx.line(&format!(
         "@Override public String _display() {{ return \"{display_name}\"; }}"

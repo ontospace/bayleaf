@@ -53,8 +53,7 @@ pub fn py_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
     )
 }
 
-pub const PY_PRELUDE: &str = r#"from functools import cmp_to_key
-import math
+pub const PY_PRELUDE: &str = r#"import math
 import sys
 
 _dafny_optimize_wrappers = True
@@ -256,50 +255,88 @@ def _dafny_force(v):
         v = v._memo
     return v
 
+# The hash codes are those of Dafny's runtime, because they give the order of the elements of a
+# set. A character is an exception: its hash code in Dafny differs in each run.
+def _dafny_hash(v):
+    v = _dafny_force(v)
+    if isinstance(v, _DafnyChar):
+        return v.code
+    if isinstance(v, _DafnyReal):
+        from fractions import Fraction
+        return hash(Fraction(v.num, v.den))
+    if isinstance(v, str):
+        return hash(tuple(ord(c) for c in v))
+    if isinstance(v, (list, tuple)) and not isinstance(v, _DafnyArray):
+        return hash(tuple(_DafnyKey(e) for e in v))
+    if isinstance(v, _DafnySet):
+        return hash(v._keys)
+    if isinstance(v, _DafnyMap):
+        return hash(frozenset(_DafnyKey(k) for k, _ in v._entries))
+    if isinstance(v, _DafnyMultiSet):
+        return hash(frozenset(_DafnyKey(k) for k, c in v._pairs if c > 0))
+    if hasattr(v, "_dafny_dt"):
+        # The fields of a codatatype can be infinite.
+        if v._is_co:
+            return 0
+        if v._unwrapped and len(v._fields) == 1:
+            return _dafny_hash(getattr(v, v._fields[0]))
+        return hash(tuple(_DafnyKey(getattr(v, f)) for f in v._fields))
+    return hash(v)
+
+class _DafnyKey:
+    __slots__ = ("val", "code")
+    def __init__(self, val):
+        self.val = val
+        self.code = _dafny_hash(val)
+    def __hash__(self):
+        return self.code
+    def __eq__(self, other):
+        return _dafny_eq(self.val, other.val)
+
+# A copy of a value of a subclass of frozenset is a new table, as in Dafny's runtime.
+class _DafnyKeys(frozenset):
+    __slots__ = ()
+
 class _DafnySet:
-    __slots__ = ("_elems",)
-    def __init__(self, elems=None):
-        arr = []
-        if elems is not None:
-            for e in elems:
-                if not any(_dafny_eq(x, e) for x in arr):
-                    arr.append(e)
-        self._elems = arr
-    # Takes ownership of a fresh list that has no duplicates under _dafny_eq.
+    __slots__ = ("_keys",)
+    def __init__(self, elems=()):
+        self._keys = _DafnyKeys(_DafnyKey(e) for e in elems)
     @classmethod
-    def _from_unique(cls, arr):
+    def _of(cls, keys):
         s = cls.__new__(cls)
-        s._elems = arr
+        s._keys = _DafnyKeys(keys)
         return s
+    # The value of a set display.
+    @classmethod
+    def display(cls, elems):
+        return cls._of({_DafnyKey(e) for e in elems})
+    # The value of a set comprehension.
     @classmethod
     def from_iter(cls, it):
-        return cls(it)
+        keys = _DafnyKeys()
+        for e in it:
+            key = _DafnyKey(e)
+            if key not in keys:
+                keys = _DafnyKeys(frozenset.union(keys, keys, _DafnyKeys([key])))
+        return cls._of(keys)
     def __len__(self):
-        return len(self._elems)
+        return len(self._keys)
     def __contains__(self, x):
-        return any(_dafny_eq(e, x) for e in self._elems)
+        return _DafnyKey(x) in self._keys
     def __iter__(self):
-        return iter(self._elems)
+        return (k.val for k in self._keys)
     def union(self, other):
-        arr = list(self._elems)
-        for e in other._elems:
-            if not any(_dafny_eq(x, e) for x in arr):
-                arr.append(e)
-        return _DafnySet._from_unique(arr)
+        return _DafnySet._of(frozenset.union(self._keys, self._keys, other._keys))
     def inter(self, other):
-        return _DafnySet._from_unique([e for e in self._elems if e in other])
+        return _DafnySet._of(frozenset.intersection(self._keys, other._keys))
     def diff(self, other):
-        return _DafnySet._from_unique([e for e in self._elems if e not in other])
+        return _DafnySet._of(frozenset.difference(self._keys, other._keys))
     def issubset(self, other, strict=False):
-        if strict and len(self._elems) >= len(other._elems):
-            return False
-        if not strict and len(self._elems) > len(other._elems):
-            return False
-        return all(e in other for e in self._elems)
+        return self._keys < other._keys if strict else self._keys <= other._keys
     def isdisjoint(self, other):
-        return all(e not in other for e in self._elems)
+        return self._keys.isdisjoint(other._keys)
     def __eq__(self, other):
-        return isinstance(other, _DafnySet) and len(self._elems) == len(other._elems) and self.issubset(other, False)
+        return isinstance(other, _DafnySet) and self._keys == other._keys
     def __ne__(self, other): return not self.__eq__(other)
     def __le__(self, other): return self.issubset(other, False)
     def __lt__(self, other): return self.issubset(other, True)
@@ -327,7 +364,8 @@ class _DafnyMultiSet:
                 arr[idx] = (ek, ec + c)
                 return
         arr.append((k, c))
-    # Takes ownership of a fresh list with unique keys and positive counts.
+    # Takes ownership of a fresh list with unique keys. A key keeps its place when its count
+    # becomes zero.
     @classmethod
     def _from_unique(cls, arr):
         m = cls.__new__(cls)
@@ -342,8 +380,12 @@ class _DafnyMultiSet:
                 return ec
         return 0
     def update(self, k, n):
-        arr = [(ek, ec) for ek, ec in self._pairs if not _dafny_eq(ek, k)]
-        if n > 0:
+        arr = list(self._pairs)
+        for idx, (ek, _) in enumerate(arr):
+            if _dafny_eq(ek, k):
+                arr[idx] = (ek, n)
+                break
+        else:
             arr.append((k, n))
         return _DafnyMultiSet._from_unique(arr)
     def __len__(self):
@@ -360,7 +402,7 @@ class _DafnyMultiSet:
         arr = list(self._pairs)
         for k, c in other._pairs:
             _DafnyMultiSet._add_pair(arr, k, c)
-        return _DafnyMultiSet._from_unique(arr)
+        return _DafnyMultiSet._from_unique([(k, c) for k, c in arr if c > 0])
     def diff(self, other):
         pairs = ((k, c - other.count(k)) for k, c in self._pairs)
         return _DafnyMultiSet._from_unique([(k, c) for k, c in pairs if c > 0])
@@ -374,7 +416,7 @@ class _DafnyMultiSet:
             return len(self) < len(other)
         return True
     def isdisjoint(self, other):
-        return all(other.count(k) == 0 for k, _ in self._pairs)
+        return all(c == 0 or other.count(k) == 0 for k, c in self._pairs)
     def __eq__(self, other):
         return isinstance(other, _DafnyMultiSet) and self.issubset(other, False) and other.issubset(self, False)
     def __ne__(self, other): return not self.__eq__(other)
@@ -424,18 +466,18 @@ class _DafnyMap:
         for ek, _ in self._entries:
             yield ek
     def keys(self):
-        return _DafnySet._from_unique([ek for ek, _ in self._entries])
+        return _DafnySet([ek for ek, _ in self._entries])
     def values(self):
         return _DafnySet(ev for _, ev in self._entries)
     def items(self):
-        return _DafnySet._from_unique([_DafnyTuple((ek, ev)) for ek, ev in self._entries])
+        return _DafnySet([_DafnyTuple((ek, ev)) for ek, ev in self._entries])
     def update(self, k, v):
         arr = list(self._entries)
         _DafnyMap._put(arr, k, v)
         return _DafnyMap._from_unique(arr)
     def union(self, other):
         arr = list(self._entries)
-        for k, v in other._entries:
+        for k, v in other.items():
             _DafnyMap._put(arr, k, v)
         return _DafnyMap._from_unique(arr)
     def diff(self, keys):
@@ -530,19 +572,16 @@ def _dafny_str(v):
     if isinstance(v, str):
         return "[" + ", ".join("'" + _dafny_escape_char(c) + "'" for c in v) + "]"
     if isinstance(v, _DafnySet):
-        elems = sorted(v._elems, key=cmp_to_key(lambda a, b: _dafny_cmp(a, b) or 0))
-        return "{" + ", ".join(_dafny_str(x) for x in elems) + "}"
+        return "{" + ", ".join(_dafny_str(x) for x in v) + "}"
     if isinstance(v, _DafnyMultiSet):
-        pairs = sorted(v._pairs, key=cmp_to_key(lambda a, b: _dafny_cmp(a[0], b[0]) or 0))
         items = []
-        for k, c in pairs:
+        for k, c in v._pairs:
             ks = _dafny_str(k)
             for _ in range(c):
                 items.append(ks)
         return "multiset{" + ", ".join(items) + "}"
     if isinstance(v, _DafnyMap):
-        entries = sorted(v._entries, key=cmp_to_key(lambda a, b: _dafny_cmp(a[0], b[0]) or 0))
-        return "map[" + ", ".join(f"{_dafny_str(k)} := {_dafny_str(val)}" for k, val in entries) + "]"
+        return "map[" + ", ".join(f"{_dafny_str(k)} := {_dafny_str(val)}" for k, val in v.items()) + "]"
     if hasattr(v, "_dafny_dt"):
         if v._unwrapped and len(v._fields) == 1:
             return _dafny_str(getattr(v, v._fields[0]))
@@ -587,8 +626,14 @@ def _dafny_print_str(v):
         return "".join(_dafny_char_val(c) for c in v)
     return _dafny_str_raw(v)
 
+# Joins the two parts of each surrogate pair, and replaces a part that has no partner.
+def _dafny_join_surrogates(s):
+    if _dafny_unicode_char or s.isascii():
+        return s
+    return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
 def _dafny_print(*args):
-    sys.stdout.write("".join(_dafny_str_raw(a) for a in args))
+    sys.stdout.write("".join(_dafny_join_surrogates(_dafny_str_raw(a)) for a in args))
 
 def _dafny_div(a, b):
     if isinstance(a, _DafnyReal) and isinstance(b, _DafnyReal):
@@ -695,9 +740,9 @@ def _dafny_seq_update(s, idx, val):
 
 def _dafny_iter_coll(c):
     if isinstance(c, _DafnySet):
-        return c._elems
+        return list(c)
     if isinstance(c, _DafnyMap):
-        return [k for k, _ in c._entries]
+        return list(c.keys())
     if isinstance(c, _DafnyMultiSet):
         return [k for k, cnt in c._pairs if cnt > 0]
     if isinstance(c, str):
@@ -735,10 +780,9 @@ def _dafny_dt_update(v, /, **kwargs):
     return type(v)(*(kwargs.get(f, getattr(v, f)) for f in v._fields))
 
 def _dafny_subsets(sup, strict=False):
-    elems = sup._elems
-    lim = 1 << len(elems)
-    if strict:
-        lim -= 1
-    for mask in range(lim):
-        yield _DafnySet._from_unique([e for i, e in enumerate(elems) if (mask >> i) & 1])
+    from itertools import combinations
+    elems = list(sup)
+    for n in range(len(elems) + (0 if strict else 1)):
+        for part in combinations(elems, n):
+            yield _DafnySet(part)
 "#;

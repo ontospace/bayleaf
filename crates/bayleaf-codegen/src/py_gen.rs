@@ -147,17 +147,17 @@ pub fn emit_python(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<St
 
 impl<'a> TestTarget<'a> for PyGen<'a> {
     const SYNTAX: TestSyntax = TestSyntax {
-        begin: r#"_success = True"#,
-        try_open: r#"try:"#,
+        begin: r"_success = True",
+        try_open: r"try:",
         catch: &[
-            r#"except _DafnyHalt as _e:"#,
+            r"except _DafnyHalt as _e:",
             r#"    _dafny_print("FAILED\n\t" + str(_e) + "\n")"#,
-            r#"    _success = False"#,
+            r"    _success = False",
         ],
-        if_open: (r#"if "#, r#":"#),
-        if_else: r#"else:"#,
-        if_close: r#""#,
-        fail: r#"_success = False"#,
+        if_open: (r"if ", r":"),
+        if_else: r"else:",
+        if_close: r"",
+        fail: r"_success = False",
         finish: (r#"if not _success: raise _DafnyHalt(""#, r#"")"#),
     };
 
@@ -2245,7 +2245,7 @@ fn py_collection_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, Str
                 return Err("infinite set (`iset`) is not supported in Python codegen".to_owned());
             }
             let es = py_exprs(g, elems)?;
-            Ok(format!("_DafnySet([{}])", es.join(", ")))
+            Ok(format!("_DafnySet.display([{}])", es.join(", ")))
         }
         TypedExprKind::MultiSetDisplay(elems) => {
             let es = py_exprs(g, elems)?;

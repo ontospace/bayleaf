@@ -289,18 +289,18 @@ fn emit_top_consts(g: &mut CsGen<'_>, opts: &CodegenOptions) -> Result<(), Strin
 
 impl<'a> TestTarget<'a> for CsGen<'a> {
     const SYNTAX: TestSyntax = TestSyntax {
-        begin: r#"var _success = true;"#,
-        try_open: r#"try {"#,
+        begin: r"var _success = true;",
+        try_open: r"try {",
         catch: &[
-            r#"} catch (DafnyHalt _e) {"#,
+            r"} catch (DafnyHalt _e) {",
             r#"    Console.Write("FAILED\n\t" + _e.Message + "\n");"#,
-            r#"    _success = false;"#,
-            r#"}"#,
+            r"    _success = false;",
+            r"}",
         ],
-        if_open: (r#"if ("#, r#") {"#),
-        if_else: r#"} else {"#,
-        if_close: r#"}"#,
-        fail: r#"_success = false;"#,
+        if_open: (r"if (", r") {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false;",
         finish: (r#"if (!_success) throw new DafnyHalt(""#, r#"");"#),
     };
 
@@ -326,25 +326,23 @@ fn emit_cs_main(g: &mut CsGen<'_>, opts: &CodegenOptions) -> Result<(), String> 
         emit_tests(g)?;
         g.ctx.dedent();
         g.ctx.line("});");
-    } else {
-        if let Some(main_m) = g.ctx.cp.main_method {
-            let mname = g.ctx.method_name(main_m.id);
-            let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-                "DafnyMainArgs(args)"
-            } else {
-                ""
-            };
-            let callee = match main_m.enclosing_datatype {
-                Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
-                Some(cid) => format!("new {}().{mname}", g.ctx.ty_name(cid)),
-                None => mname,
-            };
-            g.ctx.line(&format!(
-                "return DafnyRunMain(() => {{ {callee}({arg}); }});"
-            ));
+    } else if let Some(main_m) = g.ctx.cp.main_method {
+        let mname = g.ctx.method_name(main_m.id);
+        let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
+            "DafnyMainArgs(args)"
         } else {
-            g.ctx.line("return 0;");
-        }
+            ""
+        };
+        let callee = match main_m.enclosing_datatype {
+            Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
+            Some(cid) => format!("new {}().{mname}", g.ctx.ty_name(cid)),
+            None => mname,
+        };
+        g.ctx.line(&format!(
+            "return DafnyRunMain(() => {{ {callee}({arg}); }});"
+        ));
+    } else {
+        g.ctx.line("return 0;");
     }
     g.ctx.dedent();
     g.ctx.line("}");

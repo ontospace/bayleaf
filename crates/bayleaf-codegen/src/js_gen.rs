@@ -414,8 +414,9 @@ const _dafny = {
     return { _dafnyMap: res };
   },
   mapUnion(a, b) {
-    const res = a._dafnyMap.slice();
-    for (const [k, v] of b._dafnyMap) _dafny.mapPut(res, k, v);
+    // The entries of the right side come first, as in Dafny.
+    const res = b._dafnyMap.slice();
+    for (const [k, v] of a._dafnyMap) if (!_dafny.mapHas(b, k)) res.push([k, v]);
     return { _dafnyMap: res };
   },
   mapDiff(a, keys) {
@@ -494,19 +495,19 @@ pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
 
 impl<'a> TestTarget<'a> for JsGen<'a> {
     const SYNTAX: TestSyntax = TestSyntax {
-        begin: r#"let _success = true;"#,
-        try_open: r#"try {"#,
+        begin: r"let _success = true;",
+        try_open: r"try {",
         catch: &[
-            r#"} catch (_e) {"#,
-            r#"    if (!(_e instanceof _dafny.HaltException)) throw _e;"#,
+            r"} catch (_e) {",
+            r"    if (!(_e instanceof _dafny.HaltException)) throw _e;",
             r#"    process.stdout.write("FAILED\n\t" + _e.message + "\n");"#,
-            r#"    _success = false;"#,
-            r#"}"#,
+            r"    _success = false;",
+            r"}",
         ],
-        if_open: (r#"if ("#, r#") {"#),
-        if_else: r#"} else {"#,
-        if_close: r#"}"#,
-        fail: r#"_success = false;"#,
+        if_open: (r"if (", r") {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false;",
         finish: (
             r#"if (!_success) throw new _dafny.HaltException(""#,
             r#"");"#,
@@ -2940,13 +2941,19 @@ fn js_control_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String
         TypedExprKind::Lambda { params, body, .. } => {
             let mut bound: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
             bound.extend(g.ghost_locals.iter().copied());
-            let captures: Vec<String> = collect_free_locals(body, &bound)
+            let mut captures: Vec<String> = collect_free_locals(body, &bound)
                 .into_iter()
                 .filter_map(|(id, _)| {
                     let resolved = g.ctx.resolve_local_id(id);
                     g.ctx.locals.get(&resolved).cloned()
                 })
                 .collect();
+            // A tail call assigns to the receiver, so a closure must keep its own copy.
+            if let Some(this) = &g.this_override
+                && crate::dast::expr_uses_this(body)
+            {
+                captures.push(this.clone());
+            }
             let ps: Vec<String> = params
                 .iter()
                 .filter(|p| !p.is_ghost)

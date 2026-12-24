@@ -7,7 +7,7 @@ pub fn go_ident(raw: &str) -> String {
     let s = sanitize_ident(raw, GO_RESERVED);
     if matches!(
         s.as_str(),
-        "fmt" | "big" | "os" | "sort" | "strings" | "utf16" | "init" | "main"
+        "fmt" | "big" | "os" | "strings" | "utf16" | "init" | "main"
     ) {
         format!("d_{s}")
     } else {
@@ -725,10 +725,13 @@ func (m DafnyMultiSet) TotalCount() *big.Int {
 	return s
 }
 func (m DafnyMultiSet) Update(k any, n *big.Int) DafnyMultiSet {
-	ps := make([]DafnyPair, 0, len(m.Pairs)+1)
-	for _, p := range m.Pairs {
-		if !DafnyEq(p.Key, k) {
-			ps = append(ps, p)
+	ps := make([]DafnyPair, len(m.Pairs), len(m.Pairs)+1)
+	copy(ps, m.Pairs)
+	for i := range ps {
+		// A key keeps its place when its count becomes zero.
+		if DafnyEq(ps[i].Key, k) {
+			ps[i] = DafnyPair{Key: k, Val: new(big.Int).Set(n)}
+			return DafnyMultiSet{Pairs: ps}
 		}
 	}
 	if n.Sign() > 0 {
@@ -738,8 +741,15 @@ func (m DafnyMultiSet) Update(k any, n *big.Int) DafnyMultiSet {
 }
 func (m DafnyMultiSet) Union(other DafnyMultiSet) DafnyMultiSet {
 	ps := make([]DafnyPair, 0, len(m.Pairs)+len(other.Pairs))
-	ps = append(ps, m.Pairs...)
+	for _, p := range m.Pairs {
+		if p.Val.(*big.Int).Sign() > 0 {
+			ps = append(ps, p)
+		}
+	}
 	for _, p := range other.Pairs {
+		if p.Val.(*big.Int).Sign() == 0 {
+			continue
+		}
 		ps = dafnyAddCount(ps, p.Key, p.Val.(*big.Int))
 	}
 	return DafnyMultiSet{Pairs: ps}
@@ -778,7 +788,7 @@ func (m DafnyMultiSet) IsSubset(other DafnyMultiSet, strict bool) bool {
 }
 func (m DafnyMultiSet) IsDisjoint(other DafnyMultiSet) bool {
 	for _, p := range m.Pairs {
-		if other.CountOf(p.Key).Sign() > 0 {
+		if p.Val.(*big.Int).Sign() > 0 && other.CountOf(p.Key).Sign() > 0 {
 			return false
 		}
 	}
@@ -832,9 +842,12 @@ func (m DafnyMap) Update(k any, v any) DafnyMap {
 }
 func (m DafnyMap) Union(other DafnyMap) DafnyMap {
 	es := make([]DafnyPair, 0, len(m.Entries)+len(other.Entries))
-	es = append(es, m.Entries...)
-	for _, p := range other.Entries {
-		es = dafnyPut(es, p)
+	// The entries of the right side come first, as in Dafny.
+	es = append(es, other.Entries...)
+	for _, p := range m.Entries {
+		if !other.Contains(p.Key) {
+			es = append(es, p)
+		}
 	}
 	return DafnyMap{Entries: es}
 }
@@ -1261,27 +1274,15 @@ func DafnyToString(v any) string {
 	case string:
 		return DafnyStrFromString(x).SeqString()
 	case DafnySet:
-		sorted := make([]any, len(x.Elems))
-		copy(sorted, x.Elems)
-		sort.SliceStable(sorted, func(i, j int) bool {
-			d, ok := DafnyCmp(sorted[i], sorted[j])
-			return ok && d < 0
-		})
-		parts := make([]string, len(sorted))
-		for i, e := range sorted {
+		parts := make([]string, len(x.Elems))
+		for i, e := range x.Elems {
 			parts[i] = DafnyToString(e)
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	case DafnyMultiSet:
-		sorted := make([]DafnyPair, len(x.Pairs))
-		copy(sorted, x.Pairs)
-		sort.SliceStable(sorted, func(i, j int) bool {
-			d, ok := DafnyCmp(sorted[i].Key, sorted[j].Key)
-			return ok && d < 0
-		})
 		parts := make([]string, 0)
 		one := big.NewInt(1)
-		for _, p := range sorted {
+		for _, p := range x.Pairs {
 			ks := DafnyToString(p.Key)
 			cnt := p.Val.(*big.Int)
 			for j := big.NewInt(0); j.Cmp(cnt) < 0; j.Add(j, one) {
@@ -1290,14 +1291,8 @@ func DafnyToString(v any) string {
 		}
 		return "multiset{" + strings.Join(parts, ", ") + "}"
 	case DafnyMap:
-		sorted := make([]DafnyPair, len(x.Entries))
-		copy(sorted, x.Entries)
-		sort.SliceStable(sorted, func(i, j int) bool {
-			d, ok := DafnyCmp(sorted[i].Key, sorted[j].Key)
-			return ok && d < 0
-		})
-		parts := make([]string, len(sorted))
-		for i, p := range sorted {
+		parts := make([]string, len(x.Entries))
+		for i, p := range x.Entries {
 			parts[i] = DafnyToString(p.Key) + " := " + DafnyToString(p.Val)
 		}
 		return "map[" + strings.Join(parts, ", ") + "]"

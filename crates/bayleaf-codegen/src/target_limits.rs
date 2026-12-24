@@ -10,10 +10,9 @@ pub const MAX_RUST_BV_WIDTH: u32 = 128;
 const FEATURE: &str = "Feature not supported for this compilation target:";
 
 pub fn check_java(cp: &CompiledProgram<'_>) -> Result<(), String> {
-    match iterators(cp).next() {
-        Some(at) => Err(error_at(cp, at, &format!("{FEATURE} Iterators"))),
-        None => Ok(()),
-    }
+    iterators(cp).next().map_or(Ok(()), |at| {
+        Err(error_at(cp, at, &format!("{FEATURE} Iterators")))
+    })
 }
 
 pub fn check_rust(cp: &CompiledProgram<'_>) -> Result<(), String> {
@@ -71,6 +70,8 @@ pub fn object_without_constructor(
     at: Span,
     ty: &bayleaf_resolve::types::Ty,
 ) -> String {
+    // Dafny reports the token `new`.
+    let at = Span::new(at.file, at.start, at.start.saturating_add(3).min(at.end));
     error_at(
         cp,
         at,
@@ -97,10 +98,10 @@ fn iterators<'a>(cp: &'a CompiledProgram<'a>) -> impl Iterator<Item = Span> + 'a
 }
 
 fn error_at(cp: &CompiledProgram<'_>, span: Span, message: &str) -> String {
-    match cp.sources {
-        Some(s) => Diagnostic::error(span, message).render(s.map, s.use_basename, s.show_snippets),
-        None => format!("(0,-1): Error: {message}"),
-    }
+    cp.sources.map_or_else(
+        || format!("(0,-1): Error: {message}"),
+        |s| Diagnostic::error(span, message).render(s.map, s.use_basename, s.show_snippets),
+    )
 }
 
 /// The location of the name of a declaration.

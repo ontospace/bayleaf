@@ -79,6 +79,7 @@ function FastSum(n: nat): nat
 
 class Counter {
   var count: int
+  constructor () { count := 0; }
   method Inc(delta: int)
     modifies this
   {
@@ -89,7 +90,7 @@ class Counter {
 method Main() {
   print "Hello, Dafny! ", true, " ", -7 / 3, " ", -7 % 3, "\n";
   print "Fib(7)=", Fib(7), " Sum(5)=", FastSum(5), "\n";
-  var c := new Counter;
+  var c := new Counter();
   c.Inc(10);
   c.Inc(5);
   print "Counter=", c.count, "\n";

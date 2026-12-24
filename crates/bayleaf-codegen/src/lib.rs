@@ -124,12 +124,19 @@ pub fn compile_with_sources(
     };
 
     match opts.target {
-        Target::Rs => target_limits::check_rust(&compiled)?,
         Target::Java => target_limits::check_java(&compiled)?,
-        Target::Js | Target::Py | Target::Go | Target::Cs => {}
+        Target::Rs | Target::Js | Target::Py | Target::Go | Target::Cs => {}
     }
     let source = match opts.target {
-        Target::Rs => rust_gen::emit_rust(&compiled, opts)?,
+        Target::Rs => target_limits::check_rust(&compiled)
+            .and_then(|()| rust_gen::emit_rust(&compiled, opts))
+            .map_err(|error| {
+                // Dafny compiles the functions and methods of a module before its types.
+                rust_gen::check_module_members(&compiled, opts)
+                    .err()
+                    .filter(|first| first.contains("): Error: "))
+                    .unwrap_or(error)
+            })?,
         Target::Js => js_gen::emit_js(&compiled, opts)?,
         Target::Py => py_gen::emit_python(&compiled, opts)?,
         Target::Go => go_gen::emit_go(&compiled, opts)?,

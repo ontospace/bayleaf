@@ -768,7 +768,7 @@ pub const CS_PRELUDE: &str = r#"
         return hashCode;
     }
     // Null comes first, and values with equal hash codes stay in insertion order.
-    private static IEnumerable<T> DafnyPrintOrder<T>(IEnumerable<T> items, Func<T, object?> key) =>
+    private static IEnumerable<T> DafnyHashOrder<T>(IEnumerable<T> items, Func<T, object?> key) =>
         items.OrderBy(x => key(x) is null ? 0 : 1).ThenBy(x => DafnyHash(key(x)));
 
     public static string DafnyToString(object? v) {
@@ -783,18 +783,18 @@ pub const CS_PRELUDE: &str = r#"
         if (v is DafnyStr s) return s.SeqString();
         if (v is string st) return DafnyStr.FromString(st).SeqString();
         if (v is DafnySet ds) {
-            return "{" + string.Join(", ", DafnyPrintOrder(ds.Elems, x => x).Select(DafnyToString)) + "}";
+            return "{" + string.Join(", ", DafnyHashOrder(ds.Elems, x => x).Select(DafnyToString)) + "}";
         }
         if (v is DafnyMultiSet ms) {
             var parts = new List<string>();
-            foreach (var (key, cnt) in DafnyPrintOrder(ms.Pairs, p => p.Key)) {
+            foreach (var (key, cnt) in DafnyHashOrder(ms.Pairs, p => p.Key)) {
                 var ks = DafnyToString(key);
                 for (BigInteger j = 0; j < cnt; j++) parts.Add(ks);
             }
             return "multiset{" + string.Join(", ", parts) + "}";
         }
         if (v is DafnyMap mp) {
-            var parts = DafnyPrintOrder(mp.Entries, p => p.Key)
+            var parts = DafnyHashOrder(mp.Entries, p => p.Key)
                 .Select(p => DafnyToString(p.Key) + " := " + DafnyToString(p.Val));
             return "map[" + string.Join(", ", parts) + "]";
         }
@@ -1008,7 +1008,7 @@ pub const CS_PRELUDE: &str = r#"
     }
     public static IEnumerable<object?> DafnyIterColl(object? c) {
         c = DafnyForce(c);
-        if (c is DafnySet s) return s.Elems;
+        if (c is DafnySet s) return DafnyHashOrder(s.Elems, x => x);
         if (c is DafnySeq q) return q.Elems;
         if (c is DafnyStr st) {
             var list = new List<object?>(st.Codes.Length);
@@ -1017,12 +1017,12 @@ pub const CS_PRELUDE: &str = r#"
         }
         if (c is DafnyMap m) {
             var list = new List<object?>(m.Entries.Count);
-            foreach (var (k, _) in m.Entries) list.Add(k);
+            foreach (var (k, _) in DafnyHashOrder(m.Entries, p => p.Key)) list.Add(k);
             return list;
         }
         if (c is DafnyMultiSet ms) {
             var list = new List<object?>(ms.Pairs.Count);
-            foreach (var (k, cnt) in ms.Pairs) if (cnt > 0) list.Add(k);
+            foreach (var (k, cnt) in DafnyHashOrder(ms.Pairs, p => p.Key)) if (cnt > 0) list.Add(k);
             return list;
         }
         return Array.Empty<object?>();

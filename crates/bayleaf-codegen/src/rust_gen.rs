@@ -621,6 +621,8 @@ impl DafnyInt {
         }
     }
 }
+fn dafny_div(a: DafnyInt, b: DafnyInt) -> DafnyInt { a.div_euclid(b) }
+fn dafny_mod(a: DafnyInt, b: DafnyInt) -> DafnyInt { a.rem_euclid(b) }
 impl Default for DafnyInt {
     fn default() -> Self { Self::S(0) }
 }
@@ -987,19 +989,7 @@ fn dafny_map_update<K: Ord + Clone, V: Clone>(mut m: BTreeMap<K, V>, k: K, v: V)
 /// # Errors
 /// Returns an error if an unsupported target construct is encountered.
 pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String, String> {
-    let mut g = RustGen {
-        ctx: CodegenCtx::new(cp, RUST_CFG),
-        unicode_char: opts.unicode_char,
-        impl_kind: ImplKind::None,
-        owner_def_id: None,
-        ghost_locals: HashSet::new(),
-        hoisted_locals: HashMap::new(),
-        abstract_dead: compute_abstract_bodyless_callers(cp),
-        type_param_defaults: HashMap::new(),
-        in_scope_type_params: HashSet::new(),
-        this_override: None,
-        tail_target: None,
-    };
+    let mut g = new_rust_gen(cp, opts);
     g.ctx.writer.push_str(RUST_PRELUDE);
     g.ctx.writer.push_str(crate::rust_poly::RUST_POLY_PRELUDE);
     g.ctx.blank();
@@ -1029,28 +1019,57 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
             emit_const(&mut g, c)?;
         }
     }
-    for f in &cp.program.functions {
-        if f.enclosing_datatype.is_none()
-            && g.ctx.is_fn_emitted(f)
-            && !g.abstract_dead.contains(&f.id)
-        {
-            emit_function(&mut g, f, ImplKind::None)?;
-        }
-    }
-    for m in &cp.program.methods {
-        if m.enclosing_datatype.is_none()
-            && g.ctx.is_method_emitted(m)
-            && !g.abstract_dead.contains(&m.id)
-        {
-            emit_method(&mut g, m, ImplKind::None)?;
-        }
-    }
-
+    emit_module_members(&mut g)?;
     emit_rust_entry(&mut g, opts)?;
     if let Some(width) = g.ctx.wide_bv.get() {
         return Err(wide_bit_vector(cp, width));
     }
     Ok(g.ctx.writer.finish())
+}
+
+/// Emits the functions and methods that are not members of a type.
+fn emit_module_members(g: &mut RustGen<'_>) -> Result<(), String> {
+    for f in &g.ctx.cp.program.functions {
+        if f.enclosing_datatype.is_none()
+            && g.ctx.is_fn_emitted(f)
+            && !g.abstract_dead.contains(&f.id)
+        {
+            emit_function(g, f, ImplKind::None)?;
+        }
+    }
+    for m in &g.ctx.cp.program.methods {
+        if m.enclosing_datatype.is_none()
+            && g.ctx.is_method_emitted(m)
+            && !g.abstract_dead.contains(&m.id)
+        {
+            emit_method(g, m, ImplKind::None)?;
+        }
+    }
+    Ok(())
+}
+
+fn new_rust_gen<'a>(cp: &'a CompiledProgram<'a>, opts: &CodegenOptions) -> RustGen<'a> {
+    RustGen {
+        ctx: CodegenCtx::new(cp, RUST_CFG),
+        unicode_char: opts.unicode_char,
+        impl_kind: ImplKind::None,
+        owner_def_id: None,
+        ghost_locals: HashSet::new(),
+        hoisted_locals: HashMap::new(),
+        abstract_dead: compute_abstract_bodyless_callers(cp),
+        type_param_defaults: HashMap::new(),
+        in_scope_type_params: HashSet::new(),
+        this_override: None,
+        tail_target: None,
+    }
+}
+
+/// Finds the first error in the code that `emit_module_members` emits.
+///
+/// # Errors
+/// Returns that error.
+pub fn check_module_members(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<(), String> {
+    emit_module_members(&mut new_rust_gen(cp, opts))
 }
 
 /// A new local named `name` with the type of `expr`.
@@ -1071,14 +1090,14 @@ fn expect_operand(g: &mut RustGen<'_>, name: &str, expr: &TypedExpr) -> TypedExp
 
 impl<'a> TestTarget<'a> for RustGen<'a> {
     const SYNTAX: TestSyntax = TestSyntax {
-        begin: r#"let mut _success = true;"#,
-        try_open: r#"{"#,
-        catch: &[r#"}"#],
-        if_open: (r#"if "#, r#" {"#),
-        if_else: r#"} else {"#,
-        if_close: r#"}"#,
-        fail: r#"_success = false;"#,
-        finish: (r#"if !_success { panic!("Halt"); } // "#, r#""#),
+        begin: r"let mut _success = true;",
+        try_open: r"{",
+        catch: &[r"}"],
+        if_open: (r"if ", r" {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false;",
+        finish: (r#"if !_success { panic!("Halt"); } // "#, r""),
     };
 
     fn ctx(&mut self) -> &mut CodegenCtx<'a> {
@@ -1858,6 +1877,11 @@ fn emit_class_computed_const(
     let prev_this = g.this_override.take();
     g.impl_kind = ImplKind::Class;
     g.this_override = Some("_dafny_this.clone()".to_owned());
+    g.ctx.line(&format!(
+        "fn _get_{fname}(_dafny_this: DafnyRef<Self>) -> {cty} {{"
+    ));
+    g.ctx.indent();
+    crate::rust_poly::emit_inherited_trait_this_binding(g, c.enclosing_type, false);
     let val = (|| -> Result<String, String> {
         let raw = rust_expr(g, init)?;
         crate::rust_poly::rust_coerce(g, &raw, &init.ty, &c.ty)
@@ -1865,10 +1889,9 @@ fn emit_class_computed_const(
     g.impl_kind = prev_impl;
     g.this_override = prev_this;
     g.ctx.tp_subst = prev_subst;
-    g.ctx.line(&format!(
-        "fn _get_{fname}(_dafny_this: DafnyRef<Self>) -> {cty} {{ {} }}",
-        val?
-    ));
+    g.ctx.line(&val?);
+    g.ctx.dedent();
+    g.ctx.line("}");
     Ok(())
 }
 
@@ -2673,10 +2696,7 @@ fn emit_block_stmt(
 /// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
 /// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
 fn rust_guard(g: &mut RustGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
-    match cond {
-        None => Ok(star.to_string()),
-        Some(c) => rust_expr(g, c),
-    }
+    cond.map_or_else(|| Ok(star.to_string()), |c| rust_expr(g, c))
 }
 
 fn emit_if_stmt(
@@ -4064,6 +4084,61 @@ fn rust_if_expr(
     Ok(format!("if {cs} {{ {ts} }} else {{ {es} }}"))
 }
 
+fn rust_lambda_expr(
+    g: &mut RustGen<'_>,
+    params: &[VarDeclHir],
+    body: &TypedExpr,
+    ty: &Ty,
+) -> Result<String, String> {
+    let non_ghost: Vec<&VarDeclHir> = params.iter().filter(|p| !p.is_ghost).collect();
+    let ptys: Vec<String> = non_ghost
+        .iter()
+        .map(|p| rust_ty(g.ctx.cp, &g.ctx, &p.ty))
+        .collect();
+    let ps: Vec<String> = non_ghost
+        .iter()
+        .map(|p| {
+            format!(
+                "{}: {}",
+                g.ctx.local_name(p),
+                rust_ty(g.ctx.cp, &g.ctx, &p.ty)
+            )
+        })
+        .collect();
+    let rty = match g.ctx.cp.unwrap_ty(ty) {
+        Ty::Arrow { ret, .. } => rust_ty(g.ctx.cp, &g.ctx, ret),
+        _ => rust_ty(g.ctx.cp, &g.ctx, &body.ty),
+    };
+    let mut bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
+    bound_ids.extend(g.ghost_locals.iter().copied());
+    let mut clones = Vec::new();
+    let captured = if expr_uses_this(body) {
+        g.capture_this()
+    } else {
+        None
+    };
+    clones.extend(captured.iter().map(|(stmt, _)| stmt.clone()));
+    for (fid, fname) in collect_free_locals(body, &bound_ids) {
+        let lname = g.ctx.lookup_local(fid, &fname);
+        clones.push(format!("let {lname} = {lname}.clone();"));
+    }
+    let b = rust_expr(g, body);
+    if let Some((_, prev)) = captured {
+        g.this_override = prev;
+    }
+    let b = b?;
+    let fn_expr = format!(
+        "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {b}))",
+        ptys.join(", "),
+        ps.join(", ")
+    );
+    if clones.is_empty() {
+        Ok(fn_expr)
+    } else {
+        Ok(format!("{{ {} {fn_expr} }}", clones.join(" ")))
+    }
+}
+
 fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::If {
@@ -4079,55 +4154,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             ..
         } => rust_let_expr(g, *is_such_that, vars, rhs, body),
         TypedExprKind::Match { scrutinee, cases } => rust_match_expr(g, scrutinee, cases, &expr.ty),
-        TypedExprKind::Lambda { params, body, .. } => {
-            let non_ghost: Vec<&VarDeclHir> = params.iter().filter(|p| !p.is_ghost).collect();
-            let ptys: Vec<String> = non_ghost
-                .iter()
-                .map(|p| rust_ty(g.ctx.cp, &g.ctx, &p.ty))
-                .collect();
-            let ps: Vec<String> = non_ghost
-                .iter()
-                .map(|p| {
-                    format!(
-                        "{}: {}",
-                        g.ctx.local_name(p),
-                        rust_ty(g.ctx.cp, &g.ctx, &p.ty)
-                    )
-                })
-                .collect();
-            let rty = match g.ctx.cp.unwrap_ty(&expr.ty) {
-                Ty::Arrow { ret, .. } => rust_ty(g.ctx.cp, &g.ctx, ret),
-                _ => rust_ty(g.ctx.cp, &g.ctx, &body.ty),
-            };
-            let mut bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
-            bound_ids.extend(g.ghost_locals.iter().copied());
-            let mut clones = Vec::new();
-            let captured = if expr_uses_this(body) {
-                g.capture_this()
-            } else {
-                None
-            };
-            clones.extend(captured.iter().map(|(stmt, _)| stmt.clone()));
-            for (fid, fname) in collect_free_locals(body, &bound_ids) {
-                let lname = g.ctx.lookup_local(fid, &fname);
-                clones.push(format!("let {lname} = {lname}.clone();"));
-            }
-            let b = rust_expr(g, body);
-            if let Some((_, prev)) = captured {
-                g.this_override = prev;
-            }
-            let b = b?;
-            let fn_expr = format!(
-                "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {b}))",
-                ptys.join(", "),
-                ps.join(", ")
-            );
-            if clones.is_empty() {
-                Ok(fn_expr)
-            } else {
-                Ok(format!("{{ {} {fn_expr} }}", clones.join(" ")))
-            }
-        }
+        TypedExprKind::Lambda { params, body, .. } => rust_lambda_expr(g, params, body, &expr.ty),
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
             if is_ghost_stmt_in(g.ctx.cp, stmt) {
                 let s = rust_expr(g, inner)?;

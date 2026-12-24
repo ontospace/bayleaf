@@ -110,8 +110,8 @@ fn call_stmts(
     };
     let mut stmts = Vec::new();
     let mut outs = Vec::new();
-    let mut result = None;
-    if let Some(ret) = method.returns.first().filter(|r| !r.is_ghost) {
+    let ret = method.returns.first().filter(|r| !r.is_ghost);
+    let result = ret.map(|ret| {
         let offset = u32::try_from(idx).unwrap_or(0);
         let id = LocalId(cp.program.next_local_id.saturating_add(offset));
         let name = format!("result{idx}");
@@ -129,12 +129,12 @@ fn call_stmts(
             ret.ty.clone(),
             method.span,
         ));
-        result = Some(TypedExpr {
+        TypedExpr {
             kind: TypedExprKind::Local(id, name),
             ty: ret.ty.clone(),
             span: method.span,
-        });
-    }
+        }
+    });
     stmts.push(stmt(TypedStmtKind::MethodCall {
         method: method.id,
         type_args: Vec::new(),
