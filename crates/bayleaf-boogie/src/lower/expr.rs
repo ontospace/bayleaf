@@ -6394,7 +6394,7 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     );
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
-        wf_argument_type(ctx, a, &la, &p.ty, &mapping, out);
+        wf_argument_type(ctx, a, &la, &p.ty, &mapping, ARGUMENT_TYPE, out);
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
     }
     let owner_tags = ctx.owner_tag_args(callee.enclosing_datatype, callee.is_static, owner_args);
@@ -7912,6 +7912,9 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
     call_args.push(coerced);
 }
 
+const ARGUMENT_TYPE: &str = "argument might not satisfy parameter type";
+const VALUE_TYPE: &str = "value might not satisfy type";
+
 /// Checks that argument `a`, with the value `value`, has the type of its parameter in this call.
 fn wf_argument_type(
     ctx: &LowerCtx<'_>,
@@ -7919,12 +7922,13 @@ fn wf_argument_type(
     value: &BoogieExpr,
     param_ty: &Ty,
     type_args: &[(u32, Ty)],
+    message: &str,
     out: &mut Vec<WfItem>,
 ) {
     if let Some((ty, constraint)) = ctx.argument_constraint(value, a, param_ty, type_args) {
         out.push(WfItem::Assert(
             a.span,
-            format!("argument might not satisfy parameter type '{ty}'"),
+            format!("{message} '{ty}'"),
             constraint,
         ));
     }
@@ -7973,7 +7977,7 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
             ));
         }
         let coerced = if let Some(p) = callee.params.get(i) {
-            wf_argument_type(ctx, a, &la, &p.ty, type_args, out);
+            wf_argument_type(ctx, a, &la, &p.ty, type_args, ARGUMENT_TYPE, out);
             ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
         } else {
             la
@@ -8183,7 +8187,7 @@ fn wf_datatype_update_values<S: BuildHasher + Clone>(
             .find(|p| p.name == *name);
         if let Some(field) = field {
             let lv = lower_expr(ctx, value, env, None);
-            wf_argument_type(ctx, value, &lv, &field.ty, &mapping, out);
+            wf_argument_type(ctx, value, &lv, &field.ty, &mapping, VALUE_TYPE, out);
         }
     }
 }
@@ -8207,7 +8211,7 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     if let Ty::Arrow { params, .. } = callee.ty.unwrap_subset_base() {
         for (param_ty, a) in params.iter().zip(args) {
             let la = lower_expr(ctx, a, env, None);
-            wf_argument_type(ctx, a, &la, param_ty, &[], out);
+            wf_argument_type(ctx, a, &la, param_ty, &[], ARGUMENT_TYPE, out);
         }
     }
     if let Ty::Arrow { kind, params, .. } = callee.ty.unwrap_subset_base()
@@ -8630,7 +8634,7 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                 let mapping = type_param_mapping(&dt.type_params, type_args);
                 for (field, x) in ctor.params.iter().zip(xs) {
                     let lx = lower_expr(ctx, x, env, None);
-                    wf_argument_type(ctx, x, &lx, &field.ty, &mapping, out);
+                    wf_argument_type(ctx, x, &lx, &field.ty, &mapping, VALUE_TYPE, out);
                 }
             }
         }

@@ -188,6 +188,10 @@ pub(super) fn heap_monotonic_axiom(
     }
 }
 
+const fn is_partial_arrow(ty: &Ty) -> bool {
+    matches!(ty, Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Pure))
+}
+
 /// The two types have the same values. The kind of an arrow type (`->`, `-->`, `~>`) is not part of
 /// the comparison: the preconditions of calls depend on it, and not the type of the result.
 fn same_value_type(a: &Ty, b: &Ty) -> bool {
@@ -379,6 +383,7 @@ fn collect_class_type_params(
 
 impl<'a> LowerCtx<'a> {
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
         let datatypes_by_id = prog.program.datatypes.iter().map(|d| (d.id, d)).collect();
         let subsets_by_id: HashMap<DefId, &SubsetTypeHir> =
@@ -1342,11 +1347,7 @@ impl<'a> LowerCtx<'a> {
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        let is_partial = matches!(
-            dst_ty,
-            Ty::Arrow { kind, .. } if *kind != bayleaf_syntax::ArrowKind::Pure
-        );
-        if is_partial && same_value_type(&e.ty, dst_ty) && has_checked_type(e) {
+        if is_partial_arrow(dst_ty) && same_value_type(&e.ty, dst_ty) && has_checked_type(e) {
             return None;
         }
         self.assert_type_constraint(value, &e.ty, dst_ty)
@@ -1364,24 +1365,32 @@ impl<'a> LowerCtx<'a> {
     ) -> Option<(Ty, BoogieExpr)> {
         let ty = param_ty.substitute_params(type_args);
         if same_value_type(&arg.ty, &ty) && has_checked_type(arg) {
-            return None;
+            if is_partial_arrow(&ty) {
+                return None;
+            }
+            // Only the part that does not depend on type arguments: it is cheap to prove, and
+            // the proofs after the call use it as a fact.
+            let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, param_ty);
+            let constraint = self.assert_type_constraint(&value, &arg.ty, param_ty)?;
+            return Some((ty, constraint));
         }
         if let Some(fields) = self.constructor_constraint(value, arg, &ty) {
-            return fields.map(|constraint| (ty, constraint));
+            let constraint = fields.into_iter().reduce(BoogieExpr::and)?;
+            return Some((ty, constraint));
         }
         let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, &ty);
         let constraint = self.assert_type_constraint(&value, &arg.ty, &ty)?;
         Some((ty, constraint))
     }
 
-    /// For a constructor call: the obligation that each argument has the type that its field has in
-    /// `ty`. The outer `Option` is `None` for each other expression.
+    /// For a constructor call: the obligations that each argument has the type that its field has in
+    /// `ty`. `None` for each other expression.
     fn constructor_constraint(
         &self,
         value: &BoogieExpr,
         arg: &TypedExpr,
         ty: &Ty,
-    ) -> Option<Option<BoogieExpr>> {
+    ) -> Option<Vec<BoogieExpr>> {
         let TypedExprKind::DatatypeCtor {
             datatype,
             ctor_idx,
@@ -1402,16 +1411,16 @@ impl<'a> LowerCtx<'a> {
             .get(datatype)
             .filter(|_| id == datatype)?;
         let mapping = type_param_mapping(&dt.type_params, ty_args);
-        let mut acc = None;
+        let mut constraints = Vec::new();
         for (field, a) in dt.ctors.get(*ctor_idx)?.params.iter().zip(args) {
             let field_value =
                 BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![value.clone()]);
             let field_value = self.coerce_to_expected_sort(field_value, &field.ty, &a.ty);
             if let Some((_, c)) = self.argument_constraint(&field_value, a, &field.ty, &mapping) {
-                conjoin(&mut acc, c);
+                constraints.push(c);
             }
         }
-        Some(acc)
+        Some(constraints)
     }
 
     /// The type arguments of a call: those of the type that declares the member, then its own.
