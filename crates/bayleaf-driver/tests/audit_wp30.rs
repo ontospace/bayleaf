@@ -1,6 +1,12 @@
 //! Findings of the bug audit in the parser (package WP-30). The expected diagnostics are those
 //! of Dafny 4.11.0.
-#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::literal_string_with_formatting_args
+)]
+
+use std::fmt::Write as _;
 
 use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
@@ -56,7 +62,7 @@ fn check(cases: &[(&str, Verdict)]) {
             Parsed => !has_parse_errors,
         };
         if !ok {
-            wrong.push_str(&format!("--- {src}\n{out}(exit {exit:?})\n"));
+            let _ = writeln!(wrong, "--- {src}\n{out}(exit {exit:?})");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

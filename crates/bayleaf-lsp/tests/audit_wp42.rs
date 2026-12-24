@@ -156,6 +156,7 @@ fn bug_d_032_symbol_status_uses_dafny_method_and_codes() {
     assert_eq!(codes, [(0, 5), (1, 4)]);
 }
 
+#[allow(clippy::literal_string_with_formatting_args)]
 #[test]
 fn bug_d_034_warnings_of_parser_and_resolver_are_published() {
     let dir = TempDir::new("d034");
