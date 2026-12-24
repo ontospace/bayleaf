@@ -11,7 +11,9 @@ use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
     CancelToken, Z3Status, can_use_ast_path, solve_prepared_vcs, solve_vcs_detailed,
 };
-use bayleaf_syntax::{LoadedUnit, has_errors, lex, load_program_with_includes, parse};
+use bayleaf_syntax::{
+    LoadedUnit, has_errors, lex, load_program_with_includes, parse, read_source_text,
+};
 use bayleaf_vc::{generate_vcs, prepare_vcs_for_ast_subset};
 
 use crate::{LspDiag, SymbolEntry, collect_symbols, diag_to_lsp, uri_to_path};
@@ -29,7 +31,7 @@ pub struct Findings {
 
 /// What an analysis read, which decides whether a save can reuse its result.
 pub enum AnalysisInputs {
-    /// Only the document text, because it did not parse.
+    /// Only the document text, because it did not parse and includes no file.
     TextOnly,
     /// The text and the files in the stored [`IncludeSet`].
     Includes,
@@ -160,7 +162,7 @@ impl IncludeSet {
                 .files
                 .iter()
                 .filter(|f| f.on_disk)
-                .all(|f| fs::read_to_string(&f.path).is_ok_and(|text| text == f.text))
+                .all(|f| read_source_text(&f.path).is_ok_and(|text| text == f.text))
     }
 }
 
@@ -182,7 +184,8 @@ pub fn run_front_end(
     let (tokens, mut diags) = lex(file_id, text, opts.unicode_char);
     let (program, parse_diags) = parse(&tokens, opts);
     diags.extend(parse_diags);
-    if has_errors(&diags) {
+    let is_rejected = has_errors(&diags);
+    if is_rejected && program.includes.is_empty() {
         return FrontEnd {
             symbols: Vec::new(),
             inputs: AnalysisInputs::TextOnly,
@@ -218,6 +221,15 @@ pub fn run_front_end(
             }
         }
     };
+
+    if is_rejected {
+        return FrontEnd {
+            symbols: Vec::new(),
+            inputs: AnalysisInputs::Includes,
+            includes: Some(includes),
+            outcome: FrontEndOutcome::Rejected(document_diagnostics(&diags, &sources)),
+        };
+    }
 
     // The resolver needs one slice with the document first.
     let root = LoadedUnit {
@@ -450,7 +462,7 @@ mod tests {
         assert!(set.as_ref().is_some_and(IncludeSet::is_current));
         // A syntax error in between must not lose the parsed includes.
         let broken = run_front_end(&opts, &uri, "include \"mid.dfy\"\nmethod {", set);
-        assert!(matches!(broken.inputs, AnalysisInputs::TextOnly));
+        assert!(matches!(broken.inputs, AnalysisInputs::Includes));
         let warm = run_front_end(&opts, &uri, edited, broken.includes);
         let cold = run_front_end(&opts, &uri, edited, None);
         let (warm_program, warm_sources) = resolved(&warm);

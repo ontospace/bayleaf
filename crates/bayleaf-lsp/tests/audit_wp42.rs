@@ -228,3 +228,32 @@ fn bug_d_035_included_file_errors_are_one_error_of_the_document() {
     assert_eq!(published[1].1[0].0, 1, "the document's own syntax error");
     assert_eq!(published[2].1, []);
 }
+
+#[test]
+fn review_syntax_errors_of_the_document_and_of_an_include_are_both_published() {
+    let dir = TempDir::new("both");
+    dir.write("bad.dfy", "method Q() { var x: int := ; }\n");
+    let path = dir.write("root.dfy", "");
+    let messages = session(
+        &path,
+        &["include \"bad.dfy\"\nmethod M() { var y: int := 1 +; }\n"],
+    );
+    let published = published(&messages);
+    let [(1, 30, 1, own), (0, 0, 1, included)] = published[0].1.as_slice() else {
+        panic!("two diagnostics expected: {published:?}");
+    };
+    assert_eq!(own, "invalid UnaryExpression");
+    assert!(
+        included.ends_with("The first error is:\ninvalid Rhs"),
+        "{included}"
+    );
+}
+
+#[test]
+fn review_a_byte_order_mark_is_not_a_column() {
+    let dir = TempDir::new("bom");
+    let path = dir.write("root.dfy", "");
+    let messages = session(&path, &["\u{FEFF}const x: int := @@\n"]);
+    let error = (0, 16, 1, "invalid UnaryExpression".to_owned());
+    assert_eq!(published(&messages)[0].1, [error]);
+}
