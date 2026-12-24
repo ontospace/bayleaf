@@ -826,21 +826,19 @@ fn type_param_mapping(dt: &DatatypeHir, args: &[Ty]) -> Vec<(u32, Ty)> {
         .collect()
 }
 
-/// State of one equality-support query.
+/// State of a query that holds for a datatype if and only if it holds for all its field types.
 ///
-/// The defining walk (`every_path`) follows each path on which no datatype id repeats, and accepts
-/// a repeated id without a look at its arguments. A query is false if and only if such a path ends
-/// at a type without equality. That walk is exponential, so `once_per_type` runs first and expands
-/// each `(id, args)` once:
-/// - If it finds a type without equality, the current path has no repeated id, so the query is
-///   false.
+/// For [`holds_for_all_fields`], the defining walk (`every_path`) follows each path on which no
+/// datatype id repeats, and accepts a repeated id without a look at its arguments. A query is false
+/// if and only if such a path ends at a type that fails. That walk is exponential, so
+/// `once_per_type` runs first and expands each `(id, args)` once:
+/// - If it finds a type that fails, the current path has no repeated id, so the query is false.
 /// - If an id repeats on the path with arguments that were not expanded, the type goes to
-///   `deferred`. If all deferred types also hold, no reachable type is without equality, so the
-///   query is true.
+///   `deferred`. If all deferred types also hold, no reachable type fails, so the query is true.
 /// - Otherwise the repeated id hides the failure on some paths, or the types grow without end.
 ///   Only then `every_path` decides.
 #[derive(Default)]
-struct EqualityWalk {
+struct ConjunctionWalk {
     on_path: HashSet<DefId>,
     /// Argument lists already expanded for each id, or `None` to follow every path.
     done: Option<HashMap<DefId, Vec<Vec<Ty>>>>,
@@ -848,7 +846,7 @@ struct EqualityWalk {
     expanded: usize,
 }
 
-impl EqualityWalk {
+impl ConjunctionWalk {
     /// Limits for non-regular recursion such as `D<T> = Node(D<(T, T)>)`.
     const MAX_EXPANDED: usize = 10_000;
     const MAX_DEFERRED_LEN: usize = 1024;
@@ -888,13 +886,29 @@ impl EqualityWalk {
     }
 }
 
+/// Decide a [`ConjunctionWalk`] query for `ty`. `holds` must be a pure conjunction.
+fn holds_for_all_fields(ty: &Ty, holds: impl Fn(&Ty, &mut ConjunctionWalk) -> bool) -> bool {
+    let mut walk = ConjunctionWalk::once_per_type();
+    if !holds(ty, &mut walk) {
+        return false;
+    }
+    while let Some(next) = walk.deferred.pop() {
+        let is_bounded = walk.expanded <= ConjunctionWalk::MAX_EXPANDED
+            && next.to_string().len() <= ConjunctionWalk::MAX_DEFERRED_LEN;
+        if !is_bounded || !holds(&next, &mut walk) {
+            return holds(ty, &mut ConjunctionWalk::every_path());
+        }
+    }
+    true
+}
+
 fn supports_equality_rec(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ty: &Ty,
     allow_unbounded_tp: bool,
     allow_iset_imap: bool,
-    walk: &mut EqualityWalk,
+    walk: &mut ConjunctionWalk,
 ) -> bool {
     match ty {
         Ty::Bool
@@ -976,21 +990,9 @@ fn supports_equality_with(
     allow_unbounded_tp: bool,
     allow_iset_imap: bool,
 ) -> bool {
-    let holds = |ty: &Ty, walk: &mut EqualityWalk| {
+    holds_for_all_fields(ty, |ty, walk| {
         supports_equality_rec(ctx, meta, ty, allow_unbounded_tp, allow_iset_imap, walk)
-    };
-    let mut walk = EqualityWalk::once_per_type();
-    if !holds(ty, &mut walk) {
-        return false;
-    }
-    while let Some(next) = walk.deferred.pop() {
-        let is_bounded = walk.expanded <= EqualityWalk::MAX_EXPANDED
-            && next.to_string().len() <= EqualityWalk::MAX_DEFERRED_LEN;
-        if !is_bounded || !holds(&next, &mut walk) {
-            return holds(ty, &mut EqualityWalk::every_path());
-        }
-    }
-    true
+    })
 }
 
 pub(super) fn supports_equality(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
@@ -1275,15 +1277,14 @@ fn supports_nonempty_rec(
 }
 
 pub(super) fn contains_no_references(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    let mut visited = HashSet::new();
-    contains_no_refs_rec(ctx, meta, ty, &mut visited)
+    holds_for_all_fields(ty, |ty, walk| contains_no_refs_rec(ctx, meta, ty, walk))
 }
 
 fn contains_no_refs_rec(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ty: &Ty,
-    visited: &mut HashSet<DefId>,
+    walk: &mut ConjunctionWalk,
 ) -> bool {
     match ty {
         Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => false,
@@ -1291,71 +1292,88 @@ fn contains_no_refs_rec(
             meta.opaque_chars.get(id).is_some_and(|c| c.no_ref)
                 && args
                     .iter()
-                    .all(|a| contains_no_refs_rec(ctx, meta, a, visited))
+                    .all(|a| contains_no_refs_rec(ctx, meta, a, walk))
         }
         Ty::TypeParam { id, .. } => meta.has_tp_char(*id, |c| c.no_ref),
         Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Newtype { base: t, .. } => {
-            contains_no_refs_rec(ctx, meta, t, visited)
+            contains_no_refs_rec(ctx, meta, t, walk)
         }
         Ty::Map(k, v) | Ty::IMap(k, v) => {
-            contains_no_refs_rec(ctx, meta, k, visited)
-                && contains_no_refs_rec(ctx, meta, v, visited)
+            contains_no_refs_rec(ctx, meta, k, walk) && contains_no_refs_rec(ctx, meta, v, walk)
         }
-        Ty::Tuple(es) => es
-            .iter()
-            .all(|e| contains_no_refs_rec(ctx, meta, e, visited)),
-        Ty::Subset { base, .. } => contains_no_refs_rec(ctx, meta, base, visited),
+        Ty::Tuple(es) => es.iter().all(|e| contains_no_refs_rec(ctx, meta, e, walk)),
+        Ty::Subset { base, .. } => contains_no_refs_rec(ctx, meta, base, walk),
         Ty::Arrow { kind, params, ret } => {
             *kind == ArrowKind::Pure
                 && params
                     .iter()
-                    .all(|p| contains_no_refs_rec(ctx, meta, p, visited))
-                && contains_no_refs_rec(ctx, meta, ret, visited)
+                    .all(|p| contains_no_refs_rec(ctx, meta, p, walk))
+                && contains_no_refs_rec(ctx, meta, ret, walk)
         }
         Ty::Datatype { id, args, .. } => {
             let Some(dt) = ctx.datatype(*id) else {
                 return true;
             };
-            if !visited.insert(*id) {
+            if !walk.enter(*id, args, ty) {
                 return true;
             }
             let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().all(|c| {
                 c.params.iter().all(|p| {
-                    contains_no_refs_rec(ctx, meta, &p.ty.substitute_params(&mapping), visited)
+                    contains_no_refs_rec(ctx, meta, &p.ty.substitute_params(&mapping), walk)
                 })
             });
-            visited.remove(id);
+            walk.on_path.remove(id);
             ok
         }
         _ => true,
     }
 }
 
+/// Whether `ty` is finite. A datatype id that repeats on a path makes the type infinite, also if
+/// the arguments differ.
 pub(super) fn is_finite_ty(ctx: &ResolverCtx, ty: &Ty) -> bool {
-    let mut visited = HashSet::new();
-    is_finite_ty_rec(ctx, ty, &mut visited)
+    let mut walk = ConjunctionWalk::once_per_type();
+    if !is_finite_ty_rec(ctx, ty, &mut walk) {
+        return false;
+    }
+    // All reachable instances were expanded, and none is on a cycle. A path can still go from one
+    // instance of an id to another through an instance that was not expanded again. A walk that
+    // starts at the first of the two keeps the id on the path, so it finds the repeat.
+    let instances = walk.done.into_iter().flatten();
+    instances
+        .filter(|(_, arg_lists)| arg_lists.len() > 1)
+        .flat_map(|(id, arg_lists)| arg_lists.into_iter().map(move |args| (id, args)))
+        .all(|(id, args)| {
+            let name = String::new();
+            let instance = Ty::Datatype { id, name, args };
+            is_finite_ty_rec(ctx, &instance, &mut ConjunctionWalk::once_per_type())
+        })
 }
 
-fn is_finite_ty_rec(ctx: &ResolverCtx, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
-    match ty.unwrap_subset_base() {
+fn is_finite_ty_rec(ctx: &ResolverCtx, ty: &Ty, walk: &mut ConjunctionWalk) -> bool {
+    let ty = ty.unwrap_subset_base();
+    match ty {
         Ty::Bool | Ty::Char | Ty::BitVec(_) => true,
         Ty::Newtype { base, .. } if matches!(base.as_ref(), Ty::BitVec(_)) => true,
         Ty::Datatype { id, args, .. } => {
             let Some(dt) = ctx.datatype(*id) else {
                 return false;
             };
-            if dt.is_codatatype || !visited.insert(*id) {
+            if dt.is_codatatype || walk.on_path.contains(id) {
                 return false;
+            }
+            if !walk.enter(*id, args, ty) {
+                return true;
             }
             let mapping = type_param_mapping(dt, args);
             let ok = dt.ctors.iter().all(|c| {
                 c.params.iter().all(|p| {
                     let pt = p.ty.substitute_params(&mapping);
-                    !ty_mentions_def_id(&pt, *id) && is_finite_ty_rec(ctx, &pt, visited)
+                    !ty_mentions_def_id(&pt, *id) && is_finite_ty_rec(ctx, &pt, walk)
                 })
             });
-            visited.remove(id);
+            walk.on_path.remove(id);
             ok
         }
         _ => false,
@@ -1850,5 +1868,155 @@ datatype Odd<T> = OLeaf | ONode(Odd<int -> int>, T)
             });
         }
         assert!(verdicts[0] > 0 && verdicts[1] > 0);
+    }
+
+    #[test]
+    fn no_reference_and_finite_walks_end_on_layered_types() {
+        for (leaf, no_refs, finite) in [
+            ("bool", true, true),
+            ("int", true, false),
+            ("object", false, false),
+        ] {
+            with_types(&layered(40, "", leaf), |ctx, meta| {
+                let ty = datatype_ty(ctx, "L0", Vec::new());
+                assert_eq!(contains_no_references(ctx, meta, &ty), no_refs);
+                assert_eq!(is_finite_ty(ctx, &ty), finite);
+            });
+            with_types(&dense(40, leaf), |ctx, meta| {
+                let ty = datatype_ty(ctx, "E0", Vec::new());
+                assert_eq!(contains_no_references(ctx, meta, &ty), no_refs);
+                assert!(!is_finite_ty(ctx, &ty));
+            });
+        }
+        with_types(&layered(40, "Box", "bool"), |ctx, meta| {
+            let ty = datatype_ty(ctx, "L0", Vec::new());
+            assert!(contains_no_references(ctx, meta, &ty));
+        });
+        // `Box` has two instances, so the finite walk also starts at each of them.
+        let src = format!(
+            "{}datatype Top = Top(a: Box<bool>, b: Box<char>, c: L0)\n",
+            layered(40, "", "bool")
+        );
+        with_types(&src, |ctx, _| {
+            assert!(is_finite_ty(ctx, &datatype_ty(ctx, "Top", Vec::new())));
+        });
+    }
+
+    #[test]
+    fn no_reference_and_finite_walks_keep_the_verdict_of_a_repeated_generic_id() {
+        let src = "
+datatype Box<T> = Box(t: T)
+datatype A = A(b: Box<B>)
+datatype B = B(c: Box<C>)
+datatype C = C(o: object)
+datatype Pair<T> = Leaf(T) | Node(Pair<(T, T)>)
+datatype N = N(b: Box<bool>)
+datatype Twice = Twice(n1: N, n2: N, b: Box<bool>, c: Box<char>)
+datatype Late = Late(n: N, b: Box<N>)
+datatype Early = Early(b: Box<N>, n: N)
+";
+        with_types(src, |ctx, meta| {
+            let dt = |name: &str, args| datatype_ty(ctx, name, args);
+            // `Box<C>` is below `Box<B>` on the path, so its content is not examined.
+            assert!(contains_no_references(ctx, meta, &dt("A", vec![])));
+            assert!(!contains_no_references(ctx, meta, &dt("B", vec![])));
+            assert!(contains_no_references(
+                ctx,
+                meta,
+                &dt("Pair", vec![Ty::Int])
+            ));
+            assert!(is_finite_ty(ctx, &dt("Twice", vec![])));
+            // `N` is finite alone, but below `Box<N>` it repeats the id of `Box`.
+            assert!(!is_finite_ty(ctx, &dt("Late", vec![])));
+            assert!(!is_finite_ty(ctx, &dt("Early", vec![])));
+        });
+    }
+
+    /// The finiteness walk over every path.
+    fn plain_is_finite(ctx: &ResolverCtx, ty: &Ty, path: &mut Vec<DefId>) -> bool {
+        let Ty::Datatype { id, args, .. } = ty else {
+            return matches!(ty, Ty::Bool);
+        };
+        let dt = ctx.datatype(*id).expect("datatype must exist");
+        if dt.is_codatatype || path.contains(id) {
+            return false;
+        }
+        path.push(*id);
+        let mapping = type_param_mapping(dt, args);
+        let ok = dt.ctors.iter().flat_map(|c| &c.params).all(|p| {
+            let pt = p.ty.substitute_params(&mapping);
+            !ty_mentions_def_id(&pt, *id) && plain_is_finite(ctx, &pt, path)
+        });
+        path.pop();
+        ok
+    }
+
+    #[test]
+    fn walks_agree_with_the_walks_over_every_path() {
+        const LEAVES: [&str; 7] = [
+            "bool",
+            "bool",
+            "bool",
+            "bool",
+            "bool",
+            "object",
+            "int -> int",
+        ];
+        let mut seed = 11_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        // Count of false and true verdicts for equality, no-reference and finite.
+        let mut verdicts = [[0_usize; 2]; 3];
+        for round in 0..300 {
+            let n = 7_u32;
+            let mut src = "datatype Box<T> = Box(t: T)\n\
+                           datatype Two<T> = Two(t: Box<T>, u: T)\n"
+                .to_owned();
+            for d in 0..n {
+                let mut fields = Vec::new();
+                for i in 0..=next(3) {
+                    // Mostly forward edges, and sometimes a back edge.
+                    let to = if next(12) == 0 {
+                        next(n)
+                    } else {
+                        d + 1 + next(3)
+                    };
+                    let ty = if to < n {
+                        match next(4) {
+                            0 => format!("Box<T{to}>"),
+                            1 => format!("Two<T{to}>"),
+                            _ => format!("T{to}"),
+                        }
+                    } else {
+                        LEAVES[next(7) as usize].to_owned()
+                    };
+                    fields.push(format!("f{d}_{i}: {ty}"));
+                }
+                let _ = writeln!(src, "datatype T{d} = K{d}({})", fields.join(", "));
+            }
+            with_types(&src, |ctx, meta| {
+                for d in 0..n {
+                    let ty = datatype_ty(ctx, &format!("T{d}"), Vec::new());
+                    let mut every = ConjunctionWalk::every_path();
+                    let expected = [
+                        supports_equality_rec(ctx, meta, &ty, false, false, &mut every),
+                        contains_no_refs_rec(ctx, meta, &ty, &mut every),
+                        plain_is_finite(ctx, &ty, &mut Vec::new()),
+                    ];
+                    let got = [
+                        supports_equality(ctx, meta, &ty),
+                        contains_no_references(ctx, meta, &ty),
+                        is_finite_ty(ctx, &ty),
+                    ];
+                    assert_eq!(got, expected, "round {round}, T{d}:\n{src}");
+                    for (count, verdict) in verdicts.iter_mut().zip(expected) {
+                        count[usize::from(verdict)] += 1;
+                    }
+                }
+            });
+        }
+        assert!(verdicts.iter().flatten().all(|&count| count > 0));
     }
 }
