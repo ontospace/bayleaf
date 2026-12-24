@@ -14,7 +14,7 @@ use crate::common::{
     CS_RESERVED, CodegenCtx, LoopFrame, NamingConfig, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, merge_or_bindings,
+    is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::cs_domain::{
     cs_comprehension, cs_let_such_that, cs_quantifier, emit_cs_forall, emit_cs_such_that_stmt,
@@ -297,7 +297,7 @@ impl<'a> TestTarget<'a> for CsGen<'a> {
             r"    _success = false;",
             r"}",
         ],
-        if_open: (r"if (", r") {"),
+        if_open: (r"if (DafnyBool(", r")) {"),
         if_else: r"} else {",
         if_close: r"}",
         fail: r"_success = false;",
@@ -1827,13 +1827,34 @@ fn emit_var_decl(
     Ok(())
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_cs(
+    g: &mut CsGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = cs_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    g.ctx.line(&format!("object? {tmp} = {value};"));
+    Ok(tmp)
+}
+
 enum PreparedCsLhs {
     Local(String),
     Field(String, String, String),
     Index(String, Vec<String>),
 }
 
-fn prepare_cs_lhs(g: &mut CsGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedCsLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_cs_lhs(
+    g: &mut CsGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedCsLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedCsLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -1841,9 +1862,7 @@ fn prepare_cs_lhs(g: &mut CsGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedCsL
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = cs_expr(g, receiver)?;
-            g.ctx.line(&format!("object? {r_tmp} = {rs};"));
+            let r_tmp = hold_cs(g, receiver, of_call, "_lr")?;
             let owner = match g.ctx.cp.unwrap_ty(&receiver.ty) {
                 Ty::Class { id, .. } => g.ctx.ty_name(*id),
                 Ty::Trait { id, .. } => format!("I_{}", g.ctx.ty_name(*id)),
@@ -1854,18 +1873,13 @@ fn prepare_cs_lhs(g: &mut CsGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedCsL
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = cs_expr(g, receiver)?;
-            g.ctx.line(&format!("object? {r_tmp} = {rs};"));
+            let r_tmp = hold_cs(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("(object?)0".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = cs_expr(g, idx)?;
-                    g.ctx.line(&format!("object? {it} = {is};"));
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_cs(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedCsLhs::Index(r_tmp, idx_tmps))
@@ -1906,7 +1920,7 @@ fn emit_assign(
             TypedAssignRhs::Havoc(_) => cs_default(g, l.ty())?,
         };
         g.ctx.line(&format!("object? {tmp} = {rs};"));
-        pairs.push((prepare_cs_lhs(g, l)?, tmp));
+        pairs.push((prepare_cs_lhs(g, l, false)?, tmp));
     }
     for (target, tmp) in pairs {
         write_cs_lhs(g, target, &tmp);
@@ -1925,7 +1939,7 @@ fn prepare_cs_out_targets(
             if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
                 Ok(None)
             } else {
-                prepare_cs_lhs(g, l).map(Some)
+                prepare_cs_lhs(g, l, true).map(Some)
             }
         })
         .collect()

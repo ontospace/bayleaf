@@ -3,7 +3,7 @@
 
 mod audit_support;
 
-use audit_support::{MANAGED, check_files};
+use audit_support::{MANAGED, check, check_files};
 use bayleaf_core::ExitValue;
 
 /// BUG-C-012, BUG-C-013, BUG-C-014, BUG-C-036, BUG-D-007: a failed `expect` halts the program
@@ -115,7 +115,7 @@ fn bug_d_001_unknown_option_is_an_argument() {
 "#,
         )],
         &["--foo", "b"],
-        "[['-', '-', 'f', 'o', 'o'], ['b']]3\n",
+        "Argument --foo is not a Dafny option so it was interpreted as an argument to the user program, even though it starts with '--'. Move this argument to after a `--` token to silence this message.\n[['-', '-', 'f', 'o', 'o'], ['b']]3\n",
         ExitValue::Success,
     );
 }
@@ -187,5 +187,88 @@ class K { static method {:test} Ks() {} }
         &[],
         "Y.Ty: PASSED\nQ: qPASSED\nInLib: PASSED\nK.Ks: PASSED\n",
         ExitValue::Success,
+    );
+}
+
+/// BUG-C-035: the arguments, and strings in other values, print as in Dafny.
+#[test]
+fn bug_c_035_print_of_the_arguments() {
+    let files = &[(
+        "t.dfy",
+        r#"method Show(args: seq<string>) { print args, " ", [args], " ", args + ["z"], " ", args[..1], " ", args[0 := "q"], " ", |args|, " ", args == args[..], "\n"; }
+method Main(args: seq<string>) { if |args| > 2 { print args[1..], " ", args[1], " ", args[1..] + ["k"], "\n"; Show(args[1..]); var m := args[1..]; print (m, 1), " ", {m}, " ", map[1 := m], "\n"; } }
+"#,
+    )];
+    check_files(
+        "run",
+        &["js"],
+        &[],
+        files,
+        &["a", "b c"],
+        "['a'],['b', ' ', 'c'] a [['a'], ['b', ' ', 'c'], ['k']]\n['a'],['b', ' ', 'c'] [['a'],['b', ' ', 'c']] [['a'], ['b', ' ', 'c'], ['z']] ['a'] ['q'],['b', ' ', 'c'] 2 true\n(['a'],['b', ' ', 'c'], 1) {['a'],['b', ' ', 'c']} map[1 := ['a'],['b', ' ', 'c']]\n",
+        ExitValue::Success,
+    );
+    check_files(
+        "run",
+        &["py", "go", "java", "cs"],
+        &[],
+        files,
+        &["a", "b c"],
+        "[['a'], ['b', ' ', 'c']] a [['a'], ['b', ' ', 'c'], ['k']]\n[['a'], ['b', ' ', 'c']] [[['a'], ['b', ' ', 'c']]] [['a'], ['b', ' ', 'c'], ['z']] [['a']] [['q'], ['b', ' ', 'c']] 2 true\n([['a'], ['b', ' ', 'c']], 1) {[['a'], ['b', ' ', 'c']]} map[1 := [['a'], ['b', ' ', 'c']]]\n",
+        ExitValue::Success,
+    );
+    check_files(
+        "run",
+        &["rs"],
+        &[],
+        files,
+        &["a", "b c"],
+        "[a, b c] a [a, b c, k]\n[a, b c] [[a, b c]] [a, b c, z] [a] [q, b c] 2 true\n([a, b c], 1) {[a, b c]} map[1 := [a, b c]]\n",
+        ExitValue::Success,
+    );
+}
+
+/// BUG-C-035: strings in other values print without quotes in Rust.
+#[test]
+fn bug_c_035_nested_strings() {
+    check(
+        &["rs"],
+        r#"datatype D = D(s: string, n: int)
+method Main() {
+  var e: string := ""; var x := ["ab", "c", ""]; var y := ['a', 'b'];
+  print x, " ", D("x", 1), " ", ('a', "b"), " ", y, " ", [y], " ", {"q"}, " ", map["k" := "v"], " ", ["a" + "b"], " ", ["abc"[1..]], " ", [e], "\n";
+  print x[0], " ", x[0][0], " ", [x[0][0]], " ", seq(2, i => 'z'), " ", [seq(2, i => 'z')], "\n";
+}
+"#,
+        "[ab, c, ] D.D(x, 1) ('a', b) ab [ab] {q} map[k := v] [ab] [bc] []\nab 'a' a zz [zz]\n",
+    );
+}
+
+/// BUG-D-007: failure values of a generic datatype and of a class, and a result without IsFailure.
+#[test]
+fn bug_d_007_test_results_of_generic_and_class_types() {
+    check_files(
+        "test",
+        &["js", "py", "go", "cs"],
+        &[],
+        &[(
+            "t.dfy",
+            r#"datatype Outcome<T> = Good(v: T) | Bad(m: string) { predicate IsFailure() { Bad? } function PropagateFailure(): Outcome<T> { this } function Extract(): T requires Good? { v } }
+class K { const b: bool constructor(b: bool) { this.b := b; } predicate IsFailure() reads this { b } }
+type Sub = o: Outcome<int> | o.Bad? witness Bad("w")
+newtype N = x: int | 0 <= x { predicate IsFailure() { this == 3 } }
+method {:test} G1() returns (r: Outcome<int>) { r := Good(1); }
+method {:test} G2() returns (r: Outcome<string>) { r := Bad("x"); }
+method {:test} G3() returns (k: K) { k := new K(true); }
+method {:test} G4() returns (k: K?) { k := new K(true); }
+method {:test} G5() returns (k: K?) { k := new K(false); }
+method {:test} G6() returns (n: int) { n := 3; }
+method {:test} G8() returns (s: Sub) { s := Bad("sub"); }
+method {:test} G9() returns (n: N) { n := 3; }
+"#,
+        )],
+        &[],
+        "G1: PASSED\nG2: FAILED\n\tOutcome.Bad(\"x\")\nG3: PASSED\nG4: FAILED\n\t_module.K\nG5: PASSED\nG6: PASSED\nG8: PASSED\nG9: FAILED\n\t3\n[Program halted] t.dfy(1,0): Test failures occurred: see above.\n\n",
+        ExitValue::CompileError,
     );
 }

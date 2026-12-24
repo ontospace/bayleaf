@@ -1056,6 +1056,30 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
     }
 }
 
+/// If Dafny uses `e` again after a call instead of saving its value before the call.
+///
+/// This is so for a local variable, also when the call assigns that variable: in `i, a[i] := M();`
+/// the index is the new value of `i`.
+#[must_use]
+pub fn is_stable_expr(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::Local(..)
+        | TypedExprKind::This
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::Null
+        | TypedExprKind::ConstRef(_, _, None) => true,
+        TypedExprKind::ConstRef(_, _, Some(receiver))
+        | TypedExprKind::ArrayLength { receiver, .. }
+        | TypedExprKind::MapMember { receiver, .. }
+        | TypedExprKind::RealFloor(receiver) => is_stable_expr(receiver),
+        _ => false,
+    }
+}
+
 /// Operands that operand `idx + 1` of a chain is compared with; operand 0 is the first one.
 ///
 /// `a < b < c` compares neighbours, but `a !! b !! c` means that all the sets are pairwise disjoint.

@@ -196,3 +196,119 @@ fn bug_c_023_char_domain_follows_unicode_char() {
         "true\nfalse\ntrue\n70\n",
     );
 }
+
+/// BUG-C-018: the Rust backend of Dafny reads an array and its indices after the call.
+#[test]
+fn bug_c_018_call_targets_in_rust() {
+    check(
+        &["rs"],
+        r#"class Counter { var n: int  var f: int  constructor () ensures n == 0 { n := 0; f := 0; } }
+method Get(c: Counter) returns (v: int) modifies c { c.n := c.n + 1; v := 10; }
+method Two(c: Counter) returns (v: int, w: int) modifies c { c.n := c.n + 1; v := 10; w := 20; }
+function Id(c: Counter): Counter { print_("id", c) }
+function print_(s: string, c: Counter): Counter { c }
+method Main() {
+  var c := new Counter();
+  var arr := new int[5](i => 0);
+  arr[c.n] := Get(c);
+  print arr[..], " ", c.n, "\n";
+  var m := new int[3,3]((i, j) => 0);
+  m[c.n, c.n - 1] := Get(c);
+  print m[1,0], m[2,1], " ", c.n, "\n";
+  var cs := new Counter[4](i => c);
+  var d := new Counter();
+  cs[2] := d;
+  cs[c.n].f := Get(c);
+  print d.f, c.f, "\n";
+  c.n := 0;
+  arr[c.n], arr[c.n + 1] := Two(c);
+  print arr[..], "\n";
+  c.n := 0;
+  var x: int;
+  arr[c.n + 2], x := Two(c);
+  print arr[..], x, "\n";
+}
+"#,
+        "[0, 10, 0, 0, 0] 1\n010 2\n100\n[0, 10, 20, 0, 0]\n[0, 10, 20, 10, 0]20\n",
+    );
+}
+
+/// BUG-C-018: the parts of a target that the call changes through the heap.
+#[test]
+fn bug_c_018_call_targets_that_the_call_changes() {
+    let src = r#"class C { var n: int  var f: int var a: array<int> constructor () ensures n == 0 && fresh(a) && a.Length == 6 { n := 0; f := 0; a := new int[6](i => 0); } }
+method Get(c: C) returns (v: int) modifies c { c.n := c.n + 1; v := 10; }
+method Two(c: C) returns (v: int, w: int) modifies c { c.n := c.n + 1; v := 10; w := 20; }
+method Swap(c: C, b: array<int>) returns (v: int) modifies c { c.a := b; c.n := c.n + 1; v := 7; }
+method Main() {
+  var c := new C(); var a1 := new int[4](i => 1); var a2 := new int[4](i => 2); var a3 := new int[4](i => 3);
+  var aa := new array<int>[3](i => if i == 0 then a1 else if i == 1 then a2 else a3);
+  aa[c.n][c.n] := Get(c);
+  print a1[..], a2[..], a3[..], "\n";
+  c.n := 0; var old_a := c.a; var b := new int[6](i => 5);
+  c.a[c.n] := Swap(c, b);
+  print old_a[..], b[..], "\n";
+  c.n := 0; var cs := new C[3](i => c); var d := new C(); var e := new C(); cs[1] := d; cs[2] := e;
+  cs[c.n].f, cs[c.n + 1].f := Two(c);
+  print c.f, " ", d.f, " ", e.f, "\n";
+  c.n := 0; c.f := 0; d.f := 0; e.f := 0;
+  cs[c.n].f, a1[c.n] := Two(c);
+  print c.f, " ", d.f, " ", e.f, a1[..], "\n";
+  c.n := 0;
+  aa[c.n] := Mk(c, a3);
+  print aa[0] == a3, aa[1] == a3, "\n";
+  c.n := 0; var i := 0;
+  c.n := 0;
+  c.n, a3[if c.n < 4 then c.n else 3] := Two(c);
+  print a3[..], c.n, "\n";
+  c.n := 0;
+  a1[c.n] := Get(c);
+  print a1[..], "\n";
+  a1[c.n], a1[c.n - 1] := 40, 41;
+  print a1[..], "\n";
+}
+method Mk(c: C, a: array<int>) returns (r: array<int>) modifies c { c.n := c.n + 1; r := a; }
+"#;
+    check(
+        MANAGED,
+        src,
+        "[10, 1, 1, 1][2, 2, 2, 2][3, 3, 3, 3]\n[7, 0, 0, 0, 0, 0][5, 5, 5, 5, 5, 5]\n10 20 0\n10 0 0[20, 1, 1, 1]\ntruefalse\n[20, 3, 3, 3]10\n[10, 1, 1, 1]\n[41, 40, 1, 1]\n",
+    );
+    check(
+        &["rs"],
+        src,
+        "[1, 1, 1, 1][2, 10, 2, 2][3, 3, 3, 3]\n[0, 0, 0, 0, 0, 0][5, 7, 5, 5, 5, 5]\n10 20 0\n10 0 0[1, 20, 1, 1]\nfalsetrue\n[3, 3, 3, 20]10\n[1, 10, 1, 1]\n[41, 40, 1, 1]\n",
+    );
+}
+
+/// BUG-C-018: a target reads a local variable after the call that assigns it.
+#[test]
+fn bug_c_018_call_targets_with_assigned_locals() {
+    let src = r#"class C { var n: int constructor () { n := 0; } }
+method Two(c: C) returns (v: nat, w: int) modifies c { c.n := c.n + 1; v := 1; w := 20; }
+method Pair() returns (a: array<int>, w: int) { a := new int[3](i => 9); w := 5; }
+method Main() {
+  var c := new C(); var i := 0; var a := new int[3](i => 0);
+  i, a[i] := Two(c);
+  print i, a[..], "\n";
+  var b := a; i := 0;
+  a, a[i] := Pair();
+  print a[..], b[..], "\n";
+  i := 0; i, a[i + 0] := Two(c); print a[..], "\n";
+  a[i], i := 7, 0; print a[..], i, "\n";
+  i, a[i] := 2, 8; print a[..], i, "\n";
+  var j: nat := 0; var m := new int[3, 3]((x, y) => 0);
+  j, m[j, j] := Two(c); print m[0, 0], m[1, 1], "\n";
+}
+"#;
+    check(
+        MANAGED,
+        src,
+        "1[0, 20, 0]\n[5, 9, 9][0, 20, 0]\n[20, 9, 9]\n[20, 7, 9]0\n[8, 7, 9]2\n020\n",
+    );
+    check(
+        &["rs"],
+        src,
+        "1[0, 20, 0]\n[5, 9, 9][0, 20, 0]\n[5, 20, 9]\n[5, 7, 9]0\n[8, 7, 9]2\n020\n",
+    );
+}

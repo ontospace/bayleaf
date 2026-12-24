@@ -14,7 +14,7 @@ use crate::common::{
     CodeWriter, CodegenCtx, GO_RESERVED, LoopFrame, NamingConfig, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, merge_or_bindings,
+    is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
@@ -445,7 +445,7 @@ impl<'a> TestTarget<'a> for GoGen<'a> {
             r"    _success = false",
             r"})",
         ],
-        if_open: (r"if ", r" {"),
+        if_open: (r"if DafnyBool(", r") {"),
         if_else: r"} else {",
         if_close: r"}",
         fail: r"_success = false",
@@ -2120,13 +2120,34 @@ fn emit_var_decl(
     Ok(())
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_go(
+    g: &mut GoGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = go_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    go_declare(g, &tmp, &value);
+    Ok(tmp)
+}
+
 enum PreparedGoLhs {
     Local(String),
     Field(String, String, String, bool),
     Index(String, Vec<String>),
 }
 
-fn prepare_go_lhs(g: &mut GoGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedGoLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_go_lhs(
+    g: &mut GoGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedGoLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedGoLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -2134,9 +2155,7 @@ fn prepare_go_lhs(g: &mut GoGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedGoL
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = go_expr(g, receiver)?;
-            go_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_go(g, receiver, of_call, "_lr")?;
             let (owner, is_trait) = go_field_owner(g, &receiver.ty);
             Ok(PreparedGoLhs::Field(
                 r_tmp,
@@ -2148,18 +2167,13 @@ fn prepare_go_lhs(g: &mut GoGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedGoL
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = go_expr(g, receiver)?;
-            go_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_go(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("big.NewInt(0)".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = go_expr(g, idx)?;
-                    go_declare(g, &it, &is);
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_go(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedGoLhs::Index(r_tmp, idx_tmps))
@@ -2205,7 +2219,7 @@ fn emit_assign(
             TypedAssignRhs::Havoc(_) => go_default(g, l.ty())?,
         };
         go_declare(g, &tmp, &rs);
-        pairs.push((prepare_go_lhs(g, l)?, tmp));
+        pairs.push((prepare_go_lhs(g, l, false)?, tmp));
     }
     for (target, tmp) in pairs {
         write_go_lhs(g, target, &tmp);
@@ -2224,7 +2238,7 @@ fn prepare_go_out_targets(
             if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
                 Ok(None)
             } else {
-                prepare_go_lhs(g, l).map(Some)
+                prepare_go_lhs(g, l, true).map(Some)
             }
         })
         .collect()

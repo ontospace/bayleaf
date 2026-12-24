@@ -13,7 +13,7 @@ use crate::CodegenOptions;
 use crate::common::{
     CodeWriter, CodegenCtx, JS_RESERVED, LoopFrame, NamingConfig, chain_lefts, exec_call_args,
     exec_ctor_args, exec_let_bindings, exec_pattern_ctor_args, exec_return_values,
-    exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
+    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, binders_type_constraints,
@@ -190,6 +190,7 @@ const _dafny = {
       return _dafny.msSubset(a, b, false) && _dafny.msSubset(b, a, false);
     }
     if (Array.isArray(a) && Array.isArray(b)) {
+      if (a instanceof _dafny.MainArgs) return false;
       return a.length === b.length && a.every((v, i) => _dafny.eq(v, b[i]));
     }
     if (a._dafnyDt && b._dafnyDt) {
@@ -234,6 +235,7 @@ const _dafny = {
         }
         return "(" + v.map(_dafny.toString).join(", ") + ")";
       }
+      if (v instanceof _dafny.MainArgs) return Array.from(v, _dafny.toString).join(",");
       return "[" + v.map(_dafny.toString).join(", ") + "]";
     }
     return String(v);
@@ -266,6 +268,35 @@ const _dafny = {
     if (r < 0n) return r + (b < 0n ? -b : b);
     return r;
   },
+  // Dafny computes on parts of 53 bits, but the operators of JavaScript use only 32 bits, with a
+  // sign. The results below are those of Dafny, also where they are not the mathematical ones.
+  bitParts(a, b, op) {
+    let res = 0n;
+    let shift = 0n;
+    for (; a !== 0n && b !== 0n; shift += 53n) {
+      res += BigInt(op(Number(BigInt.asUintN(53, a)), Number(BigInt.asUintN(53, b)))) << shift;
+      a /= 1n << 53n;
+      b /= 1n << 53n;
+    }
+    return [res, BigInt(Number(a) | Number(b)) << shift];
+  },
+  bitAnd(a, b) { return _dafny.bitParts(a, b, (x, y) => x & y)[0]; },
+  bitOr(a, b) {
+    const [low, high] = _dafny.bitParts(a, b, (x, y) => x | y);
+    return low + high;
+  },
+  bitXor(a, b) {
+    const [low, high] = _dafny.bitParts(a, b, (x, y) => x ^ y);
+    return low + high;
+  },
+  bitNot(a, width) {
+    let res = 0n;
+    for (let i = 0n; i < width; i++) {
+      if (a % 2n === 0n) res += 1n << i;
+      a /= 2n;
+    }
+    return res;
+  },
   concat(a, b) {
     if (typeof a === "string" || typeof b === "string") {
       const asStr = (x) =>
@@ -276,7 +307,7 @@ const _dafny = {
             : String(x);
       return asStr(a) + asStr(b);
     }
-    return a.concat(b);
+    return [].concat(a, b);
   },
   len(v) {
     if (typeof v === "string") return _dafny.strLen(v);
@@ -432,9 +463,12 @@ const _dafny = {
       process.exitCode = 1;
     }
   },
+  // Dafny gives the arguments of `Main` as a plain array, which prints without brackets. A slice or
+  // an update of this array is also a plain array.
+  MainArgs: class MainArgs extends Array {},
   mainArgs() {
     const [node, script, ...rest] = process.argv;
-    return [node + " " + script, ...rest];
+    return _dafny.MainArgs.from([node + " " + script, ...rest]);
   },
   tuple(...xs) { xs._isTuple = true; return xs; }
 };
@@ -601,8 +635,9 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
         } else {
             format!(", {params_s}")
         };
+        // `this` is the class. A parameter can have the name of the class.
         g.ctx.line(&format!(
-            "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create({dt_name}.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}{co_prop}{str_fields_prop}, _fields: [{}]{body_props} }})); }}",
+            "static {cname}({params_s}) {{ return Object.freeze(Object.assign(Object.create(this.prototype), {{ _dafnyDt: \"{dt_name}\", _tag: \"{raw_cname}\", _display: \"{display_name}\"{unwrapped_prop}{co_prop}{str_fields_prop}, _fields: [{}]{body_props} }})); }}",
             fields_arr.join(", ")
         ));
     }
@@ -1755,7 +1790,7 @@ fn emit_assign(
     // simultaneous updates (e.g. `m[a, b], a := ...`) see pre-assignment values.
     let mut targets = Vec::with_capacity(pairs.len());
     for (l, _) in &pairs {
-        targets.push(prepare_js_lhs_target(g, l)?);
+        targets.push(prepare_js_lhs_target(g, l, false)?);
     }
     for (target, t) in targets.into_iter().zip(tmps.iter()) {
         write_js_lhs_target(g, target, t);
@@ -1769,7 +1804,12 @@ enum PreparedJsLhs {
     Index { recv: String, idxs: Vec<String> },
 }
 
-fn prepare_js_lhs_target(g: &mut JsGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedJsLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_js_lhs_target(
+    g: &mut JsGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedJsLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedJsLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -1777,9 +1817,12 @@ fn prepare_js_lhs_target(g: &mut JsGen<'_>, lhs: &TypedAssignLhs) -> Result<Prep
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let rs = js_expr(g, receiver)?;
-            let r_tmp = g.ctx.fresh_tmp("_lhs_r");
-            g.ctx.line(&format!("const {r_tmp} = {rs};"));
+            let mut r_tmp = js_expr(g, receiver)?;
+            if !(of_call && is_stable_expr(receiver)) {
+                let tmp = g.ctx.fresh_tmp("_lhs_r");
+                g.ctx.line(&format!("const {tmp} = {r_tmp};"));
+                r_tmp = tmp;
+            }
             Ok(PreparedJsLhs::Field {
                 recv: r_tmp,
                 field: sanitize_ident(field, JS_RESERVED),
@@ -1788,18 +1831,24 @@ fn prepare_js_lhs_target(g: &mut JsGen<'_>, lhs: &TypedAssignLhs) -> Result<Prep
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let rs = js_expr(g, receiver)?;
-            let r_tmp = g.ctx.fresh_tmp("_lhs_r");
-            g.ctx.line(&format!("const {r_tmp} = {rs};"));
+            let mut r_tmp = js_expr(g, receiver)?;
+            if !(of_call && is_stable_expr(receiver)) {
+                let tmp = g.ctx.fresh_tmp("_lhs_r");
+                g.ctx.line(&format!("const {tmp} = {r_tmp};"));
+                r_tmp = tmp;
+            }
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("0".to_owned());
             } else {
                 for ix in indices {
-                    let is = js_expr(g, ix)?;
-                    let itmp = g.ctx.fresh_tmp("_lhs_i");
-                    g.ctx.line(&format!("const {itmp} = Number({is});"));
-                    idx_tmps.push(itmp);
+                    let mut idx = format!("Number({})", js_expr(g, ix)?);
+                    if !(of_call && is_stable_expr(ix)) {
+                        let tmp = g.ctx.fresh_tmp("_lhs_i");
+                        g.ctx.line(&format!("const {tmp} = {idx};"));
+                        idx = tmp;
+                    }
+                    idx_tmps.push(idx);
                 }
             }
             Ok(PreparedJsLhs::Index {
@@ -1905,7 +1954,7 @@ fn emit_method_call(
         }
         if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
             // The call can change the heap that the receivers and indices read.
-            assigns.push((slot, prepare_js_lhs_target(g, l)?));
+            assigns.push((slot, prepare_js_lhs_target(g, l, true)?));
         }
         slot += 1;
     }
@@ -2309,14 +2358,14 @@ fn js_unary_expr(
     let ins = js_expr(g, inner)?;
     Ok(match op {
         UnOp::Not if matches!(g.ctx.cp.unwrap_ty(&inner.ty), Ty::BitVec(_)) => {
-            js_mask_bv(&format!("~({ins})"), &inner.ty, g.ctx.cp)
+            js_bv_not(&ins, &inner.ty, g.ctx.cp)
         }
         UnOp::Not => format!("!({ins})"),
         UnOp::Neg if matches!(g.ctx.cp.unwrap_ty(result_ty), Ty::Real) => {
             format!("_dafny.realNeg({ins})")
         }
         UnOp::Neg => js_mask_bv(&format!("-({ins})"), result_ty, g.ctx.cp),
-        UnOp::BitNot => js_mask_bv(&format!("~({ins})"), result_ty, g.ctx.cp),
+        UnOp::BitNot => js_bv_not(&ins, result_ty, g.ctx.cp),
     })
 }
 
@@ -2453,11 +2502,8 @@ fn js_cast_expr(g: &mut JsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
     let ins = js_expr(g, inner)?;
     let to_u = g.ctx.cp.unwrap_ty(to);
     match (g.ctx.cp.unwrap_ty(&inner.ty), to_u) {
-        (Ty::Char, Ty::BitVec(_)) => {
-            let code = format!("_dafny.charCode({ins})");
-            Ok(js_mask_bv(&code, to, g.ctx.cp))
-        }
-        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("_dafny.charCode({ins})")),
+        // Dafny does not truncate a value that becomes a bit-vector: the verifier checks its size.
+        (Ty::Char, Ty::Int | Ty::Nat | Ty::BitVec(_)) => Ok(format!("_dafny.charCode({ins})")),
         (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::Char) => {
             Ok(format!("_dafny.char(String.fromCodePoint(Number({ins})))"))
         }
@@ -2467,12 +2513,9 @@ fn js_cast_expr(g: &mut JsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         )),
         (Ty::Real, Ty::Real) => Ok(ins),
         (_, Ty::Real) => Ok(format!("_dafny.real(BigInt({ins}), 1n)")),
-        (Ty::Real, Ty::BitVec(_)) => {
-            let v = format!("_dafny.realFloor({ins})");
-            Ok(js_mask_bv(&v, to, g.ctx.cp))
+        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal | Ty::BitVec(_)) => {
+            Ok(format!("_dafny.realFloor({ins})"))
         }
-        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("_dafny.realFloor({ins})")),
-        (_, Ty::BitVec(_)) => Ok(js_mask_bv(&ins, to, g.ctx.cp)),
         _ => Ok(ins),
     }
 }
@@ -2773,6 +2816,9 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
                 Some(s) => format!("Number({})", js_expr(g, s)?),
             };
             let recv_u = g.ctx.cp.unwrap_ty(&receiver.ty);
+            if matches!(recv_u, Ty::Seq(_)) && start.is_none() && end.is_none() {
+                return Ok(rs);
+            }
             let is_char_arr = matches!(
                 recv_u,
                 Ty::Array { elem, .. } if matches!(g.ctx.cp.unwrap_ty(elem), Ty::Char)
@@ -3110,14 +3156,25 @@ fn js_binary_parts(
         },
         BinOp::Mod => Ok(format!("_dafny.mod({ls}, {rs})")),
         BinOp::ShiftLeft => Ok(js_mask_bv(&format!("(({ls}) << ({rs}))"), lty_raw, cp)),
-        BinOp::ShiftRight => Ok(format!("(({ls}) >> ({rs}))")),
+        BinOp::ShiftRight => Ok(js_mask_bv(
+            &format!("(({ls}) / (1n << ({rs})))"),
+            lty_raw,
+            cp,
+        )),
         BinOp::BvRotateLeft | BinOp::BvRotateRight => Ok(js_bv_rotate(op, lty_raw, ls, rs, cp)),
-        BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
-        BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
-        BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
+        BinOp::BitAnd => Ok(format!("_dafny.bitAnd({ls}, {rs})")),
+        BinOp::BitOr => Ok(format!("_dafny.bitOr({ls}, {rs})")),
+        BinOp::BitXor => Ok(format!("_dafny.bitXor({ls}, {rs})")),
         BinOp::DecreasesTo | BinOp::NonincreasesTo => {
             Err("decreases relation operator is not supported in executable JS codegen".to_owned())
         }
+    }
+}
+
+fn js_bv_not(e: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
+    match cp.unwrap_ty(ty) {
+        Ty::BitVec(w) => format!("_dafny.bitNot({e}, {w}n)"),
+        _ => format!("~({e})"),
     }
 }
 
@@ -3125,18 +3182,12 @@ fn js_bv_rotate(op: BinOp, ty: &Ty, ls: &str, rs: &str, cp: &CompiledProgram<'_>
     let Ty::BitVec(w) = cp.unwrap_ty(ty) else {
         return format!("({ls})");
     };
-    let w = *w;
-    if w == 0 {
-        return "0n".to_owned();
-    }
     let expr = if op == BinOp::BvRotateLeft {
-        "((_v << _s) | (_v >> (_w - _s))) & _m"
+        "BigInt.asUintN(_w, _v << _k) + _v / (1n << (BigInt(_w) - _k))"
     } else {
-        "((_v >> _s) | (_v << (_w - _s))) & _m"
+        "_v / (1n << _k) + BigInt.asUintN(_w, _v << (BigInt(_w) - _k))"
     };
-    format!(
-        "((_v, _k) => {{ const _w = {w}n, _m = (1n << _w) - 1n, _s = ((_k % _w) + _w) % _w; _v &= _m; return _s === 0n ? _v : ({expr}); }})({ls}, BigInt({rs}))"
-    )
+    format!("((_v, _k, _w) => {expr})({ls}, {rs}, {w})")
 }
 
 fn js_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, String> {

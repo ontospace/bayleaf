@@ -314,6 +314,21 @@ method Main() {
     );
 }
 
+/// BUG-C-054: a datatype, its constructor and its field with the same name.
+#[test]
+fn bug_c_054_datatype_and_field_with_the_same_name() {
+    check(
+        &["js", "py", "java", "cs"],
+        r#"datatype Id = Id(Id: int)
+method Main() {
+  var d := Id(3);
+  print d.Id, "\n";
+}
+"#,
+        "3\n",
+    );
+}
+
 /// BUG-C-054: a field with the name of its class.
 #[test]
 fn bug_c_054_field_named_as_the_class() {

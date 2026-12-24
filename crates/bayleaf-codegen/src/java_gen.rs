@@ -14,7 +14,7 @@ use crate::common::{
     CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, merge_or_bindings,
+    is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
@@ -441,7 +441,7 @@ impl<'a> TestTarget<'a> for JavaGen<'a> {
             r"    _success = false;",
             r"}",
         ],
-        if_open: (r"if (", r") {"),
+        if_open: (r"if (DafnyBool(", r")) {"),
         if_else: r"} else {",
         if_close: r"}",
         fail: r"_success = false;",
@@ -1946,13 +1946,34 @@ fn emit_var_decl(
     Ok(())
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_java(
+    g: &mut JavaGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = java_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    java_declare(g, &tmp, &value);
+    Ok(tmp)
+}
+
 enum PreparedJavaLhs {
     Local(String),
     Field(String, String, String, bool),
     Index(String, Vec<String>),
 }
 
-fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedJavaLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_java_lhs(
+    g: &mut JavaGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedJavaLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedJavaLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -1960,9 +1981,7 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = java_expr(g, receiver)?;
-            java_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_java(g, receiver, of_call, "_lr")?;
             let (owner, is_trait) = java_field_owner(g, &receiver.ty);
             Ok(PreparedJavaLhs::Field(
                 r_tmp,
@@ -1974,18 +1993,13 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = java_expr(g, receiver)?;
-            java_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_java(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("BigInteger.ZERO".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = java_expr(g, idx)?;
-                    java_declare(g, &it, &is);
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_java(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedJavaLhs::Index(r_tmp, idx_tmps))
@@ -2032,7 +2046,7 @@ fn emit_assign(
             TypedAssignRhs::Havoc(_) => java_default(g, l.ty())?,
         };
         java_declare(g, &tmp, &rs);
-        pairs.push((prepare_java_lhs(g, l)?, tmp));
+        pairs.push((prepare_java_lhs(g, l, false)?, tmp));
     }
     for (target, tmp) in pairs {
         write_java_lhs(g, target, &tmp);
@@ -2051,7 +2065,7 @@ fn prepare_java_out_targets(
             if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
                 Ok(None)
             } else {
-                prepare_java_lhs(g, l).map(Some)
+                prepare_java_lhs(g, l, true).map(Some)
             }
         })
         .collect()
@@ -3459,6 +3473,13 @@ fn java_binary_parts(
         Ty::BitVec(w) => format!("DafnyBvMask(DafnyInt({expr_s}), {w})"),
         _ => expr_s,
     };
+    // Dafny converts the count to the smallest type for the width, and Java's types have a sign. A
+    // negative count shifts in the other direction.
+    let shift_count = |rs: &str| match lty {
+        Ty::BitVec(65..=255) => format!("DafnyInt({rs}).byteValue()"),
+        Ty::BitVec(256..=65535) => format!("DafnyInt({rs}).shortValue()"),
+        _ => format!("DafnyInt({rs}).intValue()"),
+    };
     let is_prim_int = |ty: &Ty| matches!(ty, Ty::Int | Ty::Nat);
     match op {
         BinOp::Equiv | BinOp::Eq if matches!(lty, Ty::Bool) && matches!(rty, Ty::Bool) => {
@@ -3498,11 +3519,10 @@ fn java_binary_parts(
         BinOp::Div => Ok(format!("DafnyDiv({ls}, {rs})")),
         BinOp::Mod => Ok(format!("DafnyMod({ls}, {rs})")),
         BinOp::ShiftLeft => Ok(bv_mask(format!(
-            "DafnyInt({ls}).shiftLeft(DafnyInt({rs}).intValueExact())"
+            "DafnyInt({ls}).shiftLeft({})",
+            shift_count(rs)
         ))),
-        BinOp::ShiftRight => Ok(bv_mask(format!(
-            "DafnyInt({ls}).shiftRight(DafnyInt({rs}).intValueExact())"
-        ))),
+        BinOp::ShiftRight => Ok(format!("DafnyInt({ls}).shiftRight({})", shift_count(rs))),
         BinOp::BvRotateLeft | BinOp::BvRotateRight => {
             let rot = if op == BinOp::BvRotateLeft {
                 "DafnyBvRotl"

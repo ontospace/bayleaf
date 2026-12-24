@@ -13,7 +13,7 @@ use crate::CodegenOptions;
 use crate::common::{
     CodegenCtx, LoopFrame, NamingConfig, PY_RESERVED, chain_lefts, exec_call_args, exec_ctor_args,
     exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
-    exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
+    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
     CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
@@ -1659,13 +1659,34 @@ fn py_rhs(g: &mut PyGen<'_>, rhs: &TypedAssignRhs, ty: &Ty) -> Result<String, St
     }
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_py(
+    g: &mut PyGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = py_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    g.ctx.line(&format!("{tmp} = {value}"));
+    Ok(tmp)
+}
+
 enum PreparedPyLhs {
     Local(String),
     Field(String, String),
     Index(String, Vec<String>),
 }
 
-fn prepare_py_lhs(g: &mut PyGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedPyLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_py_lhs(
+    g: &mut PyGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedPyLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedPyLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -1673,26 +1694,19 @@ fn prepare_py_lhs(g: &mut PyGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedPyL
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = py_expr(g, receiver)?;
-            g.ctx.line(&format!("{r_tmp} = {rs}"));
+            let r_tmp = hold_py(g, receiver, of_call, "_lr")?;
             Ok(PreparedPyLhs::Field(r_tmp, py_ident(field)))
         }
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = py_expr(g, receiver)?;
-            g.ctx.line(&format!("{r_tmp} = {rs}"));
+            let r_tmp = hold_py(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("0".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = py_expr(g, idx)?;
-                    g.ctx.line(&format!("{it} = {is}"));
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_py(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedPyLhs::Index(r_tmp, idx_tmps))
@@ -1728,7 +1742,7 @@ fn emit_assign(
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = py_rhs(g, r, l.ty())?;
         g.ctx.line(&format!("{tmp} = {rs}"));
-        pairs.push((prepare_py_lhs(g, l)?, tmp));
+        pairs.push((prepare_py_lhs(g, l, false)?, tmp));
     }
     for (target, tmp) in pairs {
         write_py_lhs(g, target, &tmp);
@@ -1747,7 +1761,7 @@ fn prepare_py_out_targets(
             if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
                 Ok(None)
             } else {
-                prepare_py_lhs(g, l).map(Some)
+                prepare_py_lhs(g, l, true).map(Some)
             }
         })
         .collect()

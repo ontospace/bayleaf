@@ -15,6 +15,7 @@ use crate::common::{
     CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
+    is_stable_expr,
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binders_type_constraints, choose_grounding_ctor,
@@ -152,16 +153,6 @@ fn dafny_default_val<T: Clone + Default + DafnyPrint + 'static>() -> T {
     }
     T::default()
 }
-struct DafnyEscapedStr<'a>(&'a [char]);
-impl DafnyPrint for DafnyEscapedStr<'_> {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("\"")?;
-        for &ch in self.0 {
-            write_dafny_char_escaped(ch, f)?;
-        }
-        f.write_str("\"")
-    }
-}
 enum DafnyCoState<T> {
     Pending(Rc<dyn Fn() -> T>),
     Forced(T),
@@ -210,25 +201,22 @@ impl<T: DafnyPrint> DafnyPrint for Box<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { (**self).fmt_dafny(f) }
 }
 impl<T: DafnyPrint> DafnyPrint for Vec<T> {
+    // Dafny's Rust runtime prints a string without quotes also inside another value.
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[")?;
-        for (i, item) in self.iter().enumerate() {
-            if i > 0 { write!(f, ", ")?; }
-            item.fmt_dafny(f)?;
-        }
-        write!(f, "]")
-    }
-    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if T::dafny_is_char() {
             for item in self {
                 if let std::option::Option::Some(ch) = item.dafny_as_char() {
                     write!(f, "{ch}")?;
                 }
             }
-            Ok(())
-        } else {
-            self.fmt_dafny(f)
+            return Ok(());
         }
+        write!(f, "[")?;
+        for (i, item) in self.iter().enumerate() {
+            if i > 0 { write!(f, ", ")?; }
+            item.fmt_dafny(f)?;
+        }
+        write!(f, "]")
     }
 }
 impl<T: DafnyPrint> DafnyPrint for BTreeSet<T> {
@@ -1356,21 +1344,11 @@ fn emit_datatype_print(
             g.ctx.indent();
             g.ctx
                 .line(&format!("_dafny_fmt.write_str(\"{raw_cname}(\")?;"));
-            for (idx, (field, param)) in non_ghost.iter().zip(non_ghost_params.iter()).enumerate() {
+            for (idx, field) in non_ghost.iter().enumerate() {
                 if idx > 0 {
                     g.ctx.line("_dafny_fmt.write_str(\", \")?;");
                 }
-                let is_str = matches!(
-                    g.ctx.cp.unwrap_ty(&param.ty),
-                    Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-                );
-                if is_str {
-                    g.ctx.line(&format!(
-                        "DafnyEscapedStr(&{field}).fmt_dafny(_dafny_fmt)?;"
-                    ));
-                } else {
-                    g.ctx.line(&format!("{field}.fmt_dafny(_dafny_fmt)?;"));
-                }
+                g.ctx.line(&format!("{field}.fmt_dafny(_dafny_fmt)?;"));
             }
             g.ctx.line("_dafny_fmt.write_str(\")\")");
             g.ctx.dedent();
@@ -3396,8 +3374,16 @@ fn emit_method_call_outs(
             continue;
         }
         if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-            // The call can change the heap that the receivers and indices read.
-            assigns.push((slot, l.ty(), prepare_rust_lhs_target(g, l)?));
+            // The call can change the heap that a receiver reads. Dafny's Rust backend saves the
+            // object of a field before the call, but it reads an array and its indices after the
+            // call, unlike the other backends.
+            let target = match l {
+                TypedAssignLhs::Field { receiver, .. } if !is_stable_expr(receiver) => {
+                    Some(prepare_rust_lhs_target(g, l)?)
+                }
+                _ => None,
+            };
+            assigns.push((slot, l, target));
         }
         slot += 1;
     }
@@ -3408,7 +3394,7 @@ fn emit_method_call_outs(
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        for (s_idx, l_ty, target) in assigns {
+        for (s_idx, l, target) in assigns {
             let elem = if total_ret_slots == 1 {
                 tmp.clone()
             } else {
@@ -3416,9 +3402,13 @@ fn emit_method_call_outs(
             };
             let val_s = if let Some(rt) = exec_m_rets.get(s_idx) {
                 let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
-                crate::rust_poly::rust_coerce(g, &elem, &from_t, l_ty)?
+                crate::rust_poly::rust_coerce(g, &elem, &from_t, l.ty())?
             } else {
                 elem
+            };
+            let target = match target {
+                Some(target) => target,
+                None => prepare_rust_lhs_target(g, l)?,
             };
             write_rust_lhs_target(g, target, &val_s);
         }

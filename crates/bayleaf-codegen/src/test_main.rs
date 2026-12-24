@@ -44,7 +44,7 @@ pub fn emit_tests<'a, G: TestTarget<'a>>(g: &mut G) -> Result<(), String> {
     for (idx, method) in cp.test_methods.iter().enumerate() {
         g.emit_stmts(&[print_stmt(
             method,
-            vec![text(method, &format!("{}: ", method.full_name))],
+            vec![text(method, &format!("{}: ", qualified_name(cp, method)))],
         )])?;
         line(g, G::SYNTAX.try_open);
         g.ctx().indent();
@@ -98,6 +98,23 @@ fn print_stmt(method: &MethodHir, args: Vec<TypedExpr>) -> TypedStmt {
     }
 }
 
+/// The name of a method with its modules and its type.
+fn qualified_name(cp: &CompiledProgram<'_>, method: &MethodHir) -> String {
+    let owner = method.enclosing_datatype.and_then(|id| {
+        (cp.classes.get(&id).map(|c| &c.name))
+            .or_else(|| cp.datatypes.get(&id).map(|d| &d.name))
+            .or_else(|| cp.traits.get(&id).map(|t| &t.name))
+            .or_else(|| cp.newtypes.get(&id).map(|n| &n.name))
+    });
+    let Some(owner) = owner else {
+        return method.full_name.clone();
+    };
+    (method.module_path.iter().chain([owner, &method.name]))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// The call of a test, and the variable that holds its result.
 fn call_stmts(
     cp: &CompiledProgram<'_>,
@@ -147,10 +164,22 @@ fn call_stmts(
     (stmts, result)
 }
 
-/// The call `result.IsFailure()`, if the type of `result` has that member.
+/// The call `result.IsFailure()`, if Dafny checks the type of `result` for a failure. Dafny looks at
+/// the declaration that the type names: a subset type and a non-null class type have no members.
 fn is_failure_call(cp: &CompiledProgram<'_>, result: &TypedExpr) -> Option<TypedExpr> {
-    let owner = match cp.unwrap_ty(&result.ty) {
-        Ty::Datatype { id, .. } | Ty::Class { id, .. } | Ty::Trait { id, .. } => *id,
+    let mut ty = &result.ty;
+    while let Ty::Opaque { id, .. } = ty {
+        ty = cp.program.refined_opaque_tys.get(id)?;
+    }
+    let owner = match ty {
+        Ty::Datatype { id, .. }
+        | Ty::Newtype { id, .. }
+        | Ty::Class {
+            id, nullable: true, ..
+        }
+        | Ty::Trait {
+            id, nullable: true, ..
+        } => *id,
         _ => return None,
     };
     let func = (cp.program.functions.iter())
