@@ -1,4 +1,3 @@
-pub mod ast_bridge;
 pub mod cache;
 pub mod cancel;
 pub mod cleanup;
@@ -13,10 +12,9 @@ pub use cache::resolve_cache_root;
 pub use cancel::{CancelToken, with_cancel_token};
 pub use cleanup::clean_stale_cache_entries;
 pub use pool::{
-    AstBatchOutcome, AstVcDetailedOutcome, BatchSolveResult, SolveReport, WORKER_STACK_BYTES,
-    active_z3_version, can_use_ast_path, lookup_structural_vc_cache, parallel_map_with,
-    solve_vc_batches_ast, solve_vc_batches_with_preamble, solve_vcs_detailed,
-    solve_vcs_detailed_ast, store_structural_vc_unsat,
+    BatchSolveResult, CachedSolveOutcome, SolveReport, WORKER_STACK_BYTES, active_z3_version,
+    can_use_ast_path, lookup_structural_vc_cache, parallel_map_with, solve_vc_batches,
+    solve_vcs_cached, solve_vcs_detailed, store_structural_vc_unsat,
 };
 pub use prepared::{PreparedSolveStats, solve_prepared_vcs};
 pub use solver::SmtSolver;

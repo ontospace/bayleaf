@@ -26,7 +26,7 @@
 - `crates/bayleaf-boogie`: Boogie `3.5.5` AST, `DafnyPrelude.bpl`, Dafny->Boogie lowering (including lambda lifting).
 - `crates/bayleaf-vc`: CFG, DSA/WP VCGen, `uses {}` pruning, `VCExpr` type erasure, SMT-LIB2 emission, model localization.
 - `crates/bayleaf-prover`: Pure-Rust proof utilities and fast-path prover helpers (no external solver process I/O).
-- `crates/bayleaf-smt`: In-process Z3 workers (native AST or SMT-LIB2) by default, external Z3 pipe orchestration as an override, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 `unsat` cache.
+- `crates/bayleaf-smt`: In-process Z3 workers (each VC as SMT-LIB2 in a new context) by default, external Z3 pipe orchestration as an override, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 `unsat` cache.
 - `crates/bayleaf-codegen`: Target-neutral DAST lowering and multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`).
 - `crates/bayleaf-lsp`: Zero-dependency JSON-RPC stdio LSP server and gutter status provider.
 - `crates/bayleaf-wasm`: `wasm32-unknown-unknown` bindings for in-memory parsing, resolution, VC compilation, and report formatting (isolated from `smt`/`driver`/`lsp`/`codegen`).

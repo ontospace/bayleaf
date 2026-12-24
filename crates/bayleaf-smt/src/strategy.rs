@@ -7,17 +7,23 @@
 //! - An incomplete answer for one assertion is an error only after the whole VC, in one shot and
 //!   without a short cap, also has no proof. The search is path dependent: Z3 can prove a whole
 //!   VC and be incomplete on each assertion of it.
-//! - A proof of an assertion counts in each form of the VC, native or SMT-LIB2.
 //! - When a limit of the user stops the work, the result names that limit.
 //! - A cancelled solve starts no more attempts and has no result, not even a proof.
 
 use crate::cancel::is_cancelled;
 use crate::z3::Z3Status;
 
-/// Resource cap for the first attempts on a whole VC (a few seconds of Z3 work).
-pub const WHOLE_RLIMIT: u64 = 10_000_000;
-/// Resource cap for one query over several assertions during the split.
+/// Resource cap for the first attempt, which is the query that Boogie sends. It must be large
+/// enough for slow proofs: the split rarely finds a proof that this query cannot find.
+pub const WHOLE_RLIMIT: u64 = 30_000_000;
+/// Resource cap for the attempt on the whole VC in incremental mode.
+const INCREMENTAL_RLIMIT: u64 = 10_000_000;
+/// Highest resource cap for one query over several assertions during the split.
 const RANGE_RLIMIT: u64 = 500_000;
+/// Lowest value of that cap. When the search for the whole VC ended, a query over a part of it
+/// gets four times what the whole VC used. A cut query costs only time, because the split then
+/// goes on with smaller ranges.
+const MIN_RANGE_RLIMIT: u64 = 50_000;
 /// Resource cap for one query over a single assertion, and for the second arithmetic solver.
 const SINGLE_RLIMIT: u64 = 1_000_000;
 /// Resource cap for the fresh solver when the loaded one was incomplete on the same assertion.
@@ -28,8 +34,6 @@ const RECHECK_RLIMIT: u64 = 250_000;
 const DEEP_RLIMIT: u64 = 30_000_000;
 /// The same cap when the search for the whole VC ended without a proof.
 const RETRY_RLIMIT: u64 = 4_000_000;
-/// Total resources for the cheap attempts on the native form of a VC.
-const NATIVE_RLIMIT: u64 = 2_000_000;
 /// Total resources for one VC when the user gives no limit. This stops a search that diverges.
 const CEILING_RLIMIT: u64 = 200_000_000;
 
@@ -104,8 +108,9 @@ pub struct Outcome {
     pub status: Z3Status,
     /// The assertions to report, in order.
     pub failing: Vec<usize>,
-    /// `false` when an error comes from a solver model, `true` when it comes from a missing proof.
-    pub from_incomplete: bool,
+    /// Do not store the result: the user's time was used up, so that a second solve can end
+    /// differently, or Z3 was incomplete on a VC with one assertion.
+    pub uncertain: bool,
     /// The last query of the back end was a whole VC with a model.
     pub whole_model: bool,
     pub detail: Option<String>,
@@ -116,7 +121,7 @@ impl Outcome {
         Self {
             status,
             failing: Vec::new(),
-            from_incomplete: false,
+            uncertain: false,
             whole_model: false,
             detail: None,
         }
@@ -161,7 +166,6 @@ impl Split {
 
     /// Report the assertions without a proof; open ones only when nothing else is known.
     fn into_errors(self) -> Outcome {
-        let from_incomplete = self.refuted.is_empty();
         let mut failing = self.refuted;
         failing.extend(self.incomplete);
         let detail = (!failing.is_empty() && !self.open.is_empty())
@@ -172,62 +176,24 @@ impl Split {
         failing.sort_unstable();
         Outcome {
             failing,
-            from_incomplete,
             detail,
             ..Outcome::new(Z3Status::Sat)
         }
     }
 }
 
-/// The assertions that cheap attempts cannot prove after `Query::Whole` was incomplete.
-pub fn unproved_flags<B: Backend>(
-    backend: &mut B,
-    flag_count: usize,
-    timeout_ms: u64,
-) -> Vec<usize> {
-    let mut run = Run {
-        backend,
-        user: UserLimits {
-            timeout_ms,
-            rlimit: 0,
-        },
-        left: NATIVE_RLIMIT,
-        deep_rlimit: None,
-    };
-    if run.check(Query::WholeIncremental, SINGLE_RLIMIT) == Answer::Unsat {
-        return Vec::new();
-    }
-    let all: Vec<usize> = (0..flag_count).collect();
-    if flag_count <= 1 {
-        return all;
-    }
-    let split = run.split(flag_count, &all);
-    let mut unproved = [split.refuted, split.incomplete, split.open].concat();
-    unproved.sort_unstable();
-    unproved
-}
-
 /// Decide one VC with `flag_count` assertions. `unproved` lists, in order, the assertions that
 /// have no proof yet.
-pub fn solve<B: Backend>(
-    backend: &mut B,
-    flag_count: usize,
-    unproved: &[usize],
-    user: UserLimits,
-) -> Outcome {
-    let outcome = solve_to_end(backend, flag_count, unproved, user);
+pub fn solve<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits) -> Outcome {
+    let mut outcome = solve_to_end(backend, flag_count, user);
     if backend.cancelled() {
         return Outcome::cancelled();
     }
+    outcome.uncertain |= user.timeout_ms > 0 && backend.elapsed_ms() >= user.timeout_ms;
     outcome
 }
 
-fn solve_to_end<B: Backend>(
-    backend: &mut B,
-    flag_count: usize,
-    unproved: &[usize],
-    user: UserLimits,
-) -> Outcome {
+fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits) -> Outcome {
     let mut run = Run {
         backend,
         user,
@@ -237,16 +203,23 @@ fn solve_to_end<B: Backend>(
             CEILING_RLIMIT
         },
         deep_rlimit: None,
+        range_rlimit: RANGE_RLIMIT,
     };
 
+    let before = run.left;
     let one_shot = run.check(Query::Whole, WHOLE_RLIMIT);
+    if one_shot == Answer::Incomplete {
+        run.range_rlimit = (before - run.left)
+            .saturating_mul(4)
+            .clamp(MIN_RANGE_RLIMIT, RANGE_RLIMIT);
+    }
     match one_shot {
         Answer::Unsat => return Outcome::new(Z3Status::Unsat),
         Answer::Sat => return Outcome::whole_refuted(run.backend.model_flags()),
         Answer::Failed(detail) => return Outcome::failed(detail),
         Answer::Incomplete | Answer::Cut => {}
     }
-    let incremental = run.check(Query::WholeIncremental, WHOLE_RLIMIT);
+    let incremental = run.check(Query::WholeIncremental, INCREMENTAL_RLIMIT);
     match incremental {
         Answer::Unsat => return Outcome::new(Z3Status::Unsat),
         Answer::Sat => return Outcome::whole_refuted(run.backend.model_flags()),
@@ -269,7 +242,7 @@ fn solve_to_end<B: Backend>(
         } else {
             RETRY_RLIMIT
         });
-        split = run.split(flag_count, unproved);
+        split = run.split(flag_count);
         if split.all_proved() {
             return Outcome::new(Z3Status::Unsat);
         }
@@ -314,7 +287,10 @@ fn solve_to_end<B: Backend>(
     if flag_count <= 1 {
         split.incomplete = (0..flag_count).collect();
     }
-    split.into_errors()
+    Outcome {
+        uncertain: flag_count <= 1,
+        ..split.into_errors()
+    }
 }
 
 struct Run<'b, B> {
@@ -324,6 +300,7 @@ struct Run<'b, B> {
     left: u64,
     /// Cap for one more attempt on the next open assertion. One failure is enough to stop this.
     deep_rlimit: Option<u64>,
+    range_rlimit: u64,
 }
 
 impl<B: Backend> Run<'_, B> {
@@ -386,16 +363,10 @@ impl<B: Backend> Run<'_, B> {
             && self.check(Query::OtherArith(flag), SINGLE_RLIMIT) == Answer::Unsat
     }
 
-    fn split(&mut self, flag_count: usize, unproved: &[usize]) -> Split {
+    fn split(&mut self, flag_count: usize) -> Split {
         let mut split = Split::default();
-        if unproved.len() == flag_count {
-            for (lo, hi) in split_chunks(flag_count) {
-                self.split_range(lo, hi, &mut split);
-            }
-        } else {
-            for &idx in unproved {
-                self.split_range(idx, idx + 1, &mut split);
-            }
+        for (lo, hi) in split_chunks(flag_count) {
+            self.split_range(lo, hi, &mut split);
         }
         split
     }
@@ -406,7 +377,7 @@ impl<B: Backend> Run<'_, B> {
             return;
         }
         if hi - lo > 1 {
-            if self.check(Query::Range(lo, hi), RANGE_RLIMIT) != Answer::Unsat {
+            if self.check(Query::Range(lo, hi), self.range_rlimit) != Answer::Unsat {
                 let mid = lo + (hi - lo) / 2;
                 self.split_range(lo, mid, split);
                 self.split_range(mid, hi, split);
@@ -552,8 +523,7 @@ mod tests {
     };
 
     fn solve_all(fake: &mut Fake, flags: usize, user: UserLimits) -> Outcome {
-        let unproved: Vec<usize> = (0..flags).collect();
-        solve(fake, flags, &unproved, user)
+        solve(fake, flags, user)
     }
 
     fn run(script: Script, flags: usize, user: UserLimits, speed: u64) -> (Outcome, Fake) {
@@ -594,7 +564,6 @@ mod tests {
         let (outcome, fake) = run(|_| (Answer::Sat, 500), 3, NO_LIMIT, SLOW);
         assert_eq!(outcome.status, Z3Status::Sat);
         assert_eq!(outcome.failing, vec![1]);
-        assert!(!outcome.from_incomplete);
         assert_eq!(fake.log.len(), 1);
     }
 
@@ -607,7 +576,7 @@ mod tests {
         let (outcome, _) = run(script, 6, NO_LIMIT, SLOW);
         assert_eq!(outcome.status, Z3Status::Sat);
         assert_eq!(outcome.failing, vec![4]);
-        assert!(outcome.from_incomplete);
+        assert!(!outcome.uncertain);
         let (single, _) = run(|_| (Answer::Incomplete, 1_000), 1, NO_LIMIT, SLOW);
         assert_eq!((single.status, single.failing), (Z3Status::Sat, vec![0]));
     }
@@ -711,39 +680,7 @@ mod tests {
         fake.real = true;
         let outcome = solve_all(&mut fake, 1, NO_LIMIT);
         assert_eq!(outcome.status, Z3Status::Sat);
-        assert!(outcome.from_incomplete);
-    }
-
-    #[test]
-    fn proofs_of_the_native_form_are_kept() {
-        let native: Script = |query| match query {
-            Query::Range(lo, hi) if [1, 3].iter().any(|i| (lo..hi).contains(i)) => {
-                (Answer::Incomplete, 1_000)
-            }
-            Query::Range(..) => (Answer::Unsat, 1_000),
-            _ => (Answer::Incomplete, 1_000),
-        };
-        let unproved = unproved_flags(&mut Fake::new(native, SLOW), 6, 0);
-        assert_eq!(unproved, [1, 3]);
-
-        // The text form proves 3 and is incomplete on 1 and on 5, which already has a proof.
-        let text: Script = |query| match query {
-            Query::Range(3, 4) => (Answer::Unsat, 1_000),
-            _ => (Answer::Incomplete, 1_000),
-        };
-        let mut fake = Fake::new(text, SLOW);
-        let outcome = solve(&mut fake, 6, &unproved, NO_LIMIT);
-        assert_eq!((outcome.status, outcome.failing), (Z3Status::Sat, vec![1]));
-        assert!(!fake.log.iter().any(|(q, _)| *q == Query::Range(5, 6)));
-    }
-
-    #[test]
-    fn native_attempts_have_a_small_total_cost() {
-        let mut fake = Fake::new(|_| (Answer::Unsat, DIVERGES), FAST);
-        let unproved = unproved_flags(&mut fake, 100, 0);
-        assert_eq!(unproved, (0..100).collect::<Vec<_>>());
-        let total: u64 = fake.log.iter().map(|(_, l)| u64::from(l.rlimit)).sum();
-        assert_eq!(total, NATIVE_RLIMIT);
+        assert!(outcome.uncertain);
     }
 
     #[test]
@@ -755,6 +692,49 @@ mod tests {
         for reason in ["timeout", "canceled", "max. resource limit exceeded", ""] {
             assert_eq!(Answer::from_unknown_reason(reason), Answer::Cut);
         }
+    }
+
+    #[test]
+    fn range_queries_cost_little_when_the_whole_vc_ended_early() {
+        let script: Script = |query| match query {
+            Query::Range(lo, hi) if hi - lo > 1 => (Answer::Cut, DIVERGES),
+            Query::Range(2, 3) | Query::Single(2) | Query::Whole | Query::WholeIncremental => {
+                (Answer::Incomplete, 20_000)
+            }
+            _ => (Answer::Unsat, 1_000),
+        };
+        let (outcome, fake) = run(script, 4, NO_LIMIT, FAST);
+        assert_eq!((outcome.status, outcome.failing), (Z3Status::Sat, vec![2]));
+        let ranges = fake
+            .log
+            .iter()
+            .filter(|(q, _)| matches!(q, Query::Range(lo, hi) if hi - lo > 1));
+        assert!(ranges.clone().count() > 0);
+        assert!(
+            ranges
+                .into_iter()
+                .all(|(_, limits)| limits.rlimit == 80_000)
+        );
+    }
+
+    /// The first two assertions end quickly, and the time stops the attempts on the third.
+    #[test]
+    fn errors_found_before_a_timeout_are_uncertain() {
+        let script: Script = |query| match query {
+            Query::Range(0, 1) => (Answer::Sat, 1_000),
+            Query::Range(2, 3) | Query::Single(2) => (Answer::Cut, DIVERGES),
+            Query::Range(1, 2) => (Answer::Unsat, 1_000),
+            _ => (Answer::Incomplete, 1_000),
+        };
+        let limited = UserLimits {
+            timeout_ms: 900,
+            rlimit: 0,
+        };
+        let (outcome, _) = run(script, 3, limited, FAST);
+        assert_eq!((outcome.status, outcome.failing), (Z3Status::Sat, vec![0]));
+        assert!(outcome.uncertain);
+        let (outcome, _) = run(script, 3, NO_LIMIT, FAST);
+        assert!(!outcome.uncertain);
     }
 
     /// Cancel at each position in turn: no later attempt starts, and what the earlier attempts
@@ -796,6 +776,6 @@ mod tests {
         fake.cancel_at = Some(0);
         let outcome = solve_all(&mut fake, 3, NO_LIMIT);
         assert_eq!(outcome.status, Z3Status::Unknown);
-        assert!(outcome.failing.is_empty());
+        assert_eq!(outcome.failing, [0_usize; 0]);
     }
 }

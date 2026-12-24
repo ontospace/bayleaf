@@ -15,8 +15,8 @@ fn verify_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
 
 /// `dafny1/SeparationLogicList.dfy` from the Dafny test suite, without comments.
 ///
-/// The postcondition of `List.Cons` is the point of this program. Z3 is incomplete on the native
-/// form of that VC and on each assertion alone, and it proves the SMT-LIB2 form of the whole VC.
+/// The postcondition of `List.Cons` is the point of this program. Z3 is incomplete on each
+/// assertion alone, and it proves the whole VC.
 const SEPARATION_LOGIC_LIST: &str = r"
 class Node<T(0)> {
   var data: T

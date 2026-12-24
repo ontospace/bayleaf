@@ -237,6 +237,29 @@ impl<'a> PreparedVerification<'a> {
         self.plans.get(vc_idx).map(|(p, pr)| (p, pr))
     }
 
+    /// The standalone SMT-LIB2 script of one VC.
+    #[must_use]
+    pub fn vc_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
+        let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
+        Some(emit_smt2_cached(plan, pruned, &self.decl_cache, opts))
+    }
+
+    /// One SMT-LIB2 script that is `unsat` exactly when every VC of `batch` is proved.
+    #[must_use]
+    pub fn batch_smt2(&self, batch: &VcBatch, opts: &DafnyOptions) -> Option<String> {
+        let items: Vec<(&VcPlan, &PrunedDecls<'_>)> = batch
+            .vc_indices
+            .iter()
+            .map(|&idx| self.plan_and_pruned(idx))
+            .collect::<Option<_>>()?;
+        Some(emit_batched_smt2(
+            &items,
+            &self.decl_cache,
+            self.core_decl_count(),
+            opts,
+        ))
+    }
+
     /// Materialize individual SMT-LIB2 for `vc_idx` if it was deferred during batching.
     pub fn materialize_vc_smt2(&mut self, vc_idx: usize, opts: &DafnyOptions) {
         if let Some(vc) = self.vcs.get_mut(vc_idx)
@@ -365,7 +388,7 @@ pub fn prepare_vcs_batched<'a>(
     )
 }
 
-/// Prepare verification conditions and batches for native AST solving, deferring SMT-LIB2
+/// Prepare verification conditions and batches for in-process solving, deferring SMT-LIB2
 /// string formatting until a VC or batch falls back to SMT-LIB2.
 #[must_use]
 pub fn prepare_vcs_batched_for_ast<'a>(
@@ -383,7 +406,7 @@ pub fn prepare_vcs_batched_for_ast<'a>(
     )
 }
 
-/// Prepare verification conditions and batches for native AST solving while skipping
+/// Prepare verification conditions and batches for in-process solving while skipping
 /// procedures satisfied by an incremental member cache.
 ///
 /// Always retains `(VcPlan, PrunedDecls)` and defers SMT-LIB2 formatting even when

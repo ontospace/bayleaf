@@ -3,14 +3,9 @@ use std::collections::HashSet;
 use std::sync::{Once, OnceLock};
 use std::time::Instant;
 
-use bayleaf_boogie::BoogieDecl;
-use bayleaf_core::DafnyOptions;
-use bayleaf_vc::smt2::emit_smt2;
-use bayleaf_vc::{PrunedDecls, VcPlan};
 use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
-use crate::ast_bridge::{AstBridgeFallback, AstEnv};
 use crate::cancel::{interruptible, is_cancelled};
 use crate::strategy::{
     self, Answer, Backend, Outcome, Query, QueryLimits, UserLimits, WHOLE_RLIMIT,
@@ -63,11 +58,17 @@ fn parse_param_names(descrs_text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn valid_solver_params(solver: &Solver) -> &'static HashSet<String> {
+/// The names of the solver parameters.
+///
+/// The lookup has its own context. It makes Z3 build a solver, and a context that already built
+/// one searches differently: some proofs that take 10 ms in a new context then never end.
+fn valid_solver_params() -> &'static HashSet<String> {
     VALID_SOLVER_PARAMS.get_or_init(|| {
-        solver
-            .get_param_descrs()
-            .map_or_default(|d| parse_param_names(&d.to_string()))
+        with_z3_context_models(false, || {
+            Solver::new()
+                .get_param_descrs()
+                .map_or_default(|d| parse_param_names(&d.to_string()))
+        })
     })
 }
 
@@ -200,36 +201,19 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     }
 }
 
-fn build_ast_params(
-    limits: QueryLimits,
-    disable_nonlinear: bool,
-    random_seed: Option<u64>,
-) -> Params {
-    let mut params = Params::new();
-    params.set_u32("solver2_unknown", 0);
-    if disable_nonlinear {
-        params.set_bool("arith.nl", false);
-    }
-    if let Some(seed) = random_seed {
-        params.set_u32("random_seed", u32::try_from(seed).unwrap_or(u32::MAX));
-    }
-    set_limits(&mut params, limits);
-    params
-}
-
 /// Set both limits each time, because a solver keeps the parameters of its previous check.
 fn set_limits(params: &mut Params, limits: QueryLimits) {
     params.set_u32("timeout", limits.timeout_ms.unwrap_or(u32::MAX));
     params.set_u32("rlimit", limits.rlimit);
 }
 
-fn build_solver_params(solver: &Solver, options: &[(&str, &str)]) -> Params {
+fn build_solver_params(options: &[(&str, &str)]) -> Params {
     let mut params = Params::new();
     params.set_u32("solver2_unknown", 0);
     if options.is_empty() {
         return params;
     }
-    let valid = valid_solver_params(solver);
+    let valid = valid_solver_params();
     for &(key, val) in options {
         let candidate = if valid.is_empty() || valid.contains(key) {
             Cow::Borrowed(key)
@@ -273,12 +257,6 @@ fn build_solver_params(solver: &Solver, options: &[(&str, &str)]) -> Params {
     params
 }
 
-/// Apply [`build_ast_params`] for `opts` to `solver`; `false` if Z3 rejects them.
-pub(crate) fn set_ast_params(solver: &Solver, limits: QueryLimits, opts: &DafnyOptions) -> bool {
-    let params = build_ast_params(limits, opts.disable_nonlinear_arithmetic, opts.random_seed);
-    solver.set_params(&params).is_ok()
-}
-
 /// Run `solver.check()`, or return `Unknown` at once when the current solve was cancelled.
 ///
 /// One evaluation runs several checks, and an interrupt only reaches the one in progress.
@@ -290,7 +268,7 @@ fn checked(solver: &Solver) -> SatResult {
     }
 }
 
-pub(crate) fn check_status(solver: &Solver) -> Z3Status {
+fn check_status(solver: &Solver) -> Z3Status {
     match checked(solver) {
         SatResult::Unsat => Z3Status::Unsat,
         SatResult::Sat => Z3Status::Sat,
@@ -298,7 +276,7 @@ pub(crate) fn check_status(solver: &Solver) -> Z3Status {
     }
 }
 
-pub(crate) fn read_rlimit_count(solver: &Solver) -> u64 {
+fn read_rlimit_count(solver: &Solver) -> u64 {
     let stats = solver.get_statistics();
     match stats.value("rlimit count") {
         Some(StatisticsValue::UInt(v)) => u64::from(v),
@@ -377,8 +355,7 @@ fn check_smt2_with_arith_solver_6(
 ) -> bool {
     with_batch_z3_context(|| {
         let solver = Solver::new();
-        let mut params =
-            build_solver_params_with_timeout(&solver, options, (cap_ms > 0).then_some(cap_ms));
+        let mut params = build_solver_params_with_timeout(options, (cap_ms > 0).then_some(cap_ms));
         params.set_u32("arith.solver", 6);
         if solver.set_params(&params).is_err() {
             return false;
@@ -394,11 +371,10 @@ fn check_smt2_with_arith_solver_6(
 }
 
 fn build_solver_params_with_timeout(
-    solver: &Solver,
     options: &[(&str, &str)],
     timeout_override_ms: Option<u64>,
 ) -> Params {
-    let mut params = build_solver_params(solver, options);
+    let mut params = build_solver_params(options);
     if let Some(ms) = timeout_override_ms {
         params.set_u32("timeout", u32::try_from(ms).unwrap_or(u32::MAX));
     }
@@ -428,43 +404,6 @@ impl InProcZ3Worker {
         Self
     }
 
-    /// Load a shared SMT-LIB2 preamble into a reusable Z3 solver at assertion depth 0.
-    #[must_use]
-    pub fn load_shared_preamble(preamble: &str) -> Option<Solver> {
-        if preamble.is_empty() {
-            return None;
-        }
-        let parsed = split_smt2_for_inproc(preamble);
-        let solver = Solver::new();
-        let params = build_solver_params(&solver, &parsed.options);
-        solver.set_params(&params).ok()?;
-        solver.load_smtlib2(parsed.body.as_bytes()).ok()?;
-        Some(solver)
-    }
-
-    /// Check a disjunctive batch delta on a solver pre-loaded with its shared preamble.
-    ///
-    /// Returns `None` if `push`, `load_smtlib2`, or `pop` fails so callers can respawn.
-    #[must_use]
-    pub(crate) fn check_batch_on_solver(
-        solver: &Solver,
-        delta: &str,
-        limits: QueryLimits,
-    ) -> Option<(Z3Status, u64)> {
-        let mut params = build_solver_params(solver, &[]);
-        set_limits(&mut params, limits);
-        if solver.set_params(&params).is_err() {
-            return None;
-        }
-        solver.push();
-        let load_ok = solver.load_smtlib2(delta.as_bytes()).is_ok();
-        let out = load_ok.then(|| (check_status(solver), read_rlimit_count(solver)));
-        if solver.pop(1).is_err() {
-            return None;
-        }
-        out
-    }
-
     /// Check a disjunctive VC batch once, within `limits` unless the batch sets a nonzero `:rlimit`.
     ///
     /// Returns the raw status and the resource count. Callers treat anything
@@ -472,7 +411,7 @@ impl InProcZ3Worker {
     pub(crate) fn check_batch(smt2: &str, limits: QueryLimits) -> (Z3Status, u64) {
         let parsed = split_smt2_for_inproc(smt2);
         let solver = Solver::new();
-        let mut params = build_solver_params(&solver, &parsed.options);
+        let mut params = build_solver_params(&parsed.options);
         if parsed.rlimit == 0 {
             set_limits(&mut params, limits);
         }
@@ -488,160 +427,50 @@ impl InProcZ3Worker {
         (check_status(&solver), read_rlimit_count(&solver))
     }
 
-    /// Evaluate a single verification condition in-process.
+    /// Evaluate a single verification condition in the current context.
+    ///
+    /// The context must be new. When Z3 already built a solver in it, some proofs that are
+    /// immediate in a new context (and in a Z3 process) do not end.
     pub fn eval_vc(
         &mut self,
         smt2: &str,
         flag_names: &[String],
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
-        let unproved: Vec<usize> = (0..flag_names.len()).collect();
-        eval_text_vc(
-            smt2,
+        let parsed = split_smt2_for_inproc(smt2);
+        let user = UserLimits {
+            timeout_ms: parsed.timeout_ms,
+            rlimit: parsed.rlimit,
+        };
+        let mut vc = InProcVc {
+            base: strip_trailing_goal_assert(&parsed.body),
+            parsed: &parsed,
             flag_names,
-            &unproved,
-            extract_counterexample,
-            Instant::now(),
-        )
-    }
-
-    /// Evaluate a single verification condition via native Z3 AST construction.
-    ///
-    /// The native form gets one capped attempt, and cheap ones for a proof when that is incomplete. What
-    /// has no proof then goes to the SMT-LIB2 form of the same VC, which decides: it is the form
-    /// that Boogie gives to Z3, and Z3 can be incomplete on one form and find the proof on the
-    /// other.
-    ///
-    /// # Errors
-    /// Returns [`AstBridgeFallback`] if solver parameter setup fails or the VC uses an unsupported
-    /// construct.
-    pub fn eval_vc_ast(
-        &mut self,
-        all_decls: &[BoogieDecl],
-        plan: &VcPlan,
-        pruned: &PrunedDecls<'_>,
-        flag_names: &[String],
-        opts: &DafnyOptions,
-    ) -> Result<Z3EvalOutput, AstBridgeFallback> {
-        let started = Instant::now();
-        let limits = QueryLimits {
-            rlimit: u32::try_from(WHOLE_RLIMIT).unwrap_or(u32::MAX),
-            timeout_ms: plan
-                .time_limit
-                .or(opts.verification_time_limit)
-                .filter(|&secs| secs > 0)
-                .map(|secs| u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)),
+            started: Instant::now(),
+            solver: Solver::new(),
+            base_loaded: false,
         };
-        let solver = Solver::new();
-        if !set_ast_params(&solver, limits, opts) {
-            return Err(AstBridgeFallback);
-        }
-        AstEnv::load_standalone_vc(all_decls, plan, pruned, &solver)?;
-        let (answer, _) = check_counted(&solver);
-        let resource_count = read_rlimit_count(&solver);
-        let failing_flags = match answer {
-            Answer::Unsat => return Ok(Z3EvalOutput::proved(resource_count)),
-            Answer::Sat if flag_names.len() == 1 => vec![0],
-            Answer::Sat => eval_model_failing_flags(&solver, flag_names),
-            Answer::Incomplete | Answer::Cut | Answer::Failed(_) => {
-                let mut unproved: Vec<usize> = (0..flag_names.len()).collect();
-                let mut resource_count = resource_count;
-                if answer == Answer::Incomplete {
-                    let form = Form::Ast {
-                        all_decls,
-                        plan,
-                        pruned,
-                        opts,
-                    };
-                    let mut vc = InProcVc::new(form, flag_names, started);
-                    let timeout_ms = vc.user_timeout_ms();
-                    unproved = strategy::unproved_flags(&mut vc, flag_names.len(), timeout_ms);
-                    resource_count = resource_count.max(read_rlimit_count(&vc.solver));
-                    if unproved.is_empty() {
-                        return Ok(Z3EvalOutput::proved(resource_count));
-                    }
-                }
-                let smt2 = emit_smt2(plan, pruned, opts);
-                let extract_ce = opts.extract_counterexample;
-                let mut out = with_dafny_z3_context(|| {
-                    eval_text_vc(&smt2, flag_names, &unproved, extract_ce, started)
-                });
-                if out.status == Z3Status::Unknown && answer == Answer::Incomplete {
-                    // Z3 cannot read the SMT-LIB2 form, so the native answer is the only one.
-                    out.status = Z3Status::Sat;
-                    out.failing_flags = unproved;
-                    out.from_incomplete = true;
-                }
-                out.resource_count = out.resource_count.saturating_add(resource_count);
-                return Ok(out);
-            }
-        };
-        Ok(Z3EvalOutput {
-            status: Z3Status::Sat,
-            failing_flags,
+        let outcome = strategy::solve(&mut vc, flag_names.len(), user);
+        let resource_count = read_rlimit_count(&vc.solver);
+        let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
+            .then(|| vc.counterexample(&outcome))
+            .flatten();
+        Z3EvalOutput {
+            status: outcome.status,
+            failing_flags: outcome.failing,
             resource_count,
-            error_detail: None,
-            counterexample: opts
-                .extract_counterexample
-                .then(|| extract_model_counterexample(&solver))
-                .flatten(),
-            from_incomplete: false,
-        })
+            error_detail: outcome.detail,
+            counterexample,
+            uncertain: outcome.uncertain,
+        }
     }
-}
-
-/// Decide the VC in `smt2` with the time that is left since `started`.
-fn eval_text_vc(
-    smt2: &str,
-    flag_names: &[String],
-    unproved: &[usize],
-    extract_counterexample: bool,
-    started: Instant,
-) -> Z3EvalOutput {
-    let parsed = split_smt2_for_inproc(smt2);
-    let user = UserLimits {
-        timeout_ms: parsed.timeout_ms,
-        rlimit: parsed.rlimit,
-    };
-    let form = Form::Text {
-        parsed: &parsed,
-        base: strip_trailing_goal_assert(&parsed.body),
-    };
-    let mut vc = InProcVc::new(form, flag_names, started);
-    let outcome = strategy::solve(&mut vc, flag_names.len(), unproved, user);
-    let resource_count = read_rlimit_count(&vc.solver);
-    let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
-        .then(|| vc.counterexample(&outcome))
-        .flatten();
-    Z3EvalOutput {
-        status: outcome.status,
-        failing_flags: outcome.failing,
-        resource_count,
-        error_detail: outcome.detail,
-        counterexample,
-        from_incomplete: outcome.from_incomplete,
-    }
-}
-
-/// The two ways to give one VC to Z3.
-#[derive(Clone, Copy)]
-enum Form<'a> {
-    Text {
-        parsed: &'a ParsedSmt2<'a>,
-        /// The body without the final goal assertion.
-        base: Option<&'a str>,
-    },
-    Ast {
-        all_decls: &'a [BoogieDecl],
-        plan: &'a VcPlan,
-        pruned: &'a PrunedDecls<'a>,
-        opts: &'a DafnyOptions,
-    },
 }
 
 /// One VC, solved in the current Z3 context.
 struct InProcVc<'a> {
-    form: Form<'a>,
+    parsed: &'a ParsedSmt2<'a>,
+    /// The body without the final goal assertion.
+    base: Option<&'a str>,
     flag_names: &'a [String],
     started: Instant,
     solver: Solver,
@@ -650,26 +479,6 @@ struct InProcVc<'a> {
 }
 
 impl<'a> InProcVc<'a> {
-    fn new(form: Form<'a>, flag_names: &'a [String], started: Instant) -> Self {
-        Self {
-            form,
-            flag_names,
-            started,
-            solver: Solver::new(),
-            base_loaded: false,
-        }
-    }
-
-    fn user_timeout_ms(&self) -> u64 {
-        match self.form {
-            Form::Text { parsed, .. } => parsed.timeout_ms,
-            Form::Ast { plan, opts, .. } => plan
-                .time_limit
-                .or(opts.verification_time_limit)
-                .map_or(0, |secs| secs.saturating_mul(1000)),
-        }
-    }
-
     /// Load the VC, with or without its goal, into a new solver.
     fn load(
         &mut self,
@@ -683,46 +492,23 @@ impl<'a> InProcVc<'a> {
         if incremental {
             self.solver.push();
         }
-        match self.form {
-            Form::Text { parsed, base } => {
-                let body = if with_goal {
-                    parsed.body.as_ref()
-                } else {
-                    base.ok_or_else(|| "missing goal assertion".to_owned())?
-                };
-                self.solver
-                    .load_smtlib2(body.as_bytes())
-                    .map_err(|err| format!("(error \"{err}\")"))
-            }
-            Form::Ast {
-                all_decls,
-                plan,
-                pruned,
-                ..
-            } => {
-                let loaded = if with_goal {
-                    AstEnv::load_standalone_vc(all_decls, plan, pruned, &self.solver).is_ok()
-                } else {
-                    AstEnv::load_vc_base(all_decls, plan, pruned, &self.solver).is_ok()
-                };
-                loaded
-                    .then_some(())
-                    .ok_or_else(|| "no native form".to_owned())
-            }
-        }
+        let body = if with_goal {
+            self.parsed.body.as_ref()
+        } else {
+            self.base()?
+        };
+        self.solver
+            .load_smtlib2(body.as_bytes())
+            .map_err(|err| format!("(error \"{err}\")"))
+    }
+
+    fn base(&self) -> Result<&'a str, String> {
+        self.base.ok_or_else(|| "missing goal assertion".to_owned())
     }
 
     fn set_limits(&self, limits: QueryLimits) -> Result<(), String> {
-        let params = match self.form {
-            Form::Text { parsed, .. } => {
-                let mut params = build_solver_params(&self.solver, &parsed.options);
-                set_limits(&mut params, limits);
-                params
-            }
-            Form::Ast { opts, .. } => {
-                build_ast_params(limits, opts.disable_nonlinear_arithmetic, opts.random_seed)
-            }
-        };
+        let mut params = build_solver_params(&self.parsed.options);
+        set_limits(&mut params, limits);
         self.solver
             .set_params(&params)
             .map_err(|err| format!("z3 param error: {err}"))
@@ -752,16 +538,13 @@ impl<'a> InProcVc<'a> {
                 return Ok(checked);
             }
             Query::OtherArith(flag) => {
-                let Form::Text { parsed, base } = self.form else {
-                    return Ok((Answer::Cut, 0));
-                };
                 let body = if flag.is_some() {
-                    base.ok_or_else(|| "missing goal assertion".to_owned())?
+                    self.base()?
                 } else {
-                    parsed.body.as_ref()
+                    self.parsed.body.as_ref()
                 };
                 let rlimit = limits.rlimit.to_string();
-                let mut options = parsed.options.clone();
+                let mut options = self.parsed.options.clone();
                 options.push(("rlimit", rlimit.as_str()));
                 let cap_ms = limits.timeout_ms.map_or(0, u64::from);
                 let flag_name = flag.map(|idx| flag_names[idx].as_str());
@@ -807,8 +590,7 @@ impl Backend for InProcVc<'_> {
     }
 
     fn has_other_arith(&self) -> bool {
-        matches!(self.form, Form::Text { parsed, .. }
-            if parsed.body.contains("Real") && !has_explicit_arith_solver(&parsed.options))
+        self.parsed.body.contains("Real") && !has_explicit_arith_solver(&self.parsed.options)
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -830,7 +612,7 @@ mod tests {
     fn cached_solver_params_contains_core_keys() {
         with_dafny_z3_context(|| {
             let solver = Solver::new();
-            let valid = valid_solver_params(&solver);
+            let valid = valid_solver_params();
             for expected in [
                 "timeout",
                 "rlimit",
@@ -857,9 +639,7 @@ mod tests {
     #[test]
     fn build_solver_params_strips_smt_prefix_and_preserves_options_with_timeout() {
         with_dafny_z3_context(|| {
-            let solver = Solver::new();
             let params = build_solver_params_with_timeout(
-                &solver,
                 &[("smt.arith.solver", "6"), ("smt.random_seed", "42")],
                 Some(2_000),
             );

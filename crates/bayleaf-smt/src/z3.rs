@@ -31,7 +31,7 @@ pub struct Z3EvalOutput {
     pub resource_count: u64,
     pub error_detail: Option<String>,
     pub counterexample: Option<String>,
-    pub from_incomplete: bool,
+    pub uncertain: bool,
 }
 
 /// Locate the Z3 executable using CLI override, environment variable, `PATH`, or Homebrew defaults.
@@ -100,19 +100,6 @@ pub struct Z3Worker {
     strict_fresh: bool,
 }
 
-impl Z3EvalOutput {
-    pub(crate) const fn proved(resource_count: u64) -> Self {
-        Self {
-            status: Z3Status::Unsat,
-            failing_flags: Vec::new(),
-            resource_count,
-            error_detail: None,
-            counterexample: None,
-            from_incomplete: false,
-        }
-    }
-}
-
 impl Z3Worker {
     /// Spawn a persistent Z3 child process speaking SMT-LIB2 over stdin/stdout pipes.
     ///
@@ -162,8 +149,7 @@ impl Z3Worker {
             started: Instant::now(),
             base_loaded: false,
         };
-        let unproved: Vec<usize> = (0..flag_names.len()).collect();
-        let outcome = strategy::solve(&mut vc, flag_names.len(), &unproved, user);
+        let outcome = strategy::solve(&mut vc, flag_names.len(), user);
         let resource_count = vc.worker.query_rlimit_count();
         let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
             .then(|| vc.counterexample(&outcome))
@@ -178,7 +164,7 @@ impl Z3Worker {
             resource_count,
             error_detail: outcome.detail,
             counterexample,
-            from_incomplete: outcome.from_incomplete,
+            uncertain: outcome.uncertain,
         }
     }
 
