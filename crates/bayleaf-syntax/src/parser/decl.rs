@@ -1,8 +1,8 @@
-use bayleaf_core::{FunctionSyntax, GeneralTraits, QuantifierSyntax, Span};
+use bayleaf_core::{FunctionSyntax, GeneralTraits, Span};
 
 use crate::model::ast::{
-    Attribute, ClassDecl, ConstDecl, DatatypeCtor, DatatypeDecl, ExportDecl, ExportItem, Expr,
-    FieldDecl, FunctionDecl, FunctionKind, Ident, ImportDecl, IteratorDecl, MethodDecl, MethodKind,
+    Attribute, ClassDecl, ConstDecl, DatatypeCtor, DatatypeDecl, ExportDecl, ExportItem, FieldDecl,
+    FunctionDecl, FunctionKind, Ident, ImportDecl, IteratorDecl, MethodDecl, MethodKind,
     ModuleDecl, NewtypeDecl, Param, TopDecl, TraitDecl, TypeDecl, TypeExpr, TypeSynonymRhs,
     Witness,
 };
@@ -12,7 +12,7 @@ use crate::parser::recover::{
 };
 use crate::parser::spec::SpecContext;
 use crate::parser::ty::{type_span, type_to_string};
-use crate::parser::{Parser, is_ident_like, is_ident_or_int};
+use crate::parser::{Parser, is_digits, is_ident_like, is_ident_or_int};
 
 /// The modifiers in front of a declaration, each with the token that set it.
 #[allow(clippy::struct_field_names)]
@@ -108,8 +108,13 @@ struct FunctionHead {
     method_tok: Option<Span>,
 }
 
-fn matches_name(name: &str, attr: &Attribute) -> bool {
-    attr.name == name || (attr.is_at_attr && attr.name.eq_ignore_ascii_case(name))
+fn is_options_attr(attr: &Attribute) -> bool {
+    attr.name
+        == if attr.is_at_attr {
+            "Options"
+        } else {
+            "options"
+        }
 }
 
 impl Parser<'_> {
@@ -191,7 +196,7 @@ impl Parser<'_> {
                 let export = self.parse_export(attrs);
                 if is_top_level {
                     self.sem_err(
-                        export.span,
+                        export.name.as_ref().map_or(export.span, |name| name.span),
                         "There is no point to an export declaration at the top level",
                     );
                 }
@@ -294,43 +299,8 @@ impl Parser<'_> {
     }
 
     fn apply_options_attrs(&mut self, attrs: &[Attribute]) {
-        let args = attrs
-            .iter()
-            .filter(|a| matches_name("options", a))
-            .flat_map(|a| &a.args);
-        for arg in args {
-            let Expr::StringLit(s, _, _) = arg else {
-                continue;
-            };
-            for tok in s.split_whitespace() {
-                let Some((k, v)) = tok.split_once([':', '=']) else {
-                    continue;
-                };
-                match k.trim_start_matches(['-', '/']) {
-                    "function-syntax" | "functionSyntax" => {
-                        if v == "3" {
-                            self.opts.function_syntax = FunctionSyntax::V3;
-                        } else if v == "4" {
-                            self.opts.function_syntax = FunctionSyntax::V4;
-                        }
-                    }
-                    "quantifier-syntax" | "quantifierSyntax" => {
-                        if v == "3" {
-                            self.opts.quantifier_syntax = QuantifierSyntax::Version3;
-                        } else if v == "4" {
-                            self.opts.quantifier_syntax = QuantifierSyntax::Version4;
-                        }
-                    }
-                    "general-traits" | "generalTraits" => {
-                        if v == "datatype" {
-                            self.opts.general_traits = GeneralTraits::Datatype;
-                        } else if v == "full" {
-                            self.opts.general_traits = GeneralTraits::Full;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        for attr in attrs.iter().filter(|a| is_options_attr(a)) {
+            self.apply_options_attribute(attr);
         }
     }
 
@@ -1354,8 +1324,7 @@ impl Parser<'_> {
         self.check_decl_modifiers(&mut mods, caption, allowed);
         let is_constructor = kind == MethodKind::Constructor && allow_constructor;
         attrs.extend(self.parse_attributes());
-        let has_name =
-            starts_ident(self.peek_kind(0)) || matches!(self.peek_kind(0), TokenKind::IntLit(_));
+        let has_name = starts_ident(self.peek_kind(0)) || is_digits(self.peek_kind(0));
         let name = if has_name {
             Some(self.parse_declared_ident_or_int())
         } else {
@@ -1606,11 +1575,9 @@ impl Parser<'_> {
         if self.at_type()
             || matches!(
                 kind,
-                TokenKind::LBraceColon
-                    | TokenKind::KwGhost
-                    | TokenKind::KwNameonly
-                    | TokenKind::IntLit(_)
+                TokenKind::LBraceColon | TokenKind::KwGhost | TokenKind::KwNameonly
             )
+            || is_digits(kind)
         {
             params.push(self.parse_ctor_formal());
             while self.eat(&TokenKind::Comma) {
@@ -1638,7 +1605,7 @@ impl Parser<'_> {
         let mut name = None;
         let mut ty = None;
         let mut default = None;
-        let has_type = if matches!(self.peek_kind(0), TokenKind::IntLit(_)) {
+        let has_type = if is_digits(self.peek_kind(0)) {
             name = Some(self.parse_ident_or_int());
             self.expect(&TokenKind::Colon);
             true

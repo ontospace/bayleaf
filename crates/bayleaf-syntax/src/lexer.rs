@@ -266,7 +266,12 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.pos += 1; // '
         self.eat_while(is_ident_continue);
-        let ident_end = self.pos;
+        // `'''` alone is neither a literal nor an identifier, so the last `'` is its own token.
+        let ident_end = if self.text.get(start..self.pos) == Some("'''") {
+            start + 2
+        } else {
+            self.pos
+        };
 
         self.pos = start + 1;
         let mut value = LiteralValue::default();
@@ -359,8 +364,10 @@ impl<'a> Lexer<'a> {
             .unwrap_or("")
             .replace('_', "");
         self.pos += 1;
-        let code_point = u32::from_str_radix(&digits, 16).unwrap_or(u32::MAX);
+        let mut code_point = u32::from_str_radix(&digits, 16).unwrap_or(u32::MAX);
         if !self.unicode_char {
+            // One character, so that this is the only error of a character literal.
+            code_point = u32::MAX;
             value
                 .errors
                 .push("\\U escape sequences are not permitted when Unicode chars are disabled");

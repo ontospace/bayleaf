@@ -9,7 +9,7 @@ use bayleaf_core::{
 };
 use bayleaf_resolve::types::Ty;
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
-use bayleaf_syntax::{LoadResult, load_program_with_includes};
+use bayleaf_syntax::{LoadResult, decode_source_text, load_program_with_includes};
 
 pub struct LoadedProgram {
     pub sources: SourceMap,
@@ -34,12 +34,12 @@ pub fn read_stdin_if_requested(
     if stdin_override.is_some() || !opts.stdin {
         return Ok(stdin_override);
     }
-    let mut buf = String::new();
-    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+    let mut buf = Vec::new();
+    if let Err(err) = io::stdin().read_to_end(&mut buf) {
         let _ = writeln!(stdout, "Error reading stdin: {err}");
         return Err(ExitValue::PreprocessingError);
     }
-    Ok(Some(buf))
+    Ok(Some(decode_source_text(buf)))
 }
 
 pub fn write_diagnostic(

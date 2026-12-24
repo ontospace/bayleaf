@@ -330,6 +330,17 @@ pub(crate) fn starts_stmt(kind: &TokenKind) -> bool {
         || starts_ident(kind)
 }
 
+/// The text of a keyword.
+pub(crate) fn keyword_text(kind: &TokenKind) -> Option<String> {
+    let is_keyword = match kind {
+        TokenKind::Ident(name) => {
+            matches!(name.as_str(), "nonincreases" | "object?" | "replaceable")
+        }
+        _ => format!("{kind:?}").starts_with("Kw"),
+    };
+    is_keyword.then(|| token_text(kind))
+}
+
 /// The source text of a token, for messages that quote it.
 pub(crate) fn token_text(kind: &TokenKind) -> String {
     match kind {

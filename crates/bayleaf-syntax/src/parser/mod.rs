@@ -1,5 +1,6 @@
 pub mod decl;
 pub mod expr;
+pub mod options;
 pub mod recover;
 pub mod spec;
 pub mod stmt;
@@ -7,11 +8,15 @@ pub mod ty;
 
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
-use crate::model::ast::{Attribute, Ident, Include, Program};
+use crate::model::ast::{Attribute, Expr, Ident, Include, Program};
 use crate::model::token::{Token, TokenKind};
-use crate::parser::recover::token_name;
+use crate::parser::recover::{keyword_text, token_name, token_text};
 
 const MAX_PARSER_DEPTH: usize = 256;
+
+/// Limit for operators and prefixes that the parser handles in a loop, such as `==>`, `!` and
+/// `var x := e;`. They need no stack here, but the passes after the parser recurse on them.
+const MAX_CHAIN_LENGTH: usize = 2048;
 
 static EOF_TOKEN: Token = Token {
     kind: TokenKind::Eof,
@@ -33,6 +38,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) tokens: &'a [Token],
     pub(crate) pos: usize,
     pub(crate) depth: usize,
+    /// The number of enclosing operators and prefixes that a loop parsed.
+    pub(crate) chain: usize,
     pub(crate) opts: DafnyOptions,
     pub(crate) allow_pipe_binop: bool,
     pub(crate) pending_gt: bool,
@@ -49,6 +56,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             depth: 0,
+            chain: 0,
             opts,
             allow_pipe_binop: true,
             pending_gt: false,
@@ -61,14 +69,29 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn enter_depth(&mut self) -> bool {
         if self.depth >= MAX_PARSER_DEPTH {
-            self.syn_err("expression/statement nesting exceeds parser depth limit");
-            // The rest of the file cannot be parsed in a useful way.
-            self.pending_gt = false;
-            self.pos = self.tokens.len().saturating_sub(1);
+            self.stop_at_depth_limit();
             return false;
         }
         self.depth += 1;
         true
+    }
+
+    /// Count one more link of a chain. The caller restores [`Self::chain`] after the chain.
+    pub(crate) fn enter_chain(&mut self) -> bool {
+        if self.chain >= MAX_CHAIN_LENGTH {
+            self.stop_at_depth_limit();
+            return false;
+        }
+        self.chain += 1;
+        true
+    }
+
+    /// Report the limit and skip the rest of the file, which cannot be parsed in a useful way.
+    fn stop_at_depth_limit(&mut self) {
+        self.syn_err("expression/statement nesting exceeds parser depth limit");
+        self.pending_gt = false;
+        self.pos = self.tokens.len().saturating_sub(1);
+        self.last_syn_err = Some(self.pos);
     }
 
     pub(crate) fn leave_depth(&mut self) {
@@ -217,6 +240,9 @@ impl<'a> Parser<'a> {
         let TokenKind::IntLit(name) = self.peek_kind(0).clone() else {
             return None;
         };
+        if !is_digits(self.peek_kind(0)) {
+            return None;
+        }
         let span = self.advance().span;
         Some(Ident { name, span })
     }
@@ -249,45 +275,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Dafny's `AttributeName`: a declared identifier or any keyword.
     fn parse_attribute_name(&mut self) -> String {
-        let tok = self.current().clone();
-        if let Some(name) = ident_name(&tok.kind) {
+        if let Some(keyword) = keyword_text(self.peek_kind(0)) {
             self.advance();
-            return name;
-        }
-        let kw = match &tok.kind {
-            TokenKind::KwPrint => Some("print"),
-            TokenKind::KwAbstract => Some("abstract"),
-            TokenKind::KwBy => Some("by"),
-            TokenKind::KwConstructor => Some("constructor"),
-            TokenKind::KwExtends => Some("extends"),
-            TokenKind::KwIterator => Some("iterator"),
-            TokenKind::KwLabel => Some("label"),
-            TokenKind::KwOpened => Some("opened"),
-            TokenKind::KwOrdinal => Some("ORDINAL"),
-            TokenKind::KwProvides => Some("provides"),
-            TokenKind::KwRefines => Some("refines"),
-            TokenKind::KwReveals => Some("reveals"),
-            TokenKind::KwStatic => Some("static"),
-            TokenKind::KwWitness => Some("witness"),
-            TokenKind::KwAssert => Some("assert"),
-            TokenKind::KwAssume => Some("assume"),
-            TokenKind::KwExpect => Some("expect"),
-            TokenKind::KwReveal => Some("reveal"),
-            TokenKind::KwFunction => Some("function"),
-            TokenKind::KwMethod => Some("method"),
-            TokenKind::KwLemma => Some("lemma"),
-            TokenKind::KwGhost => Some("ghost"),
-            TokenKind::KwRequires => Some("requires"),
-            TokenKind::KwEnsures => Some("ensures"),
-            TokenKind::KwReads => Some("reads"),
-            TokenKind::KwModifies => Some("modifies"),
-            TokenKind::KwDecreases => Some("decreases"),
-            _ => None,
-        };
-        if let Some(name) = kw {
-            self.advance();
-            return name.to_owned();
+            return keyword;
         }
         self.parse_declared_ident().name
     }
@@ -310,27 +302,47 @@ impl<'a> Parser<'a> {
         attrs
     }
 
-    /// `{ "@" Name [ "(" args ")" ] }`; only declarations take these.
+    /// `{ "@" Expression }`, where the expression must be a name or a call of a name; only
+    /// declarations take these.
     pub(crate) fn parse_at_attributes(&mut self) -> Vec<Attribute> {
         let mut attrs = Vec::new();
         while self.at(&TokenKind::At) {
             let start = self.advance().span;
-            let name = self.parse_ident().name;
-            let mut args = Vec::new();
-            let end = if self.eat(&TokenKind::LParen) {
-                args = self.parse_optional_args();
-                self.expect(&TokenKind::RParen)
-            } else {
-                start
-            };
-            attrs.push(Attribute {
-                name,
-                is_at_attr: true,
-                args,
-                span: start.merge(end),
-            });
+            let first_pos = self.pos;
+            let is_parenthesized = self.at(&TokenKind::LParen);
+            let last_syn_err = self.last_syn_err;
+            let expr = self.parse_at_attribute_expr();
+            let span = start.merge(self.prev_span());
+            match split_attribute_call(expr) {
+                Some((name, args)) if !is_parenthesized => attrs.push(Attribute {
+                    name,
+                    is_at_attr: true,
+                    args,
+                    span,
+                }),
+                _ if self.last_syn_err == last_syn_err => {
+                    let text = self.text_from(first_pos);
+                    self.sem_err(span, format!("Attribute not recognized: @{text}"));
+                }
+                _ => {}
+            }
         }
         attrs
+    }
+
+    /// The text of the tokens from `first_pos` to the current one, with one space for each gap.
+    fn text_from(&self, first_pos: usize) -> String {
+        let tokens = self.tokens.get(first_pos..self.pos).unwrap_or_default();
+        let mut text = String::new();
+        let mut prev_end = None;
+        for token in tokens {
+            if prev_end.is_some_and(|end| end != token.span.start) {
+                text.push(' ');
+            }
+            text.push_str(&token_text(&token.kind));
+            prev_end = Some(token.span.end);
+        }
+        text
     }
 
     fn parse_program(&mut self) -> Program {
@@ -363,6 +375,18 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The name and the arguments of an `@`-attribute.
+fn split_attribute_call(expr: Expr) -> Option<(String, Vec<Expr>)> {
+    match expr {
+        Expr::Ident(ident) | Expr::TypeAppliedIdent { ident, .. } => Some((ident.name, Vec::new())),
+        Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => match *callee {
+            Expr::Ident(ident) | Expr::TypeAppliedIdent { ident, .. } => Some((ident.name, args)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Is `name` a bitvector type, an array type or `object?`? Dafny gives these names their own
 /// tokens.
 pub(crate) fn is_reserved_type_ident(name: &str) -> bool {
@@ -381,14 +405,21 @@ pub(crate) fn is_reserved_type_ident(name: &str) -> bool {
 /// see [`recover::starts_ident`].)
 pub(crate) fn is_ident_like(kind: &TokenKind) -> bool {
     match kind {
-        TokenKind::Ident(name) => name != "nonincreases" && !is_reserved_type_ident(name),
+        TokenKind::Ident(name) => {
+            name != "nonincreases" && name != "replaceable" && !is_reserved_type_ident(name)
+        }
         TokenKind::KwTo | TokenKind::KwOpaque | TokenKind::KwLeast | TokenKind::KwGreatest => true,
         _ => false,
     }
 }
 
 pub(crate) fn is_ident_or_int(kind: &TokenKind) -> bool {
-    is_ident_like(kind) || matches!(kind, TokenKind::IntLit(_))
+    is_ident_like(kind) || is_digits(kind)
+}
+
+/// Is `kind` a decimal number? Only these can be names; a hexadecimal number cannot.
+pub(crate) fn is_digits(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::IntLit(digits) if !digits.starts_with("0x"))
 }
 
 fn ident_name(kind: &TokenKind) -> Option<String> {

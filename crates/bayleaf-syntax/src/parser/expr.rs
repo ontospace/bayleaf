@@ -28,7 +28,24 @@ pub(crate) struct QuantifierDomain {
 
 const DOT_WHITESPACE: &str = "invalid real literal (no whitespace allowed after leading dot)";
 
+/// Completes an expression with its last operand.
+type Prefix = Box<dyn FnOnce(&mut Parser<'_>, Expr) -> Expr>;
+
+fn stmt_expr(stmt: Stmt, expr: Expr, start: Span) -> Expr {
+    let span = start.merge(expr_span(&expr));
+    Expr::StmtExpr {
+        stmt: Box::new(stmt),
+        expr: Box::new(expr),
+        span,
+    }
+}
+
 impl Parser<'_> {
+    /// The expression of an `@`-attribute.
+    pub(crate) fn parse_at_attribute_expr(&mut self) -> Expr {
+        self.parse_expr_flags(false, false, false)
+    }
+
     pub(crate) fn at_expr(&self) -> bool {
         starts_expr(self.peek_kind(0))
     }
@@ -198,19 +215,27 @@ impl Parser<'_> {
 
     /// The right-associative operand of `==>`.
     fn parse_implies_expr(&mut self) -> Expr {
-        let left = self.parse_logical_expr();
-        if self.at(&TokenKind::Explies) {
-            let sp = self.advance().span;
-            self.report_ambiguous_implies(sp);
-        } else if !self.eat(&TokenKind::Implies) {
-            return left;
+        let saved_chain = self.chain;
+        let mut lefts = Vec::new();
+        let mut last = self.parse_logical_expr();
+        loop {
+            if self.at(&TokenKind::Explies) {
+                let sp = self.advance().span;
+                self.report_ambiguous_implies(sp);
+            } else if !self.eat(&TokenKind::Implies) {
+                break;
+            }
+            if !self.enter_chain() {
+                break;
+            }
+            lefts.push(last);
+            last = self.parse_logical_expr();
         }
-        if !self.enter_depth() {
-            return left;
-        }
-        let right = self.parse_implies_expr();
-        self.leave_depth();
-        binary(BinOp::Implies, left, right)
+        self.chain = saved_chain;
+        lefts
+            .into_iter()
+            .rev()
+            .fold(last, |right, left| binary(BinOp::Implies, left, right))
     }
 
     fn report_ambiguous_implies(&mut self, sp: Span) {
@@ -475,37 +500,85 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_unary_expr(&mut self) -> Expr {
-        let start = self.la_span();
-        // `!!e` lexes as one token and means `!(!e)`.
-        let (op, doubled) = match self.peek_kind(0) {
-            TokenKind::Bang => (UnOp::Not, false),
-            TokenKind::Minus => (UnOp::Neg, false),
-            TokenKind::BangBang => (UnOp::Not, true),
-            _ => return self.parse_primary_expr(),
-        };
-        self.advance();
-        if !self.enter_depth() {
-            return Expr::Wildcard(start);
-        }
-        let inner = self.parse_unary_expr();
-        self.leave_depth();
-        let span = start.merge(expr_span(&inner));
-        let mut expr = Expr::Unary {
-            op,
-            expr: Box::new(inner),
-            span,
-        };
-        if doubled {
-            expr = Expr::Unary {
-                op: UnOp::Not,
-                expr: Box::new(expr),
-                span,
+        let saved_chain = self.chain;
+        let mut ops = Vec::new();
+        loop {
+            // `!!e` lexes as one token and means `!(!e)`.
+            let (op, count) = match self.peek_kind(0) {
+                TokenKind::Bang => (UnOp::Not, 1),
+                TokenKind::Minus => (UnOp::Neg, 1),
+                TokenKind::BangBang => (UnOp::Not, 2),
+                _ => break,
             };
+            let start = self.advance().span;
+            if !self.enter_chain() {
+                self.chain = saved_chain;
+                return Expr::Wildcard(start);
+            }
+            ops.push((op, count, start));
+        }
+        let mut expr = self.parse_primary_expr();
+        self.chain = saved_chain;
+        for (op, count, start) in ops.into_iter().rev() {
+            let span = start.merge(expr_span(&expr));
+            for _ in 0..count {
+                expr = Expr::Unary {
+                    op,
+                    expr: Box::new(expr),
+                    span,
+                };
+            }
         }
         expr
     }
 
+    /// A run of prefixes and the expression that they apply to. This is a loop, because the body
+    /// of a function can start with hundreds of `var` and `assert`.
+    fn parse_prefixed_expr(&mut self, first: Prefix) -> Expr {
+        let saved_chain = self.chain;
+        let mut prefixes = vec![first];
+        while self.enter_chain()
+            && let Some(prefix) = self.try_parse_prefix()
+        {
+            prefixes.push(prefix);
+        }
+        let mut expr = if self.at_eof() && self.last_syn_err == Some(self.pos) {
+            Expr::Wildcard(self.la_span())
+        } else {
+            self.parse_expr()
+        };
+        self.chain = saved_chain;
+        while let Some(finish) = prefixes.pop() {
+            expr = finish(self, expr);
+        }
+        expr
+    }
+
+    /// Everything of an `if`, a let or a statement expression except its last operand.
+    fn try_parse_prefix(&mut self) -> Option<Prefix> {
+        let prefix = match self.peek_kind(0) {
+            TokenKind::KwIf => self.parse_if_prefix(),
+            TokenKind::KwGhost | TokenKind::KwVar => self.parse_let_prefix(),
+            TokenKind::ColonMinus => self.parse_let_or_fail_without_lhs(),
+            TokenKind::KwAssert => self.parse_stmt_prefix(Self::parse_assert_stmt),
+            TokenKind::KwAssume => self.parse_stmt_prefix(Self::parse_assume_stmt),
+            TokenKind::KwExpect => self.parse_stmt_prefix(Self::parse_expect_stmt),
+            TokenKind::KwCalc => self.parse_stmt_prefix(Self::parse_calc_stmt),
+            TokenKind::KwReveal if !self.at_lambda() => {
+                self.parse_stmt_prefix(Self::parse_reveal_or_hide_stmt)
+            }
+            TokenKind::Ident(s) if s == "hide" && !self.at_lambda() => {
+                self.parse_stmt_prefix(Self::parse_reveal_or_hide_stmt)
+            }
+            _ => return None,
+        };
+        Some(prefix)
+    }
+
     fn parse_primary_expr(&mut self) -> Expr {
+        if let Some(prefix) = self.try_parse_prefix() {
+            return self.parse_prefixed_expr(prefix);
+        }
         let next = self.peek_kind(1);
         match self.peek_kind(0) {
             TokenKind::KwMap | TokenKind::KwImap if *next == TokenKind::LBracket => {
@@ -521,21 +594,10 @@ impl Parser<'_> {
                 self.parse_suffixes(expr)
             }
             _ if self.at_lambda() => self.parse_lambda(),
-            TokenKind::KwIf => self.parse_if_expr(),
             TokenKind::KwMatch => self.parse_match_expr(),
             TokenKind::KwForall | TokenKind::KwExists => self.parse_quantifier_expr(),
             TokenKind::KwSet | TokenKind::KwIset => self.parse_set_comprehension(),
             TokenKind::KwMap | TokenKind::KwImap => self.parse_map_comprehension(),
-            TokenKind::KwGhost | TokenKind::KwVar => self.parse_let_expr(),
-            TokenKind::ColonMinus => self.parse_let_or_fail_without_lhs(),
-            TokenKind::KwAssert => self.parse_stmt_expr(Self::parse_assert_stmt),
-            TokenKind::KwAssume => self.parse_stmt_expr(Self::parse_assume_stmt),
-            TokenKind::KwExpect => self.parse_stmt_expr(Self::parse_expect_stmt),
-            TokenKind::KwCalc => self.parse_stmt_expr(Self::parse_calc_stmt),
-            TokenKind::KwReveal => self.parse_stmt_expr(Self::parse_reveal_or_hide_stmt),
-            TokenKind::Ident(s) if s == "hide" => {
-                self.parse_stmt_expr(Self::parse_reveal_or_hide_stmt)
-            }
             TokenKind::KwSeq | TokenKind::LBracket => {
                 let expr = self.parse_seq_display();
                 self.parse_suffixes(expr)
@@ -902,7 +964,7 @@ impl Parser<'_> {
                 };
                 return self.parse_tuple_index_tail(inner, second.to_owned(), start, sp);
             }
-            TokenKind::IntLit(index) => {
+            TokenKind::IntLit(index) if !index.starts_with("0x") => {
                 let sp = self.advance().span;
                 return self.parse_tuple_index_tail(receiver, index, start, sp);
             }
@@ -1126,46 +1188,40 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_if_expr(&mut self) -> Expr {
+    fn parse_if_prefix(&mut self) -> Prefix {
         let start = self.advance().span; // if
         let (guard_vars, cond) = if self.at_binding_guard() {
             self.parse_binding_guard(true)
-        } else {
+        } else if self.at_expr() {
             (Vec::new(), self.parse_expr_with(true, true))
+        } else {
+            self.invalid("IfExpression");
+            (Vec::new(), Expr::Wildcard(self.la_span()))
         };
         self.expect(&TokenKind::KwThen);
         let then_branch = self.parse_expr_with(true, true);
         self.expect(&TokenKind::KwElse);
-        let else_branch = self.parse_expr();
-        let span = start.merge(expr_span(&else_branch));
-        Expr::If {
-            guard_vars,
-            cond: Box::new(cond),
-            then_branch: Box::new(then_branch),
-            else_branch: Box::new(else_branch),
-            span,
-        }
+        Box::new(move |_, else_branch| {
+            let span = start.merge(expr_span(&else_branch));
+            Expr::If {
+                guard_vars,
+                cond: Box::new(cond),
+                then_branch: Box::new(then_branch),
+                else_branch: Box::new(else_branch),
+                span,
+            }
+        })
     }
 
-    /// A statement in expression position, followed by the expression it guards.
-    fn parse_stmt_expr(&mut self, parse_stmt: impl FnOnce(&mut Self) -> Stmt) -> Expr {
+    /// A statement in expression position, which is followed by the expression it guards.
+    fn parse_stmt_prefix(&mut self, parse_stmt: impl FnOnce(&mut Self) -> Stmt) -> Prefix {
         let start = self.la_span();
         let stmt = parse_stmt(self);
-        self.finish_stmt_expr(stmt, start)
-    }
-
-    fn finish_stmt_expr(&mut self, stmt: Stmt, start: Span) -> Expr {
-        let expr = self.parse_expr();
-        let span = start.merge(expr_span(&expr));
-        Expr::StmtExpr {
-            stmt: Box::new(stmt),
-            expr: Box::new(expr),
-            span,
-        }
+        Box::new(move |_, expr| stmt_expr(stmt, expr, start))
     }
 
     /// `":-" Expression ";" Expression`
-    fn parse_let_or_fail_without_lhs(&mut self) -> Expr {
+    fn parse_let_or_fail_without_lhs(&mut self) -> Prefix {
         let start = self.advance().span; // :-
         let rhs = self.parse_expr_with(false, true);
         let end = self.expect(&TokenKind::Semi);
@@ -1174,7 +1230,7 @@ impl Parser<'_> {
             rhs: vec![AssignRhs::BindOrReturn(rhs)],
             span: start.merge(end),
         };
-        self.finish_stmt_expr(stmt, start)
+        Box::new(move |_, expr| stmt_expr(stmt, expr, start))
     }
 
     fn peek_decreases_to(&self) -> Option<BinOp> {
@@ -1564,7 +1620,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_let_expr(&mut self) -> Expr {
+    fn parse_let_prefix(&mut self) -> Prefix {
         let start = self.la_span();
         let is_ghost = self.eat(&TokenKind::KwGhost);
         self.expect(&TokenKind::KwVar);
@@ -1608,26 +1664,27 @@ impl Parser<'_> {
             rhs.push(self.parse_expr_with(false, true));
         }
         self.expect(&TokenKind::Semi);
-        let body = self.parse_expr();
-        if is_bind {
-            if let Some(sp) = lhs.first_comma {
-                self.sem_err(sp, "':-' can have at most one left-hand side");
+        Box::new(move |parser, body| {
+            if is_bind {
+                if let Some(sp) = lhs.first_comma {
+                    parser.sem_err(sp, "':-' can have at most one left-hand side");
+                }
+                if let Some(sp) = rhs_comma {
+                    parser.sem_err(sp, "':-' must have exactly one right-hand side");
+                }
             }
-            if let Some(sp) = rhs_comma {
-                self.sem_err(sp, "':-' must have exactly one right-hand side");
+            let span = start.merge(expr_span(&body));
+            Expr::Let {
+                attrs,
+                is_ghost,
+                vars: lhs.vars,
+                is_such_that,
+                is_bind,
+                rhs,
+                body: Box::new(body),
+                span,
             }
-        }
-        let span = start.merge(expr_span(&body));
-        Expr::Let {
-            attrs,
-            is_ghost,
-            vars: lhs.vars,
-            is_such_that,
-            is_bind,
-            rhs,
-            body: Box::new(body),
-            span,
-        }
+        })
     }
 
     fn parse_quantifier_expr(&mut self) -> Expr {
@@ -1643,7 +1700,10 @@ impl Parser<'_> {
                     self.allow_stmt_expr_semi,
                     self.allow_unparen_lambda,
                     true,
-                    |p| p.finish_stmt_expr(stmt, start),
+                    |p| {
+                        let expr = p.parse_expr();
+                        stmt_expr(stmt, expr, start)
+                    },
                 );
             }
             self.invalid("QuantifierExpression");

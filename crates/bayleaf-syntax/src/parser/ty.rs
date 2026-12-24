@@ -236,7 +236,10 @@ impl Parser<'_> {
         };
         if let Some(name) = builtin {
             self.advance();
+            self.check_type_size(&name, start);
+            let args_start = self.la_span();
             let args = self.parse_named_type_args(mode);
+            self.check_type_arg_count(&name, args.len(), args_start);
             return TypeExpr::Named {
                 path: vec![Ident { name, span: start }],
                 args,
@@ -263,6 +266,37 @@ impl Parser<'_> {
 
         self.invalid("TypeAndToken");
         TypeExpr::Infer(start)
+    }
+
+    /// Report a bitvector width or a number of array dimensions that does not fit in an `i32`.
+    fn check_type_size(&mut self, name: &str, span: Span) {
+        let (digits, what) = if let Some(width) = name.strip_prefix("bv") {
+            (width, "bitvectors that wide")
+        } else if let Some(dims) = name.strip_prefix("array") {
+            (
+                dims.strip_suffix('?').unwrap_or(dims),
+                "arrays of that many dimensions",
+            )
+        } else {
+            return;
+        };
+        if !digits.is_empty() && digits.parse::<i32>().is_err() {
+            self.sem_err(span, format!("sorry, {what} ({digits}) are not supported"));
+        }
+    }
+
+    /// Report a wrong number of type arguments for a collection type. `count` is 0 if there are
+    /// none, which is permitted.
+    fn check_type_arg_count(&mut self, name: &str, count: usize, args_start: Span) {
+        let (expected, message) = match name {
+            "map" | "imap" => (2, "expects two type arguments"),
+            "set" | "iset" | "multiset" | "seq" => (1, "expects only one type argument"),
+            _ => return,
+        };
+        if count != 0 && count != expected {
+            let span = args_start.merge(self.prev_span());
+            self.sem_err(span, format!("{name} type {message}"));
+        }
     }
 
     fn parse_named_type_args(&mut self, mode: TypeMode) -> Vec<TypeExpr> {

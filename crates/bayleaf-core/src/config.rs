@@ -653,7 +653,11 @@ impl Flag<'_> {
     }
 }
 
-fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
+/// Parse a value of `--function-syntax`.
+///
+/// # Errors
+/// Returns an error if `val` is no value of the option.
+pub fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
     match val {
         "3" => Ok(FunctionSyntax::V3),
         "4" => Ok(FunctionSyntax::V4),
@@ -667,7 +671,11 @@ fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
     }
 }
 
-fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> {
+/// Parse a value of `--quantifier-syntax`.
+///
+/// # Errors
+/// Returns an error if `val` is no value of the option.
+pub fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> {
     match val {
         "3" | "Version3" => Ok(QuantifierSyntax::Version3),
         "4" | "Version4" => Ok(QuantifierSyntax::Version4),

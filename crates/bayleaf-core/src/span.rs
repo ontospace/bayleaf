@@ -63,7 +63,8 @@ pub struct SourceFile {
 impl SourceFile {
     #[must_use]
     pub fn new(id: FileId, path: PathBuf, is_stdin: bool, text: String) -> Self {
-        let mut line_starts = vec![0_u32];
+        // A byte order mark is not a part of the first line.
+        let mut line_starts = vec![if text.starts_with('\u{FEFF}') { 3 } else { 0 }];
         for (idx, byte) in text.bytes().enumerate() {
             if byte == b'\n'
                 && let Ok(next) = u32::try_from(idx + 1)

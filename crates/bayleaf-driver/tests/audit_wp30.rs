@@ -7,6 +7,8 @@
 )]
 
 use std::fmt::Write as _;
+use std::fs;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
@@ -2126,4 +2128,729 @@ fn malformed_tokens_and_names() {
         ("method M() { var x := 1; }  method N() {}", Accepted),
         ("method M() { var x := 1; }", Accepted),
     ]);
+}
+
+// Findings of the review of the first version of this change.
+
+#[test]
+fn review_any_keyword_can_name_an_attribute() {
+    check(&[
+        (
+            r"method {:abstract} m0() {}
+method {:allocated} m1() {}
+method {:allows} m2() {}
+method {:as} m3() {}
+method {:assert} m4() {}
+method {:assigned} m5() {}
+method {:assume} m6() {}
+method {:bool} m7() {}
+method {:break} m8() {}
+method {:by} m9() {}
+method {:calc} m10() {}
+method {:case} m11() {}
+method {:char} m12() {}
+method {:class} m13() {}
+method {:codatatype} m14() {}
+method {:const} m15() {}
+method {:constructor} m16() {}
+method {:continue} m17() {}
+method {:datatype} m18() {}
+method {:decreases} m19() {}
+method {:else} m20() {}
+method {:ensures} m21() {}
+method {:exists} m22() {}
+method {:expect} m23() {}
+method {:export} m24() {}
+method {:extends} m25() {}
+method {:false} m26() {}
+method {:forall} m27() {}
+method {:fresh} m28() {}
+method {:function} m29() {}
+method {:ghost} m30() {}
+method {:greatest} m31() {}
+method {:hide} m32() {}
+method {:if} m33() {}
+method {:imap} m34() {}
+method {:import} m35() {}
+method {:in} m36() {}
+method {:include} m37() {}
+method {:int} m38() {}
+method {:invariant} m39() {}
+method {:is} m40() {}
+method {:iset} m41() {}
+method {:iterator} m42() {}
+method {:label} m43() {}
+method {:least} m44() {}
+method {:lemma} m45() {}
+method {:map} m46() {}
+method {:match} m47() {}
+method {:method} m48() {}
+method {:modifies} m49() {}
+method {:modify} m50() {}
+method {:module} m51() {}
+method {:multiset} m52() {}
+method {:nameonly} m53() {}
+method {:nat} m54() {}
+method {:new} m55() {}
+method {:newtype} m56() {}
+method {:nonincreases} m57() {}
+method {:null} m58() {}
+method {:object} m59() {}
+method {:object?} m60() {}
+method {:old} m61() {}
+method {:older} m62() {}
+method {:opaque} m63() {}
+method {:opened} m64() {}
+method {:ORDINAL} m65() {}
+method {:predicate} m66() {}
+method {:print} m67() {}
+method {:provides} m68() {}
+method {:reads} m69() {}
+method {:real} m70() {}
+method {:refines} m71() {}
+method {:replaceable} m72() {}
+method {:requires} m73() {}
+method {:return} m74() {}
+method {:returns} m75() {}
+method {:reveal} m76() {}
+method {:reveals} m77() {}
+method {:seq} m78() {}
+method {:set} m79() {}
+method {:static} m80() {}
+method {:string} m81() {}
+method {:then} m82() {}
+method {:this} m83() {}
+method {:to} m84() {}
+method {:trait} m85() {}
+method {:true} m86() {}
+method {:twostate} m87() {}
+method {:type} m88() {}
+method {:unchanged} m89() {}
+method {:var} m90() {}
+method {:while} m91() {}
+method {:witness} m92() {}
+method {:yield} m93() {}
+method {:yields} m94() {}",
+            Accepted,
+        ),
+        ("method {:seq 1, 2} {:assert} m() {}", Accepted),
+        (
+            "method {:array2} m() {}",
+            Rejected(&[
+                "(1,9): Error: invalid Ident",
+                "(1,9): Error: a method must be given a name (expecting identifier)",
+            ]),
+        ),
+        (
+            "method {:bv8} m() {}",
+            Rejected(&[
+                "(1,9): Error: invalid Ident",
+                "(1,9): Error: a method must be given a name (expecting identifier)",
+            ]),
+        ),
+        (
+            "method {:_x} m() {}",
+            Rejected(&["(1,9): Error: cannot declare identifier beginning with underscore"]),
+        ),
+        (
+            "method {:!in} m() {}",
+            Rejected(&[
+                "(1,9): Error: invalid Ident",
+                "(1,9): Error: a method must be given a name (expecting identifier)",
+            ]),
+        ),
+        (
+            "method {:3} m() {}",
+            Rejected(&["(1,9): Error: invalid Ident"]),
+        ),
+    ]);
+}
+
+#[test]
+fn review_collection_types_check_their_type_argument_count() {
+    check(&[
+        (
+            r"method m(x: map<int>) {}
+method n(x: map<int,int,int>) {}
+method o(x: set<int,int>) {}
+method p(x: seq<int,bool>) {}
+method q(x: iset<int,int>) {}
+method r(x: multiset<int,int>) {}
+method s(x: imap<int>) {}
+method t(x: seq<set<int,int>,int>) {}",
+            Rejected(&[
+                "(1,15): Error: map type expects two type arguments",
+                "(2,15): Error: map type expects two type arguments",
+                "(3,15): Error: set type expects only one type argument",
+                "(4,15): Error: seq type expects only one type argument",
+                "(5,16): Error: iset type expects only one type argument",
+                "(6,20): Error: multiset type expects only one type argument",
+                "(7,16): Error: imap type expects two type arguments",
+                "(8,19): Error: set type expects only one type argument",
+                "(8,15): Error: seq type expects only one type argument",
+            ]),
+        ),
+        (
+            r"method m() { var b := 3 is map<int>; var x: seq < int , int >; }
+datatype D = C(set<int,int>)",
+            Rejected(&[
+                "(1,30): Error: map type expects two type arguments",
+                "(1,48): Error: seq type expects only one type argument",
+                "(2,18): Error: set type expects only one type argument",
+            ]),
+        ),
+        (
+            "method m() { var a := new map<int>[3]; }",
+            Rejected(&["(1,29): Error: map type expects two type arguments"]),
+        ),
+        (
+            r"method m(a: map<int,int>, b: imap<int,int>, c: set<int>, d: iset<int>, e: multiset<int>, f: seq<int>) {}
+method n() { var a: map := map[1 := 2]; var b: set := {1}; var c: seq := [1]; }
+function f(seq0: int, a: int, b: int): bool { seq0 < a && a > b }",
+            Accepted,
+        ),
+    ]);
+}
+
+#[test]
+fn review_type_sizes_have_a_limit() {
+    check(&[
+        (
+            "const a: bv2147483648 := 0",
+            Rejected(&["(1,9): Error: sorry, bitvectors that wide (2147483648) are not supported"]),
+        ),
+        (
+            "const a: array2147483648<int>",
+            Rejected(&[
+                "(1,9): Error: sorry, arrays of that many dimensions (2147483648) are not supported",
+            ]),
+        ),
+        (
+            "method m() { var b: bv99999999999; }",
+            Rejected(&[
+                "(1,20): Error: sorry, bitvectors that wide (99999999999) are not supported",
+            ]),
+        ),
+        (
+            r"ghost const c: bv2147483647
+ghost const d: bv0",
+            Accepted,
+        ),
+    ]);
+}
+
+#[test]
+fn review_replaceable_is_a_keyword() {
+    check(&[
+        (
+            "const replaceable: int",
+            Rejected(&[
+                "(1,6): Error: expected an identifier after 'const' and any attributes",
+                "(1,17): Error: invalid TopDecl",
+            ]),
+        ),
+        (
+            "method replaceable() {}",
+            Rejected(&[
+                "(1,7): Error: a method must be given a name (expecting identifier)",
+                "(1,7): Error: invalid MethodDecl",
+            ]),
+        ),
+        (
+            "function f(replaceable: int): int { 1 }",
+            Rejected(&["(1,11): Error: closeparen expected"]),
+        ),
+        (
+            "method m() { var replaceable := 3; }",
+            Rejected(&["(1,17): Error: invalid Ident"]),
+        ),
+        (
+            "method m() { replaceable := 4; }",
+            Rejected(&["(1,13): Error: rbrace expected"]),
+        ),
+        (
+            "const a := replaceable",
+            Rejected(&["(1,11): Error: invalid UnaryExpression"]),
+        ),
+        (
+            "const a: replaceable",
+            Rejected(&["(1,9): Error: invalid TypeAndToken"]),
+        ),
+        (
+            "const a := x.replaceable",
+            Rejected(&["(1,13): Error: invalid Suffix"]),
+        ),
+        (
+            r"module replaceable {}
+import A = replaceable",
+            Rejected(&[
+                "(1,7): Error: invalid Ident",
+                "(2,11): Error: invalid Ident",
+            ]),
+        ),
+        (
+            r"replaceable module A { method m() }
+module B replaces A { method m() {} }
+const replaceable2 := 1",
+            Accepted,
+        ),
+    ]);
+}
+
+#[test]
+fn review_hexadecimal_numbers_are_not_names() {
+    check(&[
+        (
+            "method m() { label 0x3: {} }",
+            Rejected(&[
+                "(1,19): Error: invalid NoUSIdentOrDigits",
+                "(1,19): Error: invalid statement beginning here (is a 'label' keyword missing? or a 'const' or 'var' keyword?)",
+            ]),
+        ),
+        (
+            "function 0x3(): int { 1 }",
+            Rejected(&["(1,9): Error: invalid NoUSIdentOrDigits"]),
+        ),
+        (
+            "method 0x3() {}",
+            Rejected(&[
+                "(1,7): Error: a method must be given a name (expecting identifier)",
+                "(1,7): Error: invalid MethodDecl",
+            ]),
+        ),
+        (
+            "datatype D = 0x1 | 2",
+            Rejected(&["(1,13): Error: invalid NoUSIdentOrDigits"]),
+        ),
+        (
+            "const c := (0x0 := 3)",
+            Rejected(&["(1,16): Error: closeparen expected"]),
+        ),
+        (
+            "const c := d.(0x0 := 3)",
+            Rejected(&["(1,14): Error: invalid NoUSIdentOrDigits"]),
+        ),
+        (
+            "const c := a.0x0",
+            Rejected(&["(1,13): Error: invalid Suffix"]),
+        ),
+        (
+            "method m() { assert 0x3: true; }",
+            Rejected(&["(1,23): Error: invalid AssertStmt"]),
+        ),
+        (
+            "method m() { break 0x3; }",
+            Rejected(&["(1,19): Error: invalid BreakOrContinueStmt"]),
+        ),
+        (
+            "datatype D = D(0x3: int)",
+            Rejected(&["(1,15): Error: closeparen expected"]),
+        ),
+        (
+            "export 0x1 provides *",
+            Rejected(&[
+                "(1,0): Error: There is no point to an export declaration at the top level",
+                "(1,7): Error: this symbol not expected in Dafny",
+            ]),
+        ),
+        (
+            r"method m() { label 3: {} label 1_0: {} }
+function 7(): int { 0x10 }",
+            Accepted,
+        ),
+    ]);
+}
+
+#[test]
+fn review_top_level_export_is_reported_at_its_name() {
+    check(&[
+        (
+            r"export E provides x
+const x := 1",
+            Rejected(&[
+                "(1,7): Error: There is no point to an export declaration at the top level",
+            ]),
+        ),
+        (
+            r"export provides x
+const x := 1",
+            Rejected(&[
+                "(1,0): Error: There is no point to an export declaration at the top level",
+            ]),
+        ),
+        (
+            r"export
+  E
+  provides x
+const x := 1",
+            Rejected(&[
+                "(2,2): Error: There is no point to an export declaration at the top level",
+            ]),
+        ),
+        ("module M { export E provides x const x := 1 }", Accepted),
+    ]);
+}
+
+#[test]
+fn review_at_attributes_take_an_expression() {
+    check(&[
+        (
+            "@if method m() {}",
+            Rejected(&["(1,4): Error: invalid IfExpression"]),
+        ),
+        (
+            "@seq method m() {}",
+            Rejected(&["(1,5): Error: openparen expected"]),
+        ),
+        (
+            "@ method m() {}",
+            Rejected(&["(1,2): Error: invalid UnaryExpression"]),
+        ),
+        (
+            "@x => 1 method m() {}",
+            Rejected(&["(1,3): Error: invalid TopDecl"]),
+        ),
+        (
+            "@Axiom(1 method m() {}",
+            Rejected(&["(1,9): Error: closeparen expected"]),
+        ),
+        ("@Axiom<int> method m()", Accepted),
+        (
+            r"@Axiom()
+method m()
+@Axiom @Compile(false)
+function f(): int
+@Compile(false)@Axiom
+function g(): int",
+            Accepted,
+        ),
+    ]);
+}
+
+#[test]
+fn review_tick_tick_tick_is_two_tokens() {
+    check(&[
+        (
+            "const c := '''",
+            Rejected(&["(1,13): Error: this symbol not expected in Dafny"]),
+        ),
+        (
+            r"const c := ''' + 1
+const d := 'a'",
+            Rejected(&["(1,13): Error: this symbol not expected in Dafny"]),
+        ),
+        (
+            r"const c := '\''
+const d := 'a'
+const '''' := 1
+const a'''b := 1",
+            Accepted,
+        ),
+    ]);
+}
+
+#[test]
+fn review_options_attribute_takes_only_two_options() {
+    check(&[
+        (
+            r#"module {:options "--allow-warnings"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --allow-warnings unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "--unicode-char:false"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --unicode-char unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option false unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "/allocated:3"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option /allocated:3 unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option 3 unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "/allocated:3:true"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option /allocated:3:true unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option 3:true unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "-allocated:3"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option -allocated unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option 3 unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "-functionSyntax"} M {}"#,
+            Rejected(&[r#"(1,9): Error: "-functionSyntax" expects 1 argument"#]),
+        ),
+        (
+            r#"module {:options "/functionSyntax:5"} M {}"#,
+            Rejected(&[r#"(1,9): Error: Invalid argument "5" to option functionSyntax"#]),
+        ),
+        (
+            r#"module {:options "--functionSyntax:3"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --functionSyntax unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option 3 unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "--function-syntax:3 --bogus"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --function-syntax unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option 3 --bogus unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "--function-syntax:3", "/quantifierSyntax:3"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --function-syntax unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option 3 unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "--function-syntax"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --function-syntax unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "functionSyntax:3"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option functionSyntax:3 unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "--general-traits:datatype"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option --general-traits unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option datatype unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            "module {:options 3} M {}",
+            Rejected(&["(1,17): Error: argument to :options attribute must be a literal string"]),
+        ),
+        (
+            r#"module {:options "x", 3} M {}"#,
+            Rejected(&[
+                "(1,22): Error: argument to :options attribute must be a literal string",
+                "(1,22): Error: argument to :options attribute must be a literal string",
+                "(1,9): Error: Option x unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"module {:options "--function-syntax:3", 3} M {}"#,
+            Rejected(&[
+                "(1,40): Error: argument to :options attribute must be a literal string",
+                "(1,40): Error: argument to :options attribute must be a literal string",
+            ]),
+        ),
+        (
+            r#"module {:options "/quantifierSyntax:9"} M {}"#,
+            Rejected(&[r#"(1,9): Error: Invalid argument "9" to option quantifierSyntax"#]),
+        ),
+        (
+            r#"module {:options "-:x"} M {}"#,
+            Rejected(&[
+                "(1,9): Error: Option - unrecognized or unsupported in ':options' attributes.",
+                "(1,9): Error: Option x unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            r#"@Options("--bogus") module M {}"#,
+            Rejected(&[
+                "(1,0): Error: Option --bogus unrecognized or unsupported in ':options' attributes.",
+            ]),
+        ),
+        (
+            "@Options(3) module M {}",
+            Rejected(&["(1,9): Error: argument to :options attribute must be a literal string"]),
+        ),
+        (
+            r#"module {:options "--function-syntax 3"} M0 { function method f(): int { 1 } }
+module {:options "--function-syntax=3"} M1 { function method f(): int { 1 } }
+module {:options "--function-syntax", "3"} M2 { function method f(): int { 1 } }
+module {:options "/functionSyntax:3", "/quantifierSyntax:3"} M3 { function method f(): int { 1 } }
+module {:options  "--quantifier-syntax:4 --function-syntax:3"} M4 { function method f(): int { 1 } }
+module {:options "--function-syntax:4 --function-syntax:3"} M5 { function method f(): int { 1 } }
+module {:options @"--function-syntax:3"} M6 { function method f(): int { 1 } }
+module {:options ""} N {}
+module {:options} O {}
+@Options("--function-syntax:3") module P { function method f(): int { 1 } }"#,
+            Accepted,
+        ),
+    ]);
+}
+
+/// Run `command` on a file with these bytes, in a new directory that is removed again.
+fn run_on_file(command: &[&str], bytes: &[u8]) -> (ExitValue, String) {
+    let (exit, out, _) = run_and_read_back(command, bytes);
+    (exit, out)
+}
+
+/// Like [`run_on_file`], with the bytes of the file after the command.
+fn run_and_read_back(command: &[&str], bytes: &[u8]) -> (ExitValue, String, Vec<u8>) {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("bayleaf_wp30_{}_{seq}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.dfy");
+    fs::write(&path, bytes).unwrap();
+    let output = dir.join("out");
+    let paths = [path.to_str().unwrap(), "--output", output.to_str().unwrap()];
+    let has_output = matches!(command.first(), Some(&("translate" | "build")));
+    let args = [command, if has_output { &paths } else { &paths[..1] }].concat();
+    let opts = parse_cli_args(&args).unwrap();
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, None, &mut out);
+    let after = fs::read(&path).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    (exit, String::from_utf8(out).unwrap(), after)
+}
+
+#[test]
+fn review_warnings_stop_the_compilation() {
+    let aborted = "Translation was aborted because warnings were found and --allow-warnings was not specified";
+    let src = b"const x: int := 1;\nmethod {:test} Main() {}\n";
+    for command in [
+        &["run"][..],
+        &["run", "--no-verify"],
+        &["build"],
+        &["translate", "py"],
+        &["test"],
+    ] {
+        let (exit, out) = run_on_file(command, src);
+        assert_eq!(exit, ExitValue::CompileError, "{command:?}: {out}");
+        assert!(out.contains(aborted), "{command:?}: {out}");
+    }
+    // A failed proof comes first.
+    let failing = b"const x: int := 1;\nmethod Main() { assert false; }\n";
+    let (exit, out) = run_on_file(&["run", "--no-cache"], failing);
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(!out.contains(aborted), "{out}");
+    for flag in ["--allow-warnings", "--allow-deprecation"] {
+        let (exit, out) = run_on_file(&["translate", "py", flag], src);
+        assert_eq!(exit, ExitValue::Success, "{out}");
+    }
+}
+
+#[test]
+fn review_warnings_fail_measure_complexity() {
+    let src = b"const x: int := 1;\n";
+    let (exit, out) = run_on_file(&["measure-complexity"], src);
+    assert_eq!(exit, ExitValue::DafnyError, "{out}");
+    assert!(
+        out.ends_with(
+            "Compilation failed because warnings were found and --allow-warnings is false\n"
+        ),
+        "{out}"
+    );
+    let (exit, out) = run_on_file(&["measure-complexity", "--allow-warnings"], src);
+    assert_eq!(exit, ExitValue::Success, "{out}");
+}
+
+#[test]
+fn review_file_encodings() {
+    let utf16 = |to_bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        "\u{FEFF}const x: int := @@\n"
+            .encode_utf16()
+            .flat_map(to_bytes)
+            .collect()
+    };
+    let error = ["(1,16): Error: invalid UnaryExpression"];
+    for bytes in [
+        "\u{FEFF}const x: int := @@\n".as_bytes().to_vec(),
+        utf16(u16::to_le_bytes),
+        utf16(u16::to_be_bytes),
+    ] {
+        let (exit, out) = run_on_file(&["resolve"], &bytes);
+        assert_eq!(diagnostics(&out), error, "{bytes:?}");
+        assert_eq!(exit, ExitValue::DafnyError);
+        assert!(!out.contains('\u{FEFF}'), "{out}");
+    }
+    let (exit, out) = run_on_file(&["resolve"], b"// caf\xE9\nconst x: int := 1\n");
+    assert_eq!(exit, ExitValue::Success, "{out}");
+    let (_, out) = run_on_file(&["resolve"], b"const s: int := \"\xE9\xF0\x9F\x98\"; @@\n");
+    assert_eq!(
+        diagnostics(&out),
+        [
+            "(1,20): Warning: deprecated style: a semi-colon is not needed here",
+            "(1,23): Error: invalid UnaryExpression",
+        ]
+    );
+}
+
+#[test]
+fn review_format_removes_a_byte_order_mark_only_with_another_change() {
+    let formatted = "method A() {\n  var x := 1;\n}\n";
+    let with_mark = ["\u{FEFF}", formatted].concat();
+    let (exit, out, after) = run_and_read_back(&["format"], with_mark.as_bytes());
+    assert_eq!(exit, ExitValue::Success, "{out}");
+    assert_eq!(after, with_mark.as_bytes());
+    let changed = "\u{FEFF}method A() {\nvar x := 1;\n}\n".as_bytes();
+    let (exit, out, after) = run_and_read_back(&["format"], changed);
+    assert_eq!(exit, ExitValue::Success, "{out}");
+    assert_eq!(after, formatted.as_bytes());
+    let (_, out) = run_on_file(&["format", "--print"], with_mark.as_bytes());
+    assert_eq!(out, formatted);
+}
+
+#[test]
+fn review_code_point_escapes_without_unicode_chars() {
+    let src = "const a := '\\U{1F600}'\nconst b := '\u{1F600}'\n";
+    let (exit, out) = run(&["resolve", "--stdin", "--unicode-char:false"], src);
+    assert_eq!(
+        diagnostics(&out),
+        [
+            "(1,11): Error: \\U escape sequences are not permitted when Unicode chars are disabled",
+            "(2,11): Error: too many characters in character literal",
+        ]
+    );
+    assert_eq!(exit, ExitValue::DafnyError);
+}
+
+/// Dafny accepts 1000 of each and overflows its stack at 3000.
+#[test]
+fn review_long_chains_are_accepted_and_very_long_ones_do_not_overflow() {
+    const LIMIT_ERROR: &str = "nesting exceeds parser depth limit";
+    let body =
+        |prefix: &str, n: usize| format!("function f(): int {{\n{}1\n}}\n", prefix.repeat(n));
+    let sources = move |n: usize| {
+        [
+            format!("const c := {}true\n", "true ==> ".repeat(n)),
+            format!("const c := {}true\n", "! ".repeat(n)),
+            format!("const c := {}1\n", "- ".repeat(n)),
+            body("var x := 1;\n", n),
+            body("assert true;\n", n),
+            body("if true then 1 else ", n),
+            body("var x := 1; assert x == 1;\n", n / 2),
+        ]
+    };
+    let check_chains = move || {
+        for src in sources(1000) {
+            let (exit, out) = run(&["resolve", "--stdin"], &src);
+            assert_eq!(exit, ExitValue::Success, "{src:.200}: {out:.500}");
+        }
+        for src in sources(100_000) {
+            let (exit, out) = run(&["resolve", "--stdin"], &src);
+            assert_eq!(exit, ExitValue::DafnyError, "{src:.200}");
+            assert_eq!(out.matches("): Error: ").count(), 1, "{src:.200}");
+            assert!(out.contains(LIMIT_ERROR), "{src:.200}");
+        }
+    };
+    // The frames of a test build are larger than those of the released program.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(check_chains)
+        .unwrap()
+        .join()
+        .unwrap();
 }
