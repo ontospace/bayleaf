@@ -100,6 +100,16 @@ fn format_preserves_comments_verbatim_strings_and_is_idempotent() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Dafny has no `free` clauses, so an audit stops at the syntax error.
+fn assert_free_clause_is_rejected(src: &str, position: &str) {
+    let src = src.replace("  ensures y == x", "  free ensures y == x");
+    let (exit, txt) = run(&["audit", "--stdin"], Some(&src));
+    assert_eq!(exit, ExitValue::DafnyError, "txt={txt}");
+    let error = format!("{position}: Error: this symbol not expected in MethodSpec");
+    assert!(txt.contains(&error), "txt={txt}");
+    assert!(!txt.contains("[FreeClause]"), "txt={txt}");
+}
+
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
 fn audit_reports_assumptions_axioms_and_excludes_trait_stubs() {
@@ -140,8 +150,8 @@ method DivergingLoop(n: int)
 lemma BodylessLemma(x: int)
   ensures x == x
 
-method FreeEnsure(x: int) returns (y: int)
-  free ensures y == x
+method PlainEnsure(x: int) returns (y: int)
+  ensures y == x
 {
   y := x;
 }
@@ -165,7 +175,8 @@ method FreeEnsure(x: int) returns (y: int)
         txt.contains("[BodylessWithPostcondition] BodylessLemma"),
         "txt={txt}"
     );
-    assert!(txt.contains("[FreeClause] FreeEnsure"), "txt={txt}");
+    assert!(!txt.contains("PlainEnsure"), "txt={txt}");
+    assert_free_clause_is_rejected(src, "(39,2)");
     assert!(
         !txt.contains("Printable.Render"),
         "trait abstract stub must not be flagged: {txt}"
@@ -189,10 +200,15 @@ method BadAssume() {
 lemma BodylessLemma(x: int)
   ensures x == x
 
-method FreeEnsure(x: int) returns (y: int)
-  free ensures y == x
+method PlainEnsure(x: int) returns (y: int)
+  ensures y == x
 {
   y := x;
+}
+
+method Diverge()
+  decreases *
+{
 }
 ";
     let (exit, allow_txt) = run(
@@ -212,7 +228,12 @@ method FreeEnsure(x: int) returns (y: int)
         "{allow_txt}"
     );
     assert!(!allow_txt.contains("[Extern]"), "{allow_txt}");
-    assert!(allow_txt.contains("[FreeClause]"), "{allow_txt}");
+    // Neither flag is about termination.
+    assert!(
+        allow_txt.contains("[NonTermination] Diverge"),
+        "{allow_txt}"
+    );
+    assert_free_clause_is_rejected(src, "(16,2)");
 
     let (exit, md) = run(&["audit", "--report-format:markdown", "--stdin"], Some(src));
     assert_eq!(exit, ExitValue::Success, "{md}");
