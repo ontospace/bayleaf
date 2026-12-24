@@ -83,25 +83,30 @@ const _dafny = {
     return c;
   },
   escapeStr(s) {
-    const chars = typeof s === "string" ? Array.from(s) : s.map(_dafny.charVal);
+    const chars = typeof s === "string" ? _dafny.units(s) : s.map(_dafny.charVal);
     return "\"" + chars.map(_dafny.escapeChar).join("") + "\"";
   },
+  // A string holds a seq<char>. Its elements are code points, or UTF-16 code units with
+  // --unicode-char:false.
+  units(s) { return _dafny._unicodeChar ? Array.from(s) : s.split(""); },
+  // The elements of a sequence, which can be a string.
+  elems(s) { return typeof s === "string" ? _dafny.units(s).map(_dafny.char) : s; },
   strLen(s) {
-    if (typeof s !== "string") return BigInt(s.length);
+    if (typeof s !== "string" || !_dafny._unicodeChar) return BigInt(s.length);
     let n = 0;
     for (const _ of s) n++;
     return BigInt(n);
   },
   strAt(s, i) {
-    if (typeof s === "string") return _dafny.char(Array.from(s)[Number(i)]);
+    if (typeof s === "string") return _dafny.char(_dafny.units(s)[Number(i)]);
     return _dafny.char(s[Number(i)]);
   },
   seqAt(s, i) {
-    return typeof s === "string" ? _dafny.char(Array.from(s)[Number(i)]) : s[Number(i)];
+    return typeof s === "string" ? _dafny.char(_dafny.units(s)[Number(i)]) : s[Number(i)];
   },
   strSlice(s, lo, hi) {
     if (typeof s === "string") {
-      const a = Array.from(s);
+      const a = _dafny.units(s);
       return (hi === undefined ? a.slice(lo) : a.slice(lo, hi)).join("");
     }
     return hi === undefined ? s.slice(lo) : s.slice(lo, hi);
@@ -166,6 +171,8 @@ const _dafny = {
     a = _dafny.force(a);
     b = _dafny.force(b);
     if (a === b) return true;
+    if (typeof a === "string" && Array.isArray(b)) a = _dafny.elems(a);
+    else if (typeof b === "string" && Array.isArray(a)) b = _dafny.elems(b);
     if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
     if (a._isDafnyArray || b._isDafnyArray) return false;
     if (a._dafnyReal && b._dafnyReal) return a.num * b.den === b.num * a.den;
@@ -188,30 +195,6 @@ const _dafny = {
     }
     return false;
   },
-  cmpVal(a, b) {
-    a = _dafny.force(a);
-    b = _dafny.force(b);
-    if (a === b && (typeof a === "bigint" || typeof a === "number" || typeof a === "boolean" || typeof a === "string")) return 0;
-    if (typeof a === "bigint" && typeof b === "bigint") return a < b ? -1 : a > b ? 1 : 0;
-    if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
-    if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : (a ? 1 : -1);
-    if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
-    if (a && b && a._dafnyReal && b._dafnyReal) return _dafny.realCmp(a, b);
-    if (a && b && a._dafnyChar !== undefined && b._dafnyChar !== undefined) {
-      const ca = _dafny.charCode(a), cb = _dafny.charCode(b);
-      return ca < cb ? -1 : ca > cb ? 1 : 0;
-    }
-    if (Array.isArray(a) && Array.isArray(b) && !a._isDafnyArray && !b._isDafnyArray) {
-      const n = Math.min(a.length, b.length);
-      for (let i = 0; i < n; i++) {
-        const d = _dafny.cmpVal(a[i], b[i]);
-        if (d === null) return null;
-        if (d !== 0) return d;
-      }
-      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
-    }
-    return null;
-  },
   toString(v) {
     v = _dafny.force(v);
     if (v === null) return "null";
@@ -219,23 +202,20 @@ const _dafny = {
     if (typeof v === "bigint") return v.toString();
     if (typeof v === "number") return Number.isInteger(v) ? v.toFixed(1) : String(v);
     if (v && v._dafnyReal) return _dafny.realToString(v);
-    if (typeof v === "string") return "[" + Array.from(v, (c) => "'" + _dafny.escapeChar(c) + "'").join(", ") + "]";
+    if (typeof v === "string") return "[" + _dafny.units(v).map((c) => "'" + _dafny.escapeChar(c) + "'").join(", ") + "]";
     if (v && v._dafnyChar !== undefined) return "'" + _dafny.escapeChar(v._dafnyChar) + "'";
     if (v && v._dafnySet) {
-      const s = v._dafnySet.slice().sort((a, b) => _dafny.cmpVal(a, b) ?? 0);
-      return "{" + s.map(_dafny.toString).join(", ") + "}";
+      return "{" + v._dafnySet.map(_dafny.toString).join(", ") + "}";
     }
     if (v && v._dafnyMultiSet) {
-      const ps = v._dafnyMultiSet.slice().sort((a, b) => _dafny.cmpVal(a[0], b[0]) ?? 0);
       const items = [];
-      for (const [k, c] of ps) {
+      for (const [k, c] of v._dafnyMultiSet) {
         for (let i = 0n; i < c; i++) items.push(_dafny.toString(k));
       }
       return "multiset{" + items.join(", ") + "}";
     }
     if (v && v._dafnyMap) {
-      const es = v._dafnyMap.slice().sort((a, b) => _dafny.cmpVal(a[0], b[0]) ?? 0);
-      return "map[" + es.map(([k, val]) => _dafny.toString(k) + " := " + _dafny.toString(val)).join(", ") + "]";
+      return "map[" + v._dafnyMap.map(([k, val]) => _dafny.toString(k) + " := " + _dafny.toString(val)).join(", ") + "]";
     }
     if (v && v._dafnyDt) {
       if (v._unwrapped && v._fields.length === 1) return _dafny.toString(v[v._fields[0]]);
@@ -304,11 +284,12 @@ const _dafny = {
     return 0n;
   },
   newArray(arr) {
-    if (typeof arr === "string") arr = Array.from(arr, _dafny.char);
+    arr = _dafny.elems(arr);
     arr._isDafnyArray = true;
     return arr;
   },
   seqPrefix(a, b, strict) {
+    if (typeof a !== typeof b) { a = _dafny.elems(a); b = _dafny.elems(b); }
     if (strict ? a.length >= b.length : a.length > b.length) return false;
     if (typeof a === "string" && typeof b === "string") return b.startsWith(a);
     for (let i = 0; i < a.length; i++) {
@@ -318,7 +299,11 @@ const _dafny = {
   },
   seqUpdate(s, idx, val) {
     const i = Number(idx);
-    if (typeof s === "string") return s.slice(0, i) + _dafny.charVal(val) + s.slice(i + 1);
+    if (typeof s === "string") {
+      const a = _dafny.units(s);
+      a[i] = _dafny.charVal(val);
+      return a.join("");
+    }
     const copy = s.slice();
     copy[i] = val;
     return copy;
@@ -396,9 +381,8 @@ const _dafny = {
   },
   msUpdate(m, k, c) {
     const idx = m._dafnyMultiSet.findIndex(([ek]) => _dafny.eq(ek, k));
-    if (c <= 0n) {
-      return { _dafnyMultiSet: m._dafnyMultiSet.filter((_, i) => i !== idx) };
-    }
+    if (idx < 0 && c === 0n) return m;
+    // An element with multiplicity 0 keeps its place in the print order, as in Dafny.
     const pairs = m._dafnyMultiSet.slice();
     if (idx >= 0) pairs[idx] = [k, c];
     else pairs.push([k, c]);
@@ -2396,9 +2380,9 @@ fn js_collection_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, Str
         TypedExprKind::MultiSetFrom(inner) => {
             let ins = js_expr(g, inner)?;
             match g.ctx.cp.unwrap_ty(&inner.ty) {
-                Ty::Seq(elem) if matches!(g.ctx.cp.unwrap_ty(elem), Ty::Char) => Ok(format!(
-                    "_dafny.ms(typeof ({ins}) === \"string\" ? Array.from({ins}, _dafny.char) : {ins})"
-                )),
+                Ty::Seq(elem) if matches!(g.ctx.cp.unwrap_ty(elem), Ty::Char) => {
+                    Ok(format!("_dafny.ms(_dafny.elems({ins}))"))
+                }
                 Ty::Seq(_) => Ok(format!("_dafny.ms({ins})")),
                 Ty::MultiSet(_) => Ok(ins),
                 _ => Ok(format!("_dafny.ms(({ins})._dafnySet)")),
@@ -2570,7 +2554,8 @@ fn js_datatype_update(
     datatype: DefId,
     updates: &[(String, TypedExpr)],
 ) -> Result<String, String> {
-    let r_s = js_expr(g, receiver)?;
+    // The copy needs the fields of the value, not the unevaluated value of a codatatype.
+    let r_s = js_forced_expr(g, receiver)?;
     let non_ghost_names: HashSet<&str> = g
         .ctx
         .cp
@@ -3691,10 +3676,7 @@ fn emit_js_coll_domain_step(
             1
         }
         Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char) => {
-            let ch = g.ctx.fresh_tmp("_ch");
-            opens.push(format!(
-                "for (const {ch} of ({cs})) {{ const {cand_var} = _dafny.char({ch});"
-            ));
+            opens.push(format!("for (const {cand_var} of _dafny.elems({cs})) {{"));
             1
         }
         Ty::Seq(_) => {
