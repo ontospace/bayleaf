@@ -1,0 +1,512 @@
+//! Loop termination measures: the guesses that Dafny makes for a loop without a `decreases`
+//! clause (`FillInDefaultLoopDecreasesVisitor`), and the comparison of two values of a measure
+//! (`BoogieGenerator.Decreases`).
+
+use bayleaf_core::Span;
+use bayleaf_resolve::{Ty, TypedExpr, TypedExprKind};
+use bayleaf_syntax::{BinOp, UnOp};
+
+use crate::ir::ast::{BBinOp, BoogieExpr};
+use crate::lower::LowerCtx;
+
+/// The position that Dafny gives to `expr`: a binary expression has the position of its operator.
+///
+/// The operator is not in the HIR. It is found if at most one space is on each side of it;
+/// if not, the position is the start of the expression.
+pub(super) fn origin(expr: &TypedExpr) -> Span {
+    if let TypedExprKind::Binary { left, right, .. } = &expr.kind {
+        let offset = match right.span.start.checked_sub(left.span.end) {
+            Some(1) => 0,
+            Some(3) => 1,
+            _ => return expr.span,
+        };
+        let start = left.span.end + offset;
+        return Span::new(expr.span.file, start, start + 1);
+    }
+    expr.span
+}
+
+fn binary(op: BinOp, left: TypedExpr, right: TypedExpr, ty: Ty) -> TypedExpr {
+    TypedExpr {
+        // Dafny gives a guessed expression the position of its first operand.
+        span: origin(&left),
+        kind: TypedExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        ty,
+    }
+}
+
+fn not(expr: &TypedExpr) -> TypedExpr {
+    match &expr.kind {
+        TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr: inner,
+        } => (**inner).clone(),
+        TypedExprKind::Binary {
+            op: op @ (BinOp::Eq | BinOp::Neq),
+            left,
+            right,
+        } => TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: if *op == BinOp::Eq {
+                    BinOp::Neq
+                } else {
+                    BinOp::Eq
+                },
+                left: left.clone(),
+                right: right.clone(),
+            },
+            ty: Ty::Bool,
+            span: expr.span,
+        },
+        _ => TypedExpr {
+            kind: TypedExprKind::Unary {
+                op: UnOp::Not,
+                expr: Box::new(expr.clone()),
+            },
+            ty: Ty::Bool,
+            span: expr.span,
+        },
+    }
+}
+
+/// The rewriter makes a conjunction from a chain `a <= b < c` and gives each part the position of
+/// the chain.
+fn is_chain(left: &TypedExpr, right: &TypedExpr) -> bool {
+    left.span == right.span
+}
+
+/// The conjuncts of `expr`, also below a negation. Dafny does not split a chain `a <= b < c`, so
+/// it makes no guess from a chain.
+fn conjuncts(expr: &TypedExpr) -> Vec<TypedExpr> {
+    match &expr.kind {
+        TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr: inner,
+        } => disjuncts(inner).iter().map(not).collect(),
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } if !is_chain(left, right) => {
+            let mut out = conjuncts(left);
+            out.extend(conjuncts(right));
+            out
+        }
+        _ => vec![expr.clone()],
+    }
+}
+
+fn disjuncts(expr: &TypedExpr) -> Vec<TypedExpr> {
+    match &expr.kind {
+        TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr: inner,
+        } => conjuncts(inner).iter().map(not).collect(),
+        TypedExprKind::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => {
+            let mut out = disjuncts(left);
+            out.extend(disjuncts(right));
+            out
+        }
+        TypedExprKind::Binary {
+            op: op @ (BinOp::Implies | BinOp::Explies),
+            left,
+            right,
+        } => {
+            let (premise, conclusion) = if *op == BinOp::Implies {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let mut out: Vec<TypedExpr> = conjuncts(premise).iter().map(not).collect();
+            out.extend(disjuncts(conclusion));
+            out
+        }
+        _ => vec![expr.clone()],
+    }
+}
+
+/// `left - right`, on `int` or `real`; characters and bit-vectors are converted to `int`.
+fn subtract(left: &TypedExpr, right: &TypedExpr) -> TypedExpr {
+    let to = if matches!(left.ty.unwrap_newtype_and_subset_base(), Ty::Real) {
+        Ty::Real
+    } else {
+        Ty::Int
+    };
+    let convert = |e: &TypedExpr| {
+        if *e.ty.unwrap_subset_base() == to || matches!(e.ty.unwrap_subset_base(), Ty::Nat) {
+            e.clone()
+        } else {
+            TypedExpr {
+                kind: TypedExprKind::Cast {
+                    expr: Box::new(e.clone()),
+                    to: to.clone(),
+                },
+                ty: to.clone(),
+                span: e.span,
+            }
+        }
+    };
+    binary(BinOp::Sub, convert(left), convert(right), to.clone())
+}
+
+fn cardinality(expr: TypedExpr) -> TypedExpr {
+    TypedExpr {
+        span: expr.span,
+        kind: TypedExprKind::Cardinality(Box::new(expr)),
+        ty: Ty::Nat,
+    }
+}
+
+fn if_then_else(cond: TypedExpr, yes: TypedExpr, no: TypedExpr) -> TypedExpr {
+    TypedExpr {
+        span: cond.span,
+        ty: yes.ty.clone(),
+        kind: TypedExprKind::If {
+            cond: Box::new(cond),
+            then_branch: Box::new(yes),
+            else_branch: Box::new(no),
+        },
+    }
+}
+
+fn is_empty_display(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::SetDisplay { elems, .. }
+        | TypedExprKind::MultiSetDisplay(elems)
+        | TypedExprKind::SeqDisplay(elems) => elems.is_empty(),
+        _ => false,
+    }
+}
+
+/// `|left - right|` for two sets or two multisets.
+fn difference_size(left: &TypedExpr, right: &TypedExpr) -> TypedExpr {
+    if is_empty_display(left) || is_empty_display(right) {
+        return cardinality(left.clone());
+    }
+    let ty = left.ty.unwrap_subset_base().clone();
+    cardinality(binary(BinOp::Sub, left.clone(), right.clone(), ty))
+}
+
+/// If one operand is an empty collection, the other operand is the measure.
+fn nonempty_operand(left: &TypedExpr, right: &TypedExpr) -> Option<TypedExpr> {
+    if is_empty_display(left) {
+        Some(right.clone())
+    } else {
+        is_empty_display(right).then(|| left.clone())
+    }
+}
+
+fn is_literal(expr: &TypedExpr) -> bool {
+    matches!(expr.kind, TypedExprKind::IntLit(_))
+}
+
+fn guess_from_conjunct(conjunct: &TypedExpr) -> Option<TypedExpr> {
+    let TypedExprKind::Binary { op, left, right } = &conjunct.kind else {
+        return None;
+    };
+    let base = left.ty.unwrap_newtype_and_subset_base();
+    let is_number = matches!(
+        base,
+        Ty::Int | Ty::Nat | Ty::Real | Ty::Char | Ty::BitVec(_)
+    );
+    match op {
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let (small, large) = if matches!(op, BinOp::Lt | BinOp::Le) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            match base {
+                _ if is_number => Some(subtract(large, small)),
+                Ty::Ordinal => Some((**large).clone()),
+                Ty::Set(_) | Ty::MultiSet(_) => Some(difference_size(large, small)),
+                Ty::Seq(_) if is_empty_display(small) => Some((**large).clone()),
+                _ => None,
+            }
+        }
+        BinOp::Neq => match base {
+            _ if is_number => {
+                let in_order = binary(BinOp::Le, (**left).clone(), (**right).clone(), Ty::Bool);
+                Some(if_then_else(
+                    in_order,
+                    subtract(right, left),
+                    subtract(left, right),
+                ))
+            }
+            Ty::Ordinal if is_literal(left) => Some((**right).clone()),
+            Ty::Ordinal if is_literal(right) => Some((**left).clone()),
+            Ty::Set(_) | Ty::MultiSet(_) => nonempty_operand(left, right).or_else(|| {
+                Some(binary(
+                    BinOp::Add,
+                    difference_size(left, right),
+                    difference_size(right, left),
+                    Ty::Int,
+                ))
+            }),
+            Ty::Seq(_) => nonempty_operand(left, right),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The value of a guess when an earlier conjunct of the guard is false.
+///
+/// Dafny takes the type of this value from the conjunct and not from the guess. If the two are
+/// different, Boogie rejects the program and Dafny crashes; here the value has the type of the
+/// guess.
+fn neutral_value(guess: &TypedExpr) -> TypedExpr {
+    let kind = match guess.ty.unwrap_newtype_and_subset_base() {
+        Ty::Real => minus_one(TypedExprKind::RealLit("1.0".to_owned()), guess),
+        Ty::Set(_) => TypedExprKind::SetDisplay {
+            is_iset: false,
+            elems: Vec::new(),
+        },
+        Ty::MultiSet(_) => TypedExprKind::MultiSetDisplay(Vec::new()),
+        Ty::Seq(_) => TypedExprKind::SeqDisplay(Vec::new()),
+        Ty::Ordinal => TypedExprKind::IntLit("0".to_owned()),
+        _ => minus_one(TypedExprKind::IntLit("1".to_owned()), guess),
+    };
+    TypedExpr {
+        kind,
+        ty: guess.ty.unwrap_subset_base().clone(),
+        span: guess.span,
+    }
+}
+
+fn minus_one(one: TypedExprKind, guess: &TypedExpr) -> TypedExprKind {
+    let is_real = matches!(one, TypedExprKind::RealLit(_));
+    let ty = if is_real { Ty::Real } else { Ty::Int };
+    let zero = if is_real {
+        TypedExprKind::RealLit("0.0".to_owned())
+    } else {
+        TypedExprKind::IntLit("0".to_owned())
+    };
+    let lit = |kind| {
+        Box::new(TypedExpr {
+            kind,
+            ty: ty.clone(),
+            span: guess.span,
+        })
+    };
+    TypedExprKind::Binary {
+        op: BinOp::Sub,
+        left: lit(zero),
+        right: lit(one),
+    }
+}
+
+/// The measure that Dafny guesses for a loop with this guard and no `decreases` clause: one
+/// component for each conjunct that has a guess. It is empty if no conjunct has one.
+pub(super) fn guess_loop_measure(guard: &TypedExpr) -> Vec<TypedExpr> {
+    let mut guesses = Vec::new();
+    let mut prefix: Option<TypedExpr> = None;
+    for conjunct in conjuncts(guard) {
+        if let Some(guess) = guess_from_conjunct(&conjunct) {
+            guesses.push(match &prefix {
+                Some(p) => {
+                    let neutral = neutral_value(&guess);
+                    if_then_else(p.clone(), guess, neutral)
+                }
+                None => guess,
+            });
+        }
+        prefix = Some(match prefix {
+            Some(p) => binary(BinOp::And, p, conjunct, Ty::Bool),
+            None => conjunct,
+        });
+    }
+    guesses
+}
+
+/// One component of a measure, with its values now (`new`) and before (`old`).
+pub(super) struct MeasureStep {
+    less: BoogieExpr,
+    at_most: BoogieExpr,
+    eq: BoogieExpr,
+    /// `0 <= old`, for a type without a lower bound of its own, and Dafny's text for the zero.
+    bound: Option<(BoogieExpr, &'static str)>,
+}
+
+fn and(left: BoogieExpr, right: BoogieExpr) -> BoogieExpr {
+    if left == BoogieExpr::BoolLit(false) || right == BoogieExpr::BoolLit(false) {
+        BoogieExpr::BoolLit(false)
+    } else {
+        BoogieExpr::and(left, right)
+    }
+}
+
+impl MeasureStep {
+    pub(super) fn new(ctx: &LowerCtx<'_>, ty: &Ty, new: &BoogieExpr, old: &BoogieExpr) -> Self {
+        let ty = ty.unwrap_newtype_and_subset_base();
+        let bin = |op, l: &BoogieExpr, r: &BoogieExpr| BoogieExpr::bin(op, l.clone(), r.clone());
+        let ordered = |f: Option<&str>| {
+            let wrap = |e: &BoogieExpr| {
+                f.map_or_else(|| e.clone(), |name| BoogieExpr::app(name, vec![e.clone()]))
+            };
+            let (n, o) = (wrap(new), wrap(old));
+            Self {
+                less: bin(BBinOp::Lt, &n, &o),
+                at_most: bin(BBinOp::Le, &n, &o),
+                eq: BoogieExpr::eq(n, o),
+                bound: None,
+            }
+        };
+        let incomparable = |eq: BoogieExpr| Self {
+            less: BoogieExpr::BoolLit(false),
+            at_most: eq.clone(),
+            eq,
+            bound: None,
+        };
+        let subset = |prefix: &str, n: BoogieExpr, o: BoogieExpr| {
+            let sub = BoogieExpr::app(format!("{prefix}#Subset"), vec![n.clone(), o.clone()]);
+            let eq = BoogieExpr::app(format!("{prefix}#Equal"), vec![n, o]);
+            Self {
+                less: BoogieExpr::and(sub.clone(), BoogieExpr::not(eq.clone())),
+                at_most: sub,
+                eq,
+                bound: None,
+            }
+        };
+        let domain = |e: &BoogieExpr| BoogieExpr::app("Map#Domain", vec![e.clone()]);
+        match ty {
+            Ty::Ghost(inner) => Self::new(ctx, inner, new, old),
+            Ty::Tuple(elems) if elems.len() == 1 => Self::new(ctx, &elems[0], new, old),
+            Ty::Bool => Self {
+                less: BoogieExpr::and(BoogieExpr::not(new.clone()), old.clone()),
+                at_most: BoogieExpr::implies(new.clone(), old.clone()),
+                eq: bin(BBinOp::Equiv, new, old),
+                bound: None,
+            },
+            Ty::Char => ordered(Some("char#ToInt")),
+            Ty::Int | Ty::Nat => Self {
+                bound: Some((bin(BBinOp::Le, &BoogieExpr::int(0), old), "0")),
+                ..ordered(None)
+            },
+            // Lowering gives an ordinal the sort `int`. Zero is the smallest ordinal.
+            Ty::Ordinal => {
+                let zero = BoogieExpr::int(0);
+                Self {
+                    less: BoogieExpr::or(
+                        bin(BBinOp::Lt, new, old),
+                        BoogieExpr::and(bin(BBinOp::Eq, new, &zero), bin(BBinOp::Neq, old, &zero)),
+                    ),
+                    ..ordered(None)
+                }
+            }
+            Ty::BitVec(0) => ordered(None),
+            Ty::Real => {
+                let one = BoogieExpr::RealLit("1.0".to_owned());
+                let zero = BoogieExpr::RealLit("0.0".to_owned());
+                Self {
+                    less: bin(BBinOp::Le, new, &bin(BBinOp::Sub, old, &one)),
+                    bound: Some((bin(BBinOp::Le, &zero, old), "0.0")),
+                    ..ordered(None)
+                }
+            }
+            Ty::BitVec(_) => Self {
+                less: bin(BBinOp::BvULt, new, old),
+                at_most: bin(BBinOp::BvULe, new, old),
+                eq: bin(BBinOp::Eq, new, old),
+                bound: None,
+            },
+            Ty::Seq(_) => ordered(Some("Seq#Rank")),
+            Ty::Datatype { id, .. }
+                if ctx.datatypes_by_id.get(id).is_some_and(|d| d.is_codatatype) =>
+            {
+                incomparable(bin(BBinOp::Eq, new, old))
+            }
+            Ty::Datatype { .. } | Ty::Tuple(_) => ordered(Some("DtRank")),
+            Ty::Set(_) => subset("Set", new.clone(), old.clone()),
+            Ty::Map(_, _) => subset("Set", domain(new), domain(old)),
+            Ty::MultiSet(_) => subset("MultiSet", new.clone(), old.clone()),
+            Ty::ISet(_) => {
+                incomparable(BoogieExpr::app("Set#Equal", vec![new.clone(), old.clone()]))
+            }
+            Ty::IMap(_, _) => {
+                incomparable(BoogieExpr::app("Set#Equal", vec![domain(new), domain(old)]))
+            }
+            _ if ctx.is_ref_ty(ty) => {
+                let null = BoogieExpr::var("null");
+                let (n, o) = (bin(BBinOp::Neq, new, &null), bin(BBinOp::Neq, old, &null));
+                Self {
+                    less: BoogieExpr::and(BoogieExpr::not(n.clone()), o.clone()),
+                    at_most: BoogieExpr::implies(n.clone(), o.clone()),
+                    eq: bin(BBinOp::Equiv, &n, &o),
+                    bound: None,
+                }
+            }
+            _ => incomparable(bin(BBinOp::Eq, new, old)),
+        }
+    }
+
+    /// The step of a counter that only grows, such as the yield count of an iterator.
+    pub(super) fn increasing(new: &BoogieExpr, old: &BoogieExpr) -> Self {
+        Self {
+            less: BoogieExpr::bin(BBinOp::Lt, old.clone(), new.clone()),
+            at_most: BoogieExpr::bin(BBinOp::Le, old.clone(), new.clone()),
+            eq: BoogieExpr::eq(new.clone(), old.clone()),
+            bound: None,
+        }
+    }
+}
+
+/// The measure is strictly smaller than before. An empty measure never decreases.
+pub(super) fn measure_decreases(steps: &[MeasureStep]) -> BoogieExpr {
+    steps
+        .iter()
+        .rev()
+        .fold(BoogieExpr::BoolLit(false), |rest, s| {
+            BoogieExpr::or(s.less.clone(), and(s.eq.clone(), rest))
+        })
+}
+
+/// The measure is not larger than before.
+pub(super) fn measure_at_most(steps: &[MeasureStep]) -> BoogieExpr {
+    steps
+        .iter()
+        .rev()
+        .fold(BoogieExpr::BoolLit(true), |rest, s| {
+            let tail = if rest == BoogieExpr::BoolLit(true) {
+                rest
+            } else {
+                BoogieExpr::implies(s.eq.clone(), rest)
+            };
+            BoogieExpr::and(s.at_most.clone(), tail)
+        })
+}
+
+/// The checks that each component has a lower bound where the measure uses it, with the index of
+/// the component and Dafny's text.
+pub(super) fn measure_bounds(steps: &[MeasureStep]) -> Vec<(usize, String, BoogieExpr)> {
+    let mut out = Vec::new();
+    for (k, step) in steps.iter().enumerate() {
+        let Some((bound, zero)) = &step.bound else {
+            continue;
+        };
+        let bounded = steps[..k]
+            .iter()
+            .fold(bound.clone(), |acc, s| BoogieExpr::or(acc, s.less.clone()));
+        let component = if steps.len() == 1 {
+            "expression".to_owned()
+        } else {
+            format!("expression at index {k}")
+        };
+        out.push((
+            k,
+            format!(
+                "decreases {component} must be bounded below by {zero} at end of loop iteration"
+            ),
+            BoogieExpr::or(bounded, step.eq.clone()),
+        ));
+    }
+    out
+}

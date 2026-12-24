@@ -15,6 +15,9 @@ use crate::lower::expr::{
     lower_assert_expr, lower_decreases_pair_typed, lower_expr, obj_in_lowered_frames, wf_expr,
     wf_expr_with_callee_decreases,
 };
+use crate::lower::loop_measure::{
+    MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases, origin,
+};
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
     if ctx.def_rec_scc.is_none() && fuel.is_some() {
@@ -7280,6 +7283,11 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 check_expr_defass(pb, v, &empty, out);
                 pb.emit_wf(v, out);
             }
+            if let Some(BoogieExpr::Var(count)) = yield_count(pb) {
+                let next =
+                    BoogieExpr::bin(BBinOp::Add, BoogieExpr::var(&count), BoogieExpr::int(1));
+                out.push(BoogieCmd::Assign(vec![(count, next)]));
+            }
             if let Some((cls, y_ensures)) = pb.yield_ensures {
                 if let Some(this_e) = pb.ctx.cur_this.clone() {
                     for (idx, val_e) in values.iter().enumerate() {
@@ -7494,18 +7502,37 @@ fn resolve_loop_target(
 ) -> Option<String> {
     label.map_or_else(
         || {
-            if count > 1 {
-                pb.loop_labels
-                    .len()
-                    .checked_sub(count)
-                    .and_then(|idx| pb.loop_labels.get(idx))
-                    .cloned()
-            } else {
-                None
-            }
+            // The innermost loop also needs its name: without one, the target would be a labeled
+            // block in the loop.
+            pb.loop_labels
+                .len()
+                .checked_sub(count)
+                .and_then(|idx| pb.loop_labels.get(idx))
+                .cloned()
         },
         |lbl| Some(lbl.clone()),
     )
+}
+
+fn rename_continue(cmds: &mut [BoogieCmd], from: &str, to: &str) {
+    for cmd in cmds {
+        match cmd {
+            BoogieCmd::Continue(Some(label)) if label == from => to.clone_into(label),
+            BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => {
+                rename_continue(body, from, to);
+            }
+            BoogieCmd::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                rename_continue(then_cmds, from, to);
+                rename_continue(else_cmds, from, to);
+            }
+            BoogieCmd::Label(_, inner) => rename_continue(std::slice::from_mut(inner), from, to),
+            _ => {}
+        }
+    }
 }
 
 fn lower_stmt_jump_or_label(
@@ -7564,14 +7591,18 @@ fn lower_stmt_jump_or_label(
                 )]));
                 pb.ctx.label_heaps.insert(label.clone(), lh);
             }
+            let (before, labeled) = split_for_loop(inner);
             if let TypedStmtKind::While {
                 cond,
                 invariants,
                 decreases,
                 modifies,
                 body,
-            } = &inner.kind
+            } = &labeled.kind
             {
+                for s in before {
+                    lower_stmt(pb, s, out);
+                }
                 let spec = WhileSpec {
                     loop_label: Some(label.clone()),
                     cond: cond.as_ref(),
@@ -7585,6 +7616,11 @@ fn lower_stmt_jump_or_label(
             } else {
                 let mut inner_cmds = Vec::new();
                 lower_stmt(pb, inner, &mut inner_cmds);
+                // `label A: label B: while ..`: the loop has the name B, and `continue A` also
+                // goes to it.
+                if let TypedStmtKind::Label { label: next, .. } = &inner.kind {
+                    rename_continue(&mut inner_cmds, label, next);
+                }
                 out.push(BoogieCmd::Label(
                     label.clone(),
                     Box::new(BoogieCmd::Block(inner_cmds)),
@@ -8597,43 +8633,208 @@ struct WhileSpec<'a> {
     span: Span,
 }
 
-fn collect_while_decreases(
-    cond: Option<&TypedExpr>,
-    decreases: &[TypedDecreases],
-) -> Vec<(TypedExpr, bool)> {
-    let mut dec_src_exprs: Vec<(TypedExpr, bool)> = Vec::new();
-    for d in decreases {
-        if let TypedDecreases::Expr(e) = d {
-            dec_src_exprs.push((e.clone(), true));
-        }
+/// What the checks of a loop need to know about its termination measure.
+struct LoopMeasure {
+    exprs: Vec<TypedExpr>,
+    /// The positions of `exprs` in diagnostics.
+    spans: Vec<Span>,
+    /// Dafny guessed the measure, or tried to.
+    inferred: bool,
+    yields: Option<BoogieExpr>,
+}
+
+/// The variable of an iterator body that counts the `yield` statements.
+fn yield_count(pb: &mut ProcBuilder<'_, '_>) -> Option<BoogieExpr> {
+    const NAME: &str = "$_yieldCount";
+    pb.yield_ensures?;
+    if !pb.locals.iter().any(|(name, _)| name == NAME) {
+        pb.locals.push((NAME.to_owned(), BoogieSort::Int));
     }
-    if decreases.is_empty()
-        && let Some(c) = cond
-        && let TypedExprKind::Binary { op, left, right } = &c.kind
-        && matches!(left.ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
-        && matches!(right.ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
+    Some(BoogieExpr::var(NAME))
+}
+
+/// The rewriter makes a block from a `for` loop: some declarations and then the loop. A label of
+/// the `for` loop is a label of that loop, because `continue` can name it.
+fn split_for_loop(stmt: &TypedStmt) -> (&[TypedStmt], &TypedStmt) {
+    if let TypedStmtKind::Block(stmts) = &stmt.kind
+        && let Some((last, before)) = stmts.split_last()
+        && last.span == stmt.span
+        && matches!(last.kind, TypedStmtKind::While { .. })
     {
-        let diff = match op {
-            bayleaf_syntax::BinOp::Lt | bayleaf_syntax::BinOp::Le => Some((right, left)),
-            bayleaf_syntax::BinOp::Gt | bayleaf_syntax::BinOp::Ge => Some((left, right)),
-            _ => None,
-        };
-        if let Some((hi, lo)) = diff {
-            dec_src_exprs.push((
-                TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op: bayleaf_syntax::BinOp::Sub,
-                        left: hi.clone(),
-                        right: lo.clone(),
-                    },
-                    ty: Ty::Int,
-                    span: c.span,
-                },
-                false,
-            ));
+        return (before, last);
+    }
+    (&[], stmt)
+}
+
+/// `while { case .. }`. The parser makes one `if { case .. }` with the position of the loop.
+fn is_alternative_loop(spec: &WhileSpec<'_>) -> bool {
+    matches!(spec.body, Some([s])
+        if s.span == spec.span && matches!(s.kind, TypedStmtKind::IfCase { .. }))
+}
+
+/// The measure to check, or `None` if Dafny does not check that the loop terminates: a loop with
+/// `decreases *`, a loop without a body, and a `for` loop with a bound.
+fn loop_measure(
+    pb: &mut ProcBuilder<'_, '_>,
+    spec: &WhileSpec<'_>,
+    has_for_bound: bool,
+) -> Option<LoopMeasure> {
+    if has_for_bound || spec.body.is_none() {
+        return None;
+    }
+    // Resolution permits `for i := a to *` without a measure only in a method that has
+    // `decreases *`.
+    let is_for = is_for_loop(spec);
+    if is_for && spec.decreases.is_empty() {
+        return None;
+    }
+    let explicit: Option<Vec<TypedExpr>> = spec
+        .decreases
+        .iter()
+        .map(|d| match d {
+            TypedDecreases::Expr(e) => Some(e.clone()),
+            TypedDecreases::Star(_) => None,
+        })
+        .collect();
+    let explicit = explicit?;
+    let guard = spec
+        .cond
+        .filter(|_| explicit.is_empty() && !is_alternative_loop(spec));
+    let inferred = guard.is_some();
+    let exprs = guard.map_or(explicit, guess_loop_measure);
+    let spans = exprs
+        .iter()
+        .map(|e| if inferred { e.span } else { origin(e) })
+        .collect();
+    let yields = if is_for { None } else { yield_count(pb) };
+    Some(LoopMeasure {
+        exprs,
+        spans,
+        inferred: inferred || yields.is_some(),
+        yields,
+    })
+}
+
+/// The values of a measure at one point of the program.
+struct MeasureValues {
+    yields: Option<BoogieExpr>,
+    exprs: Vec<BoogieExpr>,
+}
+
+impl LoopMeasure {
+    fn current(&self, pb: &mut ProcBuilder<'_, '_>) -> MeasureValues {
+        MeasureValues {
+            yields: self.yields.clone(),
+            exprs: self
+                .exprs
+                .iter()
+                .map(|e| lower_expr(pb.ctx, e, &pb.env, Some(default_fuel())))
+                .collect(),
         }
     }
-    dec_src_exprs
+
+    fn save(
+        &self,
+        pb: &mut ProcBuilder<'_, '_>,
+        name: &str,
+        out: &mut Vec<BoogieCmd>,
+    ) -> MeasureValues {
+        let now = self.current(pb);
+        let yields = now
+            .yields
+            .map(|v| BoogieExpr::var(pb.bind_local(name, BoogieSort::Int, v, out)));
+        let exprs = self
+            .exprs
+            .iter()
+            .zip(now.exprs)
+            .map(|(e, v)| {
+                let sort = pb.ctx.sort_of_ty(&e.ty);
+                BoogieExpr::var(pb.bind_local(name, sort, v, out))
+            })
+            .collect();
+        MeasureValues { yields, exprs }
+    }
+
+    /// Compares the measure now with an earlier value of it.
+    fn steps(&self, pb: &mut ProcBuilder<'_, '_>, old: &MeasureValues) -> Vec<MeasureStep> {
+        let now = self.current(pb);
+        let mut steps: Vec<MeasureStep> = now
+            .yields
+            .iter()
+            .zip(&old.yields)
+            .map(|(n, o)| MeasureStep::increasing(n, o))
+            .collect();
+        for ((e, n), o) in self.exprs.iter().zip(&now.exprs).zip(&old.exprs) {
+            steps.push(MeasureStep::new(pb.ctx, &e.ty, n, o));
+        }
+        steps
+    }
+}
+
+/// A `for` loop with a bound, after its translation to a `while` loop.
+struct ForBound {
+    /// The index is not at the end of its range yet.
+    guard: BoogieExpr,
+    /// The index is in its range.
+    in_range: BoogieExpr,
+}
+
+/// The rewriter gives the parts that it makes for a `for` loop the position of the loop.
+fn for_bound(
+    pb: &mut ProcBuilder<'_, '_>,
+    spec: &WhileSpec<'_>,
+    out: &mut Vec<BoogieCmd>,
+) -> Option<ForBound> {
+    let first = spec.invariants.first()?;
+    let TypedExprKind::Binary { op, left, right } = &spec.cond?.kind else {
+        return None;
+    };
+    if first.span != spec.span {
+        return None;
+    }
+    let sort = pb.ctx.sort_of_ty(&left.ty);
+    let le = if matches!(sort, BoogieSort::BitVec(_)) {
+        BBinOp::BvULe
+    } else {
+        BBinOp::Le
+    };
+    let index = lower_expr(pb.ctx, left, &pb.env, Some(default_fuel()));
+    let end = lower_expr(pb.ctx, right, &pb.env, Some(default_fuel()));
+    let start = pb.bind_local("for_start", sort.clone(), index.clone(), out);
+    let end = BoogieExpr::var(pb.bind_local("for_end", sort, end, out));
+    let start = BoogieExpr::var(start);
+    let (low, high) = if *op == bayleaf_syntax::BinOp::Lt {
+        (start, end.clone())
+    } else {
+        (end.clone(), start)
+    };
+    Some(ForBound {
+        in_range: BoogieExpr::and(
+            BoogieExpr::bin(le, low, index.clone()),
+            BoogieExpr::bin(le, index.clone(), high),
+        ),
+        guard: BoogieExpr::neq(index, end),
+    })
+}
+
+fn is_step(spec: &WhileSpec<'_>, stmt: &TypedStmt) -> bool {
+    stmt.span == spec.span && matches!(stmt.kind, TypedStmtKind::Assign { .. })
+}
+
+/// The rewriter puts the step of a `for` loop first (`downto`) or last (`to`) in the body.
+fn is_for_loop(spec: &WhileSpec<'_>) -> bool {
+    spec.body.is_some_and(|stmts| {
+        let mut ends = stmts.first().into_iter().chain(stmts.last());
+        ends.any(|s| is_step(spec, s))
+    })
+}
+
+/// The step at the end of the body of an upward `for` loop. A `continue` also goes to this step.
+fn for_step<'a>(spec: &WhileSpec<'a>) -> Option<&'a TypedStmt> {
+    let last = spec.body?.last()?;
+    // In a `downto` loop with an empty body, the step is also the last statement. No `continue`
+    // can skip it, so its place makes no difference.
+    is_step(spec, last).then_some(last)
 }
 
 fn havoc_while_heap(
@@ -8665,92 +8866,15 @@ fn havoc_while_heap(
     emit_heap_frame_preservation(&lh0_e, &cur_h, skip, out);
 }
 
-struct MonoHavocSnapshot {
-    mono_inits: Vec<(BoogieExpr, BoogieExpr, bool)>,
-    mono_copy_inits: Vec<(BoogieExpr, BoogieExpr, BoogieExpr, bool)>,
-    mono_slot_by_id: HashMap<LocalId, (String, bool)>,
-    nonneg_countdown: Vec<LocalId>,
-}
-
-fn collect_mono_havoc_inits(
-    pb: &mut ProcBuilder<'_, '_>,
-    mono_info: LoopMonotonicInfo,
-    out: &mut Vec<BoogieCmd>,
-) -> MonoHavocSnapshot {
-    let mut mono_inits = Vec::new();
-    let mut mono_slot_by_id: HashMap<LocalId, (String, bool)> = HashMap::new();
-    for (lid, is_inc) in mono_info.monotonic {
-        if let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned() {
-            let value = BoogieExpr::var(&vname);
-            let init_slot = pb.bind_local("mono_init", BoogieSort::Int, value, out);
-            mono_slot_by_id.insert(lid, (init_slot.clone(), is_inc));
-            mono_inits.push((BoogieExpr::var(vname), BoogieExpr::var(init_slot), is_inc));
-        }
-    }
-    let mut mono_copy_inits = Vec::new();
-    for (lid, src_id, kind_filter) in mono_info.copy_from {
-        if let Some((src_slot, src_is_inc)) = mono_slot_by_id.get(&src_id).cloned()
-            && kind_filter.is_none_or(|want_inc| want_inc == src_is_inc)
-            && let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned()
-        {
-            let value = BoogieExpr::var(&vname);
-            let init_slot = pb.bind_local("mono_init", BoogieSort::Int, value, out);
-            mono_copy_inits.push((
-                BoogieExpr::var(vname),
-                BoogieExpr::var(init_slot),
-                BoogieExpr::var(src_slot),
-                src_is_inc,
-            ));
-        }
-    }
-    MonoHavocSnapshot {
-        mono_inits,
-        mono_copy_inits,
-        mono_slot_by_id,
-        nonneg_countdown: mono_info.nonneg_countdown,
-    }
-}
-
-fn emit_mono_havoc_assumes(
-    pb: &mut ProcBuilder<'_, '_>,
-    snap: MonoHavocSnapshot,
-    out: &mut Vec<BoogieCmd>,
-) {
-    for (var_e, init_e, is_inc) in snap.mono_inits {
-        let op = if is_inc { BBinOp::Ge } else { BBinOp::Le };
-        out.push(BoogieCmd::Assume(BoogieExpr::bin(op, var_e, init_e)));
-    }
-    for (var_e, init_e, src_e, is_inc) in snap.mono_copy_inits {
-        let op = if is_inc { BBinOp::Ge } else { BBinOp::Le };
-        out.push(BoogieCmd::Assume(BoogieExpr::or(
-            BoogieExpr::bin(op, var_e.clone(), init_e),
-            BoogieExpr::bin(op, var_e, src_e),
-        )));
-    }
-    for lid in snap.nonneg_countdown {
-        if let Some(BoogieExpr::Var(vname)) = pb.env.get(&lid).cloned() {
-            let init_slot = if let Some((slot, _)) = snap.mono_slot_by_id.get(&lid) {
-                slot.clone()
-            } else {
-                let value = BoogieExpr::var(&vname);
-                pb.bind_local("mono_init", BoogieSort::Int, value, out)
-            };
-            out.push(BoogieCmd::Assume(BoogieExpr::implies(
-                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), BoogieExpr::var(init_slot)),
-                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), BoogieExpr::var(vname)),
-            )));
-        }
-    }
-}
-
+/// Saves values before the loop in `out`, writes what holds for each iteration to `head`, and
+/// returns the variables that an iteration can change.
 fn havoc_while_state(
     pb: &mut ProcBuilder<'_, '_>,
     spec: &WhileSpec<'_>,
     modified_ids: &BTreeSet<LocalId>,
-    mono_info: LoopMonotonicInfo,
     out: &mut Vec<BoogieCmd>,
-) {
-    let mono_snap = collect_mono_havoc_inits(pb, mono_info, out);
+    head: &mut Vec<BoogieCmd>,
+) -> Vec<String> {
     let caller_uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let mut havoc_vars = Vec::new();
     let mut mod_var_tys: Vec<(String, Ty)> = Vec::new();
@@ -8785,19 +8909,14 @@ fn havoc_while_state(
     }
     let loop_mutates_heap =
         caller_uses_heap && (!spec.modifies.is_empty() || spec.body.is_some_and(stmts_mutate_heap));
-    let loop_h0_opt = if loop_mutates_heap {
-        let heap = pb.ctx.cur_heap.clone();
-        let lh0 = pb.bind_local("loop_h0", BoogieSort::Heap, heap, out);
+    if loop_mutates_heap {
+        let before = pb.ctx.cur_heap.clone();
+        let lh0 = pb.bind_local("loop_h0", BoogieSort::Heap, before, out);
         havoc_vars.push("$Heap".to_owned());
-        Some(lh0)
-    } else {
-        None
-    };
-    if !havoc_vars.is_empty() {
-        out.push(BoogieCmd::Havoc(havoc_vars));
+        havoc_while_heap(pb, spec, &lh0, head);
     }
-    if let Some(lh0) = loop_h0_opt {
-        havoc_while_heap(pb, spec, &lh0, out);
+    if let Some(BoogieExpr::Var(count)) = yield_count(pb) {
+        havoc_vars.push(count);
     }
     for (vname, ty) in mod_var_tys {
         assume_var_and_alloc_constraints(
@@ -8806,186 +8925,225 @@ fn havoc_while_state(
             &BoogieExpr::var(vname),
             &ty,
             &pb.ctx.cur_heap,
-            out,
+            head,
         );
     }
     for (pre, dvar) in defass_preserves {
-        out.push(BoogieCmd::Assume(BoogieExpr::implies(
+        head.push(BoogieCmd::Assume(BoogieExpr::implies(
             BoogieExpr::var(pre),
             BoogieExpr::var(dvar),
         )));
     }
-    emit_mono_havoc_assumes(pb, mono_snap, out);
+    havoc_vars
+}
+
+/// A check of a loop. Dafny only assumes a check that a refinement inherits, because it reports
+/// the error in the refined module.
+fn emit_loop_check(
+    pb: &mut ProcBuilder<'_, '_>,
+    span: Span,
+    message: &str,
+    kind: &'static str,
+    check: BoogieExpr,
+    out: &mut Vec<BoogieCmd>,
+) {
+    if is_inherited_span(pb.refined_own_body_span, span) {
+        out.push(BoogieCmd::Assume(check));
+    } else {
+        let meta = pb.ctx.alloc_assert(span, None, message, kind);
+        out.push(BoogieCmd::Assert(meta, check));
+    }
+}
+
+fn emit_invariant_checks(
+    pb: &mut ProcBuilder<'_, '_>,
+    inv: &SpecClauseHir,
+    message: &str,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let check = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, Some(default_fuel()));
+    emit_loop_check(pb, inv.span, message, "invariant violation", check, out);
 }
 
 fn lower_while_iter_branch(
     pb: &mut ProcBuilder<'_, '_>,
     spec: &WhileSpec<'_>,
+    invariants: &[SpecClauseHir],
     eff_label: &str,
-    dec_src_exprs: &[(TypedExpr, bool)],
-    decr_inits: &[(TypedExpr, BoogieExpr)],
+    measure: Option<&LoopMeasure>,
 ) -> Vec<BoogieCmd> {
-    let fuel = Some(default_fuel());
     let mut iter_cmds = Vec::new();
-    let mut dec_entry_vars = Vec::new();
-    let mut dec_tys = Vec::new();
-    for (e, explicit) in dec_src_exprs {
-        if *explicit {
-            let le = lower_expr(pb.ctx, e, &pb.env, fuel.clone());
-            let tmp = pb.ctx.fresh_var("dec0");
-            pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(&e.ty)));
-            iter_cmds.push(BoogieCmd::Assign(vec![(tmp.clone(), le)]));
-            dec_entry_vars.push((e.clone(), BoogieExpr::var(tmp)));
-            dec_tys.push(e.ty.clone());
-        }
-    }
+    let measure = measure.map(|m| (m, m.save(pb, "decr", &mut iter_cmds)));
 
+    let step = for_step(spec);
+    let mut stmts = spec.body.unwrap_or_default();
+    if step.is_some() {
+        stmts = stmts.split_last().map_or(stmts, |(_, rest)| rest);
+    }
     pb.loop_labels.push(eff_label.to_owned());
-    if let Some(stmts) = spec.body {
-        for s in stmts {
-            lower_stmt(pb, s, &mut iter_cmds);
-        }
+    for s in stmts {
+        lower_stmt(pb, s, &mut iter_cmds);
     }
     pb.loop_labels.pop();
     iter_cmds.push(BoogieCmd::ContinueTarget);
+    if let Some(step) = step {
+        lower_stmt(pb, step, &mut iter_cmds);
+    }
 
-    for inv in spec.invariants {
-        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        if is_inherited_span(pb.refined_own_body_span, inv.span) {
-            iter_cmds.push(BoogieCmd::Assume(li));
-        } else {
-            let meta = pb.ctx.alloc_assert(
-                inv.span,
-                None,
-                "this invariant could not be proved to be maintained by the loop",
-                "invariant violation",
+    if let Some((measure, old)) = measure {
+        let steps = measure.steps(pb, &old);
+        let first_expr = usize::from(measure.yields.is_some());
+        for (k, message, check) in measure_bounds(&steps) {
+            let span = measure.spans[k - first_expr];
+            emit_loop_check(
+                pb,
+                span,
+                &message,
+                "termination violation",
+                check,
+                &mut iter_cmds,
             );
-            iter_cmds.push(BoogieCmd::Assert(meta, li));
         }
-    }
-
-    for (de, init_v) in decr_inits {
-        let post = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
-        let meta = pb.ctx.alloc_assert(
+        let message = if measure.inferred {
+            "cannot prove termination; try supplying a decreases clause for the loop"
+        } else {
+            "decreases expression might not decrease"
+        };
+        emit_loop_check(
+            pb,
             spec.span,
-            None,
-            "loop measure upper bound could not be preserved",
-            "invariant violation",
-        );
-        iter_cmds.push(BoogieCmd::Assert(
-            meta,
-            BoogieExpr::bin(BBinOp::Le, post, init_v.clone()),
-        ));
-    }
-
-    if !dec_entry_vars.is_empty() {
-        let new_decs: Vec<BoogieExpr> = dec_entry_vars
-            .iter()
-            .map(|(e, _)| lower_expr(pb.ctx, e, &pb.env, fuel.clone()))
-            .collect();
-        let old_decs: Vec<BoogieExpr> = dec_entry_vars.iter().map(|(_, v)| v.clone()).collect();
-        let term = build_lex_decreases(pb.ctx, &new_decs, &dec_tys, &old_decs, &dec_tys);
-        let meta = pb.ctx.alloc_assert(
-            spec.span,
-            None,
-            "decreases expression might not decrease",
+            message,
             "termination violation",
+            measure_decreases(&steps),
+            &mut iter_cmds,
         );
-        iter_cmds.push(BoogieCmd::Assert(meta, term));
+    }
+
+    for inv in invariants {
+        emit_invariant_checks(
+            pb,
+            inv,
+            "this invariant could not be proved to be maintained by the loop",
+            &mut iter_cmds,
+        );
     }
     iter_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
     iter_cmds
 }
 
+/// Lowers a loop to one arbitrary iteration. `intervals` reads the first four commands of the
+/// `LoopScope`: the havoc of the changed variables, a block of assumptions about them, a block of
+/// facts that Boogie also gives to its interval analysis, and a block that checks the measure.
 fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
+    let bound = for_bound(pb, spec, out);
+    // `bound` replaces the invariant that the rewriter makes for a `for` loop.
+    let invariants = if bound.is_some() {
+        spec.invariants.get(1..).unwrap_or_default()
+    } else {
+        spec.invariants
+    };
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
-    for inv in spec.invariants {
+    for inv in invariants {
         pb.emit_wf(&inv.expr, out);
-        let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        if is_inherited_span(pb.refined_own_body_span, inv.span) {
-            out.push(BoogieCmd::Assume(li));
-        } else {
-            let meta = pb.ctx.alloc_assert(
-                inv.span,
-                None,
-                "this loop invariant could not be proved on entry",
-                "invariant violation",
-            );
-            out.push(BoogieCmd::Assert(meta, li));
-        }
+        emit_invariant_checks(
+            pb,
+            inv,
+            "this loop invariant could not be proved on entry",
+            out,
+        );
     }
     pb.ctx.in_ghost_wf = prev_ghost;
 
-    let dec_src_exprs = collect_while_decreases(spec.cond, spec.decreases);
-    let mut decr_inits = Vec::new();
-    if let Some((de, _)) = dec_src_exprs.first()
-        && matches!(de.ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
-    {
-        let decr_expr = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
-        let decr_slot = pb.ctx.fresh_var("decr_init");
-        pb.locals.push((decr_slot.clone(), BoogieSort::Int));
-        out.push(BoogieCmd::Assign(vec![(decr_slot.clone(), decr_expr)]));
-        decr_inits.push((de.clone(), BoogieExpr::var(decr_slot)));
-    }
+    let measure = loop_measure(pb, spec, bound.is_some());
+    let initial = measure.as_ref().map(|m| m.save(pb, "decr_init", out));
 
-    let modified_ids = spec
-        .body
-        .map_or_else(BTreeSet::new, collect_loop_carried_modified);
-    let mono_info = spec.body.map_or_else(LoopMonotonicInfo::default, |stmts| {
-        collect_loop_monotonic_vars(stmts, &modified_ids, &pb.local_tys)
+    let modified_ids = spec.body.map_or_else(BTreeSet::new, |stmts| {
+        collect_loop_carried_modified(stmts, &pb.loop_labels)
     });
-    havoc_while_state(pb, spec, &modified_ids, mono_info, out);
+    let mut head = Vec::new();
+    let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
 
     let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
-    for inv in spec.invariants {
+    for inv in invariants {
         let high = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         let low = lower_expr(pb.ctx, &inv.expr, &pb.env, one_step_fuel.clone());
-        out.push(BoogieCmd::Assume(high.clone()));
+        head.push(BoogieCmd::Assume(high.clone()));
         if low != high {
-            out.push(BoogieCmd::Assume(low));
+            head.push(BoogieCmd::Assume(low));
         }
     }
-    for (de, init_v) in &decr_inits {
-        let cur = lower_expr(pb.ctx, de, &pb.env, fuel.clone());
-        out.push(BoogieCmd::Assume(BoogieExpr::bin(
-            BBinOp::Le,
-            cur,
-            init_v.clone(),
-        )));
-    }
 
-    if let Some(c) = spec.cond {
-        check_expr_defass(pb, c, &HashSet::new(), out);
-        pb.emit_wf(c, out);
+    let mut facts = Vec::new();
+    if let Some(b) = &bound {
+        facts.push(BoogieCmd::Assume(b.in_range.clone()));
     }
+    let mut measure_wf = Vec::new();
+    if let (Some(m), Some(initial)) = (&measure, &initial) {
+        // Each iteration makes the measure smaller, so it is never larger than before the loop.
+        let not_larger = measure_at_most(&m.steps(pb, initial));
+        if not_larger != BoogieExpr::BoolLit(true) {
+            facts.push(BoogieCmd::Assume(not_larger));
+        }
+        pb.ctx.in_ghost_wf = true;
+        for e in &m.exprs {
+            pb.emit_wf(e, &mut measure_wf);
+        }
+        pb.ctx.in_ghost_wf = prev_ghost;
+        if measure_wf.iter().any(cmd_has_assert) {
+            measure_wf.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
+            measure_wf = vec![BoogieCmd::If {
+                cond: None,
+                then_cmds: measure_wf,
+                else_cmds: Vec::new(),
+            }];
+        } else {
+            measure_wf.clear();
+        }
+    }
+    let mut loop_body = vec![
+        BoogieCmd::Havoc(havoc_vars),
+        BoogieCmd::Block(head),
+        BoogieCmd::Block(facts),
+        BoogieCmd::Block(measure_wf),
+    ];
 
     let eff_label = spec
         .loop_label
         .clone()
         .unwrap_or_else(|| pb.ctx.fresh_var("$loop"));
-    let iter_cmds = lower_while_iter_branch(pb, spec, &eff_label, &dec_src_exprs, &decr_inits);
-
-    let lcond = spec.cond.map(|c| lower_expr(pb.ctx, c, &pb.env, fuel));
-    let mut else_cmds = Vec::new();
-    if let Some(c) = &lcond {
-        else_cmds.push(BoogieCmd::Assume(BoogieExpr::not(c.clone())));
-    }
+    let lcond = match (bound, spec.cond) {
+        (Some(b), _) => Some(b.guard),
+        (None, Some(c)) => {
+            check_expr_defass(pb, c, &HashSet::new(), &mut loop_body);
+            pb.emit_wf(c, &mut loop_body);
+            Some(lower_expr(pb.ctx, c, &pb.env, fuel))
+        }
+        (None, None) => None,
+    };
+    let then_cmds = lower_while_iter_branch(pb, spec, invariants, &eff_label, measure.as_ref());
+    let else_cmds = lcond
+        .iter()
+        .map(|c| BoogieCmd::Assume(BoogieExpr::not(c.clone())))
+        .collect();
+    loop_body.push(BoogieCmd::If {
+        cond: lcond,
+        then_cmds,
+        else_cmds,
+    });
     out.push(BoogieCmd::LoopScope {
         label: Some(eff_label),
-        body: vec![BoogieCmd::If {
-            cond: lcond,
-            then_cmds: iter_cmds,
-            else_cmds,
-        }],
+        body: loop_body,
     });
 }
 
-fn collect_loop_carried_modified(stmts: &[TypedStmt]) -> BTreeSet<LocalId> {
+/// The variables whose change in one iteration a later iteration can see. `outer` has the labels
+/// of the loops around this one.
+fn collect_loop_carried_modified(stmts: &[TypedStmt], outer: &[String]) -> BTreeSet<LocalId> {
     let mut top_cur = BTreeSet::new();
     let mut carried = BTreeSet::new();
-    if collect_loop_carried_seq(stmts, &mut top_cur, &mut carried) {
+    if collect_loop_carried_seq(stmts, outer, &mut top_cur, &mut carried) {
         carried.extend(top_cur);
     }
     carried
@@ -8993,11 +9151,12 @@ fn collect_loop_carried_modified(stmts: &[TypedStmt]) -> BTreeSet<LocalId> {
 
 fn collect_loop_carried_seq(
     stmts: &[TypedStmt],
+    outer: &[String],
     cur: &mut BTreeSet<LocalId>,
     out_carried: &mut BTreeSet<LocalId>,
 ) -> bool {
     for stmt in stmts {
-        if !collect_loop_carried_stmt(stmt, cur, out_carried) {
+        if !collect_loop_carried_stmt(stmt, outer, cur, out_carried) {
             return false;
         }
     }
@@ -9006,6 +9165,7 @@ fn collect_loop_carried_seq(
 
 fn collect_loop_carried_branch(
     stmt: &TypedStmt,
+    outer: &[String],
     cur: &mut BTreeSet<LocalId>,
     out_carried: &mut BTreeSet<LocalId>,
 ) -> bool {
@@ -9017,10 +9177,10 @@ fn collect_loop_carried_branch(
         } => {
             let mut then_cur = cur.clone();
             let mut else_cur = cur.clone();
-            let t_fall = collect_loop_carried_seq(then_branch, &mut then_cur, out_carried);
+            let t_fall = collect_loop_carried_seq(then_branch, outer, &mut then_cur, out_carried);
             let e_fall = else_branch
                 .as_ref()
-                .is_none_or(|el| collect_loop_carried_stmt(el, &mut else_cur, out_carried));
+                .is_none_or(|el| collect_loop_carried_stmt(el, outer, &mut else_cur, out_carried));
             if t_fall {
                 cur.extend(then_cur);
             }
@@ -9034,7 +9194,7 @@ fn collect_loop_carried_branch(
             let mut any_fall = false;
             for (_, b, _) in cases {
                 let mut b_cur = orig.clone();
-                if collect_loop_carried_seq(b, &mut b_cur, out_carried) {
+                if collect_loop_carried_seq(b, outer, &mut b_cur, out_carried) {
                     any_fall = true;
                     cur.extend(b_cur);
                 }
@@ -9046,7 +9206,7 @@ fn collect_loop_carried_branch(
             let mut any_fall = false;
             for case in cases {
                 let mut c_cur = orig.clone();
-                if collect_loop_carried_seq(&case.body, &mut c_cur, out_carried) {
+                if collect_loop_carried_seq(&case.body, outer, &mut c_cur, out_carried) {
                     any_fall = true;
                     cur.extend(c_cur);
                 }
@@ -9059,12 +9219,13 @@ fn collect_loop_carried_branch(
 
 fn collect_loop_carried_stmt(
     stmt: &TypedStmt,
+    outer: &[String],
     cur: &mut BTreeSet<LocalId>,
     out_carried: &mut BTreeSet<LocalId>,
 ) -> bool {
     match &stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
-            collect_loop_carried_seq(xs, cur, out_carried)
+            collect_loop_carried_seq(xs, outer, cur, out_carried)
         }
         TypedStmtKind::VarDecl { vars, .. } => {
             for v in vars {
@@ -9089,12 +9250,17 @@ fn collect_loop_carried_stmt(
             true
         }
         TypedStmtKind::Break { .. } | TypedStmtKind::Return { .. } => false,
-        TypedStmtKind::Continue { .. } => {
-            out_carried.extend(cur.iter().copied());
+        TypedStmtKind::Continue { label, count } => {
+            let leaves_loop = label
+                .as_ref()
+                .map_or(*count > 1, |label| outer.contains(label));
+            if !leaves_loop {
+                out_carried.extend(cur.iter().copied());
+            }
             false
         }
         TypedStmtKind::If { .. } | TypedStmtKind::IfCase { .. } | TypedStmtKind::Match { .. } => {
-            collect_loop_carried_branch(stmt, cur, out_carried)
+            collect_loop_carried_branch(stmt, outer, cur, out_carried)
         }
         TypedStmtKind::While { body: Some(b), .. }
         | TypedStmtKind::Forall { body: Some(b), .. } => {
@@ -9114,9 +9280,12 @@ fn collect_loop_carried_stmt(
         }
         TypedStmtKind::Assert { by_block, .. } => by_block
             .as_deref()
-            .is_none_or(|b| collect_loop_carried_seq(b, cur, out_carried)),
+            .is_none_or(|b| collect_loop_carried_seq(b, outer, cur, out_carried)),
+        // A `break` to this label goes on after the statement, so each change in it counts.
         TypedStmtKind::Label { stmt: inner, .. } => {
-            collect_loop_carried_stmt(inner, cur, out_carried)
+            collect_loop_carried_stmt(inner, outer, cur, out_carried);
+            collect_modified_locals(inner, cur);
+            true
         }
         TypedStmtKind::ExprStmt(_)
         | TypedStmtKind::While { body: None, .. }
@@ -9225,325 +9394,5 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Print(_)
         | TypedStmtKind::Yield(_) => {}
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MonoKind {
-    Inc,
-    Dec,
-    CopyOnly(LocalId),
-    IncOrCopy(LocalId),
-    DecOrCopy(LocalId),
-    NonMono,
-}
-
-fn combine_mono(cur: Option<MonoKind>, next: MonoKind) -> MonoKind {
-    match (cur, next) {
-        (None, n) => n,
-        (Some(MonoKind::NonMono), _) | (_, MonoKind::NonMono) => MonoKind::NonMono,
-        (Some(a), b) if a == b => a,
-        (Some(MonoKind::Inc), MonoKind::CopyOnly(u) | MonoKind::IncOrCopy(u))
-        | (Some(MonoKind::CopyOnly(u) | MonoKind::IncOrCopy(u)), MonoKind::Inc) => {
-            MonoKind::IncOrCopy(u)
-        }
-        (Some(MonoKind::Dec), MonoKind::CopyOnly(u) | MonoKind::DecOrCopy(u))
-        | (Some(MonoKind::CopyOnly(u) | MonoKind::DecOrCopy(u)), MonoKind::Dec) => {
-            MonoKind::DecOrCopy(u)
-        }
-        (Some(MonoKind::CopyOnly(u1)), MonoKind::IncOrCopy(u2))
-        | (Some(MonoKind::IncOrCopy(u1)), MonoKind::CopyOnly(u2))
-            if u1 == u2 =>
-        {
-            MonoKind::IncOrCopy(u1)
-        }
-        (Some(MonoKind::CopyOnly(u1)), MonoKind::DecOrCopy(u2))
-        | (Some(MonoKind::DecOrCopy(u1)), MonoKind::CopyOnly(u2))
-            if u1 == u2 =>
-        {
-            MonoKind::DecOrCopy(u1)
-        }
-        _ => MonoKind::NonMono,
-    }
-}
-
-fn is_nonneg_int_expr(expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::IntLit(s) => !s.trim().starts_with('-'),
-        TypedExprKind::Cardinality(_) => true,
-        TypedExprKind::Binary {
-            op: bayleaf_syntax::BinOp::Add | bayleaf_syntax::BinOp::Mul,
-            left,
-            right,
-        } => is_nonneg_int_expr(left) && is_nonneg_int_expr(right),
-        _ => matches!(expr.ty.unwrap_subset_base(), Ty::Nat),
-    }
-}
-
-fn classify_local_update(target: LocalId, rhs: &TypedExpr) -> MonoKind {
-    let is_target = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == target);
-    if is_target(rhs) {
-        return MonoKind::NonMono;
-    }
-    if let TypedExprKind::Local(src, _) = &rhs.kind {
-        return MonoKind::CopyOnly(*src);
-    }
-    if let TypedExprKind::Binary { op, left, right } = &rhs.kind {
-        match op {
-            bayleaf_syntax::BinOp::Add => {
-                if is_target(left) && is_nonneg_int_expr(right) {
-                    return MonoKind::Inc;
-                }
-                if is_target(right) && is_nonneg_int_expr(left) {
-                    return MonoKind::Inc;
-                }
-            }
-            bayleaf_syntax::BinOp::Sub if is_target(left) && is_nonneg_int_expr(right) => {
-                return MonoKind::Dec;
-            }
-            _ => {}
-        }
-    }
-    MonoKind::NonMono
-}
-
-fn is_unit_countdown_expr(target: LocalId, rhs: &TypedExpr) -> bool {
-    let is_target = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == target);
-    let is_one = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::IntLit(n) if n == "1");
-    let is_neg_one = |e: &TypedExpr| match &e.kind {
-        TypedExprKind::IntLit(n) => n == "-1",
-        TypedExprKind::Unary {
-            op: bayleaf_syntax::UnOp::Neg,
-            expr: inner,
-        } => is_one(inner),
-        _ => false,
-    };
-    match &rhs.kind {
-        TypedExprKind::Binary {
-            op: bayleaf_syntax::BinOp::Sub,
-            left,
-            right,
-        } => is_target(left) && is_one(right),
-        TypedExprKind::Binary {
-            op: bayleaf_syntax::BinOp::Add,
-            left,
-            right,
-        } => (is_target(left) && is_neg_one(right)) || (is_target(right) && is_neg_one(left)),
-        _ => false,
-    }
-}
-
-fn collect_strict_pos_locals(expr: &TypedExpr, out: &mut HashSet<LocalId>) {
-    let is_zero = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::IntLit(n) if n == "0");
-    let is_one = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::IntLit(n) if n == "1");
-    match &expr.kind {
-        TypedExprKind::Binary {
-            op: bayleaf_syntax::BinOp::And,
-            left,
-            right,
-        } => {
-            collect_strict_pos_locals(left, out);
-            collect_strict_pos_locals(right, out);
-        }
-        TypedExprKind::Binary { op, left, right } => {
-            let positive = match op {
-                bayleaf_syntax::BinOp::Lt if is_zero(left) => right,
-                bayleaf_syntax::BinOp::Gt if is_zero(right) => left,
-                bayleaf_syntax::BinOp::Le if is_one(left) => right,
-                bayleaf_syntax::BinOp::Ge if is_one(right) => left,
-                _ => return,
-            };
-            if let TypedExprKind::Local(id, _) = &positive.kind {
-                out.insert(*id);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn scan_mono_stmts(
-    stmts: &[TypedStmt],
-    state: &mut HashMap<LocalId, Option<MonoKind>>,
-    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
-    pos_guards: &HashSet<LocalId>,
-) {
-    for stmt in stmts {
-        scan_mono_stmt(stmt, state, countdown_ok, pos_guards);
-    }
-}
-
-fn mark_non_mono(
-    lhs: &[TypedAssignLhs],
-    state: &mut HashMap<LocalId, Option<MonoKind>>,
-    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
-) {
-    for l in lhs {
-        if let TypedAssignLhs::Local(id, _, _, _) = l
-            && let Some(entry) = state.get_mut(id)
-        {
-            *entry = Some(MonoKind::NonMono);
-            if let Some(cd) = countdown_ok.get_mut(id) {
-                *cd = Some(false);
-            }
-        }
-    }
-}
-
-fn scan_mono_assign(
-    lhs: &[TypedAssignLhs],
-    rhs: &[TypedAssignRhs],
-    state: &mut HashMap<LocalId, Option<MonoKind>>,
-    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
-    pos_guards: &HashSet<LocalId>,
-) {
-    if lhs.len() == rhs.len() {
-        for (l, r) in lhs.iter().zip(rhs.iter()) {
-            if let TypedAssignLhs::Local(id, _, _, _) = l
-                && let Some(entry) = state.get_mut(id)
-            {
-                let next = match r {
-                    TypedAssignRhs::Expr(e) => classify_local_update(*id, e),
-                    TypedAssignRhs::Havoc(_) => MonoKind::NonMono,
-                };
-                *entry = Some(combine_mono(*entry, next));
-                let step_ok = matches!(
-                    r,
-                    TypedAssignRhs::Expr(e)
-                        if pos_guards.contains(id) && is_unit_countdown_expr(*id, e)
-                );
-                if let Some(cd) = countdown_ok.get_mut(id) {
-                    *cd = Some(cd.unwrap_or(true) && step_ok);
-                }
-            }
-        }
-    } else {
-        mark_non_mono(lhs, state, countdown_ok);
-    }
-}
-
-fn scan_mono_stmt(
-    stmt: &TypedStmt,
-    state: &mut HashMap<LocalId, Option<MonoKind>>,
-    countdown_ok: &mut HashMap<LocalId, Option<bool>>,
-    pos_guards: &HashSet<LocalId>,
-) {
-    match &stmt.kind {
-        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
-            scan_mono_stmts(xs, state, countdown_ok, pos_guards);
-        }
-        TypedStmtKind::Assign { lhs, rhs } => {
-            scan_mono_assign(lhs, rhs, state, countdown_ok, pos_guards);
-        }
-        TypedStmtKind::AssignSuchThat { lhs, .. } => {
-            mark_non_mono(lhs, state, countdown_ok);
-        }
-        TypedStmtKind::MethodCall { outs, .. } => {
-            mark_non_mono(outs, state, countdown_ok);
-        }
-        TypedStmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            let mut then_pos = pos_guards.clone();
-            if let Some(c) = cond {
-                collect_strict_pos_locals(c, &mut then_pos);
-            }
-            scan_mono_stmts(then_branch, state, countdown_ok, &then_pos);
-            if let Some(el) = else_branch {
-                scan_mono_stmt(el, state, countdown_ok, pos_guards);
-            }
-        }
-        TypedStmtKind::IfCase { cases } => {
-            for (g, b, _) in cases {
-                let mut case_pos = pos_guards.clone();
-                collect_strict_pos_locals(g, &mut case_pos);
-                scan_mono_stmts(b, state, countdown_ok, &case_pos);
-            }
-        }
-        TypedStmtKind::While { body: Some(b), .. }
-        | TypedStmtKind::For { body: Some(b), .. }
-        | TypedStmtKind::Forall { body: Some(b), .. }
-        | TypedStmtKind::Assert {
-            by_block: Some(b), ..
-        } => scan_mono_stmts(b, state, countdown_ok, pos_guards),
-        TypedStmtKind::Match { cases, .. } => {
-            for c in cases {
-                scan_mono_stmts(&c.body, state, countdown_ok, pos_guards);
-            }
-        }
-        TypedStmtKind::Label { stmt: inner, .. } => {
-            scan_mono_stmt(inner, state, countdown_ok, pos_guards);
-        }
-        TypedStmtKind::VarDecl { .. }
-        | TypedStmtKind::ExprStmt(_)
-        | TypedStmtKind::While { body: None, .. }
-        | TypedStmtKind::For { body: None, .. }
-        | TypedStmtKind::Forall { body: None, .. }
-        | TypedStmtKind::Assert { by_block: None, .. }
-        | TypedStmtKind::Assume { .. }
-        | TypedStmtKind::AssumeWf { .. }
-        | TypedStmtKind::Expect { .. }
-        | TypedStmtKind::Reveal { .. }
-        | TypedStmtKind::ConstructorDivider
-        | TypedStmtKind::Hide { .. }
-        | TypedStmtKind::Calc { .. }
-        | TypedStmtKind::Return { .. }
-        | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print(_)
-        | TypedStmtKind::Yield(_) => {}
-    }
-}
-
-#[derive(Default)]
-struct LoopMonotonicInfo {
-    monotonic: Vec<(LocalId, bool)>,
-    copy_from: Vec<(LocalId, LocalId, Option<bool>)>,
-    nonneg_countdown: Vec<LocalId>,
-}
-
-fn collect_loop_monotonic_vars(
-    stmts: &[TypedStmt],
-    modified: &BTreeSet<LocalId>,
-    local_tys: &HashMap<LocalId, Ty>,
-) -> LoopMonotonicInfo {
-    let mut state: HashMap<LocalId, Option<MonoKind>> = modified
-        .iter()
-        .copied()
-        .filter(|id| {
-            local_tys
-                .get(id)
-                .is_some_and(|t| matches!(t.unwrap_subset_base(), Ty::Int | Ty::Nat))
-        })
-        .map(|id| (id, None))
-        .collect();
-    if state.is_empty() {
-        return LoopMonotonicInfo::default();
-    }
-    let mut countdown_ok: HashMap<LocalId, Option<bool>> =
-        state.keys().copied().map(|id| (id, None)).collect();
-    let pos_guards = HashSet::new();
-    scan_mono_stmts(stmts, &mut state, &mut countdown_ok, &pos_guards);
-    let mut monotonic = Vec::new();
-    let mut copy_from = Vec::new();
-    let mut nonneg_countdown = Vec::new();
-    for id in modified {
-        match state.get(id).copied().flatten() {
-            Some(MonoKind::Inc) => monotonic.push((*id, true)),
-            Some(MonoKind::Dec) => monotonic.push((*id, false)),
-            Some(MonoKind::CopyOnly(src)) => copy_from.push((*id, src, None)),
-            Some(MonoKind::IncOrCopy(src)) => copy_from.push((*id, src, Some(true))),
-            Some(MonoKind::DecOrCopy(src)) => copy_from.push((*id, src, Some(false))),
-            _ => {}
-        }
-        if countdown_ok.get(id).copied().flatten() == Some(true) {
-            nonneg_countdown.push(*id);
-        }
-    }
-    LoopMonotonicInfo {
-        monotonic,
-        copy_from,
-        nonneg_countdown,
     }
 }

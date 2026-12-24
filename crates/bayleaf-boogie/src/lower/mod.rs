@@ -1,7 +1,9 @@
 pub mod coinduction;
 pub mod decls;
 pub mod expr;
+mod intervals;
 pub mod lambda_canon;
+mod loop_measure;
 pub mod stmt;
 
 use std::borrow::Cow;
@@ -2006,6 +2008,9 @@ impl<'a> LowerCtx<'a> {
 pub fn translate_to_boogie(program: &RewrittenProgram, opts: &DafnyOptions) -> BoogieProgram {
     let mut ctx = LowerCtx::new(program, opts);
     decls::lower_all_declarations(&mut ctx);
+    for proc in &mut ctx.procs {
+        intervals::assume_loop_bounds(proc, opts.disable_nonlinear_arithmetic);
+    }
     let prelude_text = if opts.bprint.is_some() {
         preprocess_prelude(opts.unicode_char, opts.prelude.as_deref())
     } else {
