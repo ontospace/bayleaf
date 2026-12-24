@@ -829,13 +829,12 @@ fn type_param_mapping(dt: &DatatypeHir, args: &[Ty]) -> Vec<(u32, Ty)> {
 }
 
 fn supports_equality_with(
-    ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ty: &Ty,
     allow_unbounded_tp: bool,
     allow_iset_imap: bool,
 ) -> bool {
-    let supports = |t| supports_equality_with(ctx, meta, t, allow_unbounded_tp, allow_iset_imap);
+    let supports = |t| supports_equality_with(meta, t, allow_unbounded_tp, allow_iset_imap);
     match ty {
         Ty::Bool
         | Ty::Int
@@ -882,7 +881,7 @@ pub(super) fn supports_equality_operator(
     meta: &ValidationMeta,
     ty: &Ty,
 ) -> bool {
-    if supports_equality_tp_arg(ctx, meta, ty) {
+    if supports_equality_tp_arg(meta, ty) {
         return true;
     }
     let Ty::Datatype { id, .. } = ty.unwrap_subset_base() else {
@@ -896,23 +895,19 @@ pub(super) fn supports_equality_operator(
     compiled_ctors.peek().is_some()
         && compiled_ctors
             .flat_map(|c| &c.params)
-            .all(|p| !p.is_ghost && supports_equality_tp_arg(ctx, meta, &p.ty))
+            .all(|p| !p.is_ghost && supports_equality_tp_arg(meta, &p.ty))
 }
 
-pub(super) fn supports_equality(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    supports_equality_with(ctx, meta, ty, false, false)
+pub(super) fn supports_equality(meta: &ValidationMeta, ty: &Ty) -> bool {
+    supports_equality_with(meta, ty, false, false)
 }
 
-pub(super) fn supports_equality_tp_arg(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    supports_equality_with(ctx, meta, ty, false, true)
+pub(super) fn supports_equality_tp_arg(meta: &ValidationMeta, ty: &Ty) -> bool {
+    supports_equality_with(meta, ty, false, true)
 }
 
-pub(super) fn supports_equality_concrete(
-    ctx: &ResolverCtx,
-    meta: &ValidationMeta,
-    ty: &Ty,
-) -> bool {
-    supports_equality_with(ctx, meta, ty, true, false)
+pub(super) fn supports_equality_concrete(meta: &ValidationMeta, ty: &Ty) -> bool {
+    supports_equality_with(meta, ty, true, false)
 }
 
 pub(super) fn supports_auto_init(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
@@ -1187,7 +1182,7 @@ pub(super) fn check_ty_args_constraints(
             check_ty_args_constraints(ctx, meta, t, in_ghost, span, diags);
         }
         Ty::Set(t) | Ty::MultiSet(t) => {
-            if !in_ghost && !supports_equality_concrete(ctx, meta, t) {
+            if !in_ghost && !supports_equality_concrete(meta, t) {
                 diags.push((
                     span,
                     format!("set element type '{t}' must support equality"),
@@ -1196,7 +1191,7 @@ pub(super) fn check_ty_args_constraints(
             check_ty_args_constraints(ctx, meta, t, in_ghost, span, diags);
         }
         Ty::Map(k, v) => {
-            if !in_ghost && !supports_equality_concrete(ctx, meta, k) {
+            if !in_ghost && !supports_equality_concrete(meta, k) {
                 diags.push((span, format!("map key type '{k}' must support equality")));
             }
             check_ty_args_constraints(ctx, meta, k, in_ghost, span, diags);
@@ -1239,7 +1234,7 @@ pub(super) fn check_def_type_args(
         if matches!(arg, Ty::Proxy(_) | Ty::Error) {
             continue;
         }
-        if req.eq && !in_ghost && !supports_equality_tp_arg(ctx, meta, arg) {
+        if req.eq && !in_ghost && !supports_equality_tp_arg(meta, arg) {
             diags.push((
                 span,
                 format!(
@@ -1494,9 +1489,9 @@ mod tests {
             for wrap in ["", "Box"] {
                 with_types(&layered(40, wrap, leaf), |ctx, meta| {
                     let ty = datatype_ty(ctx, "L0", Vec::new());
-                    assert_eq!(supports_equality(ctx, meta, &ty), eq);
-                    assert_eq!(supports_equality_tp_arg(ctx, meta, &ty), eq);
-                    assert_eq!(supports_equality_concrete(ctx, meta, &ty), eq);
+                    assert_eq!(supports_equality(meta, &ty), eq);
+                    assert_eq!(supports_equality_tp_arg(meta, &ty), eq);
+                    assert_eq!(supports_equality_concrete(meta, &ty), eq);
                     // `Box` has a constructor without fields.
                     let has_default = default || !wrap.is_empty();
                     assert_eq!(supports_auto_init(ctx, meta, &ty), has_default);
@@ -1509,7 +1504,7 @@ mod tests {
             }
             with_types(&dense(40, leaf), |ctx, meta| {
                 let ty = datatype_ty(ctx, "E0", Vec::new());
-                assert_eq!(supports_equality(ctx, meta, &ty), eq);
+                assert_eq!(supports_equality(meta, &ty), eq);
                 assert_eq!(supports_auto_init(ctx, meta, &ty), default);
                 assert_eq!(contains_no_references(ctx, meta, &ty), no_refs);
                 assert!(!is_finite_ty(ctx, &ty));
@@ -1570,7 +1565,7 @@ datatype HasCo = HasCo(c: Co)
             ("Co", &[], false),
             ("HasCo", &[], false),
         ];
-        assert_verdicts(src, supports_equality, cases);
+        assert_verdicts(src, |_, meta, ty| supports_equality(meta, ty), cases);
         assert_verdicts(
             src,
             supports_equality_operator,
@@ -1689,14 +1684,18 @@ codatatype Nats<T> = Nats(t: T, s: Nats<nat>)
             (format!("{user}{element}"), true),
             (format!("{element}{user}"), false),
         ] {
-            assert_verdicts(&src, supports_equality, &[("A", &[], expected)]);
+            assert_verdicts(
+                &src,
+                |_, meta, ty| supports_equality(meta, ty),
+                &[("A", &[], expected)],
+            );
         }
         let src = "
 datatype Expr = Call(f: int, args: seq<Arg>) | Lit(n: int)
 datatype Arg = Arg(e: Expr, ghost ty: int)
 ";
         let cases: &[(&str, &[&str], bool)] = &[("Expr", &[], true), ("Arg", &[], false)];
-        assert_verdicts(src, supports_equality, cases);
+        assert_verdicts(src, |_, meta, ty| supports_equality(meta, ty), cases);
     }
 
     #[test]

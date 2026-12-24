@@ -177,7 +177,9 @@ impl DatatypeRules {
             } => self.can_construct(ret, has_witness, used),
             Ty::Subset { id, args, base, .. } => {
                 if has_witness(*id) {
-                    args.iter().for_each(|a| add_type_params(a, used));
+                    for a in args {
+                        add_type_params(a, used);
+                    }
                     true
                 } else {
                     self.can_construct(base, has_witness, used)
@@ -188,7 +190,9 @@ impl DatatypeRules {
                     return true;
                 };
                 if facts.is_codatatype {
-                    args.iter().for_each(|a| add_type_params(a, used));
+                    for a in args {
+                        add_type_params(a, used);
+                    }
                     return true;
                 }
                 facts.grounding_params.as_ref().is_some_and(|params| {
@@ -218,7 +222,7 @@ impl DatatypeRules {
             for ty in component.iter().flat_map(|dt| field_types(dt)) {
                 self.add_equality_params(ty, &mut needed);
             }
-            self.propagate_equality_params(component, &mut needed);
+            Self::propagate_equality_params(component, &mut needed);
         }
         for dt in component {
             let support = if is_never {
@@ -286,7 +290,7 @@ impl DatatypeRules {
     }
 
     /// Pass the needed type parameters through fields whose type is in the same component.
-    fn propagate_equality_params(&self, component: &[&DatatypeHir], needed: &mut HashSet<u32>) {
+    fn propagate_equality_params(component: &[&DatatypeHir], needed: &mut HashSet<u32>) {
         let by_id: HashMap<DefId, &DatatypeHir> = component.iter().map(|dt| (dt.id, *dt)).collect();
         let mut users: HashMap<u32, Vec<u32>> = HashMap::new();
         for ty in component.iter().flat_map(|dt| field_types(dt)) {
@@ -543,7 +547,7 @@ fn add_imported(
         out.push(i);
     }
     for_each_part(ty, &mut |part| {
-        add_imported(part, dt, datatypes, index, out)
+        add_imported(part, dt, datatypes, index, out);
     });
 }
 

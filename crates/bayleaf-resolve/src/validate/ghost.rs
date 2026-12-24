@@ -488,8 +488,8 @@ fn check_expr_sem(
             if !sc.in_ghost
                 && matches!(op, BinOp::Eq | BinOp::Neq)
                 && !meta.such_that_eq_spans.contains(&expr.span)
-                && !is_simple_ctor_value(ctx, meta, left)
-                && !is_simple_ctor_value(ctx, meta, right)
+                && !is_simple_ctor_value(meta, left)
+                && !is_simple_ctor_value(meta, right)
                 && !is_empty_collection_or_null(left)
                 && !is_empty_collection_or_null(right)
                 && (!super::types::supports_equality_operator(ctx, meta, &left.ty)
@@ -520,8 +520,8 @@ fn check_expr_sem(
             for (op, rhs) in ops {
                 if !sc.in_ghost
                     && matches!(op, BinOp::Eq | BinOp::Neq)
-                    && !is_simple_ctor_value(ctx, meta, first)
-                    && !is_simple_ctor_value(ctx, meta, rhs)
+                    && !is_simple_ctor_value(meta, first)
+                    && !is_simple_ctor_value(meta, rhs)
                     && !is_empty_collection_or_null(first)
                     && !is_empty_collection_or_null(rhs)
                     && !super::types::supports_equality_operator(ctx, meta, &rhs.ty)
@@ -552,7 +552,7 @@ fn check_expr_sem(
             if !sc.in_ghost
                 && matches!(member, MapMemberKind::Values | MapMemberKind::Items)
                 && let Ty::Map(_, val_ty) = receiver.ty.unwrap_subset_base()
-                && !super::types::supports_equality_tp_arg(ctx, meta, val_ty)
+                && !super::types::supports_equality_tp_arg(meta, val_ty)
             {
                 diags.push((
                     expr.span,
@@ -2439,11 +2439,11 @@ fn is_empty_collection_or_null(expr: &TypedExpr) -> bool {
     }
 }
 
-fn is_simple_ctor_value(ctx: &ResolverCtx, meta: &ValidationMeta, expr: &TypedExpr) -> bool {
+fn is_simple_ctor_value(meta: &ValidationMeta, expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::DatatypeCtor { args, .. } => args
             .iter()
-            .all(|a| is_simple_ctor_value(ctx, meta, a) || supports_equality(ctx, meta, &a.ty)),
+            .all(|a| is_simple_ctor_value(meta, a) || supports_equality(meta, &a.ty)),
         _ => false,
     }
 }

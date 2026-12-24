@@ -3932,8 +3932,7 @@ fn sync_revealed_synonym_substs(ctx: &mut ResolverCtx) {
         alias_sources.sort_unstable();
         let mut substs = Vec::new();
         let mut param_substs = Vec::new();
-        for src in [m]
-            .into_iter()
+        for src in std::iter::once(m)
             .chain(module.opened_imports.iter().copied())
             .chain(alias_sources)
         {
