@@ -23,6 +23,8 @@ just sync-dafny v4.12.0
 just parity
 ```
 
+`--apply` downloads and checks every file before it changes the first one. If a download or a check fails, the checkout stays as it was and `.dafny-version` keeps its value.
+
 ## Upstream-to-bayleaf Crate Map
 
 | Upstream `dafny-lang/dafny` Path | Target `bayleaf` Crate / Asset | What Gets Reviewed / Updated |
