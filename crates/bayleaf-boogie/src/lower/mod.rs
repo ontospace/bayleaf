@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::{
-    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
-    TraitHir, Ty, TypeParamHir,
+    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, OpaqueTypeHir,
+    SubsetTypeHir, TraitHir, Ty, TypeParamHir,
 };
 use bayleaf_rewrite::RewrittenProgram;
 
@@ -281,20 +281,12 @@ impl<'a> LowerCtx<'a> {
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
         let (no_ref_type_params, auto_init_type_params) = collect_type_param_flags(&prog.program);
-        let no_ref_opaques = prog
-            .program
-            .opaques
-            .iter()
-            .filter(|o| o.is_no_ref)
-            .map(|o| o.id)
-            .collect();
-        let auto_init_opaques = prog
-            .program
-            .opaques
-            .iter()
-            .filter(|o| o.is_auto_init)
-            .map(|o| o.id)
-            .collect();
+        let opaques_with = |has: fn(&OpaqueTypeHir) -> bool| {
+            let opaques = prog.program.opaques.iter();
+            opaques.filter(|o| has(o)).map(|o| o.id).collect()
+        };
+        let no_ref_opaques = opaques_with(|o| o.is_no_ref);
+        let auto_init_opaques = opaques_with(|o| o.is_auto_init);
 
         let has_extreme_predicates = prog.program.functions.iter().any(|f| {
             matches!(

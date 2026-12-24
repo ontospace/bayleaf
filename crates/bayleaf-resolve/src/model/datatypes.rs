@@ -11,8 +11,8 @@ use bayleaf_core::GeneralTraits;
 use bayleaf_syntax::ArrowKind;
 
 use super::hir::{DatatypeCtorHir, DatatypeHir, ResolvedProgram, TraitHir};
+use super::scc::tarjan_scc;
 use super::types::{DefId, Ty};
-use crate::passes::decl_resolve::tarjan_scc;
 
 /// When the values of a datatype can be compared at run time.
 #[derive(Debug, Clone, PartialEq, Eq)]
