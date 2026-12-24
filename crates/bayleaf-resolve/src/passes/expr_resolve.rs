@@ -2336,6 +2336,9 @@ fn resolve_bind_let_expr(
     let tmp_ty = ctx.unifier.resolve(&tmp_ty);
     rhs0.ty = ctx.unifier.resolve(&rhs0.ty);
     let out_ty = else_expr.ty.clone();
+    if ty_has_proxy(&ctx.unifier.resolve(&prop_expr.ty)) {
+        let _ = ctx.unifier.unify(&prop_expr.ty, &out_ty);
+    }
     let if_expr = TypedExpr {
         kind: TypedExprKind::If {
             cond: Box::new(fail_expr),

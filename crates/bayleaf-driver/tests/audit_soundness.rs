@@ -402,6 +402,66 @@ method V3(l: List<nat>, arr: array<nat>) { var m := MapY(l, x => x + 1); var s :
     assert_eq!(exit, ExitValue::Success, "{out}");
 }
 
+/// A partial function has a result only where its precondition holds, and Dafny does not check a
+/// lambda that already has the target type.
+#[test]
+fn par_95_constraint_of_a_partial_function_has_its_precondition() {
+    assert_error_lines(
+        r"datatype R<+T> = Failure | Success(pos: nat, t: T)
+type P<+T> = nat --> R<T>
+function A0<L>(left: P<L>): P<L> {
+  (pos: nat) requires left.requires(pos) => left(pos)
+}
+function A1<L>(left: nat --> L): nat --> L {
+  (pos: nat) requires left.requires(pos) => left(pos)
+}
+function A2(left: nat --> nat): nat --> nat {
+  (pos: nat) requires left.requires(pos) => left(pos)
+}
+function A3(left: int --> nat): int --> nat {
+  pos requires left.requires(pos) => left(pos)
+}
+function A4(left: int --> nat): int --> nat {
+  left
+}
+function A5(left: int --> int): int --> nat {
+  pos requires left.requires(pos) && left(pos) >= 0 => left(pos)
+}
+function A6(left: int --> int): int --> nat {
+  pos requires left.requires(pos) => left(pos)
+}
+function A7<L, S>(left: P<L>, right: P<S>): P<(L, S)> {
+  (pos: nat) requires left.requires(pos) && right.requires(pos) =>
+    if left(pos).Failure? then Failure else match right(pos) case Failure => Failure case Success(p, r) => var q := p; Success(q, (left(pos).t, r))
+}
+method A8(left: int --> nat) { var f: int --> nat := left; var g: int --> nat := pos requires left.requires(pos) => left(pos); f := g; }
+",
+        &[19, 22],
+    );
+    let (exit, out) = verify_src(
+        r"datatype R<+T> = Failure | Success(pos: nat, t: T) {
+  predicate IsFailure() { Failure? }
+  function PropagateFailure<U>(): R<U> requires Failure? { Failure() }
+  function Extract(): (nat, T) requires Success? { (pos, t) }
+}
+type P<+T> = nat --> R<T>
+function B0<L>(left: P<L>): P<L> {
+  (pos: nat) requires left.requires(pos) => var (p, l) :- left(pos); Success(p, l)
+}
+function B1<L>(left: P<L>): P<(L, L)> {
+  (pos: nat) requires left.requires(pos) => match left(pos) case Failure => Failure case Success(p, r) => Success(p, (r, r))
+}
+function B2<L>(left: P<L>): P<L> {
+  (pos: nat) requires left.requires(pos) => if left(pos).IsFailure() then left(pos).PropagateFailure() else var p := left(pos).Extract(); Success(p.0, p.1)
+}
+function B3<L>(left: P<L>): P<L> {
+  (pos: nat) requires left.requires(pos) => if left(pos).IsFailure() then left(pos).PropagateFailure<L>() else var (p, q) := left(pos).Extract(); Success(p, q)
+}
+",
+    );
+    assert_eq!(exit, ExitValue::Success, "{out}");
+}
+
 #[test]
 fn bug_a_007_result_of_a_generic_call_has_the_target_type() {
     assert_error_lines(

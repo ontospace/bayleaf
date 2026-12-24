@@ -220,6 +220,19 @@ fn has_checked_type(e: &TypedExpr) -> bool {
         | TypedExprKind::FunctionCall { .. }
         | TypedExprKind::DatatypeCtor { .. } => true,
         TypedExprKind::Apply { callee, .. } => has_checked_type(callee),
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => [then_branch, else_branch]
+            .into_iter()
+            .all(|b| b.ty == e.ty && has_checked_type(b)),
+        TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
+            body.ty == e.ty && has_checked_type(body)
+        }
+        TypedExprKind::Match { cases, .. } => cases
+            .iter()
+            .all(|c| c.body.ty == e.ty && has_checked_type(&c.body)),
         TypedExprKind::TupleIndex { receiver, .. }
         | TypedExprKind::DatatypeUpdate { receiver, .. }
         | TypedExprKind::DatatypeDestructor { receiver, .. }
@@ -1318,6 +1331,25 @@ impl<'a> LowerCtx<'a> {
             return None;
         }
         self.type_constraint(expr, dst_ty)
+    }
+
+    /// The obligation that `value`, the lowered form of `e`, has type `dst_ty`. As in Dafny, a
+    /// partial function that already has this type has no obligation: nothing says that its
+    /// `requires` implies the precondition in its definition, so the proof is not possible.
+    pub(super) fn value_constraint(
+        &self,
+        value: &BoogieExpr,
+        e: &TypedExpr,
+        dst_ty: &Ty,
+    ) -> Option<BoogieExpr> {
+        let is_partial = matches!(
+            dst_ty,
+            Ty::Arrow { kind, .. } if *kind != bayleaf_syntax::ArrowKind::Pure
+        );
+        if is_partial && same_value_type(&e.ty, dst_ty) && has_checked_type(e) {
+            return None;
+        }
+        self.assert_type_constraint(value, &e.ty, dst_ty)
     }
 
     /// The type of a parameter for one call, and the obligation that `arg` has this type. `value`

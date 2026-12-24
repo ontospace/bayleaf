@@ -1570,9 +1570,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             }
         }
 
-        if let Some(tc) =
-            ctx.assert_type_constraint(&BoogieExpr::var(&ret_var), &fbody.ty, &f.return_ty)
-        {
+        if let Some(tc) = ctx.value_constraint(&BoogieExpr::var(&ret_var), fbody, &f.return_ty) {
             let meta = ctx.alloc_assert(
                 fbody.span,
                 None,
@@ -4816,7 +4814,7 @@ fn eval_parallel_rhs(
             emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, &target_ty, e.span, rel_span, out);
         }
         if !matches!(prepared[idx], PreparedLhs::Other)
-            && let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, &target_ty)
+            && let Some(tc) = pb.ctx.value_constraint(&coerced, e, &target_ty)
         {
             let meta = pb.ctx.alloc_assert(
                 e.span,
@@ -5027,7 +5025,7 @@ fn lower_var_decl_assign_init(
                         Some(*vsp),
                         out,
                     );
-                    if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, vty) {
+                    if let Some(tc) = pb.ctx.value_constraint(&coerced, e, vty) {
                         let meta = pb.ctx.alloc_assert(
                             e.span,
                             Some(*vsp),
@@ -5686,7 +5684,7 @@ fn lower_assign_local_item(
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
         emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, lty, e.span, lsp, out);
-        if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, lty) {
+        if let Some(tc) = pb.ctx.value_constraint(&coerced, e, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
                 lsp,

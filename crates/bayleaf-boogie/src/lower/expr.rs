@@ -7437,7 +7437,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
         if let Some(r) = rhs.get(idx) {
             let lr = lower_expr(ctx, r, env, None);
             let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &v.ty);
-            if let Some(tc) = ctx.assert_type_constraint(&coerced, &r.ty, &v.ty) {
+            if let Some(tc) = ctx.value_constraint(&coerced, r, &v.ty) {
                 out.push(WfItem::Assert(
                     r.span,
                     format!("value might not satisfy type '{}'", v.ty),
