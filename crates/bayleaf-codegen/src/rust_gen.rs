@@ -28,7 +28,8 @@ use crate::dast::{
     tail_fn_assign_call, unwrap_single_assign,
 };
 use crate::target_limits::{
-    MAX_RUST_BV_WIDTH, unsupported_feature, unsupported_operation, wide_bit_vector,
+    MAX_RUST_BV_WIDTH, object_without_constructor, unsupported_feature, unsupported_operation,
+    wide_bit_vector,
 };
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
@@ -5012,6 +5013,9 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             let Some(cid) = class_id else {
                 return Ok("DafnyObject::plain()".to_owned());
             };
+            if ctor_id.is_none() {
+                return Err(object_without_constructor(g.ctx.cp, expr.span, &expr.ty));
+            }
             let cname = g.ctx.ty_name(*cid);
             let cls_hir = g.ctx.cp.classes.get(cid).copied();
             let cls_tps = cls_hir.map_or(0, |c| c.type_params.len());

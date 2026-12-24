@@ -65,6 +65,21 @@ pub fn unsupported_feature(cp: &CompiledProgram<'_>, at: Span, name: &str) -> St
     error_at(cp, at, &feature(name))
 }
 
+/// The error of Dafny's Rust backend for `new C` of a class without a constructor.
+pub fn object_without_constructor(
+    cp: &CompiledProgram<'_>,
+    at: Span,
+    ty: &bayleaf_resolve::types::Ty,
+) -> String {
+    error_at(
+        cp,
+        at,
+        &format!(
+            "Unsupported Invalid Operation: Creation of object of type {ty} requires a constructor"
+        ),
+    )
+}
+
 fn unsupported(operation: &str) -> String {
     format!("Unsupported Invalid Operation: <i>{operation}</i>")
 }

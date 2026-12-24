@@ -138,13 +138,17 @@ method Main() {
   expect 1 + 1 == 3, "math broke";
 }
 "#;
-    for target in ["rs", "js"] {
+    for (target, shown) in [("rs", "\nLeft:\n2\nRight:\n3"), ("js", "math broke")] {
         let (exit, out_s) = run(
             &["run", "--no-verify", "--target", target, "--stdin"],
             Some(expect_src),
         );
-        assert_eq!(exit, ExitValue::DafnyError, "target={target}, out={out_s}");
-        assert!(out_s.contains("math broke"), "target={target}, out={out_s}");
+        assert_eq!(
+            exit,
+            ExitValue::CompileError,
+            "target={target}, out={out_s}"
+        );
+        assert!(out_s.contains(shown), "target={target}, out={out_s}");
     }
 
     let bad_verify_src = r#"
@@ -208,7 +212,10 @@ method {:test} FailingTest() {
   expect 2 + 2 == 5, "bad sum";
 }
 "#;
-    for target in ["rs", "js"] {
+    for (target, shown) in [
+        ("rs", "FailingTest: \nLeft:\n4\nRight:\n5"),
+        ("js", "FailingTest: FAILED\n\t"),
+    ] {
         let (exit, ps) = run(
             &[
                 "test",
@@ -222,16 +229,20 @@ method {:test} FailingTest() {
             Some(test_src),
         );
         assert_eq!(exit, ExitValue::Success, "target={target}, out={ps}");
-        assert!(ps.contains("PASS PassingTest"), "out={ps}");
-        assert!(ps.contains("1 passed, 0 failed"), "out={ps}");
+        assert!(ps.contains("PassingTest: PASSED\n"), "out={ps}");
+        assert!(!ps.contains("FailingTest"), "out={ps}");
 
         let (exit, fs_out) = run(
             &["test", "--no-verify", "-t", target, "--stdin"],
             Some(test_src),
         );
-        assert_eq!(exit, ExitValue::DafnyError, "target={target}, out={fs_out}");
-        assert!(fs_out.contains("FAIL FailingTest"), "out={fs_out}");
-        assert!(fs_out.contains("1 passed, 1 failed"), "out={fs_out}");
+        assert_eq!(
+            exit,
+            ExitValue::CompileError,
+            "target={target}, out={fs_out}"
+        );
+        assert!(fs_out.contains("PassingTest: PASSED\n"), "out={fs_out}");
+        assert!(fs_out.contains(shown), "out={fs_out}");
     }
 }
 

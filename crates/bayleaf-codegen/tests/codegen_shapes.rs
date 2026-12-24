@@ -64,8 +64,8 @@ fn all_targets() -> [Target; 6] {
 fn euclidean_div_mod_helpers_handle_negative_divisors() {
     let src = "method Main() { print -7 / -3, -7 % -3, 7 / -3, 7 % -3; }";
     let rs = compile_src(src, Target::Rs).expect("rs");
-    assert!(rs.contains("a.div_euclid(b)"), "{rs}");
-    assert!(rs.contains("a.rem_euclid(b)"), "{rs}");
+    assert!(rs.contains("a.checked_div_euclid(*b)"), "{rs}");
+    assert!(rs.contains("a.checked_rem_euclid(*b)"), "{rs}");
 
     let js = compile_src(src, Target::Js).expect("js");
     assert!(
@@ -184,9 +184,12 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
             .clone();
         match target {
             Target::Rs => {
-                assert!(code.contains("(i128,)"), "missing 1-tuple ty in:\n{code}");
                 assert!(
-                    code.contains("(42_i128,)"),
+                    code.contains("(DafnyInt,)"),
+                    "missing 1-tuple ty in:\n{code}"
+                );
+                assert!(
+                    code.contains("(DafnyInt::S(42),)"),
                     "missing 1-tuple expr in:\n{code}"
                 );
                 assert!(
@@ -653,12 +656,12 @@ method Main() {
         "Rust This in class:\n{rs}"
     );
     assert!(
-        rs.contains("BTreeSet::<i128>::new()"),
+        rs.contains("BTreeSet::<DafnyInt>::new()"),
         "Rust empty SetDisplay turbofish:\n{rs}"
     );
     assert!(rs.contains("is_disjoint"), "Rust multiset disjoint:\n{rs}");
     assert!(rs.contains("is_submultiset"), "Rust multiset <=:\n{rs}");
-    assert!(rs.contains("fn norm(self)"), "Rust DafnyReal norm:\n{rs}");
+    assert!(rs.contains("num.gcd(&den)"), "Rust DafnyReal norm:\n{rs}");
 
     // JS / Python: array ref eq vs seq value eq, seq prefix, empty-block pass, JS multiset/map ops
     let js_py_src = r"
