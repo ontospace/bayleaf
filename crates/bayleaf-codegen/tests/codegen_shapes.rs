@@ -36,6 +36,7 @@ fn options(target: Target, stem: &str) -> CodegenOptions {
         test_filters: Vec::new(),
         optimize_erasable_datatype_wrappers: true,
         unicode_char: true,
+        enforce_determinism: true,
     }
 }
 

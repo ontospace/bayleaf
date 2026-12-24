@@ -99,7 +99,7 @@ To override the bundled solver with a custom Z3 executable, pass `--solver-path 
 bayleaf --version
 bayleaf resolve path/to/file.dfy
 bayleaf verify path/to/file.dfy
-bayleaf run -t rs path/to/file.dfy
+bayleaf run -t rs --enforce-determinism path/to/file.dfy
 ```
 
 To use `bayleaf` as a transparent drop-in `dafny` replacement, symlink `dafny -> bayleaf` on your `PATH`.

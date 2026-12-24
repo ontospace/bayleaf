@@ -75,6 +75,8 @@ pub struct CodegenOptions {
     pub test_filters: Vec<String>,
     pub optimize_erasable_datatype_wrappers: bool,
     pub unicode_char: bool,
+    /// Dafny's Rust backend rejects each program without this option.
+    pub enforce_determinism: bool,
 }
 
 /// Generated source artifact(s) ready to write to disk.
@@ -137,6 +139,10 @@ pub fn compile_with_sources(
                     .err()
                     .filter(|first| first.contains("): Error: "))
                     .unwrap_or(error)
+            })
+            .and_then(|source| {
+                target_limits::check_rust_determinism(opts.enforce_determinism)?;
+                Ok(source)
             })?,
         Target::Js => js_gen::emit_js(&compiled, opts)?,
         Target::Py => py_gen::emit_python(&compiled, opts)?,

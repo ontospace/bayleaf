@@ -17,8 +17,18 @@ pub fn cli(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
     (exit, String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Dafny's Rust backend rejects each program without `--enforce-determinism`.
+pub fn required_flags(target: &str) -> &'static [&'static str] {
+    if target == "rs" {
+        &["--enforce-determinism"]
+    } else {
+        &[]
+    }
+}
+
 pub fn run_target(target: &str, flags: &[&str], src: &str) -> (ExitValue, String) {
     let mut args = vec!["run", "--no-verify", "--allow-warnings", "--target", target];
+    args.extend(required_flags(target));
     args.extend(flags);
     args.push("--stdin");
     cli(&args, Some(src))
@@ -57,6 +67,7 @@ pub fn check_files(
     let main = dir.join(files[0].0).to_string_lossy().into_owned();
     for target in targets {
         let mut args = vec![cmd, "--no-verify", "--allow-warnings", "--target", target];
+        args.extend(required_flags(target));
         args.extend(flags);
         args.push("--use-basename-for-filename");
         args.push(&main);

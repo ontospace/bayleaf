@@ -4,7 +4,12 @@ use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
 fn run(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
-    let opts = parse_cli_args(args).expect("parse args");
+    let mut args = args.to_vec();
+    if args.contains(&"rs") {
+        // Dafny's Rust backend rejects each program without this option.
+        args.push("--enforce-determinism");
+    }
+    let opts = parse_cli_args(&args).expect("parse args");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, stdin.map(str::to_owned), &mut out);
     (exit, String::from_utf8_lossy(&out).into_owned())

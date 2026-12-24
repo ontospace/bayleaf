@@ -103,6 +103,8 @@ fn parse_codegen_opts(opts_json: &str, target_raw: &str) -> (DafnyOptions, bool,
     let mut opts = DafnyOptions {
         no_cache: true,
         translate_target: Some(target_raw.to_owned()),
+        // Dafny translates to Rust only with this option, and the playground has no other command.
+        enforce_determinism: target_raw == "rs",
         ..DafnyOptions::default()
     };
     let mut test_mode = false;
@@ -120,6 +122,9 @@ fn parse_codegen_opts(opts_json: &str, target_raw: &str) -> (DafnyOptions, bool,
     if let Some(b) = val.get("unicode_char").and_then(JsonVal::as_bool) {
         opts.unicode_char = b;
         opts.unicode_char_explicit_false = !b;
+    }
+    if let Some(b) = val.get("enforce_determinism").and_then(JsonVal::as_bool) {
+        opts.enforce_determinism = b;
     }
     if let Some(b) = val.get("standard_libraries").and_then(JsonVal::as_bool) {
         opts.standard_libraries = b;
@@ -190,6 +195,7 @@ pub fn translate_project(
         test_filters: Vec::new(),
         optimize_erasable_datatype_wrappers: optimize_wrappers,
         unicode_char: opts.unicode_char,
+        enforce_determinism: opts.enforce_determinism,
     };
     match compile_program(&resolved, &cg_opts) {
         Ok(generated) => {

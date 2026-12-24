@@ -504,6 +504,9 @@ fn comp_case_matches(
         "--target".to_owned(),
         target.to_owned(),
     ];
+    if target == "rs" {
+        full_flags.push("--enforce-determinism".to_owned());
+    }
     full_flags.extend_from_slice(flags);
     let Ok(out) =
         run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(60))

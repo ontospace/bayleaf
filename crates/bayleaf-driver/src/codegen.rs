@@ -8,6 +8,7 @@ use bayleaf_codegen::dast::SourceNames;
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
 use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
+use bayleaf_syntax::load_project_config;
 
 use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
 use crate::verify_rewritten_program;
@@ -26,11 +27,12 @@ pub fn run_codegen(
     for note in &opts.cli_notes {
         let _ = writeln!(stdout, "{note}");
     }
+    let opts = &with_project_options(opts);
     let target = match resolve_target(opts) {
         Ok(t) => t,
-        Err(msg) => {
+        Err((msg, exit)) => {
             let _ = stdout.write_all(msg.as_bytes());
-            return ExitValue::DafnyError;
+            return exit;
         }
     };
 
@@ -70,6 +72,7 @@ pub fn run_codegen(
         test_filters: opts.filter_symbol.clone(),
         optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
         unicode_char: opts.unicode_char,
+        enforce_determinism: opts.enforce_determinism,
     };
     let sources = SourceNames {
         map: &program.sources,
@@ -99,15 +102,44 @@ pub fn run_codegen(
     }
 }
 
-fn resolve_target(opts: &DafnyOptions) -> Result<Target, String> {
-    match (&opts.command, &opts.translate_target) {
-        (Command::Translate, None) => Err(
+/// Adds the options of a project file that decide how to generate code.
+fn with_project_options(opts: &DafnyOptions) -> DafnyOptions {
+    let mut opts = opts.clone();
+    let project = (opts.inputs.iter())
+        .find(|p| p.extension().is_some_and(|e| e == "toml"))
+        .and_then(|p| load_project_config(p).ok());
+    if let Some(project) = project {
+        if opts.translate_target.is_none() {
+            opts.translate_target = project.options.get("target").cloned();
+        }
+        let enforce = project.options.get("enforce-determinism");
+        opts.enforce_determinism |= enforce.is_some_and(|v| v == "true");
+    }
+    opts
+}
+
+fn resolve_target(opts: &DafnyOptions) -> Result<Target, (String, ExitValue)> {
+    let unsupported = |raw: &str| {
+        let msg = format!("Error: Unsupported compilation target '{raw}'.\n");
+        (msg, ExitValue::DafnyError)
+    };
+    match (&opts.command, opts.translate_target.as_deref()) {
+        (Command::Translate, None) => Err((
             "Error: `translate` requires a target (e.g. `translate rs` or `--target:js`).\n"
                 .to_owned(),
-        ),
-        (_, None) => Ok(Target::Rs),
+            ExitValue::DafnyError,
+        )),
+        (Command::Translate, Some(raw)) => Target::parse(raw).ok_or_else(|| unsupported(raw)),
+        (_, None) => Ok(Target::Cs),
+        (_, Some(raw @ ("cpp" | "lib" | "dfy"))) => Err(unsupported(raw)),
         (_, Some(raw)) => Target::parse(raw)
-            .ok_or_else(|| format!("Error: Unsupported compilation target '{raw}'.\n")),
+            .filter(|t| t.extension() == raw)
+            .ok_or_else(|| {
+                let msg = format!(
+                    "*** Error: No compiler found for target \"{raw}\"; expecting one of 'cs' (C#), 'js' (JavaScript), 'go' (Go), 'java' (Java), 'py' (Python), 'cpp' (C++), 'lib' (Dafny Library (.doo)), 'rs' (Rust), 'dfy' (ResolvedDesugaredExecutableDafny)\n"
+                );
+                (msg, ExitValue::PreprocessingError)
+            }),
     }
 }
 

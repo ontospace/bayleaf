@@ -33,6 +33,14 @@ pub fn check_rust(cp: &CompiledProgram<'_>) -> Result<(), String> {
     }
 }
 
+/// Dafny reports this only if its Rust backend has no other error for the program.
+pub fn check_rust_determinism(enforce_determinism: bool) -> Result<(), String> {
+    if enforce_determinism {
+        return Ok(());
+    }
+    Err("(0,-1): Error: Unsupported Invalid Operation: The Rust compiler requires `--enforce-determinism`".to_owned())
+}
+
 /// The error for a program that uses the type `bv{width}` in compiled code.
 pub fn wide_bit_vector(cp: &CompiledProgram<'_>, width: u32) -> String {
     let message = unsupported(&format!(
