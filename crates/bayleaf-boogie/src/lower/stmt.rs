@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 
 use bayleaf_core::Span;
@@ -6031,22 +6031,26 @@ fn emit_auto_reveal_assumptions(
     if depth_limit == 0 && self_fn.is_none() {
         return;
     }
-    let mut revealed: HashSet<DefId> = HashSet::new();
-    let mut frontier: Vec<(DefId, usize)> = Vec::new();
+    // Breadth-first over sorted ids: the depth of each function, and so the emitted
+    // assumptions and their order, must not depend on hash order.
+    let mut revealed: BTreeSet<DefId> = BTreeSet::new();
+    let mut frontier: VecDeque<(DefId, usize)> = VecDeque::new();
     if let Some(sid) = self_fn {
         revealed.insert(sid);
     }
     if depth_limit > 0 {
-        for &id in seeds {
+        let mut sorted_seeds: Vec<DefId> = seeds.iter().copied().collect();
+        sorted_seeds.sort_unstable();
+        for id in sorted_seeds {
             if let Some(f) = ctx.functions_by_id.get(&id).copied()
                 && !f.is_opaque
                 && revealed.insert(id)
             {
-                frontier.push((id, 1));
+                frontier.push_back((id, 1));
             }
         }
     }
-    while let Some((fid, d)) = frontier.pop() {
+    while let Some((fid, d)) = frontier.pop_front() {
         if d >= depth_limit {
             continue;
         }
@@ -6063,12 +6067,14 @@ fn emit_auto_reveal_assumptions(
         for e in &f.ensures {
             collect_direct_fn_callees_expr(&e.expr, &mut next);
         }
-        for nid in next {
+        let mut callees: Vec<DefId> = next.into_iter().collect();
+        callees.sort_unstable();
+        for nid in callees {
             if let Some(nf) = ctx.functions_by_id.get(&nid).copied()
                 && !nf.is_opaque
                 && revealed.insert(nid)
             {
-                frontier.push((nid, d + 1));
+                frontier.push_back((nid, d + 1));
             }
         }
     }

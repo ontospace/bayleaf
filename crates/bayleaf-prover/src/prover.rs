@@ -1499,7 +1499,9 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
     }
 
     // Small single-pass congruence closure adding derived equalities directly into facts/steps.
-    let mut by_fn: HashMap<String, Vec<Vec<BoogieExpr>>> = HashMap::new();
+    // Functions stay in first-seen order, so the proof search does not depend on hash order.
+    let mut by_fn: Vec<(String, Vec<Vec<BoogieExpr>>)> = Vec::new();
+    let mut fn_slots: HashMap<String, usize> = HashMap::new();
     let mut seen_app_keys: HashSet<u64> = HashSet::new();
     for (name, args) in apps {
         if args.is_empty() {
@@ -1516,13 +1518,19 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
             h.0
         };
         if seen_app_keys.insert(app_key) {
-            let list = by_fn.entry(name).or_default();
+            let slot = *fn_slots.entry(name).or_insert_with_key(|name| {
+                by_fn.push((name.clone(), Vec::new()));
+                by_fn.len() - 1
+            });
+            let list = &mut by_fn[slot].1;
             if list.len() < MAX_APPS_PER_FN {
                 list.push(args);
             }
         }
     }
-    for (func, arg_lists) in &by_fn {
+    // `collect_apps` lists an application before its arguments. Go backwards, so that the
+    // equality of two arguments is known when the applications that contain them are compared.
+    for (func, arg_lists) in by_fn.iter().rev() {
         for i in 0..arg_lists.len() {
             for j in (i + 1)..arg_lists.len() {
                 let a = &arg_lists[i];

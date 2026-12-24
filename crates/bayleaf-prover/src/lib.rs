@@ -23,6 +23,10 @@ pub fn try_prove_unsat(
     plan: &VcPlan,
     pruned: &PrunedDecls<'_>,
 ) -> Option<ProofCert> {
+    // A resource limit is defined by what Z3 uses, so only Z3 can answer such a VC.
+    if plan.resource_limit.is_some() {
+        return None;
+    }
     let cert = prover::prove_plan(all_decls, plan, pruned)?;
     verify_proof(all_decls, plan, pruned, &cert).ok()?;
     Some(cert)
