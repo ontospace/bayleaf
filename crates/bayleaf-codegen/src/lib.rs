@@ -15,6 +15,7 @@ pub mod py_gen;
 mod py_runtime;
 pub mod rust_gen;
 mod rust_poly;
+mod target_limits;
 mod test_main;
 mod visit;
 
@@ -93,11 +94,6 @@ pub fn compile_program(
     compile_with_sources(program, opts, None)
 }
 
-/// The error of Dafny's Rust backend for an operation that it does not support.
-pub(crate) fn unsupported_in_rust(operation: &str) -> String {
-    format!("(0,-1): Error: Unsupported Invalid Operation: <i>{operation}</i>")
-}
-
 /// Like [`compile_program`], with the source files that give the location of a failed `expect`.
 ///
 /// # Errors
@@ -127,6 +123,11 @@ pub fn compile_with_sources(
         opts.stem.clone()
     };
 
+    match opts.target {
+        Target::Rs => target_limits::check_rust(&compiled)?,
+        Target::Java => target_limits::check_java(&compiled)?,
+        Target::Js | Target::Py | Target::Go | Target::Cs => {}
+    }
     let source = match opts.target {
         Target::Rs => rust_gen::emit_rust(&compiled, opts)?,
         Target::Js => js_gen::emit_js(&compiled, opts)?,

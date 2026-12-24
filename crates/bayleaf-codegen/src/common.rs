@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use bayleaf_resolve::hir::{
@@ -675,6 +676,8 @@ pub struct CodegenCtx<'a> {
     pub tp_subst: HashMap<u32, Ty>,
     pub tmp_counter: usize,
     pub writer: CodeWriter,
+    /// The width of a bit-vector type that Rust does not support, if the program uses one.
+    pub wide_bv: Cell<Option<u32>>,
     fn_prefix: &'static str,
     method_prefix: &'static str,
     const_prefix: &'static str,
@@ -707,6 +710,7 @@ impl<'a> CodegenCtx<'a> {
             proxy_type_params: HashMap::new(),
             tp_subst: HashMap::new(),
             tmp_counter: 0,
+            wide_bv: Cell::new(None),
             writer: CodeWriter::new(cfg.indent_unit, 8192),
             fn_prefix: cfg.fn_prefix,
             method_prefix: cfg.method_prefix,

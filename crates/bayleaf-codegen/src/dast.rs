@@ -19,6 +19,7 @@ use crate::visit::for_each_child;
 pub struct SourceNames<'a> {
     pub map: &'a SourceMap,
     pub use_basename: bool,
+    pub show_snippets: bool,
 }
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
@@ -153,7 +154,7 @@ impl<'a> CompiledProgram<'a> {
     pub fn first_token_prefix(&self) -> String {
         let file = FileId(0);
         let start = (self.sources.and_then(|s| s.map.get(file)))
-            .map_or(0, |f| crate::test_main::first_token_offset(&f.text));
+            .map_or(0, |f| crate::target_limits::first_token_offset(&f.text));
         self.halt_prefix(Span {
             file,
             start,

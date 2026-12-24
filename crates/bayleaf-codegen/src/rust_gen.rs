@@ -27,6 +27,9 @@ use crate::dast::{
     sanitize_ident, split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args,
     tail_fn_assign_call, unwrap_single_assign,
 };
+use crate::target_limits::{
+    MAX_RUST_BV_WIDTH, unsupported_feature, unsupported_operation, wide_bit_vector,
+};
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const RUST_CFG: NamingConfig = NamingConfig {
@@ -67,6 +70,7 @@ pub(crate) struct RustGen<'a> {
     pub(crate) abstract_dead: HashSet<DefId>,
     pub(crate) type_param_defaults: HashMap<u32, String>,
     pub(crate) in_scope_type_params: HashSet<String>,
+    /// The expression for `this`.
     pub(crate) this_override: Option<String>,
     tail_target: Option<RustTailTarget>,
 }
@@ -615,16 +619,6 @@ impl DafnyInt {
             Self::B(b) => Self::from_big(b.shr(n)),
         }
     }
-    fn bv_rotl(self, n: Self, w: usize) -> Self {
-        if w == 0 { return Self::S(0); }
-        let n = usize::try_from(n.rem_euclid(Self::len_of(w))).unwrap_or(0);
-        self.clone().bv_shl(Self::len_of(n), w) | self.bv_shr(Self::len_of(w - n))
-    }
-    fn bv_rotr(self, n: Self, w: usize) -> Self {
-        if w == 0 { return Self::S(0); }
-        let n = usize::try_from(n.rem_euclid(Self::len_of(w))).unwrap_or(0);
-        self.bv_rotl(Self::len_of(w - n), w)
-    }
 }
 impl Default for DafnyInt {
     fn default() -> Self { Self::S(0) }
@@ -907,10 +901,6 @@ impl<T: Ord + Clone> DafnyMultiSet<T> {
     fn len(&self) -> DafnyInt { self.0.values().cloned().fold(DafnyInt::S(0), |a, b| a + b) }
     fn contains(&self, k: &T) -> bool { self.0.contains_key(k) }
     fn count(&self, k: &T) -> DafnyInt { self.0.get(k).cloned().unwrap_or_default() }
-    fn update(mut self, k: T, cnt: DafnyInt) -> Self {
-        if cnt <= DafnyInt::S(0) { self.0.remove(&k); } else { self.0.insert(k, cnt); }
-        self
-    }
     fn union(&self, other: &Self) -> Self {
         let mut m = self.0.clone();
         for (k, v) in &other.0 { *m.entry(k.clone()).or_default() += v.clone(); }
@@ -1056,6 +1046,9 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
     }
 
     emit_rust_entry(&mut g, opts)?;
+    if let Some(width) = g.ctx.wide_bv.get() {
+        return Err(wide_bit_vector(cp, width));
+    }
     Ok(g.ctx.writer.finish())
 }
 
@@ -1688,9 +1681,6 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     let name = g.ctx.ty_name(cls.id);
     let tp_unbounded = fmt_type_params_decl(&cls.type_params, ": Clone + 'static");
     let tp_use = fmt_type_params_use(&cls.type_params);
-    if cls.is_iterator {
-        return crate::rust_poly::emit_rust_iterator_class(g, cls, &name, &tp_unbounded, &tp_use);
-    }
     let traits = collect_transitive_traits(g.ctx.cp, cls.id, &[]);
     let mut seen_fields = HashSet::new();
     let mut fields: Vec<(String, Ty)> = Vec::new();
@@ -3268,10 +3258,6 @@ enum PreparedRustLhs {
         recv: String,
         field: String,
     },
-    TraitField {
-        recv: String,
-        field: String,
-    },
     Index {
         arr: String,
         idx: String,
@@ -3298,23 +3284,16 @@ fn prepare_rust_lhs_target(
             receiver, field, ..
         } => {
             let fname = sanitize_ident(field, RUST_RESERVED);
-            let is_trait_recv = matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Trait { .. });
-            let recv = if !is_trait_recv
-                && matches!(receiver.kind, TypedExprKind::This)
-                && g.impl_kind == ImplKind::Class
-            {
-                "_dafny_this".to_owned()
-            } else {
-                let rs = rust_expr(g, receiver)?;
-                let r_tmp = g.ctx.fresh_tmp("_lhs_r");
-                g.ctx.line(&format!("let {r_tmp} = {rs};"));
-                r_tmp
-            };
-            if is_trait_recv {
-                Ok(PreparedRustLhs::TraitField { recv, field: fname })
-            } else {
-                Ok(PreparedRustLhs::Field { recv, field: fname })
-            }
+            let recv =
+                if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
+                    "_dafny_this".to_owned()
+                } else {
+                    let rs = rust_expr(g, receiver)?;
+                    let r_tmp = g.ctx.fresh_tmp("_lhs_r");
+                    g.ctx.line(&format!("let {r_tmp} = {rs};"));
+                    r_tmp
+                };
+            Ok(PreparedRustLhs::Field { recv, field: fname })
         }
         TypedAssignLhs::Index {
             receiver, indices, ..
@@ -3365,9 +3344,6 @@ fn write_rust_lhs_target(g: &mut RustGen<'_>, target: PreparedRustLhs, val: &str
             let tmp = g.ctx.fresh_tmp("_lhs_v");
             g.ctx.line(&format!("let {tmp} = {val};"));
             g.ctx.line(&format!("{recv}.borrow_mut().{field} = {tmp};"));
-        }
-        PreparedRustLhs::TraitField { recv, field } => {
-            g.ctx.line(&format!("{recv}._set_{field}({val});"));
         }
         PreparedRustLhs::Index { arr, idx, is_md } => {
             let tmp = g.ctx.fresh_tmp("_lhs_v");
@@ -3512,6 +3488,10 @@ fn emit_method_call(
 
 pub(crate) fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
     match cp.unwrap_ty(ty) {
+        Ty::BitVec(w) if *w > MAX_RUST_BV_WIDTH && ctx.wide_bv.get().is_none() => {
+            ctx.wide_bv.set(Some(*w));
+            "DafnyInt".to_owned()
+        }
         Ty::Bool => "bool".to_owned(),
         Ty::Real => "DafnyReal".to_owned(),
         Ty::Char => "char".to_owned(),
@@ -3890,6 +3870,15 @@ pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             }
         }
         TypedExprKind::Unary { op, expr: inner } => rust_unary_expr(g, *op, inner, &expr.ty),
+        TypedExprKind::Binary {
+            op: BinOp::BvRotateLeft | BinOp::BvRotateRight,
+            left,
+            ..
+        } => Err(unsupported_feature(
+            g.ctx.cp,
+            left.span,
+            "Bitvector RotateLeft/RotateRight functions",
+        )),
         TypedExprKind::Binary { op, left, right } => {
             rust_binary_expr(g, *op, left, right, &expr.ty)
         }
@@ -3934,7 +3923,7 @@ fn rust_const_ref_expr(
             .is_some_and(|eid| g.ctx.cp.datatypes.contains_key(&eid));
         if is_dt {
             match receiver {
-                None => Ok(format!("self.{fname}()")),
+                None => Ok(format!("{}.{fname}()", g.self_name())),
                 Some(rec) => Ok(format!("({}).{fname}()", rust_expr(g, rec)?)),
             }
         } else if let Some(rec) = receiver {
@@ -3987,7 +3976,7 @@ fn rust_const_ref_expr(
             && c.enclosing_type
                 .is_some_and(|eid| g.ctx.cp.traits.contains_key(&eid))
         {
-            Ok(format!("self._get_{fname}()"))
+            Ok(format!("{}._get_{fname}()", g.self_name()))
         } else {
             Err("instance constant reference outside class".to_owned())
         }
@@ -4112,14 +4101,21 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             let mut bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
             bound_ids.extend(g.ghost_locals.iter().copied());
             let mut clones = Vec::new();
-            if g.impl_kind == ImplKind::Class {
-                clones.push("let _dafny_this = _dafny_this.clone();".to_owned());
-            }
+            let captured = if expr_uses_this(body) {
+                g.capture_this()
+            } else {
+                None
+            };
+            clones.extend(captured.iter().map(|(stmt, _)| stmt.clone()));
             for (fid, fname) in collect_free_locals(body, &bound_ids) {
                 let lname = g.ctx.lookup_local(fid, &fname);
                 clones.push(format!("let {lname} = {lname}.clone();"));
             }
-            let b = rust_expr(g, body)?;
+            let b = rust_expr(g, body);
+            if let Some((_, prev)) = captured {
+                g.this_override = prev;
+            }
+            let b = b?;
             let fn_expr = format!(
                 "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {b}))",
                 ptys.join(", "),
@@ -4469,16 +4465,12 @@ fn rust_datatype_ctor(
     }
     let mut clones = Vec::new();
     let mut seen_locals = HashSet::new();
-    let uses_this = zipped.iter().any(|(_, a)| expr_uses_this(a));
-    let mut saved_this = None;
-    if uses_this {
-        if g.impl_kind == ImplKind::Class {
-            clones.push("let _dafny_this = _dafny_this.clone();".to_owned());
-        } else if g.this_override.as_deref() == Some("self") {
-            clones.push("let _dafny_co_self = self.clone();".to_owned());
-            saved_this = g.this_override.replace("_dafny_co_self".to_owned());
-        }
-    }
+    let captured = if zipped.iter().any(|(_, a)| expr_uses_this(a)) {
+        g.capture_this()
+    } else {
+        None
+    };
+    clones.extend(captured.iter().map(|(stmt, _)| stmt.clone()));
     for (_, a) in &zipped {
         for (fid, fname) in collect_free_locals(a, &g.ghost_locals) {
             if seen_locals.insert(fid) {
@@ -4491,8 +4483,8 @@ fn rust_datatype_ctor(
         .into_iter()
         .map(|(p, a)| rust_ctor_field_bind(g, datatype, p, a, &tp_map))
         .collect();
-    if let Some(prev) = saved_this {
-        g.this_override = Some(prev);
+    if let Some((_, prev)) = captured {
+        g.this_override = prev;
     }
     let binds = binds_res?;
     Ok(format!(
@@ -4734,7 +4726,7 @@ fn rust_field_read_expr(
     } else {
         let fname = sanitize_ident(field, RUST_RESERVED);
         if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
-            Ok(format!("self._get_{fname}()"))
+            Ok(format!("{}._get_{fname}()", g.self_name()))
         } else if let Ty::Class { id: cls_id, .. } = g.ctx.cp.unwrap_ty(&receiver.ty)
             && crate::rust_poly::cls_has_computed_const(g.ctx.cp, *cls_id, field)
         {
@@ -4918,7 +4910,11 @@ fn rust_fn_call_expr(
             full_args.extend(cargs);
             Ok(format!("Self::{fname}{targs}({})", full_args.join(", ")))
         } else {
-            Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
+            Ok(format!(
+                "{}.{fname}{targs}({})",
+                g.self_name(),
+                cargs.join(", ")
+            ))
         }
     } else if let Some(oid) = owner_id {
         let enc_targs = crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, &pat_pairs);
@@ -4959,7 +4955,11 @@ fn rust_instance_fn_call(
         );
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
-            Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
+            Ok(format!(
+                "{}.{fname}{targs}({})",
+                g.self_name(),
+                cargs.join(", ")
+            ))
         } else {
             Ok(format!(
                 "({}).{fname}{targs}({})",
@@ -5279,10 +5279,11 @@ fn rust_index_update_expr(
             let vs = crate::rust_poly::rust_coerce(g, &vs, &value.ty, v)?;
             Ok(format!("dafny_map_update({rs}, {is}, {vs})"))
         }
-        Ty::MultiSet(e) => {
-            let is = crate::rust_poly::rust_coerce(g, &is, &index.ty, e)?;
-            Ok(format!("{rs}.update({is}, {vs})"))
-        }
+        Ty::MultiSet(_) => Err(unsupported_operation(
+            g.ctx.cp,
+            Some(receiver.span),
+            &format!("EmitIndexCollectionUpdate for {}", receiver.ty),
+        )),
         Ty::Seq(e) => {
             let vs = crate::rust_poly::rust_coerce(g, &vs, &value.ty, e)?;
             Ok(format!("dafny_seq_update({rs}, {is}, {vs})"))
@@ -5356,20 +5357,21 @@ fn rust_binary_parts(
             _ => Ok(format!("dafny_div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("dafny_mod({ls}, {rs})")),
-        BinOp::ShiftLeft | BinOp::ShiftRight | BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+        BinOp::ShiftLeft | BinOp::ShiftRight => {
             let Ty::BitVec(w) = lty else {
                 return Err("shift of a value that is not a bit-vector in Rust codegen".to_owned());
             };
             Ok(match op {
                 BinOp::ShiftLeft => format!("({ls}).bv_shl({rs}, {w})"),
-                BinOp::ShiftRight => format!("({ls}).bv_shr({rs})"),
-                BinOp::BvRotateLeft => format!("({ls}).bv_rotl({rs}, {w})"),
-                _ => format!("({ls}).bv_rotr({rs}, {w})"),
+                _ => format!("({ls}).bv_shr({rs})"),
             })
         }
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
+        BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            Err("internal error in rust_binary_parts".to_owned())
+        }
         BinOp::DecreasesTo | BinOp::NonincreasesTo => Err(
             "decreases relation operator is not supported in executable Rust codegen".to_owned(),
         ),
@@ -5917,22 +5919,11 @@ fn emit_rust_domain_step(
         BinderDomain::Collection(coll) => {
             emit_rust_domain_collection_step(g, coll, cand_var, bty, opens)
         }
-        BinderDomain::Subsets { superset, strict } => {
-            let ss = rust_expr(g, superset)?;
-            let sup_v = g.ctx.fresh_tmp("_sup");
-            let mask_v = g.ctx.fresh_tmp("_mask");
-            let lim_v = g.ctx.fresh_tmp("_lim");
-            opens.push(format!(
-                "let {sup_v}: Vec<_> = ({ss}).into_iter().collect(); let {lim_v}: u128 = 1_u128.checked_shl(u32::try_from({sup_v}.len()).unwrap_or(128)).unwrap_or(u128::MAX); for {mask_v} in 0_u128..{lim_v} {{"
-            ));
-            if *strict {
-                opens.push(format!("if {mask_v} + 1 == {lim_v} {{ continue; }}"));
-            }
-            opens.push(format!(
-                "let {cand_var}: BTreeSet<_> = {sup_v}.iter().enumerate().filter(|(bi, _)| (({mask_v} >> *bi) & 1) != 0).map(|(_, x)| x.clone()).collect();"
-            ));
-            Ok(Some(1))
-        }
+        BinderDomain::Subsets { superset, .. } => Err(unsupported_operation(
+            g.ctx.cp,
+            Some(superset.span),
+            "EmitSubSetBoundedPool",
+        )),
         BinderDomain::IntRange { .. }
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
@@ -5941,7 +5932,7 @@ fn emit_rust_domain_step(
             opens.push(format!("for {cand_var} in [false, true] {{"));
             Ok(Some(1))
         }
-        BinderDomain::Char => Err(crate::unsupported_in_rust("EmitCharBoundedPool")),
+        BinderDomain::Char => Err(unsupported_operation(g.ctx.cp, None, "EmitCharBoundedPool")),
         BinderDomain::BitVec(w) => {
             let lim = g.ctx.fresh_tmp("_bv_lim");
             let first_var = g.ctx.fresh_tmp("_f");
@@ -6517,7 +6508,8 @@ fn rust_fn_value(
             ))
         } else {
             Ok(format!(
-                "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
+                "{{ let _r = {}.clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| _r.{fname}{targs}({}))) }}",
+                g.self_name(),
                 cargs.join(", ")
             ))
         }
@@ -6553,6 +6545,34 @@ fn rust_fn_value(
     }
 }
 
+/// The name of the copy of `self` in a closure.
+const CLOSURE_SELF: &str = "_dafny_self";
+
+impl RustGen<'_> {
+    /// The variable that holds `this` in the methods of a datatype or a trait.
+    fn self_name(&self) -> &'static str {
+        if (self.this_override.as_deref()).is_some_and(|t| t.starts_with(CLOSURE_SELF)) {
+            CLOSURE_SELF
+        } else {
+            "self"
+        }
+    }
+
+    /// Copies `this` for a closure, which can live longer than the call that makes it. Returns the
+    /// statement that makes the copy and the value of `this_override` to restore.
+    fn capture_this(&mut self) -> Option<(String, Option<String>)> {
+        if self.impl_kind == ImplKind::Class && !self.this_is_trait() {
+            let stmt = "let _dafny_this = _dafny_this.clone();".to_owned();
+            return Some((stmt, self.this_override.clone()));
+        }
+        let this = self.this_override.clone()?;
+        let var = this.strip_suffix(".clone()")?;
+        let copy = if var == "self" { CLOSURE_SELF } else { var };
+        let prev = self.this_override.replace(format!("{copy}.clone()"));
+        Some((format!("let {copy} = {this};"), prev))
+    }
+}
+
 struct FnValueCtx<'a> {
     fname: &'a str,
     targs: &'a str,
@@ -6583,7 +6603,8 @@ fn rust_fn_value_recv(
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
             return Ok(format!(
-                "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
+                "{{ let _r = {}.clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| _r.{fname}{targs}({}))) }}",
+                g.self_name(),
                 cargs.join(", ")
             ));
         }
@@ -6659,7 +6680,11 @@ fn format_method_call_expr(
             );
         if is_dt {
             if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
-                return Ok(format!("self.{mname}{targs}({})", compiled_args.join(", ")));
+                return Ok(format!(
+                    "{}.{mname}{targs}({})",
+                    g.self_name(),
+                    compiled_args.join(", ")
+                ));
             }
             let recv_var = g.ctx.fresh_tmp("_recv");
             let r_s = rust_expr(g, recv)?;
@@ -6698,7 +6723,11 @@ fn format_method_call_expr(
             full_args.extend(compiled_args);
             Ok(format!("Self::{mname}{targs}({})", full_args.join(", ")))
         } else {
-            Ok(format!("self.{mname}{targs}({})", compiled_args.join(", ")))
+            Ok(format!(
+                "{}.{mname}{targs}({})",
+                g.self_name(),
+                compiled_args.join(", ")
+            ))
         }
     } else if let Some(oid) = owner_id {
         let oname = g.ctx.ty_name(oid);

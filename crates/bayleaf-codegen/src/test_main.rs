@@ -167,29 +167,3 @@ fn is_failure_call(cp: &CompiledProgram<'_>, result: &TypedExpr) -> Option<Typed
         span: result.span,
     })
 }
-
-/// The byte offset of the first token of a file, after white space and comments.
-pub fn first_token_offset(text: &str) -> u32 {
-    let mut chars = text.char_indices().peekable();
-    let mut depth = 0_usize;
-    let mut in_line_comment = false;
-    while let Some((at, c)) = chars.next() {
-        let next = chars.peek().map(|(_, n)| *n);
-        if in_line_comment {
-            in_line_comment = c != '\n';
-        } else if c == '/' && next == Some('*') {
-            depth += 1;
-            chars.next();
-        } else if depth > 0 {
-            if c == '*' && next == Some('/') {
-                depth -= 1;
-                chars.next();
-            }
-        } else if c == '/' && next == Some('/') {
-            in_line_comment = true;
-        } else if !c.is_whitespace() {
-            return u32::try_from(at).unwrap_or(0);
-        }
-    }
-    0
-}

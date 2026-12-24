@@ -2,19 +2,19 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_resolve::hir::{
     ClassHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, TraitHir,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedStmt, TypedStmtKind, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 
-use crate::common::{CodegenCtx, RUST_RESERVED, is_ghost_stmt_in};
+use crate::common::{CodegenCtx, RUST_RESERVED};
 use crate::dast::{
     CompiledProgram, binder_type_constraints, collect_transitive_traits, infer_enclosing_type_args,
     owner_type_params, sanitize_ident, subst_ty_params,
 };
 use crate::rust_gen::{
-    ImplKind, RustGen, emit_function_ex, emit_method_ex, emit_method_stmt, fmt_type_params_decl,
-    fmt_type_params_use, has_unused_dt_type_param, is_boxed_field, push_type_default_params,
-    rust_cast_str, rust_default, rust_expr, rust_ty, setup_proxy_type_params,
+    ImplKind, RustGen, emit_function_ex, emit_method_ex, fmt_type_params_decl, fmt_type_params_use,
+    has_unused_dt_type_param, is_boxed_field, push_type_default_params, rust_cast_str,
+    rust_default, rust_expr, rust_ty, setup_proxy_type_params,
 };
 
 pub const RUST_POLY_PRELUDE: &str = r#"
@@ -1397,11 +1397,6 @@ fn emit_trait_fields_for_owner(
     imps: &[TraitImplMatch<'_>],
     seen_fields: &mut HashSet<String>,
 ) {
-    for fld in &owner.fields {
-        if seen_fields.insert(fld.name.clone()) {
-            emit_trait_field_accessors(g, tr, &fld.name, &fld.ty, true, imps);
-        }
-    }
     for c in g
         .ctx
         .cp
@@ -1411,7 +1406,7 @@ fn emit_trait_fields_for_owner(
         .filter(|c| !c.is_ghost && !c.is_static && c.enclosing_type == Some(owner.id))
     {
         if seen_fields.insert(c.name.clone()) {
-            emit_trait_field_accessors(g, tr, &c.name, &c.ty, false, imps);
+            emit_trait_field_accessors(g, tr, &c.name, &c.ty, imps);
         }
     }
 }
@@ -1518,7 +1513,6 @@ fn emit_trait_field_accessors(
     _tr: &TraitHir,
     raw_name: &str,
     fty: &Ty,
-    is_mutable: bool,
     imps: &[TraitImplMatch<'_>],
 ) {
     let fname = sanitize_ident(raw_name, RUST_RESERVED);
@@ -1526,9 +1520,7 @@ fn emit_trait_field_accessors(
     g.ctx.line(&format!("fn _get_{fname}(&self) -> {rty} {{"));
     g.ctx.indent();
     for m in imps {
-        if let TraitImplKind::Datatype(dt) = m.kind
-            && !is_mutable
-        {
+        if let TraitImplKind::Datatype(dt) = m.kind {
             let imp_ty = format_imp_concrete_ty(g, dt.id, &m.imp_tp_args, true);
             g.ctx.line(&format!(
                 "if let std::option::Option::Some(_imp) = self.0.downcast_val_opt::<{imp_ty}>() {{ return dafny_coerce_any::<_, {rty}>(_imp._get_{fname}()); }}"
@@ -1536,7 +1528,7 @@ fn emit_trait_field_accessors(
         }
         if let TraitImplKind::Class(cls) = m.kind {
             let imp_ty = format_imp_concrete_ty(g, cls.id, &m.imp_tp_args, true);
-            let val_expr = if !is_mutable && cls_has_computed_const(g.ctx.cp, cls.id, raw_name) {
+            let val_expr = if cls_has_computed_const(g.ctx.cp, cls.id, raw_name) {
                 let cls_name = g.ctx.ty_name(cls.id);
                 format!("{cls_name}::_get_{fname}(_imp.clone())")
             } else {
@@ -1551,23 +1543,6 @@ fn emit_trait_field_accessors(
         .line("unreachable!(\"invalid trait field read target\")");
     g.ctx.dedent();
     g.ctx.line("}");
-    if is_mutable {
-        g.ctx
-            .line(&format!("fn _set_{fname}(&self, _val: {rty}) {{"));
-        g.ctx.indent();
-        for m in imps {
-            if let TraitImplKind::Class(cls) = m.kind {
-                let imp_ty = format_imp_concrete_ty(g, cls.id, &m.imp_tp_args, true);
-                g.ctx.line(&format!(
-                    "if let std::option::Option::Some(_imp) = self.0.downcast_ref_opt::<{imp_ty}>() {{ _imp.borrow_mut().{fname} = dafny_coerce_any::<{rty}, _>(_val); return; }}"
-                ));
-            }
-        }
-        g.ctx
-            .line("unreachable!(\"invalid trait field write target\")");
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
 }
 
 fn find_imp_function<'a>(
@@ -2096,575 +2071,6 @@ pub fn format_enclosing_turbofish(
     } else {
         format!("::<{}>", ps.join(", "))
     }
-}
-
-pub fn emit_rust_iterator_class(
-    g: &mut RustGen<'_>,
-    cls: &ClassHir,
-    name: &str,
-    tp_unbounded: &str,
-    tp_use: &str,
-) -> Result<(), String> {
-    let prev_tps = g.in_scope_type_params.clone();
-    for tp in &cls.type_params {
-        g.in_scope_type_params
-            .insert(sanitize_ident(&tp.name, RUST_RESERVED));
-    }
-    let mut fields: Vec<(String, Ty)> = cls
-        .fields
-        .iter()
-        .filter(|f| !f.is_ghost)
-        .map(|f| (sanitize_ident(&f.name, RUST_RESERVED), f.ty.clone()))
-        .collect();
-    let mut seen_fields: HashSet<String> = fields.iter().map(|(n, _)| n.clone()).collect();
-    let mut hoisted: Vec<(LocalId, String, Ty)> = Vec::new();
-    if let Some(body) = &cls.iterator_body {
-        collect_iter_locals(g.ctx.cp, body, &mut hoisted);
-    }
-    let mut hoist_map: HashMap<LocalId, String> = HashMap::new();
-    for (id, raw_name, ty) in &hoisted {
-        let mut fname = format!(
-            "_iter_l_{}_{}",
-            sanitize_ident(raw_name, RUST_RESERVED),
-            id.0
-        );
-        while !seen_fields.insert(fname.clone()) {
-            fname.push('_');
-        }
-        hoist_map.insert(*id, fname.clone());
-        fields.push((fname, ty.clone()));
-    }
-    g.ctx.line("#[derive(Clone, Debug)]");
-    g.ctx.line(&format!("struct {name}{tp_unbounded} {{"));
-    g.ctx.indent();
-    for (fname, fty) in &fields {
-        let rty = rust_ty(g.ctx.cp, &g.ctx, fty);
-        g.ctx.line(&format!("{fname}: {rty},"));
-    }
-    g.ctx.line("_pc: usize,");
-    if !cls.type_params.is_empty() {
-        let tup = phantom_tuple(&cls.type_params);
-        g.ctx
-            .line(&format!("_phantom: std::marker::PhantomData<{tup}>,"));
-    }
-    g.ctx.dedent();
-    g.ctx.line("}");
-
-    let def_bounds =
-        fmt_type_params_decl(&cls.type_params, ": Clone + Default + DafnyPrint + 'static");
-    g.ctx
-        .line(&format!("impl{def_bounds} Default for {name}{tp_use} {{"));
-    g.ctx.indent();
-    g.ctx.line("fn default() -> Self {");
-    g.ctx.indent();
-    g.ctx.line("Self {");
-    g.ctx.indent();
-    for (fname, fty) in &fields {
-        let fdef = rust_default(g, fty)?;
-        g.ctx.line(&format!("{fname}: {fdef},"));
-    }
-    g.ctx.line("_pc: 0,");
-    if !cls.type_params.is_empty() {
-        g.ctx.line("_phantom: std::marker::PhantomData,");
-    }
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-
-    let tags_lit = format_tags_slice_lit(&type_tags_for_def(g.ctx.cp, cls.id));
-    let display_esc = crate::dast::escape_string_lit(&cls.name, true);
-    g.ctx.line(&format!(
-        "impl{tp_unbounded} DafnyClassName for {name}{tp_use} {{ fn dafny_class_name() -> &'static str {{ \"{display_esc}\" }} fn dafny_type_tags() -> &'static [&'static str] {{ {tags_lit} }} }}"
-    ));
-
-    let impl_bounds = fmt_type_params_decl(
-        &cls.type_params,
-        ": Clone + Ord + Default + DafnyPrint + 'static",
-    );
-    g.ctx.line(&format!("impl{impl_bounds} {name}{tp_use} {{"));
-    g.ctx.indent();
-    emit_iterator_ctor_and_move_next(g, cls, &hoist_map)?;
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.blank();
-    g.in_scope_type_params = prev_tps;
-    Ok(())
-}
-
-fn collect_iter_locals(
-    cp: &CompiledProgram<'_>,
-    stmts: &[TypedStmt],
-    out: &mut Vec<(LocalId, String, Ty)>,
-) {
-    for s in stmts {
-        if is_ghost_stmt_in(cp, s) {
-            continue;
-        }
-        match &s.kind {
-            TypedStmtKind::VarDecl { vars, .. } => {
-                for v in vars {
-                    if !v.is_ghost && !out.iter().any(|(id, _, _)| *id == v.id) {
-                        out.push((v.id, v.name.clone(), v.ty.clone()));
-                    }
-                }
-            }
-            TypedStmtKind::Block(inner) => collect_iter_locals(cp, inner, out),
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                collect_iter_locals(cp, std::slice::from_ref(inner), out);
-            }
-            TypedStmtKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_iter_locals(cp, then_branch, out);
-                if let Some(eb) = else_branch {
-                    collect_iter_locals(cp, std::slice::from_ref(eb.as_ref()), out);
-                }
-            }
-            TypedStmtKind::While { body: Some(b), .. } => collect_iter_locals(cp, b, out),
-            TypedStmtKind::For { var, body, .. } => {
-                if !var.is_ghost && !out.iter().any(|(id, _, _)| *id == var.id) {
-                    out.push((var.id, var.name.clone(), var.ty.clone()));
-                }
-                if let Some(b) = body {
-                    collect_iter_locals(cp, b, out);
-                }
-            }
-            TypedStmtKind::Match { cases, .. } => {
-                for c in cases {
-                    collect_iter_locals(cp, &c.body, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn emit_iterator_ctor_and_move_next(
-    g: &mut RustGen<'_>,
-    cls: &ClassHir,
-    hoist_map: &HashMap<LocalId, String>,
-) -> Result<(), String> {
-    let mut ctor_m: Option<&MethodHir> = None;
-    let mut move_m: Option<&MethodHir> = None;
-    for mid in &cls.methods {
-        if let Some(m) = g.ctx.cp.methods.get(mid).copied() {
-            if m.name == "MoveNext" {
-                move_m = Some(m);
-            } else if m.name == "_ctor" || ctor_m.is_none() {
-                ctor_m = Some(m);
-            }
-        }
-    }
-    if let Some(ctor) = ctor_m {
-        let mname = g.ctx.method_name(ctor.id);
-        let mut params = vec!["_dafny_this: DafnyRef<Self>".to_owned()];
-        for tp in &ctor.type_params {
-            if tp.is_auto_init {
-                params.push(format!(
-                    "_td_{}: {}",
-                    tp.id,
-                    sanitize_ident(&tp.name, RUST_RESERVED)
-                ));
-            }
-        }
-        let mut assigns = Vec::new();
-        for p in &ctor.params {
-            if !p.is_ghost {
-                let pname = sanitize_ident(&p.name, RUST_RESERVED);
-                let pty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
-                params.push(format!("{pname}: {pty}"));
-                assigns.push(format!("_dafny_this.borrow_mut().{pname} = {pname};"));
-            }
-        }
-        g.ctx.line(&format!("fn {mname}({}) {{", params.join(", ")));
-        g.ctx.indent();
-        for line in assigns {
-            g.ctx.line(&line);
-        }
-        g.ctx.line("_dafny_this.borrow_mut()._pc = 0;");
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
-
-    let mn_name = move_m.map_or_else(|| "MoveNext".to_owned(), |m| g.ctx.method_name(m.id));
-    let mut cfg = IterCfg::new();
-    let start_bb = cfg.new_block();
-    if let Some(body) = &cls.iterator_body {
-        let end_bb = cfg.lower_stmts(g.ctx.cp, body, start_bb, None, None);
-        cfg.finish_block(end_bb, IterTerm::DoneReturn);
-    } else {
-        cfg.finish_block(start_bb, IterTerm::DoneReturn);
-    }
-
-    let prev_impl = g.impl_kind;
-    let prev_this = g.this_override.take();
-    let prev_hoisted = std::mem::replace(&mut g.hoisted_locals, hoist_map.clone());
-    g.impl_kind = ImplKind::Class;
-    g.this_override = Some("_dafny_this.clone()".to_owned());
-
-    g.ctx.line(&format!(
-        "fn {mn_name}(_dafny_this: DafnyRef<Self>) -> bool {{"
-    ));
-    g.ctx.indent();
-    g.ctx.line("loop {");
-    g.ctx.indent();
-    g.ctx.line("let _pc_cur = _dafny_this.borrow()._pc;");
-    g.ctx.line("match _pc_cur {");
-    g.ctx.indent();
-    let res = emit_iter_cfg_blocks(g, cls, &cfg);
-    g.ctx.line("_ => return false,");
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-
-    g.impl_kind = prev_impl;
-    g.this_override = prev_this;
-    g.hoisted_locals = prev_hoisted;
-    res
-}
-
-enum IterOp<'a> {
-    Stmt(&'a TypedStmt),
-    InitFor(&'a VarDeclHir, &'a TypedExpr),
-    StepFor(&'a VarDeclHir, bool),
-    YieldAssign(&'a [TypedExpr]),
-}
-
-enum IterTerm<'a> {
-    Goto(usize),
-    Branch {
-        cond: Option<&'a TypedExpr>,
-        t_bb: usize,
-        f_bb: usize,
-    },
-    ForCond {
-        var: &'a VarDeclHir,
-        hi: &'a TypedExpr,
-        up: bool,
-        body_bb: usize,
-        exit_bb: usize,
-    },
-    YieldReturn(usize),
-    DoneReturn,
-}
-
-struct IterBlock<'a> {
-    ops: Vec<IterOp<'a>>,
-    term: IterTerm<'a>,
-}
-
-struct IterCfg<'a> {
-    blocks: Vec<IterBlock<'a>>,
-}
-
-impl<'a> IterCfg<'a> {
-    fn new() -> Self {
-        Self { blocks: Vec::new() }
-    }
-
-    fn new_block(&mut self) -> usize {
-        let id = self.blocks.len();
-        self.blocks.push(IterBlock {
-            ops: Vec::new(),
-            term: IterTerm::DoneReturn,
-        });
-        id
-    }
-
-    fn finish_block(&mut self, bb: usize, term: IterTerm<'a>) {
-        self.blocks[bb].term = term;
-    }
-
-    fn lower_stmts(
-        &mut self,
-        cp: &CompiledProgram<'_>,
-        stmts: &'a [TypedStmt],
-        mut cur: usize,
-        break_bb: Option<usize>,
-        cont_bb: Option<usize>,
-    ) -> usize {
-        for s in stmts {
-            if is_ghost_stmt_in(cp, s) {
-                continue;
-            }
-            cur = self.lower_stmt(cp, s, cur, break_bb, cont_bb);
-        }
-        cur
-    }
-
-    fn lower_stmt(
-        &mut self,
-        cp: &CompiledProgram<'_>,
-        stmt: &'a TypedStmt,
-        cur: usize,
-        break_bb: Option<usize>,
-        cont_bb: Option<usize>,
-    ) -> usize {
-        let in_cfg_loop = break_bb.is_some() || cont_bb.is_some();
-        if !stmt_needs_cfg(stmt, in_cfg_loop) {
-            self.blocks[cur].ops.push(IterOp::Stmt(stmt));
-            return cur;
-        }
-        if let TypedStmtKind::Break { .. } = &stmt.kind
-            && let Some(bbb) = break_bb
-        {
-            self.finish_block(cur, IterTerm::Goto(bbb));
-            return self.new_block();
-        }
-        if let TypedStmtKind::Continue { .. } = &stmt.kind
-            && let Some(cbb) = cont_bb
-        {
-            self.finish_block(cur, IterTerm::Goto(cbb));
-            return self.new_block();
-        }
-        match &stmt.kind {
-            TypedStmtKind::Block(inner) => self.lower_stmts(cp, inner, cur, break_bb, cont_bb),
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                self.lower_stmt(cp, inner, cur, break_bb, cont_bb)
-            }
-            TypedStmtKind::Yield(vals) => {
-                self.blocks[cur].ops.push(IterOp::YieldAssign(vals));
-                let next_bb = self.new_block();
-                self.finish_block(cur, IterTerm::YieldReturn(next_bb));
-                next_bb
-            }
-            TypedStmtKind::Return { .. } => {
-                self.finish_block(cur, IterTerm::DoneReturn);
-                self.new_block()
-            }
-            TypedStmtKind::If { .. } | TypedStmtKind::While { .. } | TypedStmtKind::For { .. } => {
-                self.lower_yielding_control(cp, stmt, cur, break_bb, cont_bb)
-            }
-            _ => {
-                self.blocks[cur].ops.push(IterOp::Stmt(stmt));
-                cur
-            }
-        }
-    }
-
-    fn lower_yielding_control(
-        &mut self,
-        cp: &CompiledProgram<'_>,
-        stmt: &'a TypedStmt,
-        cur: usize,
-        break_bb: Option<usize>,
-        cont_bb: Option<usize>,
-    ) -> usize {
-        match &stmt.kind {
-            TypedStmtKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let t_start = self.new_block();
-                let f_start = self.new_block();
-                let join = self.new_block();
-                self.finish_block(
-                    cur,
-                    IterTerm::Branch {
-                        cond: cond.as_ref(),
-                        t_bb: t_start,
-                        f_bb: f_start,
-                    },
-                );
-                let t_end = self.lower_stmts(cp, then_branch, t_start, break_bb, cont_bb);
-                self.finish_block(t_end, IterTerm::Goto(join));
-                let f_end = else_branch.as_deref().map_or(f_start, |eb| {
-                    self.lower_stmts(cp, std::slice::from_ref(eb), f_start, break_bb, cont_bb)
-                });
-                self.finish_block(f_end, IterTerm::Goto(join));
-                join
-            }
-            TypedStmtKind::While { cond, body, .. } => {
-                let head = self.new_block();
-                let body_start = self.new_block();
-                let exit = self.new_block();
-                self.finish_block(cur, IterTerm::Goto(head));
-                self.finish_block(
-                    head,
-                    IterTerm::Branch {
-                        cond: cond.as_ref(),
-                        t_bb: body_start,
-                        f_bb: exit,
-                    },
-                );
-                let body_end = body.as_deref().map_or(body_start, |b| {
-                    self.lower_stmts(cp, b, body_start, Some(exit), Some(head))
-                });
-                self.finish_block(body_end, IterTerm::Goto(head));
-                exit
-            }
-            TypedStmtKind::For {
-                var,
-                dir,
-                start,
-                end: Some(hi),
-                body,
-                ..
-            } => {
-                let up = matches!(dir, bayleaf_syntax::ForDir::To);
-                self.blocks[cur].ops.push(IterOp::InitFor(var, start));
-                let loop_cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let step_bb = self.new_block();
-                let exit_bb = self.new_block();
-                self.finish_block(cur, IterTerm::Goto(loop_cond_bb));
-                self.finish_block(
-                    loop_cond_bb,
-                    IterTerm::ForCond {
-                        var,
-                        hi,
-                        up,
-                        body_bb,
-                        exit_bb,
-                    },
-                );
-                let body_end = body.as_deref().map_or(body_bb, |b| {
-                    self.lower_stmts(cp, b, body_bb, Some(exit_bb), Some(step_bb))
-                });
-                self.finish_block(body_end, IterTerm::Goto(step_bb));
-                self.blocks[step_bb].ops.push(IterOp::StepFor(var, up));
-                self.finish_block(step_bb, IterTerm::Goto(loop_cond_bb));
-                exit_bb
-            }
-            _ => {
-                self.blocks[cur].ops.push(IterOp::Stmt(stmt));
-                cur
-            }
-        }
-    }
-}
-
-fn stmt_needs_cfg(stmt: &TypedStmt, in_cfg_loop: bool) -> bool {
-    match &stmt.kind {
-        TypedStmtKind::Yield(_) | TypedStmtKind::Return { .. } => true,
-        TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => in_cfg_loop,
-        TypedStmtKind::Block(ss) => ss.iter().any(|s| stmt_needs_cfg(s, in_cfg_loop)),
-        TypedStmtKind::Label { stmt: inner, .. } => stmt_needs_cfg(inner, in_cfg_loop),
-        TypedStmtKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            then_branch.iter().any(|s| stmt_needs_cfg(s, in_cfg_loop))
-                || else_branch
-                    .as_deref()
-                    .is_some_and(|e| stmt_needs_cfg(e, in_cfg_loop))
-        }
-        TypedStmtKind::While { body, .. } | TypedStmtKind::For { body, .. } => body
-            .as_deref()
-            .is_some_and(|b| b.iter().any(|s| stmt_needs_cfg(s, false))),
-        TypedStmtKind::Match { cases, .. } => cases
-            .iter()
-            .any(|c| c.body.iter().any(|s| stmt_needs_cfg(s, in_cfg_loop))),
-        _ => false,
-    }
-}
-
-fn emit_iter_cfg_blocks(
-    g: &mut RustGen<'_>,
-    cls: &ClassHir,
-    cfg: &IterCfg<'_>,
-) -> Result<(), String> {
-    let done_pc = cfg.blocks.len();
-    for (idx, bb) in cfg.blocks.iter().enumerate() {
-        g.ctx.line(&format!("{idx} => {{"));
-        g.ctx.indent();
-        for op in &bb.ops {
-            match op {
-                IterOp::Stmt(s) => emit_method_stmt(g, s, &[])?,
-                IterOp::InitFor(var, start) => {
-                    if let Some(fname) = g.hoisted_locals.get(&var.id).cloned() {
-                        let s_expr = rust_expr(g, start)?;
-                        g.ctx.line(&format!(
-                            "let _iter_init = {s_expr}; _dafny_this.borrow_mut().{fname} = _iter_init;"
-                        ));
-                    }
-                }
-                IterOp::StepFor(var, up) => {
-                    if let Some(fname) = g.hoisted_locals.get(&var.id).cloned() {
-                        let delta = if *up { "+ 1" } else { "- 1" };
-                        g.ctx.line(&format!(
-                            "let _iter_step = (_dafny_this.borrow().{fname}) {delta}; _dafny_this.borrow_mut().{fname} = _iter_step;"
-                        ));
-                    }
-                }
-                IterOp::YieldAssign(vals) => {
-                    if !vals.is_empty() {
-                        let mut compiled = Vec::with_capacity(vals.len());
-                        for v in *vals {
-                            compiled.push(rust_expr(g, v)?);
-                        }
-                        let mut temps = Vec::with_capacity(compiled.len());
-                        for (yi, vs) in compiled.iter().enumerate() {
-                            let yt = format!("_yv_{yi}");
-                            g.ctx.line(&format!("let {yt} = {vs};"));
-                            temps.push(yt);
-                        }
-                        for (yname, yt) in cls.iterator_yields.iter().zip(temps.iter()) {
-                            let yfield = sanitize_ident(yname, RUST_RESERVED);
-                            g.ctx
-                                .line(&format!("_dafny_this.borrow_mut().{yfield} = {yt};"));
-                        }
-                    }
-                }
-            }
-        }
-        match &bb.term {
-            IterTerm::Goto(next_bb) => {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut()._pc = {next_bb};"));
-            }
-            IterTerm::Branch { cond, t_bb, f_bb } => {
-                let cs = match cond {
-                    Some(c) => rust_expr(g, c)?,
-                    None => "true".to_owned(),
-                };
-                g.ctx.line(&format!(
-                    "let _iter_cond = {cs}; _dafny_this.borrow_mut()._pc = if _iter_cond {{ {t_bb} }} else {{ {f_bb} }};"
-                ));
-            }
-            IterTerm::ForCond {
-                var,
-                hi,
-                up,
-                body_bb,
-                exit_bb,
-            } => {
-                let fname = g
-                    .hoisted_locals
-                    .get(&var.id)
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_ident(&var.name, RUST_RESERVED));
-                let hs = rust_expr(g, hi)?;
-                let op = if *up { "<" } else { ">" };
-                g.ctx.line(&format!(
-                    "let _iter_hi = {hs}; let _iter_cur = _dafny_this.borrow().{fname}; _dafny_this.borrow_mut()._pc = if _iter_cur {op} _iter_hi {{ {body_bb} }} else {{ {exit_bb} }};"
-                ));
-            }
-            IterTerm::YieldReturn(next_bb) => {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut()._pc = {next_bb};"));
-                g.ctx.line("return true;");
-            }
-            IterTerm::DoneReturn => {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut()._pc = {done_pc};"));
-                g.ctx.line("return false;");
-            }
-        }
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
-    Ok(())
 }
 
 pub fn rust_var_init_coerced(

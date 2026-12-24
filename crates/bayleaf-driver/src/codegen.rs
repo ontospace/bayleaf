@@ -74,6 +74,7 @@ pub fn run_codegen(
     let sources = SourceNames {
         map: &program.sources,
         use_basename: opts.use_basename_for_filename,
+        show_snippets: opts.show_snippets,
     };
     let generated = match compile_with_sources(&resolved, &cg_opts, Some(sources)) {
         Ok(g) => g,

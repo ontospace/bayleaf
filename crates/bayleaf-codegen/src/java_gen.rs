@@ -7,7 +7,7 @@ use bayleaf_resolve::hir::{
     TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
+use bayleaf_syntax::{ArrowKind, BinOp, ForDir, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
@@ -58,7 +58,6 @@ pub(crate) struct JavaGen<'a> {
     type_param_defaults: HashMap<u32, String>,
     this_override: Option<String>,
     tail_target: Option<TailTarget>,
-    iter_yields: Vec<String>,
     unicode_char: bool,
 }
 
@@ -316,7 +315,6 @@ pub fn emit_java(
         type_param_defaults: HashMap::new(),
         this_override: None,
         tail_target: None,
-        iter_yields: Vec::new(),
         unicode_char: opts.unicode_char,
     };
     g.ctx.line("import java.math.BigInteger;");
@@ -992,9 +990,6 @@ fn emit_class_ctor_body(
     tr_td_inits: Vec<(u32, String)>,
     field_inits: Vec<(String, String)>,
 ) {
-    if cls.is_iterator {
-        g.ctx.line("private java.util.Iterator<Object> _gen;");
-    }
     g.ctx
         .line(&format!("public {cname}({}) {{", ctor_td_params.join(", ")));
     g.ctx.indent();
@@ -1064,9 +1059,6 @@ fn emit_class_members(
             }
         }
     }
-    if cls.is_iterator {
-        return emit_java_iterator_methods(g, cls, class_tds);
-    }
     let mut seen_methods = HashSet::new();
     for mid in &cls.methods {
         if let Some(m) = g.ctx.cp.methods.get(mid).copied()
@@ -1086,98 +1078,6 @@ fn emit_class_members(
                 emit_method_ex(g, m, true, false, Some(class_tds))?;
             }
         }
-    }
-    Ok(())
-}
-
-fn emit_java_iterator_methods(
-    g: &mut JavaGen<'_>,
-    cls: &ClassHir,
-    class_tds: &HashMap<u32, String>,
-) -> Result<(), String> {
-    let methods: Vec<&MethodHir> = cls
-        .methods
-        .iter()
-        .filter_map(|mid| g.ctx.cp.methods.get(mid).copied())
-        .collect();
-    if let Some(ctor_m) = methods
-        .iter()
-        .copied()
-        .find(|m| m.kind == MethodKind::Constructor)
-    {
-        g.ctx.locals.clear();
-        g.ctx.local_aliases.clear();
-        let mname = g.ctx.method_name(ctor_m.id);
-        let mut params: Vec<String> = td_param_decls(&ctor_m.type_params).collect();
-        let non_ghost_p: Vec<&VarDeclHir> = ctor_m.params.iter().filter(|p| !p.is_ghost).collect();
-        for p in &non_ghost_p {
-            params.push(format!("Object {}", g.ctx.local_name(p)));
-        }
-        g.ctx
-            .line(&format!("public void {mname}({}) {{", params.join(", ")));
-        g.ctx.indent();
-        for p in &non_ghost_p {
-            let fname = java_ident(&p.name);
-            let lname = g.ctx.local_name(p);
-            g.ctx.line(&format!("this.{fname} = {lname};"));
-        }
-        g.ctx.line("this._gen = this._IterBody();");
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
-    if let Some(body) = &cls.iterator_body {
-        g.ctx.locals.clear();
-        g.ctx.local_aliases.clear();
-        let prev_td = std::mem::replace(&mut g.type_param_defaults, class_tds.clone());
-        let prev_this = g.this_override.replace("_dafny_this".to_owned());
-        let prev_yields = std::mem::replace(&mut g.iter_yields, cls.iterator_yields.clone());
-        let prev_ghost =
-            std::mem::replace(&mut g.ghost_locals, collect_ghost_locals(&[], &[], body));
-        g.ctx
-            .line("private java.util.Iterator<Object> _IterBody() {");
-        g.ctx.indent();
-        g.ctx.line("Object _dafny_this = this;");
-        g.ctx
-            .line("ArrayList<Object[]> _yielded = new ArrayList<>();");
-        emit_stmt_seq(g, body, &[], false)?;
-        g.ctx
-            .line("java.util.Iterator<Object[]> _it = _yielded.iterator();");
-        g.ctx.line("return new java.util.Iterator<Object>() {");
-        g.ctx.indent();
-        g.ctx
-            .line("@Override public boolean hasNext() { return _it.hasNext(); }");
-        g.ctx.line("@Override public Object next() {");
-        g.ctx.indent();
-        g.ctx.line("Object[] _row = _it.next();");
-        let cname = g.ctx.ty_name(cls.id);
-        for (i, yf) in cls.iterator_yields.iter().enumerate() {
-            let f_ident = java_ident(yf);
-            g.ctx.line(&format!("{cname}.this.{f_ident} = _row[{i}];"));
-        }
-        g.ctx.line("return null;");
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.dedent();
-        g.ctx.line("};");
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ghost_locals = prev_ghost;
-        g.iter_yields = prev_yields;
-        g.this_override = prev_this;
-        g.type_param_defaults = prev_td;
-    }
-    if let Some(mn_m) = methods.iter().copied().find(|m| m.name == "MoveNext") {
-        let mname = g.ctx.method_name(mn_m.id);
-        g.ctx.line(&format!("public Object {mname}() {{"));
-        g.ctx.indent();
-        g.ctx
-            .line("if (this._gen == null) this._gen = this._IterBody();");
-        g.ctx
-            .line("if (!this._gen.hasNext()) return Boolean.FALSE;");
-        g.ctx.line("this._gen.next();");
-        g.ctx.line("return Boolean.TRUE;");
-        g.ctx.dedent();
-        g.ctx.line("}");
     }
     Ok(())
 }
@@ -1824,23 +1724,6 @@ fn emit_stmt_misc(
             .all(|s| is_compiled_noop(g.ctx.cp, &g.ghost_locals, s)) =>
         {
             emit_java_forall(g, binders, range.as_ref(), stmts, all_returns)
-        }
-        TypedStmtKind::Yield(values) => {
-            let yf_names = g.iter_yields.clone();
-            for (yf, val) in yf_names.iter().zip(values.iter()) {
-                let v_s = java_expr(g, val)?;
-                let f_ident = java_ident(yf);
-                g.ctx.line(&format!("this.{f_ident} = {v_s};"));
-            }
-            let vals: Vec<String> = yf_names
-                .iter()
-                .map(|yf| format!("this.{}", java_ident(yf)))
-                .collect();
-            g.ctx.line(&format!(
-                "_yielded.add(new Object[]{{ {} }});",
-                vals.join(", ")
-            ));
-            Ok(())
         }
         _ => Ok(()),
     }
