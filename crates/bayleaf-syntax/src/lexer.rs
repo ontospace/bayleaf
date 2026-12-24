@@ -58,17 +58,25 @@ const OPERATORS: &[(&str, TokenKind)] = &[
     ("&", TokenKind::Amp),
     ("|", TokenKind::Pipe),
     ("^", TokenKind::Caret),
-    ("~", TokenKind::Tilde),
     ("@", TokenKind::At),
     ("#", TokenKind::Hash),
     ("`", TokenKind::Backtick),
 ];
+
+/// The spelling of an operator or punctuation token.
+pub(crate) fn operator_text(kind: &TokenKind) -> Option<&'static str> {
+    OPERATORS
+        .iter()
+        .find(|(_, op)| op == kind)
+        .map(|(text, _)| *text)
+}
 
 struct Lexer<'a> {
     file: FileId,
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    last_token_end: usize,
     unicode_char: bool,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
@@ -82,6 +90,7 @@ impl<'a> Lexer<'a> {
             text,
             bytes: text.as_bytes(),
             pos,
+            last_token_end: pos,
             unicode_char,
             tokens: Vec::new(),
             diagnostics: Vec::new(),
@@ -107,9 +116,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn push(&mut self, kind: TokenKind, start: usize, end: usize) {
+        let gap = self.text.get(self.last_token_end..start).unwrap_or("");
+        let after_newline = gap.contains(['\n', '\r']);
+        self.last_token_end = end;
         self.tokens.push(Token {
             kind,
             span: self.span(start, end),
+            after_newline,
         });
     }
 
@@ -123,29 +136,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Report an error spanning from `start` to the current position.
-    fn error(&mut self, start: usize, message: impl Into<String>) {
-        let span = self.span(start, self.pos);
-        self.diagnostics.push(Diagnostic::error(span, message));
-    }
-
     fn run(&mut self) {
         while let Some(b) = self.peek(0) {
-            if b.is_ascii_whitespace() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
                 continue;
             }
 
-            // Line comment `//`
+            // Line comment `//`; a lone CR is a line end too.
             if b == b'/' && self.peek(1) == Some(b'/') {
                 self.pos += 2;
-                self.eat_while(|c| c != b'\n');
+                self.eat_while(|c| !matches!(c, b'\n' | b'\r'));
                 continue;
             }
 
-            // Nested block comment `/* ... */`
+            // Nested block comment `/* ... */`; like Dafny, one without an end is not an error.
             if b == b'/' && self.peek(1) == Some(b'*') {
-                let start = self.pos;
                 self.pos += 2;
                 let mut depth = 1_usize;
                 while depth > 0 && self.pos < self.bytes.len() {
@@ -158,9 +164,6 @@ impl<'a> Lexer<'a> {
                     } else {
                         self.pos += 1;
                     }
-                }
-                if depth > 0 {
-                    self.error(start, "unclosed block comment");
                 }
                 continue;
             }
@@ -177,9 +180,8 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Char literal `'...'`
             if b == b'\'' {
-                self.lex_char();
+                self.lex_char_or_tick_ident();
                 continue;
             }
 
@@ -205,7 +207,7 @@ impl<'a> Lexer<'a> {
                 self.push(kind.clone(), start, self.pos);
             } else {
                 self.pos += self.current_char().map_or(1, char::len_utf8);
-                self.error(start, "unexpected character in input");
+                self.push(TokenKind::Invalid, start, self.pos);
             }
         }
 
@@ -222,285 +224,249 @@ impl<'a> Lexer<'a> {
         self.push(kind, start, self.pos);
     }
 
-    fn eat_digits(&mut self) {
-        self.eat_while(|b| b.is_ascii_digit() || b == b'_');
+    /// `digit { [ "_" ] digit }`: an underscore must stand between two digits.
+    fn eat_digits(&mut self, is_digit: fn(u8) -> bool) {
+        while self.peek(0).is_some_and(is_digit)
+            || (self.peek(0) == Some(b'_') && self.peek(1).is_some_and(is_digit))
+        {
+            self.pos += 1;
+        }
     }
 
     fn lex_number(&mut self) {
         let start = self.pos;
-        if self.peek(0) == Some(b'0') && matches!(self.peek(1), Some(b'x' | b'X')) {
+        if self.starts_with("0x") && self.peek(2).is_some_and(|b| b.is_ascii_hexdigit()) {
             self.pos += 2;
-            let digits_start = self.pos;
-            self.eat_while(|b| b.is_ascii_hexdigit() || b == b'_');
-            let has_hex = self
-                .bytes
-                .get(digits_start..self.pos)
-                .is_some_and(|digits| digits.iter().any(u8::is_ascii_hexdigit));
-            if !has_hex {
-                self.error(start, "hexadecimal literal requires at least one digit");
-            }
+            self.eat_digits(|b| b.is_ascii_hexdigit());
             let slice = self.text.get(start..self.pos).unwrap_or("");
             self.push(TokenKind::IntLit(slice.to_owned()), start, self.pos);
             return;
         }
 
-        self.eat_digits();
-
+        let is_digit = |b: u8| b.is_ascii_digit();
+        self.eat_digits(is_digit);
         let mut is_real = false;
-        // Careful not to consume `..` range/slice operator or `0.Ident` member access!
-        if self.peek(0) == Some(b'.') {
-            if self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+        // A dot without a digit after it is a token of its own: `1.` is one literal only for
+        // the parser, because the dot may also start `..` or a member access.
+        if self.peek(0) == Some(b'.') && self.peek(1).is_some_and(is_digit) {
+            is_real = true;
+            self.pos += 1;
+            self.eat_digits(is_digit);
+        }
+        if self.peek(0) == Some(b'e') {
+            let exponent = if self.peek(1) == Some(b'-') { 2 } else { 1 };
+            if self.peek(exponent).is_some_and(is_digit) {
                 is_real = true;
-                self.pos += 1;
-                self.eat_digits();
-            } else if self
-                .peek(1)
-                .is_none_or(|c| c != b'.' && !is_ident_start(c) && c != b':')
-            {
-                // Trailing-dot real shorthand (e.g. `1.;`, `1_000.`).
-                is_real = true;
-                self.pos += 1;
+                self.pos += exponent;
+                self.eat_digits(is_digit);
             }
         }
 
-        if matches!(self.peek(0), Some(b'e' | b'E')) {
-            let exp_offset = if matches!(self.peek(1), Some(b'+' | b'-')) {
-                2
-            } else {
-                1
-            };
-            if self.peek(exp_offset).is_some_and(|c| c.is_ascii_digit()) {
-                is_real = true;
-                self.pos += exp_offset;
-                self.eat_digits();
-            }
-        }
-
-        let slice = self.text.get(start..self.pos).unwrap_or("");
-        if is_real {
-            self.push(TokenKind::RealLit(slice.to_owned()), start, self.pos);
+        let slice = self.text.get(start..self.pos).unwrap_or("").to_owned();
+        let kind = if is_real {
+            TokenKind::RealLit(slice)
         } else {
-            self.push(TokenKind::IntLit(slice.to_owned()), start, self.pos);
-        }
+            TokenKind::IntLit(slice)
+        };
+        self.push(kind, start, self.pos);
     }
 
     fn lex_verbatim_string(&mut self) {
         let start = self.pos;
         self.pos += 2; // @"
         let mut out = String::new();
-        let mut closed = false;
-        while self.pos < self.bytes.len() {
-            if self.peek(0) == Some(b'"') {
-                if self.peek(1) == Some(b'"') {
-                    out.push('"');
-                    self.pos += 2;
-                } else {
-                    self.pos += 1;
-                    closed = true;
-                    break;
+        while let Some(ch) = self.current_char() {
+            if ch == '"' {
+                self.pos += 1;
+                if self.peek(0) != Some(b'"') {
+                    self.push(TokenKind::VerbatimStringLit(out), start, self.pos);
+                    return;
                 }
-            } else if let Some(ch) = self.current_char() {
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            } else {
-                break;
             }
+            // Dafny's scanner reads a lone CR as LF.
+            let is_lone_cr = ch == '\r' && self.peek(1) != Some(b'\n');
+            out.push(if is_lone_cr { '\n' } else { ch });
+            self.pos += ch.len_utf8();
         }
-        if !closed {
-            self.error(start, "unterminated verbatim string literal");
-        }
-        self.push(TokenKind::VerbatimStringLit(out), start, self.pos);
+        self.push(TokenKind::Invalid, start, self.pos);
     }
 
+    /// Like Dafny's scanner, end a malformed literal in front of the first wrong character. The
+    /// parser reports it as a symbol that it does not expect.
     fn lex_string(&mut self) {
         let start = self.pos;
         self.pos += 1; // "
-        let mut out = String::new();
-        let mut utf16_units: Option<Vec<u16>> = None;
-        let mut closed = false;
-        while self.pos < self.bytes.len() {
-            match self.peek(0) {
-                Some(b'"') => {
+        let mut value = LiteralValue::default();
+        loop {
+            match self.current_char() {
+                Some('"') => {
                     self.pos += 1;
-                    closed = true;
                     break;
                 }
-                Some(b'\n' | b'\r') => break,
-                Some(b'\\') => {
-                    self.lex_escape(&mut out, &mut utf16_units);
+                Some('\\') if self.lex_escape(&mut value) => {}
+                None | Some('\n' | '\r' | '\\') => {
+                    self.push(TokenKind::Invalid, start, self.pos);
+                    return;
                 }
-                _ => {
-                    let Some(ch) = self.current_char() else {
-                        break;
-                    };
-                    push_char(ch, &mut out, &mut utf16_units);
+                Some(ch) => {
+                    value.push(ch);
                     self.pos += ch.len_utf8();
                 }
             }
         }
-        if !closed {
-            self.error(start, "unterminated string literal");
-        }
-        self.push(TokenKind::StringLit(out, utf16_units), start, self.pos);
+        self.push_escape_errors(start, &value);
+        self.push(
+            TokenKind::StringLit(value.text, value.utf16_units),
+            start,
+            self.pos,
+        );
     }
 
-    fn lex_char(&mut self) {
+    /// A character literal or an identifier that starts with `'`, whichever is longer.
+    fn lex_char_or_tick_ident(&mut self) {
         let start = self.pos;
         self.pos += 1; // '
-        if self.peek(0).is_some_and(is_ident_start) && self.peek(1) != Some(b'\'') {
-            // Tick-prefixed type parameter identifier (e.g. `'a`), if no closing `'` immediately follows.
-            let mut look = self.pos + 1;
-            while self.bytes.get(look).copied().is_some_and(is_ident_continue) {
-                look += 1;
+        self.eat_while(is_ident_continue);
+        let ident_end = self.pos;
+
+        self.pos = start + 1;
+        let mut value = LiteralValue::default();
+        let has_char = match self.current_char() {
+            Some('\\') => self.lex_escape(&mut value),
+            None | Some('\'' | '\n' | '\r') => false,
+            Some(ch) => {
+                value.push(ch);
+                self.pos += ch.len_utf8();
+                true
             }
-            if self.bytes.get(look).copied() != Some(b'\'') {
-                self.pos = look;
-                let slice = self.text.get(start..self.pos).unwrap_or("");
-                self.push(TokenKind::Ident(slice.to_owned()), start, self.pos);
-                return;
-            }
+        };
+        if has_char && self.peek(0) == Some(b'\'') && self.pos + 1 >= ident_end {
+            self.pos += 1;
+            self.push_escape_errors(start, &value);
+            let raw_unit = value.utf16_units.and_then(|u| u.first().copied());
+            self.push(TokenKind::CharLit(value.text, raw_unit), start, self.pos);
+            return;
         }
-        let mut out = String::new();
-        let mut utf16_units: Option<Vec<u16>> = None;
-        let mut closed = false;
-        if self.peek(0) == Some(b'\\') {
-            self.lex_escape(&mut out, &mut utf16_units);
-            if self.peek(0) == Some(b'\'') {
-                self.pos += 1;
-                closed = true;
-            }
-        } else if let Some(ch) = self.current_char()
-            && ch != '\''
-            && ch != '\n'
-            && ch != '\r'
-        {
-            out.push(ch);
-            self.pos += ch.len_utf8();
-            if self.peek(0) == Some(b'\'') {
-                self.pos += 1;
-                closed = true;
-            }
-        }
-        if !closed {
-            // Advance to closing quote on same line if any, to limit error cascade.
-            while let Some(b) = self.peek(0) {
-                if b == b'\'' {
-                    self.pos += 1;
-                    break;
-                }
-                if b == b'\n' || b == b'\r' {
-                    break;
-                }
-                self.pos += 1;
-            }
-            self.error(start, "malformed character literal");
-        }
-        let raw_unit = utf16_units.and_then(|u| u.first().copied());
-        self.push(TokenKind::CharLit(out, raw_unit), start, self.pos);
+        self.pos = ident_end;
+        let name = self.text.get(start..ident_end).unwrap_or("").to_owned();
+        self.push(TokenKind::Ident(name), start, ident_end);
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn lex_escape(&mut self, out: &mut String, utf16_units: &mut Option<Vec<u16>>) {
-        let esc_start = self.pos;
+    /// Decode the escape sequence at the current position. If it is malformed, stop at the first
+    /// wrong character and give `false`.
+    fn lex_escape(&mut self, value: &mut LiteralValue) -> bool {
         self.pos += 1; // '\'
-        let Some(esc) = self.peek(0) else {
-            self.error(esc_start, "unterminated escape sequence");
-            return;
+        let simple = match self.peek(0) {
+            Some(b'n') => '\n',
+            Some(b'r') => '\r',
+            Some(b't') => '\t',
+            Some(b'0') => '\0',
+            Some(literal @ (b'\\' | b'\'' | b'"')) => char::from(literal),
+            Some(b'u') => return self.lex_utf16_escape(value),
+            Some(b'U') => return self.lex_code_point_escape(value),
+            _ => return false,
         };
-        match esc {
-            b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"' => {
-                let ch = match esc {
-                    b'n' => '\n',
-                    b'r' => '\r',
-                    b't' => '\t',
-                    b'0' => '\0',
-                    literal => char::from(literal),
-                };
-                push_char(ch, out, utf16_units);
-                self.pos += 1;
-            }
-            b'U' => {
-                self.pos += 1;
-                if !self.unicode_char {
-                    self.error(
-                        esc_start,
-                        "\\U{...} escape sequences are only allowed with --unicode-char:true",
-                    );
-                }
-                if self.peek(0) == Some(b'{') {
-                    self.pos += 1;
-                    let hex_start = self.pos;
-                    self.eat_while(|c| c.is_ascii_hexdigit() || c == b'_');
-                    let hex_raw = self
-                        .text
-                        .get(hex_start..self.pos)
-                        .unwrap_or("")
-                        .replace('_', "");
-                    if self.peek(0) == Some(b'}') {
-                        self.pos += 1;
-                    } else {
-                        self.error(esc_start, "expected '}' in \\U{...} escape");
-                    }
-                    if let Ok(cp) = u32::from_str_radix(&hex_raw, 16)
-                        && let Some(ch) = char::from_u32(cp)
-                    {
-                        push_char(ch, out, utf16_units);
-                    } else {
-                        self.error(esc_start, "invalid Unicode scalar value in \\U{...} escape");
-                    }
-                } else {
-                    self.error(esc_start, "expected '{' after \\U");
-                }
-            }
-            b'u' => {
-                self.pos += 1;
-                if self.unicode_char {
-                    self.error(
-                        esc_start,
-                        "\\uXXXX escape sequences are only allowed with --unicode-char:false",
-                    );
-                }
-                let hex_start = self.pos;
-                for _ in 0..4 {
-                    if self.peek(0).is_some_and(|c| c.is_ascii_hexdigit()) {
-                        self.pos += 1;
-                    }
-                }
-                let hex = self.text.get(hex_start..self.pos).unwrap_or("");
-                if hex.len() == 4 {
-                    if let Ok(code_unit) = u16::from_str_radix(hex, 16) {
-                        if let Some(ch) = char::from_u32(u32::from(code_unit)) {
-                            push_char(ch, out, utf16_units);
-                        } else {
-                            let units =
-                                utf16_units.get_or_insert_with(|| out.encode_utf16().collect());
-                            units.push(code_unit);
-                            out.push('\u{FFFD}');
-                        }
-                    }
-                } else {
-                    self.error(
-                        esc_start,
-                        "\\u escape requires exactly 4 hexadecimal digits",
-                    );
-                }
-            }
-            _ => {
-                let ch = self.current_char().unwrap_or('\u{FFFD}');
-                self.pos += ch.len_utf8();
-                self.error(esc_start, format!("unrecognized escape sequence '\\{ch}'"));
-            }
+        self.pos += 1;
+        value.push(simple);
+        true
+    }
+
+    /// `\uXXXX`
+    fn lex_utf16_escape(&mut self, value: &mut LiteralValue) -> bool {
+        self.pos += 1; // u
+        let mut unit = 0_u16;
+        for _ in 0..4 {
+            let Some(digit) = self.peek(0).and_then(|b| char::from(b).to_digit(16)) else {
+                return false;
+            };
+            unit = (unit << 4) | u16::try_from(digit).unwrap_or(0);
+            self.pos += 1;
         }
+        if self.unicode_char {
+            value
+                .errors
+                .push("\\u escape sequences are not permitted when Unicode chars are enabled");
+        }
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            value.push(ch);
+        } else {
+            let text = &value.text;
+            let units = value
+                .utf16_units
+                .get_or_insert_with(|| text.encode_utf16().collect());
+            units.push(unit);
+            value.text.push('\u{FFFD}');
+        }
+        true
+    }
+
+    /// `\U{X..X}`, where an underscore can separate two digits.
+    fn lex_code_point_escape(&mut self, value: &mut LiteralValue) -> bool {
+        self.pos += 1; // U
+        if self.peek(0) != Some(b'{') {
+            return false;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        if self.peek(0).is_some_and(|b| b.is_ascii_hexdigit()) {
+            self.eat_digits(|b| b.is_ascii_hexdigit());
+        }
+        if self.pos == start || self.peek(0) != Some(b'}') {
+            return false;
+        }
+        let digits = self
+            .text
+            .get(start..self.pos)
+            .unwrap_or("")
+            .replace('_', "");
+        self.pos += 1;
+        let code_point = u32::from_str_radix(&digits, 16).unwrap_or(u32::MAX);
+        if !self.unicode_char {
+            value
+                .errors
+                .push("\\U escape sequences are not permitted when Unicode chars are disabled");
+        } else if digits.len() > 6 {
+            value
+                .errors
+                .push("\\U{X..X} escape sequence must have at most six hex digits");
+        } else if code_point >= 0x11_0000 {
+            value
+                .errors
+                .push("\\U{X..X} escape sequence must be less than 0x110000");
+        } else if char::from_u32(code_point).is_none() {
+            value
+                .errors
+                .push("\\U{X..X} escape sequence must not be a surrogate");
+        }
+        value.push(char::from_u32(code_point).unwrap_or('\u{FFFD}'));
+        true
+    }
+
+    fn push_escape_errors(&mut self, start: usize, value: &LiteralValue) {
+        let span = self.span(start, self.pos);
+        self.diagnostics
+            .extend(value.errors.iter().map(|msg| Diagnostic::error(span, *msg)));
     }
 }
 
-/// Append `ch` to the decoded literal, mirroring it into the UTF-16 units once those exist.
-fn push_char(ch: char, out: &mut String, utf16_units: &mut Option<Vec<u16>>) {
-    if let Some(units) = utf16_units {
-        let mut buf = [0_u16; 2];
-        units.extend_from_slice(ch.encode_utf16(&mut buf));
+/// The decoded text of a string or character literal.
+#[derive(Default)]
+struct LiteralValue {
+    text: String,
+    /// The UTF-16 code units, present once the text has a lone surrogate.
+    utf16_units: Option<Vec<u16>>,
+    /// Escape sequences that are well-formed but not permitted.
+    errors: Vec<&'static str>,
+}
+
+impl LiteralValue {
+    fn push(&mut self, ch: char) {
+        if let Some(units) = &mut self.utf16_units {
+            let mut buf = [0_u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+        self.text.push(ch);
     }
-    out.push(ch);
 }
 
 const fn is_ident_start(b: u8) -> bool {

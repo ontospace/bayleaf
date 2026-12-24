@@ -4,6 +4,8 @@ use bayleaf_core::Span;
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    /// Whether the token is on a later line than the end of the token before it.
+    pub after_newline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,12 +160,13 @@ pub enum TokenKind {
     Caret,        // `^`
     ShiftLeft,    // `<<`
     ShiftRight,   // `>>`
-    Tilde,        // `~`
     At,           // `@`
     Hash,         // `#`
     Ellipsis,     // `...`
     Backtick,     // `` ` ``
 
+    /// Text that is not a token, for example `$` or a string literal without an end.
+    Invalid,
     Eof,
 }
 

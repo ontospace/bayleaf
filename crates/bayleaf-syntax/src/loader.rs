@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bayleaf_core::{
     DafnyOptions, Diagnostic, ExitValue, FileId, FunctionSyntax, GeneralTraits, QuantifierSyntax,
-    SourceMap, Span,
+    Severity, SourceMap, Span,
 };
 
 use crate::doo::{
@@ -27,8 +27,18 @@ pub struct LoadedUnit {
 #[derive(Debug)]
 pub struct LoadResult {
     pub units: Vec<LoadedUnit>,
+    /// Not empty only if there is an error. Then it also has the parser's warnings, in
+    /// report order.
     pub diagnostics: Vec<Diagnostic>,
+    /// The parser's warnings, if there is no error.
+    pub warnings: Vec<Diagnostic>,
     pub exit_override: Option<ExitValue>,
+}
+
+/// Is there an error among `diagnostics`? Warnings alone do not stop a command.
+#[must_use]
+pub fn has_errors(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
 
 struct Loader<'a> {
@@ -101,6 +111,20 @@ impl<'a> Loader<'a> {
             if let Some(b) = parse_toml_bool(v) {
                 *flag = b;
             }
+        }
+    }
+
+    fn finish(self) -> LoadResult {
+        let (diagnostics, warnings) = if has_errors(&self.diagnostics) {
+            (self.diagnostics, Vec::new())
+        } else {
+            (Vec::new(), self.diagnostics)
+        };
+        LoadResult {
+            units: self.units,
+            diagnostics,
+            warnings,
+            exit_override: self.exit_override,
         }
     }
 
@@ -287,11 +311,7 @@ pub fn load_program_with_includes(
         });
     }
 
-    LoadResult {
-        units: loader.units,
-        diagnostics: loader.diagnostics,
-        exit_override: loader.exit_override,
-    }
+    loader.finish()
 }
 
 fn has_extension(path: &Path, ext: &str) -> bool {
@@ -392,11 +412,7 @@ pub fn load_program_in_memory(
         });
     }
 
-    LoadResult {
-        units: loader.units,
-        diagnostics: loader.diagnostics,
-        exit_override: loader.exit_override,
-    }
+    loader.finish()
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use bayleaf_core::{DafnyOptions, ExitValue, SourceMap};
-use bayleaf_syntax::{format_dafny_source, lex, parse};
+use bayleaf_syntax::{format_dafny_source, has_errors, lex, parse};
 
 use crate::pipeline::{read_stdin_if_requested, validate_options, write_diagnostic};
 
@@ -99,5 +99,5 @@ fn validate_parses(
     for diag in &diags {
         write_diagnostic(diag, &sources, opts, stdout);
     }
-    diags.is_empty()
+    !has_errors(&diags)
 }

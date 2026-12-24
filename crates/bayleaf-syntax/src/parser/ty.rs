@@ -1,180 +1,213 @@
 use bayleaf_core::Span;
 
-use crate::model::ast::{ArrowKind, TypeCharacteristic, TypeExpr, TypeParam, TypeVariance};
+use crate::model::ast::{ArrowKind, Ident, TypeCharacteristic, TypeExpr, TypeParam, TypeVariance};
 use crate::model::token::TokenKind;
-use crate::parser::{Parser, ident_name, is_ident_like};
+use crate::parser::recover::{starts_ident, starts_type, token_text};
+use crate::parser::{Parser, is_ident_like, is_reserved_type_ident};
+
+/// Position in a lookahead scan. A `>>` token counts as two `>`.
+#[derive(Clone, Copy)]
+struct Cursor {
+    pos: usize,
+    in_shift: bool,
+}
+
+/// Where a type occurs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeMode {
+    Plain,
+    /// After `as` or `is`, where `<` may also be a comparison.
+    Cast,
+    /// After `new`, where a name after type arguments is a constructor.
+    New,
+}
 
 impl Parser<'_> {
-    pub(crate) fn parse_type_params(&mut self) -> Vec<TypeParam> {
+    pub(crate) fn at_type(&self) -> bool {
+        starts_type(self.peek_kind(0))
+    }
+
+    /// `[ "<" TypeParameter { "," TypeParameter } ">" ]`
+    pub(crate) fn parse_type_params(&mut self, allow_variance: bool) -> Vec<TypeParam> {
         if !self.eat(&TokenKind::Lt) {
             return Vec::new();
         }
-        let mut params = Vec::new();
-        while !self.at_gt() && !self.at_eof() {
-            let start = self.current().span;
-            let variance = if self.eat(&TokenKind::Plus) {
-                TypeVariance::Covariant
-            } else if self.eat(&TokenKind::Minus) {
-                TypeVariance::Contravariant
-            } else if self.eat(&TokenKind::Star) {
-                TypeVariance::Nonvariant
-            } else {
-                let _ = self.eat(&TokenKind::Bang);
-                TypeVariance::Invariant
-            };
-            let name = self.parse_ident("type parameter name expected");
-            self.check_declared_ident(&name, false);
-            let characteristics = self.parse_type_characteristics();
-            let mut bounds = Vec::new();
-            if self.eat(&TokenKind::KwExtends) {
-                bounds.push(self.parse_type());
-                while self.eat(&TokenKind::Plus) || self.eat(&TokenKind::KwExtends) {
-                    bounds.push(self.parse_type());
-                }
-            }
-            let end = self.prev_span();
-            params.push(TypeParam {
-                variance,
-                name,
-                characteristics,
-                bounds,
-                span: start.merge(end),
-            });
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
+        let mut params = vec![self.parse_type_param(allow_variance)];
+        while self.eat(&TokenKind::Comma) {
+            params.push(self.parse_type_param(allow_variance));
         }
-        self.expect_gt("'>' expected after type parameters");
+        self.expect_gt();
         params
     }
 
+    fn parse_type_param(&mut self, allow_variance: bool) -> TypeParam {
+        let start = self.la_span();
+        let explicit = match self.peek_kind(0) {
+            TokenKind::Plus => Some(TypeVariance::Covariant),
+            TokenKind::Minus => Some(TypeVariance::Contravariant),
+            TokenKind::Star => Some(TypeVariance::Nonvariant),
+            TokenKind::Bang => Some(TypeVariance::Invariant),
+            _ => None,
+        };
+        if explicit.is_some() {
+            self.advance();
+            if !allow_variance {
+                self.sem_err(
+                    start,
+                    "type-parameter variance is not allowed to be specified in this context",
+                );
+            }
+        }
+        let name = self.parse_declared_ident();
+        let characteristics = self.parse_type_characteristics();
+        let mut bounds = Vec::new();
+        while self.eat(&TokenKind::KwExtends) {
+            bounds.push(self.parse_type());
+        }
+        TypeParam {
+            variance: explicit.unwrap_or(TypeVariance::Invariant),
+            name,
+            characteristics,
+            bounds,
+            span: start.merge(self.prev_span()),
+        }
+    }
+
+    /// `{ "(" characteristic { "," characteristic } ")" }`
     pub(crate) fn parse_type_characteristics(&mut self) -> Vec<TypeCharacteristic> {
-        if !self.at(&TokenKind::LParen) {
-            return Vec::new();
-        }
-        let looks_like_char = matches!(
-            self.peek_kind(1),
-            TokenKind::EqEq | TokenKind::Bang | TokenKind::IntLit(_)
-        );
-        if !looks_like_char {
-            return Vec::new();
-        }
-        self.advance(); // (
         let mut chars = Vec::new();
-        while !self.at(&TokenKind::RParen) && !self.at_eof() {
-            if self.eat(&TokenKind::EqEq) {
-                chars.push(TypeCharacteristic::Equality);
-            } else if self.eat(&TokenKind::Bang) {
-                if self.eat(&TokenKind::KwNew) {
-                    chars.push(TypeCharacteristic::NoReference);
-                } else {
-                    self.error(
-                        self.current().span,
-                        "'new' expected after '!' in type characteristic",
-                    );
-                }
-            } else if let TokenKind::IntLit(s) = self.peek_kind(0).clone() {
-                let sp = self.advance().span;
-                match s.as_str() {
-                    "0" => chars.push(TypeCharacteristic::AutoInit),
-                    "00" => chars.push(TypeCharacteristic::NonEmpty),
-                    _ => self.error(sp, "invalid type characteristic (expected '0' or '00')"),
-                }
-            } else {
-                let sp = self.current().span;
-                self.error(sp, "invalid type characteristic");
-                self.advance();
-                break;
+        while self.eat(&TokenKind::LParen) {
+            self.parse_type_characteristic(&mut chars);
+            while self.eat(&TokenKind::Comma) {
+                self.parse_type_characteristic(&mut chars);
             }
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
+            self.expect(&TokenKind::RParen);
         }
-        self.expect(
-            &TokenKind::RParen,
-            "')' expected after type characteristics",
-        );
         chars
     }
 
+    fn parse_type_characteristic(&mut self, chars: &mut Vec<TypeCharacteristic>) {
+        const ONE_OF: &str = "should be one of == or 0 or 00 or !new";
+        if self.at_eof() {
+            self.invalid("TPCharOption");
+            return;
+        }
+        let tok = self.advance();
+        match &tok.kind {
+            TokenKind::EqEq => chars.push(TypeCharacteristic::Equality),
+            TokenKind::Bang => {
+                self.expect(&TokenKind::KwNew);
+                chars.push(TypeCharacteristic::NoReference);
+            }
+            TokenKind::IntLit(s) if s == "0" => chars.push(TypeCharacteristic::AutoInit),
+            TokenKind::IntLit(s) if s == "00" => chars.push(TypeCharacteristic::NonEmpty),
+            TokenKind::IntLit(s) if !s.starts_with("0x") => self.sem_err(
+                tok.span,
+                format!("unexpected type characteristic: '{s}' {ONE_OF}"),
+            ),
+            TokenKind::RParen | TokenKind::Comma => self.sem_err(
+                tok.span,
+                format!("extra comma or missing type characteristic: {ONE_OF}"),
+            ),
+            kind => self.sem_err(
+                tok.span,
+                format!(
+                    "illegal type characteristic: '{}' {ONE_OF}",
+                    token_text(kind)
+                ),
+            ),
+        }
+    }
+
     pub(crate) fn parse_type(&mut self) -> TypeExpr {
-        self.parse_type_with_cast_mode(false)
+        self.parse_type_in(TypeMode::Plain)
+    }
+
+    pub(crate) fn parse_new_type(&mut self) -> TypeExpr {
+        self.parse_type_in(TypeMode::New)
     }
 
     pub(crate) fn parse_cast_type(&mut self) -> TypeExpr {
-        self.parse_type_with_cast_mode(true)
+        self.parse_type_in(TypeMode::Cast)
     }
 
-    fn parse_type_with_cast_mode(&mut self, in_cast: bool) -> TypeExpr {
+    fn parse_type_in(&mut self, mode: TypeMode) -> TypeExpr {
         if !self.enter_depth() {
-            return TypeExpr::Infer(self.current().span);
+            return TypeExpr::Infer(self.la_span());
         }
-        let start = self.current().span;
-        let first = self.parse_single_type(in_cast);
-        let res = if let Some(arrow) = self.try_parse_arrow_kind() {
-            let ret = self.parse_type_with_cast_mode(in_cast);
-            let end = type_span(&ret);
-            let params = match first {
-                TypeExpr::Tuple { elems, .. } => elems,
-                other => vec![other],
+        let start = self.la_span();
+        // Only the outer parentheses separate the parameters of an arrow type: the parameter
+        // of `((A, B)) -> C` is one tuple.
+        let (first, paren_params) = if self.at(&TokenKind::LParen) {
+            self.parse_paren_type()
+        } else {
+            (self.parse_atom_type(mode), None)
+        };
+        let ty = if let Some(kind) = self.try_parse_arrow_kind() {
+            let ret = self.parse_type();
+            let params = match paren_params {
+                Some((params, ghosts)) => {
+                    for ghost in ghosts.into_iter().flatten() {
+                        self.sem_err(ghost, "arrow-type arguments may not be declared as 'ghost'");
+                    }
+                    params
+                }
+                None => vec![first],
             };
             TypeExpr::Arrow {
-                kind: arrow,
+                kind,
                 params,
                 ret: Box::new(ret),
-                span: start.merge(end),
+                span: start.merge(self.prev_span()),
             }
         } else {
             first
         };
         self.leave_depth();
-        res
+        ty
     }
 
     fn try_parse_arrow_kind(&mut self) -> Option<ArrowKind> {
-        if self.eat(&TokenKind::Arrow) {
-            Some(ArrowKind::Pure)
-        } else if self.eat(&TokenKind::PartialArrow) {
-            Some(ArrowKind::Partial)
-        } else if self.eat(&TokenKind::TotalArrow) {
-            Some(ArrowKind::Total)
-        } else {
-            None
-        }
+        let kind = match self.peek_kind(0) {
+            TokenKind::Arrow => ArrowKind::Pure,
+            TokenKind::PartialArrow => ArrowKind::Partial,
+            TokenKind::TotalArrow => ArrowKind::Total,
+            _ => return None,
+        };
+        self.advance();
+        Some(kind)
     }
 
-    fn parse_single_type(&mut self, in_cast: bool) -> TypeExpr {
-        let start = self.current().span;
-        if self.eat(&TokenKind::LParen) {
-            if self.eat(&TokenKind::RParen) {
-                return TypeExpr::Tuple {
-                    elems: Vec::new(),
-                    ghost_elems: Vec::new(),
-                    span: start.merge(self.prev_span()),
-                };
-            }
-            let mut ghost_elems = vec![self.eat(&TokenKind::KwGhost)];
-            let mut elems = vec![self.parse_type()];
-            let mut is_tuple = false;
-            while self.eat(&TokenKind::Comma) {
-                is_tuple = true;
-                if self.at(&TokenKind::RParen) {
+    /// `"(" [ [ "ghost" ] Type { "," [ "ghost" ] Type } ] ")"`: the type it denotes by itself,
+    /// and its elements with the position of each `ghost`.
+    #[allow(clippy::type_complexity)]
+    fn parse_paren_type(&mut self) -> (TypeExpr, Option<(Vec<TypeExpr>, Vec<Option<Span>>)>) {
+        let start = self.advance().span;
+        let mut elems = Vec::new();
+        let mut ghosts = Vec::new();
+        if self.at(&TokenKind::KwGhost) || self.at_type() {
+            loop {
+                ghosts.push(self.at(&TokenKind::KwGhost).then(|| self.advance().span));
+                elems.push(self.parse_type());
+                if !self.eat(&TokenKind::Comma) {
                     break;
                 }
-                ghost_elems.push(self.eat(&TokenKind::KwGhost));
-                elems.push(self.parse_type());
             }
-            let end = self.expect(&TokenKind::RParen, "')' expected in type");
-            if !is_tuple && !ghost_elems[0] && elems.len() == 1 {
-                return elems.pop().unwrap_or(TypeExpr::Infer(start));
-            }
-            return TypeExpr::Tuple {
-                elems,
-                ghost_elems,
-                span: start.merge(end),
-            };
         }
+        let end = self.expect(&TokenKind::RParen);
+        let ty = match (elems.as_slice(), ghosts.as_slice()) {
+            ([only], [None]) => only.clone(),
+            _ => TypeExpr::Tuple {
+                elems: elems.clone(),
+                ghost_elems: ghosts.iter().map(Option::is_some).collect(),
+                span: start.merge(end),
+            },
+        };
+        (ty, Some((elems, ghosts)))
+    }
 
+    fn parse_atom_type(&mut self, mode: TypeMode) -> TypeExpr {
+        let start = self.la_span();
         let prim = match self.peek_kind(0) {
             TokenKind::KwBool => Some("bool"),
             TokenKind::KwInt => Some("int"),
@@ -187,162 +220,278 @@ impl Parser<'_> {
             _ => None,
         };
         if let Some(name) = prim {
-            let sp = self.advance().span;
-            return TypeExpr::Primitive(name.to_owned(), sp);
+            self.advance();
+            return TypeExpr::Primitive(name.to_owned(), start);
         }
 
-        let coll = match self.peek_kind(0) {
-            TokenKind::KwSeq => Some("seq"),
-            TokenKind::KwSet => Some("set"),
-            TokenKind::KwIset => Some("iset"),
-            TokenKind::KwMultiset => Some("multiset"),
-            TokenKind::KwMap => Some("map"),
-            TokenKind::KwImap => Some("imap"),
+        let builtin = match self.peek_kind(0) {
+            TokenKind::KwSeq => Some("seq".to_owned()),
+            TokenKind::KwSet => Some("set".to_owned()),
+            TokenKind::KwIset => Some("iset".to_owned()),
+            TokenKind::KwMultiset => Some("multiset".to_owned()),
+            TokenKind::KwMap => Some("map".to_owned()),
+            TokenKind::KwImap => Some("imap".to_owned()),
+            TokenKind::Ident(name) if is_reserved_type_ident(name) => Some(name.clone()),
             _ => None,
         };
-        if let Some(name) = coll {
-            let ident_sp = self.advance().span;
-            let args = self.parse_named_type_args(in_cast);
-            let end = args.last().map_or(ident_sp, type_span);
+        if let Some(name) = builtin {
+            self.advance();
+            let args = self.parse_named_type_args(mode);
             return TypeExpr::Named {
-                path: vec![crate::model::ast::Ident {
-                    name: name.to_owned(),
-                    span: ident_sp,
-                }],
+                path: vec![Ident { name, span: start }],
                 args,
-                span: ident_sp.merge(end),
+                span: start.merge(self.prev_span()),
             };
         }
 
-        if is_ident_like(self.peek_kind(0)) {
-            let path = self.parse_qualified_ident("type name expected");
-            let args = self.parse_named_type_args(in_cast);
-            let end = args
-                .last()
-                .map_or_else(|| path.last().map_or(start, |i| i.span), type_span);
+        if starts_ident(self.peek_kind(0)) {
+            let mut path = vec![self.parse_ident()];
+            let mut args = self.parse_named_type_args(mode);
+            while (mode != TypeMode::New || args.is_empty()) && self.eat(&TokenKind::Dot) {
+                path.push(self.parse_ident_or_int());
+                let segment_args = self.parse_named_type_args(mode);
+                if !segment_args.is_empty() {
+                    args = segment_args;
+                }
+            }
             return TypeExpr::Named {
                 path,
                 args,
-                span: start.merge(end),
+                span: start.merge(self.prev_span()),
             };
         }
 
-        let sp = self.current().span;
-        self.error(sp, "type expected");
-        TypeExpr::Infer(sp)
+        self.invalid("TypeAndToken");
+        TypeExpr::Infer(start)
     }
 
-    /// After `as`/`is`, a `<` opens type arguments only if a matching `>` follows.
-    fn parse_named_type_args(&mut self, in_cast: bool) -> Vec<TypeExpr> {
-        if !in_cast || self.scan_type_args_end().is_some() {
-            self.parse_optional_type_args()
+    fn parse_named_type_args(&mut self, mode: TypeMode) -> Vec<TypeExpr> {
+        let is_instantiation = if mode == TypeMode::Cast {
+            self.looks_like_type_args()
+        } else {
+            self.scan_type_args().is_some()
+        };
+        if is_instantiation || (mode != TypeMode::Cast && self.at_empty_type_args()) {
+            self.parse_type_args()
         } else {
             Vec::new()
         }
     }
 
-    pub(crate) fn parse_optional_type_args(&mut self) -> Vec<TypeExpr> {
-        if !self.at(&TokenKind::Lt) || matches!(self.peek_kind(1), TokenKind::Minus) {
+    fn at_empty_type_args(&self) -> bool {
+        self.at(&TokenKind::Lt) && matches!(self.peek_kind(1), TokenKind::Gt)
+    }
+
+    /// `"<" Type { "," Type } ">"`
+    pub(crate) fn parse_type_args(&mut self) -> Vec<TypeExpr> {
+        self.expect(&TokenKind::Lt);
+        if self.at_gt() {
+            let sp = self.expect_gt();
+            self.sem_err(sp, "empty type parameter lists are not permitted");
             return Vec::new();
         }
-        self.advance(); // <
-        let mut args = Vec::new();
-        while !self.at_gt() && !self.at_eof() {
+        let mut args = vec![self.parse_type()];
+        while self.eat(&TokenKind::Comma) {
             args.push(self.parse_type());
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
         }
-        self.expect_gt("'>' expected after type arguments");
+        self.expect_gt();
         args
     }
 
+    /// In an expression, is the `<` that follows a name the start of type arguments? Like
+    /// Dafny, decide from the token after the matching `>`.
     pub(crate) fn looks_like_type_args(&self) -> bool {
-        let Some((end_idx, has_trailing_gt)) = self.scan_type_args_end() else {
-            return false;
-        };
-        let next = if has_trailing_gt {
-            Some(&TokenKind::Gt)
-        } else {
-            self.tokens.get(end_idx + 1).map(|t| &t.kind)
-        };
-        matches!(
-            next,
-            Some(
-                TokenKind::LParen
-                    | TokenKind::LBracket
-                    | TokenKind::At
-                    | TokenKind::Hash
+        self.scan_type_args().is_some_and(|end| {
+            matches!(
+                self.scan_kind(end),
+                TokenKind::Equiv
+                    | TokenKind::Implies
+                    | TokenKind::Explies
+                    | TokenKind::AndAnd
+                    | TokenKind::OrOr
                     | TokenKind::Dot
-                    | TokenKind::Comma
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::LBrace
+                    | TokenKind::At
                     | TokenKind::RParen
                     | TokenKind::RBracket
                     | TokenKind::RBrace
+                    | TokenKind::Comma
                     | TokenKind::Semi
-                    | TokenKind::Colon
-                    | TokenKind::ColonColon
+                    | TokenKind::KwThen
+                    | TokenKind::KwElse
+                    | TokenKind::KwCase
                     | TokenKind::EqEq
                     | TokenKind::Neq
+                    | TokenKind::KwAs
+                    | TokenKind::KwIs
+                    | TokenKind::FatArrow
+                    | TokenKind::KwBy
+                    | TokenKind::KwIn
+                    | TokenKind::Lt
+                    | TokenKind::Gt
+                    | TokenKind::Eof
+                    | TokenKind::KwDecreases
+                    | TokenKind::KwModifies
+                    | TokenKind::KwReads
+                    | TokenKind::KwRequires
+                    | TokenKind::KwEnsures
+                    | TokenKind::KwInvariant
+                    | TokenKind::KwWitness
+                    | TokenKind::KwFunction
+                    | TokenKind::KwPredicate
+                    | TokenKind::KwLeast
+                    | TokenKind::KwGreatest
+                    | TokenKind::KwInductive
+                    | TokenKind::KwTwostate
+                    | TokenKind::KwLemma
+                    | TokenKind::KwCopredicate
+                    | TokenKind::KwGhost
+                    | TokenKind::KwStatic
+                    | TokenKind::KwImport
+                    | TokenKind::KwExport
+                    | TokenKind::KwClass
+                    | TokenKind::KwTrait
+                    | TokenKind::KwDatatype
+                    | TokenKind::KwCodatatype
+                    | TokenKind::KwVar
+                    | TokenKind::KwConst
+                    | TokenKind::KwNewtype
+                    | TokenKind::KwType
+                    | TokenKind::KwIterator
+                    | TokenKind::KwMethod
+                    | TokenKind::KwColemma
+                    | TokenKind::KwConstructor
             )
+        })
+    }
+
+    fn scan_kind(&self, at: Cursor) -> &TokenKind {
+        match self.tokens.get(at.pos).map(|t| &t.kind) {
+            Some(TokenKind::ShiftRight) => &TokenKind::Gt,
+            Some(kind) => kind,
+            None => &TokenKind::Eof,
+        }
+    }
+
+    fn scan_next(&self, at: Cursor) -> Cursor {
+        let is_first_half = !at.in_shift
+            && self
+                .tokens
+                .get(at.pos)
+                .is_some_and(|t| t.kind == TokenKind::ShiftRight);
+        Cursor {
+            pos: at.pos + usize::from(!is_first_half),
+            in_shift: is_first_half,
+        }
+    }
+
+    /// If `"<" Type { "," Type } ">"` is next, the position after it.
+    fn scan_type_args(&self) -> Option<Cursor> {
+        if self.pending_gt {
+            return None;
+        }
+        self.scan_type_list(
+            Cursor {
+                pos: self.pos,
+                in_shift: false,
+            },
+            0,
         )
     }
 
-    fn scan_type_args_end(&self) -> Option<(usize, bool)> {
-        if !self.at(&TokenKind::Lt) {
+    fn scan_type_list(&self, at: Cursor, depth: usize) -> Option<Cursor> {
+        if *self.scan_kind(at) != TokenKind::Lt {
             return None;
         }
-        let mut i = self.pos + 1;
-        let mut angle_depth = 1_usize;
-        let mut paren_depth = 0_usize;
-        while let Some(tok) = self.tokens.get(i) {
-            match &tok.kind {
-                TokenKind::Lt => angle_depth += 1,
-                TokenKind::Gt | TokenKind::ShiftRight => {
-                    let close_count = if matches!(tok.kind, TokenKind::ShiftRight) {
-                        2
-                    } else {
-                        1
-                    };
-                    if angle_depth <= close_count && paren_depth == 0 {
-                        let has_trailing_gt =
-                            matches!(tok.kind, TokenKind::ShiftRight) && angle_depth == 1;
-                        return Some((i, has_trailing_gt));
-                    }
-                    angle_depth = angle_depth.saturating_sub(close_count);
-                }
-                TokenKind::LParen => paren_depth += 1,
-                TokenKind::RParen => {
-                    if paren_depth == 0 {
-                        return None;
-                    }
-                    paren_depth -= 1;
-                }
-                TokenKind::Comma
-                | TokenKind::Dot
-                | TokenKind::Arrow
-                | TokenKind::PartialArrow
-                | TokenKind::TotalArrow
-                | TokenKind::KwBool
-                | TokenKind::KwInt
-                | TokenKind::KwNat
-                | TokenKind::KwReal
-                | TokenKind::KwChar
-                | TokenKind::KwString
-                | TokenKind::KwOrdinal
-                | TokenKind::KwObject
-                | TokenKind::KwSeq
-                | TokenKind::KwSet
-                | TokenKind::KwIset
-                | TokenKind::KwMultiset
-                | TokenKind::KwMap
-                | TokenKind::KwImap
-                | TokenKind::KwGhost => {}
-                kind if ident_name(kind).is_some() => {}
-                _ => return None,
+        self.scan_type_sequence(self.scan_next(at), &TokenKind::Gt, depth)
+    }
+
+    fn scan_type_sequence(
+        &self,
+        mut at: Cursor,
+        close: &TokenKind,
+        depth: usize,
+    ) -> Option<Cursor> {
+        loop {
+            if *self.scan_kind(at) == TokenKind::KwGhost {
+                at = self.scan_next(at);
             }
-            i += 1;
+            at = self.scan_type(at, depth)?;
+            let kind = self.scan_kind(at);
+            if kind == close {
+                return Some(self.scan_next(at));
+            }
+            if *kind != TokenKind::Comma {
+                return None;
+            }
+            at = self.scan_next(at);
         }
-        None
+    }
+
+    fn scan_type(&self, at: Cursor, depth: usize) -> Option<Cursor> {
+        let mut at = self.scan_non_arrow_type(at, depth)?;
+        while matches!(
+            self.scan_kind(at),
+            TokenKind::Arrow | TokenKind::PartialArrow | TokenKind::TotalArrow
+        ) {
+            at = self.scan_non_arrow_type(self.scan_next(at), depth)?;
+        }
+        Some(at)
+    }
+
+    fn scan_non_arrow_type(&self, at: Cursor, depth: usize) -> Option<Cursor> {
+        if depth >= super::MAX_PARSER_DEPTH {
+            return None;
+        }
+        let mut next = self.scan_next(at);
+        match self.scan_kind(at) {
+            TokenKind::KwBool
+            | TokenKind::KwChar
+            | TokenKind::KwNat
+            | TokenKind::KwInt
+            | TokenKind::KwReal
+            | TokenKind::KwOrdinal
+            | TokenKind::KwString
+            | TokenKind::KwObject => Some(next),
+            TokenKind::KwSet
+            | TokenKind::KwIset
+            | TokenKind::KwMultiset
+            | TokenKind::KwSeq
+            | TokenKind::KwMap
+            | TokenKind::KwImap => self.scan_optional_type_list(next, depth),
+            TokenKind::Ident(name) if is_reserved_type_ident(name) => {
+                self.scan_optional_type_list(next, depth)
+            }
+            TokenKind::LParen => {
+                if *self.scan_kind(next) == TokenKind::RParen {
+                    Some(self.scan_next(next))
+                } else {
+                    self.scan_type_sequence(next, &TokenKind::RParen, depth + 1)
+                }
+            }
+            kind if is_ident_like(kind) => loop {
+                next = self.scan_optional_type_list(next, depth)?;
+                if *self.scan_kind(next) != TokenKind::Dot {
+                    return Some(next);
+                }
+                next = self.scan_next(next);
+                if !is_ident_like(self.scan_kind(next)) {
+                    return None;
+                }
+                next = self.scan_next(next);
+            },
+            _ => None,
+        }
+    }
+
+    fn scan_optional_type_list(&self, at: Cursor, depth: usize) -> Option<Cursor> {
+        if *self.scan_kind(at) == TokenKind::Lt {
+            self.scan_type_list(at, depth + 1)
+        } else {
+            Some(at)
+        }
     }
 }
 
@@ -352,5 +501,49 @@ pub(crate) fn type_span(ty: &TypeExpr) -> Span {
         TypeExpr::Named { span, .. }
         | TypeExpr::Tuple { span, .. }
         | TypeExpr::Arrow { span, .. } => *span,
+    }
+}
+
+/// The type as Dafny writes it in messages.
+pub(crate) fn type_to_string(ty: &TypeExpr) -> String {
+    let join = |types: &[TypeExpr]| {
+        types
+            .iter()
+            .map(type_to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match ty {
+        TypeExpr::Primitive(name, _) => name.clone(),
+        TypeExpr::Infer(_) => "?".to_owned(),
+        TypeExpr::Named { path, args, .. } => {
+            let name = path
+                .iter()
+                .map(|id| id.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            if args.is_empty() {
+                name
+            } else {
+                format!("{name}<{}>", join(args))
+            }
+        }
+        TypeExpr::Tuple { elems, .. } => format!("({})", join(elems)),
+        TypeExpr::Arrow {
+            kind, params, ret, ..
+        } => {
+            let arrow = match kind {
+                ArrowKind::Total => "~>",
+                ArrowKind::Partial => "-->",
+                ArrowKind::Pure => "->",
+            };
+            let params = match params.as_slice() {
+                [only] if !matches!(only, TypeExpr::Tuple { .. } | TypeExpr::Arrow { .. }) => {
+                    type_to_string(only)
+                }
+                many => format!("({})", join(many)),
+            };
+            format!("{params} {arrow} {}", type_to_string(ret))
+        }
     }
 }
