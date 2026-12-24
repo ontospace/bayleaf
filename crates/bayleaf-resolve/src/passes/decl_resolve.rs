@@ -6856,7 +6856,7 @@ fn collect_expr_calls_with_skip(
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
-        | TypedExprKind::ConstRef(_, _, Some(e)) => {
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => {
             collect_expr_calls_with_skip(e, funcs, methods, skip_self);
         }
         TypedExprKind::Binary { left, right, .. }
@@ -7151,6 +7151,7 @@ fn collect_stmt_calls(
             collect_expr_slice_calls(values, funcs, methods);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}

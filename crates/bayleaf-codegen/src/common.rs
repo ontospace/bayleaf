@@ -1017,6 +1017,7 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
@@ -1348,6 +1349,7 @@ fn collect_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Break { .. }
@@ -1469,7 +1471,7 @@ fn collect_pattern_refs(pat: &TypedPattern, out: &mut VecDeque<DefId>) {
 
 fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
     match &expr.kind {
-        TypedExprKind::ConstRef(id, _, r) => {
+        TypedExprKind::ConstRef(id, _, r, _) => {
             out.push_back(*id);
             if let Some(rec) = r {
                 collect_expr_refs(rec, out);

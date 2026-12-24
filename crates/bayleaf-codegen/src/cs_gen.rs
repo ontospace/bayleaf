@@ -2197,7 +2197,7 @@ pub(crate) fn cs_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Str
         }
         TypedExprKind::StringLit(s, raw_units) => Ok(cs_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             cs_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(g.this_override.as_deref().unwrap_or("this").to_owned()),

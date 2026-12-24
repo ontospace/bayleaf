@@ -227,7 +227,7 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
-        | TypedExprKind::ConstRef(_, _, Some(e)) => f(e),
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => f(e),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -361,7 +361,7 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -388,7 +388,7 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
-        | TypedExprKind::ConstRef(_, _, Some(e)) => f(e),
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => f(e),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -522,7 +522,7 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -784,6 +784,7 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
             visit_stmts_parts(body, f);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -2094,6 +2095,7 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             false
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => false,

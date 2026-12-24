@@ -93,6 +93,16 @@ pub struct LowerCtx<'a> {
     pub type_ctor_decls: BTreeMap<String, usize>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
+    /// The procedures that assume a value for [`CTOR_THIS`]; it is null in all others.
+    pub(super) ctor_this_procs: HashSet<String>,
+    /// Class and trait type parameters, with the declaring type and the position in its list.
+    class_type_params: HashMap<u32, (DefId, usize)>,
+    /// Set while the tag of an owner type argument is lowered; see [`Self::owner_tag_expr`].
+    class_tags_from_this: bool,
+    /// The `$TyArgOf` functions in use, with the declaring type and the position of the parameter.
+    ty_arg_fns: BTreeMap<String, (DefId, usize)>,
+    /// The class instantiation that each `$RefTypeTag` value stands for.
+    ref_tag_classes: std::cell::RefCell<BTreeMap<i64, (DefId, Vec<Ty>)>>,
     pub no_ref_type_params: HashSet<u32>,
     pub no_ref_opaques: HashSet<DefId>,
     type_param_defaults: HashMap<u32, DefaultValue>,
@@ -198,8 +208,23 @@ pub fn default_related_message(kind: &str, message: &str) -> &'static str {
     }
 }
 
+/// The object that the current constructor makes. The heap has it as allocated from the start, but
+/// its consts get their values at `new;`: only then can they refer to newer objects. The
+/// allocation axioms of the consts thus leave this object out.
+pub(super) const CTOR_THIS: &str = "$CtorThis";
+
+/// True if `c` is a member of the values of its declaring type.
+pub(super) const fn const_has_receiver(c: &bayleaf_resolve::ConstHir) -> bool {
+    !c.is_static && c.enclosing_type.is_some()
+}
+
+fn ty_mentions_param(ty: &Ty, param: u32) -> bool {
+    let probe = [(param, Ty::Error)];
+    ty.substitute_params(&probe) != *ty
+}
+
 pub(super) fn const_boogie_name(c: &bayleaf_resolve::hir::ConstHir) -> String {
-    if !c.is_static && c.enclosing_type.is_some() {
+    if const_has_receiver(c) {
         format!("{}#const", c.boogie_name)
     } else {
         c.boogie_name.clone()
@@ -267,6 +292,19 @@ impl DefaultValues for LowerCtx<'_> {
             _ => DefaultValue::Compiled,
         }
     }
+}
+
+/// Maps each type parameter of a class or trait to its declaring type and its index there.
+fn collect_class_type_params(
+    program: &bayleaf_resolve::ResolvedProgram,
+) -> HashMap<u32, (DefId, usize)> {
+    program
+        .classes
+        .iter()
+        .map(|c| (c.id, &c.type_params))
+        .chain(program.traits.iter().map(|t| (t.id, &t.type_params)))
+        .flat_map(|(id, tps)| tps.iter().enumerate().map(move |(i, tp)| (tp.id, (id, i))))
+        .collect()
 }
 
 impl<'a> LowerCtx<'a> {
@@ -366,6 +404,11 @@ impl<'a> LowerCtx<'a> {
             type_ctor_decls: BTreeMap::new(),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
+            ctor_this_procs: HashSet::new(),
+            class_type_params: collect_class_type_params(&prog.program),
+            class_tags_from_this: false,
+            ty_arg_fns: BTreeMap::new(),
+            ref_tag_classes: std::cell::RefCell::new(BTreeMap::new()),
             no_ref_type_params,
             no_ref_opaques,
             type_param_defaults,
@@ -439,22 +482,12 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn find_declaring_trait_field(&self, extends: &[Ty], field: &str) -> Option<String> {
-        for tid in self.collect_trait_ancestors(extends).into_iter().rev() {
-            if let Some(t) = self.traits_by_id.get(&tid) {
-                let has_field = t.fields.iter().any(|f| f.name == field)
-                    || t.consts.iter().any(|cid| {
-                        self.prog
-                            .program
-                            .consts
-                            .iter()
-                            .any(|k| k.id == *cid && k.name == field)
-                    });
-                if has_field {
-                    return Some(t.boogie_name.clone());
-                }
-            }
-        }
-        None
+        self.collect_trait_ancestors(extends)
+            .into_iter()
+            .rev()
+            .filter_map(|tid| self.traits_by_id.get(&tid))
+            .find(|t| t.fields.iter().any(|f| f.name == field))
+            .map(|t| t.boogie_name.clone())
     }
 
     fn find_declaring_refined_class_field(&self, cid: DefId, field: &str) -> Option<String> {
@@ -509,6 +542,182 @@ impl<'a> LowerCtx<'a> {
         let name = self.resolve_field_boogie_name(owner, rec_ty, field);
         self.extra_fields.insert(name.clone());
         name
+    }
+
+    /// The type parameters of the type `owner`.
+    pub(super) fn type_params_of(&self, owner: DefId) -> &'a [TypeParamHir] {
+        if let Some(d) = self.datatypes_by_id.get(&owner) {
+            return &d.type_params;
+        }
+        if let Some(c) = self.classes_by_id.get(&owner) {
+            return &c.type_params;
+        }
+        if let Some(t) = self.traits_by_id.get(&owner) {
+            return &t.type_params;
+        }
+        if let Some(n) = self.newtypes_by_id.get(&owner) {
+            return &n.type_params;
+        }
+        self.prog
+            .program
+            .opaques
+            .iter()
+            .find(|o| o.id == owner)
+            .map_or(&[], |o| &o.type_params)
+    }
+
+    /// The type parameters of the declaring type that a member takes as tag parameters. An
+    /// instance member of a class or trait takes none: the object determines them.
+    pub(super) fn owner_tag_params(
+        &self,
+        owner: Option<DefId>,
+        is_static: bool,
+    ) -> &'a [TypeParamHir] {
+        match owner {
+            Some(o)
+                if is_static
+                    || !(self.classes_by_id.contains_key(&o)
+                        || self.traits_by_id.contains_key(&o)
+                        || self.newtypes_by_id.contains_key(&o)) =>
+            {
+                self.type_params_of(o)
+            }
+            _ => &[],
+        }
+    }
+
+    /// The tag parameters of `f`: those of the declaring type, then its own.
+    pub(super) fn fn_tag_params(&self, f: &FunctionHir) -> Vec<TypeParamHir> {
+        self.owner_tag_params(f.enclosing_datatype, f.is_static)
+            .iter()
+            .chain(&f.type_params)
+            .cloned()
+            .collect()
+    }
+
+    /// The tag of a type argument of a member's declaring type. A type parameter of the enclosing
+    /// class has no tag variable in an instance member; its tag is then a function of `this`.
+    pub(super) fn owner_tag_expr(&mut self, ty: &Ty) -> BoogieExpr {
+        let prev = std::mem::replace(&mut self.class_tags_from_this, true);
+        let tag = self.type_tag_expr(ty);
+        self.class_tags_from_this = prev;
+        tag
+    }
+
+    pub(super) fn owner_tag_args(
+        &mut self,
+        owner: Option<DefId>,
+        is_static: bool,
+        owner_args: &[Ty],
+    ) -> Vec<BoogieExpr> {
+        (0..self.owner_tag_params(owner, is_static).len())
+            .map(|i| self.owner_tag_expr(owner_args.get(i).unwrap_or(&Ty::Int)))
+            .collect()
+    }
+
+    /// The tag arguments of a call of `f`, in the order of [`Self::fn_tag_params`].
+    pub(super) fn fn_tag_args(
+        &mut self,
+        f: &FunctionHir,
+        owner_args: &[Ty],
+        type_args: &[Ty],
+    ) -> Vec<BoogieExpr> {
+        let mut tags = self.owner_tag_args(f.enclosing_datatype, f.is_static, owner_args);
+        for i in 0..f.type_params.len() {
+            tags.push(self.type_tag_expr(type_args.get(i).unwrap_or(&Ty::Int)));
+        }
+        tags
+    }
+
+    /// Binds the tags of the callee's declaring type while its specification is lowered at a call.
+    /// `tags` comes from [`Self::owner_tag_args`]; it is empty when the receiver determines them.
+    pub(super) fn bind_owner_tags(&mut self, owner: Option<DefId>, tags: Vec<BoogieExpr>) {
+        let Some(owner) = owner else {
+            return;
+        };
+        let mut tags = tags.into_iter();
+        for tp in self.type_params_of(owner) {
+            match tags.next() {
+                Some(tag) => self.active_type_param_tags.insert(tp.id, tag),
+                None => self.active_type_param_tags.remove(&tp.id),
+            };
+        }
+    }
+
+    /// True if the tag of `ty`, as an owner type argument, is a function of `this`.
+    pub(super) fn owner_tag_mentions_this(&self, ty: &Ty) -> bool {
+        self.class_type_params.iter().any(|(tp, _)| {
+            !self.active_type_param_tags.contains_key(tp) && ty_mentions_param(ty, *tp)
+        })
+    }
+
+    /// The type of `this` in the members of `owner`.
+    pub(super) fn owner_self_ty(&self, owner: DefId) -> Option<Ty> {
+        let args: Vec<Ty> = self
+            .type_params_of(owner)
+            .iter()
+            .map(|tp| Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            })
+            .collect();
+        if let Some(d) = self.datatypes_by_id.get(&owner) {
+            return Some(Ty::Datatype {
+                id: owner,
+                name: d.name.clone(),
+                args,
+            });
+        }
+        if let Some(c) = self.classes_by_id.get(&owner) {
+            return Some(Ty::Class {
+                id: owner,
+                name: c.name.clone(),
+                args,
+                nullable: false,
+            });
+        }
+        if let Some(t) = self.traits_by_id.get(&owner) {
+            return Some(Ty::Trait {
+                id: owner,
+                name: t.name.clone(),
+                args,
+                nullable: false,
+            });
+        }
+        if let Some(n) = self.newtypes_by_id.get(&owner) {
+            return Some(Ty::Newtype {
+                id: owner,
+                name: n.name.clone(),
+                base: Box::new(n.base.clone()),
+            });
+        }
+        self.prog
+            .program
+            .opaques
+            .iter()
+            .find(|o| o.id == owner)
+            .map(|o| Ty::Opaque {
+                id: owner,
+                name: o.name.clone(),
+                args,
+            })
+    }
+
+    /// The application of the function of `c` to its tag arguments and `this`. A const without
+    /// parameters is a Boogie constant.
+    pub(super) fn const_app(
+        &mut self,
+        c: &bayleaf_resolve::ConstHir,
+        owner_args: &[Ty],
+        this: Option<BoogieExpr>,
+    ) -> BoogieExpr {
+        let mut args = self.owner_tag_args(c.enclosing_type, c.is_static, owner_args);
+        args.extend(this);
+        if args.is_empty() {
+            BoogieExpr::var(const_boogie_name(c))
+        } else {
+            BoogieExpr::app(const_boogie_name(c), args)
+        }
     }
 
     pub fn fresh_var(&mut self, prefix: &str) -> String {
@@ -590,8 +799,14 @@ impl<'a> LowerCtx<'a> {
         {
             return e.clone();
         }
-        if matches!(*eff_ty, Ty::Nat) {
-            return self.type_tag_expr(&Ty::Int);
+        if self.class_tags_from_this
+            && let Ty::TypeParam { id, .. } = &*eff_ty
+            && let Some(&(owner, idx)) = self.class_type_params.get(id)
+            && let Some(this) = self.cur_this.clone()
+        {
+            let name = format!("$TyArgOf_{}_{idx}", owner.0);
+            self.ty_arg_fns.insert(name.clone(), (owner, idx));
+            return BoogieExpr::app(name, vec![this]);
         }
         if let Some(ctor_tag) = self.try_compound_type_tag(&eff_ty) {
             return ctor_tag;
@@ -632,6 +847,24 @@ impl<'a> LowerCtx<'a> {
         c.is_opaque || self.has_hide_all || self.hidden_defs.contains(&c.id)
     }
 
+    /// The Boolean constant that `reveal` assumes for `target`. An opaque const that has parameters
+    /// has none; see [`expr::const_definition_at`].
+    pub(super) fn reveal_flag(&self, target: DefId) -> Option<String> {
+        if let Some(f) = self.functions_by_id.get(&target) {
+            return self
+                .fn_is_reveal_guarded(f)
+                .then(|| format!("reveal_{}", f.boogie_name));
+        }
+        let c = self.consts_by_id.get(&target)?;
+        let per_use = c.is_opaque
+            && (const_has_receiver(c)
+                || !self
+                    .owner_tag_params(c.enclosing_type, c.is_static)
+                    .is_empty());
+        (!per_use && self.const_is_reveal_guarded(c))
+            .then(|| format!("reveal_{}", const_boogie_name(c)))
+    }
+
     #[must_use]
     pub fn trait_is_ref_trait(&self, id: DefId) -> bool {
         let Some(tr) = self.traits_by_id.get(&id) else {
@@ -652,6 +885,55 @@ impl<'a> LowerCtx<'a> {
                     .get(&aid)
                     .is_some_and(|a| has_obj(&a.extends))
             })
+    }
+
+    /// False if `ty` can be a type without values.
+    pub(super) fn is_known_nonempty_ty(&self, ty: &Ty) -> bool {
+        self.is_known_nonempty_ty_rec(ty, &mut HashSet::new())
+    }
+
+    fn is_known_nonempty_ty_rec(&self, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+        use bayleaf_resolve::TypedWitness;
+        if self.is_auto_init_ty(ty) {
+            return true;
+        }
+        let (witness, base) = match ty {
+            Ty::Class { .. }
+            | Ty::Trait { .. }
+            | Ty::Array { .. }
+            | Ty::Object { .. }
+            | Ty::TypeParam { .. }
+            | Ty::Opaque { .. } => return true,
+            Ty::Tuple(es) => {
+                return es.iter().all(|e| self.is_known_nonempty_ty_rec(e, visited));
+            }
+            Ty::Arrow { ret, .. } => return self.is_known_nonempty_ty_rec(ret, visited),
+            Ty::Datatype { id, args, .. } => {
+                let Some(dt) = self.datatypes_by_id.get(id) else {
+                    return false;
+                };
+                if !visited.insert(*id) {
+                    return dt.is_codatatype;
+                }
+                let mapping = type_param_mapping(&dt.type_params, args);
+                let found = dt.ctors.iter().any(|c| {
+                    c.params.iter().all(|p| {
+                        let pty = p.ty.substitute_params(&mapping);
+                        self.is_known_nonempty_ty_rec(&pty, visited)
+                    })
+                });
+                visited.remove(id);
+                return found;
+            }
+            Ty::Subset { id, base, .. } => (self.subsets_by_id.get(id).map(|s| &s.witness), base),
+            Ty::Newtype { id, base, .. } => (self.newtypes_by_id.get(id).map(|n| &n.witness), base),
+            _ => return false,
+        };
+        match witness {
+            Some(TypedWitness::Star) => false,
+            Some(TypedWitness::Expr(_)) => true,
+            Some(TypedWitness::Default) | None => self.is_known_nonempty_ty_rec(base, visited),
+        }
     }
 
     #[must_use]
@@ -1371,6 +1653,10 @@ impl<'a> LowerCtx<'a> {
             }
             _ => return None,
         };
+        let class_inst = match ty.unwrap_subset_base() {
+            Ty::Class { id, args, .. } => Some((*id, args.clone())),
+            _ => None,
+        };
         let mut map = self.concrete_ref_type_tags.borrow_mut();
         if let Some(&tag) = map.get(&key) {
             return Some(tag);
@@ -1382,6 +1668,9 @@ impl<'a> LowerCtx<'a> {
             1_000_000 + next
         };
         map.insert(key, tag);
+        if let Some(inst) = class_inst {
+            self.ref_tag_classes.borrow_mut().insert(tag, inst);
+        }
         Some(tag)
     }
 

@@ -2442,7 +2442,7 @@ pub(crate) fn java_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String,
         }
         TypedExprKind::StringLit(s, raw_units) => Ok(java_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             java_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(java_this(g)),

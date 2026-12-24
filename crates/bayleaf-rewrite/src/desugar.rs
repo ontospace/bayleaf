@@ -525,7 +525,7 @@ fn match_is_syntactically_exhaustive(
 
 fn is_trivial_for_bound(expr: &TypedExpr, body: Option<&[TypedStmt]>) -> bool {
     match &expr.kind {
-        TypedExprKind::IntLit(_) | TypedExprKind::ConstRef(_, _, None) => true,
+        TypedExprKind::IntLit(_) | TypedExprKind::ConstRef(_, _, None, _) => true,
         TypedExprKind::Local(id, _) => !body.is_some_and(|stmts| stmts_modify_local(stmts, *id)),
         _ => false,
     }
@@ -584,6 +584,7 @@ fn stmt_modifies_local(stmt: &TypedStmt, target: LocalId) -> bool {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
@@ -1173,6 +1174,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             desugar_stmt_list(ctx, body);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -1312,7 +1314,16 @@ fn calc_step_expr(
 fn same_calc_k(a: &TypedExpr, b: &TypedExpr) -> bool {
     match (&a.kind, &b.kind) {
         (TypedExprKind::Local(id1, _), TypedExprKind::Local(id2, _)) => id1 == id2,
-        (TypedExprKind::ConstRef(d1, _, _), TypedExprKind::ConstRef(d2, _, _)) => d1 == d2,
+        (TypedExprKind::ConstRef(d1, _, r1, t1), TypedExprKind::ConstRef(d2, _, r2, t2)) => {
+            d1 == d2
+                && t1 == t2
+                && match (r1, r2) {
+                    (Some(r1), Some(r2)) => same_calc_k(r1, r2),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (TypedExprKind::This, TypedExprKind::This) => true,
         (TypedExprKind::IntLit(s1), TypedExprKind::IntLit(s2)) => s1 == s2,
         (TypedExprKind::Unary { op: o1, expr: e1 }, TypedExprKind::Unary { op: o2, expr: e2 }) => {
             o1 == o2 && same_calc_k(e1, e2)
@@ -1524,9 +1535,22 @@ fn subst_expr_type_params(expr: &TypedExpr, mapping: &[(u32, Ty)]) -> TypedExpr 
         TypedExprKind::Cast { to: ty, .. } | TypedExprKind::IsType { target: ty, .. } => {
             *ty = ty.substitute_params(mapping);
         }
-        TypedExprKind::DatatypeCtor { type_args, .. }
-        | TypedExprKind::FunctionCall { type_args, .. } => {
+        TypedExprKind::DatatypeCtor { type_args, .. } => {
             for ta in type_args {
+                *ta = ta.substitute_params(mapping);
+            }
+        }
+        TypedExprKind::FunctionCall {
+            owner_args,
+            type_args,
+            ..
+        } => {
+            for ta in owner_args.iter_mut().chain(type_args) {
+                *ta = ta.substitute_params(mapping);
+            }
+        }
+        TypedExprKind::ConstRef(_, _, _, owner_args) => {
+            for ta in owner_args {
                 *ta = ta.substitute_params(mapping);
             }
         }
@@ -1578,6 +1602,7 @@ fn subst_expr_type_params(expr: &TypedExpr, mapping: &[(u32, Ty)]) -> TypedExpr 
             | TypedExprKind::Fresh { .. }
             | TypedExprKind::Allocated(_)
             | TypedExprKind::FieldRead { .. }
+            | TypedExprKind::ConstRef(..)
             | TypedExprKind::ArrayLength { .. }
             | TypedExprKind::Cast { .. }
             | TypedExprKind::IsType { .. }

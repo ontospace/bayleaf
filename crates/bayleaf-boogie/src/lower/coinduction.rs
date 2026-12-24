@@ -122,6 +122,7 @@ fn collect_unguarded_calls(
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
             collect_unguarded_calls(ctx, e, false, target_scc, out);
         }

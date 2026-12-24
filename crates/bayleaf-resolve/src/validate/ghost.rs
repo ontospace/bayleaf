@@ -341,7 +341,7 @@ fn check_expr_sem(
                 ));
             }
         }
-        TypedExprKind::ConstRef(cid, name, r) => {
+        TypedExprKind::ConstRef(cid, name, r, _) => {
             if let Some(rec) = r {
                 check_expr_sem(ctx, meta, sc, ghosts, rec, diags);
             }
@@ -358,6 +358,7 @@ fn check_expr_sem(
             receiver,
             prefix_k,
             args,
+            ..
         } => {
             if let Some(f) = ctx.function(*func) {
                 check_def_type_args(
@@ -1162,6 +1163,7 @@ fn check_stmt_sem(
         }
         TypedStmtKind::MethodCall {
             method,
+            owner_args: _,
             type_args,
             receiver,
             prefix_k,
@@ -1565,6 +1567,7 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -1805,6 +1808,7 @@ fn stmt_is_ghost_only_with_locals(
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::While { body: None, .. }
         | TypedStmtKind::For { body: None, .. } => true,
@@ -2016,7 +2020,7 @@ fn expr_references_ghost(
 ) -> bool {
     match &expr.kind {
         TypedExprKind::Local(id, _) => ghosts.contains(id),
-        TypedExprKind::ConstRef(cid, _, r) => {
+        TypedExprKind::ConstRef(cid, _, r, _) => {
             meta.ghost_consts.contains(cid)
                 || r.as_ref()
                     .is_some_and(|rec| expr_references_ghost(ctx, meta, ghosts, rec))

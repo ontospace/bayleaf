@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::model::hir::{ResolvedProgram, TypeParamHir};
-use crate::model::scope::ResolverCtx;
+use crate::model::scope::{LateConst, ResolverCtx};
 use crate::model::types::{DefId, Ty};
 
 /// Look up a field, const, or function member on a resolved type (walking parent `extends` traits).
@@ -233,6 +233,18 @@ fn trait_contains(
         })
 }
 
+fn late_const(ctx: &ResolverCtx, rec_ty: &Ty, name: &str) -> Option<LateConst> {
+    let id = crate::passes::expr_resolve::lookup_const_on_ty(ctx, rec_ty, name)?;
+    let c = ctx.const_decl(id)?;
+    Some(LateConst {
+        rec_ty: rec_ty.clone(),
+        name: name.to_owned(),
+        id,
+        is_static: c.is_static,
+        owner_args: crate::passes::expr_resolve::const_owner_args(ctx, rec_ty, c),
+    })
+}
+
 /// Fixed-point solver for deferred member/call constraints (`--type-system-refresh` & proxy receivers).
 pub fn solve_deferred_members(ctx: &mut ResolverCtx) {
     let deferred_in = std::mem::take(&mut ctx.deferred_in_bounds);
@@ -277,7 +289,9 @@ pub fn solve_deferred_members(ctx: &mut ResolverCtx) {
         if matches!(rec, Ty::Error | Ty::Proxy(_)) {
             continue;
         }
-        if lookup_member_type_on_ty(ctx, &rec, &item.member).is_none() {
+        if let Some(late) = late_const(ctx, &rec, &item.member) {
+            ctx.late_consts.push(late);
+        } else if lookup_member_type_on_ty(ctx, &rec, &item.member).is_none() {
             let kind = if item.is_call {
                 "method/function"
             } else {

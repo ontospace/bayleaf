@@ -129,6 +129,7 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
@@ -525,7 +526,7 @@ pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_mentions_any_local(inner, ids),
+        | TypedExprKind::ConstRef(_, _, Some(inner), _) => expr_mentions_any_local(inner, ids),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -986,7 +987,7 @@ pub fn empty_collection_quantifier<'a>(
 
 fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
     match &e.kind {
-        TypedExprKind::ConstRef(id, _, r) => {
+        TypedExprKind::ConstRef(id, _, r, _) => {
             out.push(*id);
             if let Some(rec) = r {
                 collect_const_deps(rec, out);
@@ -1153,7 +1154,7 @@ pub fn expr_uses_this(e: &TypedExpr) -> bool {
         | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::StmtExpr { expr: inner, .. }
-        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_uses_this(inner),
+        | TypedExprKind::ConstRef(_, _, Some(inner), _) => expr_uses_this(inner),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -1474,7 +1475,7 @@ fn collect_free_locals_rec(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
-        | TypedExprKind::ConstRef(_, _, Some(e)) => collect_free_locals_rec(e, bound, seen, out),
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => collect_free_locals_rec(e, bound, seen, out),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -1679,12 +1680,14 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
         },
         TypedExprKind::FunctionCall {
             func,
+            owner_args,
             type_args,
             receiver,
             prefix_k,
             args,
         } => TypedExprKind::FunctionCall {
             func: *func,
+            owner_args: owner_args.clone(),
             type_args: type_args.clone(),
             receiver: receiver.as_deref().map(boxed),
             prefix_k: prefix_k.as_deref().map(boxed),
@@ -1740,9 +1743,12 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             datatype: *datatype,
             field_name: field_name.clone(),
         },
-        TypedExprKind::ConstRef(id, name, receiver) => {
-            TypedExprKind::ConstRef(*id, name.clone(), receiver.as_deref().map(boxed))
-        }
+        TypedExprKind::ConstRef(id, name, receiver, owner_args) => TypedExprKind::ConstRef(
+            *id,
+            name.clone(),
+            receiver.as_deref().map(boxed),
+            owner_args.clone(),
+        ),
         other => other.clone(),
     }
 }
@@ -1821,8 +1827,8 @@ fn expr_is_runtime_constraint(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> boo
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
         | TypedExprKind::Null
-        | TypedExprKind::ConstRef(_, _, None) => true,
-        TypedExprKind::ConstRef(_, _, Some(r)) => expr_is_runtime_constraint(cp, r),
+        | TypedExprKind::ConstRef(_, _, None, _) => true,
+        TypedExprKind::ConstRef(_, _, Some(r), _) => expr_is_runtime_constraint(cp, r),
         _ => false,
     }
 }

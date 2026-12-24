@@ -806,7 +806,7 @@ fn constraint_expr_uses_ghost(
                 return;
             }
             match &expr.kind {
-                TypedExprKind::ConstRef(cid, _, _) if self.ghost_consts.contains(cid) => {
+                TypedExprKind::ConstRef(cid, _, _, _) if self.ghost_consts.contains(cid) => {
                     self.found = true;
                 }
                 TypedExprKind::FunctionCall { func, .. }

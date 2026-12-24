@@ -459,11 +459,12 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u32(cid);
                 self.h.update_str(name);
             }
-            TypedExprKind::ConstRef(id, name, recv) => {
+            TypedExprKind::ConstRef(id, name, recv, owner_args) => {
                 self.h.update_u8(7);
                 self.def_ref(*id);
                 self.h.update_str(name);
                 self.hash_opt_expr(recv.as_deref());
+                self.hash_tys(owner_args);
             }
             TypedExprKind::This => self.h.update_u8(8),
             TypedExprKind::Null => self.h.update_u8(9),
@@ -605,6 +606,7 @@ impl<'a> HashCtx<'a> {
             }
             TypedExprKind::FunctionCall {
                 func,
+                owner_args,
                 type_args,
                 receiver,
                 prefix_k,
@@ -612,6 +614,7 @@ impl<'a> HashCtx<'a> {
             } => {
                 self.h.update_u8(29);
                 self.def_ref(*func);
+                self.hash_tys(owner_args);
                 self.hash_tys(type_args);
                 self.hash_opt_expr(receiver.as_deref());
                 self.hash_opt_expr(prefix_k.as_deref());
@@ -842,6 +845,7 @@ impl<'a> HashCtx<'a> {
             TypedAssignLhs::Field {
                 receiver,
                 owner,
+                const_id,
                 field,
                 ty,
                 ..
@@ -849,6 +853,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(2);
                 self.hash_expr(receiver);
                 self.opt(*owner, Self::def_ref);
+                self.opt(*const_id, Self::def_ref);
                 self.h.update_str(field);
                 self.hash_ty(ty);
             }
@@ -883,6 +888,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(1);
                 self.hash_stmts(xs);
             }
+            TypedStmtKind::ConstructorDivider => self.h.update_u8(28),
             TypedStmtKind::VarDecl { vars, init } => {
                 self.h.update_u8(2);
                 self.seq(vars, Self::hash_var_decl);
@@ -914,6 +920,7 @@ impl<'a> HashCtx<'a> {
             }
             TypedStmtKind::MethodCall {
                 method,
+                owner_args,
                 type_args,
                 receiver,
                 prefix_k,
@@ -923,6 +930,7 @@ impl<'a> HashCtx<'a> {
             } => {
                 self.h.update_u8(5);
                 self.def_ref(*method);
+                self.hash_tys(owner_args);
                 self.hash_tys(type_args);
                 self.hash_opt_expr(receiver.as_ref());
                 self.hash_opt_expr(prefix_k.as_deref());
@@ -1023,7 +1031,11 @@ impl<'a> HashCtx<'a> {
                 self.hash_expr(expr);
                 self.hash_opt_expr(msg.as_ref());
             }
-            TypedStmtKind::Reveal { targets, labels } => {
+            TypedStmtKind::Reveal {
+                targets,
+                consts,
+                labels,
+            } => {
                 self.h.update_u8(16);
                 if targets.is_empty() || !labels.is_empty() {
                     self.conservative_all_bodies = true;
@@ -1033,6 +1045,7 @@ impl<'a> HashCtx<'a> {
                     self.reveals.insert(t);
                     self.def_ref(t);
                 }
+                self.hash_exprs(consts);
                 self.h.update_usize(labels.len());
                 for l in labels {
                     self.h.update_str(l);
@@ -1206,7 +1219,7 @@ fn compute_ambient_hash(
     def_names: &HashMap<DefId, String>,
 ) -> [u8; 32] {
     let mut ctx = HashCtx::new(def_names);
-    ctx.h.update_str("bayleaf-ambient-v1");
+    ctx.h.update_str("bayleaf-ambient-v2");
 
     // Verification-affecting compiler semantics options.
     ctx.h.update_bool(opts.unicode_char);

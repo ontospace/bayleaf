@@ -109,6 +109,16 @@ pub struct DeferredMemberCheck {
     pub span: Span,
 }
 
+/// The const that a deferred member read names, once its receiver type is known.
+#[derive(Debug, Clone)]
+pub struct LateConst {
+    pub rec_ty: Ty,
+    pub name: String,
+    pub id: DefId,
+    pub is_static: bool,
+    pub owner_args: Vec<Ty>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RefinedMethodInfo {
     pub child_own_body_span: Span,
@@ -132,6 +142,8 @@ pub struct ResolverCtx {
     pub diagnostics: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
+    /// Consts whose reads were resolved before the receiver type was known.
+    pub late_consts: Vec<LateConst>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
@@ -178,6 +190,7 @@ impl ResolverCtx {
             diagnostics: Vec::new(),
             warnings: Vec::new(),
             deferred_members: Vec::new(),
+            late_consts: Vec::new(),
             deferred_in_bounds: Vec::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),

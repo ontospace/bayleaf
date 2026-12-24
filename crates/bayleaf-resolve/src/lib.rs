@@ -8,7 +8,7 @@ use bayleaf_core::{DafnyOptions, Diagnostic};
 use bayleaf_syntax::LoadedUnit;
 
 pub use model::hir::*;
-use model::scope::ResolverCtx;
+use model::scope::{LateConst, ResolverCtx};
 pub use model::types::{DefId, LocalId, Ty};
 pub use model::{datatypes, hir, scope, types, unify};
 use passes::decl_resolve::{
@@ -81,9 +81,11 @@ pub fn resolve_units(
 #[allow(clippy::too_many_lines)]
 fn finalize_program_types(ctx: &mut ResolverCtx) {
     let unifier = &ctx.unifier;
+    let late_consts = &ctx.late_consts;
     let fin = Finalizer {
         unifier,
         keep: HashSet::new(),
+        late_consts,
     };
     for s in &mut ctx.program.subsets {
         fin.ty(&mut s.base);
@@ -126,7 +128,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         }
     }
     for f in &mut ctx.program.functions {
-        let fin = Finalizer::keeping_param_proxies(unifier, &f.params);
+        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, &f.params);
         fin.params(&mut f.params);
         fin.ty(&mut f.return_ty);
         fin.vars(&mut f.return_var);
@@ -142,7 +144,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.stmts(f.by_method.iter_mut().flatten());
     }
     for m in &mut ctx.program.methods {
-        let fin = Finalizer::keeping_param_proxies(unifier, &m.params);
+        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, &m.params);
         fin.params(&mut m.params);
         fin.vars(&mut m.returns);
         fin.exprs(
@@ -183,18 +185,25 @@ fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
 struct Finalizer<'u> {
     unifier: &'u model::unify::TypeUnifier,
     keep: HashSet<u32>,
+    /// See [`ResolverCtx::late_consts`].
+    late_consts: &'u [LateConst],
 }
 
 impl<'u> Finalizer<'u> {
     fn keeping_param_proxies(
         unifier: &'u model::unify::TypeUnifier,
+        late_consts: &'u [LateConst],
         params: &[VarDeclHir],
     ) -> Self {
         let mut keep = HashSet::new();
         for p in params {
             collect_proxy_ids(&unifier.resolve(&p.ty), &mut keep);
         }
-        Self { unifier, keep }
+        Self {
+            unifier,
+            keep,
+            late_consts,
+        }
     }
 
     fn ty(&self, ty: &mut Ty) {
@@ -234,8 +243,35 @@ impl<'u> Finalizer<'u> {
         }
     }
 
+    /// Replaces the read of a member of a receiver whose type was not known when the read was
+    /// resolved, if the member is a const.
+    fn late_const(&self, expr: &mut TypedExpr) {
+        let TypedExprKind::FieldRead {
+            receiver,
+            owner: None,
+            field,
+        } = &expr.kind
+        else {
+            return;
+        };
+        let rec_ty = self.unifier.resolve(&receiver.ty);
+        if let Some(late) = self
+            .late_consts
+            .iter()
+            .find(|l| l.name == *field && self.unifier.resolve(&l.rec_ty) == rec_ty)
+        {
+            expr.kind = TypedExprKind::ConstRef(
+                late.id,
+                late.name.clone(),
+                (!late.is_static).then(|| receiver.clone()),
+                late.owner_args.clone(),
+            );
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn expr(&self, expr: &mut TypedExpr) {
+        self.late_const(expr);
         self.ty(&mut expr.ty);
         match &mut expr.kind {
             TypedExprKind::Tuple(xs)
@@ -272,8 +308,11 @@ impl<'u> Finalizer<'u> {
             | TypedExprKind::Fresh { expr: e, .. }
             | TypedExprKind::Allocated(e)
             | TypedExprKind::FieldRead { receiver: e, .. }
-            | TypedExprKind::ArrayLength { receiver: e, .. }
-            | TypedExprKind::ConstRef(_, _, Some(e)) => self.expr(e),
+            | TypedExprKind::ArrayLength { receiver: e, .. } => self.expr(e),
+            TypedExprKind::ConstRef(_, _, receiver, owner_args) => {
+                self.exprs(receiver.as_deref_mut());
+                self.tys(owner_args);
+            }
             TypedExprKind::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -318,13 +357,14 @@ impl<'u> Finalizer<'u> {
                 self.exprs(updates.iter_mut().map(|(_, v)| v));
             }
             TypedExprKind::FunctionCall {
+                owner_args,
                 type_args,
                 receiver,
                 prefix_k,
                 args,
                 ..
             } => {
-                self.tys(type_args);
+                self.tys(owner_args.iter_mut().chain(type_args));
                 self.exprs(receiver.as_deref_mut());
                 self.exprs(prefix_k.as_deref_mut());
                 self.exprs(args);
@@ -429,7 +469,6 @@ impl<'u> Finalizer<'u> {
             | TypedExprKind::CharLit(..)
             | TypedExprKind::StringLit(..)
             | TypedExprKind::Local(_, _)
-            | TypedExprKind::ConstRef(_, _, None)
             | TypedExprKind::This
             | TypedExprKind::Null
             | TypedExprKind::Error
@@ -531,6 +570,7 @@ impl<'u> Finalizer<'u> {
                 self.expr(predicate);
             }
             TypedStmtKind::MethodCall {
+                owner_args,
                 type_args,
                 receiver,
                 prefix_k,
@@ -538,7 +578,7 @@ impl<'u> Finalizer<'u> {
                 outs,
                 ..
             } => {
-                self.tys(type_args);
+                self.tys(owner_args.iter_mut().chain(type_args));
                 self.exprs(receiver);
                 self.exprs(prefix_k.as_deref_mut());
                 self.exprs(args);
@@ -635,7 +675,8 @@ impl<'u> Finalizer<'u> {
             | TypedStmtKind::Print(xs)
             | TypedStmtKind::Yield(xs) => self.exprs(xs),
             TypedStmtKind::Label { stmt: inner, .. } => self.stmt(inner),
-            TypedStmtKind::Reveal { .. }
+            TypedStmtKind::Reveal { consts, .. } => self.exprs(consts),
+            TypedStmtKind::ConstructorDivider
             | TypedStmtKind::Hide { .. }
             | TypedStmtKind::Break { .. }
             | TypedStmtKind::Continue { .. } => {}

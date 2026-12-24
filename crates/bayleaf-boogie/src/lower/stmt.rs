@@ -157,6 +157,7 @@ fn seed_assert_terms(
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => seed_assert_terms(pb, e, fuel, out),
         TypedExprKind::If { cond, .. } => seed_assert_terms(pb, cond, fuel, out),
         TypedExprKind::Index { receiver, indices } => {
@@ -350,7 +351,11 @@ fn map_override_env<S: BuildHasher>(
     p_env
 }
 
-fn find_trait_type_args(ctx: &LowerCtx<'_>, owner: DefId, target_trait: DefId) -> Option<Vec<Ty>> {
+pub(super) fn find_trait_type_args(
+    ctx: &LowerCtx<'_>,
+    owner: DefId,
+    target_trait: DefId,
+) -> Option<Vec<Ty>> {
     let direct = ctx
         .classes_by_id
         .get(&owner)
@@ -1296,6 +1301,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let prev_heap_in_scope = ctx.heap_in_scope;
     let prev_in_ghost_wf = ctx.in_ghost_wf;
     let prev_tp_tags = std::mem::take(&mut ctx.active_type_param_tags);
+    let tag_params = ctx.fn_tag_params(f);
     ctx.heap_in_scope = uses_heap;
     ctx.in_ghost_wf = true;
     let mut params = Vec::new();
@@ -1348,7 +1354,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             )));
         }
     }
-    for (i, tp) in f.type_params.iter().enumerate() {
+    for (i, tp) in tag_params.iter().enumerate() {
         let tname = format!("$ty_{i}");
         params.push((tname.clone(), BoogieSort::Int));
         ctx.active_type_param_tags
@@ -2020,6 +2026,117 @@ fn replace_exact_self_calls(
     }
 }
 
+/// A body-less const that a constructor assigns. The const itself has one value for ever, so the
+/// first division works on a local; `new;` then equates the two.
+struct CtorConst {
+    id: DefId,
+    local: LocalId,
+    ty: Ty,
+}
+
+/// The `LocalId` of the local that stands for the const `id` in a constructor.
+const fn ctor_const_local(id: DefId) -> LocalId {
+    LocalId(9_800_000 + id.0)
+}
+
+const fn is_ctor_const_local(id: LocalId) -> bool {
+    id.0 >= 9_800_000
+}
+
+/// The body-less instance consts of the class of the constructor `m`, its own and inherited.
+fn ctor_consts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<CtorConst> {
+    if !matches!(m.kind, bayleaf_syntax::MethodKind::Constructor) {
+        return Vec::new();
+    }
+    let Some(cls) = m
+        .enclosing_datatype
+        .and_then(|owner| ctx.classes_by_id.get(&owner))
+    else {
+        return Vec::new();
+    };
+    let own = cls.consts.iter().map(|cid| (*cid, Vec::new()));
+    let inherited = ctx
+        .collect_trait_ancestors(&cls.extends)
+        .into_iter()
+        .filter_map(|tid| ctx.traits_by_id.get(&tid))
+        .flat_map(|t| {
+            let args = find_trait_type_args(ctx, cls.id, t.id).unwrap_or_default();
+            let mapping = crate::lower::type_param_mapping(&t.type_params, &args);
+            t.consts.iter().map(move |cid| (*cid, mapping.clone()))
+        });
+    own.chain(inherited)
+        .filter_map(|(cid, mapping)| {
+            let c = ctx.consts_by_id.get(&cid)?;
+            (!c.is_static && c.init.is_none()).then(|| CtorConst {
+                id: cid,
+                local: ctor_const_local(cid),
+                ty: c.ty.substitute_params(&mapping),
+            })
+        })
+        .collect()
+}
+
+/// Replaces each assignment to a const in a constructor body by one to the local of the const.
+fn bind_ctor_consts(stmts: &mut [TypedStmt]) {
+    fn bind_lhs(lhs: &mut [TypedAssignLhs]) {
+        for l in lhs {
+            if let TypedAssignLhs::Field {
+                const_id: Some(id),
+                field,
+                ty,
+                span,
+                ..
+            } = l
+            {
+                *l = TypedAssignLhs::Local(
+                    ctor_const_local(*id),
+                    std::mem::take(field),
+                    ty.clone(),
+                    *span,
+                );
+            }
+        }
+    }
+    for s in stmts {
+        match &mut s.kind {
+            TypedStmtKind::Assign { lhs, .. } | TypedStmtKind::AssignSuchThat { lhs, .. } => {
+                bind_lhs(lhs);
+            }
+            TypedStmtKind::MethodCall { outs, .. } => bind_lhs(outs),
+            TypedStmtKind::Block(body)
+            | TypedStmtKind::Opaque { body, .. }
+            | TypedStmtKind::While {
+                body: Some(body), ..
+            }
+            | TypedStmtKind::For {
+                body: Some(body), ..
+            } => bind_ctor_consts(body),
+            TypedStmtKind::Label { stmt, .. } => bind_ctor_consts(std::slice::from_mut(stmt)),
+            TypedStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                bind_ctor_consts(then_branch);
+                if let Some(e) = else_branch {
+                    bind_ctor_consts(std::slice::from_mut(e));
+                }
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (_, body, _) in cases {
+                    bind_ctor_consts(body);
+                }
+            }
+            TypedStmtKind::Match { cases, .. } => {
+                for c in cases {
+                    bind_ctor_consts(&mut c.body);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct ProcBuilder<'a, 'b> {
     ctx: &'a mut LowerCtx<'b>,
     locals: Vec<(String, BoogieSort)>,
@@ -2030,6 +2147,8 @@ struct ProcBuilder<'a, 'b> {
     return_vars: Vec<(String, Ty)>,
     tracked_defass: BTreeMap<LocalId, (String, String)>,
     ctor_defass_fields: BTreeMap<String, String>,
+    /// The local that holds the value of each body-less const until `new;` in a constructor.
+    ctor_consts: Vec<CtorConst>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
     refined_own_body_span: Option<Span>,
@@ -2116,6 +2235,32 @@ impl ProcBuilder<'_, '_> {
         }
     }
 
+    /// `K(this) == local` for each const that a constructor sets.
+    fn assume_ctor_consts(&mut self, out: &mut Vec<BoogieCmd>) {
+        for cc in &self.ctor_consts {
+            let Some(c) = self.ctx.consts_by_id.get(&cc.id).copied() else {
+                continue;
+            };
+            let Some(local) = self.env.get(&cc.local).cloned() else {
+                continue;
+            };
+            let this = self.method.this_param.as_ref().and_then(|tp| {
+                let owner = self.ctx.owner_self_ty(c.enclosing_type?)?;
+                let this = self.ctx.cur_this.clone()?;
+                Some(self.ctx.coerce_to_expected_sort(this, &tp.ty, &owner))
+            });
+            let app = self.ctx.const_app(c, &[], this);
+            let value = self.ctx.coerce_to_expected_sort(local, &cc.ty, &c.ty);
+            out.push(BoogieCmd::Assume(BoogieExpr::eq(app.clone(), value)));
+            if self.ctx.heap_in_scope && !self.ctx.is_no_references_ty(&c.ty) {
+                let heap = self.ctx.cur_heap.clone();
+                let allocated =
+                    crate::lower::expr::lower_allocated_val(self.ctx, app, &c.ty, &heap);
+                out.push(BoogieCmd::Assume(allocated));
+            }
+        }
+    }
+
     fn emit_postconditions(&mut self, return_span: Span, out: &mut Vec<BoogieCmd>) {
         for (fname, dvar) in &self.ctor_defass_fields {
             let meta = self.ctx.alloc_assert(
@@ -2126,6 +2271,7 @@ impl ProcBuilder<'_, '_> {
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
         }
+        self.assume_ctor_consts(out);
         let ensures_items = self.ensures_list.clone();
         for (ens_span, cond, ind_quant) in ensures_items {
             if let Some(q_expr) = ind_quant
@@ -2185,6 +2331,7 @@ impl ProcBuilder<'_, '_> {
 fn init_ctor_defass_fields(
     ctx: &LowerCtx<'_>,
     m: &MethodHir,
+    ctor_consts: &[CtorConst],
     locals: &mut Vec<(String, BoogieSort)>,
     pre_cmds: &mut Vec<BoogieCmd>,
 ) -> BTreeMap<String, String> {
@@ -2198,15 +2345,22 @@ fn init_ctor_defass_fields(
     let Some(cls) = ctx.classes_by_id.get(&owner_id) else {
         return out;
     };
-    for f in &cls.fields {
-        if !f.is_ghost && (ctx.opts.enforce_determinism || !ctx.is_auto_init_ty(&f.ty)) {
-            let dvar = format!("$defass_fld_{}", f.name);
+    let consts = ctor_consts.iter().filter_map(|cc| {
+        let c = ctx.consts_by_id.get(&cc.id)?;
+        Some((&c.name, &cc.ty, c.is_ghost))
+    });
+    let fields = cls.fields.iter().map(|f| (&f.name, &f.ty, f.is_ghost));
+    for (name, ty, is_ghost) in fields.chain(consts) {
+        // The default value of a field with a non-null array type is an array without elements.
+        let has_default = ctx.is_auto_init_ty(ty) || matches!(ty, Ty::Array { .. });
+        if !is_ghost && (ctx.opts.enforce_determinism || !has_default) {
+            let dvar = format!("$defass_fld_{name}");
             locals.push((dvar.clone(), BoogieSort::Bool));
             pre_cmds.push(BoogieCmd::Assign(vec![(
                 dvar.clone(),
                 BoogieExpr::BoolLit(false),
             )]));
-            out.insert(f.name.clone(), dvar);
+            out.insert(name.clone(), dvar);
         }
     }
     out
@@ -2318,6 +2472,7 @@ fn collect_modified_this_fields(
             | TypedStmtKind::AssumeWf { .. }
             | TypedStmtKind::Expect { .. }
             | TypedStmtKind::Reveal { .. }
+            | TypedStmtKind::ConstructorDivider
             | TypedStmtKind::Hide { .. }
             | TypedStmtKind::Return { .. }
             | TypedStmtKind::Break { .. }
@@ -2397,6 +2552,7 @@ fn collect_read_locals_expr(
         | TypedExprKind::MapMember { receiver, .. }
         | TypedExprKind::RealFloor(receiver)
         | TypedExprKind::FieldRead { receiver, .. }
+        | TypedExprKind::ConstRef(_, _, Some(receiver), _)
         | TypedExprKind::ArrayLength { receiver, .. }
         | TypedExprKind::MultiSetFrom(receiver)
         | TypedExprKind::Old { expr: receiver, .. }
@@ -2939,6 +3095,7 @@ fn collect_read_locals_stmt_ctrl(
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Block(_)
         | TypedStmtKind::Opaque { .. }
@@ -3162,6 +3319,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         return_vars: Vec::new(),
         tracked_defass: BTreeMap::new(),
         ctor_defass_fields: BTreeMap::new(),
+        ctor_consts: Vec::new(),
         k_param_ref: None,
         loop_labels: Vec::new(),
         refined_own_body_span: None,
@@ -3523,8 +3681,40 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     } else {
         HashSet::new()
     };
-    let ctor_defass_fields = init_ctor_defass_fields(ctx, m, &mut locals, &mut pre_cmds);
+    let ctor_consts = ctor_consts(ctx, m);
+    let ctor_defass_fields =
+        init_ctor_defass_fields(ctx, m, &ctor_consts, &mut locals, &mut pre_cmds);
     let mut tracked_defass = BTreeMap::new();
+    if !ctor_consts.is_empty()
+        && let Some(this) = ctx.cur_this.clone()
+    {
+        ctx.ctor_this_procs
+            .insert(format!("Impl$${}", m.boogie_name));
+        let is_this = BoogieExpr::eq(BoogieExpr::var(crate::lower::CTOR_THIS), this);
+        pre_cmds.insert(0, BoogieCmd::Assume(is_this));
+    }
+    for cc in &ctor_consts {
+        let v = format!("v_{}", cc.local.0);
+        let local = BoogieExpr::var(&v);
+        locals.push((v, ctx.sort_of_ty(&cc.ty)));
+        local_tys.insert(cc.local, cc.ty.clone());
+        env.insert(cc.local, local.clone());
+        if ctx.is_auto_init_ty(&cc.ty) || matches!(cc.ty, Ty::Array { .. }) {
+            assume_var_and_alloc_constraints(
+                ctx,
+                uses_heap,
+                &local,
+                &cc.ty,
+                &ctx.cur_heap,
+                &mut pre_cmds,
+            );
+        }
+        if let Some(c) = ctx.consts_by_id.get(&cc.id)
+            && let Some(dvar) = ctor_defass_fields.get(&c.name)
+        {
+            tracked_defass.insert(cc.local, (dvar.clone(), c.name.clone()));
+        }
+    }
     if !m.is_ghost && !ctx.opts.relax_definite_assignment {
         for r in &m.returns {
             if !r.is_ghost && !ctx.is_auto_init_ty(&r.ty) {
@@ -3548,6 +3738,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         return_vars,
         tracked_defass,
         ctor_defass_fields,
+        ctor_consts,
         k_param_ref,
         loop_labels: Vec::new(),
         refined_own_body_span: m.refined_own_body_span,
@@ -3593,6 +3784,14 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 else_cmds: Vec::new(),
             });
         } else {
+            let mut bound = Vec::new();
+            let stmts = if pb.ctor_consts.is_empty() {
+                stmts
+            } else {
+                bound.clone_from(stmts);
+                bind_ctor_consts(&mut bound);
+                &bound
+            };
             for s in stmts {
                 lower_stmt(&mut pb, s, &mut pre_cmds);
             }
@@ -4128,6 +4327,7 @@ fn stmt_mutates_heap(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Return { .. }
@@ -4515,7 +4715,9 @@ fn eval_parallel_rhs(
             continue;
         };
         let (target_ty, rel_span): (Ty, Option<Span>) = match l {
-            TypedAssignLhs::Local(_, _, lty, lsp) => (lty.clone(), Some(*lsp)),
+            TypedAssignLhs::Local(id, _, lty, lsp) => {
+                (lty.clone(), (!is_ctor_const_local(*id)).then_some(*lsp))
+            }
             TypedAssignLhs::Field { ty, .. } => (ty.clone(), None),
             TypedAssignLhs::Index { ty, .. } => match &prepared[idx] {
                 PreparedLhs::Index { elem, .. } => (elem.clone(), None),
@@ -5145,6 +5347,7 @@ fn find_implicit_k_in_stmt(stmt: &TypedStmt, out: &mut BTreeMap<u32, Ty>) {
         }
         TypedStmtKind::VarDecl { init: None, .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -5190,6 +5393,7 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => find_implicit_k_in_expr(e, out),
         TypedExprKind::Tuple(es)
         | TypedExprKind::SeqDisplay(es)
@@ -5359,7 +5563,7 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _, _)
+        | TypedExprKind::ConstRef(_, _, _, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::MemLoc { .. }
@@ -5370,7 +5574,7 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
 
 fn lower_assign_local_item(
     pb: &mut ProcBuilder<'_, '_>,
-    target: (String, &Ty, Span),
+    target: (String, &Ty, Option<Span>),
     unpack: TupleUnpack<'_>,
     rhs_item: Option<&TypedAssignRhs>,
     pairs: &mut Vec<(String, BoogieExpr)>,
@@ -5385,7 +5589,7 @@ fn lower_assign_local_item(
         if let Some(tc) = pb.ctx.type_constraint(&unboxed, lty) {
             let meta = pb.ctx.alloc_assert(
                 *rhs_sp,
-                Some(lsp),
+                lsp,
                 format!("value might not satisfy type '{lty}'"),
                 "well-formedness",
             );
@@ -5395,11 +5599,11 @@ fn lower_assign_local_item(
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
-        emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, lty, e.span, Some(lsp), out);
+        emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, lty, e.span, lsp, out);
         if let Some(tc) = pb.ctx.assert_type_constraint(&coerced, &e.ty, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
-                Some(lsp),
+                lsp,
                 format!("value might not satisfy type '{lty}'"),
                 "well-formedness",
             );
@@ -5491,7 +5695,7 @@ fn lower_assign_target_loop(
             let vname = pb.register_local(*lid, lty);
             lower_assign_local_item(
                 pb,
-                (vname, lty, *lsp),
+                (vname, lty, (!is_ctor_const_local(*lid)).then_some(*lsp)),
                 unpack,
                 rhs.get(idx),
                 &mut pairs,
@@ -6119,6 +6323,7 @@ fn emit_hide_entry_assumptions(
 
 struct MethodCallSite<'a> {
     method: DefId,
+    owner_args: &'a [Ty],
     type_args: &'a [Ty],
     receiver: Option<&'a TypedExpr>,
     prefix_k: Option<&'a TypedExpr>,
@@ -6486,6 +6691,9 @@ fn bind_method_call_inputs(
     for a in site.args {
         pb.emit_wf(a, out);
     }
+    let owner_tags =
+        pb.ctx
+            .owner_tag_args(callee.enclosing_datatype, callee.is_static, site.owner_args);
     let (mut c_env, prev_this, prev_this_sort) =
         bind_method_call_this_and_args(pb, callee, site, out);
     let prev_tp_tags = pb.ctx.active_type_param_tags.clone();
@@ -6500,6 +6708,8 @@ fn bind_method_call_inputs(
             (tp.id, pb.ctx.type_tag_expr(&ta), ta)
         })
         .collect();
+    pb.ctx
+        .bind_owner_tags(callee.enclosing_datatype, owner_tags);
     for (tp_id, tag, arg) in bound_tp_tags {
         pb.ctx.active_type_param_tags.insert(tp_id, tag);
         pb.ctx.active_type_param_tys.insert(tp_id, arg);
@@ -7176,22 +7386,19 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             check_expr_defass(pb, expr, &HashSet::new(), out);
             pb.emit_wf(expr, out);
         }
-        TypedStmtKind::Reveal { targets, labels } => {
-            for tid in targets {
-                if let Some(f) = pb.ctx.functions_by_id.get(tid)
-                    && pb.ctx.fn_is_reveal_guarded(f)
-                {
-                    out.push(BoogieCmd::Assume(BoogieExpr::var(format!(
-                        "reveal_{}",
-                        f.boogie_name
-                    ))));
-                } else if let Some(c) = pb.ctx.consts_by_id.get(tid)
-                    && pb.ctx.const_is_reveal_guarded(c)
-                {
-                    out.push(BoogieCmd::Assume(BoogieExpr::var(format!(
-                        "reveal_{}",
-                        crate::lower::const_boogie_name(c)
-                    ))));
+        TypedStmtKind::Reveal {
+            targets,
+            consts,
+            labels,
+        } => {
+            for flag in targets.iter().filter_map(|t| pb.ctx.reveal_flag(*t)) {
+                out.push(BoogieCmd::Assume(BoogieExpr::var(flag)));
+            }
+            for e in consts {
+                let def = crate::lower::expr::const_definition_at(pb.ctx, e, &pb.env, fuel.clone());
+                if let Some(def) = def {
+                    pb.emit_wf(e, out);
+                    out.push(BoogieCmd::Assume(def));
                 }
             }
             for lbl in labels {
@@ -8219,12 +8426,17 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
         TypedStmtKind::VarDecl { vars, init } => {
             lower_var_decl_stmt(pb, vars, init.as_ref(), sp, out);
         }
+        TypedStmtKind::ConstructorDivider => {
+            pb.assume_ctor_consts(out);
+            pb.ctor_consts.clear();
+        }
         TypedStmtKind::Assign { lhs, rhs } => lower_assign_stmt(pb, lhs, rhs, sp, out),
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {
             lower_assign_such_that_stmt(pb, lhs, predicate, sp, out);
         }
         TypedStmtKind::MethodCall {
             method,
+            owner_args,
             type_args,
             receiver,
             prefix_k,
@@ -8234,6 +8446,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
         } => {
             let site = MethodCallSite {
                 method: *method,
+                owner_args,
                 type_args,
                 receiver: receiver.as_ref(),
                 prefix_k: prefix_k.as_deref(),
@@ -8913,6 +9126,7 @@ fn collect_loop_carried_stmt(
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Print(_)
@@ -9003,6 +9217,7 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Return { .. }
@@ -9270,6 +9485,7 @@ fn scan_mono_stmt(
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Return { .. }
