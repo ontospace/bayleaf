@@ -7,7 +7,7 @@ use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
     BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
+    extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
 };
 use crate::java_gen::{
     JavaGen, emit_stmt, java_capture, java_default, java_expr, java_exprs, java_field_owner,
@@ -200,9 +200,7 @@ fn emit_java_domain_loops(
         } else {
             opens.push(format!("Object {bname} = {cand_var};"));
         }
-        let (mut later, early): (Vec<_>, Vec<_>) = next_rem
-            .into_iter()
-            .partition(|c| expr_mentions_any_local(c, &later_unbound));
+        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
         if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if (!DafnyBool({})) continue;", java_expr(g, e)?));

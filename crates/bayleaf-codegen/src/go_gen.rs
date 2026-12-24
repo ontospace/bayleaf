@@ -11,7 +11,7 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, GO_RESERVED, LoopFrame, NamingConfig,
+    CodeWriter, CodegenCtx, GO_RESERVED, LoopFrame, NamingConfig, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
     is_ghost_stmt_in, merge_or_bindings,
@@ -1697,11 +1697,12 @@ fn emit_go_labeled<'a>(
         continue_label: String::new(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let res = go_capture(g, body);
-    g.ctx.loop_stack.pop();
+    let frame = g.ctx.loop_stack.pop();
     let body_s = res?;
-    if body_s.contains(&brk) {
+    if frame.is_some_and(|f| f.is_targeted) {
         g.ctx.line(&format!(
             "{brk}: for {once} := true; {once}; {once} = false {{"
         ));
@@ -1794,7 +1795,7 @@ fn emit_stmt_misc(
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
         TypedStmtKind::Break { label, count } => {
-            if label.is_none() && *count <= 1 {
+            if label.is_none() && *count <= 1 && g.ctx.innermost_frame_is_loop() {
                 g.ctx.line("break");
                 Ok(())
             } else if let Some(frame) = g.ctx.resolve_break_target(label.as_deref(), *count) {
@@ -1806,7 +1807,7 @@ fn emit_stmt_misc(
             }
         }
         TypedStmtKind::Continue { label, count } => {
-            if label.is_none() && *count <= 1 {
+            if label.is_none() && *count <= 1 && g.ctx.innermost_frame_is_loop() {
                 g.ctx.line("continue");
                 Ok(())
             } else if let Some(frame) = g.ctx.resolve_continue_target(label.as_deref(), *count) {
@@ -1898,6 +1899,15 @@ fn emit_block_stmt(
     }
 }
 
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn go_guard(g: &mut GoGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    match cond {
+        None => Ok(star.to_string()),
+        Some(c) => Ok(format!("DafnyBool({})", go_expr(g, c)?)),
+    }
+}
+
 fn emit_if_stmt(
     g: &mut GoGen<'_>,
     cond: Option<&TypedExpr>,
@@ -1906,10 +1916,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", go_expr(g, c)?),
-    };
+    let cs = go_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if {cs} {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -1950,10 +1957,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", go_expr(g, c)?),
-    };
+    let cs = go_guard(g, cond, false)?;
     let loop_lbl = g.ctx.fresh_tmp("_lp");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1961,13 +1965,15 @@ fn emit_while_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let res = go_capture(g, |g| {
         body.map_or(Ok(()), |b| emit_stmt_seq(g, b, all_returns, false))
     });
-    g.ctx.loop_stack.pop();
+    let frame = g.ctx.loop_stack.pop();
     let body_s = res?;
-    let prefix = if body_s.contains(&loop_lbl) {
+    // Go rejects a label that no statement uses.
+    let prefix = if frame.is_some_and(|f| f.is_targeted) {
         format!("{loop_lbl}: ")
     } else {
         String::new()
@@ -2001,6 +2007,7 @@ fn emit_for_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let end_decl = if let Some(end_e) = spec.end {
         let ev = g.ctx.fresh_tmp("_end");
@@ -2013,9 +2020,10 @@ fn emit_for_stmt(
         spec.body
             .map_or(Ok(()), |b| emit_stmt_seq(g, b, all_returns, false))
     });
-    g.ctx.loop_stack.pop();
+    let frame = g.ctx.loop_stack.pop();
     let body_s = res?;
-    let prefix = if body_s.contains(&loop_lbl) {
+    // Go rejects a label that no statement uses.
+    let prefix = if frame.is_some_and(|f| f.is_targeted) {
         format!("{loop_lbl}: ")
     } else {
         String::new()
@@ -2182,6 +2190,23 @@ fn emit_assign(
     Ok(())
 }
 
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_go_out_targets(
+    g: &mut GoGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedGoLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_go_lhs(g, l).map(Some)
+            }
+        })
+        .collect()
+}
+
 fn emit_method_call(
     g: &mut GoGen<'_>,
     method: DefId,
@@ -2230,21 +2255,20 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_go_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&call);
-    } else if exec_outs.len() == 1 {
+    } else if targets.len() == 1 {
         let tmp = g.ctx.fresh_tmp("_call");
         go_declare(g, &tmp, &call);
-        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, exec_outs[0]) {
-            let target = prepare_go_lhs(g, exec_outs[0])?;
+        for target in targets.into_iter().flatten() {
             write_go_lhs(g, target, &tmp);
         }
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("{tmp} := ({call}).([]any)"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let target = prepare_go_lhs(g, l)?;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
                 write_go_lhs(g, target, &format!("{tmp}[{i}]"));
             }
         }
@@ -2774,30 +2798,34 @@ fn go_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut decls = String::new();
+    // Each operand is evaluated once, and only after the comparisons before it succeed.
+    let mut body = String::new();
+    let mut operands = Vec::with_capacity(ops.len() + 1);
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = go_expr(g, first)?;
-    let _ = write!(decls, "var {first_tmp} any = {first_s}; _ = {first_tmp}; ");
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let _ = write!(body, "var {first_tmp} any = {first_s}; _ = {first_tmp}; ");
+    operands.push((first_tmp, &first.ty));
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = go_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = go_expr(g, rhs)?;
-            let _ = write!(decls, "var {tmp} any = {rs}; _ = {tmp}; ");
-            let cmp = go_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("if !DafnyBool({cmp}) {{ return false }};"));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = go_expr(g, rhs)?;
-            let cmp = go_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("return {cmp}"));
+            let _ = write!(body, "var {tmp} any = {operand}; _ = {tmp}; ");
+            operand = tmp;
         }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = go_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            if is_last && left == idx {
+                let _ = write!(body, "return {cmp};");
+            } else {
+                let _ = write!(body, "if !DafnyBool({cmp}) {{ return false }}; ");
+            }
+        }
+        operands.push((operand, &rhs.ty));
     }
-    let body_s = format!("{decls}{}", checks.join(" "));
-    Ok(wrap_go_iife_captures(g, expr, &HashSet::new(), &body_s))
+    Ok(wrap_go_iife_captures(g, expr, &HashSet::new(), &body))
 }
 
 fn go_cast_expr(g: &mut GoGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -3611,7 +3639,7 @@ fn go_binary_parts(
         BinOp::Equiv | BinOp::Eq => Ok(format!("DafnyEq({ls}, {rs})")),
         BinOp::Neq => Ok(format!("(!DafnyEq({ls}, {rs}))")),
         BinOp::Implies => Ok(format!("(!DafnyBool({ls}) || DafnyBool({rs}))")),
-        BinOp::Explies => Ok(format!("(DafnyBool({ls}) || !DafnyBool({rs}))")),
+        BinOp::Explies => Ok(format!("(!DafnyBool({rs}) || DafnyBool({ls}))")),
         BinOp::And => Ok(format!("(DafnyBool({ls}) && DafnyBool({rs}))")),
         BinOp::Or => Ok(format!("(DafnyBool({ls}) || DafnyBool({rs}))")),
         BinOp::Lt if is_prim_int(lty) && is_prim_int(rty) => {

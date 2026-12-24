@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
@@ -10,7 +11,7 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodegenCtx, LoopFrame, NamingConfig, PY_RESERVED, exec_call_args, exec_ctor_args,
+    CodegenCtx, LoopFrame, NamingConfig, PY_RESERVED, chain_lefts, exec_call_args, exec_ctor_args,
     exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
     exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
 };
@@ -962,7 +963,7 @@ fn emit_stmt_tail(
             then_branch,
             else_branch,
         } => {
-            let cs = py_guard(g, cond.as_ref())?;
+            let cs = py_guard(g, cond.as_ref(), else_branch.is_some())?;
             g.ctx.line(&format!("if {cs}:"));
             g.ctx.indent();
             emit_stmt_seq(g, then_branch, all_returns, true)?;
@@ -1174,6 +1175,7 @@ fn emit_py_labeled_block(
         continue_label: id.clone(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line("try:");
     g.ctx.indent();
@@ -1379,8 +1381,11 @@ fn emit_py_expect(
     Ok(())
 }
 
-fn py_guard(g: &mut PyGen<'_>, cond: Option<&TypedExpr>) -> Result<String, String> {
-    cond.map_or_else(|| Ok("True".to_owned()), |c| py_expr(g, c))
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn py_guard(g: &mut PyGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    let star_s = if star { "True" } else { "False" };
+    cond.map_or_else(|| Ok(star_s.to_owned()), |c| py_expr(g, c))
 }
 
 fn emit_if_stmt(
@@ -1390,7 +1395,7 @@ fn emit_if_stmt(
     else_branch: Option<&TypedStmt>,
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let cs = py_guard(g, cond)?;
+    let cs = py_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if {cs}:"));
     g.ctx.indent();
     emit_py_block_body(g, then_branch, all_returns)?;
@@ -1427,7 +1432,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = py_guard(g, cond)?;
+    let cs = py_guard(g, cond, false)?;
     let id = g.ctx.fresh_tmp("_loop");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1435,6 +1440,7 @@ fn emit_while_stmt(
         continue_label: id.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line("try:");
     g.ctx.indent();
@@ -1474,6 +1480,7 @@ fn emit_for_stmt(
         continue_label: id.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line("try:");
     g.ctx.indent();
@@ -1530,16 +1537,10 @@ fn emit_py_loop_exit(
         g.ctx.line(keyword);
         return Ok(());
     }
-    let target = if let Some(lbl) = label {
-        // Only `break` may target a labelled non-loop statement.
-        g.ctx
-            .loop_stack
-            .iter()
-            .rev()
-            .find(|f| f.dafny_label.as_deref() == Some(lbl) && (f.is_loop || !is_continue))
+    let target = if is_continue {
+        g.ctx.resolve_continue_target(label, count)
     } else {
-        let mut loops = g.ctx.loop_stack.iter().rev().filter(|f| f.is_loop);
-        loops.nth(count.saturating_sub(1))
+        g.ctx.resolve_break_target(label, count)
     };
     let Some(frame) = target else {
         return Err(format!(
@@ -1673,7 +1674,6 @@ fn write_py_lhs(g: &mut PyGen<'_>, target: PreparedPyLhs, val: &str) {
         PreparedPyLhs::Local(name) => g.ctx.line(&format!("{name} = {val}")),
         PreparedPyLhs::Field(recv, field) => g.ctx.line(&format!("{recv}.{field} = {val}")),
         PreparedPyLhs::Index(recv, idxs) => {
-            use std::fmt::Write as _;
             let mut chain = String::new();
             for i in &idxs {
                 let _ = write!(chain, "[{i}]");
@@ -1703,6 +1703,23 @@ fn emit_assign(
         write_py_lhs(g, target, &tmp);
     }
     Ok(())
+}
+
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_py_out_targets(
+    g: &mut PyGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedPyLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_py_lhs(g, l).map(Some)
+            }
+        })
+        .collect()
 }
 
 fn emit_method_call(
@@ -1753,19 +1770,20 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_py_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&call);
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("{tmp} = {call}"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let val = if exec_outs.len() == 1 {
+        let is_single = targets.len() == 1;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
+                let val = if is_single {
                     tmp.clone()
                 } else {
                     format!("{tmp}[{i}]")
                 };
-                let target = prepare_py_lhs(g, l)?;
                 write_py_lhs(g, target, &val);
             }
         }
@@ -2245,46 +2263,30 @@ fn py_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut tmps = Vec::with_capacity(ops.len());
-    let mut arg_exprs = Vec::with_capacity(ops.len());
+    // Nested lambdas evaluate each operand once, and only after the comparisons before it succeed.
     let first_tmp = g.ctx.fresh_tmp("_cr");
-    tmps.push(first_tmp.clone());
-    arg_exprs.push(py_expr(g, first)?);
-
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let mut head = format!("(lambda {first_tmp}: ");
+    let mut tail = format!(")({})", py_expr(g, first)?);
+    let mut operands = vec![(first_tmp, &first.ty)];
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        // Every operand but the last is bound to a temporary so it is evaluated once.
-        let operand = if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = py_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            arg_exprs.push(py_expr(g, rhs)?);
-            tmps.push(tmp.clone());
-            tmp
-        } else {
-            py_expr(g, rhs)?
-        };
-        checks.push(format!(
-            "({})",
-            py_binary_parts(
-                g.ctx.cp,
-                *op,
-                &prev_var,
-                prev_ty,
-                &operand,
-                &rhs.ty,
-                &Ty::Bool
-            )?
-        ));
-        prev_var = operand;
-        prev_ty = &rhs.ty;
+            let _ = write!(head, "(lambda {tmp}: ");
+            tail = format!(")({operand}){tail}");
+            operand = tmp;
+        }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = py_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            let and = if is_last && left == idx { "" } else { " and " };
+            let _ = write!(head, "({cmp}){and}");
+        }
+        operands.push((operand, &rhs.ty));
     }
-    Ok(format!(
-        "(lambda {}: {})({})",
-        tmps.join(", "),
-        checks.join(" and "),
-        arg_exprs.join(", ")
-    ))
+    Ok(head + &tail)
 }
 
 fn py_cast_expr(g: &mut PyGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -3115,7 +3117,7 @@ fn py_binary_parts(
             }
         }
         BinOp::Implies => Ok(format!("((not ({ls})) or ({rs}))")),
-        BinOp::Explies => Ok(format!("(({ls}) or (not ({rs})))")),
+        BinOp::Explies => Ok(format!("((not ({rs})) or ({ls}))")),
         BinOp::And => Ok(format!("(({ls}) and ({rs}))")),
         BinOp::Or => Ok(format!("(({ls}) or ({rs}))")),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => py_cmp_binary(op, lty, ls, rs),

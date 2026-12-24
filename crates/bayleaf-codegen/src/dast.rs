@@ -665,28 +665,21 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     }
 
     let mut atoms = Vec::new();
-    for c in conjuncts {
-        collect_atoms(c, &mut atoms);
-    }
-    for (op, lhs, rhs) in &atoms {
-        if *op == BinOp::In
-            && is_binder_local(lhs, var_id)
-            && !expr_mentions_any_local(rhs, unbound)
+    for (idx, c) in conjuncts.iter().enumerate() {
+        if let TypedExprKind::Binary {
+            op: BinOp::In,
+            left,
+            right,
+        } = &c.kind
+            && is_binder_local(left, var_id)
+            && !expr_mentions_any_local(right, unbound)
         {
-            let rem = conjuncts
-                .iter()
-                .copied()
-                .filter(|c| match &c.kind {
-                    TypedExprKind::Binary {
-                        op: BinOp::In,
-                        left,
-                        ..
-                    } => !is_binder_local(left, var_id),
-                    _ => true,
-                })
-                .collect();
-            return Some((BinderDomain::Collection(rhs), rem));
+            // The domain implies this conjunct only; each other `in` is still a filter.
+            let mut rem = conjuncts.to_vec();
+            rem.remove(idx);
+            return Some((BinderDomain::Collection(right), rem));
         }
+        collect_atoms(c, &mut atoms);
     }
 
     let unwrapped = cp.unwrap_ty(var_ty);
@@ -786,6 +779,33 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
         }
     }
     None
+}
+
+/// Splits the conjuncts that remain after a binder gets its domain into those to test now and those
+/// to test when the `later` binders have values.
+///
+/// The type constraints come first because the other conjuncts can be well-formed only for values of
+/// the binder's type. For the same reason, a conjunct never moves in front of one that precedes it.
+#[must_use]
+pub fn split_binder_guards<'a, S: std::hash::BuildHasher>(
+    remaining: Vec<&'a TypedExpr>,
+    type_constraints: &[TypedExpr],
+    later: &HashSet<LocalId, S>,
+) -> (Vec<&'a TypedExpr>, Vec<&'a TypedExpr>) {
+    let (types, conjuncts): (Vec<_>, Vec<_>) = remaining
+        .into_iter()
+        .partition(|c| type_constraints.iter().any(|t| std::ptr::eq(t, *c)));
+    let (mut deferred, mut now): (Vec<_>, Vec<_>) = types
+        .into_iter()
+        .partition(|c| expr_mentions_any_local(c, later));
+    let first_deferred = conjuncts
+        .iter()
+        .position(|c| expr_mentions_any_local(c, later))
+        .unwrap_or(conjuncts.len());
+    let (head, tail) = conjuncts.split_at(first_deferred);
+    now.extend(head);
+    deferred.extend(tail);
+    (now, deferred)
 }
 
 fn find_bound<'a, S: std::hash::BuildHasher>(
@@ -1870,13 +1890,14 @@ pub fn binder_type_constraints(
     bname: &str,
     bty: &Ty,
 ) -> Vec<TypedExpr> {
-    let mut out = Vec::new();
+    let mut levels: Vec<Vec<TypedExpr>> = Vec::new();
     let mut cur: Option<Ty> = Some(bty.clone());
     let mut depth = 0_usize;
     while let Some(ty) = cur
         && depth < 16
     {
         depth += 1;
+        let mut out = Vec::new();
         match &ty {
             Ty::Newtype { id, base, .. } => {
                 if let Some(nt) = cp.newtypes.get(id).copied()
@@ -1936,8 +1957,10 @@ pub fn binder_type_constraints(
             }
             _ => cur = None,
         }
+        levels.push(out);
     }
-    out
+    // A constraint can be well-formed only for values of the base type, so test the base first.
+    levels.into_iter().rev().flatten().collect()
 }
 
 /// Returns the type parameters declared by a class, trait, datatype, newtype, or subset type.

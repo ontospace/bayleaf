@@ -6,6 +6,7 @@ use bayleaf_resolve::hir::{
     VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
+use bayleaf_syntax::BinOp;
 
 use crate::dast::{
     CompiledProgram, const_is_compiled, func_is_compiled, method_is_compiled, qual_type_name,
@@ -648,6 +649,8 @@ pub struct LoopFrame {
     pub continue_label: String,
     pub is_loop: bool,
     pub is_rust_for_step: bool,
+    /// Set when a `break` or `continue` names this frame, so a target can omit unused labels.
+    pub is_targeted: bool,
 }
 
 /// Shared code generation context across all 6 target backends.
@@ -810,38 +813,48 @@ impl<'a> CodegenCtx<'a> {
         collect_or_aliases(pat, &mut self.local_aliases);
     }
 
-    #[must_use]
-    pub fn resolve_break_target(&self, label: Option<&str>, count: usize) -> Option<&LoopFrame> {
-        if let Some(lbl) = label {
-            self.loop_stack
-                .iter()
-                .rev()
-                .find(|frame| frame.dafny_label.as_deref() == Some(lbl))
-        } else {
-            let steps = count.max(1);
-            let idx = self.loop_stack.len().checked_sub(steps)?;
-            self.loop_stack.get(idx)
-        }
+    /// Resolve the frame that a `break` leaves. Only a labelled `break` can leave a non-loop block.
+    pub fn resolve_break_target(
+        &mut self,
+        label: Option<&str>,
+        count: usize,
+    ) -> Option<&LoopFrame> {
+        self.resolve_exit_target(label, count, false)
     }
 
+    /// Resolve the loop that a `continue` resumes.
+    pub fn resolve_continue_target(
+        &mut self,
+        label: Option<&str>,
+        count: usize,
+    ) -> Option<&LoopFrame> {
+        self.resolve_exit_target(label, count, true)
+    }
+
+    fn resolve_exit_target(
+        &mut self,
+        label: Option<&str>,
+        count: usize,
+        is_continue: bool,
+    ) -> Option<&LoopFrame> {
+        let mut frames = self.loop_stack.iter_mut().rev();
+        let frame = match label {
+            Some(lbl) => frames.find(|frame| {
+                frame.dafny_label.as_deref() == Some(lbl) && (frame.is_loop || !is_continue)
+            }),
+            None => frames
+                .filter(|frame| frame.is_loop)
+                .nth(count.saturating_sub(1)),
+        }?;
+        frame.is_targeted = true;
+        Some(frame)
+    }
+
+    /// Whether an unlabelled `break` or `continue` of the target language reaches the innermost
+    /// Dafny loop, with no labelled block between them.
     #[must_use]
-    pub fn resolve_continue_target(&self, label: Option<&str>, count: usize) -> Option<&LoopFrame> {
-        label.map_or_else(
-            || {
-                let steps = count.max(1);
-                self.loop_stack
-                    .iter()
-                    .rev()
-                    .filter(|frame| frame.is_loop)
-                    .nth(steps - 1)
-            },
-            |lbl| {
-                self.loop_stack
-                    .iter()
-                    .rev()
-                    .find(|frame| frame.is_loop && frame.dafny_label.as_deref() == Some(lbl))
-            },
-        )
+    pub fn innermost_frame_is_loop(&self) -> bool {
+        self.loop_stack.last().is_some_and(|frame| frame.is_loop)
     }
 }
 
@@ -1030,6 +1043,18 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
         TypedStmtKind::Block(stmts) => stmts.iter().all(|s| is_ghost_stmt_in(cp, s)),
         TypedStmtKind::Label { stmt: inner, .. } => is_ghost_stmt_in(cp, inner),
         _ => false,
+    }
+}
+
+/// Operands that operand `idx + 1` of a chain is compared with; operand 0 is the first one.
+///
+/// `a < b < c` compares neighbours, but `a !! b !! c` means that all the sets are pairwise disjoint.
+#[must_use]
+pub fn chain_lefts(op: BinOp, idx: usize) -> std::ops::Range<usize> {
+    if op == BinOp::Disjoint {
+        0..idx + 1
+    } else {
+        idx..idx + 1
     }
 }
 

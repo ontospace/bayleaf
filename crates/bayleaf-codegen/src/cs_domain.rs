@@ -10,7 +10,7 @@ use crate::cs_gen::{CsGen, cs_default, cs_expr, cs_is_type_expr, emit_stmt};
 use crate::cs_runtime::cs_ident;
 use crate::dast::{
     BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
+    extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
 };
 
 fn emit_cs_int_domain_step(
@@ -185,16 +185,8 @@ fn emit_cs_domain_loops(
         emit_cs_domain_step(g, &dom, &cand_var, bty, &mut opens)?;
         let decl = if assign_existing { "" } else { "object? " };
         opens.push(format!("{decl}{bname} = {cand_var};"));
-        let mut early = Vec::new();
-        let mut later = Vec::new();
-        for c in next_rem {
-            if expr_mentions_any_local(c, &later_unbound) {
-                later.push(c);
-            } else {
-                early.push(c);
-            }
-        }
-        if !early.is_empty() && idx + 1 < binders.len() {
+        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if (!DafnyBool({})) continue;", cs_expr(g, e)?));
             }

@@ -6,7 +6,7 @@ use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
     BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
+    extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
 };
 use crate::py_gen::{
     PyGen, emit_py_block_body, emit_py_except, py_bool, py_default, py_expr, py_exprs,
@@ -156,16 +156,8 @@ fn build_py_domain_steps(
             bname.clone()
         };
         let (iter_expr, mut filters) = py_domain_iter(g, &dom, bty, &cand_var)?;
-        let mut early = Vec::new();
-        let mut later = Vec::new();
-        for c in next_rem {
-            if expr_mentions_any_local(c, &later_unbound) {
-                later.push(c);
-            } else {
-                early.push(c);
-            }
-        }
-        if !early.is_empty() && idx + 1 < binders.len() {
+        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if idx + 1 < binders.len() {
             for e in early {
                 filters.push(py_expr(g, e)?);
             }

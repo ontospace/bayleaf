@@ -7,7 +7,7 @@ use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
     BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
+    extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
 };
 use crate::go_gen::{
     GoGen, emit_stmt, go_capture, go_default, go_expr, go_exprs, go_field_owner, go_is_type_expr,
@@ -212,9 +212,7 @@ fn emit_go_domain_loops(
         } else {
             opens.push(format!("var {bname} any = {cand_var}; _ = {bname};"));
         }
-        let (mut later, early): (Vec<_>, Vec<_>) = next_rem
-            .into_iter()
-            .partition(|c| expr_mentions_any_local(c, &later_unbound));
+        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
         if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if !DafnyBool({}) {{ continue }};", go_expr(g, e)?));

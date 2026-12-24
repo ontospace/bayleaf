@@ -12,7 +12,7 @@ use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED,
+    CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
 };
@@ -21,10 +21,10 @@ use crate::dast::{
     collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
     enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
-    expr_mentions_any_local, expr_uses_this, extract_binder_domain, func_is_callable,
-    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, quantifier_domain_parts,
-    sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
+    expr_uses_this, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, quantifier_domain_parts, sanitize_ident,
+    split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
     unwrap_single_assign,
 };
 
@@ -2221,6 +2221,7 @@ fn emit_stmt_impl(
             continue_label: String::new(),
             is_loop: false,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         g.ctx.line(&format!("{rust_lbl}: {{"));
         g.ctx.indent();
@@ -2389,6 +2390,7 @@ fn emit_block_stmt(
             continue_label: String::new(),
             is_loop: false,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         g.ctx.line(&format!("{rust_lbl}: {{"));
         g.ctx.indent();
@@ -2402,6 +2404,15 @@ fn emit_block_stmt(
     }
 }
 
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn rust_guard(g: &mut RustGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    match cond {
+        None => Ok(star.to_string()),
+        Some(c) => rust_expr(g, c),
+    }
+}
+
 fn emit_if_stmt(
     g: &mut RustGen<'_>,
     cond: Option<&TypedExpr>,
@@ -2410,10 +2421,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => rust_expr(g, c)?,
-    };
+    let cs = rust_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if {cs} {{"));
     g.ctx.indent();
     emit_method_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -2455,10 +2463,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => rust_expr(g, c)?,
-    };
+    let cs = rust_guard(g, cond, false)?;
     let loop_lbl = g.ctx.fresh_tmp("'_loop");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -2466,6 +2471,7 @@ fn emit_while_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{loop_lbl}: while {cs} {{"));
     g.ctx.indent();
@@ -2511,6 +2517,7 @@ fn emit_for_stmt(
             continue_label: step_lbl.clone(),
             is_loop: true,
             is_rust_for_step: true,
+            is_targeted: false,
         });
         if let Some(lv) = &limit_var {
             g.ctx.line(&format!("{loop_lbl}: while {vname} < {lv} {{"));
@@ -2537,6 +2544,7 @@ fn emit_for_stmt(
             continue_label: loop_lbl.clone(),
             is_loop: true,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         if let Some(lv) = &limit_var {
             g.ctx.line(&format!("{loop_lbl}: while {vname} > {lv} {{"));
@@ -3093,16 +3101,6 @@ fn write_rust_lhs_target(g: &mut RustGen<'_>, target: PreparedRustLhs, val: &str
     }
 }
 
-fn emit_single_lhs_assign(
-    g: &mut RustGen<'_>,
-    lhs: &TypedAssignLhs,
-    val: &str,
-) -> Result<(), String> {
-    let target = prepare_rust_lhs_target(g, lhs)?;
-    write_rust_lhs_target(g, target, val);
-    Ok(())
-}
-
 fn emit_method_call_outs(
     g: &mut RustGen<'_>,
     m_hir: Option<&MethodHir>,
@@ -3120,7 +3118,8 @@ fn emit_method_call_outs(
             continue;
         }
         if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-            assigns.push((slot, l));
+            // The call can change the heap that the receivers and indices read.
+            assigns.push((slot, l.ty(), prepare_rust_lhs_target(g, l)?));
         }
         slot += 1;
     }
@@ -3128,28 +3127,22 @@ fn emit_method_call_outs(
         m_hir.map_or_default(|m| m.returns.iter().filter(|r| !r.is_ghost).collect());
     if total_ret_slots == 0 || assigns.is_empty() {
         g.ctx.line(&format!("{call_expr};"));
-    } else if total_ret_slots == 1 {
-        let tmp = g.ctx.fresh_tmp("_call");
-        g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        let val_s = if let Some(rt) = exec_m_rets.first() {
-            let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
-            crate::rust_poly::rust_coerce(g, &tmp, &from_t, assigns[0].1.ty())?
-        } else {
-            tmp.clone()
-        };
-        emit_single_lhs_assign(g, assigns[0].1, &val_s)?;
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        for (s_idx, l) in assigns {
-            let elem = format!("{tmp}.{s_idx}");
+        for (s_idx, l_ty, target) in assigns {
+            let elem = if total_ret_slots == 1 {
+                tmp.clone()
+            } else {
+                format!("{tmp}.{s_idx}")
+            };
             let val_s = if let Some(rt) = exec_m_rets.get(s_idx) {
                 let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
-                crate::rust_poly::rust_coerce(g, &elem, &from_t, l.ty())?
+                crate::rust_poly::rust_coerce(g, &elem, &from_t, l_ty)?
             } else {
                 elem
             };
-            emit_single_lhs_assign(g, l, &val_s)?;
+            write_rust_lhs_target(g, target, &val_s);
         }
     }
     Ok(())
@@ -4057,49 +4050,48 @@ fn rust_chained_rel(
         )?;
         return rust_binary_parts(g.ctx.cp, ops[0].0, &ls, &lty, &rs, &rty);
     }
-    let mut binds = Vec::with_capacity(ops.len());
+    // Nested blocks evaluate each operand once, and only after the comparisons before it succeed.
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = rust_expr(g, first)?;
-    binds.push(format!("let {first_tmp} = {first_s};"));
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let mut head = format!("{{ let {first_tmp} = {first_s}; ");
+    let mut tail = " }".to_owned();
+    let mut operands = vec![(first_tmp, &first.ty)];
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = rust_expr(g, rhs)?;
+        let is_bound = !is_last || lefts.len() > 1;
+        if is_bound {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = rust_expr(g, rhs)?;
-            binds.push(format!("let {tmp} = {rs};"));
+            if idx > 0 {
+                head.push_str("{ ");
+                tail.push_str(" }");
+            }
+            let _ = write!(head, "let {tmp} = {operand}; ");
+            operand = tmp;
+        }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let rs = if is_bound {
+                format!("{operand}.clone()")
+            } else {
+                operand.clone()
+            };
             let (ls_c, lty_c, rs_c, rty_c) = crate::rust_poly::coerce_binary_operands(
                 g,
                 *op,
-                &format!("{prev_var}.clone()"),
-                prev_ty,
-                &format!("{tmp}.clone()"),
-                &rhs.ty,
-            )?;
-            checks.push(format!(
-                "({})",
-                rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?
-            ));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = rust_expr(g, rhs)?;
-            let (ls_c, lty_c, rs_c, rty_c) = crate::rust_poly::coerce_binary_operands(
-                g,
-                *op,
-                &format!("{prev_var}.clone()"),
-                prev_ty,
+                &format!("{ls}.clone()"),
+                lty,
                 &rs,
                 &rhs.ty,
             )?;
-            checks.push(format!(
-                "({})",
-                rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?
-            ));
+            let cmp = rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?;
+            let and = if is_last && left == idx { "" } else { " && " };
+            let _ = write!(head, "({cmp}){and}");
         }
+        operands.push((operand, &rhs.ty));
     }
-    Ok(format!("{{ {} {} }}", binds.join(" "), checks.join(" && ")))
+    Ok(head + &tail)
 }
 
 fn rust_cast_expr(g: &mut RustGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -5028,7 +5020,7 @@ fn rust_binary_parts(
     let rty = cp.unwrap_ty(rty_raw);
     match op {
         BinOp::Implies => Ok(format!("(!({ls}) || ({rs}))")),
-        BinOp::Explies => Ok(format!("(({ls}) || !({rs}))")),
+        BinOp::Explies => Ok(format!("(!({rs}) || ({ls}))")),
         BinOp::And => Ok(format!("(({ls}) && ({rs}))")),
         BinOp::Or => Ok(format!("(({ls}) || ({rs}))")),
         BinOp::Equiv | BinOp::Eq => Ok(format!("(({ls}) == ({rs}))")),
@@ -5783,16 +5775,8 @@ fn emit_rust_domain_loops(
         if assign_existing {
             opens.push(format!("{bname} = {cand_var};"));
         }
-        let mut early = Vec::new();
-        let mut later = Vec::new();
-        for c in next_rem {
-            if expr_mentions_any_local(c, &later_unbound) {
-                later.push(c);
-            } else {
-                early.push(c);
-            }
-        }
-        if !early.is_empty() && idx + 1 < binders.len() {
+        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if !({}) {{ continue; }}", rust_expr(g, e)?));
             }

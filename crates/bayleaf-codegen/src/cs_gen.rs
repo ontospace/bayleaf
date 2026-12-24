@@ -11,9 +11,10 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CS_RESERVED, CodegenCtx, LoopFrame, NamingConfig, compute_abstract_bodyless_callers,
-    exec_call_args, exec_ctor_args, exec_let_bindings, exec_method_outs, exec_pattern_ctor_args,
-    exec_return_values, exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
+    CS_RESERVED, CodegenCtx, LoopFrame, NamingConfig, chain_lefts,
+    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
+    exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
+    is_ghost_stmt_in, merge_or_bindings,
 };
 use crate::cs_domain::{
     cs_comprehension, cs_let_such_that, cs_quantifier, emit_cs_forall, emit_cs_such_that_stmt,
@@ -133,10 +134,11 @@ fn cs_exprs<'e>(
     exprs.into_iter().map(|e| cs_expr(g, e)).collect()
 }
 
-/// Boolean condition of an `if`/`while` guard; `*` is `true`.
-fn cs_guard(g: &mut CsGen<'_>, cond: Option<&TypedExpr>) -> Result<String, String> {
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn cs_guard(g: &mut CsGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
     match cond {
-        None => Ok("true".to_owned()),
+        None => Ok(star.to_string()),
         Some(c) => Ok(format!("DafnyBool({})", cs_expr(g, c)?)),
     }
 }
@@ -1255,7 +1257,7 @@ fn emit_stmt_tail(
             then_branch,
             else_branch,
         } => {
-            let cs = cs_guard(g, cond.as_ref())?;
+            let cs = cs_guard(g, cond.as_ref(), else_branch.is_some())?;
             g.ctx.line(&format!("if ({cs}) {{"));
             g.ctx.indent();
             emit_stmt_seq(g, then_branch, all_returns, true)?;
@@ -1433,6 +1435,7 @@ pub(crate) fn emit_stmt(
             continue_label: String::new(),
             is_loop: false,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         g.ctx.line("{");
         g.ctx.indent();
@@ -1617,7 +1620,7 @@ fn emit_if_stmt(
     else_branch: Option<&TypedStmt>,
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let cs = cs_guard(g, cond)?;
+    let cs = cs_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, false)?;
@@ -1658,7 +1661,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = cs_guard(g, cond)?;
+    let cs = cs_guard(g, cond, false)?;
     let brk = g.ctx.fresh_tmp("_brk");
     let step_lbl = g.ctx.fresh_tmp("_cont");
     g.ctx.loop_stack.push(LoopFrame {
@@ -1667,6 +1670,7 @@ fn emit_while_stmt(
         continue_label: step_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("while ({cs}) {{"));
     g.ctx.indent();
@@ -1705,6 +1709,7 @@ fn emit_for_stmt(
         continue_label: step_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     if let Some(end_e) = spec.end {
         let es = format!("DafnyInt({})", cs_expr(g, end_e)?);
@@ -1866,6 +1871,23 @@ fn emit_assign(
     Ok(())
 }
 
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_cs_out_targets(
+    g: &mut CsGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedCsLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_cs_lhs(g, l).map(Some)
+            }
+        })
+        .collect()
+}
+
 fn emit_method_call(
     g: &mut CsGen<'_>,
     method: DefId,
@@ -1915,21 +1937,20 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_cs_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&format!("{call};"));
-    } else if exec_outs.len() == 1 {
+    } else if targets.len() == 1 {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("object? {tmp} = {call};"));
-        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, exec_outs[0]) {
-            let target = prepare_cs_lhs(g, exec_outs[0])?;
+        for target in targets.into_iter().flatten() {
             write_cs_lhs(g, target, &tmp);
         }
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("var {tmp} = (object?[])({call})!;"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let target = prepare_cs_lhs(g, l)?;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
                 write_cs_lhs(g, target, &format!("{tmp}[{i}]"));
             }
         }
@@ -2427,32 +2448,34 @@ fn cs_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut decls = String::new();
+    // Each operand is evaluated once, and only after the comparisons before it succeed.
+    let mut body = String::new();
+    let mut operands = Vec::with_capacity(ops.len() + 1);
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = cs_expr(g, first)?;
-    let _ = write!(decls, "object? {first_tmp} = {first_s}; ");
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let _ = write!(body, "object? {first_tmp} = {first_s}; ");
+    operands.push((first_tmp, &first.ty));
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = cs_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = cs_expr(g, rhs)?;
-            let _ = write!(decls, "object? {tmp} = {rs}; ");
-            let cmp = cs_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("if (!DafnyBool({cmp})) return (object?)false;"));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = cs_expr(g, rhs)?;
-            let cmp = cs_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("return {cmp};"));
+            let _ = write!(body, "object? {tmp} = {operand}; ");
+            operand = tmp;
         }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = cs_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            if is_last && left == idx {
+                let _ = write!(body, "return {cmp};");
+            } else {
+                let _ = write!(body, "if (!DafnyBool({cmp})) return (object?)false; ");
+            }
+        }
+        operands.push((operand, &rhs.ty));
     }
-    Ok(format!(
-        "((Func<object?>)(() => {{ {decls}{} }}))()",
-        checks.join(" ")
-    ))
+    Ok(format!("((Func<object?>)(() => {{ {body} }}))()"))
 }
 
 fn cs_cast_expr(g: &mut CsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -3310,7 +3333,7 @@ fn cs_binary_parts(
         BinOp::Equiv | BinOp::Eq => Ok(format!("(object?)DafnyEq({ls}, {rs})")),
         BinOp::Neq => Ok(format!("(object?)(!DafnyEq({ls}, {rs}))")),
         BinOp::Implies => Ok(format!("(object?)(!DafnyBool({ls}) || DafnyBool({rs}))")),
-        BinOp::Explies => Ok(format!("(object?)(DafnyBool({ls}) || !DafnyBool({rs}))")),
+        BinOp::Explies => Ok(format!("(object?)(!DafnyBool({rs}) || DafnyBool({ls}))")),
         BinOp::And => Ok(format!("(object?)(DafnyBool({ls}) && DafnyBool({rs}))")),
         BinOp::Or => Ok(format!("(object?)(DafnyBool({ls}) || DafnyBool({rs}))")),
         BinOp::Lt if is_prim_int(lty) && is_prim_int(rty) => {

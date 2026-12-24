@@ -11,19 +11,19 @@ use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, MethodKind, QuantKind, 
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, JS_RESERVED, LoopFrame, NamingConfig, exec_call_args, exec_ctor_args,
-    exec_let_bindings, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, merge_or_bindings,
+    CodeWriter, CodegenCtx, JS_RESERVED, LoopFrame, NamingConfig, chain_lefts, exec_call_args,
+    exec_ctor_args, exec_let_bindings, exec_pattern_ctor_args, exec_return_values,
+    exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_conjuncts, collect_free_locals, collect_ghost_locals,
     collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
     empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, expr_mentions_any_local, extract_binder_domain, func_is_callable,
-    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, quantifier_domain_parts,
-    sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
+    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, quantifier_domain_parts, sanitize_ident,
+    split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
     unwrap_single_assign,
 };
 
@@ -53,6 +53,7 @@ struct JsGen<'a> {
     this_override: Option<String>,
     tail_target: Option<TailTarget>,
     iter_yields: Vec<String>,
+    unicode_char: bool,
 }
 
 impl JsGen<'_> {
@@ -451,6 +452,7 @@ pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
         this_override: None,
         tail_target: None,
         iter_yields: Vec::new(),
+        unicode_char: opts.unicode_char,
     };
     g.ctx.writer.push_str(JS_PRELUDE);
     g.ctx.blank();
@@ -1457,6 +1459,7 @@ fn emit_js_labeled_block(
         continue_label: String::new(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{jlbl}: {{"));
     g.ctx.indent();
@@ -1481,8 +1484,10 @@ fn emit_block_stmt(
     }
 }
 
-fn js_guard(g: &mut JsGen<'_>, cond: Option<&TypedExpr>) -> Result<String, String> {
-    cond.map_or_else(|| Ok("true".to_owned()), |c| js_expr(g, c))
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn js_guard(g: &mut JsGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    cond.map_or_else(|| Ok(star.to_string()), |c| js_expr(g, c))
 }
 
 fn emit_if_stmt(
@@ -1493,7 +1498,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = js_guard(g, cond)?;
+    let cs = js_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -1535,7 +1540,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = js_guard(g, cond)?;
+    let cs = js_guard(g, cond, false)?;
     let lbl = g.ctx.fresh_tmp("_loop");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1543,6 +1548,7 @@ fn emit_while_stmt(
         continue_label: lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{lbl}: while ({cs}) {{"));
     g.ctx.indent();
@@ -1586,6 +1592,7 @@ fn emit_for_stmt(
         continue_label: lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let up = spec.dir == ForDir::To;
     let header = match (limit, up) {
@@ -1838,7 +1845,8 @@ fn emit_method_call(
             continue;
         }
         if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-            assigns.push((slot, l));
+            // The call can change the heap that the receivers and indices read.
+            assigns.push((slot, prepare_js_lhs_target(g, l)?));
         }
         slot += 1;
     }
@@ -1847,13 +1855,13 @@ fn emit_method_call(
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("const {tmp} = {call};"));
-        for (s_idx, l) in assigns {
+        for (s_idx, target) in assigns {
             let val = if total_ret_slots == 1 {
                 tmp.clone()
             } else {
                 format!("{tmp}[{s_idx}]")
             };
-            emit_single_lhs_assign(g, l, &val)?;
+            write_js_lhs_target(g, target, &val);
         }
     }
     Ok(())
@@ -1922,34 +1930,6 @@ fn open_js_case(
     g.ctx.indent();
     for (name, val_expr) in bindings {
         g.ctx.line(&format!("{decl} {name} = {val_expr};"));
-    }
-    Ok(())
-}
-
-fn emit_single_lhs_assign(
-    g: &mut JsGen<'_>,
-    lhs: &TypedAssignLhs,
-    val: &str,
-) -> Result<(), String> {
-    match lhs {
-        TypedAssignLhs::Local(id, name, _, _) => {
-            let lname = g.ctx.lookup_local(*id, name);
-            g.ctx.line(&format!("{lname} = {val};"));
-        }
-        TypedAssignLhs::Field {
-            receiver, field, ..
-        } => {
-            let rs = js_expr(g, receiver)?;
-            let fn_s = sanitize_ident(field, JS_RESERVED);
-            g.ctx.line(&format!("{rs}.{fn_s} = {val};"));
-        }
-        TypedAssignLhs::Index {
-            receiver, indices, ..
-        } => {
-            let rs = js_expr(g, receiver)?;
-            let idx_chain = js_index_chain(g, indices)?;
-            g.ctx.line(&format!("{rs}{idx_chain} = {val};"));
-        }
     }
     Ok(())
 }
@@ -2380,35 +2360,34 @@ fn js_chained_rel(
         let rs = js_expr(g, &ops[0].1)?;
         return js_binary_parts(g.ctx.cp, ops[0].0, &ls, &first.ty, &rs, &ops[0].1.ty);
     }
-    let mut binds = Vec::with_capacity(ops.len());
+    // Each operand is evaluated once, and only after the comparisons before it succeed.
+    let mut body = String::new();
+    let mut operands = Vec::with_capacity(ops.len() + 1);
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = js_expr(g, first)?;
-    binds.push(format!("const {first_tmp} = {first_s};"));
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let _ = write!(body, "const {first_tmp} = {first_s}; ");
+    operands.push((first_tmp, &first.ty));
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        // Every operand but the last is bound to a constant so it is evaluated once.
-        let operand = if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = js_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = js_expr(g, rhs)?;
-            binds.push(format!("const {tmp} = {rs};"));
-            tmp
-        } else {
-            js_expr(g, rhs)?
-        };
-        checks.push(format!(
-            "({})",
-            js_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &operand, &rhs.ty)?
-        ));
-        prev_var = operand;
-        prev_ty = &rhs.ty;
+            let _ = write!(body, "const {tmp} = {operand}; ");
+            operand = tmp;
+        }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = js_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty)?;
+            if is_last && left == idx {
+                let _ = write!(body, "return {cmp};");
+            } else {
+                let _ = write!(body, "if (!({cmp})) return false; ");
+            }
+        }
+        operands.push((operand, &rhs.ty));
     }
-    Ok(format!(
-        "(() => {{ {} return {}; }})()",
-        binds.join(" "),
-        checks.join(" && ")
-    ))
+    Ok(format!("(() => {{ {body} }})()"))
 }
 
 fn js_cast_expr(g: &mut JsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -3010,7 +2989,7 @@ fn js_binary_parts(
         BinOp::Equiv | BinOp::Eq => Ok(format!("_dafny.eq({ls}, {rs})")),
         BinOp::Neq => Ok(format!("!_dafny.eq({ls}, {rs})")),
         BinOp::Implies => Ok(format!("(!({ls}) || ({rs}))")),
-        BinOp::Explies => Ok(format!("(({ls}) || !({rs}))")),
+        BinOp::Explies => Ok(format!("(!({rs}) || ({ls}))")),
         BinOp::And => Ok(format!("(({ls}) && ({rs}))")),
         BinOp::Or => Ok(format!("(({ls}) || ({rs}))")),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => js_cmp_binary(op, lty, ls, rs),
@@ -3575,8 +3554,13 @@ fn emit_js_domain_step(
         BinderDomain::Char => {
             let rng_v = g.ctx.fresh_tmp("_cr");
             let cp_v = g.ctx.fresh_tmp("_cp");
+            let ranges = if g.unicode_char {
+                "[[0, 0xD800], [0xE000, 0x110000]]"
+            } else {
+                "[[0, 0x10000]]"
+            };
             opens.push(format!(
-                "for (const {rng_v} of [[0, 0xD800], [0xE000, 0x110000]]) {{ for (let {cp_v} = {rng_v}[0]; {cp_v} < {rng_v}[1]; {cp_v}++) {{ const {cand_var} = _dafny.char(String.fromCodePoint({cp_v}));"
+                "for (const {rng_v} of {ranges}) {{ for (let {cp_v} = {rng_v}[0]; {cp_v} < {rng_v}[1]; {cp_v}++) {{ const {cand_var} = _dafny.char(String.fromCodePoint({cp_v}));"
             ));
             Ok(Some(2))
         }
@@ -3710,16 +3694,8 @@ fn emit_js_domain_loops(
         if assign_existing {
             opens.push(format!("{bname} = {cand_var};"));
         }
-        let mut early = Vec::new();
-        let mut later = Vec::new();
-        for c in next_rem {
-            if expr_mentions_any_local(c, &later_unbound) {
-                later.push(c);
-            } else {
-                early.push(c);
-            }
-        }
-        if !early.is_empty() && idx + 1 < binders.len() {
+        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if (!({})) continue;", js_expr(g, e)?));
             }

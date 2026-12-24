@@ -11,7 +11,7 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig,
+    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig, chain_lefts,
     compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
     exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
     is_ghost_stmt_in, merge_or_bindings,
@@ -1635,6 +1635,7 @@ fn emit_java_labeled<'a>(
         continue_label: String::new(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{brk}: {{"));
     g.ctx.indent();
@@ -1830,6 +1831,21 @@ fn emit_block_stmt(
     }
 }
 
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn java_guard(g: &mut JavaGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    match cond {
+        // `while (false)` with a literal is an "unreachable statement" error in Java.
+        None => Ok(if star {
+            "Boolean.TRUE"
+        } else {
+            "Boolean.FALSE"
+        }
+        .to_owned()),
+        Some(c) => Ok(format!("DafnyBool({})", java_expr(g, c)?)),
+    }
+}
+
 fn emit_if_stmt(
     g: &mut JavaGen<'_>,
     cond: Option<&TypedExpr>,
@@ -1838,10 +1854,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", java_expr(g, c)?),
-    };
+    let cs = java_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -1882,10 +1895,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", java_expr(g, c)?),
-    };
+    let cs = java_guard(g, cond, false)?;
     let loop_lbl = g.ctx.fresh_tmp("_lp");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1893,6 +1903,7 @@ fn emit_while_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{loop_lbl}: while ({cs}) {{"));
     g.ctx.indent();
@@ -1928,6 +1939,7 @@ fn emit_for_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     if let Some(end_e) = spec.end {
         let es = format!("DafnyInt({})", java_expr(g, end_e)?);
@@ -2096,6 +2108,23 @@ fn emit_assign(
     Ok(())
 }
 
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_java_out_targets(
+    g: &mut JavaGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedJavaLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_java_lhs(g, l).map(Some)
+            }
+        })
+        .collect()
+}
+
 fn emit_method_call(
     g: &mut JavaGen<'_>,
     method: DefId,
@@ -2144,22 +2173,21 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_java_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&format!("{call};"));
-    } else if exec_outs.len() == 1 {
+    } else if targets.len() == 1 {
         let tmp = g.ctx.fresh_tmp("_call");
         java_declare(g, &tmp, &call);
-        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, exec_outs[0]) {
-            let target = prepare_java_lhs(g, exec_outs[0])?;
+        for target in targets.into_iter().flatten() {
             write_java_lhs(g, target, &tmp);
         }
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx
             .line(&format!("Object[] {tmp} = (Object[]) ({call});"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let target = prepare_java_lhs(g, l)?;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
                 write_java_lhs(g, target, &format!("{tmp}[{i}]"));
             }
         }
@@ -2667,32 +2695,34 @@ fn java_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut decls = String::new();
+    // Each operand is evaluated once, and only after the comparisons before it succeed.
+    let mut body = String::new();
+    let mut operands = Vec::with_capacity(ops.len() + 1);
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = java_expr(g, first)?;
-    let _ = write!(decls, "Object {first_tmp} = {first_s}; ");
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let _ = write!(body, "Object {first_tmp} = {first_s}; ");
+    operands.push((first_tmp, &first.ty));
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = java_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = java_expr(g, rhs)?;
-            let _ = write!(decls, "Object {tmp} = {rs}; ");
-            let cmp =
-                java_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("if (!DafnyBool({cmp})) return Boolean.FALSE;"));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = java_expr(g, rhs)?;
-            let cmp =
-                java_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("return {cmp};"));
+            let _ = write!(body, "Object {tmp} = {operand}; ");
+            operand = tmp;
         }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = java_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            if is_last && left == idx {
+                let _ = write!(body, "return {cmp};");
+            } else {
+                let _ = write!(body, "if (!DafnyBool({cmp})) return Boolean.FALSE; ");
+            }
+        }
+        operands.push((operand, &rhs.ty));
     }
-    let body_s = format!("{decls}{}", checks.join(" "));
-    Ok(wrap_java_thunk_captures(g, expr, &HashSet::new(), &body_s))
+    Ok(wrap_java_thunk_captures(g, expr, &HashSet::new(), &body))
 }
 
 fn java_cast_expr(g: &mut JavaGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -3504,7 +3534,7 @@ fn java_binary_parts(
         BinOp::Equiv | BinOp::Eq => Ok(format!("DafnyEq({ls}, {rs})")),
         BinOp::Neq => Ok(format!("(!DafnyEq({ls}, {rs}))")),
         BinOp::Implies => Ok(format!("(!DafnyBool({ls}) || DafnyBool({rs}))")),
-        BinOp::Explies => Ok(format!("(DafnyBool({ls}) || !DafnyBool({rs}))")),
+        BinOp::Explies => Ok(format!("(!DafnyBool({rs}) || DafnyBool({ls}))")),
         BinOp::And => Ok(format!("(DafnyBool({ls}) && DafnyBool({rs}))")),
         BinOp::Or => Ok(format!("(DafnyBool({ls}) || DafnyBool({rs}))")),
         BinOp::Lt if is_prim_int(lty) && is_prim_int(rty) => {
