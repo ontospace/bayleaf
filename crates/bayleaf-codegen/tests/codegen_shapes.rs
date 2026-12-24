@@ -589,7 +589,8 @@ method Main() {
 method Main() {
   var s: string := ['h', 'i'];
   var x: int := *;
-  var a := new int[2](i => (new int[1](j => i + j))[0]);
+  var b := new int[1](j => j);
+  var a := new int[2](i => i);
   print s, x, a[1];
 }
 ";
