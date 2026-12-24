@@ -904,11 +904,13 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn ty_has_refinement_constraint(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        self.ty_has_refinement_rec(ty, &mut visited)
+        self.ty_has_refinement_rec(ty, false, &mut HashSet::new())
     }
 
-    fn ty_has_refinement_rec(&self, ty: &Ty, visited: &mut HashSet<(DefId, String)>) -> bool {
+    /// `in_field` is true for the type of a datatype field. The type arguments of an instance are
+    /// examined first, so a type parameter in a field adds nothing, and the fields of each
+    /// declaration need one visit for all instances.
+    fn ty_has_refinement_rec(&self, ty: &Ty, in_field: bool, visited: &mut HashSet<DefId>) -> bool {
         match ty {
             Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::Ordinal | Ty::Field => false,
             Ty::BitVec(w) => *w == 0,
@@ -920,48 +922,45 @@ impl<'a> LowerCtx<'a> {
             | Ty::Array { .. }
             | Ty::Object { .. }
             | Ty::Opaque { .. }
-            | Ty::TypeParam { .. }
             | Ty::Proxy(_)
             | Ty::Error => true,
+            Ty::TypeParam { .. } => !in_field,
             Ty::Newtype { id, base, .. } => {
                 self.newtypes_by_id
                     .get(id)
                     .is_some_and(|nt| nt.constraint.is_some())
-                    || self.ty_has_refinement_rec(base, visited)
+                    || self.ty_has_refinement_rec(base, in_field, visited)
             }
             Ty::Seq(inner)
             | Ty::Set(inner)
             | Ty::ISet(inner)
             | Ty::MultiSet(inner)
-            | Ty::Ghost(inner) => self.ty_has_refinement_rec(inner, visited),
+            | Ty::Ghost(inner) => self.ty_has_refinement_rec(inner, in_field, visited),
             Ty::Map(k, v) | Ty::IMap(k, v) => {
-                self.ty_has_refinement_rec(k, visited) || self.ty_has_refinement_rec(v, visited)
+                self.ty_has_refinement_rec(k, in_field, visited)
+                    || self.ty_has_refinement_rec(v, in_field, visited)
             }
-            Ty::Tuple(elems) => elems.iter().any(|e| self.ty_has_refinement_rec(e, visited)),
+            Ty::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.ty_has_refinement_rec(e, in_field, visited)),
             Ty::Datatype { id, args, .. } => {
-                if args.iter().any(|a| self.ty_has_refinement_rec(a, visited)) {
+                if args
+                    .iter()
+                    .any(|a| self.ty_has_refinement_rec(a, in_field, visited))
+                {
                     return true;
                 }
-                let key = (*id, canonical_ty_list_key(args));
-                if !visited.insert(key) {
+                if !visited.insert(*id) {
                     return false;
                 }
-                let Some(dt) = self.datatypes_by_id.get(id) else {
-                    return true;
-                };
-                if dt.type_params.len() != args.len() {
-                    return true;
-                }
-                let mapping = type_param_mapping(&dt.type_params, args);
-                for ctor in &dt.ctors {
-                    for field in &ctor.params {
-                        let inst_ty = field.ty.substitute_params(&mapping);
-                        if self.ty_has_refinement_rec(&inst_ty, visited) {
-                            return true;
-                        }
-                    }
-                }
-                false
+                self.datatypes_by_id.get(id).is_none_or(|dt| {
+                    dt.type_params.len() != args.len()
+                        || dt
+                            .ctors
+                            .iter()
+                            .flat_map(|c| &c.params)
+                            .any(|field| self.ty_has_refinement_rec(&field.ty, true, visited))
+                })
             }
         }
     }

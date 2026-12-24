@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 
@@ -3921,56 +3922,77 @@ fn check_exported_methods_and_consts(
 }
 
 fn sync_revealed_synonym_substs(ctx: &mut ResolverCtx) {
-    let mod_count = ctx.modules.len();
-    for m in 0..mod_count {
-        if ctx.modules[m].is_export_view {
+    let synonyms: Vec<Vec<(DefId, Vec<u32>, Ty)>> =
+        ctx.modules.iter().map(resolved_synonyms).collect();
+    for (m, module) in ctx.modules.iter_mut().enumerate() {
+        if module.is_export_view {
             continue;
         }
-        let mut alias_sources: Vec<usize> =
-            ctx.modules[m].alias_imports.values().copied().collect();
+        let mut alias_sources: Vec<usize> = module.alias_imports.values().copied().collect();
         alias_sources.sort_unstable();
-        let mut sources = vec![m];
-        sources.extend(ctx.modules[m].opened_imports.iter().copied());
-        sources.extend(alias_sources);
         let mut substs = Vec::new();
-        let mut param_substs: Vec<(DefId, Vec<u32>, Ty)> = Vec::new();
-        for src in sources {
-            let Some(sm) = ctx.modules.get(src) else {
-                continue;
-            };
-            let mut type_entries: Vec<(&String, &TypeDef)> = sm.types.iter().collect();
-            type_entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (_name, td) in type_entries {
-                if let TypeDef::Synonym { id, params, rhs } = td
-                    && !matches!(rhs, Ty::Error)
-                {
-                    if params.is_empty() {
-                        substs.push((*id, rhs.clone()));
-                    } else {
-                        param_substs.push((
-                            *id,
-                            params.iter().map(|tp| tp.id).collect(),
-                            rhs.clone(),
-                        ));
-                    }
+        let mut param_substs = Vec::new();
+        for src in [m]
+            .into_iter()
+            .chain(module.opened_imports.iter().copied())
+            .chain(alias_sources)
+        {
+            for (id, params, rhs) in synonyms.get(src).into_iter().flatten() {
+                if params.is_empty() {
+                    substs.push((*id, rhs));
+                } else {
+                    param_substs.push((*id, (params, rhs)));
                 }
             }
         }
-        let list = &mut ctx.modules[m].opaque_subst;
-        for (oid, ty) in substs {
-            if let Some(existing) = list.iter_mut().find(|(id, _)| *id == oid) {
-                existing.1 = ty;
-            } else {
-                list.push((oid, ty));
+        update_by_id(
+            &mut module.opaque_subst,
+            substs,
+            |(id, _)| *id,
+            |id, rhs| (id, rhs.clone()),
+        );
+        update_by_id(
+            &mut module.param_opaque_subst,
+            param_substs,
+            |(id, _, _)| *id,
+            |id, (params, rhs)| (id, params.clone(), rhs.clone()),
+        );
+    }
+}
+
+/// The type synonyms of a module by name, with the ids of their type parameters.
+fn resolved_synonyms(module: &ModuleScope) -> Vec<(DefId, Vec<u32>, Ty)> {
+    let mut entries: Vec<(&String, &TypeDef)> = module.types.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+    entries
+        .into_iter()
+        .filter_map(|(_, td)| match td {
+            TypeDef::Synonym { id, params, rhs } if !matches!(rhs, Ty::Error) => {
+                Some((*id, params.iter().map(|tp| tp.id).collect(), rhs.clone()))
             }
-        }
-        let plist = &mut ctx.modules[m].param_opaque_subst;
-        for (oid, tp_ids, ty) in param_substs {
-            if let Some(existing) = plist.iter_mut().find(|(id, _, _)| *id == oid) {
-                existing.1 = tp_ids;
-                existing.2 = ty;
-            } else {
-                plist.push((oid, tp_ids, ty));
+            _ => None,
+        })
+        .collect()
+}
+
+/// Replace the entries of `list` that have the id of an update, and append the other updates.
+fn update_by_id<T, U>(
+    list: &mut Vec<T>,
+    updates: Vec<(DefId, U)>,
+    id_of: impl Fn(&T) -> DefId,
+    make: impl Fn(DefId, U) -> T,
+) {
+    let mut positions: HashMap<DefId, usize> = HashMap::new();
+    for (i, entry) in list.iter().enumerate() {
+        positions.entry(id_of(entry)).or_insert(i);
+    }
+    for (id, update) in updates {
+        let entry = make(id, update);
+        match positions.entry(id) {
+            Entry::Occupied(at) => list[*at.get()] = entry,
+            Entry::Vacant(at) => {
+                at.insert(list.len());
+                list.push(entry);
             }
         }
     }
