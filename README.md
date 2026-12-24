@@ -3,10 +3,11 @@
 A pure-Rust, drop-in replacement for Dafny `4.11.0` with `#![forbid(unsafe_code)]`. It runs in **Cloudflare Workers and any environment** via WebAssembly (`@ontoapp/bayleaf`), with single-binary native builds (statically bundled Z3 and the Dafny `4.11.0` standard library) when supported.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Playground](https://img.shields.io/badge/playground-try%20in%20browser-10b981.svg)](https://ontospace.github.io/bayleaf/)
 
 ## Playground
 
-Try Dafny `4.11.0` directly in your browser (100% client-side WebAssembly, no server required) at **[ontospace.github.io/bayleaf](https://ontospace.github.io/bayleaf/)**:
+Try Dafny `4.11.0` directly in your browser (100% client-side WebAssembly, no server required): **[https://ontospace.github.io/bayleaf/](https://ontospace.github.io/bayleaf/)**
 
 - Live parse/resolve diagnostics, hover signatures, go-to-definition, outline, and formatter
 - Pure-Rust fast-path proofs (`bayleaf-prover`) + lazy-loaded Z3 WASM with counterexamples

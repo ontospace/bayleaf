@@ -17,13 +17,36 @@ test.describe("bayleaf playground", () => {
 
     // Wait for live analysis to populate symbols (Outline count > 0)
     await expect(page.getByRole("button", { name: /Outline \([1-9]/ })).toBeVisible()
+
+    // Status bar displays live cursor position and analysis status
+    await expect(page.getByText("Ln 1, Col 1")).toBeVisible()
+    await expect(page.getByRole("button", { name: "Resolved" })).toBeVisible()
+
+    // Clickable controls expose pointer cursor
+    for (const btn of [
+      page.getByRole("button", { name: "Verify", exact: true }).first(),
+      page.getByRole("button", { name: "Examples" }),
+      page.getByRole("button", { name: "Translate" }),
+      page.getByRole("button", { name: "Problems" }),
+      page.getByRole("button", { name: "Keyboard shortcuts" }),
+    ]) {
+      const cursor = await btn.evaluate((el) => getComputedStyle(el).cursor)
+      expect(cursor).toBe("pointer")
+    }
+
+    // Keyboard shortcuts modal opens and closes with Escape
+    await page.getByRole("button", { name: "Keyboard shortcuts" }).click()
+    await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0)
+
     expect(errors).toEqual([])
   })
 
   test("verifies fast-path arithmetic in pure Rust", async ({ page }) => {
     await page.goto("")
     await page.getByRole("button", { name: "Examples" }).click()
-    await page.getByRole("button", { name: /Fast-Path Arithmetic/ }).click()
+    await page.getByRole("button", { name: /Fast-Path Arithmetic/ }).first().click()
     await page.getByRole("button", { name: "Verify", exact: true }).first().click()
 
     await expect(page.getByText(/Rust Fast-Path/).first()).toBeVisible()
@@ -38,6 +61,11 @@ test.describe("bayleaf playground", () => {
     await expect(page.getByText(/verified/).first()).toBeVisible({ timeout: 60_000 })
     await expect(page.getByText("BinarySearch").first()).toBeVisible()
 
+    // Inspect SMT action opens SMT-LIB2 tab for the selected VC
+    await page.getByRole("button", { name: "Inspect SMT" }).first().click()
+    await expect(page.locator("select").first()).toHaveValue(/^vc:\d+$/)
+    await page.getByRole("button", { name: /^Verify\s+\d+$/ }).click()
+
     await page.getByRole("button", { name: "Examples" }).click()
     await page.getByRole("button", { name: /Counterexample Demo/ }).click()
     await page.getByRole("button", { name: "Verify", exact: true }).first().click()
@@ -51,7 +79,7 @@ test.describe("bayleaf playground", () => {
   }) => {
     await page.goto("")
     await page.getByRole("button", { name: "Examples" }).click()
-    await page.getByRole("button", { name: /Runnable \+ \{:test\}/ }).click()
+    await page.getByRole("button", { name: /Runnable \+ \{:test\}/ }).first().click()
 
     // Run Main()
     await page.getByRole("button", { name: "Run Main()" }).click()
@@ -112,6 +140,50 @@ test.describe("bayleaf playground", () => {
     await page.keyboard.insertText("method M(x:int) returns (y:int)\n{\ny:=x+1;\n}")
     await page.getByRole("button", { name: "Format" }).click()
     await expect(editor).toContainText("y:=x+1;")
+    await expect(page.getByRole("status")).toContainText(/Formatted|already formatted/)
     await expect(page.getByRole("button", { name: /Problems\s+[1-9]/ })).toHaveCount(0)
+  })
+
+  test("exposes complete SEO metadata, structured data, static files, and About FAQ modal", async ({
+    page,
+    request,
+  }) => {
+    await page.goto("")
+    const title = await page.title()
+    expect(title).toContain("Dafny Playground")
+
+    const canonical = await page.locator('link[rel="canonical"]').getAttribute("href")
+    expect(canonical).toBe("https://ontospace.github.io/bayleaf/")
+
+    const ogTitle = await page.locator('meta[property="og:title"]').getAttribute("content")
+    expect(ogTitle).toContain("Dafny Playground")
+
+    const ogImage = await page.locator('meta[property="og:image"]').getAttribute("content")
+    expect(ogImage).toBe("https://ontospace.github.io/bayleaf/og-image.png")
+
+    const twitterCard = await page.locator('meta[name="twitter:card"]').getAttribute("content")
+    expect(twitterCard).toBe("summary_large_image")
+
+    const jsonLdRaw = await page.locator('script[type="application/ld+json"]').textContent()
+    const jsonLd = JSON.parse(jsonLdRaw || "{}") as { "@graph": { "@type": string }[] }
+    const types = jsonLd["@graph"].map((node) => node["@type"])
+    expect(types).toContain("WebApplication")
+    expect(types).toContain("FAQPage")
+
+    for (const asset of [
+      "robots.txt",
+      "sitemap.xml",
+      "site.webmanifest",
+      "favicon.svg",
+      "og-image.png",
+    ]) {
+      const resp = await request.get(asset)
+      expect(resp.status(), `${asset} HTTP status`).toBe(200)
+    }
+
+    await page.getByRole("button", { name: "About & FAQ" }).click()
+    await expect(page.getByRole("dialog", { name: "About and FAQ" })).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(page.getByRole("dialog", { name: "About and FAQ" })).toHaveCount(0)
   })
 })

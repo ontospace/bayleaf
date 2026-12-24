@@ -1,14 +1,21 @@
 import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Download,
   FilePlus2,
+  GripVertical,
+  Info,
+  Keyboard,
   ListTree,
   Pencil,
   Trash2,
   Upload,
+  X,
 } from "lucide-react"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { OutputPanel } from "./components/OutputPanel"
 import { Toolbar } from "./components/Toolbar"
 import { DafnyEditor, type JumpTarget } from "./editor/DafnyEditor"
@@ -45,16 +52,59 @@ import {
   type VirtualFile,
 } from "./types"
 
+type ToastState = {
+  text: string
+  tone: "info" | "ok" | "err"
+}
+
+const SHORTCUTS: { keys: string; label: string }[] = [
+  { keys: "⌘ / Ctrl + Enter", label: "Verify all members" },
+  { keys: "⌘ / Ctrl + Shift + Enter", label: "Run Main() in JS sandbox" },
+  { keys: "Shift + Alt + F", label: "Format active file" },
+  { keys: "⌘ / Ctrl + F", label: "Find / replace in editor" },
+  { keys: "⌘ / Ctrl + Click or F12", label: "Go to symbol definition" },
+  { keys: "Double-click tab", label: "Rename file" },
+  { keys: "Double-click divider", label: "Reset pane split to 50/50" },
+]
+
+const FAQ_ITEMS: { q: string; a: string }[] = [
+  {
+    q: "What is the bayleaf Dafny Playground?",
+    a: "A free, browser-based Dafny 4.11.0 IDE, web prover, verifier, and multi-target compiler built on the pure-Rust bayleaf engine compiled to WebAssembly.",
+  },
+  {
+    q: "Does my Dafny code leave my browser?",
+    a: "No. Parsing, resolution, formatting, Boogie IR lowering, fast-path proofs, Z3 SMT solving, code generation, and JavaScript execution all run 100% locally in WebAssembly inside your browser.",
+  },
+  {
+    q: "Which Dafny version, standard library, and target languages are supported?",
+    a: "The playground targets Dafny 4.11.0, bundles the Dafny standard library (Std.*), supports multi-file include projects, and translates Dafny to Rust, JavaScript, Python, Go, C#, and Java.",
+  },
+  {
+    q: "Can I inspect counterexamples, Boogie IR, and SMT-LIB2 queries?",
+    a: "Yes. Failed verification conditions show localized assertion errors, related contract locations, and counterexample variable bindings. Dedicated tabs let you inspect Boogie 3.5.5 IR, SMT-LIB2 deltas, and JSON logs.",
+  },
+  {
+    q: "How do I share a Dafny program from the playground?",
+    a: "Click Share to copy a compressed #v1= URL-hash permalink containing all virtual files, the active tab, and your compiler and verification options.",
+  },
+]
+
+function normalizePath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/^\.\//, "")
+}
+
 function getInitialState() {
   const fromHash = decodeShareHash(window.location.hash)
-  if (fromHash) return fromHash
+  if (fromHash) return { ...fromHash, exampleId: null as string | null }
   const saved = loadSavedState()
-  if (saved) return saved
+  if (saved) return { ...saved, exampleId: null as string | null }
   const def = PLAYGROUND_EXAMPLES[0]
   return {
     files: def.files.map((f) => ({ ...f })),
     activeFile: def.activeFile,
     options: { ...DEFAULT_OPTIONS, ...(def.options ?? {}) },
+    exampleId: def.id,
   }
 }
 
@@ -63,6 +113,9 @@ export default function App() {
   const [files, setFiles] = useState<VirtualFile[]>(initialRef.current.files)
   const [activeFile, setActiveFile] = useState<string>(initialRef.current.activeFile)
   const [options, setOptions] = useState<PlaygroundOptions>(initialRef.current.options)
+  const [activeExampleId, setActiveExampleId] = useState<string | null>(
+    initialRef.current.exampleId
+  )
   const [dark, setDark] = useState<boolean>(() => {
     const saved = window.localStorage.getItem("bayleaf-playground:theme")
     if (saved === "dark" || saved === "light") return saved === "dark"
@@ -70,15 +123,24 @@ export default function App() {
   })
 
   const [version, setVersion] = useState("0.5.0")
+  const [coreLoaded, setCoreLoaded] = useState(false)
+  const [z3Loaded, setZ3Loaded] = useState(false)
   const [activeTab, setActiveTab] = useState<RightTab>("verify")
   const [outlineOpen, setOutlineOpen] = useState(false)
   const [copiedShare, setCopiedShare] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
   const [splitPct, setSplitPct] = useState(54)
+  const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 })
+  const [toast, setToast] = useState<ToastState | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
 
   const [diagnostics, setDiagnostics] = useState<RichDiagnostic[]>([])
   const [symbols, setSymbols] = useState<DafnySymbol[]>([])
   const [vcStates, setVcStates] = useState<VcVerificationState[]>([])
+  const [activeFilterMember, setActiveFilterMember] = useState<string | null>(null)
   const [session, setSession] = useState<SessionCompileResult | null>(null)
+  const [smtSelection, setSmtSelection] = useState<string>("preamble")
   const [verifyElapsedMs, setVerifyElapsedMs] = useState<number | null>(null)
   const [verifyError, setVerifyError] = useState<string | null>(null)
   const [isVerifying, setIsVerifying] = useState(false)
@@ -107,7 +169,70 @@ export default function App() {
   const z3Supported = isZ3Supported()
 
   const activeContent = files.find((f) => f.path === activeFile)?.content ?? ""
-  const entryFile = files.some((f) => f.path === "main.dfy") ? "main.dfy" : files[0]?.path ?? "main.dfy"
+  const entryFile = files.some((f) => f.path === "main.dfy")
+    ? "main.dfy"
+    : files[0]?.path ?? "main.dfy"
+
+  const showToast = useCallback((text: string, tone: ToastState["tone"] = "ok") => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    setToast({ text, tone })
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null)
+      toastTimerRef.current = null
+    }, 2400)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+    }
+  }, [])
+
+  // Close modals on Escape
+  useEffect(() => {
+    if (!shortcutsOpen && !aboutOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShortcutsOpen(false)
+        setAboutOpen(false)
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [shortcutsOpen, aboutOpen])
+
+  const hasNonDefaultOptions = useMemo(
+    () =>
+      options.allowWarnings !== DEFAULT_OPTIONS.allowWarnings ||
+      options.unicodeChar !== DEFAULT_OPTIONS.unicodeChar ||
+      options.standardLibraries !== DEFAULT_OPTIONS.standardLibraries ||
+      options.timeoutSecs !== DEFAULT_OPTIONS.timeoutSecs ||
+      options.rlimit !== DEFAULT_OPTIONS.rlimit ||
+      options.randomSeed !== DEFAULT_OPTIONS.randomSeed ||
+      options.disableNonlinearArithmetic !== DEFAULT_OPTIONS.disableNonlinearArithmetic ||
+      options.verifyIncludedFiles !== DEFAULT_OPTIONS.verifyIncludedFiles,
+    [options]
+  )
+
+  const diagCounts = useMemo(() => {
+    let errors = 0
+    let warnings = 0
+    const byFile = new Map<string, "error" | "warning">()
+    for (const d of diagnostics) {
+      if (d.severity === "error") errors += 1
+      else if (d.severity === "warning") warnings += 1
+      if (d.span) {
+        const key = normalizePath(d.span.file)
+        if (d.severity === "error") byFile.set(key, "error")
+        else if (d.severity === "warning" && byFile.get(key) !== "error") {
+          byFile.set(key, "warning")
+        }
+      }
+    }
+    return { errors, warnings, byFile }
+  }, [diagnostics])
 
   // Theme sync
   useEffect(() => {
@@ -118,7 +243,10 @@ export default function App() {
   // Load bayleaf-wasm version on boot
   useEffect(() => {
     getBayleafVersion()
-      .then(setVersion)
+      .then((v) => {
+        setVersion(v)
+        setCoreLoaded(true)
+      })
       .catch((err) => setVerifyError(err instanceof Error ? err.message : String(err)))
   }, [])
 
@@ -135,6 +263,7 @@ export default function App() {
       try {
         const res = await analyzeProject(files, entryFile, options)
         if (cancelled) return
+        setCoreLoaded(true)
         setDiagnostics(res.diagnostics)
         setSymbols(res.symbols)
       } catch (err) {
@@ -151,6 +280,7 @@ export default function App() {
 
   const handleUpdateContent = useCallback(
     (next: string) => {
+      setActiveExampleId(null)
       setFiles((prev) =>
         prev.map((f) => (f.path === activeFile ? { ...f, content: next } : f))
       )
@@ -160,10 +290,8 @@ export default function App() {
 
   const handleJump = useCallback(
     (file: string, line: number, column: number) => {
-      const normalized = file.replace(/\\/g, "/").replace(/^\.\//, "")
-      const match = files.find(
-        (f) => f.path.replace(/\\/g, "/").replace(/^\.\//, "") === normalized
-      )
+      const normalized = normalizePath(file)
+      const match = files.find((f) => normalizePath(f.path) === normalized)
       if (match && match.path !== activeFile) {
         setActiveFile(match.path)
       }
@@ -209,9 +337,10 @@ export default function App() {
   )
 
   const runVerification = useCallback(
-    async (memberPrefixes?: string[]) => {
+    async (memberPrefixes?: string[], displayFilter?: string) => {
       setActiveTab("verify")
       setVerifyError(null)
+      setActiveFilterMember(displayFilter ?? null)
       setIsVerifying(true)
       setIsLoadingZ3(false)
       const started = performance.now()
@@ -233,12 +362,14 @@ export default function App() {
           onInitZ3: () => setIsLoadingZ3(true),
           onUpdate: (next) => {
             setIsLoadingZ3(false)
+            if (next.some((s) => s.solverPath === "z3" && s.status !== "queued")) {
+              setZ3Loaded(true)
+            }
             setVcStates(next)
           },
         })
         setVerifyElapsedMs(performance.now() - started)
 
-        // Update canonical JSON log report
         const verdicts = finalStates.map((st) => ({
           member: st.member,
           kind: st.kind,
@@ -263,25 +394,43 @@ export default function App() {
     [files, entryFile, options]
   )
 
+  const handleVerifyMember = useCallback(
+    (member: string) => {
+      const bare = member.includes(".") ? member.slice(member.lastIndexOf(".") + 1) : member
+      const prefixes = Array.from(
+        new Set([member, bare, `_module.__default.${bare}`].filter(Boolean))
+      )
+      void runVerification(prefixes, bare)
+    },
+    [runVerification]
+  )
+
   const handleCancelVerify = useCallback(() => {
     z3ClientRef.current.cancel()
     setIsVerifying(false)
     setIsLoadingZ3(false)
-  }, [])
+    showToast("Verification cancelled", "info")
+  }, [showToast])
 
   const handleFormat = useCallback(async () => {
     try {
       const res = await formatDafnySource(activeContent)
       if (res.ok) {
-        handleUpdateContent(res.formatted)
+        if (res.formatted === activeContent) {
+          showToast(`${activeFile} is already formatted`, "info")
+        } else {
+          handleUpdateContent(res.formatted)
+          showToast(`Formatted ${activeFile}`, "ok")
+        }
       } else {
         setDiagnostics(res.diagnostics)
         setActiveTab("problems")
+        showToast("Fix parse errors before formatting", "err")
       }
     } catch (err) {
       setVerifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [activeContent, handleUpdateContent])
+  }, [activeContent, activeFile, handleUpdateContent, showToast])
 
   const handleRunJs = useCallback(
     async (testMode: boolean) => {
@@ -343,24 +492,30 @@ export default function App() {
     }
   }, [activeTab, translateTarget, refreshBoogie, refreshTranslate, session, files, entryFile, options])
 
-  const handleSelectExample = useCallback((ex: PlaygroundExample) => {
-    z3ClientRef.current.cancel()
-    setIsVerifying(false)
-    setFiles(ex.files.map((f) => ({ ...f })))
-    setActiveFile(ex.activeFile)
-    setOptions({ ...DEFAULT_OPTIONS, ...(ex.options ?? {}) })
-    setVcStates([])
-    setSession(null)
-    setVerifyElapsedMs(null)
-    setVerifyError(null)
-    setBoogie("")
-    setTranslateResult(null)
-    setJsonReport(null)
-    setRunOutput("")
-    setRunStderr("")
-    setRunStatus(null)
-    if (ex.defaultTab) setActiveTab(ex.defaultTab)
-  }, [])
+  const handleSelectExample = useCallback(
+    (ex: PlaygroundExample) => {
+      z3ClientRef.current.cancel()
+      setIsVerifying(false)
+      setActiveExampleId(ex.id)
+      setActiveFilterMember(null)
+      setSmtSelection("preamble")
+      setFiles(ex.files.map((f) => ({ ...f })))
+      setActiveFile(ex.activeFile)
+      setOptions({ ...DEFAULT_OPTIONS, ...(ex.options ?? {}) })
+      setVcStates([])
+      setSession(null)
+      setVerifyElapsedMs(null)
+      setVerifyError(null)
+      setBoogie("")
+      setTranslateResult(null)
+      setJsonReport(null)
+      setRunOutput("")
+      setRunStderr("")
+      setRunStatus(null)
+      if (ex.defaultTab) setActiveTab(ex.defaultTab)
+    },
+    []
+  )
 
   const handleShare = useCallback(async () => {
     const hash = encodeShareHash({ files, activeFile, options })
@@ -368,12 +523,13 @@ export default function App() {
     window.history.replaceState(null, "", hash)
     try {
       await navigator.clipboard.writeText(url)
+      showToast("Permalink copied to clipboard", "ok")
     } catch {
-      // Fallback: hash is still updated in location bar.
+      showToast("Permalink updated in address bar", "info")
     }
     setCopiedShare(true)
     window.setTimeout(() => setCopiedShare(false), 1800)
-  }, [files, activeFile, options])
+  }, [files, activeFile, options, showToast])
 
   const handleAddFile = () => {
     let idx = files.length + 1
@@ -382,12 +538,14 @@ export default function App() {
       idx += 1
       name = `module${idx}.dfy`
     }
+    setActiveExampleId(null)
     setFiles((prev) => [...prev, { path: name, content: `// ${name}\n` }])
     setActiveFile(name)
   }
 
   const handleDeleteFile = (path: string) => {
     if (files.length <= 1) return
+    setActiveExampleId(null)
     const next = files.filter((f) => f.path !== path)
     setFiles(next)
     if (activeFile === path) setActiveFile(next[0].path)
@@ -408,6 +566,7 @@ export default function App() {
 
   const startSplitDrag = (e: React.PointerEvent) => {
     e.preventDefault()
+    document.body.classList.add("is-resizing")
     const onMove = (moveEvent: PointerEvent) => {
       if (!splitContainerRef.current) return
       const rect = splitContainerRef.current.getBoundingClientRect()
@@ -415,6 +574,7 @@ export default function App() {
       setSplitPct(Math.max(25, Math.min(75, pct)))
     }
     const onUp = () => {
+      document.body.classList.remove("is-resizing")
       window.removeEventListener("pointermove", onMove)
       window.removeEventListener("pointerup", onUp)
     }
@@ -432,6 +592,8 @@ export default function App() {
         isRunning={isRunning}
         copiedShare={copiedShare}
         options={options}
+        activeExampleId={activeExampleId}
+        hasNonDefaultOptions={hasNonDefaultOptions}
         onToggleTheme={() => setDark((d) => !d)}
         onVerify={() => void runVerification()}
         onCancelVerify={handleCancelVerify}
@@ -440,7 +602,12 @@ export default function App() {
         onFormat={() => void handleFormat()}
         onSelectExample={handleSelectExample}
         onChangeOptions={(patch) => setOptions((prev) => ({ ...prev, ...patch }))}
+        onResetOptions={() => {
+          setOptions({ ...DEFAULT_OPTIONS })
+          showToast("Options reset to defaults", "info")
+        }}
         onShare={() => void handleShare()}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
       <div
@@ -458,15 +625,34 @@ export default function App() {
               {files.map((f) => {
                 const active = f.path === activeFile
                 const isRenaming = renamingFile === f.path
+                const fileSeverity = diagCounts.byFile.get(normalizePath(f.path))
                 return (
                   <div
                     key={f.path}
-                    className={`group flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs ${
+                    onClick={() => {
+                      if (!active && !isRenaming) setActiveFile(f.path)
+                    }}
+                    onDoubleClick={() => {
+                      if (active && !isRenaming) {
+                        setRenamingFile(f.path)
+                        setRenameDraft(f.path)
+                      }
+                    }}
+                    title={active ? "Double-click to rename" : `Switch to ${f.path}`}
+                    className={`group flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors ${
                       active
                         ? "bg-white font-medium text-stone-900 shadow-xs dark:bg-stone-950 dark:text-stone-100"
-                        : "text-stone-600 hover:bg-stone-200/70 dark:text-stone-400 dark:hover:bg-stone-800"
+                        : "cursor-pointer text-stone-600 hover:bg-stone-200/70 dark:text-stone-400 dark:hover:bg-stone-800"
                     }`}
                   >
+                    {fileSeverity && (
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          fileSeverity === "error" ? "bg-rose-500" : "bg-amber-500"
+                        }`}
+                      />
+                    )}
                     {isRenaming ? (
                       <input
                         autoFocus
@@ -483,7 +669,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setActiveFile(f.path)}
-                        className="font-mono"
+                        className="cursor-pointer font-mono"
                       >
                         {f.path}
                       </button>
@@ -492,11 +678,12 @@ export default function App() {
                       <button
                         type="button"
                         aria-label={`Rename ${f.path}`}
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation()
                           setRenamingFile(f.path)
                           setRenameDraft(f.path)
                         }}
-                        className="opacity-50 hover:opacity-100"
+                        className="cursor-pointer opacity-50 transition hover:opacity-100"
                       >
                         <Pencil className="h-2.5 w-2.5" />
                       </button>
@@ -505,8 +692,11 @@ export default function App() {
                       <button
                         type="button"
                         aria-label={`Delete ${f.path}`}
-                        onClick={() => handleDeleteFile(f.path)}
-                        className="opacity-40 hover:text-rose-600 hover:opacity-100"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleDeleteFile(f.path)
+                        }}
+                        className="cursor-pointer opacity-40 transition hover:text-rose-600 hover:opacity-100"
                       >
                         <Trash2 className="h-2.5 w-2.5" />
                       </button>
@@ -518,7 +708,7 @@ export default function App() {
                 type="button"
                 onClick={handleAddFile}
                 title="New .dfy file"
-                className="rounded p-1 text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+                className="cursor-pointer rounded p-1 text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
               >
                 <FilePlus2 className="h-3.5 w-3.5" />
               </button>
@@ -533,6 +723,7 @@ export default function App() {
                   const file = e.target.files?.[0]
                   if (!file) return
                   const content = await file.text()
+                  setActiveExampleId(null)
                   setFiles((prev) => {
                     const existing = prev.findIndex((f) => f.path === file.name)
                     if (existing >= 0) {
@@ -543,6 +734,7 @@ export default function App() {
                     return [...prev, { path: file.name, content }]
                   })
                   setActiveFile(file.name)
+                  showToast(`Imported ${file.name}`, "ok")
                   e.target.value = ""
                 }}
               />
@@ -550,7 +742,7 @@ export default function App() {
                 type="button"
                 title="Import .dfy file"
                 onClick={() => fileInputRef.current?.click()}
-                className="rounded p-1 text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+                className="cursor-pointer rounded p-1 text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
               >
                 <Upload className="h-3.5 w-3.5" />
               </button>
@@ -566,7 +758,7 @@ export default function App() {
                   a.click()
                   URL.revokeObjectURL(url)
                 }}
-                className="rounded p-1 text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+                className="cursor-pointer rounded p-1 text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
               >
                 <Download className="h-3.5 w-3.5" />
               </button>
@@ -584,10 +776,11 @@ export default function App() {
               jumpTarget={jumpTarget}
               onChange={handleUpdateContent}
               onVerify={() => void runVerification()}
-              onVerifyMember={(member) => void runVerification([member, `_module.__default.${member}`])}
+              onVerifyMember={handleVerifyMember}
               onFormat={() => void handleFormat()}
               onRun={() => void handleRunJs(false)}
               onJumpSymbol={handleJump}
+              onCursorChange={(line, column) => setCursorPos({ line, column })}
             />
           </div>
 
@@ -596,7 +789,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setOutlineOpen((o) => !o)}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-[11px] font-medium text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
+              className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-[11px] font-medium text-stone-600 transition-colors hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/70 dark:hover:text-stone-200"
             >
               <span className="inline-flex items-center gap-1.5">
                 {outlineOpen ? (
@@ -612,7 +805,7 @@ export default function App() {
               </span>
             </button>
             {outlineOpen && (
-              <div className="max-h-36 overflow-y-auto border-t border-stone-200 px-2 py-1 dark:border-stone-800">
+              <div className="max-h-36 overflow-y-auto border-t border-stone-200 px-2 py-1.5 dark:border-stone-800">
                 {symbols.length === 0 ? (
                   <div className="px-2 py-1 text-[11px] text-stone-500">No symbols resolved yet.</div>
                 ) : (
@@ -624,7 +817,7 @@ export default function App() {
                         onClick={() =>
                           s.span && handleJump(s.span.file, s.span.line, s.span.column)
                         }
-                        className="inline-flex items-center gap-1 rounded border border-stone-200 bg-white px-2 py-0.5 font-mono text-[11px] hover:border-emerald-500 dark:border-stone-700 dark:bg-stone-900"
+                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-stone-200 bg-white px-2 py-0.5 font-mono text-[11px] transition hover:border-emerald-500 hover:bg-emerald-50/50 dark:border-stone-700 dark:bg-stone-900 dark:hover:border-emerald-600 dark:hover:bg-emerald-950/30"
                         title={s.detail}
                       >
                         <span className="text-[9px] uppercase text-stone-400">{s.kind}</span>
@@ -641,10 +834,14 @@ export default function App() {
         {/* Resizable split divider */}
         <div
           onPointerDown={startSplitDrag}
+          onDoubleClick={() => setSplitPct(50)}
           role="separator"
           aria-orientation="vertical"
-          className="hidden w-1.5 shrink-0 cursor-col-resize bg-stone-200/70 transition-colors hover:bg-emerald-500/70 lg:block dark:bg-stone-800"
-        />
+          title="Drag to resize · Double-click to reset split"
+          className="group hidden w-2 shrink-0 cursor-col-resize items-center justify-center bg-stone-200/70 transition-colors hover:bg-emerald-500/70 lg:flex dark:bg-stone-800 dark:hover:bg-emerald-600/80"
+        >
+          <GripVertical className="h-4 w-3 text-stone-400 transition-colors group-hover:text-white dark:text-stone-600" />
+        </div>
 
         {/* Right pane: Output & inspectors */}
         <section className="flex min-h-[260px] min-w-0 flex-1 flex-col lg:min-h-0">
@@ -673,6 +870,13 @@ export default function App() {
             runStderr={runStderr}
             runStatus={runStatus}
             isRunning={isRunning}
+            activeFilterMember={activeFilterMember}
+            smtSelection={smtSelection}
+            onSelectSmt={setSmtSelection}
+            onVerify={() => void runVerification()}
+            onSelectExample={handleSelectExample}
+            onClearFilterMember={() => void runVerification()}
+            onVerifyMember={handleVerifyMember}
             onRunMain={() => void handleRunJs(false)}
             onRunTests={() => void handleRunJs(true)}
             onClearRun={() => {
@@ -684,6 +888,226 @@ export default function App() {
           />
         </section>
       </div>
+
+      {/* Bottom IDE Status Bar */}
+      <footer className="flex h-7 shrink-0 items-center justify-between gap-2 overflow-x-auto border-t border-stone-200 bg-white px-3 text-[11px] text-stone-600 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
+        <div className="flex shrink-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setActiveTab("problems")}
+            className={`inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition hover:bg-stone-100 dark:hover:bg-stone-800 ${
+              diagCounts.errors > 0
+                ? "text-rose-600 dark:text-rose-400"
+                : diagCounts.warnings > 0
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-emerald-700 dark:text-emerald-400"
+            }`}
+          >
+            {diagCounts.errors > 0 ? (
+              <>
+                <AlertCircle className="h-3 w-3" />
+                {diagCounts.errors} {diagCounts.errors === 1 ? "error" : "errors"}
+              </>
+            ) : diagCounts.warnings > 0 ? (
+              <>
+                <AlertTriangle className="h-3 w-3" />
+                {diagCounts.warnings} {diagCounts.warnings === 1 ? "warning" : "warnings"}
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="h-3 w-3" />
+                Resolved
+              </>
+            )}
+          </button>
+
+          <span className="font-mono text-[10px] text-stone-500 dark:text-stone-400">
+            Ln {cursorPos.line}, Col {cursorPos.column}
+          </span>
+
+          {options.standardLibraries && (
+            <span className="rounded bg-amber-100 px-1.5 py-0.2 text-[10px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+              Std.*
+            </span>
+          )}
+          {options.timeoutSecs !== DEFAULT_OPTIONS.timeoutSecs && (
+            <span className="rounded bg-stone-100 px-1.5 py-0.2 font-mono text-[10px] text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+              Timeout {options.timeoutSecs}s
+            </span>
+          )}
+          {options.disableNonlinearArithmetic && (
+            <span className="rounded bg-stone-100 px-1.5 py-0.2 text-[10px] font-medium text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+              No NL
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-3">
+          <span className="hidden items-center gap-1 sm:inline-flex">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 rounded-full ${coreLoaded ? "bg-emerald-500" : "bg-amber-500"}`}
+            />
+            Core WASM
+          </span>
+          <span className="hidden items-center gap-1 sm:inline-flex">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 rounded-full ${
+                !z3Supported ? "bg-amber-500" : z3Loaded ? "bg-emerald-500" : "bg-sky-500"
+              }`}
+            />
+            {!z3Supported ? "Z3 unavailable" : z3Loaded ? "Z3 ready" : "Z3 lazy"}
+          </span>
+          <button
+            type="button"
+            onClick={() => setAboutOpen(true)}
+            className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition hover:bg-stone-100 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+          >
+            <Info className="h-3 w-3" />
+            About &amp; FAQ
+          </button>
+          <button
+            type="button"
+            onClick={() => setShortcutsOpen(true)}
+            className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition hover:bg-stone-100 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+          >
+            <Keyboard className="h-3 w-3" />
+            Shortcuts
+          </button>
+        </div>
+      </footer>
+
+      {/* Toast notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-10 right-4 z-50 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium shadow-lg transition ${
+            toast.tone === "err"
+              ? "border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+              : toast.tone === "ok"
+                ? "border-emerald-300 bg-white text-emerald-800 dark:border-emerald-800 dark:bg-stone-900 dark:text-emerald-300"
+                : "border-stone-300 bg-white text-stone-800 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="cursor-pointer opacity-60 hover:opacity-100"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {/* About & FAQ modal */}
+      {aboutOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="About and FAQ"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[1px]"
+          onClick={() => setAboutOpen(false)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-stone-200 bg-white shadow-2xl dark:border-stone-700 dark:bg-stone-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-4 py-3 dark:border-stone-800">
+              <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                About bayleaf Dafny Playground
+              </h2>
+              <button
+                type="button"
+                onClick={() => setAboutOpen(false)}
+                aria-label="Close About and FAQ"
+                className="cursor-pointer rounded p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-4 overflow-y-auto px-4 py-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+              <p>
+                Verify, inspect, format, translate, and run Dafny 4.11.0 directly in your browser
+                using <strong>bayleaf</strong> WebAssembly and Z3 — 100% client-side with no server
+                uploads.
+              </p>
+              <div className="space-y-2.5 border-t border-stone-100 pt-3 dark:border-stone-800">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
+                  Frequently Asked Questions
+                </h3>
+                {FAQ_ITEMS.map((item) => (
+                  <div key={item.q} className="space-y-0.5">
+                    <div className="font-semibold text-stone-900 dark:text-stone-100">{item.q}</div>
+                    <p>{item.a}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 border-t border-stone-100 pt-3 dark:border-stone-800">
+                <a
+                  href="https://github.com/ontospace/bayleaf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                >
+                  GitHub: ontospace/bayleaf
+                </a>
+                <a
+                  href="https://www.npmjs.com/package/@ontoapp/bayleaf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                >
+                  npm: @ontoapp/bayleaf
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Keyboard shortcuts modal */}
+      {shortcutsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Keyboard shortcuts"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[1px]"
+          onClick={() => setShortcutsOpen(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-stone-200 bg-white shadow-2xl dark:border-stone-700 dark:bg-stone-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-4 py-3 dark:border-stone-800">
+              <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                Keyboard Shortcuts
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(false)}
+                aria-label="Close shortcuts"
+                className="cursor-pointer rounded p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="divide-y divide-stone-100 px-4 py-1 text-xs dark:divide-stone-800">
+              {SHORTCUTS.map((s) => (
+                <div key={s.keys} className="flex items-center justify-between gap-4 py-2.5">
+                  <span className="text-stone-600 dark:text-stone-300">{s.label}</span>
+                  <kbd className="shrink-0 rounded border border-stone-200 bg-stone-50 px-2 py-0.5 font-mono text-[10px] font-medium text-stone-700 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200">
+                    {s.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

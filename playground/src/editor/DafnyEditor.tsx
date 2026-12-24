@@ -45,6 +45,7 @@ class VerifyMarker extends GutterMarker {
     const btn = document.createElement("button")
     btn.type = "button"
     btn.className = "cm-verify-marker"
+    btn.dataset.kind = this.status.kind
     btn.title = `${this.status.tooltip} — click to verify ${this.status.member}`
     btn.setAttribute("aria-label", `Verify ${this.status.member}`)
     switch (this.status.kind) {
@@ -65,7 +66,7 @@ class VerifyMarker extends GutterMarker {
         btn.style.color = "#f59e0b"
         break
       case "solving":
-        btn.textContent = "…"
+        btn.textContent = "◌"
         btn.style.color = "#3b82f6"
         break
       default:
@@ -117,6 +118,7 @@ type DafnyEditorProps = {
   onFormat: () => void
   onRun: () => void
   onJumpSymbol: (file: string, line: number, column: number) => void
+  onCursorChange?: (line: number, column: number) => void
 }
 
 export function DafnyEditor({
@@ -133,6 +135,7 @@ export function DafnyEditor({
   onFormat,
   onRun,
   onJumpSymbol,
+  onCursorChange,
 }: DafnyEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -146,6 +149,7 @@ export function DafnyEditor({
     onFormat,
     onRun,
     onJumpSymbol,
+    onCursorChange,
   })
   callbacksRef.current = {
     file,
@@ -156,6 +160,7 @@ export function DafnyEditor({
     onFormat,
     onRun,
     onJumpSymbol,
+    onCursorChange,
   }
 
   useEffect(() => {
@@ -202,15 +207,29 @@ export function DafnyEditor({
         create() {
           const dom = document.createElement("div")
           dom.className =
-            "rounded border border-stone-300 bg-white px-2.5 py-1.5 font-mono text-xs text-stone-900 shadow-lg dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
+            "rounded-md border border-stone-300 bg-white px-2.5 py-2 font-mono text-xs text-stone-900 shadow-lg dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
+          const header = document.createElement("div")
+          header.className = "mb-1 flex items-center gap-1.5"
+          const badge = document.createElement("span")
+          badge.className =
+            "rounded bg-emerald-100 px-1.5 py-0.5 font-sans text-[9px] font-semibold uppercase tracking-wide text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+          badge.textContent = hit.kind
+          header.appendChild(badge)
+          if (hit.span) {
+            const loc = document.createElement("span")
+            loc.className = "text-[10px] text-stone-500 dark:text-stone-400"
+            loc.textContent = `${hit.span.file}:${hit.span.line}:${hit.span.column}`
+            header.appendChild(loc)
+          }
+          dom.appendChild(header)
           const detail = document.createElement("div")
           detail.textContent = hit.detail
           dom.appendChild(detail)
           if (hit.span) {
-            const loc = document.createElement("div")
-            loc.className = "mt-0.5 text-[10px] text-stone-500 dark:text-stone-400"
-            loc.textContent = `${hit.span.file}:${hit.span.line}:${hit.span.column}`
-            dom.appendChild(loc)
+            const hint = document.createElement("div")
+            hint.className = "mt-1.5 border-t border-stone-100 pt-1 font-sans text-[10px] text-stone-400 dark:border-stone-800 dark:text-stone-500"
+            hint.textContent = "⌘/Ctrl+Click or F12 to jump to definition"
+            dom.appendChild(hint)
           }
           return { dom }
         },
@@ -290,6 +309,11 @@ export function DafnyEditor({
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             callbacksRef.current.onChange(update.state.doc.toString())
+          }
+          if (update.selectionSet || update.docChanged) {
+            const head = update.state.selection.main.head
+            const line = update.state.doc.lineAt(head)
+            callbacksRef.current.onCursorChange?.(line.number, head - line.from + 1)
           }
         }),
         themeRef.current.of(dark ? oneDark : syntaxHighlighting(defaultHighlightStyle)),

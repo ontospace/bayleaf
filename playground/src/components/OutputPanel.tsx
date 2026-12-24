@@ -1,11 +1,16 @@
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
+  FileCode,
   FlaskConical,
   Loader2,
   Play,
+  RotateCw,
+  Sparkles,
   Trash2,
   XCircle,
   Zap,
@@ -17,9 +22,11 @@ import {
   languageForSmt2,
   languageForTarget,
 } from "../editor/target-lang"
+import { PLAYGROUND_EXAMPLES } from "../examples"
 import type {
   CodegenTarget,
   JsonLogReport,
+  PlaygroundExample,
   RichDiagnostic,
   RightTab,
   SessionCompileResult,
@@ -37,6 +44,14 @@ const TARGETS: { id: CodegenTarget; label: string; ext: string }[] = [
   { id: "cs", label: "C#", ext: "cs" },
   { id: "java", label: "Java", ext: "java" },
 ]
+
+const QUICK_START_IDS = ["binary-search", "fast-path", "counterexample", "runnable-tests"]
+
+function formatRlimit(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`
+  return String(count)
+}
 
 type OutputPanelProps = {
   activeTab: RightTab
@@ -60,6 +75,13 @@ type OutputPanelProps = {
   runStderr: string
   runStatus: string | null
   isRunning: boolean
+  activeFilterMember: string | null
+  smtSelection: string
+  onSelectSmt: (sel: string) => void
+  onVerify: () => void
+  onSelectExample: (example: PlaygroundExample) => void
+  onClearFilterMember: () => void
+  onVerifyMember: (member: string) => void
   onRunMain: () => void
   onRunTests: () => void
   onClearRun: () => void
@@ -88,14 +110,21 @@ export function OutputPanel({
   runStderr,
   runStatus,
   isRunning,
+  activeFilterMember,
+  smtSelection,
+  onSelectSmt,
+  onVerify,
+  onSelectExample,
+  onClearFilterMember,
+  onVerifyMember,
   onRunMain,
   onRunTests,
   onClearRun,
   onJump,
 }: OutputPanelProps) {
   const [diagFilter, setDiagFilter] = useState<"all" | "error" | "warning">("all")
-  const [smtSelection, setSmtSelection] = useState<string>("preamble")
   const [expandedModels, setExpandedModels] = useState<Set<number>>(new Set())
+  const [copiedRun, setCopiedRun] = useState(false)
 
   const summary = useMemo(() => {
     let correct = 0
@@ -115,15 +144,30 @@ export function OutputPanel({
         inconclusive += 1
       }
     }
-    return { correct, fastPath, z3Count: correct - fastPath, errors, inconclusive, pending }
+    const total = vcStates.length
+    const done = total - pending
+    const progressPct = total > 0 ? Math.round((done / total) * 100) : 0
+    return {
+      correct,
+      fastPath,
+      z3Count: correct - fastPath,
+      errors,
+      inconclusive,
+      pending,
+      done,
+      total,
+      progressPct,
+    }
   }, [vcStates])
 
   const filteredDiags = useMemo(
-    () =>
-      diagnostics.filter((d) =>
-        diagFilter === "all" ? true : d.severity === diagFilter
-      ),
+    () => diagnostics.filter((d) => (diagFilter === "all" ? true : d.severity === diagFilter)),
     [diagnostics, diagFilter]
+  )
+
+  const quickExamples = useMemo(
+    () => PLAYGROUND_EXAMPLES.filter((ex) => QUICK_START_IDS.includes(ex.id)),
+    []
   )
 
   const smtText = useMemo(() => {
@@ -145,7 +189,12 @@ export function OutputPanel({
       id: "verify",
       label: "Verify",
       count: vcStates.length > 0 ? vcStates.length : undefined,
-      tone: summary.errors > 0 ? "err" : summary.correct > 0 && summary.pending === 0 ? "ok" : undefined,
+      tone:
+        summary.errors > 0
+          ? "err"
+          : summary.correct > 0 && summary.pending === 0
+            ? "ok"
+            : undefined,
     },
     {
       id: "problems",
@@ -179,10 +228,10 @@ export function OutputPanel({
               key={tab.id}
               type="button"
               onClick={() => onSelectTab(tab.id)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-t-md border-b-2 px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md border-b-2 px-2.5 py-1.5 text-xs font-medium transition-colors ${
                 active
                   ? "border-emerald-600 bg-white text-stone-900 dark:bg-stone-950 dark:text-stone-100"
-                  : "border-transparent text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
+                  : "border-transparent text-stone-600 hover:bg-stone-100/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/60 dark:hover:text-stone-200"
               }`}
             >
               <span>{tab.label}</span>
@@ -221,54 +270,122 @@ export function OutputPanel({
               </div>
             )}
 
+            {activeFilterMember && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200">
+                <span>
+                  Filtered to <code className="font-mono font-semibold">{activeFilterMember}</code>
+                </span>
+                <button
+                  type="button"
+                  onClick={onClearFilterMember}
+                  className="cursor-pointer rounded border border-sky-300 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-800 transition hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-200 dark:hover:bg-sky-900"
+                >
+                  Verify all
+                </button>
+              </div>
+            )}
+
             {vcStates.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-800 dark:bg-stone-900">
-                <div className="flex flex-wrap items-center gap-2 font-medium">
-                  <span className="text-emerald-700 dark:text-emerald-400">
-                    {summary.correct} verified
-                  </span>
-                  {summary.fastPath > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                      <Zap className="h-3 w-3" />
-                      {summary.fastPath} fast-path
+              <div className="overflow-hidden rounded-lg border border-stone-200 bg-stone-50 dark:border-stone-800 dark:bg-stone-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 font-medium">
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      {summary.correct} verified
                     </span>
-                  )}
-                  {summary.z3Count > 0 && (
-                    <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">
-                      {summary.z3Count} Z3
-                    </span>
-                  )}
-                  {summary.errors > 0 && (
-                    <span className="text-rose-600 dark:text-rose-400">
-                      {summary.errors} failed
-                    </span>
-                  )}
-                  {summary.inconclusive > 0 && (
-                    <span className="text-amber-600 dark:text-amber-400">
-                      {summary.inconclusive} inconclusive
-                    </span>
-                  )}
-                  {summary.pending > 0 && (
-                    <span className="inline-flex items-center gap-1 text-stone-500">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      {summary.pending} pending
+                    {summary.fastPath > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                        <Zap className="h-3 w-3" />
+                        {summary.fastPath} fast-path
+                      </span>
+                    )}
+                    {summary.z3Count > 0 && (
+                      <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                        {summary.z3Count} Z3
+                      </span>
+                    )}
+                    {summary.errors > 0 && (
+                      <span className="text-rose-600 dark:text-rose-400">
+                        {summary.errors} failed
+                      </span>
+                    )}
+                    {summary.inconclusive > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        {summary.inconclusive} inconclusive
+                      </span>
+                    )}
+                    {summary.pending > 0 && (
+                      <span className="inline-flex items-center gap-1 text-stone-500">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        {summary.done}/{summary.total}
+                      </span>
+                    )}
+                  </div>
+                  {verifyElapsedMs !== null && !isVerifying && (
+                    <span className="font-mono text-[11px] text-stone-500">
+                      {verifyElapsedMs.toFixed(0)} ms
                     </span>
                   )}
                 </div>
-                {verifyElapsedMs !== null && !isVerifying && (
-                  <span className="font-mono text-[11px] text-stone-500">
-                    {verifyElapsedMs.toFixed(0)} ms
-                  </span>
+                {isVerifying && summary.total > 0 && (
+                  <div className="h-1 w-full bg-stone-200 dark:bg-stone-800">
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-200"
+                      style={{ width: `${Math.max(8, summary.progressPct)}%` }}
+                    />
+                  </div>
                 )}
               </div>
             )}
 
             {vcStates.length === 0 && !verifyError && (
-              <div className="flex flex-col items-center justify-center gap-2 py-14 text-center text-xs text-stone-500 dark:text-stone-400">
-                <p>Click <strong>Verify</strong> (or press Ctrl/Cmd+Enter) to prove verification conditions.</p>
-                <p className="text-[11px]">
-                  Simple proofs discharge in pure Rust via <code>bayleaf-prover</code>; remaining VCs run in Z3 WASM.
-                </p>
+              <div className="mx-auto flex max-w-md flex-col items-center gap-4 py-10 text-center">
+                <div className="space-y-1.5">
+                  <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                    <Sparkles className="h-5 w-5" />
+                  </div>
+                  <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                    Ready to verify
+                  </h2>
+                  <p className="text-xs text-stone-500 dark:text-stone-400">
+                    Simple proofs discharge in pure Rust via <code>bayleaf-prover</code>; remaining
+                    VCs run in Z3 WASM.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onVerify}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.98]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Verify Program
+                  <kbd className="rounded bg-emerald-700/80 px-1.5 py-0.5 font-mono text-[10px] font-normal text-emerald-50">
+                    ⌘/Ctrl+Enter
+                  </kbd>
+                </button>
+
+                <div className="w-full space-y-2 border-t border-stone-200 pt-4 text-left dark:border-stone-800">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+                    Quick-load an example
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {quickExamples.map((ex) => (
+                      <button
+                        key={ex.id}
+                        type="button"
+                        onClick={() => onSelectExample(ex)}
+                        className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2.5 py-2 text-left transition hover:border-emerald-400 hover:bg-white dark:border-stone-800 dark:bg-stone-900/60 dark:hover:border-emerald-700 dark:hover:bg-stone-900"
+                      >
+                        <div className="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
+                          {ex.title}
+                        </div>
+                        <div className="text-[10px] text-stone-500 dark:text-stone-400">
+                          {ex.badge}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -278,14 +395,14 @@ export function OutputPanel({
                 return (
                   <div
                     key={vc.vcIndex}
-                    className={`rounded-lg border p-2.5 text-xs ${
+                    className={`rounded-lg border p-2.5 text-xs transition-colors ${
                       vc.status === "Errors"
-                        ? "border-rose-300 bg-rose-50/40 dark:border-rose-900 dark:bg-rose-950/20"
+                        ? "border-rose-300 bg-rose-50/40 hover:border-rose-400 dark:border-rose-900 dark:bg-rose-950/20 dark:hover:border-rose-800"
                         : vc.status === "Correct"
-                          ? "border-stone-200 bg-white dark:border-stone-800 dark:bg-stone-900/40"
+                          ? "border-stone-200 bg-white hover:border-stone-300 dark:border-stone-800 dark:bg-stone-900/40 dark:hover:border-stone-700"
                           : vc.status === "TimedOut" || vc.status === "OutOfResource"
-                            ? "border-amber-300 bg-amber-50/40 dark:border-amber-900 dark:bg-amber-950/20"
-                            : "border-stone-200 bg-stone-50/40 dark:border-stone-800 dark:bg-stone-900/20"
+                            ? "border-amber-300 bg-amber-50/40 hover:border-amber-400 dark:border-amber-900 dark:bg-amber-950/20 dark:hover:border-amber-800"
+                            : "border-stone-200 bg-stone-50/40 hover:border-stone-300 dark:border-stone-800 dark:bg-stone-900/20 dark:hover:border-stone-700"
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -294,7 +411,8 @@ export function OutputPanel({
                         onClick={() =>
                           vc.span && onJump(vc.span.file, vc.span.line, vc.span.column)
                         }
-                        className="flex min-w-0 items-center gap-1.5 text-left font-mono text-xs font-semibold hover:underline"
+                        title="Jump to declaration"
+                        className="flex min-w-0 cursor-pointer items-center gap-1.5 text-left font-mono text-xs font-semibold hover:underline"
                       >
                         {vc.status === "Correct" && vc.solverPath === "fast-path" && (
                           <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
@@ -323,7 +441,7 @@ export function OutputPanel({
                         </span>
                       </button>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {vc.solverPath === "fast-path" && (
                           <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
                             Rust Fast-Path ({vc.fastPathSteps} steps)
@@ -334,9 +452,16 @@ export function OutputPanel({
                             Z3 Batch
                           </span>
                         )}
-                        {vc.solverPath === "z3" && vc.status !== "queued" && vc.status !== "solving" && (
-                          <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-700 dark:bg-stone-800 dark:text-stone-300">
-                            Z3 WASM
+                        {vc.solverPath === "z3" &&
+                          vc.status !== "queued" &&
+                          vc.status !== "solving" && (
+                            <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+                              Z3 WASM
+                            </span>
+                          )}
+                        {vc.resourceCount > 0 && (
+                          <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:bg-stone-800 dark:text-stone-400">
+                            {formatRlimit(vc.resourceCount)} rlimit
                           </span>
                         )}
                         {vc.durationMs > 0 && (
@@ -344,6 +469,27 @@ export function OutputPanel({
                             {vc.durationMs.toFixed(0)}ms
                           </span>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectSmt(`vc:${vc.vcIndex}`)
+                            onSelectTab("smt2")
+                          }}
+                          title="Inspect SMT-LIB2 query for this VC"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 transition hover:border-stone-300 hover:bg-stone-100 hover:text-stone-900 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+                        >
+                          <FileCode className="h-2.5 w-2.5" />
+                          Inspect SMT
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onVerifyMember(vc.member)}
+                          title={`Re-verify ${vc.member}`}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 transition hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700 dark:border-stone-700 dark:text-stone-400 dark:hover:border-emerald-800 dark:hover:bg-emerald-950/50 dark:hover:text-emerald-300"
+                        >
+                          <RotateCw className="h-2.5 w-2.5" />
+                          Re-verify
+                        </button>
                       </div>
                     </div>
 
@@ -362,7 +508,7 @@ export function OutputPanel({
                               onClick={() =>
                                 a.span && onJump(a.span.file, a.span.line, a.span.column)
                               }
-                              className="text-left text-xs text-rose-700 hover:underline dark:text-rose-300"
+                              className="cursor-pointer text-left text-xs text-rose-700 hover:underline dark:text-rose-300"
                             >
                               {a.span && (
                                 <span className="mr-1.5 font-mono text-[10px] text-stone-500">
@@ -379,7 +525,7 @@ export function OutputPanel({
                                     a.related &&
                                     onJump(a.related.file, a.related.line, a.related.column)
                                   }
-                                  className="pl-3 text-left text-[11px] text-stone-500 hover:underline dark:text-stone-400"
+                                  className="cursor-pointer pl-3 text-left text-[11px] text-stone-500 hover:underline dark:text-stone-400"
                                 >
                                   Related ({a.related.file}:{a.related.line}):{" "}
                                   {a.related_message ?? "contract location"}
@@ -400,7 +546,7 @@ export function OutputPanel({
                           <button
                             type="button"
                             onClick={() => toggleRawModel(vc.vcIndex)}
-                            className="text-[10px] text-stone-500 hover:text-stone-800 dark:hover:text-stone-200"
+                            className="cursor-pointer text-[10px] text-stone-500 underline-offset-2 hover:text-stone-800 hover:underline dark:hover:text-stone-200"
                           >
                             {isExpanded ? "Hide raw" : "Show raw"}
                           </button>
@@ -443,10 +589,10 @@ export function OutputPanel({
                   key={f}
                   type="button"
                   onClick={() => setDiagFilter(f)}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                  className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize transition ${
                     diagFilter === f
                       ? "bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900"
-                      : "bg-stone-100 text-stone-600 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300"
+                      : "bg-stone-100 text-stone-600 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
                   }`}
                 >
                   {f}
@@ -460,14 +606,12 @@ export function OutputPanel({
                 {filteredDiags.map((d, idx) => (
                   <li
                     key={idx}
-                    className="rounded-md border border-stone-200 p-2 text-xs dark:border-stone-800"
+                    className="rounded-md border border-stone-200 text-xs transition-colors hover:border-stone-300 hover:bg-stone-50 dark:border-stone-800 dark:hover:border-stone-700 dark:hover:bg-stone-900"
                   >
                     <button
                       type="button"
-                      onClick={() =>
-                        d.span && onJump(d.span.file, d.span.line, d.span.column)
-                      }
-                      className="flex w-full items-start gap-2 text-left"
+                      onClick={() => d.span && onJump(d.span.file, d.span.line, d.span.column)}
+                      className="flex w-full cursor-pointer items-start gap-2 p-2 text-left"
                     >
                       {d.severity === "error" ? (
                         <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
@@ -483,6 +627,23 @@ export function OutputPanel({
                         )}
                       </div>
                     </button>
+                    {d.related.length > 0 && (
+                      <div className="space-y-0.5 border-t border-stone-100 px-2 pb-2 pt-1.5 pl-7 dark:border-stone-800">
+                        {d.related.map((rel, ri) => (
+                          <button
+                            key={ri}
+                            type="button"
+                            onClick={() =>
+                              rel.span && onJump(rel.span.file, rel.span.line, rel.span.column)
+                            }
+                            className="block cursor-pointer text-left text-[11px] text-stone-500 hover:underline dark:text-stone-400"
+                          >
+                            {rel.span ? `${rel.span.file}:${rel.span.line}:${rel.span.column}: ` : ""}
+                            {rel.message}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -498,7 +659,7 @@ export function OutputPanel({
                   type="button"
                   disabled={isRunning}
                   onClick={onRunMain}
-                  className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Play className="h-3 w-3" />
                   Run Main()
@@ -507,20 +668,41 @@ export function OutputPanel({
                   type="button"
                   disabled={isRunning}
                   onClick={onRunTests}
-                  className="inline-flex items-center gap-1 rounded border border-stone-300 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-stone-300 px-2.5 py-1 text-xs font-medium text-stone-700 transition hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
                 >
                   <FlaskConical className="h-3 w-3" />
                   Run {"{:test}"}
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={onClearRun}
-                className="inline-flex items-center gap-1 rounded border border-stone-300 px-2 py-1 text-[11px] text-stone-600 hover:bg-stone-100 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800"
-              >
-                <Trash2 className="h-3 w-3" />
-                Clear
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!runOutput && !runStderr}
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(
+                      [runOutput, runStderr].filter(Boolean).join("\n")
+                    )
+                    setCopiedRun(true)
+                    window.setTimeout(() => setCopiedRun(false), 1200)
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-stone-300 px-2 py-1 text-[11px] text-stone-600 transition hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800"
+                >
+                  {copiedRun ? (
+                    <Check className="h-3 w-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedRun ? "Copied" : "Copy"}
+                </button>
+                <button
+                  type="button"
+                  onClick={onClearRun}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-stone-300 px-2 py-1 text-[11px] text-stone-600 transition hover:bg-stone-100 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Clear
+                </button>
+              </div>
             </div>
             <div className="min-h-0 flex-1 overflow-auto bg-stone-950 p-3 font-mono text-xs text-stone-100">
               {!runOutput && !runStderr && !runStatus && (
@@ -551,7 +733,7 @@ export function OutputPanel({
                     key={t.id}
                     type="button"
                     onClick={() => onSelectTarget(t.id)}
-                    className={`rounded px-2 py-1 text-xs font-medium ${
+                    className={`cursor-pointer rounded px-2 py-1 text-xs font-medium transition ${
                       translateTarget === t.id
                         ? "bg-emerald-600 text-white"
                         : "bg-stone-100 text-stone-700 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
@@ -618,8 +800,8 @@ export function OutputPanel({
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 px-3 py-2 dark:border-stone-800">
               <select
                 value={smtSelection}
-                onChange={(e) => setSmtSelection(e.target.value)}
-                className="max-w-xs rounded border border-stone-300 bg-white px-2 py-1 text-xs dark:border-stone-700 dark:bg-stone-900"
+                onChange={(e) => onSelectSmt(e.target.value)}
+                className="max-w-xs cursor-pointer rounded border border-stone-300 bg-white px-2 py-1 text-xs dark:border-stone-700 dark:bg-stone-900"
               >
                 <option value="preamble">Shared Preamble</option>
                 {session?.batches.map((b, i) => (

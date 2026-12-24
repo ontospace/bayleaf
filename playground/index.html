@@ -3,11 +3,143 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>bayleaf Playground — Dafny 4.11.0 in WebAssembly</title>
+    <title>Dafny Playground Online — Web Prover, Verifier &amp; Compiler (bayleaf WASM)</title>
     <meta
       name="description"
-      content="Verify, inspect, format, translate, and run Dafny 4.11.0 directly in your browser using bayleaf WebAssembly and Z3."
+      content="Free online Dafny 4.11.0 playground and web prover powered by bayleaf WebAssembly and Z3. Verify proofs, inspect counterexamples, Boogie IR, SMT-LIB2, compile to 6 languages, and run Dafny in your browser."
     />
+    <meta
+      name="keywords"
+      content="dafny playground, dafny online, dafny prover web, dafny web prover, dafny verifier online, dafny compiler online, dafny ide, dafny wasm, dafny webassembly, bayleaf, formal verification, z3 wasm, boogie, smt-lib2, dafny 4.11"
+    />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+    <meta name="author" content="Eric Schoffstall (ontospace)" />
+    <meta name="application-name" content="bayleaf Dafny Playground" />
+    <meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0c0a09" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://ontospace.github.io/bayleaf/" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="manifest" href="./site.webmanifest" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="bayleaf Dafny Playground" />
+    <meta
+      property="og:title"
+      content="Dafny Playground Online — Web Prover, Verifier &amp; Compiler (bayleaf WASM)"
+    />
+    <meta
+      property="og:description"
+      content="Free online Dafny 4.11.0 playground and web prover powered by bayleaf WebAssembly and Z3. Verify proofs, inspect counterexamples, Boogie IR, SMT-LIB2, translate to 6 languages, and run Dafny in your browser."
+    />
+    <meta property="og:url" content="https://ontospace.github.io/bayleaf/" />
+    <meta property="og:image" content="https://ontospace.github.io/bayleaf/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="bayleaf Dafny 4.11.0 WebAssembly playground showing a verified Binary Search proof in the browser"
+    />
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Dafny Playground Online — Web Prover, Verifier &amp; Compiler (bayleaf WASM)"
+    />
+    <meta
+      name="twitter:description"
+      content="Verify, inspect, format, translate, and run Dafny 4.11.0 directly in your browser using bayleaf WebAssembly and Z3. 100% client-side."
+    />
+    <meta name="twitter:image" content="https://ontospace.github.io/bayleaf/og-image.png" />
+    <meta
+      name="twitter:image:alt"
+      content="bayleaf Dafny 4.11.0 WebAssembly playground preview"
+    />
+
+    <!-- Structured Data -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebApplication",
+            "name": "bayleaf Dafny Playground",
+            "alternateName": ["Dafny Playground Online", "Dafny Web Prover"],
+            "url": "https://ontospace.github.io/bayleaf/",
+            "description": "Free online Dafny 4.11.0 playground and web prover powered by bayleaf WebAssembly and Z3. Verify proofs, inspect counterexamples, Boogie IR, SMT-LIB2, compile to 6 languages, and run Dafny in your browser.",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Any (WebAssembly)",
+            "softwareVersion": "0.5.0",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "codeRepository": "https://github.com/ontospace/bayleaf",
+            "license": "https://opensource.org/licenses/MIT",
+            "programmingLanguage": ["Dafny", "Rust", "WebAssembly", "TypeScript"],
+            "featureList": [
+              "In-browser Dafny 4.11.0 parsing, resolution, and formatting",
+              "Pure-Rust proof-producing fast-path prover plus Z3 WebAssembly",
+              "Counterexample extraction with variable bindings and raw SMT models",
+              "Boogie 3.5.5 IR, SMT-LIB2 delta, and JSON verification log inspection",
+              "Multi-file include projects and bundled Dafny standard library (Std.*)",
+              "Code generation to Rust, JavaScript, Python, Go, C#, and Java",
+              "Sandboxed JavaScript execution for Main() and {:test} methods",
+              "Compressed URL-hash permalinks for sharing code and options"
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "What is the bayleaf Dafny Playground?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "The bayleaf Dafny Playground is a free, browser-based Dafny 4.11.0 IDE, web prover, verifier, and multi-target compiler built on the pure-Rust bayleaf engine compiled to WebAssembly."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does my Dafny code leave my browser?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. Parsing, resolution, formatting, Boogie IR lowering, fast-path proofs, Z3 SMT solving, code generation, and JavaScript execution all run 100% locally in WebAssembly inside your browser."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Which Dafny version, standard library, and target languages are supported?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "The playground targets Dafny 4.11.0, bundles the Dafny standard library (Std.*), supports multi-file include projects, and translates Dafny to Rust, JavaScript, Python, Go, C#, and Java."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I inspect counterexamples, Boogie IR, and SMT-LIB2 queries?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Failed verification conditions show localized assertion errors, related contract locations, and counterexample variable bindings. Dedicated tabs let you inspect Boogie 3.5.5 IR, SMT-LIB2 deltas, and JSON logs."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I share a Dafny program from the playground?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Click Share to copy a compressed #v1= URL-hash permalink containing all virtual files, the active tab, and your compiler and verification options."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
     <script>
       window.coi = {
         shouldRegister: function () {
@@ -19,7 +151,36 @@
     <script src="./coi-serviceworker.min.js"></script>
   </head>
   <body class="bg-stone-50 text-stone-900 dark:bg-stone-950 dark:text-stone-100 antialiased">
-    <div id="root"></div>
+    <div id="root">
+      <main style="max-width:760px;margin:48px auto;padding:0 20px;font-family:system-ui,sans-serif;line-height:1.6">
+        <h1>Dafny Playground Online — Web Prover, Verifier &amp; Compiler</h1>
+        <p>
+          Verify, inspect, format, translate, and run Dafny 4.11.0 directly in your browser using
+          <strong>bayleaf</strong> WebAssembly and Z3. 100% client-side with zero server uploads.
+        </p>
+        <h2>Features</h2>
+        <ul>
+          <li>Live Dafny 4.11.0 parsing, resolution, diagnostics, hover signatures, outline, and formatting</li>
+          <li>Pure-Rust fast-path prover (<code>bayleaf-prover</code>) plus lazy-loaded Z3 WebAssembly</li>
+          <li>Counterexamples with structured bindings, Boogie 3.5.5 IR, SMT-LIB2 deltas, and JSON logs</li>
+          <li>Multi-file <code>include</code> tabs and bundled Dafny standard library (<code>Std.*</code>)</li>
+          <li>Code generation for Rust, JavaScript, Python, Go, C#, and Java, plus sandboxed JS execution</li>
+        </ul>
+        <h2>Frequently Asked Questions</h2>
+        <dl>
+          <dt><strong>What is the bayleaf Dafny Playground?</strong></dt>
+          <dd>A free, browser-based Dafny 4.11.0 IDE, web prover, verifier, and multi-target compiler built on bayleaf WebAssembly.</dd>
+          <dt><strong>Does my Dafny code leave my browser?</strong></dt>
+          <dd>No. Parsing, resolution, formatting, Boogie IR lowering, fast-path proofs, Z3 SMT solving, code generation, and JavaScript execution all run locally in WebAssembly.</dd>
+          <dt><strong>Which Dafny version, standard library, and target languages are supported?</strong></dt>
+          <dd>Dafny 4.11.0 with bundled <code>Std.*</code> libraries, multi-file <code>include</code> projects, and translation to Rust, JavaScript, Python, Go, C#, and Java.</dd>
+          <dt><strong>Can I inspect counterexamples, Boogie IR, and SMT-LIB2 queries?</strong></dt>
+          <dd>Yes. Failed checks show localized assertions, related contract spans, and counterexample bindings, alongside Boogie 3.5.5 IR, SMT-LIB2, and JSON log tabs.</dd>
+          <dt><strong>How do I share a Dafny program from the playground?</strong></dt>
+          <dd>Click Share to copy a compressed <code>#v1=</code> permalink containing all files and options.</dd>
+        </dl>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

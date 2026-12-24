@@ -1,0 +1,18 @@
+{
+  "name": "bayleaf — Dafny Playground & Web Prover",
+  "short_name": "bayleaf",
+  "description": "Free online Dafny 4.11.0 playground, web prover, verifier, and compiler powered by WebAssembly and Z3.",
+  "start_url": "/bayleaf/",
+  "scope": "/bayleaf/",
+  "display": "standalone",
+  "theme_color": "#059669",
+  "background_color": "#0c0a09",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
