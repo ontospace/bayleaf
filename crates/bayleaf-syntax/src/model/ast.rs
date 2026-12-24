@@ -329,7 +329,7 @@ pub enum TypeExpr {
     Infer(Span),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrowKind {
     Total,   // `~>`
     Partial, // `-->`

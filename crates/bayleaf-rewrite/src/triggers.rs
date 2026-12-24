@@ -2129,8 +2129,6 @@ struct CandKeys<'a> {
     old_labels: Vec<&'a Option<String>>,
     /// The candidate without those wrappers.
     stripped: u32,
-    /// Every strict subterm of the stripped candidate.
-    subterms: HashSet<u32>,
     /// Function call receiver, applied callee or indexed receiver.
     receiver: Option<u32>,
     prefix_k: Option<u32>,
@@ -2148,14 +2146,7 @@ impl KeyIds {
     }
 
     fn cand<'a>(&mut self, expr: &'a TypedExpr) -> CandKeys<'a> {
-        let mut core = expr;
-        let mut old_labels = Vec::new();
-        while let TypedExprKind::Old { expr, at_label } = &core.kind {
-            old_labels.push(at_label);
-            core = expr;
-        }
-        let mut subterms = HashSet::new();
-        for_each_subterm_child(core, &mut |c| self.collect_subterms(c, &mut subterms));
+        let (core, old_labels) = split_old(expr);
         let (receiver, prefix_k) = match &core.kind {
             TypedExprKind::FunctionCall {
                 receiver, prefix_k, ..
@@ -2168,11 +2159,17 @@ impl KeyIds {
             full: self.id(expr),
             old_labels,
             stripped: self.id(core),
-            subterms,
             receiver: receiver.map(|e| self.id(e)),
             prefix_k: prefix_k.map(|e| self.id(e)),
             args: loop_args(core).iter().map(|a| self.id(a)).collect(),
         }
+    }
+
+    /// Every strict subterm of the candidate `expr` without its leading `old` wrappers.
+    fn strict_subterms(&mut self, expr: &TypedExpr) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        for_each_subterm_child(strip_old(expr), &mut |c| self.collect_subterms(c, &mut out));
+        out
     }
 
     fn collect_subterms(&mut self, expr: &TypedExpr, out: &mut HashSet<u32>) {
@@ -2181,9 +2178,24 @@ impl KeyIds {
     }
 }
 
-/// Whether `inner` is a strict subterm of `outer`. `old` wrappers must match layer by layer.
-fn strictly_contains(outer: &CandKeys, inner: &CandKeys) -> bool {
-    outer.old_labels == inner.old_labels && outer.subterms.contains(&inner.stripped)
+/// `expr` without its leading `old` wrappers, and their labels, outermost first.
+fn split_old(mut expr: &TypedExpr) -> (&TypedExpr, Vec<&Option<String>>) {
+    let mut labels = Vec::new();
+    while let TypedExprKind::Old {
+        expr: inner,
+        at_label,
+    } = &expr.kind
+    {
+        labels.push(at_label);
+        expr = inner;
+    }
+    (expr, labels)
+}
+
+/// Whether `inner` is a strict subterm of `outer`, whose [`KeyIds::strict_subterms`] are
+/// `outer_subterms`. `old` wrappers must match layer by layer.
+fn strictly_contains(outer: &CandKeys, outer_subterms: &HashSet<u32>, inner: &CandKeys) -> bool {
+    outer.old_labels == inner.old_labels && outer_subterms.contains(&inner.stripped)
 }
 
 /// Visit the direct children that subterm containment looks into.
@@ -3791,6 +3803,10 @@ fn select_trigger_groups(
     }
     let mut ids = KeyIds::default();
     let keys: Vec<CandKeys> = candidates.iter().map(|(c, _)| ids.cand(c)).collect();
+    let subterms: Vec<HashSet<u32>> = candidates
+        .iter()
+        .map(|(c, _)| ids.strict_subterms(c))
+        .collect();
     let effective_index_loops = check_index_loops
         && !allow_matching_loop
         && candidates.iter().zip(&keys).any(|((c, vars), k)| {
@@ -3820,7 +3836,7 @@ fn select_trigger_groups(
             for (j, (sub, sv)) in &indexed {
                 if (looping[*i] || !looping[*j])
                     && (prefer_field_triggers || is_field_trigger(t) || !is_field_trigger(sub))
-                    && strictly_contains(&keys[*i], &keys[*j])
+                    && strictly_contains(&keys[*i], &subterms[*i], &keys[*j])
                     && !uses_arith_on_bound(sub, bound)
                 {
                     sub_cov.extend(sv.iter().copied());
@@ -3878,7 +3894,7 @@ fn select_trigger_groups(
             .filter(|(i, _)| {
                 !filtered
                     .iter()
-                    .any(|(j, _)| strictly_contains(&keys[*i], &keys[*j]))
+                    .any(|(j, _)| strictly_contains(&keys[*i], &subterms[*i], &keys[*j]))
             })
             .collect();
 
@@ -3905,7 +3921,7 @@ fn select_trigger_groups(
             !cand_pool.iter().any(|(j, (_, ov))| {
                 (looping[*i] || !looping[*j])
                     && ov == vars
-                    && strictly_contains(&keys[*i], &keys[*j])
+                    && strictly_contains(&keys[*i], &subterms[*i], &keys[*j])
             })
         })
         .collect();
@@ -4004,10 +4020,11 @@ mod tests {
         ];
         let mut ids = KeyIds::default();
         let keys: Vec<CandKeys> = terms.iter().map(|t| ids.cand(t)).collect();
+        let subterms: Vec<HashSet<u32>> = terms.iter().map(|t| ids.strict_subterms(t)).collect();
         let mut pairs = Vec::new();
         for (i, o) in keys.iter().enumerate() {
             for (j, n) in keys.iter().enumerate() {
-                if strictly_contains(o, n) {
+                if strictly_contains(o, &subterms[i], n) {
                     pairs.push((i, j));
                 }
             }

@@ -841,7 +841,7 @@ fn type_param_mapping(dt: &DatatypeHir, args: &[Ty]) -> Vec<(u32, Ty)> {
 struct ConjunctionWalk {
     on_path: HashSet<DefId>,
     /// Argument lists already expanded for each id, or `None` to follow every path.
-    done: Option<HashMap<DefId, Vec<Vec<Ty>>>>,
+    done: Option<HashMap<DefId, HashSet<Vec<Ty>>>>,
     deferred: Vec<Ty>,
     expanded: usize,
 }
@@ -868,14 +868,14 @@ impl ConjunctionWalk {
         let on_path = self.on_path.contains(&id);
         if let Some(done) = &mut self.done {
             let seen = done.entry(id).or_default();
-            if seen.iter().any(|a| a == args) {
+            if seen.contains(args) {
                 return false;
             }
             if on_path {
                 self.deferred.push(ty.clone());
                 return false;
             }
-            seen.push(args.to_vec());
+            seen.insert(args.to_vec());
             self.expanded += 1;
         }
         if on_path {
