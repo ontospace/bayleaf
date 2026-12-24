@@ -10,7 +10,7 @@ use bayleaf_syntax::LoadedUnit;
 pub use model::hir::*;
 use model::scope::ResolverCtx;
 pub use model::types::{DefId, LocalId, Ty};
-pub use model::{hir, scope, types, unify};
+pub use model::{datatypes, hir, scope, types, unify};
 use passes::decl_resolve::{
     PendingUnits, check_extends_and_overrides, compute_recursion_sccs, populate_export_member_sigs,
     populate_signatures, refresh_cached_export_views, register_declarations,

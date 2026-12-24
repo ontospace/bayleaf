@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 
@@ -14,6 +15,7 @@ use crate::model::hir::{
     MethodHir, NewtypeHir, OpaqueTypeHir, ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir,
     TypedExpr, TypedExprKind, VarDeclHir,
 };
+use crate::model::scc::tarjan_scc;
 use crate::model::scope::{LocalBinding, LocalScope, ModuleScope, ResolverCtx, TypeDef, ValueDef};
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::pretype::type_param_mapping;
@@ -453,6 +455,7 @@ fn build_type_params(
             name: p.name.name.clone(),
             is_no_ref: p.characteristics.contains(&TypeCharacteristic::NoReference),
             is_auto_init: p.characteristics.contains(&TypeCharacteristic::AutoInit),
+            is_nonempty: p.characteristics.contains(&TypeCharacteristic::NonEmpty),
         });
     }
     (out, map)
@@ -1052,6 +1055,7 @@ fn register_opaque_type(
             .characteristics
             .contains(&TypeCharacteristic::NoReference),
         is_auto_init: td.characteristics.contains(&TypeCharacteristic::AutoInit),
+        is_nonempty: td.characteristics.contains(&TypeCharacteristic::NonEmpty),
         extends: Vec::new(),
         consts: Vec::new(),
         functions: Vec::new(),
@@ -2772,6 +2776,7 @@ fn resolve_imports_fixed_point(
 
     for _round in 0..(imports.len() + pending.exports.len() + 4) {
         let mut progress = false;
+        let mut grown = BTreeSet::new();
         for (idx, (dest_mod, lookup_mod, imp)) in imports.iter().enumerate() {
             if resolved_flags[idx] {
                 continue;
@@ -2822,6 +2827,7 @@ fn resolve_imports_fixed_point(
                     imp.opened,
                 ));
             }
+            grown.insert(*dest_mod);
             if let Some(alias) = local_name {
                 ctx.modules[*dest_mod]
                     .alias_imports
@@ -2845,13 +2851,16 @@ fn resolve_imports_fixed_point(
             resolved_flags[idx] = true;
             progress = true;
         }
-        // Rebuild any export views if opened imports in a module grew during this pass.
-        if progress {
-            refresh_cached_export_views(ctx);
-        } else {
+        // An import adds a name to its module, and this is all that the views read in this loop.
+        for mod_idx in grown {
+            refresh_export_views_of(ctx, mod_idx);
+        }
+        if !progress {
             break;
         }
     }
+    // The hidden types of a view also depend on the modules that it imports.
+    refresh_cached_export_views(ctx);
 
     (resolved_flags, pending_abstract_isolations)
 }
@@ -2964,20 +2973,23 @@ fn detect_import_cycle_dfs(
 }
 
 pub fn refresh_cached_export_views(ctx: &mut ResolverCtx) {
-    let mod_count = ctx.modules.len();
-    for mod_idx in 0..mod_count {
-        if ctx.modules[mod_idx].exports.is_empty() {
-            continue;
-        }
-        let mut cached: Vec<(Vec<String>, usize)> = ctx.modules[mod_idx]
-            .cached_export_views
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        cached.sort_by_key(|(_, view_idx)| *view_idx);
-        for (sets, view_idx) in cached {
-            populate_export_view(ctx, mod_idx, view_idx, &sets, None);
-        }
+    for mod_idx in 0..ctx.modules.len() {
+        refresh_export_views_of(ctx, mod_idx);
+    }
+}
+
+fn refresh_export_views_of(ctx: &mut ResolverCtx, mod_idx: usize) {
+    if ctx.modules[mod_idx].exports.is_empty() {
+        return;
+    }
+    let mut cached: Vec<(Vec<String>, usize)> = ctx.modules[mod_idx]
+        .cached_export_views
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    cached.sort_by_key(|(_, view_idx)| *view_idx);
+    for (sets, view_idx) in cached {
+        populate_export_view(ctx, mod_idx, view_idx, &sets, None);
     }
 }
 
@@ -3913,56 +3925,76 @@ fn check_exported_methods_and_consts(
 }
 
 fn sync_revealed_synonym_substs(ctx: &mut ResolverCtx) {
-    let mod_count = ctx.modules.len();
-    for m in 0..mod_count {
-        if ctx.modules[m].is_export_view {
+    let synonyms: Vec<Vec<(DefId, Vec<u32>, Ty)>> =
+        ctx.modules.iter().map(resolved_synonyms).collect();
+    for (m, module) in ctx.modules.iter_mut().enumerate() {
+        if module.is_export_view {
             continue;
         }
-        let mut alias_sources: Vec<usize> =
-            ctx.modules[m].alias_imports.values().copied().collect();
+        let mut alias_sources: Vec<usize> = module.alias_imports.values().copied().collect();
         alias_sources.sort_unstable();
-        let mut sources = vec![m];
-        sources.extend(ctx.modules[m].opened_imports.iter().copied());
-        sources.extend(alias_sources);
         let mut substs = Vec::new();
-        let mut param_substs: Vec<(DefId, Vec<u32>, Ty)> = Vec::new();
-        for src in sources {
-            let Some(sm) = ctx.modules.get(src) else {
-                continue;
-            };
-            let mut type_entries: Vec<(&String, &TypeDef)> = sm.types.iter().collect();
-            type_entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (_name, td) in type_entries {
-                if let TypeDef::Synonym { id, params, rhs } = td
-                    && !matches!(rhs, Ty::Error)
-                {
-                    if params.is_empty() {
-                        substs.push((*id, rhs.clone()));
-                    } else {
-                        param_substs.push((
-                            *id,
-                            params.iter().map(|tp| tp.id).collect(),
-                            rhs.clone(),
-                        ));
-                    }
+        let mut param_substs = Vec::new();
+        for src in std::iter::once(m)
+            .chain(module.opened_imports.iter().copied())
+            .chain(alias_sources)
+        {
+            for (id, params, rhs) in synonyms.get(src).into_iter().flatten() {
+                if params.is_empty() {
+                    substs.push((*id, rhs));
+                } else {
+                    param_substs.push((*id, (params, rhs)));
                 }
             }
         }
-        let list = &mut ctx.modules[m].opaque_subst;
-        for (oid, ty) in substs {
-            if let Some(existing) = list.iter_mut().find(|(id, _)| *id == oid) {
-                existing.1 = ty;
-            } else {
-                list.push((oid, ty));
+        update_by_id(
+            &mut module.opaque_subst,
+            substs,
+            |(id, _)| *id,
+            |id, rhs| (id, rhs.clone()),
+        );
+        update_by_id(
+            &mut module.param_opaque_subst,
+            param_substs,
+            |(id, _, _)| *id,
+            |id, (params, rhs)| (id, params.clone(), rhs.clone()),
+        );
+    }
+}
+
+/// The type synonyms of a module by name, with the ids of their type parameters.
+fn resolved_synonyms(module: &ModuleScope) -> Vec<(DefId, Vec<u32>, Ty)> {
+    let mut entries: Vec<(&String, &TypeDef)> = module.types.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+    entries
+        .into_iter()
+        .filter_map(|(_, td)| match td {
+            TypeDef::Synonym { id, params, rhs } if !matches!(rhs, Ty::Error) => {
+                Some((*id, params.iter().map(|tp| tp.id).collect(), rhs.clone()))
             }
-        }
-        let plist = &mut ctx.modules[m].param_opaque_subst;
-        for (oid, tp_ids, ty) in param_substs {
-            if let Some(existing) = plist.iter_mut().find(|(id, _, _)| *id == oid) {
-                existing.1 = tp_ids;
-                existing.2 = ty;
-            } else {
-                plist.push((oid, tp_ids, ty));
+            _ => None,
+        })
+        .collect()
+}
+
+/// Replace the entries of `list` that have the id of an update, and append the other updates.
+fn update_by_id<T, U>(
+    list: &mut Vec<T>,
+    updates: Vec<(DefId, U)>,
+    id_of: impl Fn(&T) -> DefId,
+    make: impl Fn(DefId, U) -> T,
+) {
+    let mut positions: HashMap<DefId, usize> = HashMap::new();
+    for (i, entry) in list.iter().enumerate() {
+        positions.entry(id_of(entry)).or_insert(i);
+    }
+    for (id, update) in updates {
+        let entry = make(id, update);
+        match positions.entry(id) {
+            Entry::Occupied(at) => list[*at.get()] = entry,
+            Entry::Vacant(at) => {
+                at.insert(list.len());
+                list.push(entry);
             }
         }
     }
@@ -5943,6 +5975,7 @@ fn fill_omitted_named_args(
                 name: tp.name.clone(),
                 is_no_ref: tp.is_no_ref,
                 is_auto_init: tp.is_auto_init,
+                is_nonempty: tp.is_nonempty,
             });
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -6386,6 +6419,7 @@ fn parse_array_type(
             name: tp_name.clone(),
             is_no_ref: false,
             is_auto_init: false,
+            is_nonempty: false,
         });
         Ty::TypeParam {
             id: tp_id,
@@ -7251,64 +7285,5 @@ fn collect_loop_stmt_calls(
             }
         }
         _ => {}
-    }
-}
-
-struct TarjanState<'a> {
-    edges: &'a [Vec<usize>],
-    index: usize,
-    indices: Vec<Option<usize>>,
-    lowlink: Vec<usize>,
-    on_stack: Vec<bool>,
-    stack: Vec<usize>,
-    sccs: Vec<Vec<usize>>,
-}
-
-fn tarjan_scc(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let mut state = TarjanState {
-        edges,
-        index: 0,
-        indices: vec![None; n],
-        lowlink: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-    for v in 0..n {
-        if state.indices[v].is_none() {
-            strongconnect(v, &mut state);
-        }
-    }
-    state.sccs
-}
-
-fn strongconnect(v: usize, st: &mut TarjanState<'_>) {
-    st.indices[v] = Some(st.index);
-    st.lowlink[v] = st.index;
-    st.index += 1;
-    st.stack.push(v);
-    st.on_stack[v] = true;
-
-    for &w in &st.edges[v] {
-        if st.indices[w].is_none() {
-            strongconnect(w, st);
-            st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
-        } else if st.on_stack[w]
-            && let Some(wi) = st.indices[w]
-        {
-            st.lowlink[v] = st.lowlink[v].min(wi);
-        }
-    }
-
-    if Some(st.lowlink[v]) == st.indices[v] {
-        let mut comp = Vec::new();
-        while let Some(w) = st.stack.pop() {
-            st.on_stack[w] = false;
-            comp.push(w);
-            if w == v {
-                break;
-            }
-        }
-        st.sccs.push(comp);
     }
 }

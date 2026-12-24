@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::slice::from_ref;
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{BinOp, CompKind, Expr, FunctionKind, MethodKind, QuantKind, Stmt, UnOp};
@@ -488,12 +489,12 @@ fn check_expr_sem(
             if !sc.in_ghost
                 && matches!(op, BinOp::Eq | BinOp::Neq)
                 && !meta.such_that_eq_spans.contains(&expr.span)
-                && !is_simple_ctor_value(ctx, meta, left)
-                && !is_simple_ctor_value(ctx, meta, right)
+                && !is_simple_ctor_value(meta, left)
+                && !is_simple_ctor_value(meta, right)
                 && !is_empty_collection_or_null(left)
                 && !is_empty_collection_or_null(right)
-                && (!super::types::supports_equality_tp_arg(ctx, meta, &left.ty)
-                    || !super::types::supports_equality_tp_arg(ctx, meta, &right.ty))
+                && (!super::types::supports_equality_operator(ctx, meta, &left.ty)
+                    || !super::types::supports_equality_operator(ctx, meta, &right.ty))
             {
                 diags.push((
                     expr.span,
@@ -520,11 +521,11 @@ fn check_expr_sem(
             for (op, rhs) in ops {
                 if !sc.in_ghost
                     && matches!(op, BinOp::Eq | BinOp::Neq)
-                    && !is_simple_ctor_value(ctx, meta, first)
-                    && !is_simple_ctor_value(ctx, meta, rhs)
+                    && !is_simple_ctor_value(meta, first)
+                    && !is_simple_ctor_value(meta, rhs)
                     && !is_empty_collection_or_null(first)
                     && !is_empty_collection_or_null(rhs)
-                    && !super::types::supports_equality_tp_arg(ctx, meta, &rhs.ty)
+                    && !super::types::supports_equality_operator(ctx, meta, &rhs.ty)
                 {
                     diags.push((
                         expr.span,
@@ -552,7 +553,7 @@ fn check_expr_sem(
             if !sc.in_ghost
                 && matches!(member, MapMemberKind::Values | MapMemberKind::Items)
                 && let Ty::Map(_, val_ty) = receiver.ty.unwrap_subset_base()
-                && !super::types::supports_equality_tp_arg(ctx, meta, val_ty)
+                && !super::types::supports_equality_tp_arg(meta, val_ty)
             {
                 diags.push((
                     expr.span,
@@ -1264,7 +1265,11 @@ fn check_stmt_sem(
                 sc
             };
             if let Some(c) = cond {
-                check_expr_sem(ctx, meta, eff_sc, ghosts, c, diags);
+                let is_erased = stmts_are_erased(ctx, meta, ghosts, then_branch)
+                    && else_branch
+                        .as_deref()
+                        .is_none_or(|eb| stmts_are_erased(ctx, meta, ghosts, from_ref(eb)));
+                check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, c, diags);
             }
             for s in then_branch {
                 check_stmt_sem(ctx, meta, eff_sc, ret_meta, ghosts, s, diags);
@@ -1274,6 +1279,9 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::IfCase { cases } => {
+            let is_erased = cases
+                .iter()
+                .all(|(_, body, _)| stmts_are_erased(ctx, meta, ghosts, body));
             for (g, body, _) in cases {
                 let ghost_body = expr_references_ghost(ctx, meta, ghosts, g)
                     && stmts_are_ghost_only(ctx, meta, ghosts, body);
@@ -1285,7 +1293,7 @@ fn check_stmt_sem(
                 } else {
                     sc
                 };
-                check_expr_sem(ctx, meta, eff_sc, ghosts, g, diags);
+                check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, g, diags);
                 for s in body {
                     check_stmt_sem(ctx, meta, eff_sc, ret_meta, ghosts, s, diags);
                 }
@@ -1314,7 +1322,13 @@ fn check_stmt_sem(
                 sc
             };
             if let Some(c) = cond {
-                check_expr_sem(ctx, meta, eff_sc, ghosts, c, diags);
+                let is_erased = body
+                    .as_ref()
+                    .is_some_and(|b| stmts_are_erased(ctx, meta, ghosts, b))
+                    && !decreases
+                        .iter()
+                        .any(|d| matches!(d, TypedDecreases::Star(_)));
+                check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, c, diags);
             }
             let spec_sc = SemCtx {
                 in_ghost: true,
@@ -1385,7 +1399,17 @@ fn check_stmt_sem(
             } else {
                 sc
             };
-            check_expr_sem(ctx, meta, eff_sc, ghosts, scrutinee, diags);
+            let is_erased = cases
+                .iter()
+                .all(|c| stmts_are_erased(ctx, meta, ghosts, &c.body));
+            check_expr_sem(
+                ctx,
+                meta,
+                guard_sc(eff_sc, is_erased),
+                ghosts,
+                scrutinee,
+                diags,
+            );
             for c in cases {
                 check_pattern_sem(&c.pattern, ghosts);
                 for s in &c.body {
@@ -1672,6 +1696,67 @@ fn check_bind_or_return_ghost(
             "The IsFailure member may not be ghost in a non-ghost method".to_owned(),
         ));
     }
+}
+
+/// The context of a guard. If the compiler erases all that the guard controls, it erases the guard.
+const fn guard_sc(sc: SemCtx, is_erased: bool) -> SemCtx {
+    SemCtx {
+        in_ghost: sc.in_ghost || is_erased,
+        ..sc
+    }
+}
+
+/// Whether the compiler erases `stmts`. Unlike [`stmts_are_ghost_only`], this is false for a jump
+/// and for the declaration of a variable that is not ghost.
+fn stmts_are_erased(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    ghosts: &HashSet<LocalId>,
+    stmts: &[TypedStmt],
+) -> bool {
+    stmts_are_ghost_only(ctx, meta, ghosts, stmts) && !has_compiled_part(stmts)
+}
+
+fn has_compiled_part(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().enumerate().any(|(i, stmt)| match &stmt.kind {
+        TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => true,
+        TypedStmtKind::VarDecl { vars, .. } => {
+            // A variable that gets the result of a lemma is ghost.
+            let is_result = |id: LocalId| {
+                matches!(
+                    stmts.get(i + 1).map(|next| &next.kind),
+                    Some(TypedStmtKind::MethodCall { outs, .. })
+                        if outs.iter().any(|o| matches!(o, TypedAssignLhs::Local(out, ..) if *out == id))
+                )
+            };
+            vars.iter().any(|v| !v.is_ghost && !is_result(v.id))
+        }
+        TypedStmtKind::Opaque { body, .. } | TypedStmtKind::Block(body) => has_compiled_part(body),
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            has_compiled_part(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|eb| has_compiled_part(from_ref(eb)))
+        }
+        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| has_compiled_part(body)),
+        // A loop without a body, or one that may not end, is not ghost.
+        TypedStmtKind::While {
+            body, decreases, ..
+        } => {
+            decreases
+                .iter()
+                .any(|d| matches!(d, TypedDecreases::Star(_)))
+                || body.as_deref().is_none_or(has_compiled_part)
+        }
+        TypedStmtKind::For { body, .. } => body.as_deref().is_none_or(has_compiled_part),
+        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| has_compiled_part(&c.body)),
+        TypedStmtKind::Label { stmt, .. } => has_compiled_part(from_ref(stmt)),
+        _ => false,
+    })
 }
 
 fn stmts_are_ghost_only(
@@ -2376,11 +2461,11 @@ fn is_empty_collection_or_null(expr: &TypedExpr) -> bool {
     }
 }
 
-fn is_simple_ctor_value(ctx: &ResolverCtx, meta: &ValidationMeta, expr: &TypedExpr) -> bool {
+fn is_simple_ctor_value(meta: &ValidationMeta, expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::DatatypeCtor { args, .. } => args
             .iter()
-            .all(|a| is_simple_ctor_value(ctx, meta, a) || supports_equality(ctx, meta, &a.ty)),
+            .all(|a| is_simple_ctor_value(meta, a) || supports_equality(meta, &a.ty)),
         _ => false,
     }
 }
@@ -2407,7 +2492,7 @@ fn collect_hir_local_tys_stmts(stmts: &[TypedStmt], out: &mut HashMap<String, Ty
             } => {
                 collect_hir_local_tys_stmts(then_branch, out);
                 if let Some(eb) = else_branch {
-                    collect_hir_local_tys_stmts(std::slice::from_ref(eb.as_ref()), out);
+                    collect_hir_local_tys_stmts(from_ref(eb.as_ref()), out);
                 }
             }
             TypedStmtKind::IfCase { cases } => {
@@ -2421,7 +2506,7 @@ fn collect_hir_local_tys_stmts(stmts: &[TypedStmt], out: &mut HashMap<String, Ty
                 }
             }
             TypedStmtKind::Label { stmt: inner, .. } => {
-                collect_hir_local_tys_stmts(std::slice::from_ref(inner.as_ref()), out);
+                collect_hir_local_tys_stmts(from_ref(inner.as_ref()), out);
             }
             _ => {}
         }
@@ -2606,7 +2691,7 @@ fn walk_ast_by_blocks(
                     let mut else_ghosts = ghost_vars.clone();
                     walk_ast_by_blocks(
                         scope,
-                        std::slice::from_ref(eb.as_ref()),
+                        from_ref(eb.as_ref()),
                         in_by,
                         &mut else_ghosts,
                         diags,
@@ -2626,13 +2711,7 @@ fn walk_ast_by_blocks(
                 }
             }
             Stmt::Label { stmt: inner, .. } => {
-                walk_ast_by_blocks(
-                    scope,
-                    std::slice::from_ref(inner.as_ref()),
-                    in_by,
-                    ghost_vars,
-                    diags,
-                );
+                walk_ast_by_blocks(scope, from_ref(inner.as_ref()), in_by, ghost_vars, diags);
             }
             _ => {}
         }
@@ -2861,7 +2940,7 @@ fn check_stmts_print(
                 );
                 if let Some(eb) = else_branch {
                     check_stmts_print(
-                        std::slice::from_ref(eb.as_ref()),
+                        from_ref(eb.as_ref()),
                         caller_has_print,
                         in_fn_by_method,
                         print_methods,
@@ -2887,7 +2966,7 @@ fn check_stmts_print(
             }
             TypedStmtKind::Label { stmt, .. } => {
                 check_stmts_print(
-                    std::slice::from_ref(stmt.as_ref()),
+                    from_ref(stmt.as_ref()),
                     caller_has_print,
                     in_fn_by_method,
                     print_methods,

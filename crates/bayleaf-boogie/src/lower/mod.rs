@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
+use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::{
     ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
     TraitHir, Ty, TypeParamHir,
@@ -41,6 +42,7 @@ pub struct LowerCtx<'a> {
     pub core_decl_count: usize,
     pub procs: Vec<BoogieProc>,
     pub datatypes_by_id: HashMap<DefId, &'a DatatypeHir>,
+    datatype_rules: DatatypeRules,
     pub subsets_by_id: HashMap<DefId, &'a SubsetTypeHir>,
     pub newtypes_by_id: HashMap<DefId, &'a NewtypeHir>,
     pub functions_by_id: HashMap<DefId, &'a FunctionHir>,
@@ -93,8 +95,8 @@ pub struct LowerCtx<'a> {
     pub active_type_param_tys: HashMap<u32, Ty>,
     pub no_ref_type_params: HashSet<u32>,
     pub no_ref_opaques: HashSet<DefId>,
-    pub auto_init_type_params: HashSet<u32>,
-    pub auto_init_opaques: HashSet<DefId>,
+    type_param_defaults: HashMap<u32, DefaultValue>,
+    opaque_defaults: HashMap<DefId, DefaultValue>,
     pub induction_mode: Option<u8>,
     pub has_extreme_predicates: bool,
     next_assert_id: usize,
@@ -206,9 +208,9 @@ pub(super) fn const_boogie_name(c: &bayleaf_resolve::hir::ConstHir) -> String {
 
 fn collect_type_param_flags(
     prog: &bayleaf_resolve::ResolvedProgram,
-) -> (HashSet<u32>, HashSet<u32>) {
+) -> (HashSet<u32>, HashMap<u32, DefaultValue>) {
     let mut no_ref = HashSet::new();
-    let mut auto_init = HashSet::new();
+    let mut defaults = HashMap::new();
     for tp in prog
         .datatypes
         .iter()
@@ -224,37 +226,74 @@ fn collect_type_param_flags(
         if tp.is_no_ref {
             no_ref.insert(tp.id);
         }
-        if tp.is_auto_init {
-            auto_init.insert(tp.id);
+        defaults.insert(tp.id, declared_default(tp.is_auto_init, tp.is_nonempty));
+    }
+    (no_ref, defaults)
+}
+
+const fn declared_default(is_auto_init: bool, is_nonempty: bool) -> DefaultValue {
+    match (is_auto_init, is_nonempty) {
+        (true, _) => DefaultValue::Compiled,
+        (_, true) => DefaultValue::Ghost,
+        _ => DefaultValue::None,
+    }
+}
+
+impl DefaultValues for LowerCtx<'_> {
+    fn rules(&self) -> &DatatypeRules {
+        &self.datatype_rules
+    }
+
+    fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
+        self.datatypes_by_id.get(&id).copied()
+    }
+
+    fn declared(&self, ty: &Ty) -> DefaultValue {
+        let witness = match ty {
+            Ty::TypeParam { id, .. } => {
+                let default = self.type_param_defaults.get(id).copied();
+                return default.unwrap_or(DefaultValue::None);
+            }
+            Ty::Opaque { id, .. } => {
+                let default = self.opaque_defaults.get(id).copied();
+                return default.unwrap_or(DefaultValue::None);
+            }
+            Ty::Newtype { id, .. } => self.newtypes_by_id.get(id).map(|nt| &nt.witness),
+            Ty::Subset { id, .. } => self.subsets_by_id.get(id).map(|s| &s.witness),
+            _ => return DefaultValue::None,
+        };
+        match witness {
+            Some(bayleaf_resolve::TypedWitness::Star) => DefaultValue::None,
+            _ => DefaultValue::Compiled,
         }
     }
-    (no_ref, auto_init)
 }
 
 impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
         let datatypes_by_id = prog.program.datatypes.iter().map(|d| (d.id, d)).collect();
-        let subsets_by_id = prog.program.subsets.iter().map(|s| (s.id, s)).collect();
+        let subsets_by_id: HashMap<DefId, &SubsetTypeHir> =
+            prog.program.subsets.iter().map(|s| (s.id, s)).collect();
+        let datatype_rules = DatatypeRules::new(&prog.program, opts.general_traits, |id| {
+            subsets_by_id
+                .get(&id)
+                .is_some_and(|s| matches!(s.witness, bayleaf_resolve::TypedWitness::Expr(_)))
+        });
         let newtypes_by_id = prog.program.newtypes.iter().map(|n| (n.id, n)).collect();
         let functions_by_id = prog.program.functions.iter().map(|f| (f.id, f)).collect();
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
-        let (no_ref_type_params, auto_init_type_params) = collect_type_param_flags(&prog.program);
-        let no_ref_opaques = prog
-            .program
-            .opaques
-            .iter()
+        let (no_ref_type_params, type_param_defaults) = collect_type_param_flags(&prog.program);
+        let no_ref_opaques = prog.program.opaques.iter();
+        let no_ref_opaques = no_ref_opaques
             .filter(|o| o.is_no_ref)
             .map(|o| o.id)
             .collect();
-        let auto_init_opaques = prog
-            .program
-            .opaques
-            .iter()
-            .filter(|o| o.is_auto_init)
-            .map(|o| o.id)
+        let opaques = prog.program.opaques.iter();
+        let opaque_defaults = opaques
+            .map(|o| (o.id, declared_default(o.is_auto_init, o.is_nonempty)))
             .collect();
 
         let has_extreme_predicates = prog.program.functions.iter().any(|f| {
@@ -275,6 +314,7 @@ impl<'a> LowerCtx<'a> {
             core_decl_count,
             procs: Vec::new(),
             datatypes_by_id,
+            datatype_rules,
             subsets_by_id,
             newtypes_by_id,
             functions_by_id,
@@ -328,8 +368,8 @@ impl<'a> LowerCtx<'a> {
             active_type_param_tys: HashMap::new(),
             no_ref_type_params,
             no_ref_opaques,
-            auto_init_type_params,
-            auto_init_opaques,
+            type_param_defaults,
+            opaque_defaults,
             induction_mode: opts.induction_mode,
             has_extreme_predicates,
             next_assert_id: 0,
@@ -616,73 +656,7 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn is_auto_init_ty(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        self.is_auto_init_ty_rec(ty, &mut visited)
-    }
-
-    fn is_auto_init_ty_rec(&self, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
-        match ty {
-            Ty::Bool
-            | Ty::Int
-            | Ty::Nat
-            | Ty::Real
-            | Ty::Char
-            | Ty::BitVec(_)
-            | Ty::Ordinal
-            | Ty::Set(_)
-            | Ty::ISet(_)
-            | Ty::MultiSet(_)
-            | Ty::Seq(_)
-            | Ty::Map(_, _)
-            | Ty::IMap(_, _)
-            | Ty::Ghost(_)
-            | Ty::Error => true,
-            Ty::Tuple(es) => es.iter().all(|e| self.is_auto_init_ty_rec(e, visited)),
-            Ty::Arrow { kind, ret, .. } => match kind {
-                bayleaf_syntax::ArrowKind::Pure => self.is_auto_init_ty_rec(ret, visited),
-                bayleaf_syntax::ArrowKind::Partial | bayleaf_syntax::ArrowKind::Total => true,
-            },
-            Ty::Class { nullable, .. }
-            | Ty::Array { nullable, .. }
-            | Ty::Trait { nullable, .. }
-            | Ty::Object { nullable } => *nullable,
-            Ty::TypeParam { id, .. } => self.auto_init_type_params.contains(id),
-            Ty::Opaque { id, .. } => self.auto_init_opaques.contains(id),
-            Ty::Newtype { id, base, .. } => {
-                if let Some(nt) = self.newtypes_by_id.get(id) {
-                    !matches!(nt.witness, bayleaf_resolve::TypedWitness::Star)
-                        && (matches!(nt.witness, bayleaf_resolve::TypedWitness::Expr(_))
-                            || self.is_auto_init_ty_rec(&nt.base, visited))
-                } else {
-                    self.is_auto_init_ty_rec(base, visited)
-                }
-            }
-            Ty::Subset { id, base, .. } => {
-                if let Some(sub) = self.subsets_by_id.get(id) {
-                    !matches!(sub.witness, bayleaf_resolve::TypedWitness::Star)
-                        && (matches!(sub.witness, bayleaf_resolve::TypedWitness::Expr(_))
-                            || self.is_auto_init_ty_rec(&sub.base, visited))
-                } else {
-                    self.is_auto_init_ty_rec(base, visited)
-                }
-            }
-            Ty::Datatype { id, args, .. } => {
-                if !visited.insert(*id) {
-                    return false;
-                }
-                let ok = self.datatypes_by_id.get(id).is_some_and(|dt| {
-                    let mapping = type_param_mapping(&dt.type_params, args);
-                    dt.ctors.iter().any(|c| {
-                        c.params.iter().all(|p| {
-                            self.is_auto_init_ty_rec(&p.ty.substitute_params(&mapping), visited)
-                        })
-                    })
-                });
-                visited.remove(id);
-                ok
-            }
-            _ => false,
-        }
+        has_default(self, ty, DefaultValue::Compiled)
     }
 
     #[must_use]
@@ -930,11 +904,13 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn ty_has_refinement_constraint(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        self.ty_has_refinement_rec(ty, &mut visited)
+        self.ty_has_refinement_rec(ty, false, &mut HashSet::new())
     }
 
-    fn ty_has_refinement_rec(&self, ty: &Ty, visited: &mut HashSet<(DefId, String)>) -> bool {
+    /// `in_field` is true for the type of a datatype field. The type arguments of an instance are
+    /// examined first, so a type parameter in a field adds nothing, and the fields of each
+    /// declaration need one visit for all instances.
+    fn ty_has_refinement_rec(&self, ty: &Ty, in_field: bool, visited: &mut HashSet<DefId>) -> bool {
         match ty {
             Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::Ordinal | Ty::Field => false,
             Ty::BitVec(w) => *w == 0,
@@ -946,48 +922,45 @@ impl<'a> LowerCtx<'a> {
             | Ty::Array { .. }
             | Ty::Object { .. }
             | Ty::Opaque { .. }
-            | Ty::TypeParam { .. }
             | Ty::Proxy(_)
             | Ty::Error => true,
+            Ty::TypeParam { .. } => !in_field,
             Ty::Newtype { id, base, .. } => {
                 self.newtypes_by_id
                     .get(id)
                     .is_some_and(|nt| nt.constraint.is_some())
-                    || self.ty_has_refinement_rec(base, visited)
+                    || self.ty_has_refinement_rec(base, in_field, visited)
             }
             Ty::Seq(inner)
             | Ty::Set(inner)
             | Ty::ISet(inner)
             | Ty::MultiSet(inner)
-            | Ty::Ghost(inner) => self.ty_has_refinement_rec(inner, visited),
+            | Ty::Ghost(inner) => self.ty_has_refinement_rec(inner, in_field, visited),
             Ty::Map(k, v) | Ty::IMap(k, v) => {
-                self.ty_has_refinement_rec(k, visited) || self.ty_has_refinement_rec(v, visited)
+                self.ty_has_refinement_rec(k, in_field, visited)
+                    || self.ty_has_refinement_rec(v, in_field, visited)
             }
-            Ty::Tuple(elems) => elems.iter().any(|e| self.ty_has_refinement_rec(e, visited)),
+            Ty::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.ty_has_refinement_rec(e, in_field, visited)),
             Ty::Datatype { id, args, .. } => {
-                if args.iter().any(|a| self.ty_has_refinement_rec(a, visited)) {
+                if args
+                    .iter()
+                    .any(|a| self.ty_has_refinement_rec(a, in_field, visited))
+                {
                     return true;
                 }
-                let key = (*id, canonical_ty_list_key(args));
-                if !visited.insert(key) {
+                if !visited.insert(*id) {
                     return false;
                 }
-                let Some(dt) = self.datatypes_by_id.get(id) else {
-                    return true;
-                };
-                if dt.type_params.len() != args.len() {
-                    return true;
-                }
-                let mapping = type_param_mapping(&dt.type_params, args);
-                for ctor in &dt.ctors {
-                    for field in &ctor.params {
-                        let inst_ty = field.ty.substitute_params(&mapping);
-                        if self.ty_has_refinement_rec(&inst_ty, visited) {
-                            return true;
-                        }
-                    }
-                }
-                false
+                self.datatypes_by_id.get(id).is_none_or(|dt| {
+                    dt.type_params.len() != args.len()
+                        || dt
+                            .ctors
+                            .iter()
+                            .flat_map(|c| &c.params)
+                            .any(|field| self.ty_has_refinement_rec(&field.ty, true, visited))
+                })
             }
         }
     }

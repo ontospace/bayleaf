@@ -6,6 +6,7 @@ use bayleaf_syntax::{
     TypeCharacteristic, TypeParam, TypeSynonymRhs, UnOp, VarInit, Witness,
 };
 
+use crate::model::datatypes::DatatypeRules;
 use crate::model::hir::{
     FunctionHir, MethodHir, TypeParamHir, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
     TypedVarInit,
@@ -97,6 +98,7 @@ pub(super) struct ValidationMeta {
     pub(super) tp_chars: HashMap<u32, TypeCharReq>,
     pub(super) opaque_chars: HashMap<DefId, TypeCharReq>,
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
+    pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     /// Subset/Newtype `(has_lower_bound, has_upper_bound)` inferred from constraint.
     pub(super) subset_bounds: HashMap<DefId, (bool, bool)>,
@@ -723,6 +725,12 @@ impl ValidationMeta {
             type_param_reqs,
             tp_chars,
             opaque_chars,
+            datatype_rules: DatatypeRules::new(&ctx.program, opts.general_traits, |id| {
+                matches!(
+                    subset_witness.get(&id),
+                    Some(WitnessKind::Compiled | WitnessKind::Ghost)
+                )
+            }),
             subset_witness,
             newtype_witness,
             subset_bounds,

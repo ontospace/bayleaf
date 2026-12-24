@@ -1363,6 +1363,7 @@ fn generalize_fn_signature_proxies(ctx: &mut ResolverCtx, fid: DefId) {
                 name,
                 is_no_ref: false,
                 is_auto_init: false,
+                is_nonempty: false,
             });
         }
     }
