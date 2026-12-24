@@ -329,8 +329,8 @@ pub(super) fn guess_loop_measure(guard: &TypedExpr) -> Vec<TypedExpr> {
 
 /// One component of a measure, with its values now (`new`) and before (`old`).
 pub(super) struct MeasureStep {
-    less: BoogieExpr,
-    at_most: BoogieExpr,
+    pub(super) less: BoogieExpr,
+    pub(super) at_most: BoogieExpr,
     eq: BoogieExpr,
     /// `0 <= old`, for a type without a lower bound of its own, and Dafny's text for the zero.
     bound: Option<(BoogieExpr, &'static str)>,
@@ -446,6 +446,57 @@ impl MeasureStep {
             }
             _ => incomparable(bin(BBinOp::Eq, new, old)),
         }
+    }
+
+    /// `larger decreases to smaller`, or `None` if Dafny cannot compare the two types.
+    pub(super) fn for_operands(
+        ctx: &LowerCtx<'_>,
+        (larger, larger_ty): (&BoogieExpr, &Ty),
+        (smaller, smaller_ty): (&BoogieExpr, &Ty),
+    ) -> Option<Self> {
+        let larger_ty = larger_ty.unwrap_newtype_and_subset_base();
+        let smaller_ty = smaller_ty.unwrap_newtype_and_subset_base();
+        let rank = |ty: &Ty| match ty {
+            Ty::Seq(_) => Some("Seq#Rank"),
+            Ty::Tuple(_) => Some("DtRank"),
+            Ty::Datatype { id, .. } => ctx
+                .datatypes_by_id
+                .get(id)
+                .is_none_or(|d| !d.is_codatatype)
+                .then_some("DtRank"),
+            _ => None,
+        };
+        if let (Some(old_rank), Some(new_rank)) = (rank(larger_ty), rank(smaller_ty)) {
+            let old = BoogieExpr::app(old_rank, vec![larger.clone()]);
+            let new = BoogieExpr::app(new_rank, vec![smaller.clone()]);
+            return Some(Self {
+                less: BoogieExpr::bin(BBinOp::Lt, new.clone(), old.clone()),
+                at_most: BoogieExpr::bin(BBinOp::Le, new.clone(), old.clone()),
+                eq: BoogieExpr::eq(new, old),
+                bound: None,
+            });
+        }
+        let comparable = match (larger_ty, smaller_ty) {
+            (Ty::Int | Ty::Nat, Ty::Int | Ty::Nat)
+            | (Ty::Set(_), Ty::Set(_))
+            | (Ty::ISet(_), Ty::ISet(_))
+            | (Ty::MultiSet(_), Ty::MultiSet(_))
+            | (Ty::Map(_, _), Ty::Map(_, _))
+            | (Ty::IMap(_, _), Ty::IMap(_, _)) => true,
+            (l, r) => l == r || (ctx.is_ref_ty(l) && ctx.is_ref_ty(r)),
+        };
+        if !comparable {
+            return None;
+        }
+        let step = Self::new(ctx, larger_ty, smaller, larger);
+        Some(if matches!(larger_ty, Ty::Ordinal) {
+            Self {
+                less: BoogieExpr::bin(BBinOp::Lt, smaller.clone(), larger.clone()),
+                ..step
+            }
+        } else {
+            step
+        })
     }
 
     /// The step of a counter that only grows, such as the yield count of an iterator.

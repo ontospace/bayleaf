@@ -1783,7 +1783,7 @@ fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Optio
             };
             Some(compare(BinOp::Lt, len(smaller), len(larger)))
         }
-        Ty::Datatype { .. } => Some(compare(BinOp::DecreasesTo, smaller.clone(), larger.clone())),
+        Ty::Datatype { .. } => Some(compare(BinOp::DecreasesTo, larger.clone(), smaller.clone())),
         _ => None,
     }
 }

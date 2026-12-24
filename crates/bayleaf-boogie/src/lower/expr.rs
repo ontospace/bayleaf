@@ -10,6 +10,7 @@ use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
 use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
 use crate::lower::LowerCtx;
+use crate::lower::loop_measure::{MeasureStep, measure_at_most, measure_decreases};
 
 pub(crate) fn array_index_field(indices: &[BoogieExpr]) -> BoogieExpr {
     let mut iter = indices.iter();
@@ -1373,6 +1374,10 @@ fn lower_expr_ops<S: BuildHasher + Clone>(
             ctx.unbox_expr(proj, &expr.ty)
         }
         TypedExprKind::Unary { op, expr: inner } => lower_unary_expr(ctx, *op, inner, env, fuel),
+        TypedExprKind::Binary {
+            op: BinOp::DecreasesTo | BinOp::NonincreasesTo,
+            ..
+        } => lower_decreases_to(ctx, expr, env, fuel.as_ref()),
         TypedExprKind::Binary { op, left, right } => lower_binary(ctx, *op, left, right, env, fuel),
         TypedExprKind::PrefixEq {
             k,
@@ -2394,11 +2399,15 @@ pub(super) fn combine_binary(
         BinOp::Le => lower_order_rel(ctx, false, false, (ll, left_ty), (lr, right_ty)),
         BinOp::Gt => lower_order_rel(ctx, true, true, (ll, left_ty), (lr, right_ty)),
         BinOp::Ge => lower_order_rel(ctx, false, true, (ll, left_ty), (lr, right_ty)),
-        BinOp::DecreasesTo => lower_decreases_pair_typed(ctx, &ll, left_ty, &lr, right_ty),
-        BinOp::NonincreasesTo => BoogieExpr::or(
-            lower_decreases_pair_typed(ctx, &ll, left_ty, &lr, right_ty),
-            ctx.eq_expr(ll, lr, left_ty.unwrap_subset_base()),
-        ),
+        BinOp::DecreasesTo | BinOp::NonincreasesTo => {
+            MeasureStep::for_operands(ctx, (&ll, left_ty), (&lr, right_ty)).map_or_else(
+                || BoogieExpr::BoolLit(op == BinOp::NonincreasesTo),
+                |step| match op {
+                    BinOp::DecreasesTo => step.less,
+                    _ => step.at_most,
+                },
+            )
+        }
         _ => lower_collection_or_arith_binary(ctx, op, ll, lr, left_ty, right_ty),
     }
 }
@@ -2470,6 +2479,47 @@ pub fn lower_decreases_pair_typed(
         return BoogieExpr::BoolLit(false);
     }
     lower_decreases_pair(smaller, larger, larger_ty)
+}
+
+/// The components of an operand of `decreases to`. The parser gives a list of components, such as
+/// `x, y` in `(x, y decreases to x, y - 1)`, the span of the whole expression. A tuple that is one
+/// component has a smaller span.
+fn decreases_to_components(operand: &TypedExpr, whole: Span) -> &[TypedExpr] {
+    match &operand.kind {
+        TypedExprKind::Tuple(elems) if elems.is_empty() || operand.span == whole => elems,
+        _ => std::slice::from_ref(operand),
+    }
+}
+
+/// `decreases to` and `nonincreases to` compare lists lexicographically. The first pair of types
+/// that Dafny cannot compare ends both lists.
+fn lower_decreases_to<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<&BoogieExpr>,
+) -> BoogieExpr {
+    let TypedExprKind::Binary { op, left, right } = &expr.kind else {
+        return BoogieExpr::BoolLit(false);
+    };
+    let larger = decreases_to_components(left, expr.span);
+    let smaller = decreases_to_components(right, expr.span);
+    let mut steps = Vec::new();
+    for (l, r) in larger.iter().zip(smaller) {
+        let l_value = lower_expr(ctx, l, env, fuel.cloned());
+        let r_value = lower_expr(ctx, r, env, fuel.cloned());
+        match MeasureStep::for_operands(ctx, (&l_value, &l.ty), (&r_value, &r.ty)) {
+            Some(step) => steps.push(step),
+            None => break,
+        }
+    }
+    // A list that ends is larger than each list that continues it.
+    let ends_first = steps.len() == larger.len() && larger.len() < smaller.len();
+    if *op == BinOp::NonincreasesTo || ends_first {
+        measure_at_most(&steps)
+    } else {
+        measure_decreases(&steps)
+    }
 }
 
 #[must_use]
