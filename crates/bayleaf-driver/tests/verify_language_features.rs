@@ -1010,6 +1010,9 @@ ghost function InField(o: O): int { match o case Some(Leaf) => 0 case GhostSome(
     let valid = format!(
         "{decls}
 lemma Good() ensures InT(Node(1, Leaf)) == InS(Node(1, Leaf)) == InPair((Node(1, Leaf), 2)) == 1 {{}}
+method Statement(t: T) returns (r: int) ensures r == if t == Leaf then 0 else 1 {{
+  match t {{ case Leaf => r := 0; case Node(_, _) => r := 1; }}
+}}
 lemma GoodField() ensures InField(Some(Node(1, Leaf))) == InField(GhostSome(Node(1, Leaf))) == 1 {{}}
 "
     );
