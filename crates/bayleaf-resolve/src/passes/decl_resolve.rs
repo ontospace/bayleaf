@@ -2772,6 +2772,7 @@ fn resolve_imports_fixed_point(
 
     for _round in 0..(imports.len() + pending.exports.len() + 4) {
         let mut progress = false;
+        let mut grown = BTreeSet::new();
         for (idx, (dest_mod, lookup_mod, imp)) in imports.iter().enumerate() {
             if resolved_flags[idx] {
                 continue;
@@ -2822,6 +2823,7 @@ fn resolve_imports_fixed_point(
                     imp.opened,
                 ));
             }
+            grown.insert(*dest_mod);
             if let Some(alias) = local_name {
                 ctx.modules[*dest_mod]
                     .alias_imports
@@ -2845,13 +2847,16 @@ fn resolve_imports_fixed_point(
             resolved_flags[idx] = true;
             progress = true;
         }
-        // Rebuild any export views if opened imports in a module grew during this pass.
-        if progress {
-            refresh_cached_export_views(ctx);
-        } else {
+        // An import adds a name to its module, and this is all that the views read in this loop.
+        for mod_idx in grown {
+            refresh_export_views_of(ctx, mod_idx);
+        }
+        if !progress {
             break;
         }
     }
+    // The hidden types of a view also depend on the modules that it imports.
+    refresh_cached_export_views(ctx);
 
     (resolved_flags, pending_abstract_isolations)
 }
@@ -2964,20 +2969,23 @@ fn detect_import_cycle_dfs(
 }
 
 pub fn refresh_cached_export_views(ctx: &mut ResolverCtx) {
-    let mod_count = ctx.modules.len();
-    for mod_idx in 0..mod_count {
-        if ctx.modules[mod_idx].exports.is_empty() {
-            continue;
-        }
-        let mut cached: Vec<(Vec<String>, usize)> = ctx.modules[mod_idx]
-            .cached_export_views
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        cached.sort_by_key(|(_, view_idx)| *view_idx);
-        for (sets, view_idx) in cached {
-            populate_export_view(ctx, mod_idx, view_idx, &sets, None);
-        }
+    for mod_idx in 0..ctx.modules.len() {
+        refresh_export_views_of(ctx, mod_idx);
+    }
+}
+
+fn refresh_export_views_of(ctx: &mut ResolverCtx, mod_idx: usize) {
+    if ctx.modules[mod_idx].exports.is_empty() {
+        return;
+    }
+    let mut cached: Vec<(Vec<String>, usize)> = ctx.modules[mod_idx]
+        .cached_export_views
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    cached.sort_by_key(|(_, view_idx)| *view_idx);
+    for (sets, view_idx) in cached {
+        populate_export_view(ctx, mod_idx, view_idx, &sets, None);
     }
 }
 
@@ -7264,7 +7272,7 @@ struct TarjanState<'a> {
     sccs: Vec<Vec<usize>>,
 }
 
-fn tarjan_scc(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn tarjan_scc(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut state = TarjanState {
         edges,
         index: 0,

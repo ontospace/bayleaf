@@ -492,8 +492,8 @@ fn check_expr_sem(
                 && !is_simple_ctor_value(ctx, meta, right)
                 && !is_empty_collection_or_null(left)
                 && !is_empty_collection_or_null(right)
-                && (!super::types::supports_equality_tp_arg(ctx, meta, &left.ty)
-                    || !super::types::supports_equality_tp_arg(ctx, meta, &right.ty))
+                && (!super::types::supports_equality_operator(ctx, meta, &left.ty)
+                    || !super::types::supports_equality_operator(ctx, meta, &right.ty))
             {
                 diags.push((
                     expr.span,
@@ -524,7 +524,7 @@ fn check_expr_sem(
                     && !is_simple_ctor_value(ctx, meta, rhs)
                     && !is_empty_collection_or_null(first)
                     && !is_empty_collection_or_null(rhs)
-                    && !super::types::supports_equality_tp_arg(ctx, meta, &rhs.ty)
+                    && !super::types::supports_equality_operator(ctx, meta, &rhs.ty)
                 {
                     diags.push((
                         expr.span,

@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
+use bayleaf_resolve::datatypes::{DatatypeRules, GroundingWalk, holds_for_grounding_ctors};
 use bayleaf_resolve::{
     ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
     TraitHir, Ty, TypeParamHir,
@@ -41,6 +42,7 @@ pub struct LowerCtx<'a> {
     pub core_decl_count: usize,
     pub procs: Vec<BoogieProc>,
     pub datatypes_by_id: HashMap<DefId, &'a DatatypeHir>,
+    datatype_rules: DatatypeRules,
     pub subsets_by_id: HashMap<DefId, &'a SubsetTypeHir>,
     pub newtypes_by_id: HashMap<DefId, &'a NewtypeHir>,
     pub functions_by_id: HashMap<DefId, &'a FunctionHir>,
@@ -235,7 +237,13 @@ impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
         let datatypes_by_id = prog.program.datatypes.iter().map(|d| (d.id, d)).collect();
-        let subsets_by_id = prog.program.subsets.iter().map(|s| (s.id, s)).collect();
+        let subsets_by_id: HashMap<DefId, &SubsetTypeHir> =
+            prog.program.subsets.iter().map(|s| (s.id, s)).collect();
+        let datatype_rules = DatatypeRules::new(&prog.program.datatypes, |id| {
+            subsets_by_id
+                .get(&id)
+                .is_some_and(|s| matches!(s.witness, bayleaf_resolve::TypedWitness::Expr(_)))
+        });
         let newtypes_by_id = prog.program.newtypes.iter().map(|n| (n.id, n)).collect();
         let functions_by_id = prog.program.functions.iter().map(|f| (f.id, f)).collect();
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
@@ -275,6 +283,7 @@ impl<'a> LowerCtx<'a> {
             core_decl_count,
             procs: Vec::new(),
             datatypes_by_id,
+            datatype_rules,
             subsets_by_id,
             newtypes_by_id,
             functions_by_id,
@@ -616,11 +625,10 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn is_auto_init_ty(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        self.is_auto_init_ty_rec(ty, &mut visited)
+        holds_for_grounding_ctors(ty, |ty, walk| self.is_auto_init_ty_rec(ty, walk))
     }
 
-    fn is_auto_init_ty_rec(&self, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+    fn is_auto_init_ty_rec(&self, ty: &Ty, walk: &mut GroundingWalk) -> bool {
         match ty {
             Ty::Bool
             | Ty::Int
@@ -637,9 +645,9 @@ impl<'a> LowerCtx<'a> {
             | Ty::IMap(_, _)
             | Ty::Ghost(_)
             | Ty::Error => true,
-            Ty::Tuple(es) => es.iter().all(|e| self.is_auto_init_ty_rec(e, visited)),
+            Ty::Tuple(es) => es.iter().all(|e| self.is_auto_init_ty_rec(e, walk)),
             Ty::Arrow { kind, ret, .. } => match kind {
-                bayleaf_syntax::ArrowKind::Pure => self.is_auto_init_ty_rec(ret, visited),
+                bayleaf_syntax::ArrowKind::Pure => self.is_auto_init_ty_rec(ret, walk),
                 bayleaf_syntax::ArrowKind::Partial | bayleaf_syntax::ArrowKind::Total => true,
             },
             Ty::Class { nullable, .. }
@@ -652,35 +660,25 @@ impl<'a> LowerCtx<'a> {
                 if let Some(nt) = self.newtypes_by_id.get(id) {
                     !matches!(nt.witness, bayleaf_resolve::TypedWitness::Star)
                         && (matches!(nt.witness, bayleaf_resolve::TypedWitness::Expr(_))
-                            || self.is_auto_init_ty_rec(&nt.base, visited))
+                            || self.is_auto_init_ty_rec(&nt.base, walk))
                 } else {
-                    self.is_auto_init_ty_rec(base, visited)
+                    self.is_auto_init_ty_rec(base, walk)
                 }
             }
             Ty::Subset { id, base, .. } => {
                 if let Some(sub) = self.subsets_by_id.get(id) {
                     !matches!(sub.witness, bayleaf_resolve::TypedWitness::Star)
                         && (matches!(sub.witness, bayleaf_resolve::TypedWitness::Expr(_))
-                            || self.is_auto_init_ty_rec(&sub.base, visited))
+                            || self.is_auto_init_ty_rec(&sub.base, walk))
                 } else {
-                    self.is_auto_init_ty_rec(base, visited)
+                    self.is_auto_init_ty_rec(base, walk)
                 }
             }
-            Ty::Datatype { id, args, .. } => {
-                if !visited.insert(*id) {
-                    return false;
-                }
-                let ok = self.datatypes_by_id.get(id).is_some_and(|dt| {
-                    let mapping = type_param_mapping(&dt.type_params, args);
-                    dt.ctors.iter().any(|c| {
-                        c.params.iter().all(|p| {
-                            self.is_auto_init_ty_rec(&p.ty.substitute_params(&mapping), visited)
-                        })
-                    })
-                });
-                visited.remove(id);
-                ok
-            }
+            Ty::Datatype { id, args, .. } => self.datatypes_by_id.get(id).is_some_and(|dt| {
+                walk.visit(&self.datatype_rules, dt, args, |_, ty, walk| {
+                    self.is_auto_init_ty_rec(ty, walk)
+                })
+            }),
             _ => false,
         }
     }
