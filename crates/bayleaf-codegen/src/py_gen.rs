@@ -700,6 +700,8 @@ fn emit_py_iterator_methods(
             std::mem::replace(&mut g.ghost_locals, collect_ghost_locals(&[], &[], body));
         g.ctx.line("def _iter_body(self):");
         g.ctx.indent();
+        // Makes this a generator also if the body has no `yield`.
+        g.ctx.line("if False: yield");
         emit_py_block_body(g, body, &[])?;
         g.ctx.dedent();
         g.ghost_locals = prev_ghost;
@@ -2442,6 +2444,10 @@ fn wrap_py_free_captures(
         if !caps.contains(&lname) {
             caps.push(lname);
         }
+    }
+    // A tail call assigns to the receiver, so a closure must keep its own copy.
+    if crate::dast::expr_uses_this(node) {
+        caps.push(g.this_name().to_owned());
     }
     if caps.is_empty() {
         inner_expr.to_owned()

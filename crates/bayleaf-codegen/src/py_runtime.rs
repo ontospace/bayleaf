@@ -730,7 +730,7 @@ def _dafny_is_type_obj(v, tname, nullable):
     v = _dafny_force(v)
     return hasattr(v, "_dafny_types") and (tname in v._dafny_types)
 
-def _dafny_dt_update(v, **kwargs):
+def _dafny_dt_update(v, /, **kwargs):
     v = _dafny_force(v)
     return type(v)(*(kwargs.get(f, getattr(v, f)) for f in v._fields))
 

@@ -211,6 +211,7 @@ pub fn emit_cs(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     g.ctx.line("using System;");
     g.ctx.line("using System.Collections.Generic;");
     g.ctx.line("using System.Globalization;");
+    g.ctx.line("using System.Linq;");
     g.ctx.line("using System.Numerics;");
     g.ctx.line("using System.Text;");
     g.ctx.blank();
@@ -489,6 +490,11 @@ fn emit_datatype_ctor(
     ));
     g.ctx
         .line(&format!("public override string _tag => \"{raw_cname}\";"));
+    let tag_index = dt.ctors.iter().position(|c| std::ptr::eq(c, ctor));
+    g.ctx.line(&format!(
+        "public override int _tagIndex => {};",
+        tag_index.unwrap_or(0)
+    ));
     g.ctx.line(&format!(
         "public override string _display => \"{display_name}\";"
     ));
@@ -963,6 +969,8 @@ fn emit_cs_iterator_methods(
         g.ctx.line("private IEnumerator<object?> _IterBody() {");
         g.ctx.indent();
         emit_stmt_seq(g, body, &[], false)?;
+        // Makes this an iterator method also if the body has no `yield`.
+        g.ctx.line("yield break;");
         g.ctx.dedent();
         g.ctx.line("}");
         g.ghost_locals = prev_ghost;
@@ -2671,6 +2679,13 @@ fn wrap_cs_free_captures(
         if !caps.contains(&lname) {
             caps.push(lname);
         }
+    }
+    // A tail call assigns to the receiver, so a closure must keep its own copy.
+    if let Some(this) = &g.this_override
+        && this != "this"
+        && crate::dast::expr_uses_this(node)
+    {
+        caps.push(this.clone());
     }
     if caps.is_empty() {
         return inner_expr.to_owned();
