@@ -14,69 +14,91 @@ struct LineScan {
     closes: usize,
     ends_with_open_brace: bool,
     ends_with_semicolon: bool,
+    /// Whether a token, or a part of one, is on the line.
+    has_code: bool,
 }
 
-/// Format Dafny source deterministically while preserving comments, string literals, and blank lines.
+/// One source line and the line end that follows it, which is empty at the end of the file.
+struct SourceLine<'a> {
+    text: &'a str,
+    end: &'a str,
+}
+
+/// Format Dafny source deterministically.
+///
+/// Comments, string literals, blank lines and line ends stay as they are, and so does everything
+/// after the line of the last token. A lone CR inside a verbatim string becomes LF, because that
+/// is the character that the string holds.
 #[must_use]
 pub fn format_dafny_source(src: &str) -> String {
-    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let lines = split_lines(src);
+    let mut state = LexState::default();
+    let mut last_code_line = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if scan_code_line(line.text, &mut state).has_code {
+            last_code_line = Some(idx);
+        }
+    }
+
     let mut state = LexState::default();
     let mut brace_depth = 0_usize;
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut consecutive_blanks = 0_usize;
-    let mut seen_non_blank = false;
-
-    for raw_line in normalized.split('\n') {
-        if state.in_verbatim_string || state.block_comment_depth > 0 {
-            let kept = if state.in_verbatim_string {
-                raw_line
-            } else {
-                raw_line.trim_end_matches([' ', '\t'])
-            };
-            let scan = scan_code_line(raw_line, &mut state);
-            out_lines.push(kept.to_owned());
-            brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
-            consecutive_blanks = 0;
-            seen_non_blank = true;
+    let mut out = String::with_capacity(src.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if last_code_line.is_none_or(|last| idx > last) {
+            out.push_str(line.text);
+            out.push_str(line.end);
             continue;
         }
 
-        let lead_trimmed = raw_line.trim_start();
-        if lead_trimmed.trim_end().is_empty() {
-            if seen_non_blank && consecutive_blanks == 0 {
-                out_lines.push(String::new());
-            }
-            consecutive_blanks += 1;
-            continue;
-        }
-
-        seen_non_blank = true;
-        consecutive_blanks = 0;
-        let scan = scan_code_line(lead_trimmed, &mut state);
-        let content = if state.in_verbatim_string {
-            lead_trimmed
+        let starts_in_token = state.in_verbatim_string || state.block_comment_depth > 0;
+        let content = if starts_in_token {
+            line.text
         } else {
-            lead_trimmed.trim_end()
+            line.text.trim_start()
         };
-        let base_depth = brace_depth.saturating_sub(scan.leading_closes);
-        let extra = usize::from(state.in_header_specs && is_spec_clause_line(content));
-
-        let indent = INDENT_STR.repeat(base_depth + extra);
-        out_lines.push(format!("{indent}{content}"));
+        let scan = scan_code_line(content, &mut state);
+        let ends_in_token = state.in_verbatim_string || state.block_comment_depth > 0;
+        let content = if ends_in_token || line.end.is_empty() {
+            content
+        } else {
+            content.trim_end()
+        };
+        if !starts_in_token && !content.is_empty() {
+            let base_depth = brace_depth.saturating_sub(scan.leading_closes);
+            let extra = usize::from(state.in_header_specs && is_spec_clause_line(content));
+            out.push_str(&INDENT_STR.repeat(base_depth + extra));
+        }
+        out.push_str(content);
+        out.push_str(if state.in_verbatim_string && line.end == "\r" {
+            "\n"
+        } else {
+            line.end
+        });
 
         brace_depth = (brace_depth + scan.opens).saturating_sub(scan.closes);
-        update_header_spec_state(&mut state, content, scan);
+        if !starts_in_token && !content.is_empty() {
+            update_header_spec_state(&mut state, content, scan);
+        }
     }
+    out
+}
 
-    while out_lines.last().is_some_and(String::is_empty) {
-        out_lines.pop();
+/// Split `src` at each LF, CR LF and lone CR.
+fn split_lines(src: &str) -> Vec<SourceLine<'_>> {
+    let mut lines = Vec::new();
+    let mut rest = src;
+    while !rest.is_empty() {
+        let (text, tail) = rest.split_at(rest.find(['\r', '\n']).unwrap_or(rest.len()));
+        let end_len = if tail.starts_with("\r\n") {
+            2
+        } else {
+            tail.len().min(1)
+        };
+        let (end, next) = tail.split_at(end_len);
+        lines.push(SourceLine { text, end });
+        rest = next;
     }
-    if out_lines.is_empty() {
-        return String::new();
-    }
-    let mut joined = out_lines.join("\n");
-    joined.push('\n');
-    joined
+    lines
 }
 
 fn update_header_spec_state(state: &mut LexState, trimmed: &str, scan: LineScan) {
@@ -159,7 +181,10 @@ const fn is_ident_continue_char(c: char) -> bool {
 
 fn scan_code_line(line: &str, state: &mut LexState) -> LineScan {
     let chars: Vec<char> = line.chars().collect();
-    let mut scan = LineScan::default();
+    let mut scan = LineScan {
+        has_code: state.in_verbatim_string,
+        ..LineScan::default()
+    };
     let mut idx = 0_usize;
     let mut still_leading = true;
     let mut last_sig_char: Option<char> = None;
@@ -253,6 +278,7 @@ fn scan_code_line(line: &str, state: &mut LexState) -> LineScan {
         idx += 1;
     }
 
+    scan.has_code |= last_sig_char.is_some();
     scan.ends_with_open_brace = last_sig_char == Some('{');
     scan.ends_with_semicolon = last_sig_char == Some(';');
     scan
