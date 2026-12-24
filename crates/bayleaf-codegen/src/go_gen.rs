@@ -334,7 +334,7 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     g.ctx.blank();
     g.ctx.line("import (");
     g.ctx.indent();
-    for pkg in ["fmt", "math/big", "os", "sort", "strings"] {
+    for pkg in ["fmt", "math/big", "os", "sort", "strings", "unicode/utf16"] {
         g.ctx.line(&format!("\"{pkg}\""));
     }
     g.ctx.dedent();
@@ -1016,9 +1016,7 @@ fn emit_class(g: &mut GoGen<'_>, cls: &ClassHir) -> Result<(), String> {
         g.ctx.line(&format!("f_{fname} any"));
     }
     if cls.is_iterator {
-        g.ctx.line("_gen [][]any");
-        g.ctx.line("_genIdx int");
-        g.ctx.line("_genInit bool");
+        g.ctx.line("_gen *DafnyIter");
     }
     g.ctx.dedent();
     g.ctx.line("}");
@@ -1178,7 +1176,8 @@ fn emit_go_iterator_methods(
             let lname = g.ctx.local_name(p);
             g.ctx.line(&format!("_dafny_this.{fname} = {lname}"));
         }
-        g.ctx.line("_dafny_this._IterBody()");
+        g.ctx
+            .line("_dafny_this._gen = DafnyNewIter(_dafny_this._IterBody)");
         g.ctx.dedent();
         g.ctx.line("}");
     }
@@ -1190,15 +1189,11 @@ fn emit_go_iterator_methods(
         let prev_yields = std::mem::replace(&mut g.iter_yields, cls.iterator_yields.clone());
         let prev_ghost =
             std::mem::replace(&mut g.ghost_locals, collect_ghost_locals(&[], &[], body));
-        g.ctx
-            .line(&format!("func (_dafny_this *{cname}) _IterBody() {{"));
+        g.ctx.line(&format!(
+            "func (_dafny_this *{cname}) _IterBody(_yield func()) {{"
+        ));
         g.ctx.indent();
-        g.ctx.line("_yielded := make([][]any, 0)");
-        g.ctx.line("_ = _yielded");
         emit_stmt_seq(g, body, &[], false)?;
-        g.ctx.line("_dafny_this._gen = _yielded");
-        g.ctx.line("_dafny_this._genIdx = 0");
-        g.ctx.line("_dafny_this._genInit = true");
         g.ctx.dedent();
         g.ctx.line("}");
         g.ghost_locals = prev_ghost;
@@ -1211,17 +1206,7 @@ fn emit_go_iterator_methods(
         g.ctx
             .line(&format!("func (_dafny_this *{cname}) {mname}() any {{"));
         g.ctx.indent();
-        g.ctx
-            .line("if !_dafny_this._genInit { _dafny_this._IterBody() }");
-        g.ctx
-            .line("if _dafny_this._genIdx >= len(_dafny_this._gen) { return false }");
-        g.ctx.line("_row := _dafny_this._gen[_dafny_this._genIdx]");
-        g.ctx.line("_dafny_this._genIdx++");
-        for (i, yf) in cls.iterator_yields.iter().enumerate() {
-            let f_ident = go_field_ident(yf);
-            g.ctx.line(&format!("_dafny_this.{f_ident} = _row[{i}]"));
-        }
-        g.ctx.line("return true");
+        g.ctx.line("return _dafny_this._gen.MoveNext()");
         g.ctx.dedent();
         g.ctx.line("}");
     }
@@ -1901,14 +1886,7 @@ fn emit_stmt_misc(
                 let f_ident = go_field_ident(yf);
                 g.ctx.line(&format!("_dafny_this.{f_ident} = {v_s}"));
             }
-            let vals: Vec<String> = yf_names
-                .iter()
-                .map(|yf| format!("_dafny_this.{}", go_field_ident(yf)))
-                .collect();
-            g.ctx.line(&format!(
-                "_yielded = append(_yielded, []any{{ {} }})",
-                vals.join(", ")
-            ));
+            g.ctx.line("_yield()");
             Ok(())
         }
         _ => Ok(()),

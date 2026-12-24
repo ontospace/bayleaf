@@ -7,7 +7,7 @@ pub fn go_ident(raw: &str) -> String {
     let s = sanitize_ident(raw, GO_RESERVED);
     if matches!(
         s.as_str(),
-        "fmt" | "big" | "os" | "sort" | "strings" | "init" | "main"
+        "fmt" | "big" | "os" | "sort" | "strings" | "utf16" | "init" | "main"
     ) {
         format!("d_{s}")
     } else {
@@ -162,9 +162,10 @@ type DafnyStr struct {
 
 func DafnyStrFromString(s string) DafnyStr {
 	if !_unicodeChar {
-		arr := make([]rune, len(s))
-		for i := 0; i < len(s); i++ {
-			arr[i] = rune(s[i])
+		units := utf16.Encode([]rune(s))
+		arr := make([]rune, len(units))
+		for i, u := range units {
+			arr[i] = rune(u)
 		}
 		return DafnyStr{Codes: arr}
 	}
@@ -401,6 +402,51 @@ func (l *DafnyLazy) Value() any {
 		l.done = true
 	}
 	return l.memo
+}
+
+// DafnyIter runs the body of an iterator. The body waits after each yield for the next MoveNext.
+type DafnyIter struct {
+	body     func(func())
+	started  bool
+	done     bool
+	failure  any
+	resume   chan struct{}
+	produced chan bool
+}
+
+func DafnyNewIter(body func(func())) *DafnyIter {
+	return &DafnyIter{body: body, resume: make(chan struct{}), produced: make(chan bool)}
+}
+
+func (it *DafnyIter) run() {
+	defer func() {
+		it.failure = recover()
+		it.produced <- false
+	}()
+	it.body(func() {
+		it.produced <- true
+		<-it.resume
+	})
+}
+
+func (it *DafnyIter) MoveNext() bool {
+	if it.done {
+		return false
+	}
+	if it.started {
+		it.resume <- struct{}{}
+	} else {
+		it.started = true
+		go it.run()
+	}
+	if <-it.produced {
+		return true
+	}
+	it.done = true
+	if it.failure != nil {
+		panic(it.failure)
+	}
+	return false
 }
 
 func DafnyForce(v any) any {

@@ -126,11 +126,14 @@ const _dafny = {
     const den = 10n ** BigInt(fp.length);
     return { _dafnyReal: true, num, den };
   },
+  // Uses the least common denominator and does not reduce the result, as Dafny does.
   realAdd(a, b) {
-    if (a.den === b.den) return _dafny.real(a.num + b.num, a.den);
-    if (b.den % a.den === 0n) return _dafny.real(a.num * (b.den / a.den) + b.num, b.den);
-    if (a.den % b.den === 0n) return _dafny.real(a.num + b.num * (a.den / b.den), a.den);
-    return _dafny.real(a.num * b.den + b.num * a.den, a.den * b.den);
+    if (a.num === 0n) return b;
+    if (b.num === 0n) return a;
+    let g = a.den, r = b.den;
+    while (r !== 0n) [g, r] = [r, g % r];
+    const yy = b.den / g;
+    return _dafny.real(a.num * yy + b.num * (a.den / g), a.den * yy);
   },
   realSub(a, b) { return _dafny.realAdd(a, _dafny.real(-b.num, b.den)); },
   realMul(a, b) { return _dafny.real(a.num * b.num, a.den * b.den); },

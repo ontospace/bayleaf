@@ -204,15 +204,13 @@ pub const JAVA_PRELUDE: &str = r#"
             BigInteger den = BigInteger.TEN.pow(fp.length());
             return new DafnyReal(num, den);
         }
+        // Uses the least common denominator and does not reduce the result, as Dafny does.
         public DafnyReal add(DafnyReal b) {
-            if (den.equals(b.den)) return new DafnyReal(num.add(b.num), den);
-            if (b.den.remainder(den).signum() == 0) {
-                return new DafnyReal(num.multiply(b.den.divide(den)).add(b.num), b.den);
-            }
-            if (den.remainder(b.den).signum() == 0) {
-                return new DafnyReal(num.add(b.num.multiply(den.divide(b.den))), den);
-            }
-            return new DafnyReal(num.multiply(b.den).add(b.num.multiply(den)), den.multiply(b.den));
+            if (num.signum() == 0) return b;
+            if (b.num.signum() == 0) return this;
+            BigInteger gcd = den.gcd(b.den);
+            BigInteger yy = b.den.divide(gcd);
+            return new DafnyReal(num.multiply(yy).add(b.num.multiply(den.divide(gcd))), den.multiply(yy));
         }
         public DafnyReal sub(DafnyReal b) { return add(new DafnyReal(b.num.negate(), b.den)); }
         public DafnyReal mul(DafnyReal b) { return new DafnyReal(num.multiply(b.num), den.multiply(b.den)); }

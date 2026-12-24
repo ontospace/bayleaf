@@ -240,11 +240,13 @@ pub const CS_PRELUDE: &str = r#"
             var den = BigInteger.Pow(10, fp.Length);
             return new DafnyReal(num, den);
         }
+        // Uses the least common denominator and does not reduce the result, as Dafny does.
         public DafnyReal Add(DafnyReal b) {
-            if (Den == b.Den) return new DafnyReal(Num + b.Num, Den);
-            if (b.Den % Den == 0) return new DafnyReal(Num * (b.Den / Den) + b.Num, b.Den);
-            if (Den % b.Den == 0) return new DafnyReal(Num + b.Num * (Den / b.Den), Den);
-            return new DafnyReal(Num * b.Den + b.Num * Den, Den * b.Den);
+            if (Num.IsZero) return b;
+            if (b.Num.IsZero) return this;
+            var gcd = BigInteger.GreatestCommonDivisor(Den, b.Den);
+            var yy = b.Den / gcd;
+            return new DafnyReal(Num * yy + b.Num * (Den / gcd), Den * yy);
         }
         public DafnyReal Sub(DafnyReal b) => Add(new DafnyReal(-b.Num, b.Den));
         public DafnyReal Mul(DafnyReal b) => new DafnyReal(Num * b.Num, Den * b.Den);
