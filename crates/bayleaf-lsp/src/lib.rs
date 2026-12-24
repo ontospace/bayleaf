@@ -210,10 +210,11 @@ fn publish_doc_status(
         .iter()
         .filter(|s| s.verifiable)
         .map(|s| {
+            // Dafny's `PublishedVerificationStatus`: `Error` or `Correct`.
             let status = if findings.failed_members.contains(&s.full_name) {
-                5
-            } else {
                 4
+            } else {
+                5
             };
             Json::object(vec![
                 (
@@ -226,7 +227,7 @@ fn publish_doc_status(
         .collect();
     send_notification(
         writer,
-        "dafny/verification/symbolStatus",
+        "dafny/textDocument/symbolStatus",
         Json::object(vec![
             ("uri", Json::Str(uri.to_owned())),
             ("version", Json::Int(version)),
@@ -940,7 +941,7 @@ mod tests {
         assert!(
             gutter_fixed
                 .iter()
-                .all(|g| g.get("status") == Some(&Json::Int(4))),
+                .all(|g| g.get("status") == Some(&Json::Int(5))),
             "all verifiables verified: {gutter_fixed:?}"
         );
 
