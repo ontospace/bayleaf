@@ -965,8 +965,23 @@ pub const JAVA_PRELUDE: &str = r#"
         if (a instanceof DafnyMultiSet msa && b instanceof DafnyMultiSet msb) return msa.isDisjoint(msb);
         return true;
     }
-    public static void DafnyExpect(boolean cond, Object msg) {
-        if (!cond) throw new RuntimeException(DafnyStrRaw(msg));
+    /** A failed `expect`. */
+    public static final class DafnyHalt extends RuntimeException {
+        public DafnyHalt(String message) { super(message); }
+    }
+    public static void DafnyRunMain(Runnable main) {
+        try {
+            main.run();
+        } catch (DafnyHalt e) {
+            System.out.println("[Program halted] " + e.getMessage());
+            System.exit(1);
+        }
+    }
+    public static Object DafnyMainArgs(String[] args) {
+        Object[] all = new Object[args.length + 1];
+        all[0] = DafnyStr.fromString("java");
+        for (int i = 0; i < args.length; i++) all[i + 1] = DafnyStr.fromString(args[i]);
+        return DafnySeq.fromItems(all);
     }
     public static boolean DafnyIsTypeObj(Object v, String tname, boolean nullable) {
         if (v == null) return nullable;

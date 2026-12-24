@@ -945,8 +945,24 @@ pub const CS_PRELUDE: &str = r#"
         if (a is DafnyMultiSet msa && b is DafnyMultiSet msb) return msa.IsDisjoint(msb);
         return true;
     }
-    public static void DafnyExpect(bool cond, object? msg) {
-        if (!cond) throw new Exception(DafnyStrRaw(msg));
+    /// <summary>A failed `expect`.</summary>
+    public sealed class DafnyHalt : Exception {
+        public DafnyHalt(string message) : base(message) { }
+    }
+    public static int DafnyRunMain(Action main) {
+        try {
+            main();
+            return 0;
+        } catch (DafnyHalt e) {
+            Console.WriteLine("[Program halted] " + e.Message);
+            return 1;
+        }
+    }
+    public static object? DafnyMainArgs(string[] args) {
+        var all = new object?[args.Length + 1];
+        all[0] = DafnyStr.FromString("dotnet");
+        for (var i = 0; i < args.Length; i++) all[i + 1] = DafnyStr.FromString(args[i]);
+        return DafnySeq.FromItems(all);
     }
     public static bool DafnyIsTypeObj(object? v, string tname, bool nullable) {
         if (v is null) return nullable;

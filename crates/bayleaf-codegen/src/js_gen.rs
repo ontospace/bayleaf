@@ -26,6 +26,7 @@ use crate::dast::{
     owner_type_params, quantifier_domain_parts, sanitize_ident, split_binder_guards,
     stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const JS_CFG: NamingConfig = NamingConfig {
     reserved: JS_RESERVED,
@@ -433,8 +434,19 @@ const _dafny = {
   mapDiff(a, keys) {
     return { _dafnyMap: a._dafnyMap.filter(([k]) => !_dafny.setHas(keys, k)) };
   },
-  expect(cond, msg) {
-    if (!cond) throw new Error(msg === undefined ? "expectation violation" : _dafny.toRawString(msg));
+  HaltException: class HaltException extends Error {},
+  runMain(main) {
+    try {
+      main(_dafny.mainArgs());
+    } catch (e) {
+      if (!(e instanceof _dafny.HaltException)) throw e;
+      process.stdout.write("[Program halted] " + e.message + "\n");
+      process.exitCode = 1;
+    }
+  },
+  mainArgs() {
+    const [node, script, ...rest] = process.argv;
+    return [node + " " + script, ...rest];
   },
   tuple(...xs) { xs._isTuple = true; return xs; }
 };
@@ -489,55 +501,67 @@ pub fn emit_js(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
         }
     }
 
-    emit_js_entry(&mut g, opts);
+    emit_js_entry(&mut g, opts)?;
     Ok(g.ctx.writer.finish())
 }
 
-fn emit_js_entry(g: &mut JsGen<'_>, opts: &CodegenOptions) {
+impl<'a> TestTarget<'a> for JsGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r#"let _success = true;"#,
+        try_open: r#"try {"#,
+        catch: &[
+            r#"} catch (_e) {"#,
+            r#"    if (!(_e instanceof _dafny.HaltException)) throw _e;"#,
+            r#"    process.stdout.write("FAILED\n\t" + _e.message + "\n");"#,
+            r#"    _success = false;"#,
+            r#"}"#,
+        ],
+        if_open: (r#"if ("#, r#") {"#),
+        if_else: r#"} else {"#,
+        if_close: r#"}"#,
+        fail: r#"_success = false;"#,
+        finish: (
+            r#"if (!_success) throw new _dafny.HaltException(""#,
+            r#"");"#,
+        ),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        js_expr(self, e)
+    }
+}
+
+fn emit_js_entry(g: &mut JsGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     if opts.test_mode {
-        g.ctx.line("(function _runTests() {");
+        g.ctx.line("_dafny.runMain(_args => {");
         g.ctx.indent();
-        g.ctx.line("let passed = 0; let failed = 0;");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("try {");
-            g.ctx.indent();
-            g.ctx.line(&format!("{mname}();"));
-            g.ctx
-                .line(&format!("console.log(\"PASS {label}\"); passed += 1;"));
-            g.ctx.dedent();
-            g.ctx.line("} catch (err) {");
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "console.log(\"FAIL {label}: \" + (err && err.message ? err.message : err)); failed += 1;"
-            ));
-            g.ctx.dedent();
-            g.ctx.line("}");
-        }
-        g.ctx
-            .line("console.log(`Test summary: ${passed} passed, ${failed} failed`);");
-        g.ctx.line("if (failed > 0) process.exitCode = 1;");
+        emit_tests(g)?;
         g.ctx.dedent();
-        g.ctx.line("})();");
+        g.ctx.line("});");
     } else if let Some(main_m) = g.ctx.cp.main_method {
         let mname = g.ctx.method_name(main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "[\"\"]"
+            "_args"
         } else {
             ""
         };
-        if let Some(cid) = main_m.enclosing_datatype {
-            let cname = g.ctx.ty_name(cid);
-            if main_m.is_static {
-                g.ctx.line(&format!("{cname}.{mname}({arg});"));
-            } else {
-                g.ctx.line(&format!("(new {cname}()).{mname}({arg});"));
-            }
-        } else {
-            g.ctx.line(&format!("{mname}({arg});"));
-        }
+        let callee = match main_m.enclosing_datatype {
+            Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
+            Some(cid) => format!("(new {}()).{mname}", g.ctx.ty_name(cid)),
+            None => mname,
+        };
+        g.ctx
+            .line(&format!("_dafny.runMain(_args => {callee}({arg}));"));
     }
+    Ok(())
 }
 
 fn identity_type_args(tps: &[TypeParamHir]) -> Vec<Ty> {
@@ -1379,13 +1403,14 @@ fn emit_stmt_tail(
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
             let es = js_expr(g, expr)?;
-            match msg {
-                Some(m) => {
-                    let ms = js_expr(g, m)?;
-                    g.ctx.line(&format!("_dafny.expect({es}, {ms});"));
-                }
-                None => g.ctx.line(&format!("_dafny.expect({es});")),
-            }
+            let ms = match msg {
+                Some(m) => js_expr(g, m)?,
+                None => "\"expectation violation\"".to_owned(),
+            };
+            let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
+            g.ctx.line(&format!(
+                "if (!({es})) throw new _dafny.HaltException(\"{at}\" + _dafny.printStr({ms}));"
+            ));
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
@@ -3606,8 +3631,9 @@ fn emit_js_domain_step(
         BinderDomain::Char => {
             let rng_v = g.ctx.fresh_tmp("_cr");
             let cp_v = g.ctx.fresh_tmp("_cp");
+            // The second range starts where the one of Dafny's JavaScript runtime starts.
             let ranges = if g.unicode_char {
-                "[[0, 0xD800], [0xE000, 0x110000]]"
+                "[[0, 0xD800], [0xE0000, 0x110000]]"
             } else {
                 "[[0, 0x10000]]"
             };

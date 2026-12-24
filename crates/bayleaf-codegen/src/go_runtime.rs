@@ -1675,10 +1675,39 @@ func DafnyDisjoint(a any, b any) bool {
 	return true
 }
 
-func DafnyExpect(cond bool, msg any) {
-	if !cond {
-		panic(DafnyStrRaw(msg))
+// DafnyHalt is the panic value of a failed `expect`.
+type DafnyHalt string
+
+func DafnyCatchHalt() {
+	if r := recover(); r != nil {
+		if msg, ok := r.(DafnyHalt); ok {
+			fmt.Println("[Program halted] " + string(msg))
+			os.Exit(1)
+		}
+		panic(r)
 	}
+}
+
+// DafnyTry calls recover with the message if body halts.
+func DafnyTry(body func(), onHalt func(string)) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg, ok := r.(DafnyHalt)
+			if !ok {
+				panic(r)
+			}
+			onHalt(string(msg))
+		}
+	}()
+	body()
+}
+
+func DafnyMainArgs() any {
+	args := make([]any, len(os.Args))
+	for i, a := range os.Args {
+		args[i] = DafnyStrFromString(a)
+	}
+	return DafnySeqFromItems(args...)
 }
 
 func DafnyIsTypeObj(v any, tname string, nullable bool) bool {

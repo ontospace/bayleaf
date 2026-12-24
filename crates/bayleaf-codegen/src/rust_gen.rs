@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeFieldHir, DatatypeCtorHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir,
-    NewtypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
-    TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
-    VarDeclHir,
+    ClassHir, ConstHir, DatatypeCtorHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MapMemberKind,
+    MethodHir, NewtypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr,
+    TypedExprKind, TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};
@@ -27,6 +27,7 @@ use crate::dast::{
     sanitize_ident, split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args,
     tail_fn_assign_call, unwrap_single_assign,
 };
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const RUST_CFG: NamingConfig = NamingConfig {
     reserved: RUST_RESERVED,
@@ -68,6 +69,13 @@ pub(crate) struct RustGen<'a> {
     pub(crate) in_scope_type_params: HashSet<String>,
     pub(crate) this_override: Option<String>,
     tail_target: Option<RustTailTarget>,
+}
+
+impl RustGen<'_> {
+    /// Tells if `this` is the trait object in the copy of a trait member for a type.
+    fn this_is_trait(&self) -> bool {
+        self.this_override.as_deref() == Some("_trait_this.clone()")
+    }
 }
 
 const RUST_PRELUDE: &str = r#"#![allow(unused, non_snake_case, non_camel_case_types, dead_code, unreachable_code, clippy::all)]
@@ -870,38 +878,59 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
         }
     }
 
-    emit_rust_entry(&mut g, opts);
+    emit_rust_entry(&mut g, opts)?;
     Ok(g.ctx.writer.finish())
 }
 
-fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) {
+/// A new local named `name` with the type of `expr`.
+fn expect_operand(g: &mut RustGen<'_>, name: &str, expr: &TypedExpr) -> TypedExpr {
+    let id = LocalId(
+        (g.ctx.cp.program.next_local_id)
+            .saturating_add(u32::try_from(g.ctx.tmp_counter).unwrap_or(0))
+            .saturating_add(1),
+    );
+    g.ctx.tmp_counter += 1;
+    g.ctx.locals.insert(id, name.to_owned());
+    TypedExpr {
+        kind: TypedExprKind::Local(id, name.to_owned()),
+        ty: expr.ty.clone(),
+        span: expr.span,
+    }
+}
+
+impl<'a> TestTarget<'a> for RustGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r#"let mut _success = true;"#,
+        try_open: r#"{"#,
+        catch: &[r#"}"#],
+        if_open: (r#"if "#, r#" {"#),
+        if_else: r#"} else {"#,
+        if_close: r#"}"#,
+        fail: r#"_success = false;"#,
+        finish: (r#"if !_success { panic!("Halt"); } // "#, r#""#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_method_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        rust_expr(self, e)
+    }
+}
+
+fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     if opts.test_mode {
         g.ctx.line("fn main() {");
         g.ctx.indent();
-        g.ctx.line("let mut passed = 0_usize;");
-        g.ctx.line("let mut failed = 0_usize;");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let fn_ident = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, true);
-            g.ctx.line(&format!(
-                "match std::panic::catch_unwind(|| {fn_ident}()) {{"
-            ));
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "std::result::Result::Ok(_) => {{ println!(\"PASS {{}}\", \"{label}\"); passed += 1; }}"
-            ));
-            g.ctx.line(&format!(
-                "std::result::Result::Err(_) => {{ println!(\"FAIL {{}}\", \"{label}\"); failed += 1; }}"
-            ));
-            g.ctx.dedent();
-            g.ctx.line("}");
-        }
-        g.ctx
-            .line("println!(\"Test summary: {passed} passed, {failed} failed\");");
-        g.ctx.line("if failed > 0 { std::process::exit(1); }");
+        emit_tests(g)?;
         g.ctx.dedent();
         g.ctx.line("}");
-        return;
+        return Ok(());
     }
 
     g.ctx.line("fn main() {");
@@ -937,6 +966,7 @@ fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) {
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
 }
 
 fn ty_reaches_datatype(
@@ -2353,13 +2383,33 @@ fn emit_stmt_tail(
 ) -> Result<(), String> {
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
-            let es = rust_expr(g, expr)?;
-            let ms = match msg.as_ref() {
-                None => "\"expectation violation\"".to_owned(),
-                Some(m) => format!("format!(\"{{}}\", DafnyFmtRaw(&({})))", rust_expr(g, m)?),
-            };
-            g.ctx
-                .line(&format!("if !({es}) {{ panic!(\"{{}}\", {ms}); }}"));
+            // Dafny's Rust code ignores the message and prints the operands of an equality.
+            let _ = msg;
+            if let TypedExprKind::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = &expr.kind
+            {
+                let ls = rust_expr(g, left)?;
+                let rs = rust_expr(g, right)?;
+                let (e0, e1) = (g.ctx.fresh_tmp("_e0"), g.ctx.fresh_tmp("_e1"));
+                let as_locals = TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: BinOp::Eq,
+                        left: Box::new(expect_operand(g, &e0, left)),
+                        right: Box::new(expect_operand(g, &e1, right)),
+                    },
+                    ty: expr.ty.clone(),
+                    span: expr.span,
+                };
+                let es = rust_expr(g, &as_locals)?;
+                g.ctx.line(&format!("let {e0} = {ls}; let {e1} = {rs};"));
+                g.ctx.line(&format!("if !({es}) {{ print!(\"\\nLeft:\\n{{}}\\nRight:\\n{{}}\", DafnyFmtRaw(&({e0})), DafnyFmtRaw(&({e1}))); panic!(\"Halt\"); }}"));
+            } else {
+                let es = rust_expr(g, expr)?;
+                g.ctx.line(&format!("if !({es}) {{ panic!(\"Halt\"); }}"));
+            }
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
@@ -3705,8 +3755,9 @@ fn rust_const_ref_expr(
                 Some(rec) => Ok(format!("({}).{fname}()", rust_expr(g, rec)?)),
             }
         } else if let Some(rec) = receiver {
-            let is_this_cls =
-                matches!(rec.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class;
+            let is_this_cls = matches!(rec.kind, TypedExprKind::This)
+                && g.impl_kind == ImplKind::Class
+                && !g.this_is_trait();
             if !is_this_cls
                 && matches!(
                     g.ctx.cp.unwrap_ty(&rec.ty),
@@ -3740,6 +3791,8 @@ fn rust_const_ref_expr(
             } else {
                 Ok(format!("({}).borrow().{fname}.clone()", rust_expr(g, rec)?))
             }
+        } else if g.this_is_trait() {
+            Ok(format!("_trait_this._get_{fname}()"))
         } else if g.impl_kind == ImplKind::Class {
             let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
             if c.init.is_some() {
@@ -4471,7 +4524,10 @@ fn rust_field_read_expr(
             "Offset" => Ok(format!("({rs})")),
             _ => Err(format!("unknown ORDINAL member `{field}` in Rust codegen")),
         }
-    } else if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
+    } else if matches!(receiver.kind, TypedExprKind::This)
+        && g.impl_kind == ImplKind::Class
+        && !g.this_is_trait()
+    {
         let fname = sanitize_ident(field, RUST_RESERVED);
         let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
         if g.owner_def_id
@@ -5740,12 +5796,7 @@ fn emit_rust_domain_step(
             opens.push(format!("for {cand_var} in [false, true] {{"));
             Ok(Some(1))
         }
-        BinderDomain::Char => {
-            opens.push(format!(
-                "for {cand_var} in ('\\0'..='\\u{{D7FF}}').chain('\\u{{E000}}'..='\\u{{10FFFF}}') {{"
-            ));
-            Ok(Some(1))
-        }
+        BinderDomain::Char => Err(crate::unsupported_in_rust("EmitCharBoundedPool")),
         BinderDomain::BitVec(w) => {
             let lim = g.ctx.fresh_tmp("_bv_lim");
             opens.push(format!(

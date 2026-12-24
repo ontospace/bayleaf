@@ -125,6 +125,10 @@ pub struct DafnyOptions {
     pub random_seed: Option<u64>,
     pub max_resource_count: Option<u64>,
     pub inputs: Vec<PathBuf>,
+    /// The arguments that `run` gives to the user program.
+    pub program_args: Vec<String>,
+    /// Messages that a command prints before all other output.
+    pub cli_notes: Vec<String>,
     pub cli_warnings: Vec<String>,
 }
 
@@ -186,6 +190,8 @@ impl Default for DafnyOptions {
             random_seed: None,
             max_resource_count: None,
             inputs: Vec::new(),
+            program_args: Vec::new(),
+            cli_notes: Vec::new(),
             cli_warnings: Vec::new(),
         }
     }
@@ -205,6 +211,15 @@ const fn dafny_error(message: String) -> CliError {
 }
 
 impl DafnyOptions {
+    /// Add an argument that is not an option. `run` has one file; the rest goes to the program.
+    fn push_operand(&mut self, arg: &str) {
+        if self.command == Command::Run && !self.inputs.is_empty() {
+            self.program_args.push(arg.to_owned());
+        } else {
+            self.inputs.push(PathBuf::from(arg));
+        }
+    }
+
     /// Validate CLI option combinations and warning-as-error rules, matching Dafny 4.11.0.
     ///
     /// # Errors
@@ -244,9 +259,20 @@ where
 
     while let Some(arg) = raw.get(idx) {
         if arg == "--" {
-            opts.inputs
-                .extend(raw.iter().skip(idx + 1).map(PathBuf::from));
+            for operand in raw.iter().skip(idx + 1) {
+                opts.push_operand(operand);
+            }
             break;
+        }
+        // After its file, `run` takes only `--name` and `-n` as options.
+        if opts.command == Command::Run
+            && !opts.inputs.is_empty()
+            && !arg.starts_with("--")
+            && (!arg.starts_with('-') || arg.chars().nth(2).is_some_and(|c| c != ':' && c != '='))
+        {
+            opts.push_operand(arg);
+            idx += 1;
+            continue;
         }
         if !seen_command && !arg.starts_with('-') && !arg.starts_with('/') {
             if let Some(cmd) = parse_subcommand(arg) {
@@ -440,10 +466,22 @@ where
                 | "spill-target-code"
                 | "deprecation"
                 | "dprint" => flag.skip_optional_value(),
+                "input" if opts.command == Command::Run => {
+                    let path = flag.path()?;
+                    opts.inputs.push(path);
+                }
+                _ if opts.command == Command::Run && !opts.inputs.is_empty() => {
+                    if arg.starts_with("--") {
+                        opts.cli_notes.push(format!(
+                            "Argument {arg} is not a Dafny option so it was interpreted as an argument to the user program, even though it starts with '--'. Move this argument to after a `--` token to silence this message."
+                        ));
+                    }
+                    opts.push_operand(arg);
+                }
                 _ => return Err(dafny_error(format!("Unrecognized option '{arg}'\n"))),
             }
         } else {
-            opts.inputs.push(PathBuf::from(arg));
+            opts.push_operand(arg);
         }
         idx += 1;
     }
@@ -886,5 +924,37 @@ mod tests {
         ])
         .expect("unicode-char toggle must parse");
         assert!(uc.validate().is_ok());
+    }
+
+    #[test]
+    fn run_gives_operands_after_the_file_to_the_program() {
+        let opts = parse_cli_args([
+            "run",
+            "-t",
+            "py",
+            "a.dfy",
+            "b",
+            "/y",
+            "-z",
+            "--foo",
+            "--no-verify",
+            "--",
+            "--",
+            "--foo",
+        ])
+        .expect("parse");
+        assert_eq!(opts.inputs, [PathBuf::from("a.dfy")]);
+        assert!(opts.no_verify);
+        assert_eq!(opts.program_args, ["b", "/y", "-z", "--foo", "--", "--foo"]);
+        assert_eq!(opts.cli_notes.len(), 1);
+
+        let opts = parse_cli_args(["run", "--", "a.dfy", "b"]).expect("parse");
+        assert_eq!(opts.inputs, [PathBuf::from("a.dfy")]);
+        assert_eq!(opts.program_args, ["b"]);
+
+        let opts = parse_cli_args(["build", "a.dfy", "--", "b.dfy"]).expect("parse");
+        assert_eq!(opts.inputs.len(), 2);
+        assert!(opts.program_args.is_empty());
+        assert!(parse_cli_args(["build", "a.dfy", "--foo"]).is_err());
     }
 }

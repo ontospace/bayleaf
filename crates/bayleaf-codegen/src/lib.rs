@@ -15,13 +15,14 @@ pub mod py_gen;
 mod py_runtime;
 pub mod rust_gen;
 mod rust_poly;
+mod test_main;
 mod visit;
 
 use std::path::PathBuf;
 
 use bayleaf_resolve::hir::ResolvedProgram;
 
-use dast::{CompiledProgram, sanitize_ident};
+use dast::{CompiledProgram, SourceNames, sanitize_ident};
 
 /// Supported compilation target languages matching Dafny 4.11.0 `--target`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,11 +90,29 @@ pub fn compile_program(
     program: &ResolvedProgram,
     opts: &CodegenOptions,
 ) -> Result<GeneratedCode, String> {
-    let compiled = CompiledProgram::build_with_options(
+    compile_with_sources(program, opts, None)
+}
+
+/// The error of Dafny's Rust backend for an operation that it does not support.
+pub(crate) fn unsupported_in_rust(operation: &str) -> String {
+    format!("(0,-1): Error: Unsupported Invalid Operation: <i>{operation}</i>")
+}
+
+/// Like [`compile_program`], with the source files that give the location of a failed `expect`.
+///
+/// # Errors
+/// Returns a descriptive error string if code generation encounters an unsupported construct.
+pub fn compile_with_sources(
+    program: &ResolvedProgram,
+    opts: &CodegenOptions,
+    sources: Option<SourceNames<'_>>,
+) -> Result<GeneratedCode, String> {
+    let mut compiled = CompiledProgram::build_with_options(
         program,
         &opts.test_filters,
         opts.optimize_erasable_datatype_wrappers,
     );
+    compiled.sources = sources;
     let file_stem = if opts.target == Target::Java {
         let mut class_name = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
         if let Some(first) = class_name.get_mut(..1) {

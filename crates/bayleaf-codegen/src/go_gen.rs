@@ -31,6 +31,7 @@ use crate::go_domain::{
 use crate::go_runtime::{
     GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident, go_string_lit,
 };
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const GO_CFG: NamingConfig = NamingConfig {
     reserved: GO_RESERVED,
@@ -371,7 +372,7 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
         }
     }
 
-    emit_go_main(&mut g, opts);
+    emit_go_main(&mut g, opts)?;
     Ok(g.ctx.writer.finish())
 }
 
@@ -434,40 +435,47 @@ fn emit_static_consts(
     Ok(())
 }
 
-fn emit_go_main(g: &mut GoGen<'_>, opts: &CodegenOptions) {
+impl<'a> TestTarget<'a> for GoGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r#"_success := true"#,
+        try_open: r#"DafnyTry(func() {"#,
+        catch: &[
+            r#"}, func(_msg string) {"#,
+            r#"    fmt.Print("FAILED\n\t" + _msg + "\n")"#,
+            r#"    _success = false"#,
+            r#"})"#,
+        ],
+        if_open: (r#"if "#, r#" {"#),
+        if_else: r#"} else {"#,
+        if_close: r#"}"#,
+        fail: r#"_success = false"#,
+        finish: (r#"if !_success { panic(DafnyHalt(""#, r#"")) }"#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        go_expr(self, e)
+    }
+}
+
+fn emit_go_main(g: &mut GoGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     g.ctx.line("func main() {");
     g.ctx.indent();
     if opts.test_mode {
-        g.ctx.line("passed := 0");
-        g.ctx.line("failed := 0");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = go_method_name(g, tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("func() {");
-            g.ctx.indent();
-            g.ctx.line("defer func() {");
-            g.ctx.indent();
-            g.ctx.line("if r := recover(); r != nil {");
-            g.ctx.indent();
-            g.ctx
-                .line(&format!("fmt.Printf(\"FAIL {label}: %v\\n\", r); failed++"));
-            g.ctx.dedent();
-            g.ctx.line("}");
-            g.ctx.dedent();
-            g.ctx.line("}()");
-            g.ctx.line(&format!("{mname}()"));
-            g.ctx
-                .line(&format!("fmt.Println(\"PASS {label}\"); passed++"));
-            g.ctx.dedent();
-            g.ctx.line("}()");
-        }
-        g.ctx
-            .line("fmt.Printf(\"Test summary: %d passed, %d failed\\n\", passed, failed)");
-        g.ctx.line("if failed > 0 { DafnyExit(1) }");
+        g.ctx.line("defer DafnyCatchHalt()");
+        emit_tests(g)?;
     } else if let Some(main_m) = g.ctx.cp.main_method {
+        g.ctx.line("defer DafnyCatchHalt()");
         let mname = go_method_name(g, main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "DafnySeqFromItems(DafnyStrFromString(\"\"))"
+            "DafnyMainArgs()"
         } else {
             ""
         };
@@ -482,6 +490,7 @@ fn emit_go_main(g: &mut GoGen<'_>, opts: &CodegenOptions) {
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
 }
 
 fn emit_datatype(g: &mut GoGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
@@ -847,20 +856,29 @@ fn emit_trait_interface(g: &mut GoGen<'_>, tr: &TraitHir, tname: &str) {
     g.ctx.line(&format!("type I_{tname} interface {{"));
     g.ctx.indent();
     g.ctx.line("IDafnyTyped");
-    for fld in &tr.fields {
-        if !fld.is_ghost {
-            let fname = go_ident(&fld.name);
-            g.ctx.line(&format!("_get_{fname}() any"));
-            g.ctx.line(&format!("_set_{fname}(v any)"));
+    // An expression of this type can also read the fields and constants of the parent traits.
+    let parents = collect_transitive_traits(g.ctx.cp, tr.id, &identity_type_args(&tr.type_params));
+    let mut seen = HashSet::new();
+    for owner in std::iter::once(tr).chain(parents.iter().map(|(p, _)| *p)) {
+        for fld in &owner.fields {
+            if !fld.is_ghost && seen.insert(go_ident(&fld.name)) {
+                let fname = go_ident(&fld.name);
+                g.ctx.line(&format!("_get_{fname}() any"));
+                g.ctx.line(&format!("_set_{fname}(v any)"));
+            }
         }
-    }
-    for c in &g.ctx.cp.program.consts {
-        if !c.is_ghost && !c.is_static && c.enclosing_type == Some(tr.id) {
-            let cname = go_ident(&c.name);
-            let ps = td_param_decls(owner_td_params(g.ctx.cp, Some(tr.id), false))
-                .collect::<Vec<_>>()
-                .join(", ");
-            g.ctx.line(&format!("_get_{cname}({ps}) any"));
+        for c in &g.ctx.cp.program.consts {
+            if !c.is_ghost
+                && !c.is_static
+                && c.enclosing_type == Some(owner.id)
+                && seen.insert(go_ident(&c.name))
+            {
+                let cname = go_ident(&c.name);
+                let ps = td_param_decls(owner_td_params(g.ctx.cp, Some(owner.id), false))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                g.ctx.line(&format!("_get_{cname}({ps}) any"));
+            }
         }
     }
     for fid in &tr.functions {
@@ -1814,7 +1832,10 @@ fn emit_stmt_misc(
                 None => "\"expectation violation\"".to_owned(),
                 Some(m) => go_expr(g, m)?,
             };
-            g.ctx.line(&format!("DafnyExpect({es}, {ms})"));
+            let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
+            g.ctx.line(&format!(
+                "if !{es} {{ panic(DafnyHalt(\"{at}\" + DafnyStrRaw(DafnyPrintStr({ms})))) }}"
+            ));
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),

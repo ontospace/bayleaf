@@ -30,6 +30,7 @@ use crate::java_domain::{
     java_quantifier,
 };
 use crate::java_runtime::{JAVA_PRELUDE, clean_java_int_lit, java_ident, java_string_lit};
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const JAVA_CFG: NamingConfig = NamingConfig {
     reserved: JAVA_RESERVED,
@@ -356,7 +357,7 @@ pub fn emit_java(
         }
     }
 
-    emit_java_main(&mut g, opts);
+    emit_java_main(&mut g, opts)?;
     g.ctx.dedent();
     g.ctx.line("}");
     Ok(g.ctx.writer.finish())
@@ -432,52 +433,63 @@ pub(crate) fn is_name_used(cp: &CompiledProgram<'_>, name: &str) -> bool {
             .any(|word| word == name)
 }
 
-fn emit_java_main(g: &mut JavaGen<'_>, opts: &CodegenOptions) {
+impl<'a> TestTarget<'a> for JavaGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r#"boolean _success = true;"#,
+        try_open: r#"try {"#,
+        catch: &[
+            r#"} catch (DafnyHalt _e) {"#,
+            r#"    System.out.print("FAILED\n\t" + _e.getMessage() + "\n");"#,
+            r#"    _success = false;"#,
+            r#"}"#,
+        ],
+        if_open: (r#"if ("#, r#") {"#),
+        if_else: r#"} else {"#,
+        if_close: r#"}"#,
+        fail: r#"_success = false;"#,
+        finish: (r#"if (!_success) throw new DafnyHalt(""#, r#"");"#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        java_expr(self, e)
+    }
+}
+
+fn emit_java_main(g: &mut JavaGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     g.ctx.line("public static void main(String[] args) {");
     g.ctx.indent();
     if opts.test_mode {
-        g.ctx.line("int passed = 0, failed = 0;");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("try {");
-            g.ctx.indent();
-            g.ctx.line(&format!("{mname}();"));
-            g.ctx
-                .line(&format!("System.out.println(\"PASS {label}\"); passed++;"));
-            g.ctx.dedent();
-            g.ctx.line("} catch (RuntimeException ex) {");
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "System.out.println(\"FAIL {label}: \" + ex.getMessage()); failed++;"
-            ));
-            g.ctx.dedent();
-            g.ctx.line("}");
-        }
-        g.ctx.line(
-            "System.out.println(\"Test summary: \" + passed + \" passed, \" + failed + \" failed\");",
-        );
-        g.ctx.line("if (failed > 0) System.exit(1);");
+        g.ctx.line("DafnyRunMain(() -> {");
+        g.ctx.indent();
+        emit_tests(g)?;
+        g.ctx.dedent();
+        g.ctx.line("});");
     } else if let Some(main_m) = g.ctx.cp.main_method {
         let mname = g.ctx.method_name(main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "DafnySeq.fromItems(DafnyStr.fromString(\"\"))"
+            "DafnyMainArgs(args)"
         } else {
             ""
         };
-        if let Some(cid) = main_m.enclosing_datatype {
-            let cname = g.ctx.ty_name(cid);
-            if main_m.is_static {
-                g.ctx.line(&format!("{cname}.{mname}({arg});"));
-            } else {
-                g.ctx.line(&format!("new {cname}().{mname}({arg});"));
-            }
-        } else {
-            g.ctx.line(&format!("{mname}({arg});"));
-        }
+        let callee = match main_m.enclosing_datatype {
+            Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
+            Some(cid) => format!("new {}().{mname}", g.ctx.ty_name(cid)),
+            None => mname,
+        };
+        g.ctx
+            .line(&format!("DafnyRunMain(() -> {{ {callee}({arg}); }});"));
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
 }
 
 fn emit_datatype(g: &mut JavaGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
@@ -1751,7 +1763,10 @@ fn emit_stmt_misc(
                 None => "\"expectation violation\"".to_owned(),
                 Some(m) => java_expr(g, m)?,
             };
-            g.ctx.line(&format!("DafnyExpect({es}, {ms});"));
+            let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
+            g.ctx.line(&format!(
+                "if (!{es}) throw new DafnyHalt(\"{at}\" + DafnyStrRaw(DafnyPrintStr({ms})));"
+            ));
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),

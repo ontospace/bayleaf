@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
+use bayleaf_core::{FileId, SourceMap, Span};
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FieldHir, FunctionHir, MethodHir, NewtypeHir,
     ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
@@ -12,6 +13,13 @@ use bayleaf_syntax::{ArrowKind, BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
 use crate::visit::for_each_child;
+
+/// The source files, and how the program shows their names.
+#[derive(Clone, Copy)]
+pub struct SourceNames<'a> {
+    pub map: &'a SourceMap,
+    pub use_basename: bool,
+}
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -27,6 +35,8 @@ pub struct CompiledProgram<'a> {
     pub main_method: Option<&'a MethodHir>,
     pub test_methods: Vec<&'a MethodHir>,
     pub optimize_erasable_datatype_wrappers: bool,
+    /// The source files, if known, to give the location of a halt.
+    pub sources: Option<SourceNames<'a>>,
     /// For each trait function and method, the members of other types that override it.
     pub overrides: HashMap<DefId, Vec<DefId>>,
     grounding: HashMap<DefId, Grounding>,
@@ -76,10 +86,10 @@ impl<'a> CompiledProgram<'a> {
             })
             .or_else(|| program.methods.iter().find(is_main));
 
-        let test_methods = program
+        let mut test_methods: Vec<&MethodHir> = program
             .methods
             .iter()
-            .filter(|m| !m.is_ghost && !m.is_included && m.body.is_some() && m.is_test)
+            .filter(|m| !m.is_ghost && m.body.is_some() && m.is_test)
             .filter(|m| {
                 test_filters.is_empty()
                     || test_filters
@@ -87,6 +97,22 @@ impl<'a> CompiledProgram<'a> {
                         .any(|pat| m.full_name.contains(pat) || m.name.contains(pat))
             })
             .collect();
+        // Dafny compiles the default module last, and the members of a module before its types.
+        let mut modules: Vec<&[String]> = Vec::new();
+        for m in &test_methods {
+            if !modules.contains(&m.module_path.as_slice()) {
+                modules.push(&m.module_path);
+            }
+        }
+        test_methods.sort_by_key(|m| {
+            let module = modules.iter().position(|p| *p == m.module_path.as_slice());
+            (
+                m.module_path.is_empty(),
+                module,
+                m.enclosing_datatype.is_some(),
+                m.is_included,
+            )
+        });
 
         let mut compiled = Self {
             program,
@@ -101,12 +127,38 @@ impl<'a> CompiledProgram<'a> {
             main_method,
             test_methods,
             optimize_erasable_datatype_wrappers,
+            sources: None,
             overrides: HashMap::new(),
             grounding: HashMap::new(),
         };
         compiled.overrides = compute_overrides(&compiled);
         compiled.grounding = GroundingSearch::run(&compiled);
         compiled
+    }
+
+    /// The `file(line,col): ` text that Dafny puts before the message of a halt.
+    #[must_use]
+    pub fn halt_prefix(&self, span: Span) -> String {
+        self.sources
+            .and_then(|s| Some((s.map.get(span.file)?, s.use_basename)))
+            .map_or_else(String::new, |(file, use_basename)| {
+                let at = file.line_col(span.start);
+                let path = file.display_path(use_basename);
+                format!("{path}({},{}): ", at.line, at.col_zero_based)
+            })
+    }
+
+    /// The halt prefix for the first token of the first source file.
+    #[must_use]
+    pub fn first_token_prefix(&self) -> String {
+        let file = FileId(0);
+        let start = (self.sources.and_then(|s| s.map.get(file)))
+            .map_or(0, |f| crate::test_main::first_token_offset(&f.text));
+        self.halt_prefix(Span {
+            file,
+            start,
+            end: start,
+        })
     }
 
     #[must_use]

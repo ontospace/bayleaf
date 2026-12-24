@@ -625,9 +625,25 @@ def _dafny_bv_rotr(v, shift, w):
     v = v & mask
     return ((v >> k) | (v << (w - k))) & mask
 
-def _dafny_expect(cond, msg="expectation violation"):
+class _DafnyHalt(Exception):
+    pass
+
+def _dafny_expect(cond, at, msg):
     if not cond:
-        raise AssertionError(_dafny_str_raw(msg))
+        raise _DafnyHalt(at + _dafny_print_str(msg()))
+
+def _dafny_main_arg(a):
+    if _dafny_unicode_char:
+        return a
+    raw = a.encode("utf-16-le", "surrogatepass")
+    return "".join(chr(raw[i] | raw[i + 1] << 8) for i in range(0, len(raw), 2))
+
+def _dafny_run_main(main):
+    try:
+        main([_dafny_main_arg(a) for a in sys.argv])
+    except _DafnyHalt as e:
+        _dafny_print("[Program halted] " + str(e) + "\n")
+        sys.exit(1)
 
 def _dafny_next_or_err(it, msg="let-such-that found no witness"):
     try:

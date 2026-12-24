@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_program};
+use bayleaf_codegen::dast::SourceNames;
+use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
 use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
 
@@ -22,6 +23,9 @@ pub fn run_codegen(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
+    for note in &opts.cli_notes {
+        let _ = writeln!(stdout, "{note}");
+    }
     let target = match resolve_target(opts) {
         Ok(t) => t,
         Err(msg) => {
@@ -67,8 +71,17 @@ pub fn run_codegen(
         optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
         unicode_char: opts.unicode_char,
     };
-    let generated = match compile_program(&resolved, &cg_opts) {
+    let sources = SourceNames {
+        map: &program.sources,
+        use_basename: opts.use_basename_for_filename,
+    };
+    let generated = match compile_with_sources(&resolved, &cg_opts, Some(sources)) {
         Ok(g) => g,
+        // The target does not support a construct of the program.
+        Err(msg) if msg.contains("): Error: ") => {
+            let _ = writeln!(stdout, "{msg}");
+            return ExitValue::CompileError;
+        }
         Err(msg) => {
             let _ = writeln!(stdout, "Error during code generation: {msg}");
             return ExitValue::CompileError;
@@ -78,7 +91,9 @@ pub fn run_codegen(
     match opts.command {
         Command::Translate => write_translated_files(opts, &generated, stdout),
         Command::Build => build_artifact(opts, target, &generated, stdout),
-        Command::Run | Command::Test => execute_generated(target, &generated, stdout),
+        Command::Run | Command::Test => {
+            execute_generated(target, &generated, &opts.program_args, stdout)
+        }
         _ => ExitValue::DafnyError,
     }
 }
@@ -257,6 +272,7 @@ fn write_script_outputs(
 fn execute_generated(
     target: Target,
     generated: &GeneratedCode,
+    args: &[String],
     stdout: &mut impl io::Write,
 ) -> ExitValue {
     let work_dir = match write_temp_sources("run", generated, stdout) {
@@ -269,18 +285,24 @@ fn execute_generated(
         Target::Rs => {
             let bin = work_dir.join("program_bin");
             match compile_rust(&entry_src, &bin) {
-                Ok(()) => run_child(&mut ProcessCommand::new(&bin), stdout),
+                Ok(()) => run_child(ProcessCommand::new(&bin).args(args), stdout),
                 Err(msg) => {
                     let _ = writeln!(stdout, "{msg}");
                     ExitValue::CompileError
                 }
             }
         }
-        Target::Js => run_child(ProcessCommand::new("node").arg(&entry_src), stdout),
-        Target::Py => run_child(ProcessCommand::new("python3").arg(&entry_src), stdout),
-        Target::Java => execute_java(&work_dir, &entry_src, generated, stdout),
-        Target::Go => execute_go(&work_dir, stdout),
-        Target::Cs => execute_csharp(&work_dir, &entry_src, stdout),
+        Target::Js => run_child(
+            ProcessCommand::new("node").arg(&entry_src).args(args),
+            stdout,
+        ),
+        Target::Py => run_child(
+            ProcessCommand::new("python3").arg(&entry_src).args(args),
+            stdout,
+        ),
+        Target::Java => execute_java(&work_dir, &entry_src, generated, args, stdout),
+        Target::Go => execute_go(&work_dir, args, stdout),
+        Target::Cs => execute_csharp(&work_dir, &entry_src, args, stdout),
     };
 
     let _ = fs::remove_dir_all(&work_dir);
@@ -291,6 +313,7 @@ fn execute_java(
     work_dir: &Path,
     entry_src: &Path,
     generated: &GeneratedCode,
+    args: &[String],
     stdout: &mut impl io::Write,
 ) -> ExitValue {
     let classes_dir = work_dir.join("classes");
@@ -313,7 +336,8 @@ fn execute_java(
                 ProcessCommand::new("java")
                     .arg("-cp")
                     .arg(&classes_dir)
-                    .arg(class_name),
+                    .arg(class_name)
+                    .args(args),
                 stdout,
             )
         }
@@ -384,18 +408,15 @@ fn ensure_go_mod(work_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn execute_go(work_dir: &Path, stdout: &mut impl io::Write) -> ExitValue {
-    if let Err(msg) = ensure_go_mod(work_dir) {
-        let _ = writeln!(stdout, "{msg}");
-        return ExitValue::CompileError;
+fn execute_go(work_dir: &Path, args: &[String], stdout: &mut impl io::Write) -> ExitValue {
+    let bin = work_dir.join("program_bin");
+    match compile_go(work_dir, &bin) {
+        Ok(()) => run_child(ProcessCommand::new(&bin).args(args), stdout),
+        Err(msg) => {
+            let _ = writeln!(stdout, "{msg}");
+            ExitValue::CompileError
+        }
     }
-    run_child(
-        ProcessCommand::new("go")
-            .current_dir(work_dir)
-            .arg("run")
-            .arg("."),
-        stdout,
-    )
 }
 
 fn find_dotnet() -> Option<PathBuf> {
@@ -419,7 +440,12 @@ fn find_dotnet() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn execute_csharp(work_dir: &Path, entry_src: &Path, stdout: &mut impl io::Write) -> ExitValue {
+fn execute_csharp(
+    work_dir: &Path,
+    entry_src: &Path,
+    args: &[String],
+    stdout: &mut impl io::Write,
+) -> ExitValue {
     let bin_dir = work_dir.join("bin");
     let dll_path = bin_dir.join("bayleaf_build.dll");
     if let Err(msg) = compile_csharp(work_dir, entry_src, &dll_path) {
@@ -437,7 +463,8 @@ fn execute_csharp(work_dir: &Path, entry_src: &Path, stdout: &mut impl io::Write
         ProcessCommand::new(dotnet)
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
             .env("DOTNET_NOLOGO", "1")
-            .arg(&dll_path),
+            .arg(&dll_path)
+            .args(args),
         stdout,
     )
 }
@@ -527,15 +554,16 @@ fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String
     }
 }
 
+/// Run the compiled program. Dafny has one exit code for a program that fails.
 fn run_child(cmd: &mut ProcessCommand, stdout: &mut impl io::Write) -> ExitValue {
     match cmd.output() {
         Ok(out) => {
             let _ = stdout.write_all(&out.stdout);
-            let _ = stdout.write_all(&out.stderr);
+            let _ = io::Write::write_all(&mut io::stderr(), &out.stderr);
             if out.status.success() {
                 ExitValue::Success
             } else {
-                ExitValue::DafnyError
+                ExitValue::CompileError
             }
         }
         Err(err) => {

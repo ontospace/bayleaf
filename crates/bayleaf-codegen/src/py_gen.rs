@@ -28,6 +28,7 @@ use crate::py_domain::{
     emit_py_forall, emit_py_such_that_stmt, py_comprehension, py_let_such_that, py_quantifier,
 };
 use crate::py_runtime::{PY_PRELUDE, clean_py_int_lit, py_ident, py_string_lit};
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const PY_CFG: NamingConfig = NamingConfig {
     reserved: PY_RESERVED,
@@ -140,57 +141,67 @@ pub fn emit_python(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<St
         emit_const(&mut g, c)?;
     }
 
-    emit_py_main(&mut g, opts);
+    emit_py_main(&mut g, opts)?;
     Ok(g.ctx.writer.finish())
 }
 
-fn emit_py_main(g: &mut PyGen<'_>, opts: &CodegenOptions) {
+impl<'a> TestTarget<'a> for PyGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r#"_success = True"#,
+        try_open: r#"try:"#,
+        catch: &[
+            r#"except _DafnyHalt as _e:"#,
+            r#"    _dafny_print("FAILED\n\t" + str(_e) + "\n")"#,
+            r#"    _success = False"#,
+        ],
+        if_open: (r#"if "#, r#":"#),
+        if_else: r#"else:"#,
+        if_close: r#""#,
+        fail: r#"_success = False"#,
+        finish: (r#"if not _success: raise _DafnyHalt(""#, r#"")"#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        py_expr(self, e)
+    }
+}
+
+fn emit_py_main(g: &mut PyGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     g.ctx.line("if __name__ == \"__main__\":");
     g.ctx.indent();
     if opts.test_mode {
-        g.ctx.line("_passed = 0");
-        g.ctx.line("_failed = 0");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("try:");
-            g.ctx.indent();
-            g.ctx.line(&format!("{mname}()"));
-            g.ctx.line(&format!("print(\"PASS {label}\")"));
-            g.ctx.line("_passed += 1");
-            g.ctx.dedent();
-            g.ctx.line("except Exception as _err:");
-            g.ctx.indent();
-            g.ctx
-                .line(&format!("print(\"FAIL {label}: \" + str(_err))"));
-            g.ctx.line("_failed += 1");
-            g.ctx.dedent();
-        }
-        g.ctx
-            .line("print(f\"Test summary: {_passed} passed, {_failed} failed\")");
-        g.ctx.line("if _failed > 0:");
-        g.ctx.line("    sys.exit(1)");
+        g.ctx.line("def _run_tests(_args):");
+        g.ctx.indent();
+        emit_tests(g)?;
+        g.ctx.dedent();
+        g.ctx.line("_dafny_run_main(_run_tests)");
     } else if let Some(main_m) = g.ctx.cp.main_method {
         let mname = g.ctx.method_name(main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "[\"\"]"
+            "_args"
         } else {
             ""
         };
-        if let Some(cid) = main_m.enclosing_datatype {
-            let cname = g.ctx.ty_name(cid);
-            if main_m.is_static {
-                g.ctx.line(&format!("{cname}.{mname}({arg})"));
-            } else {
-                g.ctx.line(&format!("{cname}().{mname}({arg})"));
-            }
-        } else {
-            g.ctx.line(&format!("{mname}({arg})"));
-        }
+        let callee = match main_m.enclosing_datatype {
+            Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
+            Some(cid) => format!("{}().{mname}", g.ctx.ty_name(cid)),
+            None => mname,
+        };
+        g.ctx
+            .line(&format!("_dafny_run_main(lambda _args: {callee}({arg}))"));
     } else {
         g.ctx.line("pass");
     }
     g.ctx.dedent();
+    Ok(())
 }
 
 fn emit_datatype(g: &mut PyGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
@@ -1281,7 +1292,11 @@ fn emit_stmt_inner(
         TypedStmtKind::Match { scrutinee, cases } => {
             emit_match_stmt(g, scrutinee, cases, all_returns)
         }
-        TypedStmtKind::Expect { expr, msg } => emit_py_expect(g, expr, msg.as_ref()),
+        TypedStmtKind::Expect { expr, msg } => {
+            let call = py_expect_call(g, stmt.span, expr, msg.as_ref())?;
+            g.ctx.line(&call);
+            Ok(())
+        }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
         TypedStmtKind::Break { label, count } => {
             emit_py_loop_exit(g, label.as_deref(), *count, false)
@@ -1380,20 +1395,19 @@ fn emit_block_stmt(
     }
 }
 
-fn emit_py_expect(
+fn py_expect_call(
     g: &mut PyGen<'_>,
+    span: bayleaf_core::Span,
     expr: &TypedExpr,
     msg: Option<&TypedExpr>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let es = py_expr(g, expr)?;
-    match msg {
-        Some(m) => {
-            let ms = py_expr(g, m)?;
-            g.ctx.line(&format!("_dafny_expect({es}, {ms})"));
-        }
-        None => g.ctx.line(&format!("_dafny_expect({es})")),
-    }
-    Ok(())
+    let ms = match msg {
+        Some(m) => py_expr(g, m)?,
+        None => "\"expectation violation\"".to_owned(),
+    };
+    let at = py_quoted(&g.ctx.cp.halt_prefix(span));
+    Ok(format!("_dafny_expect({es}, {at}, lambda: {ms})"))
 }
 
 /// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
@@ -2908,15 +2922,9 @@ fn py_stmt_expr(g: &mut PyGen<'_>, stmt: &TypedStmt, inner: &TypedExpr) -> Resul
     }
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
-            let es = py_expr(g, expr)?;
+            let call = py_expect_call(g, stmt.span, expr, msg.as_ref())?;
             let ins = py_expr(g, inner)?;
-            match msg {
-                Some(m) => Ok(format!(
-                    "(_dafny_expect({es}, {}), {ins})[1]",
-                    py_expr(g, m)?
-                )),
-                None => Ok(format!("(_dafny_expect({es}), {ins})[1]")),
-            }
+            Ok(format!("({call}, {ins})[1]"))
         }
         TypedStmtKind::Print(args) => {
             let ps = py_exprs(g, args)?;
@@ -2967,14 +2975,8 @@ fn py_stmt_expr(g: &mut PyGen<'_>, stmt: &TypedStmt, inner: &TypedExpr) -> Resul
 fn py_stmt_wrap_expr_str(g: &mut PyGen<'_>, stmt: &TypedStmt, acc: &str) -> Result<String, String> {
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
-            let es = py_expr(g, expr)?;
-            match msg {
-                Some(m) => Ok(format!(
-                    "(_dafny_expect({es}, {}), {acc})[1]",
-                    py_expr(g, m)?
-                )),
-                None => Ok(format!("(_dafny_expect({es}), {acc})[1]")),
-            }
+            let call = py_expect_call(g, stmt.span, expr, msg.as_ref())?;
+            Ok(format!("({call}, {acc})[1]"))
         }
         TypedStmtKind::Print(args) => {
             let ps = py_exprs(g, args)?;
@@ -2991,7 +2993,7 @@ fn py_match_expr(
 ) -> Result<String, String> {
     let sc = py_expr(g, scrutinee)?;
     let scrut_var = g.ctx.fresh_tmp("_pm");
-    let mut acc = "(_dafny_expect(False, \"non-exhaustive match\"))".to_owned();
+    let mut acc = "(_dafny_expect(False, \"\", lambda: \"non-exhaustive match\"))".to_owned();
     for c in cases.iter().rev() {
         g.ctx.register_pattern_aliases(&c.pattern);
         let mut binds = Vec::new();
