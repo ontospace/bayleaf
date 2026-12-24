@@ -682,4 +682,98 @@ lemma Test(x: Option<int>)
         let err = resolve_units(&loaded.units, &opts).expect_err("must fail");
         assert_ne!(err, Vec::new());
     }
+
+    fn resolve_src(src: &str) -> Result<ResolvedProgram, Vec<String>> {
+        let opts = DafnyOptions::default();
+        let mut sm = SourceMap::new();
+        let loaded = load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+        assert_eq!(loaded.diagnostics, Vec::new());
+        resolve_units(&loaded.units, &opts)
+            .map_err(|ds| ds.into_iter().map(|d| d.message).collect())
+    }
+
+    #[test]
+    fn equality_is_checked_only_for_type_parameters_that_require_it() {
+        let src = "
+datatype F = F(f: int -> int)
+datatype Plain<T> = Plain(t: T)
+datatype Eq<T(==)> = Eq(t: T)
+method Ok(p: Plain<F>) {}
+";
+        resolve_src(src).expect("must resolve");
+        let errs =
+            resolve_src(&format!("{src}method Bad(p: Eq<F>) {{}}\n")).expect_err("must fail");
+        assert_eq!(
+            errs,
+            ["type parameter passed to 'Eq' must support equality (got 'F')"]
+        );
+    }
+
+    #[test]
+    fn export_views_reveal_constructors_by_item_kind() {
+        let src = "
+module A {
+  export Rev reveals D
+  export Prov provides D
+  export All reveals *
+  datatype D = X | Y(n: int)
+}
+";
+        for (set, constructor_visible) in [("Rev", true), ("All", true), ("Prov", false)] {
+            let user = format!(
+                "{src}module B {{\n  import opened A`{set}\n  function F(): A.D {{ Y(1) }}\n}}\n"
+            );
+            assert_eq!(resolve_src(&user).is_ok(), constructor_visible, "{set}");
+        }
+    }
+
+    #[test]
+    fn failed_method_lookup_leaves_no_trace_of_the_receiver() {
+        // `Get` is a method of `Other` only, so `....Get()` is first tried as a method call. The
+        // receivers create and bind proxies before the lookup fails, and one has its own scope.
+        let src = "
+class Other { method Get() returns (r: int) { r := 0; } }
+datatype Box<T> = Box(t: T) {
+  function Get(): T { t }
+}
+function Id<T>(x: T): T { x }
+method M(b: Box<nat>) returns (r: int, s: int, o: int) {
+  var x := 5;
+  r := Id(Box(x)).Get();
+  s := (var y := b; Box(y.t)).Get();
+  var other := new Other;
+  o := other.Get();
+}
+";
+        let resolved = resolve_src(src).expect("must resolve");
+        let m = resolved
+            .methods
+            .iter()
+            .find(|m| m.name == "M")
+            .expect("method M");
+        let body = format!("{:?}", m.body);
+        assert!(!body.contains("Proxy("), "{body}");
+        assert_eq!(body.matches("MethodCall {").count(), 1, "{body}");
+
+        let errs = resolve_src(&src.replace("Id(Box(x)).Get()", "Id(true).Get()"))
+            .expect_err("bool has no member Get");
+        assert_eq!(errs, ["unresolved method/function 'Get' on 'bool'"]);
+    }
+
+    #[test]
+    fn member_lookup_keeps_declaration_order_and_inheritance() {
+        let src = "
+trait Parent { const k: int  function G(x: int): bool { x > k } }
+class C extends Parent {
+  const c: nat
+  function F(x: int): int { x + c }
+  method Use() returns (a: int, b: bool, f: int -> int) {
+    a := this.F(k) + this.c;
+    b := this.G(a);
+    f := this.F;
+  }
+}
+";
+        resolve_src(src).expect("must resolve");
+    }
 }

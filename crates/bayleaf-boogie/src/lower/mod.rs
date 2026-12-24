@@ -477,6 +477,11 @@ impl<'a> LowerCtx<'a> {
         format!("{prefix}_{id}")
     }
 
+    /// Changes when a fresh name is taken or a declaration is emitted.
+    pub(super) const fn emission_mark(&self) -> (usize, usize) {
+        (self.next_tmp_id, self.decls.len())
+    }
+
     fn intern_type_ctor(&mut self, name: String, args: Vec<BoogieExpr>) -> BoogieExpr {
         self.type_ctor_decls
             .entry(name.clone())

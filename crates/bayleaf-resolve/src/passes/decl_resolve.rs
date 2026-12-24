@@ -3377,7 +3377,7 @@ fn apply_export_provides_item(
     item: &bayleaf_syntax::ExportItem,
     target_types: &HashMap<String, TypeDef>,
     target_vals: &HashMap<String, ValueDef>,
-    dts: &[DatatypeHir],
+    ctx: &ResolverCtx,
     view_types: &mut HashMap<String, TypeDef>,
     view_values: &mut HashMap<String, ValueDef>,
     view_revealed_dts: &mut HashSet<DefId>,
@@ -3418,7 +3418,7 @@ fn apply_export_provides_item(
         view_types.insert(first.clone(), hidden);
         if item.all_members
             && let TypeDef::Datatype(dt_id) = td
-            && let Some(dt) = dts.iter().find(|d| d.id == *dt_id)
+            && let Some(dt) = ctx.datatype(*dt_id)
         {
             view_revealed_dts.insert(*dt_id);
             expose_ctors(dt, target_vals, view_values);
@@ -3433,7 +3433,7 @@ fn apply_export_reveals_item(
     item: &bayleaf_syntax::ExportItem,
     target_types: &HashMap<String, TypeDef>,
     target_vals: &HashMap<String, ValueDef>,
-    dts: &[DatatypeHir],
+    ctx: &ResolverCtx,
     view_types: &mut HashMap<String, TypeDef>,
     view_values: &mut HashMap<String, ValueDef>,
     view_revealed_dts: &mut HashSet<DefId>,
@@ -3456,7 +3456,7 @@ fn apply_export_reveals_item(
     if let Some(td) = target_types.get(first) {
         if let TypeDef::Datatype(dt_id) = td {
             view_revealed_dts.insert(*dt_id);
-            if let Some(dt) = dts.iter().find(|d| d.id == *dt_id) {
+            if let Some(dt) = ctx.datatype(*dt_id) {
                 expose_ctors(dt, target_vals, view_values);
             }
         }
@@ -3553,19 +3553,18 @@ fn populate_export_view(
     let mut view_types = HashMap::new();
     let mut view_values = HashMap::new();
     let mut view_revealed_dts = HashSet::new();
-    let target_types = ctx.modules[target_mod].types.clone();
-    let target_vals = ctx.modules[target_mod].values.clone();
+    let target_types = &ctx.modules[target_mod].types;
+    let target_vals = &ctx.modules[target_mod].values;
     let target_subs = ctx.modules[target_mod].submodules.clone();
-    let dts = ctx.program.datatypes.clone();
 
     for idx in expanded {
         let exp = &exports[idx];
         for item in &exp.provides {
             apply_export_provides_item(
                 item,
-                &target_types,
-                &target_vals,
-                &dts,
+                target_types,
+                target_vals,
+                ctx,
                 &mut view_types,
                 &mut view_values,
                 &mut view_revealed_dts,
@@ -3574,9 +3573,9 @@ fn populate_export_view(
         for item in &exp.reveals {
             apply_export_reveals_item(
                 item,
-                &target_types,
-                &target_vals,
-                &dts,
+                target_types,
+                target_vals,
+                ctx,
                 &mut view_types,
                 &mut view_values,
                 &mut view_revealed_dts,

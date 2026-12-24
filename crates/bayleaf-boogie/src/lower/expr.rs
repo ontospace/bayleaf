@@ -2175,11 +2175,11 @@ fn lower_collection_or_arith_binary(
     lr: BoogieExpr,
     left_ty: &Ty,
     right_ty: &Ty,
-) -> Option<BoogieExpr> {
+) -> BoogieExpr {
     let lty = left_ty.unwrap_subset_base();
     let rty = right_ty.unwrap_subset_base();
     let base_lty = left_ty.unwrap_newtype_and_subset_base();
-    Some(match op {
+    match op {
         BinOp::Eq | BinOp::Neq => {
             let lsort = ctx.sort_of_ty(left_ty);
             let rsort = ctx.sort_of_ty(right_ty);
@@ -2270,8 +2270,8 @@ fn lower_collection_or_arith_binary(
             let in_lit_unroll = ctx.lit_unroll_scc.is_some() || ctx.lit_unroll_all_rec;
             lower_int_mod(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll)
         }
-        _ => return None,
-    })
+        _ => BoogieExpr::int(0),
+    }
 }
 
 fn lower_binary<S: BuildHasher + Clone>(
@@ -2284,8 +2284,27 @@ fn lower_binary<S: BuildHasher + Clone>(
 ) -> BoogieExpr {
     let ll = lower_expr(ctx, left, env, fuel.clone());
     let lr = lower_expr(ctx, right, env, fuel);
-    let lty = left.ty.unwrap_subset_base();
-    if let Ty::BitVec(w) = left.ty.unwrap_newtype_and_subset_base() {
+    combine_binary(ctx, op, ll, lr, &left.ty, &right.ty)
+}
+
+/// Applies `op` to operands that are already lowered.
+pub(super) fn combine_binary(
+    ctx: &LowerCtx<'_>,
+    op: BinOp,
+    ll: BoogieExpr,
+    lr: BoogieExpr,
+    left_ty: &Ty,
+    right_ty: &Ty,
+) -> BoogieExpr {
+    match op {
+        BinOp::Equiv => return BoogieExpr::bin(BBinOp::Equiv, ll, lr),
+        BinOp::Implies => return BoogieExpr::implies(ll, lr),
+        BinOp::Explies => return BoogieExpr::implies(lr, ll),
+        BinOp::And => return BoogieExpr::and(ll, lr),
+        BinOp::Or => return BoogieExpr::or(ll, lr),
+        _ => {}
+    }
+    if let Ty::BitVec(w) = left_ty.unwrap_newtype_and_subset_base() {
         if *w == 0
             && matches!(
                 op,
@@ -2306,32 +2325,22 @@ fn lower_binary<S: BuildHasher + Clone>(
             return BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]);
         }
         if *w > 0
-            && let Some(bv_res) = lower_bv_binary(op, *w, ll.clone(), lr.clone(), &right.ty)
+            && let Some(bv_op) = bv_binary_op(op)
         {
-            return bv_res;
+            return lower_bv_binary(op, bv_op, *w, ll, lr, right_ty);
         }
     }
-    if let Some(res) =
-        lower_collection_or_arith_binary(ctx, op, ll.clone(), lr.clone(), &left.ty, &right.ty)
-    {
-        return res;
-    }
     match op {
-        BinOp::Equiv => BoogieExpr::bin(BBinOp::Equiv, ll, lr),
-        BinOp::Implies => BoogieExpr::implies(ll, lr),
-        BinOp::Explies => BoogieExpr::implies(lr, ll),
-        BinOp::And => BoogieExpr::and(ll, lr),
-        BinOp::Or => BoogieExpr::or(ll, lr),
-        BinOp::Lt => lower_order_rel(ctx, true, false, (ll, &left.ty), (lr, &right.ty)),
-        BinOp::Le => lower_order_rel(ctx, false, false, (ll, &left.ty), (lr, &right.ty)),
-        BinOp::Gt => lower_order_rel(ctx, true, true, (ll, &left.ty), (lr, &right.ty)),
-        BinOp::Ge => lower_order_rel(ctx, false, true, (ll, &left.ty), (lr, &right.ty)),
-        BinOp::DecreasesTo => lower_decreases_pair_typed(ctx, &ll, &left.ty, &lr, &right.ty),
+        BinOp::Lt => lower_order_rel(ctx, true, false, (ll, left_ty), (lr, right_ty)),
+        BinOp::Le => lower_order_rel(ctx, false, false, (ll, left_ty), (lr, right_ty)),
+        BinOp::Gt => lower_order_rel(ctx, true, true, (ll, left_ty), (lr, right_ty)),
+        BinOp::Ge => lower_order_rel(ctx, false, true, (ll, left_ty), (lr, right_ty)),
+        BinOp::DecreasesTo => lower_decreases_pair_typed(ctx, &ll, left_ty, &lr, right_ty),
         BinOp::NonincreasesTo => BoogieExpr::or(
-            lower_decreases_pair_typed(ctx, &ll, &left.ty, &lr, &right.ty),
-            ctx.eq_expr(ll, lr, lty),
+            lower_decreases_pair_typed(ctx, &ll, left_ty, &lr, right_ty),
+            ctx.eq_expr(ll, lr, left_ty.unwrap_subset_base()),
         ),
-        _ => BoogieExpr::int(0),
+        _ => lower_collection_or_arith_binary(ctx, op, ll, lr, left_ty, right_ty),
     }
 }
 
@@ -2500,14 +2509,9 @@ fn coerce_bv_rotate_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
     )
 }
 
-fn lower_bv_binary(
-    op: BinOp,
-    w: u32,
-    ll: BoogieExpr,
-    lr: BoogieExpr,
-    rhs_ty: &Ty,
-) -> Option<BoogieExpr> {
-    let bv_op = match op {
+/// The bit-vector operator for `op`; for a rotate, the shift in the rotate direction.
+const fn bv_binary_op(op: BinOp) -> Option<BBinOp> {
+    Some(match op {
         BinOp::Add => BBinOp::BvAdd,
         BinOp::Sub => BBinOp::BvSub,
         BinOp::Mul => BBinOp::BvMul,
@@ -2520,34 +2524,44 @@ fn lower_bv_binary(
         BinOp::Le => BBinOp::BvULe,
         BinOp::Gt => BBinOp::BvUGt,
         BinOp::Ge => BBinOp::BvUGe,
-        BinOp::ShiftLeft => BBinOp::BvShl,
-        BinOp::ShiftRight => BBinOp::BvLShr,
-        BinOp::BvRotateLeft | BinOp::BvRotateRight => {
-            if w <= 1 {
-                return Some(ll);
-            }
-            let bw = BoogieExpr::BvLit(w.to_string(), w);
-            let amt = coerce_bv_rotate_amt(lr, rhs_ty, w);
-            let rev = BoogieExpr::bin(BBinOp::BvSub, bw, amt.clone());
-            let (toward, back) = if op == BinOp::BvRotateLeft {
-                (BBinOp::BvShl, BBinOp::BvLShr)
-            } else {
-                (BBinOp::BvLShr, BBinOp::BvShl)
-            };
-            return Some(BoogieExpr::bin(
-                BBinOp::BvOr,
-                BoogieExpr::bin(toward, ll.clone(), amt),
-                BoogieExpr::bin(back, ll, rev),
-            ));
-        }
+        BinOp::ShiftLeft | BinOp::BvRotateLeft => BBinOp::BvShl,
+        BinOp::ShiftRight | BinOp::BvRotateRight => BBinOp::BvLShr,
         _ => return None,
-    };
+    })
+}
+
+fn lower_bv_binary(
+    op: BinOp,
+    bv_op: BBinOp,
+    w: u32,
+    ll: BoogieExpr,
+    lr: BoogieExpr,
+    rhs_ty: &Ty,
+) -> BoogieExpr {
+    if matches!(op, BinOp::BvRotateLeft | BinOp::BvRotateRight) {
+        if w <= 1 {
+            return ll;
+        }
+        let bw = BoogieExpr::BvLit(w.to_string(), w);
+        let amt = coerce_bv_rotate_amt(lr, rhs_ty, w);
+        let rev = BoogieExpr::bin(BBinOp::BvSub, bw, amt.clone());
+        let back = if op == BinOp::BvRotateLeft {
+            BBinOp::BvLShr
+        } else {
+            BBinOp::BvShl
+        };
+        return BoogieExpr::bin(
+            BBinOp::BvOr,
+            BoogieExpr::bin(bv_op, ll.clone(), amt),
+            BoogieExpr::bin(back, ll, rev),
+        );
+    }
     let rhs = if matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight) {
         coerce_bv_shift_amt(lr, rhs_ty, w)
     } else {
         lr
     };
-    Some(BoogieExpr::bin(bv_op, ll, rhs))
+    BoogieExpr::bin(bv_op, ll, rhs)
 }
 
 fn lower_datatype_update<S: BuildHasher + Clone>(
@@ -6800,6 +6814,107 @@ fn pow2_decimal(w: u32) -> String {
     digits.iter().rev().map(|d| char::from(b'0' + *d)).collect()
 }
 
+/// The operands of a short-circuit connective in evaluation order.
+const fn connective_operands<'e>(
+    op: BinOp,
+    left: &'e TypedExpr,
+    right: &'e TypedExpr,
+) -> Option<(&'e TypedExpr, &'e TypedExpr)> {
+    match op {
+        BinOp::And | BinOp::Or | BinOp::Implies => Some((left, right)),
+        BinOp::Explies => Some((right, left)),
+        _ => None,
+    }
+}
+
+/// A lowered expression. `is_repeatable` means that lowering the expression again gives the same
+/// result and leaves `LowerCtx` unchanged.
+pub(super) struct LoweredOperand {
+    pub(super) expr: BoogieExpr,
+    pub(super) is_repeatable: bool,
+}
+
+/// Runs `lower` and records whether it took a fresh name or emitted a declaration.
+///
+/// All other `LowerCtx` state that `lower_expr` writes is restored before it returns, or is a
+/// table that returns the same entry on the next lookup.
+pub(super) fn lower_observed(
+    ctx: &mut LowerCtx<'_>,
+    lower: impl FnOnce(&mut LowerCtx<'_>) -> BoogieExpr,
+) -> LoweredOperand {
+    let mark = ctx.emission_mark();
+    let expr = lower(ctx);
+    LoweredOperand {
+        expr,
+        is_repeatable: ctx.emission_mark() == mark,
+    }
+}
+
+/// Well-formedness of a short-circuit connective: the second operand is checked under a guard
+/// from the first. Returns the lowered first operand.
+#[allow(clippy::too_many_arguments)]
+fn wf_connective<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    op: BinOp,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) -> Option<LoweredOperand> {
+    let (first, second) = connective_operands(op, left, right)?;
+    let mut lowered = wf_and_lower_operand(ctx, first, env, current_fn, fuel, out);
+    if op == BinOp::Or {
+        lowered.expr = BoogieExpr::not(lowered.expr);
+    }
+    wf_expr_guarded(ctx, second, env, current_fn, fuel, Some(&lowered.expr), out);
+    if op == BinOp::Or
+        && let BoogieExpr::Unary(BUnOp::Not, inner) = lowered.expr
+    {
+        lowered.expr = *inner;
+    }
+    Some(lowered)
+}
+
+/// Well-formedness of `expr`, then its lowering with no fuel.
+///
+/// For a chain of connectives this extends the guard of the inner node instead of lowering the
+/// whole prefix again. An inner operand that takes fresh names or emits declarations is lowered
+/// again, because the repeat is visible in the output.
+fn wf_and_lower_operand<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) -> LoweredOperand {
+    if let TypedExprKind::Binary { op, left, right } = &expr.kind
+        && let Some((_, second)) = connective_operands(*op, left, right)
+    {
+        // The caller is a connective, so `in_codatatype_ctor` is already false here.
+        if let Some(LoweredOperand {
+            expr: lowered_first,
+            is_repeatable: true,
+        }) = wf_connective(ctx, *op, left, right, env, current_fn, fuel, out)
+        {
+            return lower_observed(ctx, |ctx| {
+                let lowered_second = lower_expr(ctx, second, env, None);
+                let (ll, lr) = if *op == BinOp::Explies {
+                    (lowered_second, lowered_first)
+                } else {
+                    (lowered_first, lowered_second)
+                };
+                combine_binary(ctx, *op, ll, lr, &left.ty, &right.ty)
+            });
+        }
+    } else {
+        wf_expr_inner(ctx, expr, env, current_fn, fuel, out);
+    }
+    lower_observed(ctx, |ctx| lower_expr(ctx, expr, env, None))
+}
+
 #[allow(clippy::too_many_lines)]
 fn wf_binary_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -6816,17 +6931,7 @@ fn wf_binary_expr<S: BuildHasher + Clone>(
     let sp = expr.span;
     match op {
         BinOp::And | BinOp::Implies | BinOp::Or | BinOp::Explies => {
-            let (first, second) = if op == BinOp::Explies {
-                (right, left)
-            } else {
-                (left, right)
-            };
-            wf_expr_inner(ctx, first, env, current_fn, fuel, out);
-            let mut guard = lower_expr(ctx, first, env, None);
-            if op == BinOp::Or {
-                guard = BoogieExpr::not(guard);
-            }
-            wf_expr_guarded(ctx, second, env, current_fn, fuel, Some(&guard), out);
+            wf_connective(ctx, op, left, right, env, current_fn, fuel, out);
         }
         _ => {
             wf_expr_inner(ctx, left, env, current_fn, fuel, out);

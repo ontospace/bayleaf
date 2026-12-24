@@ -11,7 +11,7 @@ pub struct DefId(pub u32);
 pub struct LocalId(pub u32);
 
 /// Resolved Dafny type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Bool,
     Int,

@@ -6,8 +6,10 @@ use bayleaf_resolve::{
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
-use crate::ir::ast::{BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
-use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
+use crate::lower::expr::{
+    LoweredOperand, combine_binary, emit_wf_cmds, lower_expr, lower_observed, wf_expr,
+};
 use crate::lower::stmt::{emit_proc_wf, lower_iterator_body_proc, lower_method_impl};
 use crate::lower::{
     LowerCtx, conjoin, conjunction, heap_monotonic_axiom, read_alloc, ref_is_alloc_expr,
@@ -4894,34 +4896,15 @@ fn collect_can_calls_walk(
             }
         }
         TypedExprKind::Binary { op, left, right } => {
-            collect_can_calls_walk(ctx, left, env, fuel, self_id, self_scc, bound, guards, out);
-            match op {
-                bayleaf_syntax::BinOp::And | bayleaf_syntax::BinOp::Implies
-                    if !expr_uses_any_local(left, bound) =>
-                {
-                    let ll = lower_expr(ctx, left, env, fuel.cloned());
-                    guards.push(ll);
-                    collect_can_calls_walk(
-                        ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
-                    );
-                    guards.pop();
-                }
-                bayleaf_syntax::BinOp::Or if !expr_uses_any_local(left, bound) => {
-                    let ll = lower_expr(ctx, left, env, fuel.cloned());
-                    guards.push(BoogieExpr::not(ll));
-                    collect_can_calls_walk(
-                        ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
-                    );
-                    guards.pop();
-                }
-                bayleaf_syntax::BinOp::And
-                | bayleaf_syntax::BinOp::Or
-                | bayleaf_syntax::BinOp::Implies => {}
-                _ => {
-                    collect_can_calls_walk(
-                        ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
-                    );
-                }
+            if is_guarding_connective(*op) {
+                collect_can_calls_connective(
+                    ctx, *op, left, right, env, fuel, self_id, self_scc, bound, guards, out,
+                );
+            } else {
+                collect_can_calls_walk(ctx, left, env, fuel, self_id, self_scc, bound, guards, out);
+                collect_can_calls_walk(
+                    ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
+                );
             }
         }
         TypedExprKind::Unary { expr: inner, .. }
@@ -4934,6 +4917,104 @@ fn collect_can_calls_walk(
         }
         _ => {}
     }
+}
+
+/// Connectives whose left operand guards the `#canCall` conjuncts of the right operand.
+const fn is_guarding_connective(op: bayleaf_syntax::BinOp) -> bool {
+    matches!(
+        op,
+        bayleaf_syntax::BinOp::And | bayleaf_syntax::BinOp::Or | bayleaf_syntax::BinOp::Implies
+    )
+}
+
+/// Collects from `left`, then from `right` under a guard from `left`. If `left` uses a local in
+/// `bound`, there is no guard and `right` is skipped. Returns the lowered `left`, or `None` if it
+/// uses a local in `bound`.
+#[allow(clippy::too_many_arguments)]
+fn collect_can_calls_connective(
+    ctx: &mut LowerCtx<'_>,
+    op: bayleaf_syntax::BinOp,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
+    self_id: DefId,
+    self_scc: Option<usize>,
+    bound: &HashSet<LocalId>,
+    guards: &mut Vec<BoogieExpr>,
+    out: &mut Vec<BoogieExpr>,
+) -> Option<LoweredOperand> {
+    let LoweredOperand {
+        expr: lowered,
+        is_repeatable,
+    } = collect_can_calls_and_lower_operand(
+        ctx, left, env, fuel, self_id, self_scc, bound, guards, out,
+    )?;
+    guards.push(if op == bayleaf_syntax::BinOp::Or {
+        BoogieExpr::not(lowered)
+    } else {
+        lowered
+    });
+    collect_can_calls_walk(ctx, right, env, fuel, self_id, self_scc, bound, guards, out);
+    let expr = match guards.pop()? {
+        BoogieExpr::Unary(BUnOp::Not, inner) if op == bayleaf_syntax::BinOp::Or => *inner,
+        guard => guard,
+    };
+    Some(LoweredOperand {
+        expr,
+        is_repeatable,
+    })
+}
+
+/// Collects from `expr`, then lowers it. Returns `None` if `expr` uses a local in `bound`.
+///
+/// For a chain of connectives this extends the lowered left operand of the inner node, and the
+/// `bound` check of that operand, instead of repeating both for the whole prefix. An operand that
+/// takes fresh names or emits declarations is lowered again, because the repeat is visible in the
+/// output.
+#[allow(clippy::too_many_arguments)]
+fn collect_can_calls_and_lower_operand(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
+    self_id: DefId,
+    self_scc: Option<usize>,
+    bound: &HashSet<LocalId>,
+    guards: &mut Vec<BoogieExpr>,
+    out: &mut Vec<BoogieExpr>,
+) -> Option<LoweredOperand> {
+    if let TypedExprKind::Binary { op, left, right } = &expr.kind
+        && is_guarding_connective(*op)
+    {
+        let lowered_left = collect_can_calls_connective(
+            ctx, *op, left, right, env, fuel, self_id, self_scc, bound, guards, out,
+        )?;
+        if expr_uses_any_local(right, bound) {
+            return None;
+        }
+        if lowered_left.is_repeatable {
+            return Some(lower_observed(ctx, |ctx| {
+                let lowered_right = lower_expr(ctx, right, env, fuel.cloned());
+                combine_binary(
+                    ctx,
+                    *op,
+                    lowered_left.expr,
+                    lowered_right,
+                    &left.ty,
+                    &right.ty,
+                )
+            }));
+        }
+    } else {
+        collect_can_calls_walk(ctx, expr, env, fuel, self_id, self_scc, bound, guards, out);
+        if expr_uses_any_local(expr, bound) {
+            return None;
+        }
+    }
+    Some(lower_observed(ctx, |ctx| {
+        lower_expr(ctx, expr, env, fuel.cloned())
+    }))
 }
 
 fn without_var_decls(set: &HashSet<LocalId>, vars: &[VarDeclHir]) -> HashSet<LocalId> {

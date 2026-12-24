@@ -7,11 +7,7 @@ use crate::model::types::{DefId, Ty};
 /// Look up a field, const, or function member on a resolved type (walking parent `extends` traits).
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn lookup_member_type_on_ty(
-    program: &ResolvedProgram,
-    rec_ty: &Ty,
-    member_name: &str,
-) -> Option<Ty> {
+pub fn lookup_member_type_on_ty(ctx: &ResolverCtx, rec_ty: &Ty, member_name: &str) -> Option<Ty> {
     match rec_ty.unwrap_subset_base() {
         Ty::Array { dims, .. } => {
             if member_name == "Length" && *dims == 1 {
@@ -48,7 +44,7 @@ pub fn lookup_member_type_on_ty(
             _ => None,
         },
         Ty::Datatype { id, args, .. } => {
-            let dt = program.datatypes.iter().find(|d| d.id == *id)?;
+            let dt = ctx.datatype(*id)?;
             if let Some(ctor_name) = member_name.strip_suffix('?')
                 && dt.ctors.iter().any(|c| c.name == ctor_name)
             {
@@ -60,36 +56,36 @@ pub fn lookup_member_type_on_ty(
                     return Some(f.ty.substitute_params(&mapping));
                 }
             }
-            lookup_consts_and_fns(program, &dt.consts, &dt.functions, &mapping, member_name)
-                .or_else(|| lookup_in_parents(program, &dt.extends, &mapping, member_name))
+            lookup_consts_and_fns(ctx, &dt.consts, &dt.functions, &mapping, member_name)
+                .or_else(|| lookup_in_parents(ctx, &dt.extends, &mapping, member_name))
         }
         Ty::Class { id, args, .. } => {
-            let cl = program.classes.iter().find(|c| c.id == *id)?;
+            let cl = ctx.class_decl(*id)?;
             let mapping = type_param_mapping(&cl.type_params, args);
             if let Some(f) = cl.fields.iter().find(|f| f.name == member_name) {
                 return Some(f.ty.substitute_params(&mapping));
             }
-            lookup_consts_and_fns(program, &cl.consts, &cl.functions, &mapping, member_name)
-                .or_else(|| lookup_in_parents(program, &cl.extends, &mapping, member_name))
+            lookup_consts_and_fns(ctx, &cl.consts, &cl.functions, &mapping, member_name)
+                .or_else(|| lookup_in_parents(ctx, &cl.extends, &mapping, member_name))
         }
         base_ty @ Ty::Trait { .. } => {
             let mut visited = HashSet::new();
-            lookup_in_trait_chain(program, base_ty, member_name, &mut visited)
+            lookup_in_trait_chain(ctx, base_ty, member_name, &mut visited)
         }
         Ty::Newtype { id, .. } => {
-            let nt = program.newtypes.iter().find(|n| n.id == *id)?;
-            lookup_consts_and_fns(program, &nt.consts, &nt.functions, &[], member_name)
-                .or_else(|| lookup_in_parents(program, &nt.extends, &[], member_name))
+            let nt = ctx.newtype(*id)?;
+            lookup_consts_and_fns(ctx, &nt.consts, &nt.functions, &[], member_name)
+                .or_else(|| lookup_in_parents(ctx, &nt.extends, &[], member_name))
         }
         Ty::Opaque { id, args, .. } => {
-            let op = program.opaques.iter().find(|o| o.id == *id)?;
+            let op = ctx.opaque(*id)?;
             let mapping = type_param_mapping(&op.type_params, args);
-            lookup_consts_and_fns(program, &op.consts, &op.functions, &mapping, member_name)
-                .or_else(|| lookup_in_parents(program, &op.extends, &mapping, member_name))
+            lookup_consts_and_fns(ctx, &op.consts, &op.functions, &mapping, member_name)
+                .or_else(|| lookup_in_parents(ctx, &op.extends, &mapping, member_name))
         }
         Ty::TypeParam { id, .. } => {
-            let bounds = program.type_param_bounds.get(id)?;
-            lookup_in_parents(program, bounds, &[], member_name)
+            let bounds = ctx.program.type_param_bounds.get(id)?;
+            lookup_in_parents(ctx, bounds, &[], member_name)
         }
         _ => None,
     }
@@ -105,7 +101,7 @@ pub(crate) fn type_param_mapping(type_params: &[TypeParamHir], args: &[Ty]) -> V
 }
 
 fn lookup_in_parents(
-    program: &ResolvedProgram,
+    ctx: &ResolverCtx,
     parents: &[Ty],
     mapping: &[(u32, Ty)],
     member_name: &str,
@@ -113,7 +109,7 @@ fn lookup_in_parents(
     let mut visited = HashSet::new();
     parents.iter().find_map(|parent| {
         lookup_in_trait_chain(
-            program,
+            ctx,
             &parent.substitute_params(mapping),
             member_name,
             &mut visited,
@@ -122,7 +118,7 @@ fn lookup_in_parents(
 }
 
 fn lookup_in_trait_chain(
-    program: &ResolvedProgram,
+    ctx: &ResolverCtx,
     trait_ty: &Ty,
     member_name: &str,
     visited: &mut HashSet<DefId>,
@@ -133,37 +129,32 @@ fn lookup_in_trait_chain(
     if !visited.insert(*id) {
         return None;
     }
-    let tr = program.traits.iter().find(|t| t.id == *id)?;
+    let tr = ctx.trait_decl(*id)?;
     let mapping = type_param_mapping(&tr.type_params, args);
     if let Some(f) = tr.fields.iter().find(|f| f.name == member_name) {
         return Some(f.ty.substitute_params(&mapping));
     }
-    lookup_consts_and_fns(program, &tr.consts, &tr.functions, &mapping, member_name).or_else(|| {
+    lookup_consts_and_fns(ctx, &tr.consts, &tr.functions, &mapping, member_name).or_else(|| {
         tr.extends.iter().find_map(|ext| {
-            lookup_in_trait_chain(
-                program,
-                &ext.substitute_params(&mapping),
-                member_name,
-                visited,
-            )
+            lookup_in_trait_chain(ctx, &ext.substitute_params(&mapping), member_name, visited)
         })
     })
 }
 
 fn lookup_consts_and_fns(
-    program: &ResolvedProgram,
+    ctx: &ResolverCtx,
     consts: &[DefId],
     functions: &[DefId],
     mapping: &[(u32, Ty)],
     member_name: &str,
 ) -> Option<Ty> {
     let const_ty = consts.iter().find_map(|cid| {
-        let c = program.consts.iter().find(|c| c.id == *cid)?;
+        let c = ctx.const_decl(*cid)?;
         (c.name == member_name).then(|| c.ty.substitute_params(mapping))
     });
     const_ty.or_else(|| {
         functions.iter().find_map(|fid| {
-            let f = program.functions.iter().find(|f| f.id == *fid)?;
+            let f = ctx.function(*fid)?;
             (f.name == member_name).then(|| Ty::Arrow {
                 kind: bayleaf_syntax::ArrowKind::Pure,
                 params: f
@@ -259,7 +250,7 @@ pub fn solve_deferred_members(ctx: &mut ResolverCtx) {
             if matches!(rec, Ty::Proxy(_) | Ty::Error) {
                 continue;
             }
-            if let Some(member_ty) = lookup_member_type_on_ty(&ctx.program, &rec, &item.member) {
+            if let Some(member_ty) = lookup_member_type_on_ty(ctx, &rec, &item.member) {
                 let target_ty = if item.is_call {
                     match member_ty {
                         Ty::Arrow { ret, .. } => *ret,
@@ -286,7 +277,7 @@ pub fn solve_deferred_members(ctx: &mut ResolverCtx) {
         if matches!(rec, Ty::Error | Ty::Proxy(_)) {
             continue;
         }
-        if lookup_member_type_on_ty(&ctx.program, &rec, &item.member).is_none() {
+        if lookup_member_type_on_ty(ctx, &rec, &item.member).is_none() {
             let kind = if item.is_call {
                 "method/function"
             } else {

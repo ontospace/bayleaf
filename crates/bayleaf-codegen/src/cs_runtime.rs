@@ -368,6 +368,9 @@ pub const CS_PRELUDE: &str = r#"
                 if (!Contains(item)) Elems.Add(item);
             }
         }
+        // Takes ownership of a fresh list that has no duplicates under DafnyEq.
+        private DafnySet(List<object?> unique, bool isUnique) { Elems = unique; }
+        internal static DafnySet OfUnique(List<object?> unique) => new DafnySet(unique, true);
         public static DafnySet FromItems(params object?[] items) => new DafnySet(items);
         public int Count => Elems.Count;
         public bool Contains(object? x) {
@@ -377,17 +380,17 @@ pub const CS_PRELUDE: &str = r#"
         public DafnySet Union(DafnySet other) {
             var res = new List<object?>(Elems);
             foreach (var e in other.Elems) if (!Contains(e)) res.Add(e);
-            return new DafnySet(res);
+            return OfUnique(res);
         }
         public DafnySet Inter(DafnySet other) {
             var res = new List<object?>();
             foreach (var e in Elems) if (other.Contains(e)) res.Add(e);
-            return new DafnySet(res);
+            return OfUnique(res);
         }
         public DafnySet Diff(DafnySet other) {
             var res = new List<object?>();
             foreach (var e in Elems) if (!other.Contains(e)) res.Add(e);
-            return new DafnySet(res);
+            return OfUnique(res);
         }
         public bool IsSubset(DafnySet other, bool strict) {
             if (strict ? Elems.Count >= other.Elems.Count : Elems.Count > other.Elems.Count) return false;
@@ -406,7 +409,7 @@ pub const CS_PRELUDE: &str = r#"
                 for (int i = 0; i < Elems.Count; i++) {
                     if (((mask >> i) & 1) != 0) sub.Add(Elems[i]);
                 }
-                yield return new DafnySet(sub);
+                yield return OfUnique(sub);
             }
         }
     }
@@ -417,18 +420,21 @@ pub const CS_PRELUDE: &str = r#"
         public DafnyMultiSet(IEnumerable<(object?, BigInteger)> pairs) {
             Pairs = new List<(object?, BigInteger)>();
             foreach (var (k, c) in pairs) {
-                if (c <= 0) continue;
-                bool found = false;
-                for (int i = 0; i < Pairs.Count; i++) {
-                    if (DafnyEq(Pairs[i].Key, k)) {
-                        Pairs[i] = (Pairs[i].Key, Pairs[i].Count + c);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) Pairs.Add((k, c));
+                if (c > 0) Add(Pairs, k, c);
             }
         }
+        private static void Add(List<(object? Key, BigInteger Count)> pairs, object? k, BigInteger c) {
+            for (int i = 0; i < pairs.Count; i++) {
+                if (DafnyEq(pairs[i].Key, k)) {
+                    pairs[i] = (pairs[i].Key, pairs[i].Count + c);
+                    return;
+                }
+            }
+            pairs.Add((k, c));
+        }
+        // Takes ownership of a fresh list with unique keys and positive counts.
+        private DafnyMultiSet(List<(object? Key, BigInteger Count)> unique, bool isUnique) { Pairs = unique; }
+        private static DafnyMultiSet OfUnique(List<(object? Key, BigInteger Count)> unique) => new DafnyMultiSet(unique, true);
         public static DafnyMultiSet FromItems(params object?[] items) => FromIter(items);
         public static DafnyMultiSet FromIter(IEnumerable<object?> items) {
             var ps = new List<(object?, BigInteger)>();
@@ -450,22 +456,28 @@ pub const CS_PRELUDE: &str = r#"
             var ps = new List<(object?, BigInteger)>();
             foreach (var (ek, ec) in Pairs) if (!DafnyEq(ek, k)) ps.Add((ek, ec));
             if (n > 0) ps.Add((k, n));
-            return new DafnyMultiSet(ps);
+            return OfUnique(ps);
         }
         public DafnyMultiSet Union(DafnyMultiSet other) {
             var ps = new List<(object?, BigInteger)>(Pairs);
-            ps.AddRange(other.Pairs);
-            return new DafnyMultiSet(ps);
+            foreach (var (k, c) in other.Pairs) Add(ps, k, c);
+            return OfUnique(ps);
         }
         public DafnyMultiSet Diff(DafnyMultiSet other) {
             var ps = new List<(object?, BigInteger)>();
-            foreach (var (k, c) in Pairs) ps.Add((k, c - other.CountOf(k)));
-            return new DafnyMultiSet(ps);
+            foreach (var (k, c) in Pairs) {
+                var d = c - other.CountOf(k);
+                if (d > 0) ps.Add((k, d));
+            }
+            return OfUnique(ps);
         }
         public DafnyMultiSet Inter(DafnyMultiSet other) {
             var ps = new List<(object?, BigInteger)>();
-            foreach (var (k, c) in Pairs) ps.Add((k, BigInteger.Min(c, other.CountOf(k))));
-            return new DafnyMultiSet(ps);
+            foreach (var (k, c) in Pairs) {
+                var d = BigInteger.Min(c, other.CountOf(k));
+                if (d > 0) ps.Add((k, d));
+            }
+            return OfUnique(ps);
         }
         public bool IsSubset(DafnyMultiSet other, bool strict) {
             foreach (var (k, c) in Pairs) if (c > other.CountOf(k)) return false;
@@ -482,18 +494,21 @@ pub const CS_PRELUDE: &str = r#"
         public DafnyMap() { Entries = new List<(object?, object?)>(); }
         public DafnyMap(IEnumerable<(object?, object?)> entries) {
             Entries = new List<(object?, object?)>();
-            foreach (var (k, v) in entries) {
-                bool found = false;
-                for (int i = 0; i < Entries.Count; i++) {
-                    if (DafnyEq(Entries[i].Key, k)) {
-                        Entries[i] = (k, v);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) Entries.Add((k, v));
-            }
+            foreach (var (k, v) in entries) Put(Entries, k, v);
         }
+        // A later equal key replaces both the key and the value, in place.
+        private static void Put(List<(object? Key, object? Val)> entries, object? k, object? v) {
+            for (int i = 0; i < entries.Count; i++) {
+                if (DafnyEq(entries[i].Key, k)) {
+                    entries[i] = (k, v);
+                    return;
+                }
+            }
+            entries.Add((k, v));
+        }
+        // Takes ownership of a fresh list with unique keys.
+        private DafnyMap(List<(object? Key, object? Val)> unique, bool isUnique) { Entries = unique; }
+        private static DafnyMap OfUnique(List<(object? Key, object? Val)> unique) => new DafnyMap(unique, true);
         public int Count => Entries.Count;
         public bool Contains(object? k) {
             foreach (var (ek, _) in Entries) if (DafnyEq(ek, k)) return true;
@@ -505,23 +520,23 @@ pub const CS_PRELUDE: &str = r#"
         }
         public DafnyMap Update(object? k, object? v) {
             var es = new List<(object?, object?)>(Entries);
-            es.Add((k, v));
-            return new DafnyMap(es);
+            Put(es, k, v);
+            return OfUnique(es);
         }
         public DafnyMap Union(DafnyMap other) {
             var es = new List<(object?, object?)>(Entries);
-            es.AddRange(other.Entries);
-            return new DafnyMap(es);
+            foreach (var (k, v) in other.Entries) Put(es, k, v);
+            return OfUnique(es);
         }
         public DafnyMap Diff(DafnySet keys) {
             var es = new List<(object?, object?)>();
             foreach (var (ek, ev) in Entries) if (!keys.Contains(ek)) es.Add((ek, ev));
-            return new DafnyMap(es);
+            return OfUnique(es);
         }
         public DafnySet Keys() {
             var ks = new List<object?>(Entries.Count);
             foreach (var (ek, _) in Entries) ks.Add(ek);
-            return new DafnySet(ks);
+            return DafnySet.OfUnique(ks);
         }
         public DafnySet Values() {
             var vs = new List<object?>(Entries.Count);
@@ -531,7 +546,7 @@ pub const CS_PRELUDE: &str = r#"
         public DafnySet Items() {
             var its = new List<object?>(Entries.Count);
             foreach (var (ek, ev) in Entries) its.Add(new DafnyTuple(ek, ev));
-            return new DafnySet(its);
+            return DafnySet.OfUnique(its);
         }
     }
 

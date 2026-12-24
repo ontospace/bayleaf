@@ -326,15 +326,22 @@ const _dafny = {
   },
   set(elems) {
     const arr = [];
-    for (const e of elems) {
-      if (!arr.some((x) => _dafny.eq(x, e))) arr.push(e);
-    }
+    for (const e of elems) _dafny.setAdd(arr, e);
     return { _dafnySet: arr };
   },
+  // Takes ownership of a fresh array that has no duplicates under eq.
+  setOfUnique(arr) { return { _dafnySet: arr }; },
+  setAdd(arr, e) {
+    if (!arr.some((x) => _dafny.eq(x, e))) arr.push(e);
+  },
   setHas(s, x) { return s._dafnySet.some((e) => _dafny.eq(e, x)); },
-  setUnion(a, b) { return _dafny.set(a._dafnySet.concat(b._dafnySet)); },
-  setInter(a, b) { return _dafny.set(a._dafnySet.filter((x) => _dafny.setHas(b, x))); },
-  setDiff(a, b) { return _dafny.set(a._dafnySet.filter((x) => !_dafny.setHas(b, x))); },
+  setUnion(a, b) {
+    const arr = a._dafnySet.slice();
+    for (const e of b._dafnySet) _dafny.setAdd(arr, e);
+    return { _dafnySet: arr };
+  },
+  setInter(a, b) { return { _dafnySet: a._dafnySet.filter((x) => _dafny.setHas(b, x)) }; },
+  setDiff(a, b) { return { _dafnySet: a._dafnySet.filter((x) => !_dafny.setHas(b, x)) }; },
   setSubset(a, b) { return a._dafnySet.every((x) => _dafny.setHas(b, x)); },
   ms(elems) {
     const pairs = [];
@@ -352,22 +359,31 @@ const _dafny = {
   msFromPairs(pairs) {
     const res = [];
     for (const [k, c] of pairs) {
-      if (c <= 0n) continue;
-      const hit = res.find(([ek]) => _dafny.eq(ek, k));
-      if (hit) hit[1] += c;
-      else res.push([k, c]);
+      if (c > 0n) _dafny.msAdd(res, k, c);
     }
     return { _dafnyMultiSet: res };
   },
-  msUnion(a, b) { return _dafny.msFromPairs(a._dafnyMultiSet.concat(b._dafnyMultiSet)); },
+  // Replaces the pair instead of mutating it: pairs can be shared between multisets.
+  msAdd(pairs, k, c) {
+    const idx = pairs.findIndex(([ek]) => _dafny.eq(ek, k));
+    if (idx >= 0) pairs[idx] = [pairs[idx][0], pairs[idx][1] + c];
+    else pairs.push([k, c]);
+  },
+  msUnion(a, b) {
+    const res = a._dafnyMultiSet.slice();
+    for (const [k, c] of b._dafnyMultiSet) _dafny.msAdd(res, k, c);
+    return { _dafnyMultiSet: res };
+  },
   msDiff(a, b) {
-    return _dafny.msFromPairs(a._dafnyMultiSet.map(([k, c]) => [k, c - _dafny.msCount(b, k)]));
+    const pairs = a._dafnyMultiSet.map(([k, c]) => [k, c - _dafny.msCount(b, k)]);
+    return { _dafnyMultiSet: pairs.filter(([, c]) => c > 0n) };
   },
   msInter(a, b) {
-    return _dafny.msFromPairs(a._dafnyMultiSet.map(([k, c]) => {
+    const pairs = a._dafnyMultiSet.map(([k, c]) => {
       const bc = _dafny.msCount(b, k);
       return [k, c < bc ? c : bc];
-    }));
+    });
+    return { _dafnyMultiSet: pairs.filter(([, c]) => c > 0n) };
   },
   msSubset(a, b, strict) {
     if (strict && _dafny.len(a) >= _dafny.len(b)) return false;
@@ -388,12 +404,14 @@ const _dafny = {
   },
   map(entries) {
     const res = [];
-    for (const [k, v] of entries) {
-      const idx = res.findIndex(([ek]) => _dafny.eq(ek, k));
-      if (idx >= 0) res[idx] = [k, v];
-      else res.push([k, v]);
-    }
+    for (const [k, v] of entries) _dafny.mapPut(res, k, v);
     return { _dafnyMap: res };
+  },
+  // A later equal key replaces both the key and the value, in place.
+  mapPut(entries, k, v) {
+    const idx = entries.findIndex(([ek]) => _dafny.eq(ek, k));
+    if (idx >= 0) entries[idx] = [k, v];
+    else entries.push([k, v]);
   },
   mapHas(m, k) { return m._dafnyMap.some(([ek]) => _dafny.eq(ek, k)); },
   mapGet(m, k) {
@@ -401,8 +419,16 @@ const _dafny = {
     if (!hit) throw new Error("map key missing");
     return hit[1];
   },
-  mapUpdate(m, k, v) { return _dafny.map(m._dafnyMap.concat([[k, v]])); },
-  mapUnion(a, b) { return _dafny.map(a._dafnyMap.concat(b._dafnyMap)); },
+  mapUpdate(m, k, v) {
+    const res = m._dafnyMap.slice();
+    _dafny.mapPut(res, k, v);
+    return { _dafnyMap: res };
+  },
+  mapUnion(a, b) {
+    const res = a._dafnyMap.slice();
+    for (const [k, v] of b._dafnyMap) _dafny.mapPut(res, k, v);
+    return { _dafnyMap: res };
+  },
   mapDiff(a, keys) {
     return { _dafnyMap: a._dafnyMap.filter(([k]) => !_dafny.setHas(keys, k)) };
   },
@@ -2732,12 +2758,14 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
         TypedExprKind::MapMember { receiver, member } => {
             let rs = js_expr(g, receiver)?;
             match member {
-                MapMemberKind::Keys => Ok(format!("_dafny.set(({rs})._dafnyMap.map(([k]) => k))")),
+                MapMemberKind::Keys => Ok(format!(
+                    "_dafny.setOfUnique(({rs})._dafnyMap.map(([k]) => k))"
+                )),
                 MapMemberKind::Values => {
                     Ok(format!("_dafny.set(({rs})._dafnyMap.map(([, v]) => v))"))
                 }
                 MapMemberKind::Items => Ok(format!(
-                    "_dafny.set(({rs})._dafnyMap.map(([k, v]) => _dafny.tuple(k, v)))"
+                    "_dafny.setOfUnique(({rs})._dafnyMap.map(([k, v]) => _dafny.tuple(k, v)))"
                 )),
             }
         }

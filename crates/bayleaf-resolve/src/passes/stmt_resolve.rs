@@ -3985,11 +3985,8 @@ fn resolve_assign_lhs(
                 return Some(TypedAssignLhs::Local(b.id, id.name.clone(), b.ty, id.span));
             }
             if let Some((this_ty, _)) = scope.this_binding.clone()
-                && let Some(field_ty) = crate::passes::pretype::lookup_member_type_on_ty(
-                    &ctx.program,
-                    &this_ty,
-                    &id.name,
-                )
+                && let Some(field_ty) =
+                    crate::passes::pretype::lookup_member_type_on_ty(ctx, &this_ty, &id.name)
             {
                 let owner =
                     crate::passes::expr_resolve::lookup_field_owner_on_ty(ctx, &this_ty, &id.name);
@@ -4093,7 +4090,7 @@ fn resolve_assign_field_lhs(
         }
         res
     } else if let Some(ft) =
-        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &rec_ty, field_name)
+        crate::passes::pretype::lookup_member_type_on_ty(ctx, &rec_ty, field_name)
     {
         ft
     } else {
@@ -4181,7 +4178,7 @@ fn owner_type_param_ids(ctx: &ResolverCtx, owner_id: DefId) -> Vec<u32> {
 fn resolve_extract_ty(ctx: &ResolverCtx, rhs_ty: &Ty) -> Option<Ty> {
     let resolved = ctx.unifier.resolve(rhs_ty);
     let ext_ty = if let Some(ext_ty) =
-        crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, &resolved, "Extract")
+        crate::passes::pretype::lookup_member_type_on_ty(ctx, &resolved, "Extract")
     {
         match ext_ty {
             Ty::Arrow { ret, .. } => *ret,
@@ -4224,9 +4221,7 @@ fn check_bind_or_return_stmt(
     if matches!(resolved, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. }) {
         return;
     }
-    if crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, resolved, "IsFailure")
-        .is_none()
-    {
+    if crate::passes::pretype::lookup_member_type_on_ty(ctx, resolved, "IsFailure").is_none() {
         ctx.error(
             span,
             format!("member 'IsFailure' does not exist in type '{rhs0_ty}'"),
@@ -4252,7 +4247,7 @@ pub(crate) enum TmpMemberResolved {
 
 pub(crate) fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bool {
     let base = ty.unwrap_subset_base();
-    if crate::passes::pretype::lookup_member_type_on_ty(&ctx.program, base, member).is_some() {
+    if crate::passes::pretype::lookup_member_type_on_ty(ctx, base, member).is_some() {
         return true;
     }
     let mut visited = HashSet::new();
@@ -4294,11 +4289,7 @@ pub(crate) fn resolve_tmp_member(
         return TmpMemberResolved::Method(call.method, call.type_args, call.receiver, call.args);
     }
     if matches!(
-        crate::passes::pretype::lookup_member_type_on_ty(
-            &ctx.program,
-            tmp_ty.unwrap_subset_base(),
-            member
-        ),
+        crate::passes::pretype::lookup_member_type_on_ty(ctx, tmp_ty.unwrap_subset_base(), member),
         Some(Ty::Arrow { .. })
     ) {
         TmpMemberResolved::Expr(resolve_expr(ctx, scope, &call_ast, expected))
@@ -5038,6 +5029,28 @@ impl ResolvedMethodCall {
     }
 }
 
+/// The parts of a method that a call site reads. A clone of the full `MethodHir` would also copy
+/// its specs and body.
+struct MethodSig {
+    id: DefId,
+    enclosing_datatype: Option<DefId>,
+    type_params: Vec<TypeParamHir>,
+    params: Vec<VarDeclHir>,
+    returns: Vec<Ty>,
+}
+
+impl MethodSig {
+    fn new(m: &crate::model::hir::MethodHir) -> Self {
+        Self {
+            id: m.id,
+            enclosing_datatype: m.enclosing_datatype,
+            type_params: m.type_params.clone(),
+            params: m.params.clone(),
+            returns: m.returns.iter().map(|r| r.ty.clone()).collect(),
+        }
+    }
+}
+
 type MethodCalleeResolution = (DefId, Option<TypedExpr>, Option<usize>, Vec<Ty>);
 type ExportMethodSig = (Vec<Ty>, Vec<Ty>);
 
@@ -5154,7 +5167,7 @@ fn resolve_method_callee(
 fn build_method_type_substs(
     ctx: &ResolverCtx,
     scope: &LocalScope,
-    m: &crate::model::hir::MethodHir,
+    m: &MethodSig,
     receiver: Option<&TypedExpr>,
     target_mod: Option<usize>,
     targs: &[Ty],
@@ -5232,7 +5245,7 @@ fn freshen_raw_proxies(ctx: &mut ResolverCtx, ty: &Ty, cache: &mut HashMap<u32, 
 
 fn method_param_expected(
     ctx: &mut ResolverCtx,
-    m: &crate::model::hir::MethodHir,
+    m: &MethodSig,
     substs: &MethodCallSubsts,
     pidx: usize,
     proxy_cache: &mut HashMap<u32, Ty>,
@@ -5246,7 +5259,7 @@ fn method_param_expected(
     Some(apply_method_ty_substs(ctx, &freshened, substs))
 }
 
-fn param_defaults(m: &crate::model::hir::MethodHir) -> Vec<(LocalId, Option<&TypedExpr>)> {
+fn param_defaults(m: &MethodSig) -> Vec<(LocalId, Option<&TypedExpr>)> {
     m.params
         .iter()
         .map(|p| (p.id, p.default.as_deref()))
@@ -5256,7 +5269,7 @@ fn param_defaults(m: &crate::model::hir::MethodHir) -> Vec<(LocalId, Option<&Typ
 fn resolve_named_method_args(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
-    m: &crate::model::hir::MethodHir,
+    m: &MethodSig,
     target_mod: Option<usize>,
     clean_receiver: Option<&TypedExpr>,
     substs: &MethodCallSubsts,
@@ -5315,7 +5328,7 @@ fn resolve_named_method_args(
 fn resolve_method_call_args(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
-    m: &crate::model::hir::MethodHir,
+    m: &MethodSig,
     target_mod: Option<usize>,
     clean_receiver: Option<&TypedExpr>,
     substs: &MethodCallSubsts,
@@ -5363,7 +5376,7 @@ fn try_resolve_method_call(
 ) -> Option<ResolvedMethodCall> {
     let (callee, type_args, prefix_k, args) = extract_method_call_parts(expr)?;
     let (m_id, receiver, target_mod, extra_type_args) = resolve_method_callee(ctx, scope, callee)?;
-    let m = ctx.method(m_id)?.clone();
+    let m = MethodSig::new(ctx.method(m_id)?);
     let rk = prefix_k.map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
     let targs: Vec<Ty> = if type_args.is_empty() {
         m.type_params
@@ -5410,10 +5423,10 @@ fn try_resolve_method_call(
         &substs,
         args,
     );
-    let raw_rets: Vec<Ty> = substs.export_sig.as_ref().map_or_else(
-        || m.returns.iter().map(|r| r.ty.clone()).collect(),
-        |(_, er)| er.clone(),
-    );
+    let raw_rets: Vec<Ty> = substs
+        .export_sig
+        .as_ref()
+        .map_or_else(|| m.returns.clone(), |(_, er)| er.clone());
     let sub_returns: Vec<Ty> = raw_rets
         .iter()
         .map(|r| {
@@ -5442,32 +5455,49 @@ fn extract_method_def(val: ValueDef) -> Option<DefId> {
     }
 }
 
+/// Whether the resolution of `expr` cannot change the local scope. These forms only read it; all
+/// other forms are treated as if they change it.
+fn leaves_scope_unchanged(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) | Expr::This(_) | Expr::TypeAppliedIdent { .. } | Expr::IntLit(..) => true,
+        Expr::Paren(inner, _) => leaves_scope_unchanged(inner),
+        Expr::Member { receiver, .. } => leaves_scope_unchanged(receiver),
+        Expr::Index {
+            receiver, indices, ..
+        } => leaves_scope_unchanged(receiver) && indices.iter().all(leaves_scope_unchanged),
+        _ => false,
+    }
+}
+
 fn resolve_instance_method_call(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     receiver: &Expr,
     method_name: &str,
 ) -> Option<(DefId, Option<TypedExpr>, Vec<Ty>)> {
-    if !ctx.program.methods.iter().any(|m| m.name == method_name) {
+    if !ctx.has_method_named(method_name) {
         return None;
     }
-    let unifier_snap = ctx.unifier.clone();
+    let checkpoint = ctx.unifier.checkpoint();
     let diag_len = ctx.diagnostics.len();
     let dm_len = ctx.deferred_members.len();
     let dib_len = ctx.deferred_in_bounds.len();
-    let scope_snap = scope.clone();
+    let scope_snap = (!leaves_scope_unchanged(receiver)).then(|| scope.clone());
 
     let rec = resolve_expr(ctx, scope, receiver, None);
     let rec_ty = ctx.unifier.resolve(&rec.ty);
     let mut visited = HashSet::new();
     if let Some((mid, type_args)) = lookup_method_on_ty(ctx, &rec_ty, method_name, &mut visited) {
+        ctx.unifier.commit(checkpoint);
         Some((mid, Some(rec), type_args))
     } else {
-        ctx.unifier = unifier_snap;
+        ctx.unifier.rollback(checkpoint);
         ctx.diagnostics.truncate(diag_len);
         ctx.deferred_members.truncate(dm_len);
         ctx.deferred_in_bounds.truncate(dib_len);
-        *scope = scope_snap;
+        if let Some(snap) = scope_snap {
+            *scope = snap;
+        }
         None
     }
 }

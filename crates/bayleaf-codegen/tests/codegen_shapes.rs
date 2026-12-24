@@ -885,3 +885,40 @@ fn common_or_merge_and_ctx_edge_cases() {
     );
     assert!(ctx.reachable.is_empty());
 }
+
+#[test]
+fn collection_runtimes_do_not_dedup_unique_results_again() {
+    let src = r#"
+method Main() {
+  var m: map<int, int> := map[];
+  m := m[1 := 2];
+  var s: set<int> := m.Keys + {3};
+  var t := m.Items;
+  var b: multiset<int> := multiset{1} + multiset{1};
+  print m, s, t, b, "\n";
+}
+"#;
+    let js = compile_src(src, Target::Js).expect("js");
+    for members in ["map(([k]) => k))", "map(([k, v]) => _dafny.tuple(k, v)))"] {
+        let line = js.lines().rfind(|line| line.contains(members));
+        assert!(
+            line.is_some_and(|line| line.contains("_dafny.setOfUnique(")),
+            "js {members}: {line:?}"
+        );
+    }
+    // Each entry is one update or union that must not rebuild from scratch.
+    for (target, rebuilds) in [
+        (Target::Js, "_dafny.map(m._dafnyMap.concat"),
+        (Target::Py, "_DafnyMap(self._entries"),
+        (Target::Py, "_DafnySet(self._elems"),
+        (Target::Go, "return NewDafnyMap(es)"),
+        (Target::Go, "other.Pairs...)\n\treturn NewDafnyMultiSet(ps)"),
+        (Target::Java, "return new DafnyMap(es);"),
+        (Target::Java, "return new DafnySet(res);"),
+        (Target::Cs, "return new DafnyMap(es);"),
+        (Target::Cs, "return new DafnySet(res);"),
+    ] {
+        let code = compile_src(src, target).expect("compile");
+        assert!(!code.contains(rebuilds), "{target:?} still has {rebuilds}");
+    }
+}
