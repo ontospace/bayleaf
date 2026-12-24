@@ -2,6 +2,14 @@
 
 `bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0` targeting Boogie `3.5.5` semantics with Z3 bundled in-process (vendored `z3` crate). An external Z3 process over pipes is used only with `--solver-path` or `BAYLEAF_Z3_PATH`. See [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` updates.
 
+## Hard Rule: 1:1 Parity with Dafny
+
+`bayleaf` must behave exactly like Dafny `4.11.0`. This rule has priority over compatibility with older `bayleaf` versions, speed, and convenience.
+
+- **Same behavior:** verdicts, exit codes, diagnostics (text and position), summary lines, option defaults, output file names and layout, and the behavior of compiled programs. If Dafny rejects a program or a target, `bayleaf` rejects it too.
+- **Dafny decides:** take expected results from a real Dafny `4.11.0` run, never from `bayleaf` output or from memory.
+- **A difference is a bug:** fix it. Do not document it as intended, and do not add an exception, unless the project owner approves that exception.
+
 ## Compatibility Baseline
 
 - **Golden Oracle:** Dafny `4.11.0` + Boogie `3.5.5` + pinned Z3 (`4.12.1` in CI oracle, `5.5.0` local Homebrew parity).
