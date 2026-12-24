@@ -11,6 +11,9 @@ use bayleaf_rewrite::rewrite_program;
 use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
 use crate::verify_rewritten_program;
 
+const TRANSLATION_ABORTED_MSG: &[u8] =
+    b"Translation was aborted because warnings were found and --allow-warnings was not specified\n";
+
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 /// Execute `translate`, `build`, `run`, or `test`.
@@ -49,6 +52,10 @@ pub fn run_codegen(
         if verify_exit != ExitValue::Success {
             return verify_exit;
         }
+    }
+    if !resolved.warnings.is_empty() && !opts.allow_warnings {
+        let _ = stdout.write_all(TRANSLATION_ABORTED_MSG);
+        return ExitValue::CompileError;
     }
 
     let stem = compute_stem(opts, &program.primary_basename);

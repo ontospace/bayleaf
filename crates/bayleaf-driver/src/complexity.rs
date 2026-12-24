@@ -6,6 +6,7 @@ use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{Z3Status, solve_vcs_detailed};
 use bayleaf_vc::{VerificationCondition, generate_vcs};
 
+use crate::WARNINGS_FAILED_MSG;
 use crate::pipeline::{load_and_parse, resolve_loaded, write_log_formats};
 
 #[derive(Debug, Clone)]
@@ -114,7 +115,12 @@ pub fn run_measure_complexity(
         }
     }
 
-    report_and_finish(&stats, iterations, &program.primary_basename, opts, stdout)
+    let exit = report_and_finish(&stats, iterations, &program.primary_basename, opts, stdout);
+    if exit == ExitValue::Success && !resolved.warnings.is_empty() && !opts.allow_warnings {
+        let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+        return ExitValue::DafnyError;
+    }
+    exit
 }
 
 fn with_seed(vc: &VerificationCondition, seed: u64) -> VerificationCondition {
