@@ -84,7 +84,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::{Add, Div, Mul, Rem, Sub};
+use std::ops::{Add, Div, Mul, Sub};
 use std::rc::Rc;
 
 trait DafnyPrint {
@@ -99,11 +99,13 @@ trait DafnyPrint {
 impl DafnyPrint for bool {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
 }
-impl DafnyPrint for i128 {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
-}
-impl DafnyPrint for u128 {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
+impl DafnyPrint for DafnyInt {
+    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::S(v) => write!(f, "{v}"),
+            Self::B(b) => f.write_str(&b.to_dec()),
+        }
+    }
 }
 impl DafnyPrint for usize {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
@@ -306,7 +308,7 @@ impl<'a, T: DafnyPrint> fmt::Display for DafnyFmtRaw<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt_dafny_raw(f) }
 }
 
-const DAFNY_BIG_BASE: u64 = 1_000_000_000;
+// Magnitude in base 2^32, least significant limb first, without leading zero limbs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct DafnyBigInt {
     neg: bool,
@@ -314,6 +316,7 @@ struct DafnyBigInt {
 }
 impl DafnyBigInt {
     fn is_zero(&self) -> bool { self.d.is_empty() }
+    fn is_one(&self) -> bool { !self.neg && self.d == [1] }
     fn norm(mut self) -> Self {
         while self.d.last() == Some(&0) { self.d.pop(); }
         if self.d.is_empty() { self.neg = false; }
@@ -322,26 +325,46 @@ impl DafnyBigInt {
     fn abs(&self) -> Self { Self { neg: false, d: self.d.clone() } }
     fn neg(mut self) -> Self { if !self.d.is_empty() { self.neg = !self.neg; } self }
     fn from_i128(v: i128) -> Self {
-        let neg = v < 0;
         let mut a = v.unsigned_abs();
-        let mut d = Vec::new();
+        let mut d = Vec::with_capacity(4);
         while a > 0 {
-            d.push((a % 1_000_000_000) as u32);
-            a /= 1_000_000_000;
+            d.push(a as u32);
+            a >>= 32;
         }
-        Self { neg, d }.norm()
+        Self { neg: v < 0, d }
+    }
+    fn to_i128(&self) -> std::option::Option<i128> {
+        if self.d.len() > 4 { return std::option::Option::None; }
+        let a = self.d.iter().rev().fold(0_u128, |acc, &l| (acc << 32) | l as u128);
+        if self.neg {
+            if a <= 1_u128 << 127 { std::option::Option::Some((a as i128).wrapping_neg()) } else { std::option::Option::None }
+        } else {
+            i128::try_from(a).ok()
+        }
+    }
+    fn mul_add_small(&mut self, m: u32, a: u32) {
+        let mut carry = a as u64;
+        for l in &mut self.d {
+            let cur = *l as u64 * m as u64 + carry;
+            *l = cur as u32;
+            carry = cur >> 32;
+        }
+        if carry > 0 { self.d.push(carry as u32); }
     }
     fn from_dec(neg: bool, s: &str) -> Self {
-        let t = s.trim_start_matches('0');
-        if t.is_empty() { return Self::default(); }
-        let mut d = Vec::new();
-        let mut end = t.len();
-        while end > 0 {
-            let start = end.saturating_sub(9);
-            d.push(t[start..end].parse::<u32>().unwrap_or(0));
-            end = start;
+        let mut out = Self::default();
+        let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
+        for chunk in digits.chunks(9) {
+            let v = chunk.iter().fold(0_u32, |acc, &x| acc * 10 + x);
+            out.mul_add_small(10_u32.pow(chunk.len() as u32), v);
         }
-        Self { neg, d }.norm()
+        out.neg = neg;
+        out.norm()
+    }
+    fn from_hex(s: &str) -> Self {
+        let mut out = Self::default();
+        for x in s.chars().filter_map(|c| c.to_digit(16)) { out.mul_add_small(16, x); }
+        out.norm()
     }
     fn abs_cmp(&self, o: &Self) -> Ordering {
         self.d.len().cmp(&o.d.len()).then_with(|| self.d.iter().rev().cmp(o.d.iter().rev()))
@@ -352,8 +375,8 @@ impl DafnyBigInt {
         let mut carry = 0_u64;
         for i in 0..n {
             let sum = carry + a.get(i).copied().unwrap_or(0) as u64 + b.get(i).copied().unwrap_or(0) as u64;
-            out.push((sum % DAFNY_BIG_BASE) as u32);
-            carry = sum / DAFNY_BIG_BASE;
+            out.push(sum as u32);
+            carry = sum >> 32;
         }
         if carry > 0 { out.push(carry as u32); }
         out
@@ -363,7 +386,7 @@ impl DafnyBigInt {
         let mut borrow = 0_i64;
         for i in 0..a.len() {
             let mut diff = a[i] as i64 - b.get(i).copied().unwrap_or(0) as i64 - borrow;
-            if diff < 0 { diff += DAFNY_BIG_BASE as i64; borrow = 1; } else { borrow = 0; }
+            if diff < 0 { diff += 1 << 32; borrow = 1; } else { borrow = 0; }
             out.push(diff as u32);
         }
         out
@@ -380,79 +403,139 @@ impl DafnyBigInt {
         }
     }
     fn sub(&self, o: &Self) -> Self { self.add(&o.clone().neg()) }
-    fn mul_u64(&self, m: u64) -> Self {
-        if m == 0 || self.is_zero() { return Self::default(); }
-        let mut out = Vec::with_capacity(self.d.len() + 2);
-        let mut carry = 0_u64;
-        for &l in &self.d {
-            let cur = l as u64 * m + carry;
-            out.push((cur % DAFNY_BIG_BASE) as u32);
-            carry = cur / DAFNY_BIG_BASE;
-        }
-        while carry > 0 { out.push((carry % DAFNY_BIG_BASE) as u32); carry /= DAFNY_BIG_BASE; }
-        Self { neg: self.neg, d: out }.norm()
-    }
     fn mul(&self, o: &Self) -> Self {
         if self.is_zero() || o.is_zero() { return Self::default(); }
-        let mut acc = vec![0_u128; self.d.len() + o.d.len()];
+        let mut d = vec![0_u32; self.d.len() + o.d.len()];
         for (i, &a) in self.d.iter().enumerate() {
+            let mut carry = 0_u64;
             for (j, &b) in o.d.iter().enumerate() {
-                acc[i + j] += a as u128 * b as u128;
+                let cur = a as u64 * b as u64 + d[i + j] as u64 + carry;
+                d[i + j] = cur as u32;
+                carry = cur >> 32;
             }
+            d[i + o.d.len()] = carry as u32;
         }
-        let mut d = Vec::with_capacity(acc.len() + 1);
-        let mut carry = 0_u128;
-        for v in acc {
-            let cur = v + carry;
-            d.push((cur % DAFNY_BIG_BASE as u128) as u32);
-            carry = cur / DAFNY_BIG_BASE as u128;
-        }
-        while carry > 0 { d.push((carry % DAFNY_BIG_BASE as u128) as u32); carry /= DAFNY_BIG_BASE as u128; }
         Self { neg: self.neg != o.neg, d }.norm()
     }
     fn div_u32(&self, m: u32) -> (Self, u32) {
         let mut q = vec![0_u32; self.d.len()];
         let mut rem = 0_u64;
         for (i, &l) in self.d.iter().enumerate().rev() {
-            let cur = rem * DAFNY_BIG_BASE + l as u64;
+            let cur = (rem << 32) | l as u64;
             q[i] = (cur / m as u64) as u32;
             rem = cur % m as u64;
         }
         (Self { neg: self.neg, d: q }.norm(), rem as u32)
     }
+    // Quotient and remainder of two numbers that are not negative (Knuth, algorithm D).
     fn div_rem_pos(a: &Self, b: &Self) -> (Self, Self) {
+        assert!(!b.is_zero(), "attempt to divide by zero");
         if a.abs_cmp(b) == Ordering::Less { return (Self::default(), a.clone()); }
-        let mut q = vec![0_u32; a.d.len()];
-        let mut r = Self::default();
-        for i in (0..a.d.len()).rev() {
-            if !r.is_zero() || a.d[i] != 0 { r.d.insert(0, a.d[i]); }
-            let mut lo = 0_u64;
-            let mut hi = DAFNY_BIG_BASE - 1;
-            let mut best = 0_u32;
-            while lo <= hi {
-                let mid = (lo + hi) / 2;
-                if b.mul_u64(mid).abs_cmp(&r) != Ordering::Greater {
-                    best = mid as u32;
-                    lo = mid + 1;
-                } else if mid == 0 { break; } else { hi = mid - 1; }
-            }
-            if best > 0 { r = r.sub(&b.mul_u64(best as u64)); }
-            q[i] = best;
+        if b.d.len() == 1 {
+            let (q, r) = a.div_u32(b.d[0]);
+            return (q, Self { neg: false, d: vec![r] }.norm());
         }
-        (Self { neg: false, d: q }.norm(), r)
+        let n = b.d.len();
+        let sh = b.d[n - 1].leading_zeros();
+        let v = b.shl(sh as usize).d;
+        let mut u = a.shl(sh as usize).d;
+        if u.len() == a.d.len() { u.push(0); }
+        let m = u.len() - n - 1;
+        let mut q = vec![0_u32; m + 1];
+        for j in (0..=m).rev() {
+            let num = ((u[j + n] as u64) << 32) | u[j + n - 1] as u64;
+            let mut qhat = num / v[n - 1] as u64;
+            let mut rhat = num % v[n - 1] as u64;
+            while qhat >> 32 != 0 || qhat * v[n - 2] as u64 > ((rhat << 32) | u[j + n - 2] as u64) {
+                qhat -= 1;
+                rhat += v[n - 1] as u64;
+                if rhat >> 32 != 0 { break; }
+            }
+            let mut borrow = 0_i64;
+            let mut carry = 0_u64;
+            for i in 0..n {
+                let p = qhat * v[i] as u64 + carry;
+                carry = p >> 32;
+                let t = u[i + j] as i64 - borrow - (p as u32) as i64;
+                u[i + j] = t as u32;
+                borrow = i64::from(t < 0);
+            }
+            let t = u[j + n] as i64 - borrow - carry as i64;
+            u[j + n] = t as u32;
+            if t < 0 {
+                qhat -= 1;
+                let mut c = 0_u64;
+                for i in 0..n {
+                    let s = u[i + j] as u64 + v[i] as u64 + c;
+                    u[i + j] = s as u32;
+                    c = s >> 32;
+                }
+                u[j + n] = u[j + n].wrapping_add(c as u32);
+            }
+            q[j] = qhat as u32;
+        }
+        (Self { neg: false, d: q }.norm(), Self { neg: false, d: u }.norm().shr(sh as usize))
+    }
+    // Euclidean quotient and remainder: the remainder is never negative.
+    fn div_rem_euclid(&self, o: &Self) -> (Self, Self) {
+        let (q, r) = Self::div_rem_pos(&self.abs(), &o.abs());
+        let q = if self.neg == o.neg { q } else { q.neg() };
+        if !self.neg || r.is_zero() { return (q, r); }
+        let one = Self::from_i128(1);
+        let q = if o.neg { q.add(&one) } else { q.sub(&one) };
+        (q, o.abs().sub(&r))
+    }
+    fn gcd(&self, o: &Self) -> Self {
+        let (mut a, mut b) = (self.abs(), o.abs());
+        while !b.is_zero() {
+            let r = Self::div_rem_pos(&a, &b).1;
+            a = b;
+            b = r;
+        }
+        a
+    }
+    fn shl(&self, n: usize) -> Self {
+        if self.is_zero() { return Self::default(); }
+        let (limbs, bits) = (n / 32, n % 32);
+        let mut d = vec![0_u32; limbs];
+        let mut carry = 0_u32;
+        for &l in &self.d {
+            let cur = (l as u64) << bits;
+            d.push(cur as u32 | carry);
+            carry = (cur >> 32) as u32;
+        }
+        d.push(carry);
+        Self { neg: self.neg, d }.norm()
+    }
+    // Shift of a number that is not negative.
+    fn shr(&self, n: usize) -> Self {
+        let (limbs, bits) = (n / 32, n % 32);
+        let mut d = Vec::with_capacity(self.d.len());
+        for i in limbs..self.d.len() {
+            let hi = self.d.get(i + 1).copied().unwrap_or(0) as u64;
+            d.push((((hi << 32) | self.d[i] as u64) >> bits) as u32);
+        }
+        Self { neg: false, d }.norm()
+    }
+    fn bitop(&self, o: &Self, f: fn(u32, u32) -> u32) -> Self {
+        let n = self.d.len().max(o.d.len());
+        let at = |v: &Self, i: usize| v.d.get(i).copied().unwrap_or(0);
+        Self { neg: false, d: (0..n).map(|i| f(at(self, i), at(o, i))).collect() }.norm()
     }
     fn to_dec(&self) -> String {
         if self.is_zero() { return "0".to_owned(); }
+        let mut parts = Vec::new();
+        let mut cur = self.abs();
+        while !cur.is_zero() {
+            let (q, r) = cur.div_u32(1_000_000_000);
+            parts.push(r);
+            cur = q;
+        }
         let mut s = if self.neg { "-".to_owned() } else { String::new() };
-        for (idx, &l) in self.d.iter().rev().enumerate() {
+        for (idx, l) in parts.iter().rev().enumerate() {
             if idx == 0 { s.push_str(&l.to_string()); } else { s.push_str(&format!("{l:09}")); }
         }
         s
-    }
-    fn to_u128(&self) -> u128 {
-        let mut acc = 0_u128;
-        for &l in self.d.iter().rev() { acc = acc.saturating_mul(1_000_000_000).saturating_add(l as u128); }
-        acc
     }
 }
 impl PartialOrd for DafnyBigInt {
@@ -465,53 +548,177 @@ impl Ord for DafnyBigInt {
     }
 }
 
-#[derive(Clone, Debug)]
-struct DafnyReal { num: DafnyBigInt, den: DafnyBigInt }
-impl Default for DafnyReal {
-    fn default() -> Self { Self::from_i128(0) }
+// An integer of any size. `B` holds only the values that do not fit in an `i128`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DafnyInt {
+    S(i128),
+    B(Rc<DafnyBigInt>),
 }
-impl DafnyReal {
-    fn new(mut num: DafnyBigInt, mut den: DafnyBigInt) -> Self {
-        if den.neg { num = num.neg(); den = den.neg(); }
-        Self { num, den }
+impl DafnyInt {
+    fn from_big(v: DafnyBigInt) -> Self {
+        match v.to_i128() {
+            std::option::Option::Some(s) => Self::S(s),
+            std::option::Option::None => Self::B(Rc::new(v)),
+        }
     }
-    fn from_i128(v: i128) -> Self {
-        Self { num: DafnyBigInt::from_i128(v), den: DafnyBigInt::from_i128(1) }
+    fn dec(s: &str) -> Self { Self::from_big(DafnyBigInt::from_dec(false, s)) }
+    fn hex(s: &str) -> Self { Self::from_big(DafnyBigInt::from_hex(s)) }
+    fn len_of(n: usize) -> Self { Self::S(n as i128) }
+    fn pow2(w: usize) -> Self {
+        if w < 127 { Self::S(1 << w) } else { Self::from_big(DafnyBigInt::from_i128(1).shl(w)) }
     }
-    fn from_str(s: &str) -> Self {
-        let clean: String = s.chars().filter(|&c| c != '_').collect();
-        let (neg, body) = clean.strip_prefix('-').map_or((false, clean.as_str()), |r| (true, r));
-        let (ip, fp_raw) = body.split_once('.').unwrap_or((body, ""));
-        let fp = fp_raw.trim_end_matches('0');
-        let digits = format!("{}{}", if ip.is_empty() { "0" } else { ip }, fp);
-        let num = DafnyBigInt::from_dec(neg, &digits);
-        let mut den_s = String::with_capacity(fp.len() + 1);
-        den_s.push('1');
-        for _ in 0..fp.len() { den_s.push('0'); }
-        Self { num, den: DafnyBigInt::from_dec(false, &den_s) }
+    fn to_big(&self) -> DafnyBigInt {
+        match self {
+            Self::S(v) => DafnyBigInt::from_i128(*v),
+            Self::B(b) => (**b).clone(),
+        }
     }
-    fn norm(self) -> Self { if self.num.is_zero() { Self::default() } else { self } }
-    fn is_integer(&self) -> bool {
-        if self.num.is_zero() { return true; }
-        let (_, r) = DafnyBigInt::div_rem_pos(&self.num.abs(), &self.den.abs());
-        r.is_zero()
+    fn is_neg(&self) -> bool {
+        match self {
+            Self::S(v) => *v < 0,
+            Self::B(b) => b.neg,
+        }
     }
-    fn floor_i128(&self) -> i128 {
-        let (q, r) = DafnyBigInt::div_rem_pos(&self.num.abs(), &self.den.abs());
-        let neg = self.num.neg != self.den.neg;
-        if neg {
-            let v = q.to_u128();
-            let adj = if r.is_zero() { v } else { v + 1 };
-            -(adj as i128)
-        } else {
-            q.to_u128() as i128
+    fn div_euclid(self, o: Self) -> Self {
+        if let (Self::S(a), Self::S(b)) = (&self, &o) {
+            assert!(*b != 0, "attempt to divide by zero");
+            if let std::option::Option::Some(q) = a.checked_div_euclid(*b) { return Self::S(q); }
+        }
+        Self::from_big(self.to_big().div_rem_euclid(&o.to_big()).0)
+    }
+    fn rem_euclid(self, o: Self) -> Self {
+        if let (Self::S(a), Self::S(b)) = (&self, &o) {
+            assert!(*b != 0, "attempt to calculate the remainder with a divisor of zero");
+            return Self::S(a.checked_rem_euclid(*b).unwrap_or(0));
+        }
+        Self::from_big(self.to_big().div_rem_euclid(&o.to_big()).1)
+    }
+    // The value modulo 2^w.
+    fn bv(self, w: usize) -> Self {
+        if let Self::S(v) = &self {
+            if w < 127 { return Self::S(v & ((1 << w) - 1)); }
+            if *v >= 0 { return self; }
+        }
+        self.rem_euclid(Self::pow2(w))
+    }
+    fn bv_not(self, w: usize) -> Self { Self::pow2(w) - Self::S(1) - self }
+    fn bv_shl(self, n: Self, w: usize) -> Self {
+        let n = usize::try_from(n).unwrap_or(w);
+        if n >= w { return Self::S(0); }
+        if let (Self::S(v), true) = (&self, w < 127) { return Self::S((v << n) & ((1 << w) - 1)); }
+        Self::from_big(self.to_big().shl(n)).bv(w)
+    }
+    fn bv_shr(self, n: Self) -> Self {
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
+        match &self {
+            Self::S(v) => Self::S(if n < 128 { v >> n } else { 0 }),
+            Self::B(b) => Self::from_big(b.shr(n)),
+        }
+    }
+    fn bv_rotl(self, n: Self, w: usize) -> Self {
+        if w == 0 { return Self::S(0); }
+        let n = usize::try_from(n.rem_euclid(Self::len_of(w))).unwrap_or(0);
+        self.clone().bv_shl(Self::len_of(n), w) | self.bv_shr(Self::len_of(w - n))
+    }
+    fn bv_rotr(self, n: Self, w: usize) -> Self {
+        if w == 0 { return Self::S(0); }
+        let n = usize::try_from(n.rem_euclid(Self::len_of(w))).unwrap_or(0);
+        self.bv_rotl(Self::len_of(w - n), w)
+    }
+}
+impl Default for DafnyInt {
+    fn default() -> Self { Self::S(0) }
+}
+impl PartialOrd for DafnyInt {
+    fn partial_cmp(&self, o: &Self) -> std::option::Option<Ordering> { std::option::Option::Some(self.cmp(o)) }
+}
+impl Ord for DafnyInt {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (Self::S(a), Self::S(b)) => a.cmp(b),
+            (Self::B(a), Self::B(b)) => a.cmp(b),
+            (Self::S(_), Self::B(b)) => if b.neg { Ordering::Greater } else { Ordering::Less },
+            (Self::B(a), Self::S(_)) => if a.neg { Ordering::Less } else { Ordering::Greater },
         }
     }
 }
-impl PartialEq for DafnyReal {
-    fn eq(&self, other: &Self) -> bool { self.num.mul(&other.den) == other.num.mul(&self.den) }
+macro_rules! impl_dafny_int_arith {
+    ($($tr:ident, $f:ident, $checked:ident);+) => {
+        $(impl std::ops::$tr for DafnyInt {
+            type Output = Self;
+            fn $f(self, o: Self) -> Self {
+                if let (Self::S(a), Self::S(b)) = (&self, &o) {
+                    if let std::option::Option::Some(r) = a.$checked(*b) { return Self::S(r); }
+                }
+                Self::from_big(DafnyBigInt::$f(&self.to_big(), &o.to_big()))
+            }
+        })+
+    };
 }
-impl Eq for DafnyReal {}
+impl_dafny_int_arith!(Add, add, checked_add; Sub, sub, checked_sub; Mul, mul, checked_mul);
+macro_rules! impl_dafny_int_bits {
+    ($($tr:ident, $f:ident, $op:tt);+) => {
+        $(impl std::ops::$tr for DafnyInt {
+            type Output = Self;
+            fn $f(self, o: Self) -> Self {
+                if let (Self::S(a), Self::S(b)) = (&self, &o) { return Self::S(a $op b); }
+                Self::from_big(self.to_big().bitop(&o.to_big(), |a, b| a $op b))
+            }
+        })+
+    };
+}
+impl_dafny_int_bits!(BitAnd, bitand, &; BitOr, bitor, |; BitXor, bitxor, ^);
+impl std::ops::Neg for DafnyInt {
+    type Output = Self;
+    fn neg(self) -> Self { Self::S(0) - self }
+}
+impl std::ops::AddAssign for DafnyInt {
+    fn add_assign(&mut self, o: Self) { *self = std::mem::take(self) + o; }
+}
+impl std::ops::SubAssign for DafnyInt {
+    fn sub_assign(&mut self, o: Self) { *self = std::mem::take(self) - o; }
+}
+impl TryFrom<DafnyInt> for usize {
+    type Error = ();
+    fn try_from(v: DafnyInt) -> std::result::Result<Self, ()> {
+        if let DafnyInt::S(s) = v { Self::try_from(s).map_err(|_| ()) } else { std::result::Result::Err(()) }
+    }
+}
+impl TryFrom<DafnyInt> for u32 {
+    type Error = ();
+    fn try_from(v: DafnyInt) -> std::result::Result<Self, ()> {
+        if let DafnyInt::S(s) = v { Self::try_from(s).map_err(|_| ()) } else { std::result::Result::Err(()) }
+    }
+}
+
+// A rational number in lowest terms with a positive denominator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DafnyReal { num: DafnyBigInt, den: DafnyBigInt }
+impl Default for DafnyReal {
+    fn default() -> Self { Self::from_int(DafnyInt::S(0)) }
+}
+impl DafnyReal {
+    fn new(mut num: DafnyBigInt, mut den: DafnyBigInt) -> Self {
+        assert!(!den.is_zero(), "attempt to divide by zero");
+        if den.neg { num = num.neg(); den = den.neg(); }
+        if den.is_one() { return Self { num, den }; }
+        let g = num.gcd(&den);
+        if g.is_one() { return Self { num, den }; }
+        let q = DafnyBigInt::div_rem_pos(&num.abs(), &g).0;
+        Self { num: if num.neg { q.neg() } else { q }, den: DafnyBigInt::div_rem_pos(&den, &g).0 }
+    }
+    fn from_int(v: DafnyInt) -> Self {
+        Self { num: v.to_big(), den: DafnyBigInt::from_i128(1) }
+    }
+    fn pow10(n: usize) -> DafnyBigInt { DafnyBigInt::from_dec(false, &format!("1{}", "0".repeat(n))) }
+    fn from_str(s: &str) -> Self {
+        let clean: String = s.chars().filter(|&c| c != '_').collect();
+        let (ip, fp) = clean.split_once('.').unwrap_or((clean.as_str(), ""));
+        Self::new(DafnyBigInt::from_dec(false, &format!("{ip}{fp}")), Self::pow10(fp.len()))
+    }
+    fn is_integer(&self) -> bool { self.den.is_one() }
+    fn floor(&self) -> DafnyInt { DafnyInt::from_big(self.num.div_rem_euclid(&self.den).0) }
+}
 impl PartialOrd for DafnyReal {
     fn partial_cmp(&self, other: &Self) -> std::option::Option<Ordering> { std::option::Option::Some(self.cmp(other)) }
 }
@@ -521,17 +728,12 @@ impl Ord for DafnyReal {
 impl Add for DafnyReal {
     type Output = Self;
     fn add(self, r: Self) -> Self {
-        if self.den == r.den { return Self::new(self.num.add(&r.num), self.den); }
-        let (q1, rem1) = DafnyBigInt::div_rem_pos(&r.den, &self.den);
-        if rem1.is_zero() { return Self::new(self.num.mul(&q1).add(&r.num), r.den); }
-        let (q2, rem2) = DafnyBigInt::div_rem_pos(&self.den, &r.den);
-        if rem2.is_zero() { return Self::new(self.num.add(&r.num.mul(&q2)), self.den); }
         Self::new(self.num.mul(&r.den).add(&r.num.mul(&self.den)), self.den.mul(&r.den))
     }
 }
 impl Sub for DafnyReal {
     type Output = Self;
-    fn sub(self, r: Self) -> Self { self.add(Self::new(r.num.neg(), r.den)) }
+    fn sub(self, r: Self) -> Self { self + -r }
 }
 impl Mul for DafnyReal {
     type Output = Self;
@@ -541,38 +743,29 @@ impl Div for DafnyReal {
     type Output = Self;
     fn div(self, r: Self) -> Self { Self::new(self.num.mul(&r.den), self.den.mul(&r.num)) }
 }
-impl Rem for DafnyReal { type Output = Self; fn rem(self, _r: Self) -> Self { self } }
 impl std::ops::Neg for DafnyReal {
     type Output = Self;
-    fn neg(self) -> Self { Self::new(self.num.neg(), self.den) }
+    fn neg(self) -> Self { Self { num: self.num.neg(), den: self.den } }
 }
 impl DafnyPrint for DafnyReal {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.num.is_zero() { return f.write_str("0.0"); }
-        let one = DafnyBigInt::from_i128(1);
-        if self.den == one { return write!(f, "{}.0", self.num.to_dec()); }
+        if self.den.is_one() { return write!(f, "{}.0", self.num.to_dec()); }
         let mut d = self.den.clone();
-        let (mut p2, mut p5) = (0_usize, 0_usize);
-        loop {
-            let (q, r) = d.div_u32(2);
-            if r == 0 { d = q; p2 += 1; } else { break; }
-        }
-        loop {
-            let (q, r) = d.div_u32(5);
-            if r == 0 { d = q; p5 += 1; } else { break; }
-        }
-        if d != one {
+        let mut strip = |p: u32| {
+            let mut n = 0_usize;
+            loop {
+                let (q, r) = d.div_u32(p);
+                if r != 0 { return n; }
+                d = q;
+                n += 1;
+            }
+        };
+        let k = strip(2).max(strip(5));
+        if !d.is_one() {
             return write!(f, "({}.0 / {}.0)", self.num.to_dec(), self.den.to_dec());
         }
-        let k = p2.max(p5);
-        let mut scaled = self.num.abs();
-        for _ in 0..(k - p2) { scaled = scaled.mul_u64(2); }
-        for _ in 0..(k - p5) { scaled = scaled.mul_u64(5); }
-        let mut dec = scaled.to_dec();
-        if dec.len() <= k {
-            let zeros = "0".repeat(k + 1 - dec.len());
-            dec = format!("{zeros}{dec}");
-        }
+        let scaled = DafnyBigInt::div_rem_pos(&self.num.abs().mul(&Self::pow10(k)), &self.den).0;
+        let dec = format!("{:0>w$}", scaled.to_dec(), w = k + 1);
         let cut = dec.len() - k;
         let sign = if self.num.neg { "-" } else { "" };
         write!(f, "{sign}{}.{}", &dec[..cut], &dec[cut..])
@@ -589,15 +782,15 @@ impl<T: 'static> DafnyClassName for Vec<T> {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct DafnyMdArray<T> {
-    dims: Vec<i128>,
+    dims: Vec<DafnyInt>,
     data: Vec<T>,
 }
 impl<T> DafnyMdArray<T> {
-    fn index(&self, idxs: &[i128]) -> usize {
+    fn index(&self, idxs: &[DafnyInt]) -> usize {
         let mut off = 0_usize;
         for (i, d) in idxs.iter().zip(self.dims.iter()) {
-            off = off * usize::try_from(*d).unwrap_or(0)
-                + usize::try_from(*i).expect("array index");
+            off = off * usize::try_from(d.clone()).unwrap_or(0)
+                + usize::try_from(i.clone()).expect("array index");
         }
         off
     }
@@ -700,62 +893,47 @@ impl<F: ?Sized> Default for DafnyFn<F> {
     fn default() -> Self { Self::null() }
 }
 
+// The multiplicity of each element, which is always positive.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct DafnyMultiSet<T: Ord + Clone>(BTreeMap<T, i128>);
+struct DafnyMultiSet<T: Ord + Clone>(BTreeMap<T, DafnyInt>);
 impl<T: Ord + Clone> DafnyMultiSet<T> {
     fn new() -> Self { Self(BTreeMap::new()) }
     fn from_vec(v: Vec<T>) -> Self {
         let mut m = BTreeMap::new();
-        for x in v { *m.entry(x).or_insert(0) += 1; }
+        for x in v { *m.entry(x).or_insert(DafnyInt::S(0)) += DafnyInt::S(1); }
         Self(m)
     }
-    fn from_set(s: BTreeSet<T>) -> Self {
-        let mut m = BTreeMap::new();
-        for x in s { m.insert(x, 1); }
-        Self(m)
-    }
-    fn len(&self) -> i128 { self.0.values().sum() }
-    fn contains(&self, k: &T) -> bool { self.0.get(k).copied().unwrap_or(0) > 0 }
-    fn count(&self, k: &T) -> i128 { self.0.get(k).copied().unwrap_or(0) }
-    fn update(mut self, k: T, cnt: i128) -> Self {
-        if cnt <= 0 { self.0.remove(&k); } else { self.0.insert(k, cnt); }
+    fn from_set(s: BTreeSet<T>) -> Self { Self(s.into_iter().map(|x| (x, DafnyInt::S(1))).collect()) }
+    fn len(&self) -> DafnyInt { self.0.values().cloned().fold(DafnyInt::S(0), |a, b| a + b) }
+    fn contains(&self, k: &T) -> bool { self.0.contains_key(k) }
+    fn count(&self, k: &T) -> DafnyInt { self.0.get(k).cloned().unwrap_or_default() }
+    fn update(mut self, k: T, cnt: DafnyInt) -> Self {
+        if cnt <= DafnyInt::S(0) { self.0.remove(&k); } else { self.0.insert(k, cnt); }
         self
     }
     fn union(&self, other: &Self) -> Self {
         let mut m = self.0.clone();
-        for (k, v) in &other.0 { *m.entry(k.clone()).or_insert(0) += v; }
+        for (k, v) in &other.0 { *m.entry(k.clone()).or_default() += v.clone(); }
         Self(m)
     }
     fn inter(&self, other: &Self) -> Self {
-        let mut m = BTreeMap::new();
-        for (k, &v) in &self.0 {
-            let mn = v.min(other.count(k));
-            if mn > 0 { m.insert(k.clone(), mn); }
-        }
-        Self(m)
+        let common = self.0.iter().filter(|(k, _)| other.contains(k));
+        Self(common.map(|(k, v)| (k.clone(), v.clone().min(other.count(k)))).collect())
     }
     fn diff(&self, other: &Self) -> Self {
-        let mut m = BTreeMap::new();
-        for (k, &v) in &self.0 {
-            let rem = v - other.count(k);
-            if rem > 0 { m.insert(k.clone(), rem); }
-        }
-        Self(m)
+        let rest = self.0.iter().map(|(k, v)| (k.clone(), v.clone() - other.count(k)));
+        Self(rest.filter(|(_, n)| *n > DafnyInt::S(0)).collect())
     }
-    fn is_disjoint(&self, other: &Self) -> bool {
-        self.0.iter().all(|(k, &cnt)| cnt == 0 || other.count(k) == 0)
-    }
+    fn is_disjoint(&self, other: &Self) -> bool { self.0.keys().all(|k| !other.contains(k)) }
     fn is_submultiset(&self, other: &Self) -> bool {
-        self.0.iter().all(|(k, &v)| v <= other.count(k))
+        self.0.iter().all(|(k, v)| *v <= other.count(k))
     }
     fn is_proper_submultiset(&self, other: &Self) -> bool {
         self.len() < other.len() && self.is_submultiset(other)
     }
     fn map_keys<U: Ord + Clone>(&self, f: impl Fn(&T) -> U) -> DafnyMultiSet<U> {
         let mut m = BTreeMap::new();
-        for (k, &cnt) in &self.0 {
-            if cnt > 0 { *m.entry(f(k)).or_insert(0) += cnt; }
-        }
+        for (k, cnt) in &self.0 { *m.entry(f(k)).or_insert(DafnyInt::S(0)) += cnt.clone(); }
         DafnyMultiSet(m)
     }
 }
@@ -763,30 +941,29 @@ impl<T: Ord + Clone + DafnyPrint> DafnyPrint for DafnyMultiSet<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "multiset{{")?;
         let mut first = true;
-        for (k, &cnt) in &self.0 {
-            for _ in 0..cnt {
+        for (k, cnt) in &self.0 {
+            let mut n = DafnyInt::S(0);
+            while n < *cnt {
                 if !first { write!(f, ", ")?; }
                 first = false;
                 k.fmt_dafny(f)?;
+                n += DafnyInt::S(1);
             }
         }
         write!(f, "}}")
     }
 }
 
-fn dafny_div(a: i128, b: i128) -> i128 { a.div_euclid(b) }
-fn dafny_mod(a: i128, b: i128) -> i128 { a.rem_euclid(b) }
-
 fn dafny_seq_concat<T: Clone>(mut a: Vec<T>, b: Vec<T>) -> Vec<T> {
     a.extend(b);
     a
 }
-fn dafny_seq_slice<T: Clone>(v: &[T], start: i128, end: i128) -> Vec<T> {
-    let s = usize::try_from(start.max(0)).unwrap_or(0).min(v.len());
-    let e = usize::try_from(end.max(0)).unwrap_or(v.len()).min(v.len());
-    if e < s { Vec::new() } else { v[s..e].to_vec() }
+fn dafny_seq_slice<T: Clone>(v: &[T], start: DafnyInt, end: std::option::Option<DafnyInt>) -> Vec<T> {
+    let s = usize::try_from(start).expect("slice start");
+    let e = end.map_or(v.len(), |e| usize::try_from(e).expect("slice end"));
+    v[s..e].to_vec()
 }
-fn dafny_seq_update<T: Clone>(mut v: Vec<T>, idx: i128, val: T) -> Vec<T> {
+fn dafny_seq_update<T: Clone>(mut v: Vec<T>, idx: DafnyInt, val: T) -> Vec<T> {
     let i = usize::try_from(idx).expect("seq index out of bounds");
     v[i] = val;
     v
@@ -2598,12 +2775,12 @@ fn emit_for_stmt(
     let ss = rust_expr(g, spec.start)?;
     let loop_lbl = g.ctx.fresh_tmp("'_for");
     let step_lbl = g.ctx.fresh_tmp("'_step");
-    g.ctx.line(&format!("let mut {vname}: i128 = {ss};"));
+    g.ctx.line(&format!("let mut {vname}: DafnyInt = {ss};"));
     let limit_var = match spec.end {
         Some(end_e) => {
             let es = rust_expr(g, end_e)?;
             let lv = g.ctx.fresh_tmp("_for_end");
-            g.ctx.line(&format!("let {lv}: i128 = {es};"));
+            g.ctx.line(&format!("let {lv}: DafnyInt = {es};"));
             Some(lv)
         }
         None => None,
@@ -2630,7 +2807,7 @@ fn emit_for_stmt(
             .map_or(Ok(()), |b| emit_method_stmt_seq(g, b, all_returns, false));
         g.ctx.dedent();
         g.ctx.line("}");
-        g.ctx.line(&format!("{vname} += 1;"));
+        g.ctx.line(&format!("{vname} += DafnyInt::S(1);"));
         g.ctx.dedent();
         g.ctx.line("}");
         g.ctx.loop_stack.pop();
@@ -2650,7 +2827,7 @@ fn emit_for_stmt(
             g.ctx.line(&format!("{loop_lbl}: loop {{"));
         }
         g.ctx.indent();
-        g.ctx.line(&format!("{vname} -= 1;"));
+        g.ctx.line(&format!("{vname} -= DafnyInt::S(1);"));
         let res = spec
             .body
             .map_or(Ok(()), |b| emit_method_stmt_seq(g, b, all_returns, false));
@@ -2749,12 +2926,14 @@ const fn is_catch_all(pattern: &TypedPattern) -> bool {
     matches!(pattern, TypedPattern::Wildcard(_, _) | TypedPattern::Var(_))
 }
 
-fn pattern_has_boxed_subpat(cp: &CompiledProgram<'_>, pat: &TypedPattern) -> bool {
+/// Whether a Rust `match` cannot express `pat`: it tests a literal, or looks into a box or a lazy value.
+fn pattern_needs_guards(cp: &CompiledProgram<'_>, pat: &TypedPattern) -> bool {
     match pat {
-        TypedPattern::Wildcard(_, _) | TypedPattern::Var(_) | TypedPattern::Lit(_) => false,
-        TypedPattern::Tuple { elems, .. } => elems.iter().any(|e| pattern_has_boxed_subpat(cp, e)),
+        TypedPattern::Wildcard(_, _) | TypedPattern::Var(_) => false,
+        TypedPattern::Lit(_) => true,
+        TypedPattern::Tuple { elems, .. } => elems.iter().any(|e| pattern_needs_guards(cp, e)),
         TypedPattern::Or { left, right, .. } => {
-            pattern_has_boxed_subpat(cp, left) || pattern_has_boxed_subpat(cp, right)
+            pattern_needs_guards(cp, left) || pattern_needs_guards(cp, right)
         }
         TypedPattern::Ctor {
             datatype,
@@ -2780,7 +2959,7 @@ fn pattern_has_boxed_subpat(cp: &CompiledProgram<'_>, pat: &TypedPattern) -> boo
                 .any(|(f, p)| {
                     (!matches!(p, TypedPattern::Wildcard(_, _))
                         && is_boxed_field(cp, *datatype, &f.ty))
-                        || pattern_has_boxed_subpat(cp, p)
+                        || pattern_needs_guards(cp, p)
                 })
         }
     }
@@ -2794,10 +2973,10 @@ fn emit_match_stmt(
     in_tail: bool,
 ) -> Result<(), String> {
     let sc = rust_expr(g, scrutinee)?;
-    let needs_unbox = cases
+    let needs_guards = cases
         .iter()
-        .any(|c| pattern_has_boxed_subpat(g.ctx.cp, &c.pattern));
-    if !needs_unbox {
+        .any(|c| pattern_needs_guards(g.ctx.cp, &c.pattern));
+    if !needs_guards {
         let sc_match = rust_match_scrutinee(g.ctx.cp, &scrutinee.ty, sc);
         g.ctx.line(&format!("match {sc_match} {{"));
         g.ctx.indent();
@@ -2919,7 +3098,11 @@ fn emit_rust_pattern_guard(
                     let tmp = g.ctx.fresh_tmp("_pf");
                     field_binds.push(format!("{fname}: {tmp}"));
                     let boxed = is_boxed_field(g.ctx.cp, *datatype, &f.ty);
-                    let access = if boxed { format!("(**{tmp})") } else { tmp };
+                    let access = if boxed {
+                        format!("(**{tmp})")
+                    } else {
+                        format!("(*{tmp})")
+                    };
                     sub_checks.push((access, subpat));
                 }
             }
@@ -3397,8 +3580,8 @@ pub(crate) fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -
             .proxy_type_params
             .get(id)
             .cloned()
-            .unwrap_or_else(|| "i128".to_owned()),
-        _ => "i128".to_owned(),
+            .unwrap_or_else(|| "DafnyInt".to_owned()),
+        _ => "DafnyInt".to_owned(),
     }
 }
 
@@ -3431,7 +3614,7 @@ pub(crate) fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, Strin
     }
     match cp.unwrap_ty(eff_ty) {
         Ty::Bool => Ok("false".to_owned()),
-        Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("0_i128".to_owned()),
+        Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("DafnyInt::S(0)".to_owned()),
         Ty::Real => Ok("DafnyReal::default()".to_owned()),
         Ty::Char => Ok("'D'".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
@@ -3560,7 +3743,7 @@ fn rust_default_array(
         format!("DafnyRef::new(Vec::<{ety}>::new())")
     } else {
         format!(
-            "DafnyRef::new(DafnyMdArray::<{ety}> {{ dims: vec![0; {dims}], data: Vec::new() }})"
+            "DafnyRef::new(DafnyMdArray::<{ety}> {{ dims: vec![DafnyInt::S(0); {dims}], data: Vec::new() }})"
         )
     }
 }
@@ -3569,7 +3752,7 @@ fn rust_pattern(g: &mut RustGen<'_>, pat: &TypedPattern) -> Result<String, Strin
     match pat {
         TypedPattern::Wildcard(_, _) => Ok("_".to_owned()),
         TypedPattern::Var(v) => Ok(g.ctx.local_name(v)),
-        TypedPattern::Lit(e) => rust_expr(g, e),
+        TypedPattern::Lit(_) => Err("a literal pattern needs a guard in Rust codegen".to_owned()),
         TypedPattern::Ctor {
             datatype,
             ctor_idx,
@@ -3703,7 +3886,7 @@ pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             let ins = rust_expr(g, inner)?;
             match g.ctx.cp.unwrap_ty(&inner.ty) {
                 Ty::MultiSet(_) => Ok(format!("{ins}.len()")),
-                _ => Ok(format!("({ins}.len() as i128)")),
+                _ => Ok(format!("DafnyInt::len_of({ins}.len())")),
             }
         }
         TypedExprKind::Unary { op, expr: inner } => rust_unary_expr(g, *op, inner, &expr.ty),
@@ -3848,25 +4031,16 @@ fn rust_unary_expr(
     expr_ty: &Ty,
 ) -> Result<String, String> {
     let inner_ty = g.ctx.cp.unwrap_ty(&inner.ty);
-    if op == UnOp::Neg
-        && !matches!(inner_ty, Ty::BitVec(_))
-        && let TypedExprKind::IntLit(lit_s) = &inner.kind
-        && parse_rust_int_u128(lit_s) == std::option::Option::Some(1_u128 << 127)
-    {
-        return Ok("i128::MIN".to_owned());
-    }
     let s = rust_expr(g, inner)?;
     match op {
-        UnOp::Neg if matches!(inner_ty, Ty::BitVec(_)) => Ok(rust_mask_bv(
-            &format!("({s}).wrapping_neg()"),
-            expr_ty,
-            g.ctx.cp,
-        )),
-        UnOp::Neg => Ok(format!("-({s})")),
-        UnOp::Not | UnOp::BitNot if matches!(inner_ty, Ty::BitVec(_)) => {
-            Ok(rust_mask_bv(&format!("!({s})"), expr_ty, g.ctx.cp))
+        UnOp::Neg if matches!(inner_ty, Ty::BitVec(_)) => {
+            Ok(rust_mask_bv(&format!("-({s})"), expr_ty, g.ctx.cp))
         }
-        UnOp::Not | UnOp::BitNot => Ok(format!("!({s})")),
+        UnOp::Neg => Ok(format!("-({s})")),
+        UnOp::Not | UnOp::BitNot => match inner_ty {
+            Ty::BitVec(w) => Ok(format!("({s}).bv_not({w})")),
+            _ => Ok(format!("!({s})")),
+        },
     }
 }
 
@@ -4019,7 +4193,7 @@ fn rust_set_display(
         }
         let elem_ty = match g.ctx.cp.unwrap_ty(ty) {
             Ty::Set(inner) | Ty::ISet(inner) => rust_ty(g.ctx.cp, &g.ctx, inner),
-            _ => "i128".to_owned(),
+            _ => "DafnyInt".to_owned(),
         };
         Ok(format!("BTreeSet::<{elem_ty}>::new()"))
     } else {
@@ -4040,7 +4214,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             if elems.is_empty() {
                 let elem_ty = match g.ctx.cp.unwrap_ty(&expr.ty) {
                     Ty::Seq(inner) => rust_ty(g.ctx.cp, &g.ctx, inner),
-                    _ => "i128".to_owned(),
+                    _ => "DafnyInt".to_owned(),
                 };
                 Ok(format!("Vec::<{elem_ty}>::new()"))
             } else {
@@ -4058,7 +4232,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             let ls = rust_expr(g, len)?;
             let is = rust_expr(g, init)?;
             Ok(format!(
-                "{{ let _n = usize::try_from({ls}).unwrap_or(0); let _f = {is}; (0.._n).map(|_i| _f(_i as i128)).collect::<Vec<_>>() }}"
+                "{{ let _n = usize::try_from({ls}).unwrap_or(0); let _f = {is}; (0.._n).map(|_i| _f(DafnyInt::len_of(_i))).collect::<Vec<_>>() }}"
             ))
         }
         TypedExprKind::SetDisplay { is_iset, elems } => {
@@ -4076,7 +4250,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                 } else {
                     let elem_ty = match g.ctx.cp.unwrap_ty(&expr.ty) {
                         Ty::MultiSet(inner) => rust_ty(g.ctx.cp, &g.ctx, inner),
-                        _ => "i128".to_owned(),
+                        _ => "DafnyInt".to_owned(),
                     };
                     Ok(format!("DafnyMultiSet::<{elem_ty}>::new()"))
                 }
@@ -4108,7 +4282,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                     Ty::Map(k, v) | Ty::IMap(k, v) => {
                         (rust_ty(g.ctx.cp, &g.ctx, k), rust_ty(g.ctx.cp, &g.ctx, v))
                     }
-                    _ => ("i128".to_owned(), "i128".to_owned()),
+                    _ => ("DafnyInt".to_owned(), "DafnyInt".to_owned()),
                 };
                 Ok(format!("BTreeMap::<{kt}, {vt}>::new()"))
             } else {
@@ -4214,24 +4388,24 @@ pub(crate) fn rust_cast_str(
     let to_u = g.ctx.cp.unwrap_ty(to);
     match (g.ctx.cp.unwrap_ty(from_ty), to_u) {
         (Ty::Char, Ty::BitVec(_)) => Ok(rust_mask_bv(
-            &format!("({ins} as u32 as i128)"),
+            &format!("DafnyInt::S(({ins}) as u32 as i128)"),
             to,
             g.ctx.cp,
         )),
-        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("({ins} as u32 as i128)")),
+        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("DafnyInt::S(({ins}) as u32 as i128)")),
         (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::Char) => Ok(format!(
             "char::from_u32(u32::try_from({ins}).unwrap_or(0)).unwrap_or('\\0')"
         )),
-        (Ty::Char, Ty::Real) => Ok(format!("DafnyReal::from_i128(({ins}) as u32 as i128)")),
+        (Ty::Char, Ty::Real) => Ok(format!(
+            "DafnyReal::from_int(DafnyInt::S(({ins}) as u32 as i128))"
+        )),
         (Ty::Real, Ty::Real) => Ok(ins.to_owned()),
         (Ty::Real, Ty::Char) => Ok(format!(
-            "char::from_u32(u32::try_from(({ins}).floor_i128()).unwrap_or(0)).unwrap_or('\\0')"
+            "char::from_u32(u32::try_from(({ins}).floor()).unwrap_or(0)).unwrap_or('\\0')"
         )),
-        (_, Ty::Real) => Ok(format!("DafnyReal::from_i128({ins})")),
-        (Ty::Real, Ty::BitVec(_)) => {
-            Ok(rust_mask_bv(&format!("({ins}).floor_i128()"), to, g.ctx.cp))
-        }
-        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("({ins}).floor_i128()")),
+        (_, Ty::Real) => Ok(format!("DafnyReal::from_int({ins})")),
+        (Ty::Real, Ty::BitVec(_)) => Ok(rust_mask_bv(&format!("({ins}).floor()"), to, g.ctx.cp)),
+        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("({ins}).floor()")),
         (_, Ty::BitVec(_)) => Ok(rust_mask_bv(ins, to, g.ctx.cp)),
         _ => crate::rust_poly::rust_coerce(g, ins, from_ty, to),
     }
@@ -4519,8 +4693,8 @@ fn rust_field_read_expr(
         let rs = rust_expr(g, receiver)?;
         match field {
             "IsNat" => Ok("true".to_owned()),
-            "IsLimit" => Ok(format!("(({rs}) == 0_i128)")),
-            "IsSucc" => Ok(format!("(({rs}) > 0_i128)")),
+            "IsLimit" => Ok(format!("(({rs}) == DafnyInt::S(0))")),
+            "IsSucc" => Ok(format!("(({rs}) > DafnyInt::S(0))")),
             "Offset" => Ok(format!("({rs})")),
             _ => Err(format!("unknown ORDINAL member `{field}` in Rust codegen")),
         }
@@ -4618,9 +4792,9 @@ fn rust_call_and_heap_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<Stri
                 g.ctx.cp.unwrap_ty(&receiver.ty),
                 Ty::Array { dims, .. } if *dims >= 2
             ) {
-                Ok(format!("({rs}.borrow().dims[{dim}])"))
+                Ok(format!("({rs}.borrow().dims[{dim}].clone())"))
             } else {
-                Ok(format!("({rs}.borrow().len() as i128)"))
+                Ok(format!("DafnyInt::len_of({rs}.borrow().len())"))
             }
         }
         TypedExprKind::NewObject { .. } | TypedExprKind::NewArray { .. } => {
@@ -4928,7 +5102,7 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 ));
             }
             let idx0 = match indices.first() {
-                None => "0_i128".to_owned(),
+                None => "DafnyInt::S(0)".to_owned(),
                 Some(i) => rust_expr(g, i)?,
             };
             match g.ctx.cp.unwrap_ty(&receiver.ty) {
@@ -4973,12 +5147,12 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             end,
         } => {
             let ss = match start.as_ref() {
-                None => "0_i128".to_owned(),
+                None => "DafnyInt::S(0)".to_owned(),
                 Some(s) => rust_expr(g, s)?,
             };
             let es = match end.as_ref() {
-                None => "i128::MAX".to_owned(),
-                Some(e) => rust_expr(g, e)?,
+                None => "std::option::Option::None".to_owned(),
+                Some(e) => format!("std::option::Option::Some({})", rust_expr(g, e)?),
             };
             let r_s = rust_expr(g, receiver)?;
             if matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Array { .. }) {
@@ -5002,7 +5176,7 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 MapMemberKind::Items => Ok(format!("{rs}.into_iter().collect::<BTreeSet<_>>()")),
             }
         }
-        TypedExprKind::RealFloor(inner) => Ok(format!("({}).floor_i128()", rust_expr(g, inner)?)),
+        TypedExprKind::RealFloor(inner) => Ok(format!("({}).floor()", rust_expr(g, inner)?)),
         _ => Err("internal error in rust_index_and_member_expr".to_owned()),
     }
 }
@@ -5014,10 +5188,10 @@ fn rust_match_expr(
     expr_ty: &Ty,
 ) -> Result<String, String> {
     let sc = rust_expr(g, scrutinee)?;
-    let needs_unbox = cases
+    let needs_guards = cases
         .iter()
-        .any(|c| pattern_has_boxed_subpat(g.ctx.cp, &c.pattern));
-    if !needs_unbox {
+        .any(|c| pattern_needs_guards(g.ctx.cp, &c.pattern));
+    if !needs_guards {
         let sc_match = rust_match_scrutinee(g.ctx.cp, &scrutinee.ty, sc);
         let mut arms = Vec::with_capacity(cases.len() + 1);
         let mut has_wildcard = false;
@@ -5158,11 +5332,7 @@ fn rust_binary_parts(
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("dafny_set_union({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("({ls}.union(&{rs}))")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("dafny_map_union({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(rust_mask_bv(
-                &format!("({ls}).wrapping_add({rs})"),
-                lty_raw,
-                cp,
-            )),
+            Ty::BitVec(_) => Ok(rust_mask_bv(&format!("({ls}) + ({rs})"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) + ({rs}))")),
         },
         BinOp::Sub => match lty {
@@ -5172,21 +5342,13 @@ fn rust_binary_parts(
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("dafny_set_diff(&({ls}), &({rs}))")),
             Ty::MultiSet(_) => Ok(format!("({ls}.diff(&{rs}))")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("dafny_map_diff({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(rust_mask_bv(
-                &format!("({ls}).wrapping_sub({rs})"),
-                lty_raw,
-                cp,
-            )),
+            Ty::BitVec(_) => Ok(rust_mask_bv(&format!("({ls}) - ({rs})"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) - ({rs}))")),
         },
         BinOp::Mul => match lty {
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("dafny_set_inter(&({ls}), &({rs}))")),
             Ty::MultiSet(_) => Ok(format!("({ls}.inter(&{rs}))")),
-            Ty::BitVec(_) => Ok(rust_mask_bv(
-                &format!("({ls}).wrapping_mul({rs})"),
-                lty_raw,
-                cp,
-            )),
+            Ty::BitVec(_) => Ok(rust_mask_bv(&format!("({ls}) * ({rs})"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) * ({rs}))")),
         },
         BinOp::Div => match lty {
@@ -5194,19 +5356,17 @@ fn rust_binary_parts(
             _ => Ok(format!("dafny_div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("dafny_mod({ls}, {rs})")),
-        BinOp::ShiftLeft => {
-            if matches!(lty, Ty::BitVec(_)) {
-                Ok(rust_mask_bv(
-                    &format!("({ls}).wrapping_shl(u32::try_from({rs}).unwrap_or(0))"),
-                    lty_raw,
-                    cp,
-                ))
-            } else {
-                Ok(format!("(({ls}) << ({rs}))"))
-            }
+        BinOp::ShiftLeft | BinOp::ShiftRight | BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            let Ty::BitVec(w) = lty else {
+                return Err("shift of a value that is not a bit-vector in Rust codegen".to_owned());
+            };
+            Ok(match op {
+                BinOp::ShiftLeft => format!("({ls}).bv_shl({rs}, {w})"),
+                BinOp::ShiftRight => format!("({ls}).bv_shr({rs})"),
+                BinOp::BvRotateLeft => format!("({ls}).bv_rotl({rs}, {w})"),
+                _ => format!("({ls}).bv_rotr({rs}, {w})"),
+            })
         }
-        BinOp::ShiftRight => Ok(format!("(({ls}) >> ({rs}))")),
-        BinOp::BvRotateLeft | BinOp::BvRotateRight => Ok(rust_bv_rotate(op, lty_raw, ls, rs, cp)),
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
@@ -5214,30 +5374,6 @@ fn rust_binary_parts(
             "decreases relation operator is not supported in executable Rust codegen".to_owned(),
         ),
     }
-}
-
-fn rust_bv_rotate(op: BinOp, ty: &Ty, ls: &str, rs: &str, cp: &CompiledProgram<'_>) -> String {
-    let Ty::BitVec(w) = cp.unwrap_ty(ty) else {
-        return format!("({ls})");
-    };
-    let w = *w;
-    if w == 0 {
-        return "0_i128".to_owned();
-    }
-    let w_eff = w.min(128);
-    let mask = if w_eff == 128 {
-        "u128::MAX".to_owned()
-    } else {
-        format!("((1_u128 << {w_eff}) - 1)")
-    };
-    let rot = if op == BinOp::BvRotateLeft {
-        format!("((_v << _s) | (_v >> ({w_eff} - _s)))")
-    } else {
-        format!("((_v >> _s) | (_v << ({w_eff} - _s)))")
-    };
-    format!(
-        "{{ let _m: u128 = {mask}; let _v: u128 = (({ls}) as u128) & _m; let _s: u32 = u32::try_from(({rs}).rem_euclid({w}_i128)).unwrap_or(0) % {w_eff}; if _s == 0 {{ _v as i128 }} else {{ ({rot} & _m) as i128 }} }}"
-    )
 }
 
 fn rust_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, String> {
@@ -5333,7 +5469,7 @@ fn rust_new_array_expr(
             Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. }) => {
                 let f_s = rust_expr(g, e)?;
                 Ok(format!(
-                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| _f(_i as i128)).collect::<Vec<_>>() }})"
+                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| _f(DafnyInt::len_of(_i))).collect::<Vec<_>>() }})"
                 ))
             }
             _ => {
@@ -5350,7 +5486,7 @@ fn rust_new_array_expr(
     for (i, d) in dims.iter().enumerate() {
         let dv = g.ctx.fresh_tmp(&format!("_d{i}"));
         let ds = rust_expr(g, d)?;
-        let _ = write!(dim_binds, "let {dv}: i128 = {ds}; ");
+        let _ = write!(dim_binds, "let {dv}: DafnyInt = {ds}; ");
         dim_vars.push(dv);
         idx_vars.push(g.ctx.fresh_tmp(&format!("_i{i}")));
     }
@@ -5365,9 +5501,14 @@ fn rust_new_array_expr(
         );
         let mut loop_head = String::new();
         for (dv, iv) in dim_vars.iter().zip(idx_vars.iter()) {
-            let _ = write!(loop_head, "for {iv} in 0..{dv} {{ ");
+            let _ = write!(
+                loop_head,
+                "for {iv} in 0..usize::try_from({dv}.clone()).unwrap_or(0) {{ "
+            );
         }
-        let call_args: Vec<String> = idx_vars.clone();
+        let call_args: Vec<String> = (idx_vars.iter())
+            .map(|v| format!("DafnyInt::len_of({v})"))
+            .collect();
         let closes = "}".repeat(dim_vars.len());
         format!(
             "{loop_head}_data.push({f_tmp}({})); {closes} _data",
@@ -5377,13 +5518,17 @@ fn rust_new_array_expr(
         let val = rust_default(g, elem_ty)?;
         let prods: Vec<String> = dim_vars
             .iter()
-            .map(|d| format!("usize::try_from({d}).unwrap_or(0)"))
+            .map(|d| format!("usize::try_from({d}.clone()).unwrap_or(0)"))
             .collect();
         format!("vec![{val}; {}]", prods.join(" * "))
     };
     Ok(format!(
         "DafnyRef::new({{ {dim_binds}DafnyMdArray {{ dims: vec![{}], data: {{ {data_expr} }} }} }})",
-        dim_vars.join(", ")
+        dim_vars
+            .iter()
+            .map(|d| format!("{d}.clone()"))
+            .collect::<Vec<_>>()
+            .join(", ")
     ))
 }
 
@@ -5609,10 +5754,10 @@ fn emit_rust_tail_match_expr(
     tt: &RustTailTarget,
 ) -> Result<(), String> {
     let sc = rust_expr(g, scrutinee)?;
-    let needs_unbox = cases
+    let needs_guards = cases
         .iter()
-        .any(|c| pattern_has_boxed_subpat(g.ctx.cp, &c.pattern));
-    if !needs_unbox {
+        .any(|c| pattern_needs_guards(g.ctx.cp, &c.pattern));
+    if !needs_guards {
         g.ctx.line(&format!("match ({sc}) {{"));
         g.ctx.indent();
         let mut has_wildcard = false;
@@ -5668,14 +5813,14 @@ fn emit_rust_int_domain_step(
             let start_s = if *lo_inc {
                 lo_s
             } else {
-                format!("(({lo_s}) + 1)")
+                format!("(({lo_s}) + DafnyInt::S(1))")
             };
             let hi_s = rust_expr(g, hi)?;
             let hi_var = g.ctx.fresh_tmp("_hi");
             let first_var = g.ctx.fresh_tmp("_f");
             let cmp = if *hi_inc { "<=" } else { "<" };
             opens.push(format!(
-                "let {hi_var}: i128 = {hi_s}; let mut {cand_var}: i128 = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += 1; }} if !({cand_var} {cmp} {hi_var}) {{ break; }}"
+                "let {hi_var}: DafnyInt = {hi_s}; let mut {cand_var}: DafnyInt = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += DafnyInt::S(1); }} if !({cand_var} {cmp} {hi_var}) {{ break; }}"
             ));
             Ok(Some(1))
         }
@@ -5684,11 +5829,11 @@ fn emit_rust_int_domain_step(
             let start_s = if *lo_inc {
                 lo_s
             } else {
-                format!("(({lo_s}) + 1)")
+                format!("(({lo_s}) + DafnyInt::S(1))")
             };
             let first_var = g.ctx.fresh_tmp("_f");
             opens.push(format!(
-                "let mut {cand_var}: i128 = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += 1; }}"
+                "let mut {cand_var}: DafnyInt = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += DafnyInt::S(1); }}"
             ));
             Ok(Some(1))
         }
@@ -5697,18 +5842,18 @@ fn emit_rust_int_domain_step(
             let end_s = if *hi_inc {
                 hi_s
             } else {
-                format!("(({hi_s}) - 1)")
+                format!("(({hi_s}) - DafnyInt::S(1))")
             };
             let first_var = g.ctx.fresh_tmp("_f");
             opens.push(format!(
-                "let mut {cand_var}: i128 = {end_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} -= 1; }}"
+                "let mut {cand_var}: DafnyInt = {end_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} -= DafnyInt::S(1); }}"
             ));
             Ok(Some(1))
         }
         BinderDomain::IntUnbounded => {
             let step_var = g.ctx.fresh_tmp("_step");
             opens.push(format!(
-                "let mut {step_var}: i128 = 0; let mut {cand_var}: i128 = 0; loop {{ if {step_var} > 0 {{ {cand_var} = if ({step_var} & 1) == 0 {{ -({step_var} >> 1) }} else {{ ({step_var} + 1) >> 1 }}; }} {step_var} += 1;"
+                "let mut {step_var}: i128 = 0; let mut {cand_var} = DafnyInt::S(0); loop {{ if {step_var} > 0 {{ {cand_var} = DafnyInt::S(if ({step_var} & 1) == 0 {{ -({step_var} >> 1) }} else {{ ({step_var} + 1) >> 1 }}); }} {step_var} += 1;"
             ));
             Ok(Some(1))
         }
@@ -5741,7 +5886,7 @@ fn emit_rust_domain_collection_step(
         Ty::MultiSet(_) => {
             let cnt = g.ctx.fresh_tmp("_cnt");
             opens.push(format!(
-                "for ({loop_var}, {cnt}) in ({cs}).0 {{ if {cnt} > 0 {{"
+                "for ({loop_var}, {cnt}) in ({cs}).0 {{ if {cnt} > DafnyInt::S(0) {{"
             ));
             2
         }
@@ -5799,8 +5944,9 @@ fn emit_rust_domain_step(
         BinderDomain::Char => Err(crate::unsupported_in_rust("EmitCharBoundedPool")),
         BinderDomain::BitVec(w) => {
             let lim = g.ctx.fresh_tmp("_bv_lim");
+            let first_var = g.ctx.fresh_tmp("_f");
             opens.push(format!(
-                "let {lim}: i128 = 1_i128.checked_shl({w}).unwrap_or(i128::MAX); for {cand_var} in 0_i128..{lim} {{"
+                "let {lim} = DafnyInt::pow2({w}); let mut {cand_var} = DafnyInt::S(0); let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += DafnyInt::S(1); }} if !({cand_var} < {lim}) {{ break; }}"
             ));
             Ok(Some(1))
         }
@@ -5874,7 +6020,7 @@ fn emit_rust_domain_loops(
         };
         closes += added;
         if assign_existing {
-            opens.push(format!("{bname} = {cand_var};"));
+            opens.push(format!("{bname} = {cand_var}.clone();"));
         }
         let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
         if idx + 1 < binders.len() {
@@ -6034,7 +6180,7 @@ fn rust_quantifier(
     if let Some(coll) = empty_collection_quantifier(kind, binders, range, body) {
         let cs = rust_expr(g, coll)?;
         return match g.ctx.cp.unwrap_ty(&coll.ty) {
-            Ty::MultiSet(_) => Ok(format!("({cs}.len() == 0_i128)")),
+            Ty::MultiSet(_) => Ok(format!("({cs}.len() == DafnyInt::S(0))")),
             _ => Ok(format!("{cs}.is_empty()")),
         };
     }
@@ -6083,17 +6229,10 @@ fn rust_quantifier(
     ))
 }
 
+/// Brings the integer `expr_s` into the range of the bit-vector type `ty`.
 fn rust_mask_bv(expr_s: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
     if let Ty::BitVec(w) = cp.unwrap_ty(ty) {
-        if *w == 0 {
-            "0_i128".to_owned()
-        } else if *w < 127 {
-            format!("(({expr_s}) & ((1_i128 << {w}) - 1))")
-        } else if *w == 127 {
-            format!("(({expr_s}) & i128::MAX)")
-        } else {
-            expr_s.to_owned()
-        }
+        format!("({expr_s}).bv({w})")
     } else {
         expr_s.to_owned()
     }
@@ -6241,7 +6380,7 @@ fn turbofish_suffix_force(g: &RustGen<'_>, expected_arity: usize, type_args: &[T
             if ty_safe_for_turbofish(g.ctx.cp, t, &g.in_scope_type_params) {
                 rust_ty(g.ctx.cp, &g.ctx, t)
             } else {
-                "i128".to_owned()
+                "DafnyInt".to_owned()
             }
         })
         .collect();
@@ -6474,17 +6613,6 @@ fn rust_fn_value_recv(
     }
 }
 
-fn parse_rust_int_u128(s: &str) -> std::option::Option<u128> {
-    let clean: String = s.chars().filter(|&c| c != '_').collect();
-    clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-        .map_or_else(
-            || clean.parse::<u128>().ok(),
-            |hex| u128::from_str_radix(hex, 16).ok(),
-        )
-}
-
 struct MethodCallTarget<'a> {
     mname: &'a str,
     targs: &'a str,
@@ -6585,12 +6713,17 @@ fn format_method_call_expr(
 }
 
 fn rust_int_lit(s: &str) -> String {
-    if let std::option::Option::Some(v) = parse_rust_int_u128(s)
-        && v > i128::MAX as u128
-    {
-        return format!("({v}_u128 as i128)");
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    let hex = (clean.strip_prefix("0x")).or_else(|| clean.strip_prefix("0X"));
+    let small = hex.map_or_else(
+        || clean.parse::<i128>().ok(),
+        |h| i128::from_str_radix(h, 16).ok(),
+    );
+    match (small, hex) {
+        (Some(v), _) => format!("DafnyInt::S({v})"),
+        (None, Some(h)) => format!("DafnyInt::hex(\"{h}\")"),
+        (None, None) => format!("DafnyInt::dec(\"{clean}\")"),
     }
-    format!("{s}_i128")
 }
 
 fn wrap_rust_rem_guard(rem: &[String], stmt_s: &str) -> String {

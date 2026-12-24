@@ -496,7 +496,7 @@ fn rust_coerce_pair(
             Ok(format!("({expr_s}).0.downcast_val::<{dst_rust}>()"))
         }
         (Ty::Seq(a), Ty::Seq(b)) => {
-            if expr_s == "Vec::<i128>::new()" || expr_s == "Vec::new()" {
+            if expr_s == "Vec::<DafnyInt>::new()" || expr_s == "Vec::new()" {
                 Ok(format!("Vec::<{}>::new()", rust_ty(cp, &g.ctx, b)))
             } else {
                 let step = rust_coerce(g, "_e", a, b)?;
@@ -506,7 +506,7 @@ fn rust_coerce_pair(
             }
         }
         (Ty::Set(a) | Ty::ISet(a), Ty::Set(b) | Ty::ISet(b)) => {
-            if expr_s == "BTreeSet::<i128>::new()" || expr_s == "BTreeSet::new()" {
+            if expr_s == "BTreeSet::<DafnyInt>::new()" || expr_s == "BTreeSet::new()" {
                 Ok(format!("BTreeSet::<{}>::new()", rust_ty(cp, &g.ctx, b)))
             } else {
                 let step = rust_coerce(g, "_e", a, b)?;
@@ -516,7 +516,7 @@ fn rust_coerce_pair(
             }
         }
         (Ty::MultiSet(a), Ty::MultiSet(b)) => {
-            if expr_s == "DafnyMultiSet::<i128>::new()" || expr_s == "DafnyMultiSet::new()" {
+            if expr_s == "DafnyMultiSet::<DafnyInt>::new()" || expr_s == "DafnyMultiSet::new()" {
                 Ok(format!(
                     "DafnyMultiSet::<{}>::new()",
                     rust_ty(cp, &g.ctx, b)
@@ -565,7 +565,7 @@ fn rust_coerce_map(
     k2: &Ty,
     v2: &Ty,
 ) -> Result<String, String> {
-    if expr_s == "BTreeMap::<i128, i128>::new()" || expr_s == "BTreeMap::new()" {
+    if expr_s == "BTreeMap::<DafnyInt, DafnyInt>::new()" || expr_s == "BTreeMap::new()" {
         return Ok(format!(
             "BTreeMap::<{}, {}>::new()",
             rust_ty(g.ctx.cp, &g.ctx, k2),
@@ -1957,21 +1957,17 @@ pub fn rust_is_type_expr(
 
 fn rust_is_type_numeric_check(unicode_char: bool, src_u: &Ty, tgt_u: &Ty) -> Option<String> {
     let char_cond = |var: &str| {
+        let within = |lo: u32, hi: u32| {
+            format!("(DafnyInt::S({lo}) <= {var} && {var} <= DafnyInt::S({hi}))")
+        };
         if unicode_char {
-            format!("((0 <= {var} && {var} <= 0xD7FF) || (0xE000 <= {var} && {var} <= 0x10FFFF))")
+            format!("({} || {})", within(0, 0xD7FF), within(0xE000, 0x10_FFFF))
         } else {
-            format!("(0 <= {var} && {var} <= 0xFFFF)")
+            within(0, 0xFFFF)
         }
     };
-    let bv_cond = |var: &str, w: u32| {
-        if w == 0 {
-            format!("({var} == 0)")
-        } else if w < 127 {
-            format!("(0 <= {var} && {var} < (1_i128 << {w}))")
-        } else {
-            format!("(0 <= {var})")
-        }
-    };
+    let bv_cond =
+        |var: &str, w: u32| format!("(DafnyInt::S(0) <= {var} && {var} < DafnyInt::pow2({w}))");
     match (src_u, tgt_u) {
         (Ty::Real, Ty::Int) => Some("(_v).is_integer()".to_owned()),
         (Ty::Real, Ty::Nat | Ty::Ordinal) => {
@@ -1980,22 +1976,24 @@ fn rust_is_type_numeric_check(unicode_char: bool, src_u: &Ty, tgt_u: &Ty) -> Opt
         (Ty::Real, Ty::Char) => {
             let cc = char_cond("_c");
             Some(format!(
-                "((_v).is_integer() && {{ let _c = (_v).floor_i128(); {cc} }})"
+                "((_v).is_integer() && {{ let _c = (_v).floor(); {cc} }})"
             ))
         }
         (Ty::Real, Ty::BitVec(w)) => {
             let bc = bv_cond("_i", *w);
             Some(format!(
-                "((_v).is_integer() && {{ let _i = (_v).floor_i128(); {bc} }})"
+                "((_v).is_integer() && {{ let _i = (_v).floor(); {bc} }})"
             ))
         }
         (Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal, Ty::Char) => Some(char_cond("_v")),
         (Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal, Ty::BitVec(w)) => Some(bv_cond("_v", *w)),
         (Ty::Char, Ty::BitVec(w)) => {
             let bc = bv_cond("_i", *w);
-            Some(format!("{{ let _i = _v as u32 as i128; {bc} }}"))
+            Some(format!(
+                "{{ let _i = DafnyInt::S(_v as u32 as i128); {bc} }}"
+            ))
         }
-        (_, Ty::Nat | Ty::Ordinal) => Some("(_v >= 0)".to_owned()),
+        (_, Ty::Nat | Ty::Ordinal) => Some("(_v >= DafnyInt::S(0))".to_owned()),
         _ => None,
     }
 }

@@ -409,14 +409,18 @@ fn ensure_go_mod(work_dir: &Path) -> Result<(), String> {
 }
 
 fn execute_go(work_dir: &Path, args: &[String], stdout: &mut impl io::Write) -> ExitValue {
-    let bin = work_dir.join("program_bin");
-    match compile_go(work_dir, &bin) {
-        Ok(()) => run_child(ProcessCommand::new(&bin).args(args), stdout),
-        Err(msg) => {
-            let _ = writeln!(stdout, "{msg}");
-            ExitValue::CompileError
-        }
+    if let Err(msg) = ensure_go_mod(work_dir) {
+        let _ = writeln!(stdout, "{msg}");
+        return ExitValue::CompileError;
     }
+    run_child(
+        ProcessCommand::new("go")
+            .current_dir(work_dir)
+            .arg("run")
+            .arg(".")
+            .args(args),
+        stdout,
+    )
 }
 
 fn find_dotnet() -> Option<PathBuf> {

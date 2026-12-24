@@ -1,6 +1,8 @@
 //! Helpers of the `audit_wpNN` tests. All expected texts are output of Dafny 4.11.0.
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
@@ -33,4 +35,35 @@ pub fn check_with(targets: &[&str], flags: &[&str], src: &str, expected: &str) {
 
 pub fn check(targets: &[&str], src: &str, expected: &str) {
     check_with(targets, &[], src, expected);
+}
+
+/// Writes `files` to a new folder, runs `cmd` on the first one and compares output and exit code.
+pub fn check_files(
+    cmd: &str,
+    targets: &[&str],
+    flags: &[&str],
+    files: &[(&str, &str)],
+    program_args: &[&str],
+    expected: &str,
+    expected_exit: ExitValue,
+) {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("bayleaf_audit_{}_{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create folder");
+    for (name, src) in files {
+        std::fs::write(dir.join(name), src).expect("write source");
+    }
+    let main = dir.join(files[0].0).to_string_lossy().into_owned();
+    for target in targets {
+        let mut args = vec![cmd, "--no-verify", "--allow-warnings", "--target", target];
+        args.extend(flags);
+        args.push("--use-basename-for-filename");
+        args.push(&main);
+        args.extend(program_args);
+        let (exit, out) = cli(&args, None);
+        assert_eq!(out, expected, "target {target}");
+        assert_eq!(exit, expected_exit, "target {target}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
