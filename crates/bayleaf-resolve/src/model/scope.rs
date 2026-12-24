@@ -210,6 +210,11 @@ impl ResolverCtx {
     }
 
     #[must_use]
+    pub const fn next_def_id(&self) -> u32 {
+        self.next_def_id
+    }
+
+    #[must_use]
     pub const fn next_local_id(&self) -> u32 {
         self.next_local_id
     }

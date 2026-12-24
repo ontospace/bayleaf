@@ -742,4 +742,5 @@ pub struct ResolvedProgram {
     pub included_files: std::collections::HashSet<FileId>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
+    pub next_def_id: u32,
 }

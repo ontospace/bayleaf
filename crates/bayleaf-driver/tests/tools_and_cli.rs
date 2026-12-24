@@ -467,7 +467,6 @@ fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
             src,
             "method M{i}(x: int) requires x > {i} {contradiction} {{ if false {{ print x; }} }}"
         );
-        // Dead code analysis has never reported a function precondition for this input.
         let _ = writeln!(
             src,
             "function F{i}(x: int): int requires x > {i} {contradiction} {{ x }}"
@@ -478,6 +477,11 @@ fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
                 "Precondition of `M{i}` is unsatisfiable (vacuous dead code)"
             ));
         }
+    }
+    for i in (0..6).step_by(2) {
+        expected.push(format!(
+            "Precondition of `F{i}` is unsatisfiable (vacuous dead code)"
+        ));
     }
     for cores in ["1", "4"] {
         let args = ["find-dead-code", "--no-cache", "--cores", cores, "--stdin"];
@@ -491,9 +495,30 @@ fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
     }
 }
 
-/// At this depth the probes need more than the 2 MiB default stack of a spawned thread.
+/// The probes share one program, but none may use the contradiction of another one.
 #[test]
-fn find_dead_code_handles_deep_preconditions_on_worker_threads() {
+fn find_dead_code_keeps_the_probes_apart() {
+    let src = "
+predicate P(x: int) requires x < x { true }
+lemma Contradiction(x: int) requires x < x {}
+method Caller(x: int) requires (Contradiction(x); x > 0) {}
+method Uses(x: int) requires x < x && P(x) {}
+method Satisfiable(x: int) requires x > 0 { if x > 1 { Contradiction(x); } }
+";
+    let args = ["find-dead-code", "--no-cache", "--stdin"];
+    let (exit, out) = run(&args, Some(src));
+    assert_eq!(exit, ExitValue::Success, "out={out}");
+    let vacuous: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.split_once("Precondition of `"))
+        .filter_map(|(_, rest)| rest.split('`').next())
+        .collect();
+    assert_eq!(vacuous, ["Contradiction", "Uses", "P"], "out={out}");
+}
+
+/// At this depth the probes need more than the 2 MiB default stack of a test thread.
+#[test]
+fn find_dead_code_handles_deep_preconditions() {
     // Unoptimized stack frames are several times larger.
     let depth = if cfg!(debug_assertions) { 100 } else { 2000 };
     let sum = format!("x{}", " + 1".repeat(depth));
