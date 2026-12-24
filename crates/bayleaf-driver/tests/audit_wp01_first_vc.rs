@@ -4,7 +4,8 @@
 use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
-/// Two methods of `vstte2012/RingBufferAuto.dfy` from the Dafny test suite.
+/// `vstte2012/RingBufferAuto.dfy` from the Dafny test suite, without comments. A smaller program
+/// does not show the defect.
 const RING_BUFFER: &str = r"
 class {:autocontracts} RingBuffer<T(0)>
 {
@@ -21,11 +22,34 @@ class {:autocontracts} RingBuffer<T(0)>
     Contents == if start + len <= N then data[start..start+len]
                                     else data[start..] + data[..start+len-N]
   }
+  constructor Create(n: nat)
+    ensures Contents == [] && N == n
+  {
+    data := new T[n];
+    start, len := 0, 0;
+    Contents, N := [], n;
+  }
   method Clear()
     ensures Contents == [] && N == old(N)
   {
     len := 0;
     Contents := [];
+  }
+  method Head() returns (x: T)
+    requires Contents != []
+    ensures x == Contents[0]
+  {
+    x := data[start];
+  }
+  method Enqueue(x: T)
+    requires |Contents| != N
+    ensures Contents == old(Contents) + [x] && N == old(N)
+  {
+    var nextEmpty := if start + len < data.Length
+                     then start + len else start + len - data.Length;
+    data[nextEmpty] := x;
+    len := len + 1;
+    Contents := Contents + [x];
   }
   method ResizingEnqueue(x: T)
     ensures Contents == old(Contents) + [x] && N >= old(N)
@@ -44,6 +68,24 @@ class {:autocontracts} RingBuffer<T(0)>
     len := len + 1;
     Contents := Contents + [x];
   }
+  method Dequeue() returns (x: T)
+    requires Contents != []
+    ensures x == old(Contents)[0] && Contents == old(Contents)[1..] && N == old(N)
+  {
+    x := data[start];  assert x == Contents[0];
+    start, len := if start + 1 == data.Length then 0 else start + 1, len - 1;
+    Contents := Contents[1..];
+  }
+}
+method TestHarness(x: int, y: int, z: int)
+{
+  var b := new RingBuffer.Create(2);
+  b.Enqueue(x);
+  b.Enqueue(y);
+  var h := b.Dequeue();  assert h == x;
+  b.Enqueue(z);
+  h := b.Dequeue();  assert h == y;
+  h := b.Dequeue();  assert h == z;
 }
 ";
 
@@ -53,8 +95,15 @@ class {:autocontracts} RingBuffer<T(0)>
 fn ext_16_first_vc_of_a_process_has_a_new_z3_context() {
     for method in ["Clear", "ResizingEnqueue"] {
         let filter = format!("--filter-symbol=RingBuffer.{method}");
-        let opts = parse_cli_args(["verify", "--no-cache", "--stdin", filter.as_str()])
-            .expect("parse opts");
+        // The limit only stops a search that does not end; the proofs need much less.
+        let opts = parse_cli_args([
+            "verify",
+            "--no-cache",
+            "--stdin",
+            "--verification-time-limit:60",
+            filter.as_str(),
+        ])
+        .expect("parse opts");
         let mut out = Vec::new();
         let exit = run_with_options(&opts, Some(RING_BUFFER.to_owned()), &mut out);
         let out = String::from_utf8_lossy(&out);
