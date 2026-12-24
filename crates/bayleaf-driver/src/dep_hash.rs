@@ -196,6 +196,7 @@ impl<'a> HashCtx<'a> {
         self.h.update_str(&tp.name);
         self.h.update_bool(tp.is_no_ref);
         self.h.update_bool(tp.is_auto_init);
+        self.h.update_bool(tp.is_nonempty);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1320,6 +1321,7 @@ fn compute_ambient_hash(
         ctx.seq(&o.type_params, HashCtx::hash_type_param);
         ctx.h.update_bool(o.is_no_ref);
         ctx.h.update_bool(o.is_auto_init);
+        ctx.h.update_bool(o.is_nonempty);
         ctx.hash_tys(&o.extends);
     }
 

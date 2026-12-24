@@ -455,6 +455,7 @@ fn build_type_params(
             name: p.name.name.clone(),
             is_no_ref: p.characteristics.contains(&TypeCharacteristic::NoReference),
             is_auto_init: p.characteristics.contains(&TypeCharacteristic::AutoInit),
+            is_nonempty: p.characteristics.contains(&TypeCharacteristic::NonEmpty),
         });
     }
     (out, map)
@@ -1054,6 +1055,7 @@ fn register_opaque_type(
             .characteristics
             .contains(&TypeCharacteristic::NoReference),
         is_auto_init: td.characteristics.contains(&TypeCharacteristic::AutoInit),
+        is_nonempty: td.characteristics.contains(&TypeCharacteristic::NonEmpty),
         extends: Vec::new(),
         consts: Vec::new(),
         functions: Vec::new(),
@@ -5973,6 +5975,7 @@ fn fill_omitted_named_args(
                 name: tp.name.clone(),
                 is_no_ref: tp.is_no_ref,
                 is_auto_init: tp.is_auto_init,
+                is_nonempty: tp.is_nonempty,
             });
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -6416,6 +6419,7 @@ fn parse_array_type(
             name: tp_name.clone(),
             is_no_ref: false,
             is_auto_init: false,
+            is_nonempty: false,
         });
         Ty::TypeParam {
             id: tp_id,

@@ -9,6 +9,8 @@ pub struct TypeParamHir {
     pub name: String,
     pub is_no_ref: bool,
     pub is_auto_init: bool,
+    /// Declared with `(00)`.
+    pub is_nonempty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +155,8 @@ pub struct OpaqueTypeHir {
     pub type_params: Vec<TypeParamHir>,
     pub is_no_ref: bool,
     pub is_auto_init: bool,
+    /// Declared with `(00)`.
+    pub is_nonempty: bool,
     pub extends: Vec<Ty>,
     pub consts: Vec<DefId>,
     pub functions: Vec<DefId>,

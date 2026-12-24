@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::slice::from_ref;
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{BinOp, CompKind, Expr, FunctionKind, MethodKind, QuantKind, Stmt, UnOp};
@@ -1265,9 +1266,9 @@ fn check_stmt_sem(
             };
             if let Some(c) = cond {
                 let is_erased = stmts_are_erased(ctx, meta, ghosts, then_branch)
-                    && else_branch.as_deref().is_none_or(|eb| {
-                        stmts_are_erased(ctx, meta, ghosts, std::slice::from_ref(eb))
-                    });
+                    && else_branch
+                        .as_deref()
+                        .is_none_or(|eb| stmts_are_erased(ctx, meta, ghosts, from_ref(eb)));
                 check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, c, diags);
             }
             for s in then_branch {
@@ -1713,28 +1714,49 @@ fn stmts_are_erased(
     ghosts: &HashSet<LocalId>,
     stmts: &[TypedStmt],
 ) -> bool {
-    stmts_are_ghost_only(ctx, meta, ghosts, stmts) && !stmts.iter().any(has_compiled_part)
+    stmts_are_ghost_only(ctx, meta, ghosts, stmts) && !has_compiled_part(stmts)
 }
 
-fn has_compiled_part(stmt: &TypedStmt) -> bool {
-    let any = |stmts: &[TypedStmt]| stmts.iter().any(has_compiled_part);
-    match &stmt.kind {
+fn has_compiled_part(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().enumerate().any(|(i, stmt)| match &stmt.kind {
         TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => true,
-        TypedStmtKind::VarDecl { vars, .. } => vars.iter().any(|v| !v.is_ghost),
-        TypedStmtKind::Opaque { body, .. } | TypedStmtKind::Block(body) => any(body),
+        TypedStmtKind::VarDecl { vars, .. } => {
+            // A variable that gets the result of a lemma is ghost.
+            let is_result = |id: LocalId| {
+                matches!(
+                    stmts.get(i + 1).map(|next| &next.kind),
+                    Some(TypedStmtKind::MethodCall { outs, .. })
+                        if outs.iter().any(|o| matches!(o, TypedAssignLhs::Local(out, ..) if *out == id))
+                )
+            };
+            vars.iter().any(|v| !v.is_ghost && !is_result(v.id))
+        }
+        TypedStmtKind::Opaque { body, .. } | TypedStmtKind::Block(body) => has_compiled_part(body),
         TypedStmtKind::If {
             then_branch,
             else_branch,
             ..
-        } => any(then_branch) || else_branch.as_deref().is_some_and(has_compiled_part),
-        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| any(body)),
-        TypedStmtKind::While { body, .. } | TypedStmtKind::For { body, .. } => {
-            body.as_deref().is_some_and(any)
+        } => {
+            has_compiled_part(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|eb| has_compiled_part(from_ref(eb)))
         }
-        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| any(&c.body)),
-        TypedStmtKind::Label { stmt, .. } => has_compiled_part(stmt),
+        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| has_compiled_part(body)),
+        // A loop without a body, or one that may not end, is not ghost.
+        TypedStmtKind::While {
+            body, decreases, ..
+        } => {
+            decreases
+                .iter()
+                .any(|d| matches!(d, TypedDecreases::Star(_)))
+                || body.as_deref().is_none_or(has_compiled_part)
+        }
+        TypedStmtKind::For { body, .. } => body.as_deref().is_none_or(has_compiled_part),
+        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| has_compiled_part(&c.body)),
+        TypedStmtKind::Label { stmt, .. } => has_compiled_part(from_ref(stmt)),
         _ => false,
-    }
+    })
 }
 
 fn stmts_are_ghost_only(
@@ -2470,7 +2492,7 @@ fn collect_hir_local_tys_stmts(stmts: &[TypedStmt], out: &mut HashMap<String, Ty
             } => {
                 collect_hir_local_tys_stmts(then_branch, out);
                 if let Some(eb) = else_branch {
-                    collect_hir_local_tys_stmts(std::slice::from_ref(eb.as_ref()), out);
+                    collect_hir_local_tys_stmts(from_ref(eb.as_ref()), out);
                 }
             }
             TypedStmtKind::IfCase { cases } => {
@@ -2484,7 +2506,7 @@ fn collect_hir_local_tys_stmts(stmts: &[TypedStmt], out: &mut HashMap<String, Ty
                 }
             }
             TypedStmtKind::Label { stmt: inner, .. } => {
-                collect_hir_local_tys_stmts(std::slice::from_ref(inner.as_ref()), out);
+                collect_hir_local_tys_stmts(from_ref(inner.as_ref()), out);
             }
             _ => {}
         }
@@ -2669,7 +2691,7 @@ fn walk_ast_by_blocks(
                     let mut else_ghosts = ghost_vars.clone();
                     walk_ast_by_blocks(
                         scope,
-                        std::slice::from_ref(eb.as_ref()),
+                        from_ref(eb.as_ref()),
                         in_by,
                         &mut else_ghosts,
                         diags,
@@ -2689,13 +2711,7 @@ fn walk_ast_by_blocks(
                 }
             }
             Stmt::Label { stmt: inner, .. } => {
-                walk_ast_by_blocks(
-                    scope,
-                    std::slice::from_ref(inner.as_ref()),
-                    in_by,
-                    ghost_vars,
-                    diags,
-                );
+                walk_ast_by_blocks(scope, from_ref(inner.as_ref()), in_by, ghost_vars, diags);
             }
             _ => {}
         }
@@ -2924,7 +2940,7 @@ fn check_stmts_print(
                 );
                 if let Some(eb) = else_branch {
                     check_stmts_print(
-                        std::slice::from_ref(eb.as_ref()),
+                        from_ref(eb.as_ref()),
                         caller_has_print,
                         in_fn_by_method,
                         print_methods,
@@ -2950,7 +2966,7 @@ fn check_stmts_print(
             }
             TypedStmtKind::Label { stmt, .. } => {
                 check_stmts_print(
-                    std::slice::from_ref(stmt.as_ref()),
+                    from_ref(stmt.as_ref()),
                     caller_has_print,
                     in_fn_by_method,
                     print_methods,

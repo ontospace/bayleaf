@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::{
-    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, OpaqueTypeHir,
-    SubsetTypeHir, TraitHir, Ty, TypeParamHir,
+    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
+    TraitHir, Ty, TypeParamHir,
 };
 use bayleaf_rewrite::RewrittenProgram;
 
@@ -95,8 +95,8 @@ pub struct LowerCtx<'a> {
     pub active_type_param_tys: HashMap<u32, Ty>,
     pub no_ref_type_params: HashSet<u32>,
     pub no_ref_opaques: HashSet<DefId>,
-    pub auto_init_type_params: HashSet<u32>,
-    pub auto_init_opaques: HashSet<DefId>,
+    type_param_defaults: HashMap<u32, DefaultValue>,
+    opaque_defaults: HashMap<DefId, DefaultValue>,
     pub induction_mode: Option<u8>,
     pub has_extreme_predicates: bool,
     next_assert_id: usize,
@@ -208,9 +208,9 @@ pub(super) fn const_boogie_name(c: &bayleaf_resolve::hir::ConstHir) -> String {
 
 fn collect_type_param_flags(
     prog: &bayleaf_resolve::ResolvedProgram,
-) -> (HashSet<u32>, HashSet<u32>) {
+) -> (HashSet<u32>, HashMap<u32, DefaultValue>) {
     let mut no_ref = HashSet::new();
-    let mut auto_init = HashSet::new();
+    let mut defaults = HashMap::new();
     for tp in prog
         .datatypes
         .iter()
@@ -226,11 +226,17 @@ fn collect_type_param_flags(
         if tp.is_no_ref {
             no_ref.insert(tp.id);
         }
-        if tp.is_auto_init {
-            auto_init.insert(tp.id);
-        }
+        defaults.insert(tp.id, declared_default(tp.is_auto_init, tp.is_nonempty));
     }
-    (no_ref, auto_init)
+    (no_ref, defaults)
+}
+
+const fn declared_default(is_auto_init: bool, is_nonempty: bool) -> DefaultValue {
+    match (is_auto_init, is_nonempty) {
+        (true, _) => DefaultValue::Compiled,
+        (_, true) => DefaultValue::Ghost,
+        _ => DefaultValue::None,
+    }
 }
 
 impl DefaultValues for LowerCtx<'_> {
@@ -243,23 +249,22 @@ impl DefaultValues for LowerCtx<'_> {
     }
 
     fn declared(&self, ty: &Ty) -> DefaultValue {
-        let has_default = match ty {
-            Ty::TypeParam { id, .. } => self.auto_init_type_params.contains(id),
-            Ty::Opaque { id, .. } => self.auto_init_opaques.contains(id),
-            Ty::Newtype { id, .. } => self
-                .newtypes_by_id
-                .get(id)
-                .is_none_or(|nt| !matches!(nt.witness, bayleaf_resolve::TypedWitness::Star)),
-            Ty::Subset { id, .. } => self
-                .subsets_by_id
-                .get(id)
-                .is_none_or(|s| !matches!(s.witness, bayleaf_resolve::TypedWitness::Star)),
-            _ => false,
+        let witness = match ty {
+            Ty::TypeParam { id, .. } => {
+                let default = self.type_param_defaults.get(id).copied();
+                return default.unwrap_or(DefaultValue::None);
+            }
+            Ty::Opaque { id, .. } => {
+                let default = self.opaque_defaults.get(id).copied();
+                return default.unwrap_or(DefaultValue::None);
+            }
+            Ty::Newtype { id, .. } => self.newtypes_by_id.get(id).map(|nt| &nt.witness),
+            Ty::Subset { id, .. } => self.subsets_by_id.get(id).map(|s| &s.witness),
+            _ => return DefaultValue::None,
         };
-        if has_default {
-            DefaultValue::Compiled
-        } else {
-            DefaultValue::None
+        match witness {
+            Some(bayleaf_resolve::TypedWitness::Star) => DefaultValue::None,
+            _ => DefaultValue::Compiled,
         }
     }
 }
@@ -280,13 +285,16 @@ impl<'a> LowerCtx<'a> {
         let methods_by_id = prog.program.methods.iter().map(|m| (m.id, m)).collect();
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
-        let (no_ref_type_params, auto_init_type_params) = collect_type_param_flags(&prog.program);
-        let opaques_with = |has: fn(&OpaqueTypeHir) -> bool| {
-            let opaques = prog.program.opaques.iter();
-            opaques.filter(|o| has(o)).map(|o| o.id).collect()
-        };
-        let no_ref_opaques = opaques_with(|o| o.is_no_ref);
-        let auto_init_opaques = opaques_with(|o| o.is_auto_init);
+        let (no_ref_type_params, type_param_defaults) = collect_type_param_flags(&prog.program);
+        let no_ref_opaques = prog.program.opaques.iter();
+        let no_ref_opaques = no_ref_opaques
+            .filter(|o| o.is_no_ref)
+            .map(|o| o.id)
+            .collect();
+        let opaques = prog.program.opaques.iter();
+        let opaque_defaults = opaques
+            .map(|o| (o.id, declared_default(o.is_auto_init, o.is_nonempty)))
+            .collect();
 
         let has_extreme_predicates = prog.program.functions.iter().any(|f| {
             matches!(
@@ -360,8 +368,8 @@ impl<'a> LowerCtx<'a> {
             active_type_param_tys: HashMap::new(),
             no_ref_type_params,
             no_ref_opaques,
-            auto_init_type_params,
-            auto_init_opaques,
+            type_param_defaults,
+            opaque_defaults,
             induction_mode: opts.induction_mode,
             has_extreme_predicates,
             next_assert_id: 0,
