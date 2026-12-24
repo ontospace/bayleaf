@@ -7,6 +7,8 @@ use std::sync::{LazyLock, Mutex};
 
 use bayleaf_core::DafnyOptions;
 
+use crate::cancel::is_cancelled;
+
 static Z3_VERSION_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -536,8 +538,9 @@ pub(crate) struct SplitBudget {
 }
 
 impl SplitBudget {
+    /// Whether the time is used up or the solve was cancelled.
     pub(crate) fn expired(self) -> bool {
-        self.start.elapsed() >= self.limit
+        is_cancelled() || self.start.elapsed() >= self.limit
     }
 
     pub(crate) fn rem_ms(self) -> u64 {

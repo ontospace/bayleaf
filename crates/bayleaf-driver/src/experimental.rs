@@ -13,7 +13,7 @@ use bayleaf_resolve::hir::{
 };
 use bayleaf_resolve::types::Ty;
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{Z3Status, solve_vcs_detailed};
+use bayleaf_smt::{Z3Status, parallel_map_with, solve_vcs_detailed};
 use bayleaf_syntax::{BinOp, MethodKind, UnOp};
 use bayleaf_vc::generate_vcs;
 
@@ -317,6 +317,20 @@ pub fn run_find_dead_code(
         Err(exit) => return exit,
     };
 
+    // Probe in declaration order, so that the loops below can take the verdicts in turn.
+    let method_probes = resolved
+        .methods
+        .iter()
+        .filter(|m| needs_method_probe(m))
+        .map(method_probe);
+    let function_probes = resolved
+        .functions
+        .iter()
+        .filter(|f| needs_function_probe(f))
+        .map(function_probe);
+    let probes: Vec<MethodHir> = method_probes.chain(function_probes).collect();
+    let mut vacuous = probe_vacuity(&resolved, &probes, opts, &program.sources).into_iter();
+
     let mut findings: Vec<(Span, String)> = Vec::new();
     for m in &resolved.methods {
         if m.is_included {
@@ -325,10 +339,7 @@ pub fn run_find_dead_code(
         if let Some(body) = &m.body {
             scan_dead_stmts(body, &mut findings);
         }
-        if !m.requires.is_empty()
-            && !m.is_axiom
-            && method_precondition_is_vacuous(&resolved, m, opts, &program.sources)
-        {
+        if needs_method_probe(m) && vacuous.next() == Some(true) {
             findings.push(vacuous_precondition_finding(m.span, &m.full_name));
         }
     }
@@ -342,10 +353,7 @@ pub fn run_find_dead_code(
         if let Some(body) = &f.by_method {
             scan_dead_stmts(body, &mut findings);
         }
-        if !f.requires.is_empty()
-            && !f.is_axiom
-            && function_precondition_is_vacuous(&resolved, f, opts, &program.sources)
-        {
+        if needs_function_probe(f) && vacuous.next() == Some(true) {
             findings.push(vacuous_precondition_finding(f.span, &f.full_name));
         }
     }
@@ -613,30 +621,66 @@ fn scan_dead_if(
     t_term && e_term
 }
 
-fn check_probe_vacuity(
+fn needs_method_probe(m: &MethodHir) -> bool {
+    !m.is_included && !m.is_axiom && !m.requires.is_empty()
+}
+
+fn needs_function_probe(f: &FunctionHir) -> bool {
+    !f.is_included && !f.is_axiom && !f.requires.is_empty()
+}
+
+/// Whether each probe verifies, in probe order.
+///
+/// Every probe gets a program of its own, because lowering several together would change the
+/// generated names in their VCs. The threads share the work and each reuses one program copy.
+fn probe_vacuity(
     resolved: &ResolvedProgram,
-    probe: MethodHir,
+    probes: &[MethodHir],
     opts: &DafnyOptions,
     sources: &SourceMap,
-) -> bool {
-    let probe_name = probe.full_name.clone();
-    let mut single = resolved.clone();
-    single.methods = vec![probe];
-    for func in &mut single.functions {
+) -> Vec<bool> {
+    if probes.is_empty() {
+        return Vec::new();
+    }
+    let mut base = resolved.clone();
+    base.methods.clear();
+    for func in &mut base.functions {
         func.is_included = true;
     }
 
     let mut probe_opts = opts.clone();
     probe_opts.no_cache = true;
+    // The probes already use the cores, so each one solves its few VCs in turn.
+    probe_opts.cores = Some("1".to_owned());
     probe_opts.verify_included_files = false;
     probe_opts.filter_symbol.clear();
     probe_opts.filter_position.clear();
 
-    let rewritten = rewrite_program(&single, &probe_opts);
-    let boogie = translate_to_boogie(&rewritten, &probe_opts);
-    let mut vcs = generate_vcs(&boogie, &probe_opts, sources);
-    vcs.retain(|vc| vc.member_name == probe_name);
-    let rep = solve_vcs_detailed(&vcs, &probe_opts);
+    let mut pool_opts = opts.clone();
+    if opts.solver_log.is_some() {
+        // Every probe rewrites the log file; in turn, the last probe always wins.
+        pool_opts.cores = Some("1".to_owned());
+    }
+    parallel_map_with(
+        &pool_opts,
+        probes.len(),
+        || base.clone(),
+        |single, idx| probe_is_vacuous(single, &probes[idx], &probe_opts, sources),
+    )
+}
+
+fn probe_is_vacuous(
+    single: &mut ResolvedProgram,
+    probe: &MethodHir,
+    probe_opts: &DafnyOptions,
+    sources: &SourceMap,
+) -> bool {
+    single.methods = vec![probe.clone()];
+    let rewritten = rewrite_program(single, probe_opts);
+    let boogie = translate_to_boogie(&rewritten, probe_opts);
+    let mut vcs = generate_vcs(&boogie, probe_opts, sources);
+    vcs.retain(|vc| vc.member_name == probe.full_name);
+    let rep = solve_vcs_detailed(&vcs, probe_opts);
     !rep.results.is_empty() && rep.results.iter().all(|r| r.status == Z3Status::Unsat)
 }
 
@@ -655,25 +699,15 @@ const fn ensures_false(span: Span) -> SpecClauseHir {
     }
 }
 
-fn method_precondition_is_vacuous(
-    resolved: &ResolvedProgram,
-    m: &MethodHir,
-    opts: &DafnyOptions,
-    sources: &SourceMap,
-) -> bool {
+fn method_probe(m: &MethodHir) -> MethodHir {
     let mut probe = m.clone();
     probe.body = Some(Vec::new());
     probe.ensures = vec![ensures_false(m.span)];
-    check_probe_vacuity(resolved, probe, opts, sources)
+    probe
 }
 
-fn function_precondition_is_vacuous(
-    resolved: &ResolvedProgram,
-    f: &FunctionHir,
-    opts: &DafnyOptions,
-    sources: &SourceMap,
-) -> bool {
-    let probe = MethodHir {
+fn function_probe(f: &FunctionHir) -> MethodHir {
+    MethodHir {
         id: f.id,
         module_path: f.module_path.clone(),
         name: f.name.clone(),
@@ -713,8 +747,7 @@ fn function_precondition_is_vacuous(
         file_id: f.file_id,
         is_included: false,
         span: f.span,
-    };
-    check_probe_vacuity(resolved, probe, opts, sources)
+    }
 }
 
 /// Execute `bayleaf merge-coverage-reports`.

@@ -25,13 +25,12 @@ use bayleaf_core::{
 };
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
-    AstVcDetailedOutcome, SolveReport, SolverVerdict, VcSolveResult, Z3Status, active_z3_version,
-    can_use_ast_path, lookup_structural_vc_cache, solve_vc_batches_ast, solve_vcs_detailed,
-    solve_vcs_detailed_ast, store_structural_vc_unsat,
+    PreparedSolveStats, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
+    clean_stale_cache_entries, solve_prepared_vcs, solve_vcs_detailed,
 };
 use bayleaf_vc::{
-    PreparedVerification, VerificationCondition, generate_isolated_vcs_for_proc,
-    prepare_vcs_batched, prepare_vcs_for_ast_subset, proc_has_split_or_focus, proc_matches_filters,
+    VerificationCondition, generate_isolated_vcs_for_proc, prepare_vcs_batched,
+    prepare_vcs_for_ast_subset, proc_has_split_or_focus, proc_matches_filters,
 };
 
 use dep_hash::MemberDepHashes;
@@ -148,9 +147,15 @@ fn profile_enabled() -> bool {
     })
 }
 
-fn exit_if_requested(exit: ExitValue, stdout: &mut impl io::Write) -> ExitValue {
+fn exit_if_requested(
+    exit: ExitValue,
+    opts: &DafnyOptions,
+    stdout: &mut impl io::Write,
+) -> ExitValue {
     if EXIT_WHEN_VERIFY_DONE.load(Ordering::Relaxed) {
         let _ = stdout.flush();
+        // The user already has all output, so the daily cleanup does not delay it.
+        clean_stale_cache_entries(opts);
         std::process::exit(exit as i32);
     }
     exit
@@ -187,7 +192,7 @@ fn run_resolve_or_verify(
                 "{{\"profile\":\"bayleaf\",\"cache_tier\":\"program\",\"total_us\":{total_us},\"inc_hits\":0,\"inc_misses\":0,\"vc_cache_hits\":0,\"vc_cache_misses\":0}}"
             );
         }
-        return exit_if_requested(entry.exit, stdout);
+        return exit_if_requested(entry.exit, opts, stdout);
     }
 
     let elapsed_us = |since: Instant| {
@@ -283,7 +288,7 @@ fn run_resolve_or_verify(
             },
         );
     }
-    exit_if_requested(final_exit, stdout)
+    exit_if_requested(final_exit, opts, stdout)
 }
 
 fn build_program_manifest(
@@ -400,137 +405,9 @@ fn verify_collecting_logs(
     let num_batches = prepared.batches.len();
     let shared_bytes = prepared.shared_preamble.len();
     let shared_decls_count = prepared.shared_indices().len();
-    let mut batch_unsat_count = 0_usize;
-    let mut ast_batch_ok = 0_usize;
-    let mut ast_batch_fb = 0_usize;
-    let mut ast_vc_ok = 0_usize;
-    let mut ast_vc_fb = 0_usize;
-    let mut vc_cache_hits = 0_usize;
-    let mut vc_cache_misses = 0_usize;
-    let mut prover_unsat = 0_usize;
-    let mut prover_us = 0_u128;
-    let fallback_count: usize;
-    let mut batch_solve_us = 0_u128;
-    let mut fallback_solve_us = 0_u128;
-    let mut report = if prepared.batches.is_empty() {
-        let t_fb = Instant::now();
-        let r = if use_ast_prep && !prepared.vcs.is_empty() {
-            let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
-            let mut prover_entries: Vec<(usize, u64)> = Vec::new();
-            let mut remaining_idxs: Vec<usize> = Vec::new();
-            for (vc_idx, slot) in results.iter_mut().enumerate() {
-                if try_fast_prove(&prepared, vc_idx, prof_hdr.is_some(), &mut prover_us) {
-                    prover_unsat += 1;
-                    prover_entries.push((vc_idx, 0));
-                    *slot = Some(unsat_result(vc_idx, 0, 0));
-                } else {
-                    remaining_idxs.push(vc_idx);
-                }
-            }
-            if !prover_entries.is_empty() {
-                store_structural_vc_unsat(&prepared, &prover_entries, opts);
-            }
-            if !remaining_idxs.is_empty() {
-                let ast =
-                    solve_with_smt_fallback(&mut prepared, remaining_idxs, opts, &mut results);
-                ast_vc_ok = ast.ast_ok;
-                ast_vc_fb = ast.ast_fallback;
-                vc_cache_hits = ast.cache_hits;
-                vc_cache_misses = ast.cache_misses;
-            }
-            finalize_solve_report(results)
-        } else {
-            solve_vcs_detailed(&prepared.vcs, opts)
-        };
-        fallback_solve_us = prof_hdr.map_or(0, |_| t_fb.elapsed().as_micros());
-        fallback_count = num_vcs;
-        r
-    } else {
-        // Check Tier 3 structural VC cache before prover/batching so cached VCs skip everything.
-        let all_idxs: Vec<usize> = (0..prepared.vcs.len()).collect();
-        let cached_hits = if use_ast_prep {
-            lookup_structural_vc_cache(&prepared, &all_idxs, opts)
-        } else {
-            vec![None; prepared.vcs.len()]
-        };
-        let mut results: Vec<Option<VcSolveResult>> = vec![None; prepared.vcs.len()];
-        let mut prover_entries: Vec<(usize, u64)> = Vec::new();
-        for (vc_idx, hit) in cached_hits.into_iter().enumerate() {
-            if let Some(res) = hit {
-                vc_cache_hits += 1;
-                results[vc_idx] = Some(res);
-            } else if use_ast_prep
-                && try_fast_prove(&prepared, vc_idx, prof_hdr.is_some(), &mut prover_us)
-            {
-                prover_unsat += 1;
-                prover_entries.push((vc_idx, 0));
-                results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
-            }
-        }
-        if !prover_entries.is_empty() {
-            store_structural_vc_unsat(&prepared, &prover_entries, opts);
-        }
-
-        // Partition out solo batches and batches containing cached hits.
-        let mut multi_batches = Vec::new();
-        let mut solo_indices: Vec<usize> = Vec::new();
-        for batch in std::mem::take(&mut prepared.batches) {
-            let uncached: Vec<usize> = batch
-                .vc_indices
-                .iter()
-                .copied()
-                .filter(|&vi| results[vi].is_none())
-                .collect();
-            if uncached.is_empty() {
-                continue;
-            }
-            if uncached.len() == 1 || uncached.len() != batch.vc_indices.len() {
-                solo_indices.extend(uncached);
-            } else {
-                multi_batches.push(batch);
-            }
-        }
-        prepared.batches = multi_batches;
-        let t_b = Instant::now();
-        let mut fallback_indices: Vec<usize> = solo_indices;
-        if !prepared.batches.is_empty() {
-            let ast_batch = solve_vc_batches_ast(&prepared, opts);
-            batch_solve_us = prof_hdr.map_or(0, |_| t_b.elapsed().as_micros());
-            ast_batch_ok = ast_batch.ast_ok;
-            ast_batch_fb = ast_batch.ast_fallback;
-            let batches = std::mem::take(&mut prepared.batches);
-            let mut batch_unsat_entries: Vec<(usize, u64)> = Vec::new();
-            for (batch, bres) in batches.iter().zip(ast_batch.results) {
-                if bres.status == Z3Status::Unsat {
-                    batch_unsat_count += 1;
-                    let n = u64::try_from(batch.vc_indices.len().max(1)).unwrap_or(1);
-                    let per_rlim = bres.resource_count / n;
-                    for &vc_idx in &batch.vc_indices {
-                        vc_cache_misses += 1;
-                        batch_unsat_entries.push((vc_idx, per_rlim));
-                        results[vc_idx] =
-                            Some(unsat_result(vc_idx, bres.duration_micros / n, per_rlim));
-                    }
-                } else {
-                    fallback_indices.extend_from_slice(&batch.vc_indices);
-                }
-            }
-            if !batch_unsat_entries.is_empty() {
-                store_structural_vc_unsat(&prepared, &batch_unsat_entries, opts);
-            }
-        }
-        fallback_count = fallback_indices.len();
-        if !fallback_indices.is_empty() {
-            let t_fallback = Instant::now();
-            let ast = solve_with_smt_fallback(&mut prepared, fallback_indices, opts, &mut results);
-            ast_vc_ok = ast.ast_ok;
-            ast_vc_fb = ast.ast_fallback;
-            vc_cache_hits += ast.cache_hits;
-            vc_cache_misses += ast.cache_misses;
-            fallback_solve_us = prof_hdr.map_or(0, |_| t_fallback.elapsed().as_micros());
-        }
-        finalize_solve_report(results)
-    };
+    let (mut report, stats) = solve_prepared_vcs(&mut prepared, opts, |decls, plan, pruned| {
+        bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
+    });
     let vcs = prepared.vcs;
     retry_timed_out_large_vcs_isolated(&boogie, &vcs, &mut report.results, opts);
 
@@ -557,13 +434,27 @@ fn verify_collecting_logs(
         let total_us = t_total.elapsed().as_micros();
         let cache_tier = if inc_hits > 0 && num_vcs == 0 {
             "member"
-        } else if num_vcs > 0 && vc_cache_hits == num_vcs {
+        } else if num_vcs > 0 && stats.cache_hits == num_vcs {
             "vc"
         } else {
             "solve"
         };
+        let PreparedSolveStats {
+            batch_unsat,
+            ast_batch_ok,
+            ast_batch_fallback,
+            ast_vc_ok,
+            ast_vc_fallback,
+            cache_hits,
+            cache_misses,
+            prover_unsat,
+            prover_us,
+            fallback_vcs,
+            batch_solve_us,
+            fallback_solve_us,
+        } = stats;
         eprintln!(
-            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"{cache_tier}\",\"load_parse_us\":{load_parse_us},\"resolve_us\":{resolve_us},\"rewrite_us\":{rewrite_us},\"boogie_us\":{boogie_us},\"vc_prepare_us\":{vc_prepare_us},\"batch_solve_us\":{batch_solve_us},\"fallback_solve_us\":{fallback_solve_us},\"total_us\":{total_us},\"procs\":{},\"vcs\":{num_vcs},\"batches\":{num_batches},\"batch_unsat\":{batch_unsat_count},\"fallback_vcs\":{fallback_count},\"shared_bytes\":{shared_bytes},\"shared_decls\":{shared_decls_count},\"ast_batch_ok\":{ast_batch_ok},\"ast_batch_fb\":{ast_batch_fb},\"ast_vc_ok\":{ast_vc_ok},\"ast_vc_fb\":{ast_vc_fb},\"inc_hits\":{inc_hits},\"inc_misses\":{inc_misses},\"vc_cache_hits\":{vc_cache_hits},\"vc_cache_misses\":{vc_cache_misses},\"prover_unsat\":{prover_unsat},\"prover_us\":{prover_us}}}",
+            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"{cache_tier}\",\"load_parse_us\":{load_parse_us},\"resolve_us\":{resolve_us},\"rewrite_us\":{rewrite_us},\"boogie_us\":{boogie_us},\"vc_prepare_us\":{vc_prepare_us},\"batch_solve_us\":{batch_solve_us},\"fallback_solve_us\":{fallback_solve_us},\"total_us\":{total_us},\"procs\":{},\"vcs\":{num_vcs},\"batches\":{num_batches},\"batch_unsat\":{batch_unsat},\"fallback_vcs\":{fallback_vcs},\"shared_bytes\":{shared_bytes},\"shared_decls\":{shared_decls_count},\"ast_batch_ok\":{ast_batch_ok},\"ast_batch_fb\":{ast_batch_fallback},\"ast_vc_ok\":{ast_vc_ok},\"ast_vc_fb\":{ast_vc_fallback},\"inc_hits\":{inc_hits},\"inc_misses\":{inc_misses},\"vc_cache_hits\":{cache_hits},\"vc_cache_misses\":{cache_misses},\"prover_unsat\":{prover_unsat},\"prover_us\":{prover_us}}}",
             boogie.procs.len()
         );
     }
@@ -722,93 +613,6 @@ fn verify_collecting_logs(
         ExitValue::VerificationError
     };
     (exit, summary, log_members)
-}
-
-/// Try the pure-Rust fast path on VC `vc_idx`, adding the time spent to `prover_us`.
-fn try_fast_prove(
-    prepared: &PreparedVerification<'_>,
-    vc_idx: usize,
-    profiling: bool,
-    prover_us: &mut u128,
-) -> bool {
-    let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) else {
-        return false;
-    };
-    let start = Instant::now();
-    let proved = bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned).is_some();
-    if profiling {
-        *prover_us += start.elapsed().as_micros();
-    }
-    proved
-}
-
-/// Solve `indices` on the AST path, sending VCs it cannot handle to the SMT-LIB pipe.
-fn solve_with_smt_fallback(
-    prepared: &mut PreparedVerification<'_>,
-    indices: Vec<usize>,
-    opts: &DafnyOptions,
-    results: &mut [Option<VcSolveResult>],
-) -> AstVcDetailedOutcome {
-    let mut ast = solve_vcs_detailed_ast(prepared, &indices, opts);
-    let mut smt_indices: Vec<usize> = Vec::new();
-    for (orig_idx, solved) in indices.into_iter().zip(std::mem::take(&mut ast.results)) {
-        if let Some(res) = solved {
-            results[orig_idx] = Some(res);
-        } else {
-            prepared.materialize_vc_smt2(orig_idx, opts);
-            smt_indices.push(orig_idx);
-        }
-    }
-    if !smt_indices.is_empty() {
-        let fallback_vcs: Vec<VerificationCondition> = smt_indices
-            .iter()
-            .map(|&idx| prepared.vcs[idx].clone())
-            .collect();
-        let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
-        for (orig_idx, mut res) in smt_indices.into_iter().zip(fb_report.results) {
-            res.vc_index = orig_idx;
-            results[orig_idx] = Some(res);
-        }
-    }
-    ast
-}
-
-const fn unsat_result(vc_index: usize, duration_micros: u64, resource_count: u64) -> VcSolveResult {
-    VcSolveResult {
-        vc_index,
-        status: Z3Status::Unsat,
-        failing_assertions: Vec::new(),
-        duration_micros,
-        resource_count,
-        error_detail: None,
-        counterexample: None,
-    }
-}
-
-fn finalize_solve_report(results: Vec<Option<VcSolveResult>>) -> SolveReport {
-    let results: Vec<VcSolveResult> = results
-        .into_iter()
-        .enumerate()
-        .map(|(idx, opt)| {
-            opt.unwrap_or_else(|| VcSolveResult {
-                vc_index: idx,
-                status: Z3Status::Unknown,
-                failing_assertions: Vec::new(),
-                duration_micros: 0,
-                resource_count: 0,
-                error_detail: Some("missing VC result".to_owned()),
-                counterexample: None,
-            })
-        })
-        .collect();
-    let verdict = if results.iter().any(|r| r.status == Z3Status::Sat) {
-        SolverVerdict::Sat
-    } else if results.iter().all(|r| r.status == Z3Status::Unsat) {
-        SolverVerdict::Unsat
-    } else {
-        SolverVerdict::Unknown
-    };
-    SolveReport { verdict, results }
 }
 
 fn format_assert_desc(a: &AssertMeta, sources: &SourceMap) -> String {

@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -453,6 +454,67 @@ method Vacuous(x: int)
     // Missing input file propagates PreprocessingError (1), not DafnyError (2).
     let (exit, out) = run(&["doc"], None);
     assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
+}
+
+#[test]
+fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
+    let mut src = String::new();
+    let mut expected = Vec::new();
+    for i in 0..6 {
+        // Every other precondition is satisfiable, so a shifted verdict would be visible.
+        let contradiction = if i % 2 == 0 { "&& x < 0" } else { "" };
+        let _ = writeln!(
+            src,
+            "method M{i}(x: int) requires x > {i} {contradiction} {{ if false {{ print x; }} }}"
+        );
+        // Dead code analysis has never reported a function precondition for this input.
+        let _ = writeln!(
+            src,
+            "function F{i}(x: int): int requires x > {i} {contradiction} {{ x }}"
+        );
+        expected.push("Unreachable then-branch (`if false`)".to_owned());
+        if i % 2 == 0 {
+            expected.push(format!(
+                "Precondition of `M{i}` is unsatisfiable (vacuous dead code)"
+            ));
+        }
+    }
+    for cores in ["1", "4"] {
+        let args = ["find-dead-code", "--no-cache", "--cores", cores, "--stdin"];
+        let (exit, out) = run(&args, Some(&src));
+        assert_eq!(exit, ExitValue::Success, "out={out}");
+        let found: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.split_once("[DeadCode] ").map(|(_, msg)| msg))
+            .collect();
+        assert_eq!(found, expected, "cores={cores}");
+    }
+}
+
+/// At this depth the probes need more than the 2 MiB default stack of a spawned thread.
+#[test]
+fn find_dead_code_handles_deep_preconditions_on_worker_threads() {
+    // Unoptimized stack frames are several times larger.
+    let depth = if cfg!(debug_assertions) { 100 } else { 2000 };
+    let sum = format!("x{}", " + 1".repeat(depth));
+    let src = format!(
+        "method A(x: int) requires {sum} > 0 && x < -{} {{}}\nmethod B(x: int) requires {sum} > 0 {{}}\n",
+        depth + 5
+    );
+    let args = ["find-dead-code", "--no-cache", "--cores", "4", "--stdin"];
+    // The front end recurses too, and a test thread has less stack than the main thread.
+    let (exit, out) = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || run(&args, Some(&src)))
+        .expect("spawn")
+        .join()
+        .expect("analysis");
+    assert_eq!(exit, ExitValue::Success, "out={out}");
+    assert!(
+        out.contains("Precondition of `A` is unsatisfiable")
+            && out.contains("Dead code analysis complete: 1 finding(s)."),
+        "out={out}"
+    );
 }
 
 #[test]
