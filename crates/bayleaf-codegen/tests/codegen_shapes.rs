@@ -440,7 +440,9 @@ method Main() {
             Target::Rs => "loop {",
             Target::Js => "for (; ;",
             Target::Py => "while True:",
-            Target::Cs | Target::Java | Target::Go => "; ; ",
+            // Java rejects a statement after a loop without a condition.
+            Target::Java => "; DafnyBool(true); ",
+            Target::Cs | Target::Go => "; ; ",
         };
         assert!(
             code.contains(needle),
