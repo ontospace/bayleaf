@@ -787,8 +787,8 @@ def _dafny_int_all():
     yield 0
     k = 1
     while True:
-        yield k
         yield -k
+        yield k
         k += 1
 
 def _dafny_is_type_obj(v, tname, nullable):

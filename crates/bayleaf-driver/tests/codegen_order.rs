@@ -5,7 +5,7 @@ mod audit_support;
 
 use std::time::{Duration, Instant};
 
-use audit_support::{ALL, check, cli};
+use audit_support::{ALL, MANAGED, check, cli};
 use bayleaf_core::ExitValue;
 
 const TRACED: &str = r#"function A(n: int): int { n } by method { print "a", n, " "; return n; }
@@ -54,6 +54,42 @@ method Main() { print 1, A(2), "\n"; print A(1), A(2), [A(3)], "\n"; print "befo
         assert!(out.starts_with(shown), "target {target}: {out}");
         assert_eq!(exit, ExitValue::CompileError, "target {target}");
     }
+}
+
+#[test]
+fn searches_over_all_integers() {
+    let src = r#"method Main() {
+  var x: int :| x * x == 49; var y: int :| y != 0; print x, " ", y, " ";
+  var a: int, b: int :| a * a + b * b == 25 && a != b + 1; print a, " ", b, "\n";
+}
+"#;
+    check(&["js", "go", "cs", "java"], src, "7 1 0 5\n");
+    // Dafny's Python tries the negative number first.
+    check(&["py"], src, "-7 -1 0 -5\n");
+}
+
+/// In `x > y > z`, Dafny finds no lower bound for `y`, because `z` has no value yet.
+#[test]
+fn searches_use_direct_bounds_only() {
+    let src = r#"method Main() {
+  var x, y, z: nat :| x + y + z == 50 && x > y > z && x % 2 == 1; print x, " ", y, " ", z, "\n";
+  var a, b :| a + b == 9 && 0 < a < b; print a, " ", b, "\n";
+  var c, d, e :| c + d + e == 12 && c < d < e && 0 <= c && e < 9; print c, " ", d, " ", e, "\n";
+  var f, g :| f < g && 3 < f && g < 20 && f % 2 == 1; print f, " ", g, "\n";
+  var h: nat, i: nat :| h > i && h + i == 7; print h, " ", i, "\n";
+  print set c: int, d: int, e: int | 0 <= c < d <= e < 3 :: (c, d, e), "\n";
+}
+"#;
+    let (exit, out) = audit_support::run_target("js", &[], src);
+    let sets = "{(0, 1, 1), (0, 1, 2), (0, 2, 2), (1, 2, 2)}\n";
+    let expected = format!("19 18 13\n1 8\n0 4 8\n5 6\n4 3\n{sets}");
+    assert_eq!((exit, out), (ExitValue::Success, expected));
+    let (src, _) = src.split_once("  print set").expect("the last statement");
+    check(
+        MANAGED,
+        &format!("{src}}}\n"),
+        "19 18 13\n1 8\n0 4 8\n5 6\n4 3\n",
+    );
 }
 
 fn translation_time(functions: usize, dir: &std::path::Path) -> Duration {

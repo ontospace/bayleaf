@@ -842,10 +842,14 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     if matches!(unwrapped, Ty::Char) {
         return Some((BinderDomain::Char, conjuncts.to_vec()));
     }
-    if let Ty::BitVec(w) = unwrapped
-        && *w <= 20
-    {
-        return Some((BinderDomain::BitVec(*w), conjuncts.to_vec()));
+    if let Ty::BitVec(w) = unwrapped {
+        // Dafny has no search over bit vectors for `:|`.
+        if allow_unbounded {
+            return None;
+        }
+        if *w <= 20 {
+            return Some((BinderDomain::BitVec(*w), conjuncts.to_vec()));
+        }
     }
     if let Ty::Datatype { id, .. } = unwrapped
         && let Some(dt) = cp.datatypes.get(id)
@@ -874,8 +878,11 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
                 None => (Cow::Borrowed(small), strict, Cow::Borrowed(large)),
             });
         }
-        let lo = find_bound(&edges, var_id, unbound, true);
-        let hi = find_bound(&edges, var_id, unbound, false);
+        // A search with `:|` needs no upper or lower bound, so Dafny does not look for bounds
+        // through other variables there.
+        let hops = if allow_unbounded { 0 } else { 4 };
+        let lo = find_bound(&edges, var_id, unbound, true, hops);
+        let hi = find_bound(&edges, var_id, unbound, false, hops);
         match (lo, hi) {
             (Some((lo_e, lo_strict)), Some((hi_e, hi_strict))) => {
                 return Some((
@@ -1111,8 +1118,9 @@ fn find_bound<'a, S: std::hash::BuildHasher>(
     var_id: LocalId,
     unbound: &HashSet<LocalId, S>,
     find_lower: bool,
+    max_hops: usize,
 ) -> Option<(Cow<'a, TypedExpr>, bool)> {
-    // Prefer a direct 1-hop bound, falling back to <= 4 hops across other locals.
+    // Prefer a direct bound to a bound through other locals.
     let mut best: Option<(&Cow<'a, TypedExpr>, bool)> = None;
     for (l, strict, r) in edges {
         let (binder, bound) = if find_lower { (r, l) } else { (l, r) };
@@ -1136,7 +1144,7 @@ fn find_bound<'a, S: std::hash::BuildHasher>(
     }
     let mut visited = HashSet::from([var_id]);
     let mut frontier = vec![(var_id, false)];
-    for _ in 0..4 {
+    for _ in 0..max_hops {
         let mut next = Vec::new();
         for (cur_id, cur_strict) in frontier {
             for (l, strict, r) in edges {
