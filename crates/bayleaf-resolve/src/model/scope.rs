@@ -81,6 +81,7 @@ pub struct ModuleScope {
     pub compile_name: Option<String>,
     pub types: HashMap<String, TypeDef>,
     pub values: HashMap<String, ValueDef>,
+    /// Also newtypes.
     pub declared_datatypes: HashSet<DefId>,
     pub revealed_datatypes: HashSet<DefId>,
     pub submodules: HashMap<String, usize>,
@@ -131,6 +132,19 @@ pub struct CastTypes {
     pub is_test: bool,
 }
 
+/// A type as it is written. The resolved type does not have the synonyms and their arguments.
+#[derive(Debug, Clone)]
+pub struct WrittenType {
+    pub span: Span,
+    pub name_span: Span,
+    pub name: String,
+    /// The declaration of the type, if it is not a built-in type.
+    pub def: Option<DefId>,
+    /// The arguments with their positions. An omitted argument has a dummy position.
+    pub args: Vec<(Span, Ty)>,
+    pub ty: Ty,
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -152,6 +166,10 @@ pub struct ResolverCtx {
     pub referrers: bool,
     pub allow_axioms: bool,
     pub included_files: HashSet<FileId>,
+    /// All written types. A type that is resolved again is here again.
+    pub written_types: Vec<WrittenType>,
+    /// The byte offset of the start of each line.
+    pub line_starts: HashMap<FileId, Vec<u32>>,
     pub report_unresolved_types: bool,
     /// The operand and the type of each `as` and `is`.
     pub casts: Vec<CastTypes>,
@@ -208,6 +226,8 @@ impl ResolverCtx {
             referrers: false,
             allow_axioms: false,
             included_files: HashSet::new(),
+            written_types: Vec::new(),
+            line_starts: HashMap::new(),
             report_unresolved_types: false,
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
@@ -313,6 +333,13 @@ impl ResolverCtx {
         let id = self.next_type_param_id;
         self.next_type_param_id = self.next_type_param_id.saturating_add(1);
         id
+    }
+
+    /// The number of the line at the start of `span`.
+    #[must_use]
+    pub fn line(&self, span: Span) -> Option<usize> {
+        let starts = self.line_starts.get(&span.file)?;
+        Some(starts.partition_point(|start| *start <= span.start).max(1))
     }
 
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {

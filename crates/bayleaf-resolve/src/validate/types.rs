@@ -11,7 +11,7 @@ use crate::model::hir::{
     DatatypeHir, NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
     TypedWitness,
 };
-use crate::model::scope::{ResolverCtx, TypeDef};
+use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::TypeUnifier;
 use crate::passes::decl_resolve::PendingUnits;
@@ -501,63 +501,11 @@ fn has_subset_arg_proxy(unifier: &TypeUnifier, ty: &Ty, param_proxies: &HashSet<
 pub(super) fn validate_types(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
-    meta: &ValidationMeta,
     diags: &mut Vec<(Span, String)>,
 ) {
-    check_declared_types(ctx, pending, meta, diags);
     check_datatype_positivity(ctx, pending, diags);
     check_datatype_shared_destructors(ctx, pending, diags);
     validate_newtype_native_types(ctx, pending, diags);
-}
-
-/// Checks the types that a type declaration uses. The check of the bodies does the other types.
-fn check_declared_types(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    meta: &ValidationMeta,
-    diags: &mut Vec<(Span, String)>,
-) {
-    let program = &ctx.program;
-    let mut check = |ty: &Ty, is_ghost: bool, span: Span| {
-        if !is_inc(pending, span) {
-            check_ty_args_constraints(ctx, meta, ty, is_ghost, span, diags);
-        }
-    };
-    for datatype in &program.datatypes {
-        for field in datatype.ctors.iter().flat_map(|c| &c.params) {
-            check(&field.ty, field.is_ghost, field.span);
-        }
-        for parent in &datatype.extends {
-            check(parent, false, datatype.span);
-        }
-    }
-    let classes = program
-        .classes
-        .iter()
-        .map(|c| (&c.fields, &c.extends, c.span));
-    let traits = program
-        .traits
-        .iter()
-        .map(|t| (&t.fields, &t.extends, t.span));
-    for (fields, extends, span) in classes.chain(traits) {
-        for field in fields {
-            check(&field.ty, field.is_ghost, field.span);
-        }
-        for parent in extends {
-            check(parent, false, span);
-        }
-    }
-    for synonym in &pending.types {
-        let types = &ctx.modules[synonym.mod_idx].types;
-        if let Some(TypeDef::Synonym { rhs, .. }) = types.get(&synonym.decl.name.name) {
-            check(rhs, false, synonym.decl.name.span);
-        }
-    }
-    for subset in &pending.subsets {
-        if let Some(decl) = ctx.subset(subset.id) {
-            check(&decl.base, false, subset.decl.name.span);
-        }
-    }
 }
 
 fn check_datatype_positivity(
@@ -952,7 +900,19 @@ fn collect_var_bounds(
 }
 
 pub(super) fn supports_equality(meta: &ValidationMeta, ty: &Ty) -> bool {
-    let supports = |t| supports_equality(meta, t);
+    supports_equality_except(meta, &|_| false, ty)
+}
+
+/// The types that `is_excluded` accepts do not support equality.
+pub(super) fn supports_equality_except(
+    meta: &ValidationMeta,
+    is_excluded: &dyn Fn(&Ty) -> bool,
+    ty: &Ty,
+) -> bool {
+    if is_excluded(ty) {
+        return false;
+    }
+    let supports = |t| supports_equality_except(meta, is_excluded, t);
     match ty {
         Ty::Bool
         | Ty::Int
@@ -962,6 +922,10 @@ pub(super) fn supports_equality(meta: &ValidationMeta, ty: &Ty) -> bool {
         | Ty::BitVec(_)
         | Ty::Ordinal
         | Ty::Field
+        // Another check makes sure that the elements support equality.
+        | Ty::Set(_)
+        | Ty::ISet(_)
+        | Ty::MultiSet(_)
         | Ty::Class { .. }
         | Ty::Trait { .. }
         | Ty::Array { .. }
@@ -969,14 +933,12 @@ pub(super) fn supports_equality(meta: &ValidationMeta, ty: &Ty) -> bool {
         | Ty::Proxy(_)
         | Ty::Error => true,
         Ty::Arrow { .. } | Ty::Ghost(_) => false,
-        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => supports(t),
-        Ty::Map(k, v) | Ty::IMap(k, v) => supports(k) && supports(v),
+        Ty::Seq(t) | Ty::Map(_, t) | Ty::IMap(_, t) => supports(t),
         Ty::Tuple(es) => es.iter().all(supports),
         Ty::Newtype { base, .. } | Ty::Subset { base, .. } => supports(base),
         Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.eq),
-        Ty::TypeParam { id, name } => {
+        Ty::TypeParam { id, .. } => {
             !meta.explicit_tp_ids.contains(id)
-                || name.starts_with("_T")
                 || meta.inferred_eq_tps.contains(id)
                 || meta.has_tp_char(*id, |c| c.eq)
         }
@@ -1033,10 +995,19 @@ pub(super) fn supports_auto_init_in_mod(
 }
 
 pub(super) fn supports_nonempty(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
+    supports_nonempty_in_mod(ctx, meta, None, ty)
+}
+
+pub(super) fn supports_nonempty_in_mod(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    viewer_mod: Option<usize>,
+    ty: &Ty,
+) -> bool {
     let decls = Declarations {
         ctx,
         meta,
-        viewer_mod: None,
+        viewer_mod,
     };
     has_default(&decls, ty, DefaultValue::Ghost)
 }
@@ -1047,16 +1018,19 @@ struct Declarations<'a> {
     viewer_mod: Option<usize>,
 }
 
+impl Declarations<'_> {
+    fn reveals(&self, id: DefId) -> bool {
+        (self.viewer_mod).is_none_or(|m| self.ctx.module_reveals_datatype(m, id))
+    }
+}
+
 impl DefaultValues for Declarations<'_> {
     fn rules(&self) -> &DatatypeRules {
         &self.meta.datatype_rules
     }
 
     fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
-        let is_visible = self
-            .viewer_mod
-            .is_none_or(|m| self.ctx.module_reveals_datatype(m, id));
-        self.ctx.datatype(id).filter(|_| is_visible)
+        self.ctx.datatype(id).filter(|_| self.reveals(id))
     }
 
     fn declared(&self, ty: &Ty) -> DefaultValue {
@@ -1079,6 +1053,7 @@ impl DefaultValues for Declarations<'_> {
                     self.meta.has_tp_char(*id, |c| c.nonempty),
                 );
             }
+            Ty::Newtype { id, .. } if !self.reveals(*id) => return DefaultValue::None,
             Ty::Subset { id, .. } => self.meta.subset_witness.get(id),
             Ty::Newtype { id, .. } => self.meta.newtype_witness.get(id),
             _ => None,
@@ -1093,7 +1068,21 @@ impl DefaultValues for Declarations<'_> {
 }
 
 pub(super) fn contains_no_references(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
-    contains_no_refs_rec(ctx, meta, ty, false, &mut HashSet::new())
+    contains_no_references_in_mod(ctx, meta, None, ty)
+}
+
+pub(super) fn contains_no_references_in_mod(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    viewer_mod: Option<usize>,
+    ty: &Ty,
+) -> bool {
+    let decls = Declarations {
+        ctx,
+        meta,
+        viewer_mod,
+    };
+    contains_no_refs_rec(&decls, ty, false, &mut HashSet::new())
 }
 
 /// `visited` has the datatypes whose fields were or are examined. `in_field` is true for the type
@@ -1102,44 +1091,44 @@ pub(super) fn contains_no_references(ctx: &ResolverCtx, meta: &ValidationMeta, t
 /// Dafny examines the type arguments of each instance, also of parameters that are not used, and
 /// the fields of each declaration once. So a type parameter in a field needs no answer.
 fn contains_no_refs_rec(
-    ctx: &ResolverCtx,
-    meta: &ValidationMeta,
+    decls: &Declarations,
     ty: &Ty,
     in_field: bool,
     visited: &mut HashSet<DefId>,
 ) -> bool {
     match ty {
+        Ty::Datatype { id, .. } | Ty::Newtype { id, .. } if !decls.reveals(*id) => false,
         Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => false,
-        Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.no_ref),
-        Ty::TypeParam { id, .. } => in_field || meta.has_tp_char(*id, |c| c.no_ref),
+        Ty::Opaque { id, .. } => decls.meta.opaque_chars.get(id).is_some_and(|c| c.no_ref),
+        Ty::TypeParam { id, .. } => in_field || decls.meta.has_tp_char(*id, |c| c.no_ref),
         Ty::Seq(t)
         | Ty::Set(t)
         | Ty::ISet(t)
         | Ty::MultiSet(t)
         | Ty::Newtype { base: t, .. }
-        | Ty::Subset { base: t, .. } => contains_no_refs_rec(ctx, meta, t, in_field, visited),
+        | Ty::Subset { base: t, .. } => contains_no_refs_rec(decls, t, in_field, visited),
         Ty::Map(k, v) | Ty::IMap(k, v) => {
-            contains_no_refs_rec(ctx, meta, k, in_field, visited)
-                && contains_no_refs_rec(ctx, meta, v, in_field, visited)
+            contains_no_refs_rec(decls, k, in_field, visited)
+                && contains_no_refs_rec(decls, v, in_field, visited)
         }
         Ty::Tuple(es) => es
             .iter()
-            .all(|e| contains_no_refs_rec(ctx, meta, e, in_field, visited)),
+            .all(|e| contains_no_refs_rec(decls, e, in_field, visited)),
         Ty::Arrow { params, ret, .. } => {
             params
                 .iter()
-                .all(|p| contains_no_refs_rec(ctx, meta, p, in_field, visited))
-                && contains_no_refs_rec(ctx, meta, ret, in_field, visited)
+                .all(|p| contains_no_refs_rec(decls, p, in_field, visited))
+                && contains_no_refs_rec(decls, ret, in_field, visited)
         }
         Ty::Datatype { id, args, .. } => {
             args.iter()
-                .all(|a| contains_no_refs_rec(ctx, meta, a, in_field, visited))
+                .all(|a| contains_no_refs_rec(decls, a, in_field, visited))
                 && (!visited.insert(*id)
-                    || ctx.datatype(*id).is_none_or(|dt| {
+                    || decls.ctx.datatype(*id).is_none_or(|dt| {
                         dt.ctors
                             .iter()
                             .flat_map(|c| &c.params)
-                            .all(|p| contains_no_refs_rec(ctx, meta, &p.ty, true, visited))
+                            .all(|p| contains_no_refs_rec(decls, &p.ty, true, visited))
                     }))
         }
         _ => true,
@@ -1213,83 +1202,6 @@ fn trait_extends_rec(meta: &ValidationMeta, start: DefId, target: DefId) -> bool
     false
 }
 
-pub(super) fn check_ty_args_constraints(
-    ctx: &ResolverCtx,
-    meta: &ValidationMeta,
-    ty: &Ty,
-    in_ghost: bool,
-    span: Span,
-    diags: &mut Vec<(Span, String)>,
-) {
-    match ty {
-        Ty::Datatype { id, args, name }
-        | Ty::Class { id, args, name, .. }
-        | Ty::Trait { id, args, name, .. }
-        | Ty::Opaque { id, args, name } => {
-            check_def_type_args(ctx, meta, *id, name, args, in_ghost, span, diags);
-            for a in args {
-                check_ty_args_constraints(ctx, meta, a, in_ghost, span, diags);
-            }
-        }
-        Ty::Subset {
-            id,
-            args,
-            base,
-            name,
-        } => {
-            check_def_type_args(ctx, meta, *id, name, args, in_ghost, span, diags);
-            check_ty_args_constraints(ctx, meta, base, in_ghost, span, diags);
-            for a in args {
-                check_ty_args_constraints(ctx, meta, a, in_ghost, span, diags);
-            }
-        }
-        Ty::Seq(t) | Ty::Array { elem: t, .. } | Ty::Newtype { base: t, .. } => {
-            check_ty_args_constraints(ctx, meta, t, in_ghost, span, diags);
-        }
-        Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => {
-            if !in_ghost && !supports_equality(meta, t) {
-                let kind = match ty {
-                    Ty::Set(_) => "set",
-                    Ty::ISet(_) => "iset",
-                    _ => "multiset",
-                };
-                diags.push((
-                    span,
-                    format!("{kind} argument type must support equality (got {t})"),
-                ));
-            }
-            check_ty_args_constraints(ctx, meta, t, in_ghost, span, diags);
-        }
-        Ty::Map(k, v) | Ty::IMap(k, v) => {
-            if !in_ghost && !supports_equality(meta, k) {
-                let kind = if matches!(ty, Ty::Map(..)) {
-                    "map"
-                } else {
-                    "imap"
-                };
-                diags.push((
-                    span,
-                    format!("{kind} domain type must support equality (got {k})"),
-                ));
-            }
-            check_ty_args_constraints(ctx, meta, k, in_ghost, span, diags);
-            check_ty_args_constraints(ctx, meta, v, in_ghost, span, diags);
-        }
-        Ty::Tuple(es) => {
-            for e in es {
-                check_ty_args_constraints(ctx, meta, e, in_ghost, span, diags);
-            }
-        }
-        Ty::Arrow { params, ret, .. } => {
-            for p in params {
-                check_ty_args_constraints(ctx, meta, p, in_ghost, span, diags);
-            }
-            check_ty_args_constraints(ctx, meta, ret, in_ghost, span, diags);
-        }
-        _ => {}
-    }
-}
-
 fn is_numeric(ty: &Ty) -> bool {
     matches!(
         ty.unwrap_newtype_and_subset_base(),
@@ -1334,71 +1246,6 @@ pub(super) fn check_no_ordinal_in_call(
                     param.name
                 ),
             ));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn check_def_type_args(
-    ctx: &ResolverCtx,
-    meta: &ValidationMeta,
-    def_id: DefId,
-    def_name: &str,
-    type_args: &[Ty],
-    in_ghost: bool,
-    span: Span,
-    diags: &mut Vec<(Span, String)>,
-) {
-    let Some(reqs) = meta.type_param_reqs.get(&def_id) else {
-        return;
-    };
-    for ((req, bounds), arg) in reqs.iter().zip(type_args) {
-        if matches!(arg, Ty::Proxy(_) | Ty::Error) {
-            continue;
-        }
-        if req.eq && !in_ghost && !supports_equality(meta, arg) {
-            diags.push((
-                span,
-                format!(
-                    "type parameter passed to '{def_name}' must support equality (got '{arg}')"
-                ),
-            ));
-        }
-        if req.nonempty && !supports_nonempty(ctx, meta, arg) {
-            diags.push((
-                span,
-                format!("type parameter passed to '{def_name}' must be nonempty (got '{arg}')"),
-            ));
-        }
-        let has_default = if in_ghost {
-            supports_nonempty
-        } else {
-            supports_auto_init
-        };
-        if req.auto_init && !has_default(ctx, meta, arg) {
-            diags.push((
-                span,
-                format!("type parameter passed to '{def_name}' must be auto-init (got '{arg}')"),
-            ));
-        }
-        if req.no_ref && !contains_no_references(ctx, meta, arg) {
-            diags.push((
-                span,
-                format!(
-                    "type parameter passed to '{def_name}' must contain no references (got '{arg}')"
-                ),
-            ));
-        }
-        for &(b, b_nullable) in bounds {
-            if !ty_satisfies_trait(meta, arg, b, b_nullable) {
-                let bname = ctx.trait_decl(b).map_or("trait", |t| t.name.as_str());
-                diags.push((
-                    span,
-                    format!(
-                        "type parameter passed to '{def_name}' must meet type bound '{bname}' (got '{arg}')"
-                    ),
-                ));
-            }
         }
     }
 }

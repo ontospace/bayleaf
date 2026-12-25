@@ -1,3 +1,4 @@
+mod bound_inference;
 mod bounds;
 mod casts;
 mod decls;
@@ -5,10 +6,13 @@ mod exprs;
 mod frames;
 mod ghost;
 mod meta;
+mod required_equality;
 mod stmts;
 mod traits;
+mod type_args;
 mod types;
 mod visitor;
+mod written_types;
 
 use bayleaf_core::{DafnyOptions, Span};
 
@@ -17,6 +21,7 @@ use std::collections::HashSet;
 use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
+pub(crate) use bound_inference::solve_type_bounds;
 pub use types::validate_pre_finalize;
 
 /// Post-resolution semantic validation pass over non-included user declarations.
@@ -27,7 +32,7 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     decls::validate_declarations(ctx, pending, &mut diags);
     traits::validate_traits_and_overrides(ctx, pending, opts, &mut diags);
     traits::check_general_traits(ctx, pending, &meta, opts, &mut diags);
-    types::validate_types(ctx, pending, &meta, &mut diags);
+    types::validate_types(ctx, pending, &mut diags);
     // Dafny checks a module in stages and stops after a stage with errors.
     let mut expr_errors = Vec::new();
     let mut cast_errors = exprs::validate_expressions(ctx, pending, &meta, &mut expr_errors);
@@ -51,10 +56,17 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     meta.fail_modules(&bounds_errors);
     diags.extend(bounds_errors);
     let mut ghost_errors = Vec::new();
-    ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
+    let ghost = ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
     let mut statement_errors = Vec::new();
     stmts::validate_statements(ctx, pending, &meta, opts, &mut statement_errors);
     let mut initial_value_errors = decls::check_initial_values(ctx, pending, &meta);
+    let mut skipped: HashSet<usize> = (diags.iter())
+        .chain((ghost_errors.iter()).filter(|(_, msg)| ghost::precedes_type_args(msg)))
+        .map(|(span, _)| pending.module_spans.module_at(*span))
+        .chain(failed_names.iter().copied())
+        .collect();
+    add_dependent_modules(ctx, pending, &mut skipped);
+    let type_arg_errors = type_args::check_type_args(ctx, pending, &meta, &ghost, &skipped);
     let earlier_errors = (ghost_errors.iter())
         .filter(|(span, msg)| ghost::precedes_initial_values(msg) && !meta.has_failed(*span));
     let label_errors =
@@ -64,6 +76,7 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .chain(label_errors)
         .map(|(span, _)| pending.module_spans.module_at(*span))
         .chain(failed_names)
+        .chain(type_arg_errors.iter().map(|error| error.module))
         .collect();
     add_dependent_modules(ctx, pending, &mut failed);
     initial_value_errors.retain(|(span, _)| {
@@ -73,6 +86,8 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     diags.extend(initial_value_errors);
     ghost_errors.retain(|(span, msg)| ghost::is_resolution_error(msg) || !meta.has_failed(*span));
     diags.extend(ghost_errors);
+    let type_arg_errors = type_arg_errors.into_iter();
+    diags.extend(type_arg_errors.map(|error| (error.span, error.message)));
     diags.extend(expr_errors);
     diags.extend(statement_errors);
 

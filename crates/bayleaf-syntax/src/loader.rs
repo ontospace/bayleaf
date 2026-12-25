@@ -22,6 +22,14 @@ pub struct LoadedUnit {
     pub is_root: bool,
     pub is_library: bool,
     pub program: Program,
+    /// The byte offset of the start of each line. Some messages name a line.
+    pub line_starts: Vec<u32>,
+}
+
+/// The start of each line in a file, for [`LoadedUnit::line_starts`].
+#[must_use]
+pub fn line_starts(sources: &SourceMap, file: FileId) -> Vec<u32> {
+    (sources.get(file)).map_or_else(Vec::new, |f| f.line_starts().to_vec())
 }
 
 #[derive(Debug)]
@@ -147,6 +155,7 @@ impl<'a> Loader<'a> {
             is_root: false,
             is_library: true,
             program,
+            line_starts: line_starts(self.sources, file_id),
         });
     }
 
@@ -266,6 +275,7 @@ pub fn load_program_with_includes(
             is_root: true,
             is_library: false,
             program,
+            line_starts: line_starts(loader.sources, file_id),
         });
     }
 
@@ -309,6 +319,7 @@ pub fn load_program_with_includes(
             is_root,
             is_library: false,
             program,
+            line_starts: line_starts(loader.sources, file_id),
         });
     }
 
@@ -435,6 +446,7 @@ pub fn load_program_in_memory(
             is_root,
             is_library: false,
             program,
+            line_starts: line_starts(loader.sources, id),
         });
     }
 

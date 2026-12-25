@@ -81,6 +81,12 @@ impl SourceFile {
         }
     }
 
+    /// The byte offset of the start of each line.
+    #[must_use]
+    pub fn line_starts(&self) -> &[u32] {
+        &self.line_starts
+    }
+
     #[must_use]
     pub fn display_path(&self, use_basename: bool) -> String {
         if self.is_stdin {

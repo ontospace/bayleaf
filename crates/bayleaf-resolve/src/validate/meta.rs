@@ -15,7 +15,9 @@ use crate::model::scope::{ResolverCtx, TypeDef};
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{ModuleSpans, PendingUnits};
 
+use super::required_equality::infer_required_equality;
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
+use super::written_types::WrittenTypes;
 
 #[inline]
 pub(super) fn is_inc(pending: &PendingUnits, span: Span) -> bool {
@@ -94,6 +96,11 @@ pub(super) struct ValidationMeta {
     pub(super) class_has_ctor: HashSet<DefId>,
     /// Type characteristics & bounds on type params (DefId -> per-param reqs + `(trait_id, nullable)` bounds).
     pub(super) type_param_reqs: HashMap<DefId, Vec<ParamBounds>>,
+    /// The ID and the name of each type parameter of a declaration.
+    pub(super) type_params: HashMap<DefId, Vec<(u32, String)>>,
+    pub(super) written: WrittenTypes,
+    /// The names of the type parameters that no declaration has.
+    pub(super) unwritten_params: HashMap<u32, String>,
     /// O(1) lookup from type-parameter ID to its declared characteristics.
     pub(super) tp_chars: HashMap<u32, TypeCharReq>,
     pub(super) opaque_chars: HashMap<DefId, TypeCharReq>,
@@ -150,12 +157,22 @@ fn populate_tp_meta(
     def_id: DefId,
     type_params: &[TypeParamHir],
     type_param_reqs: &mut HashMap<DefId, Vec<ParamBounds>>,
+    names: &mut HashMap<DefId, Vec<(u32, String)>>,
     tp_chars: &mut HashMap<u32, TypeCharReq>,
     explicit_tp_ids: &mut HashSet<u32>,
 ) {
     let Some(reqs) = type_param_reqs.get_mut(&def_id) else {
         return;
     };
+    // `datatype D = D(s: seq)` has a parameter that is not written. Dafny calls it `_T0`.
+    let count = reqs.len();
+    let params = type_params.iter().enumerate().map(|(index, tp)| {
+        let name = (index.checked_sub(count)).map_or_else(|| tp.name.clone(), |i| format!("_T{i}"));
+        (tp.id, name)
+    });
+    names.insert(def_id, params.collect());
+    let count = type_params.len().max(reqs.len());
+    reqs.resize_with(count, || (declared_chars(&[]), Vec::new()));
     for (tp, entry) in type_params.iter().zip(reqs.iter_mut()) {
         explicit_tp_ids.insert(tp.id);
         tp_chars.insert(tp.id, entry.0);
@@ -394,6 +411,9 @@ impl ValidationMeta {
         for pt in &pending.types {
             type_param_reqs.insert(pt.id, extract_tp_reqs(&pt.decl.type_params));
         }
+        for pn in &pending.newtypes {
+            type_param_reqs.insert(pn.id, extract_tp_reqs(&pn.decl.type_params));
+        }
         for it in &pending.iterators {
             type_param_reqs.insert(it.class_id, extract_tp_reqs(&it.decl.type_params));
         }
@@ -439,12 +459,14 @@ impl ValidationMeta {
 
         let mut explicit_tp_ids = HashSet::new();
         let mut tp_chars = HashMap::new();
+        let mut type_params = HashMap::new();
         for f in &ctx.program.functions {
             populate_tp_meta(
                 ctx,
                 f.id,
                 &f.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -458,6 +480,7 @@ impl ValidationMeta {
                 m.id,
                 &m.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -468,6 +491,7 @@ impl ValidationMeta {
                 dt.id,
                 &dt.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -478,6 +502,7 @@ impl ValidationMeta {
                 c.id,
                 &c.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -488,6 +513,7 @@ impl ValidationMeta {
                 t.id,
                 &t.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -498,6 +524,7 @@ impl ValidationMeta {
                 s.id,
                 &s.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -520,6 +547,18 @@ impl ValidationMeta {
                 *id,
                 params,
                 &mut type_param_reqs,
+                &mut type_params,
+                &mut tp_chars,
+                &mut explicit_tp_ids,
+            );
+        }
+        for n in &ctx.program.newtypes {
+            populate_tp_meta(
+                ctx,
+                n.id,
+                &n.type_params,
+                &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -530,6 +569,7 @@ impl ValidationMeta {
                 o.id,
                 &o.type_params,
                 &mut type_param_reqs,
+                &mut type_params,
                 &mut tp_chars,
                 &mut explicit_tp_ids,
             );
@@ -582,45 +622,18 @@ impl ValidationMeta {
             .collect();
 
         // A declaration that needs `==` for its parameter can cause the same need in another one.
-        let program = &ctx.program;
         let is_ghost = |id: DefId| {
             fn_is_ghost.get(&id).copied().unwrap_or(false) || ghost_methods.contains(&id)
         };
-        let mut eq_support = EqSupport::default();
-        let mut infer = |id: DefId, params: &[TypeParamHir], tys: &mut dyn Iterator<Item = &Ty>| {
-            let owned = params.iter().enumerate().map(|(i, p)| (p.id, (id, i)));
-            eq_support.owners.extend(owned);
-            tys.for_each(|ty| eq_support.collect(ty, &type_param_reqs));
-        };
-        for d in &program.datatypes {
-            let fields = d.ctors.iter().flat_map(|c| &c.params);
-            infer(
-                d.id,
-                &d.type_params,
-                &mut fields.map(|p| &p.ty).chain(&d.extends),
-            );
-        }
-        for (id, params, rhs) in &synonyms {
-            infer(*id, params, &mut std::iter::once(*rhs));
-        }
-        for s in &program.subsets {
-            infer(s.id, &s.type_params, &mut std::iter::once(&s.base));
-        }
-        for n in &program.newtypes {
-            infer(n.id, &n.type_params, &mut std::iter::once(&n.base));
-        }
-        for c in program.classes.iter().filter(|c| c.is_iterator) {
-            infer(c.id, &c.type_params, &mut c.fields.iter().map(|f| &f.ty));
-        }
-        for f in program.functions.iter().filter(|f| !is_ghost(f.id)) {
-            let params = f.params.iter().map(|p| &p.ty);
-            infer(f.id, &f.type_params, &mut params.chain([&f.return_ty]));
-        }
-        for m in program.methods.iter().filter(|m| !is_ghost(m.id)) {
-            let vars = m.params.iter().chain(&m.returns);
-            infer(m.id, &m.type_params, &mut vars.map(|v| &v.ty));
-        }
-        let inferred_eq_tps = eq_support.solve(&mut type_param_reqs);
+        let written = WrittenTypes::new(ctx, pending);
+        let inferred_eq_tps = infer_required_equality(
+            ctx,
+            pending,
+            &written,
+            &type_params,
+            &mut type_param_reqs,
+            &is_ghost,
+        );
 
         let mut ghost_ite_ifs = HashMap::new();
         let mut such_that_collector = SuchThatEqCollector {
@@ -706,6 +719,12 @@ impl ValidationMeta {
             fn_has_ghost_param,
             class_has_ctor,
             type_param_reqs,
+            unwritten_params: (type_params.values().flatten())
+                .filter(|(_, name)| name.starts_with("_T"))
+                .cloned()
+                .collect(),
+            type_params,
+            written,
             tp_chars,
             opaque_chars,
             datatype_rules: DatatypeRules::new(&ctx.program, opts.general_traits, |id| {
@@ -1080,62 +1099,6 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
             }
             _ => {}
         }
-    }
-}
-
-/// `InferRequiredEqualitySupport` in Dafny: finds the type parameters that need `==`, because a
-/// declaration uses them as the element of a set or as an argument that must support equality.
-#[derive(Default)]
-struct EqSupport {
-    /// The declaration of each type parameter that can get the need, and its position there.
-    owners: HashMap<u32, (DefId, usize)>,
-    /// The type parameters that need `==` if the parameter at this position needs it.
-    dependents: HashMap<(DefId, usize), Vec<u32>>,
-    needed: Vec<u32>,
-}
-
-impl EqSupport {
-    fn collect(&mut self, ty: &Ty, reqs: &HashMap<DefId, Vec<ParamBounds>>) {
-        let param = |t: &Ty| match t.unwrap_subset_base() {
-            Ty::TypeParam { id, .. } => Some(*id),
-            _ => None,
-        };
-        match ty {
-            Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Map(t, _) | Ty::IMap(t, _) => {
-                self.needed.extend(param(t));
-            }
-            Ty::Datatype { id, args, .. }
-            | Ty::Class { id, args, .. }
-            | Ty::Trait { id, args, .. }
-            | Ty::Opaque { id, args, .. }
-            | Ty::Subset { id, args, .. } => {
-                let params = reqs.get(id).into_iter().flatten();
-                for (index, ((req, _), arg)) in params.zip(args).enumerate() {
-                    if req.eq {
-                        self.needed.extend(param(arg));
-                    } else if let Some(arg) = param(arg) {
-                        self.dependents.entry((*id, index)).or_default().push(arg);
-                    }
-                }
-            }
-            _ => {}
-        }
-        ty.for_each_child(&mut |child| self.collect(child, reqs));
-    }
-
-    fn solve(mut self, reqs: &mut HashMap<DefId, Vec<ParamBounds>>) -> HashSet<u32> {
-        let mut inferred = HashSet::new();
-        while let Some(param) = self.needed.pop() {
-            if inferred.insert(param)
-                && let Some(position @ (id, index)) = self.owners.get(&param)
-                && let Some((req, _)) = reqs.get_mut(id).and_then(|r| r.get_mut(*index))
-            {
-                req.eq = true;
-                self.needed
-                    .extend(self.dependents.remove(position).into_iter().flatten());
-            }
-        }
-        inferred
     }
 }
 
