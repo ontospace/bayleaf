@@ -12,6 +12,7 @@ use bayleaf_resolve::hir::{
     TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, Ty};
+use bayleaf_resolve::validate::visitor::{HirVisitor, walk_stmt};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{Z3Status, solve_vcs_detailed};
 use bayleaf_syntax::{BinOp, MethodKind, UnOp};
@@ -217,7 +218,9 @@ fn render_generated_tests(
         {
             continue;
         }
-        let args: Vec<String> = f.params.iter().map(|p| sample_dafny_value(&p.ty)).collect();
+        let Some(args) = sample_arguments(&f.params) else {
+            continue;
+        };
         let _ = writeln!(
             out,
             "\nmethod {test_attr} Test_{}_{}() {{",
@@ -241,7 +244,9 @@ fn render_generated_tests(
         {
             continue;
         }
-        let args: Vec<String> = m.params.iter().map(|p| sample_dafny_value(&p.ty)).collect();
+        let Some(args) = sample_arguments(&m.params) else {
+            continue;
+        };
         let _ = writeln!(
             out,
             "\nmethod {test_attr} Test_{}_{}() {{",
@@ -274,24 +279,31 @@ fn render_generated_tests(
     out
 }
 
-fn sample_dafny_value(ty: &Ty) -> String {
-    match ty.unwrap_ghost() {
+fn sample_arguments(params: &[VarDeclHir]) -> Option<Vec<String>> {
+    params.iter().map(|p| sample_dafny_value(&p.ty)).collect()
+}
+
+/// A literal of the type. Some types have none, and `0` or `[]` may not be in a constrained type.
+fn sample_dafny_value(ty: &Ty) -> Option<String> {
+    Some(match ty.unwrap_ghost() {
         Ty::Bool => "true".to_owned(),
+        Ty::Int | Ty::Nat => "0".to_owned(),
         Ty::Real => "0.0".to_owned(),
         Ty::Char => "'a'".to_owned(),
         Ty::Seq(inner) if matches!(inner.as_ref(), Ty::Char) => "\"\"".to_owned(),
         Ty::Seq(_) => "[]".to_owned(),
-        Ty::Set(_) | Ty::ISet(_) => "{}".to_owned(),
+        Ty::Set(_) => "{}".to_owned(),
+        Ty::ISet(_) => "iset{}".to_owned(),
         Ty::MultiSet(_) => "multiset{}".to_owned(),
-        Ty::Map(_, _) | Ty::IMap(_, _) => "map[]".to_owned(),
+        Ty::Map(_, _) => "map[]".to_owned(),
+        Ty::IMap(_, _) => "imap[]".to_owned(),
         Ty::Tuple(elems) => {
-            let inner: Vec<String> = elems.iter().map(sample_dafny_value).collect();
-            format!("({})", inner.join(", "))
+            let inner: Option<Vec<String>> = elems.iter().map(sample_dafny_value).collect();
+            format!("({})", inner?.join(", "))
         }
         Ty::BitVec(w) => format!("(0 as bv{w})"),
-        Ty::Subset { base, .. } | Ty::Newtype { base, .. } => sample_dafny_value(base),
-        _ => "0".to_owned(),
-    }
+        _ => return None,
+    })
 }
 
 fn sanitize_test_id(s: &str) -> String {
@@ -579,13 +591,37 @@ fn scan_dead_stmts(stmts: &[TypedStmt], out: &mut Vec<(Span, String)>) -> bool {
                     let _ = scan_dead_stmts(&c.body, out);
                 }
             }
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                terminated = scan_dead_stmts(std::slice::from_ref(inner.as_ref()), out);
+            TypedStmtKind::Label { stmt: inner, label } => {
+                let inner = std::slice::from_ref(inner.as_ref());
+                let ends = scan_dead_stmts(inner, out);
+                let mut breaks = BreaksTo {
+                    label,
+                    found: false,
+                };
+                for s in inner {
+                    breaks.visit_stmt(s);
+                }
+                terminated = ends && !breaks.found;
             }
             _ => {}
         }
     }
     terminated
+}
+
+/// Finds a `break` that goes to the end of the statement with `label`.
+struct BreaksTo<'a> {
+    label: &'a str,
+    found: bool,
+}
+
+impl HirVisitor for BreaksTo<'_> {
+    fn visit_stmt(&mut self, stmt: &TypedStmt) {
+        if let TypedStmtKind::Break { label: Some(l), .. } = &stmt.kind {
+            self.found |= l == self.label;
+        }
+        walk_stmt(self, stmt);
+    }
 }
 
 fn scan_dead_if(
@@ -813,6 +849,7 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
     let mut row = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut is_quoted = false;
     let mut at_field_start = true;
     let mut idx = 0_usize;
 
@@ -832,19 +869,18 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
             }
         } else if ch == '"' && at_field_start {
             in_quotes = true;
+            is_quoted = true;
             at_field_start = false;
             idx += 1;
         } else if ch == ',' {
-            row.push(field.trim().to_owned());
-            field.clear();
+            row.push(csv_field(&mut field, &mut is_quoted));
             at_field_start = true;
             idx += 1;
         } else if ch == '\r' || ch == '\n' {
             if ch == '\r' && chars.get(idx + 1) == Some(&'\n') {
                 idx += 1;
             }
-            row.push(field.trim().to_owned());
-            field.clear();
+            row.push(csv_field(&mut field, &mut is_quoted));
             if !(row.len() == 1 && row[0].is_empty()) {
                 records.push(row);
             }
@@ -862,7 +898,7 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
         return Err("unterminated quoted CSV field".to_owned());
     }
     if !at_field_start || !row.is_empty() {
-        row.push(field.trim().to_owned());
+        row.push(csv_field(&mut field, &mut is_quoted));
         if !(row.len() == 1 && row[0].is_empty()) {
             records.push(row);
         }
@@ -870,11 +906,21 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(records)
 }
 
+/// Takes the text of a field. The spaces around the text count only in quotes.
+fn csv_field(field: &mut String, is_quoted: &mut bool) -> String {
+    let text = std::mem::take(field);
+    if std::mem::take(is_quoted) {
+        text
+    } else {
+        text.trim().to_owned()
+    }
+}
+
 fn format_csv_record(cols: &[String]) -> String {
     let formatted: Vec<String> = cols
         .iter()
         .map(|col| {
-            if col.contains([',', '"', '\n', '\r']) {
+            if col.contains([',', '"', '\n', '\r']) || col.trim() != col {
                 let escaped = col.replace('"', "\"\"");
                 format!("\"{escaped}\"")
             } else {

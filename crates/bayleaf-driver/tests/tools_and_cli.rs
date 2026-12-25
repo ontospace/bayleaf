@@ -379,6 +379,45 @@ fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
 }
 
 /// The probes share one program, but none may use the contradiction of another one.
+/// BUG-D-048: Dafny proves `ensures x == 1`, so the statement after the label runs.
+#[test]
+fn bug_d_048_break_out_of_a_label() {
+    let src = r"
+method M() returns (x: int) ensures x == 1 { label L: { break L; } x := 1; }
+method N() { label K: { label L: { break K; } print 1; } print 2; }
+method R() { label L: { return; } print 3; }
+";
+    let (exit, out) = run(&["find-dead-code", "--no-cache", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "{out}");
+    let lines: Vec<&str> = (out.lines())
+        .filter(|line| line.contains("Unreachable statement"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].contains("(3,46)"), "{out}");
+    assert!(lines[1].contains("(4,34)"), "{out}");
+}
+
+/// BUG-D-049: a parameter without a literal gives no test, because `0` is not a datatype value.
+#[test]
+fn bug_d_049_types_without_literals() {
+    let src = r"
+datatype D = A | B
+type Big = x: int | x > 3 witness 4
+class C { constructor () {} }
+method OnD(d: D) { print 1; }
+method OnBig(b: Big) { print 1; }
+method OnC(c: C, a: array<int>) { print 1; }
+method OnF(f: int -> int) { print 1; }
+method OnSets(s: iset<int>, m: imap<int, int>, n: nat) { print 1; }
+";
+    let (exit, tests) = run(&["generate-tests", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "{tests}");
+    assert_eq!(tests.matches("method {").count(), 1, "{tests}");
+    assert!(tests.contains("OnSets(iset{}, imap[], 0);"), "{tests}");
+    let (exit, out) = run(&["resolve", "--stdin"], Some(&format!("{src}{tests}")));
+    assert_eq!(exit, ExitValue::Success, "{out}");
+}
+
 #[test]
 fn find_dead_code_keeps_the_probes_apart() {
     let src = "
@@ -434,7 +473,7 @@ fn experimental_merge_coverage_reports_merges_csvs_rfc4180() {
     let out_file = dir.join("merged.csv");
     fs::write(
         &f1,
-        "Location,Hits\nfoo.dfy:10,2\n\"foo.dfy(20,5)\",1\nfoo.dfy:20,0\n",
+        "Location,Hits\nfoo.dfy:10,2\n\"foo.dfy(20,5)\",1\nfoo.dfy:20,0\n\" a b \", 7\n",
     )
     .expect("write c1");
     fs::write(
@@ -456,6 +495,8 @@ fn experimental_merge_coverage_reports_merges_csvs_rfc4180() {
     let merged = fs::read_to_string(&out_file).expect("read merged");
     assert!(merged.contains("Location,Hits"), "merged={merged}");
     assert!(merged.contains("foo.dfy:10,5"), "merged={merged}");
+    // EXT-6: the spaces in quotes are a part of the field.
+    assert!(merged.contains("\n\" a b \",7\n"), "merged={merged}");
     assert!(merged.contains("\"foo.dfy(20,5)\",5"), "merged={merged}");
     assert!(merged.contains("foo.dfy:20,0"), "merged={merged}");
     assert!(merged.contains("foo.dfy:30,1"), "merged={merged}");
