@@ -8,10 +8,10 @@ use crate::model::hir::{
     TypedPattern, VarDeclHir,
 };
 use crate::model::scope::{
-    DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty};
-use crate::passes::decl_resolve::resolve_type_expr;
+use crate::passes::decl_resolve::resolve_local_type_expr;
 
 fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     let m = &ctx.modules[mod_idx];
@@ -557,7 +557,7 @@ const fn plain_var(id: LocalId, name: String, ty: Ty, is_ghost: bool, span: Span
 fn resolve_type_args(ctx: &mut ResolverCtx, scope: &LocalScope, type_args: &[TypeExpr]) -> Vec<Ty> {
     type_args
         .iter()
-        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+        .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
         .collect()
 }
 
@@ -839,31 +839,219 @@ fn resolve_access_or_cast_expr(
 
 fn resolve_as_or_is_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, expr: &Expr) -> TypedExpr {
     match expr {
-        Expr::As { expr, ty, span } => {
-            let target = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
+        Expr::As {
+            expr, ty, op_span, ..
+        } => {
+            let target = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
             let r = resolve_expr(ctx, scope, expr, None);
+            infer_cast_types(ctx, &r.ty, &target, false);
             TypedExpr {
                 kind: TypedExprKind::Cast {
                     expr: Box::new(r),
                     to: target.clone(),
                 },
                 ty: target,
-                span: *span,
+                span: *op_span,
             }
         }
-        Expr::Is { expr, ty, span } => {
-            let target = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
-            let r = resolve_expr(ctx, scope, expr, None);
+        Expr::Is {
+            expr, ty, op_span, ..
+        } => {
+            let target = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
+            let mut r = resolve_expr(ctx, scope, expr, None);
+            adapt_lambda_type(&mut r);
+            if !ctx.type_system_refresh {
+                adapt_literal_type(&mut r, &target);
+                if matches!(r.kind, TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id))
+                    && ctx.unifier.resolve(&r.ty) == Ty::Real
+                    && *target.unwrap_newtype_and_subset_base() == Ty::Real
+                {
+                    ctx.inferred_real_tests.insert(*op_span);
+                }
+            }
+            infer_cast_types(ctx, &r.ty, &target, true);
             TypedExpr {
                 kind: TypedExprKind::IsType {
                     expr: Box::new(r),
                     target,
                 },
                 ty: Ty::Bool,
-                span: *span,
+                span: *op_span,
             }
         }
         _ => err_expr(Span::dummy()),
+    }
+}
+
+/// The type that a lambda expression has without the types around it.
+fn adapt_lambda_type(e: &mut TypedExpr) {
+    if let TypedExprKind::Lambda {
+        reads,
+        reads_star: false,
+        requires,
+        ..
+    } = &e.kind
+        && reads.is_empty()
+        && let Ty::Arrow { kind, .. } = &mut e.ty
+    {
+        *kind = if requires.is_empty() {
+            bayleaf_syntax::ArrowKind::Pure
+        } else {
+            bayleaf_syntax::ArrowKind::Partial
+        };
+    }
+}
+
+/// Gives the operand `e` of `e is to` the type that the old resolver infers for `null`, a real
+/// number and `|s|`.
+fn adapt_literal_type(e: &mut TypedExpr, to: &Ty) {
+    if matches!(e.kind, TypedExprKind::Cardinality(_)) && e.ty == Ty::Nat {
+        e.ty = Ty::Int;
+        return;
+    }
+    let mut target = to.unwrap_subset_base().clone();
+    let is_adapted = match (&e.kind, &mut target) {
+        (
+            TypedExprKind::Null,
+            Ty::Class { nullable, .. } | Ty::Trait { nullable, .. } | Ty::Array { nullable, .. },
+        ) => {
+            *nullable = true;
+            true
+        }
+        (TypedExprKind::RealLit(_), Ty::Newtype { .. }) => {
+            *target.unwrap_newtype_and_subset_base() == Ty::Real
+        }
+        _ => false,
+    };
+    if is_adapted {
+        e.ty = target;
+    }
+}
+
+/// Infers the types in `e as target` and `e is target`, and again when all bodies are resolved,
+/// because the type of `e` can come from a later statement.
+fn infer_cast_types(ctx: &mut ResolverCtx, operand: &Ty, target: &Ty, is_test: bool) {
+    let cast = CastTypes {
+        operand: operand.clone(),
+        target: target.clone(),
+        is_test,
+    };
+    infer_types_of_cast(ctx, &cast);
+    ctx.casts.push(cast);
+}
+
+/// Infers the types of casts that were not known when the cast was resolved.
+pub fn infer_remaining_cast_types(ctx: &mut ResolverCtx) {
+    for cast in std::mem::take(&mut ctx.casts) {
+        infer_types_of_cast(ctx, &cast);
+        // The old resolver gives an operand without a type the type of the test.
+        if cast.is_test
+            && !ctx.type_system_refresh
+            && let operand @ Ty::Proxy(_) = ctx.unifier.resolve(&cast.operand)
+        {
+            let target = match cast.target.unwrap_subset_base() {
+                Ty::Nat => &Ty::Int,
+                target => target,
+            };
+            ctx.unifier.unify(&operand, target);
+        }
+    }
+}
+
+fn infer_types_of_cast(ctx: &mut ResolverCtx, cast: &CastTypes) {
+    let mut proxies = HashSet::new();
+    if cast.is_test && ctx.type_system_refresh {
+        // The new resolver wants all type arguments in a test.
+        ctx.unifier
+            .resolve(&cast.target)
+            .collect_proxy_ids(&mut proxies);
+        if !proxies.is_empty() {
+            return;
+        }
+    } else {
+        infer_omitted_type_args(ctx, &cast.operand, &cast.target, ctx.type_system_refresh);
+    }
+    let operand = ctx.unifier.resolve(&cast.operand);
+    if matches!(operand, Ty::Proxy(_)) {
+        // The old resolver gives a number the type of the test, but not one with a constraint.
+        let base = cast.target.unwrap_subset_base();
+        if cast.is_test
+            && !ctx.type_system_refresh
+            && matches!(base, Ty::BitVec(_) | Ty::Ordinal | Ty::Newtype { .. })
+        {
+            ctx.unifier.unify(&operand, base);
+        }
+        return;
+    }
+    operand.collect_proxy_ids(&mut proxies);
+    // For the new resolver, a number in a collection is an `int`.
+    if !ctx.type_system_refresh || !proxies.iter().any(|id| ctx.unifier.is_numeric_proxy(*id)) {
+        infer_omitted_type_args(ctx, &cast.target, &operand, true);
+    }
+}
+
+/// Takes the parts of the type `to` that are not known from the type `from`, where one of the two
+/// is a parent of the other. `to` can be a child of `from` only with `from_parent`.
+fn infer_omitted_type_args(ctx: &mut ResolverCtx, from: &Ty, to: &Ty, from_parent: bool) {
+    let (from, to) = (ctx.unifier.resolve(from), ctx.unifier.resolve(to));
+    let to = to.unwrap_subset_base();
+    let mut proxies = HashSet::new();
+    to.collect_proxy_ids(&mut proxies);
+    if proxies.is_empty() {
+        return;
+    }
+    let decl = |ty: &Ty| match ty {
+        Ty::Class { id, args, .. }
+        | Ty::Trait { id, args, .. }
+        | Ty::Datatype { id, args, .. }
+        | Ty::Opaque { id, args, .. } => Some((*id, args.clone())),
+        _ => None,
+    };
+    let from = from.unwrap_subset_base();
+    if let Ty::TypeParam { id, .. } = from
+        && *from != *to
+    {
+        let bounds = ctx.program.type_param_bounds.get(id).cloned();
+        for bound in bounds.iter().flatten() {
+            infer_omitted_type_args(ctx, bound, to, from_parent);
+        }
+    }
+    let pairs: Vec<(Ty, Ty)> = if let Some((id, to_args)) = decl(to) {
+        if let Some(args) = project_owner_type_args(ctx, from, id) {
+            args.into_iter().zip(to_args).collect()
+        } else if from_parent
+            && let Some((id, from_args)) = decl(from)
+            && let Some(args) = project_owner_type_args(ctx, to, id)
+        {
+            from_args.into_iter().zip(args).collect()
+        } else {
+            return;
+        }
+    } else if std::mem::discriminant(from) == std::mem::discriminant(to) {
+        let children = |ty: &Ty| {
+            let mut children = Vec::new();
+            ty.for_each_child(&mut |child| children.push(child.clone()));
+            children
+        };
+        for (from, to) in children(from).iter().zip(&children(to)) {
+            infer_omitted_type_args(ctx, from, to, from_parent);
+        }
+        return;
+    } else if let Ty::Newtype { base, .. } = to {
+        // The type arguments of a newtype are in its base.
+        infer_omitted_type_args(ctx, from, base, from_parent);
+        return;
+    } else if let Ty::Newtype { base, .. } = from {
+        infer_omitted_type_args(ctx, base, to, from_parent);
+        return;
+    } else {
+        if matches!(to, Ty::Proxy(_)) && !matches!(from, Ty::Proxy(_)) {
+            ctx.unifier.unify(from, to);
+        }
+        return;
+    };
+    for (from, to) in pairs {
+        ctx.unifier.unify(&from, &to);
     }
 }
 
@@ -1064,6 +1252,17 @@ fn resolve_spec_expr(
         }
         _ => err_expr(Span::dummy()),
     }
+}
+
+/// Dafny gives the position of the parentheses for a lambda in a frame.
+pub fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -> TypedExpr {
+    let mut resolved = resolve_expr(ctx, scope, e, None);
+    if let Expr::Paren(inner, span) = e
+        && matches!(**inner, Expr::Lambda { .. })
+    {
+        resolved.span = *span;
+    }
+    resolved
 }
 
 fn resolve_atom_expr(
@@ -2072,7 +2271,7 @@ fn resolve_let_var_ty(
     r_rhs: &[TypedExpr],
 ) -> Ty {
     match &bv.ty {
-        Some(te) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
+        Some(te) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
         None if !spec.is_such_that => {
             let base_rhs = |ridx: usize| -> Option<Ty> {
                 r_rhs.get(ridx).map(|e| {
@@ -2195,7 +2394,7 @@ fn resolve_let_expr(
                     .get(idx)
                     .filter(|bv| bv.destruct_path.is_none())
                     .and_then(|bv| bv.ty.as_ref())
-                    .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+                    .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
             };
             r_rhs.push(resolve_expr(ctx, scope, r, ann.as_ref()));
         }
@@ -2563,7 +2762,7 @@ fn resolve_lambda_expr(
     for p in params {
         let id = ctx.alloc_local();
         let ty = if let Some(te) = p.ty.as_ref() {
-            resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
+            resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
         } else {
             ctx.unifier.fresh_proxy()
         };
@@ -2592,7 +2791,7 @@ fn resolve_lambda_expr(
                 for fr in frames {
                     match fr {
                         bayleaf_syntax::FrameExpr::Expr(e) => {
-                            reads.push(resolve_expr(ctx, scope, e, None));
+                            reads.push(resolve_frame_expr(ctx, scope, e));
                         }
                         bayleaf_syntax::FrameExpr::Star(_) => reads_star = true,
                         bayleaf_syntax::FrameExpr::Backtick(id) => {
@@ -2722,7 +2921,7 @@ fn new_array_elem_ty(
     expected: Option<&Ty>,
 ) -> Ty {
     match ty {
-        Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
+        Some(t) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
         None => match expected.map(|e| ctx.unifier.resolve(e)) {
             Some(Ty::Array { elem, .. }) => *elem,
             _ => ctx.unifier.fresh_proxy(),
@@ -2870,7 +3069,7 @@ fn resolve_new_object_ty(
             {
                 let prev = ctx.report_unresolved_types;
                 ctx.report_unresolved_types = false;
-                let attempt = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
+                let attempt = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
                 ctx.report_unresolved_types = prev;
                 if matches!(attempt, Ty::Error) {
                     stripped_ctor_name = path.last().map(|id| id.name.clone());
@@ -2879,12 +3078,12 @@ fn resolve_new_object_ty(
                         args: args.clone(),
                         span: *tspan,
                     };
-                    resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
+                    resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
                 } else {
                     attempt
                 }
             } else {
-                resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
+                resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
             };
             if let Ty::Class {
                 id,
@@ -6708,7 +6907,7 @@ pub fn resolve_bound_vars_with_domains(
             .as_ref()
             .map(|rd| collection_elem_ty(ctx, &rd.ty));
         let ty = match &bv.ty {
-            Some(te) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
+            Some(te) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
             None => dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
         };
         scope.insert(
@@ -6901,7 +7100,7 @@ fn resolve_typed_pattern(
     pat_is_ghost: bool,
     span: Span,
 ) -> TypedPattern {
-    let explicit = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
+    let explicit = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
     let pre_got = ctx.unifier.resolve(exp);
     let pre_want = ctx.unifier.resolve(&explicit);
     if !ctx.type_system_refresh

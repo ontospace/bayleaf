@@ -40,9 +40,28 @@ pub struct PendingUnits {
     pub resolved_refinements: Vec<(usize, usize)>,
     pub included_files: HashSet<FileId>,
     pub declared_modules: HashSet<usize>,
+    pub module_spans: ModuleSpans,
     pub inherited_imports: HashSet<(usize, Span)>,
     pub replaced_targets: HashMap<usize, usize>,
     pub pre_validation_diags: Vec<(Span, String)>,
+}
+
+/// The source range and the index of each `module` declaration.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleSpans(Vec<(Span, usize)>);
+
+impl ModuleSpans {
+    /// The innermost module at `span`, or the default module.
+    #[must_use]
+    pub fn module_at(&self, span: Span) -> usize {
+        self.0
+            .iter()
+            .filter(|(outer, _)| {
+                outer.file == span.file && outer.start <= span.start && span.end <= outer.end
+            })
+            .max_by_key(|(outer, _)| outer.start)
+            .map_or(0, |(_, module)| *module)
+    }
 }
 
 impl PendingUnits {
@@ -299,6 +318,7 @@ fn register_module(
 ) {
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
+    pending.module_spans.0.push((m.span, child_mod));
     if !is_included && !pending.declared_modules.insert(child_mod) {
         let leaf = segs.last().map_or("module", String::as_str);
         pending
@@ -328,7 +348,7 @@ fn register_module(
                     .last()
                     .cloned()
                     .unwrap_or_default();
-                ctx.error(
+                ctx.late_error(
                     m.span,
                     format!(
                         "modules '{sib_name}' and '{mod_short}' both have CompileName '{ext_name}'"
@@ -371,7 +391,7 @@ fn check_incompatible_attrs(ctx: &mut ResolverCtx, attrs: &[Attribute]) {
         && has_attr(attrs, "resource_limit")
         && let Some(attr) = attrs.iter().find(|a| a.name == "rlimit")
     {
-        ctx.error(
+        ctx.late_error(
             attr.span,
             "the rlimit and resource_limit attributes cannot be used together",
         );
@@ -494,6 +514,7 @@ fn register_datatype(
                 name,
                 ty: Ty::Error,
                 is_ghost: c.is_ghost || p.is_ghost,
+                is_declared_ghost: p.is_ghost,
                 default: None,
                 span: p.span,
             });
@@ -593,6 +614,8 @@ fn register_class(
         iterator_body: None,
         iterator_yields: Vec::new(),
         yield_ensures: Vec::new(),
+        iterator_reads: Vec::new(),
+        iterator_decreases: Vec::new(),
         span: c.span,
     });
     pending.classes.push(PendingClass {
@@ -957,6 +980,8 @@ fn register_iterator(
         iterator_body: None,
         iterator_yields: Vec::new(),
         yield_ensures: Vec::new(),
+        iterator_reads: Vec::new(),
+        iterator_decreases: Vec::new(),
         span: it.span,
     });
 
@@ -1045,15 +1070,18 @@ fn register_opaque_type(
     ctx.modules[mod_idx]
         .types
         .insert(td.name.name.clone(), TypeDef::Opaque(id));
+    // As in Dafny, only a named module has to declare `(!new)`.
+    let is_no_ref = mod_path.is_empty()
+        || td
+            .characteristics
+            .contains(&TypeCharacteristic::NoReference);
     ctx.push_opaque(OpaqueTypeHir {
         id,
         module_path: mod_path,
         name: td.name.name.clone(),
         boogie_name,
         type_params: tp_hirs,
-        is_no_ref: td
-            .characteristics
-            .contains(&TypeCharacteristic::NoReference),
+        is_no_ref,
         is_auto_init: td.characteristics.contains(&TypeCharacteristic::AutoInit),
         is_nonempty: td.characteristics.contains(&TypeCharacteristic::NonEmpty),
         extends: Vec::new(),
@@ -3813,7 +3841,7 @@ fn validate_all_exports(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         validate_single_export(ctx, pending, *mod_idx, exp, &mut errors);
     }
     for (sp, msg) in errors {
-        ctx.error(sp, msg);
+        ctx.late_error(sp, msg);
     }
 }
 
@@ -4489,6 +4517,7 @@ fn resolve_datatype_ctors_and_extends(ctx: &mut ResolverCtx, pending: &PendingUn
                     name,
                     ty,
                     is_ghost: c.is_ghost || p.is_ghost,
+                    is_declared_ghost: p.is_ghost,
                     default: None,
                     span: p.span,
                 });
@@ -4646,7 +4675,7 @@ fn validate_function_params(ctx: &mut ResolverCtx, f: &FunctionDecl) {
     let mut seen_params = HashSet::new();
     for p in &f.params {
         if p.is_older && !is_pred {
-            ctx.error(
+            ctx.late_error(
                 p.span,
                 "only predicates and two-state predicates are allowed 'older' parameters",
             );
@@ -4789,7 +4818,7 @@ fn validate_method_decl_header(
     let mut seen_params = HashSet::new();
     for p in m.params.iter().chain(m.returns.iter()) {
         if p.is_older {
-            ctx.error(
+            ctx.late_error(
                 p.span,
                 "only predicates and two-state predicates are allowed 'older' parameters",
             );
@@ -5277,7 +5306,7 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     pf.mod_idx,
                     &mut combined_tp,
                     allow_implicit.then_some(&mut extra_tps),
-                    &ordered_tps,
+                    Some(&ordered_tps),
                     t,
                 ),
                 None => ctx.unifier.fresh_proxy(),
@@ -5304,7 +5333,7 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 pf.mod_idx,
                 &mut combined_tp,
                 allow_implicit.then_some(&mut extra_tps),
-                &ordered_tps,
+                Some(&ordered_tps),
                 t,
             ),
             _ => Ty::Bool,
@@ -5343,7 +5372,7 @@ fn resolve_method_param_list(
     mod_idx: usize,
     combined_tp: &mut HashMap<String, u32>,
     mut extra_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
     decls: &[bayleaf_syntax::Param],
     is_input: bool,
 ) -> Vec<VarDeclHir> {
@@ -5393,7 +5422,7 @@ fn populate_method_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             pm.mod_idx,
             &mut combined_tp,
             allow_implicit.then_some(&mut extra_tps),
-            &ordered_tps,
+            Some(&ordered_tps),
             &pm.decl.params,
             true,
         );
@@ -5402,7 +5431,7 @@ fn populate_method_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             pm.mod_idx,
             &mut combined_tp,
             allow_implicit.then_some(&mut extra_tps),
-            &ordered_tps,
+            Some(&ordered_tps),
             &pm.decl.returns,
             false,
         );
@@ -5468,10 +5497,14 @@ pub fn check_extends_and_overrides(
         check_type_trait_overrides(ctx, span, extends, functions, methods, &mut errors);
     }
 
-    check_variance_constraints(ctx, pending, &mut errors);
-
     for (sp, msg) in errors {
         ctx.error(sp, msg);
+    }
+
+    let mut variance_errors = Vec::new();
+    check_variance_constraints(ctx, pending, &mut variance_errors);
+    for (sp, msg) in variance_errors {
+        ctx.late_error(sp, msg);
     }
 }
 
@@ -6044,7 +6077,20 @@ pub fn resolve_type_expr<S: BuildHasher>(
 ) -> Ty {
     let mut tp_copy: HashMap<String, u32> =
         type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, &[], te)
+    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, Some(&[]), te)
+}
+
+/// Resolves a type in a body or a specification. There, omitted type arguments are inferred. In
+/// a declaration they are the type parameters of the declaration.
+pub fn resolve_local_type_expr<S: BuildHasher>(
+    ctx: &mut ResolverCtx,
+    mod_idx: usize,
+    type_params: &HashMap<String, u32, S>,
+    te: &TypeExpr,
+) -> Ty {
+    let mut type_params: HashMap<String, u32> =
+        type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    resolve_type_expr_impl(ctx, mod_idx, &mut type_params, None, None, te)
 }
 
 fn fill_omitted_named_args(
@@ -6053,9 +6099,13 @@ fn fill_omitted_named_args(
     resolved_args: &mut Vec<Ty>,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
 ) {
     for (arg_idx, tp) in expected_tps.iter().enumerate().skip(resolved_args.len()) {
+        let Some(ordered_tps) = ordered_tps else {
+            resolved_args.push(ctx.unifier.fresh_proxy());
+            continue;
+        };
         if let Some(&id) = type_params.get(&tp.name) {
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -6162,7 +6212,7 @@ fn resolve_ref_type_def(
     nullable: bool,
     type_params: &mut HashMap<String, u32>,
     implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
 ) -> Ty {
     match td {
         TypeDef::Newtype { id, name, base } => {
@@ -6239,7 +6289,7 @@ fn resolve_named_type_def(
     nullable: bool,
     type_params: &mut HashMap<String, u32>,
     implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
 ) -> Ty {
     match td {
         TypeDef::Datatype(id) => {
@@ -6335,7 +6385,7 @@ fn resolve_named_type_expr(
     mod_idx: usize,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
     path: &[bayleaf_syntax::Ident],
     args: &[TypeExpr],
     span: Span,
@@ -6409,7 +6459,7 @@ fn resolve_type_expr_impl(
     mod_idx: usize,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
     te: &TypeExpr,
 ) -> Ty {
     match te {

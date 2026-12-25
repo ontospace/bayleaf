@@ -17,7 +17,7 @@ use crate::model::scope::{
 };
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{
-    PendingUnits, attr_bool, has_attr, make_local_scope_for_callable, resolve_type_expr,
+    PendingUnits, attr_bool, has_attr, make_local_scope_for_callable, resolve_local_type_expr,
 };
 use crate::passes::expr_resolve::{
     conjoin_binder_ranges, fill_default_arg_slots, resolve_bound_vars,
@@ -26,6 +26,7 @@ use crate::passes::expr_resolve::{
 };
 
 pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
+    ctx.declaration_error_count = ctx.diagnostics.len();
     resolve_newtype_constraints(ctx, pending);
     resolve_subset_constraints(ctx, pending);
     resolve_const_inits(ctx, pending);
@@ -335,6 +336,8 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
         .specs
         .iter()
         .any(|s| matches!(s, SpecClause::Decreases { .. }));
+    let (reads, _) = resolve_reads_clauses(ctx, &mut body_scope, &it.decl.specs);
+    let mut decreases = Vec::new();
     let decreases_tys: Vec<Ty> = if has_explicit_decreases {
         body_scope.in_ghost_or_spec = true;
         let mut tys = Vec::new();
@@ -344,6 +347,7 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
                     if let DecreasesItem::Expr(e) = item {
                         let re = resolve_expr(ctx, &mut body_scope, e, None);
                         tys.push(ctx.unifier.resolve(&re.ty));
+                        decreases.push(re);
                     }
                 }
             }
@@ -381,6 +385,8 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
     if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
         ch.iterator_body = iter_body;
         ch.iterator_yields = iter_yields;
+        ch.iterator_reads = reads;
+        ch.iterator_decreases = decreases;
     }
 }
 
@@ -832,10 +838,14 @@ fn resolve_witness(
 ) -> TypedWitness {
     match witness {
         Some(Witness::Star) => TypedWitness::Star,
-        Some(Witness::Expr { expr, .. }) => {
+        Some(Witness::Expr { is_ghost, expr }) => {
             let rw = resolve_expr(ctx, scope, expr, Some(base));
             let _ = ctx.unifier.unify(base, &rw.ty);
-            TypedWitness::Expr(rw)
+            if *is_ghost {
+                TypedWitness::Ghost(rw)
+            } else {
+                TypedWitness::Expr(rw)
+            }
         }
         None => TypedWitness::Default,
     }
@@ -867,7 +877,10 @@ fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         );
         let r_constraint = resolve_expr(ctx, &mut scope, constraint, Some(&Ty::Bool));
         let r_witness = resolve_witness(ctx, &mut scope, Option::as_ref(witness), &sub.base);
-        let resolved_base = ctx.unifier.resolve(&sub.base);
+        let resolved_base = match ctx.unifier.resolve(&sub.base) {
+            Ty::Proxy(id) if ctx.unifier.is_numeric_proxy(id) => Ty::Int,
+            other => other,
+        };
         let _ = ctx.unifier.unify(&sub.base, &resolved_base);
         if let Some(target) = ctx.program.subsets.iter_mut().find(|s| s.id == ps.id) {
             target.base = resolved_base.clone();
@@ -1130,7 +1143,7 @@ fn bind_k_param(
     k_type: Option<&TypeExpr>,
 ) -> LocalId {
     let ty = k_type.map_or(Ty::Ordinal, |kt| {
-        resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, kt)
+        resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, kt)
     });
     let id = ctx.alloc_local();
     scope.insert(
@@ -1983,7 +1996,7 @@ pub fn resolve_reads_clauses(
             for fr in frames {
                 match fr {
                     FrameExpr::Expr(e) => {
-                        let re = resolve_expr(ctx, scope, e, None);
+                        let re = crate::passes::expr_resolve::resolve_frame_expr(ctx, scope, e);
                         let resolved_ty = ctx.unifier.resolve(&re.ty);
                         if matches!(
                             resolved_ty.unwrap_newtype_and_subset_base(),
@@ -2832,7 +2845,7 @@ fn build_var_decl_method_outs(
         let id = ctx.alloc_local();
         let inferred_ret = method_out_ty(m_returns, idx, first_extracted, shift_void);
         let ty = if let Some(t) = bv.ty.as_ref() {
-            let resolved_ty = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
+            let resolved_ty = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
             if let Some(rt) = inferred_ret {
                 let rt_r = ctx.unifier.resolve(&rt);
                 if ty_has_proxy(&rt_r) {
@@ -3057,7 +3070,7 @@ fn build_var_decl_bindings(
         let final_ty = if let Some(cached) = rhs_state.pre_exps.get(idx).and_then(Option::as_ref) {
             cached.clone()
         } else if let Some(te) = &bv.ty {
-            resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
+            resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
         } else {
             infer_var_decl_ty(
                 ctx,
@@ -3116,7 +3129,7 @@ fn resolve_var_decl_exprs(
             bv.ty
                 .as_ref()
                 .filter(|_| bv.destruct_path.is_none())
-                .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+                .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
         })
         .collect();
     let (pre_rhs, is_bind0, shift_void) =
@@ -3373,6 +3386,21 @@ fn resolve_assign_method_call(
     Some(call.into_stmt(outs, None, span))
 }
 
+/// The type of a local variable that started as `null` and now gets a value of type `rhs_ty`.
+fn type_of_null_local(ctx: &ResolverCtx, lhs_ty: &Ty, rhs_ty: &Ty) -> Option<Ty> {
+    if !matches!(ctx.unifier.resolve(lhs_ty), Ty::Object { nullable: true }) {
+        return None;
+    }
+    let mut wide = ctx.unifier.resolve(rhs_ty);
+    match &mut wide {
+        Ty::Class { nullable, .. } | Ty::Trait { nullable, .. } | Ty::Array { nullable, .. } => {
+            *nullable = true;
+            Some(wide)
+        }
+        _ => None,
+    }
+}
+
 fn try_resolve_unannotated_local_rhs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -3385,10 +3413,7 @@ fn try_resolve_unannotated_local_rhs(
     if !scope.unannotated_locals.contains(lid) {
         return None;
     }
-    let AssignRhs::Expr(e) = rhs else {
-        return None;
-    };
-    if matches!(
+    let is_value = matches!(rhs, AssignRhs::Expr(e) if !matches!(
         e,
         Expr::IntLit(_, _)
             | Expr::RealLit(_, _)
@@ -3400,23 +3425,19 @@ fn try_resolve_unannotated_local_rhs(
             | Expr::SetDisplay { .. }
             | Expr::MapDisplay { .. }
             | Expr::MultisetDisplay { .. }
-    ) {
+    ));
+    let is_new = matches!(rhs, AssignRhs::New { .. })
+        && !matches!(ctx.unifier.resolve(lhs_ty), Ty::Proxy(_));
+    if !is_value && !is_new {
         return None;
     }
-    let rr = resolve_expr(ctx, scope, e, None);
+    let TypedAssignRhs::Expr(rr) = resolve_assign_rhs(ctx, scope, rhs, None) else {
+        return None;
+    };
     let mut lt = ctx.unifier.resolve(lhs_ty);
     let rt = ctx.unifier.resolve(&rr.ty);
     let widened = if matches!(lt, Ty::Object { nullable: true }) {
-        let mut wide = rt.clone();
-        match &mut wide {
-            Ty::Class { nullable, .. }
-            | Ty::Trait { nullable, .. }
-            | Ty::Array { nullable, .. } => {
-                *nullable = true;
-                Some(wide)
-            }
-            _ => None,
-        }
+        type_of_null_local(ctx, &lt, &rt)
     } else if matches!(
         (&lt, &rt),
         (Ty::Proxy(id), Ty::Nat) if ctx.unifier.is_numeric_proxy(*id)
@@ -3676,7 +3697,7 @@ fn resolve_for_stmt(
     let explicit_ty = var
         .ty
         .as_ref()
-        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t));
+        .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t));
     let (r_start, r_end, inferred_ty) = match (&explicit_ty, end) {
         (Some(et), _) => {
             let rs = resolve_expr(ctx, scope, start, Some(et));
@@ -5399,7 +5420,7 @@ fn try_resolve_method_call(
     } else {
         type_args
             .iter()
-            .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+            .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
             .collect()
     };
     let clean_receiver = match receiver {

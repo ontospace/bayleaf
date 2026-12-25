@@ -10,6 +10,7 @@ use bayleaf_syntax::load_program_with_includes;
 const PRELUDE: &str = "
 class C {}
 type Unknown(00)
+type Ghostly = x: int | x > 5 ghost witness 6
 datatype Box<T> = Box(t: T)
 datatype Grow<T> = Grow(g: Grow<Box<T>>) | Stop
 ";
@@ -34,6 +35,7 @@ fn locals_without_a_compiled_default_are_tracked() {
         ("C", true),
         ("C?", false),
         ("array<int>", false),
+        ("Ghostly", true),
         ("U", true),
         ("V", false),
         ("(ghost U, int)", false),
