@@ -64,6 +64,16 @@ fn ext_23_resolver_warnings() {
 }
 
 #[test]
+fn ext_23_unusual_indentation() {
+    check("indentation");
+}
+
+#[test]
+fn order_of_included_files() {
+    check("include-order");
+}
+
+#[test]
 fn ext_23_redundant_branches() {
     check("branches");
 }

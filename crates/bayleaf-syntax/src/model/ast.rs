@@ -1,4 +1,4 @@
-use bayleaf_core::Span;
+use bayleaf_core::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident {
@@ -28,7 +28,16 @@ pub struct Program {
     pub wildcards: Vec<u32>,
     /// The operators before and after each `null` that compare it with another value.
     pub null_operators: Vec<Span>,
+    /// The warnings about unusual indentation. `lint_precedence` finds them.
+    pub precedence_warnings: Vec<PrecedenceWarning>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecedenceWarning {
+    pub warning: Diagnostic,
+    /// The part is on the right. Dafny does not show these warnings for included files.
+    pub is_right: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,7 +12,8 @@ use bayleaf_smt::{
     CancelToken, Z3Status, can_use_ast_path, solve_prepared_vcs, solve_vcs_detailed,
 };
 use bayleaf_syntax::{
-    LoadedUnit, has_errors, lex, load_program_with_includes, parse, read_source_text,
+    LoadedUnit, has_errors, lex, lint_precedence, load_program_with_includes, parse,
+    read_source_text,
 };
 use bayleaf_vc::{generate_vcs, prepare_vcs_for_ast_subset};
 
@@ -182,7 +183,8 @@ pub fn run_front_end(
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(&doc_path, is_stdin, text.to_owned());
     let (tokens, mut diags) = lex(file_id, text, opts.unicode_char);
-    let (program, parse_diags) = parse(&tokens, opts);
+    let (mut program, parse_diags) = parse(&tokens, opts);
+    lint_precedence(&mut program, &tokens, &sources, file_id);
     diags.extend(parse_diags);
     let is_rejected = has_errors(&diags);
     if is_rejected && program.includes.is_empty() {

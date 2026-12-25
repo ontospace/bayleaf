@@ -10,6 +10,7 @@ use crate::model::hir::{
     VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
+use crate::passes::warnings::keyword;
 use crate::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 #[derive(Default)]
@@ -104,7 +105,8 @@ impl Finder<'_> {
                 let row = vec![shape];
                 if !self.is_useful(&rows, &row) {
                     let message = "this branch is redundant";
-                    self.found.push(Diagnostic::warning(span, message));
+                    let warning = Diagnostic::warning(keyword(span, "case"), message);
+                    self.found.push(warning);
                 }
                 rows.push(row);
             }
@@ -273,6 +275,7 @@ fn nodes(ctx: &ResolverCtx, head: &Head, parts: &[TypedPattern]) -> Vec<Shape> {
 fn literal(ctx: &ResolverCtx, e: &TypedExpr) -> String {
     match &e.kind {
         TypedExprKind::BoolLit(b) => format!("bool {b}"),
+        TypedExprKind::Null => "null".to_owned(),
         TypedExprKind::IntLit(text) => format!("int {text}"),
         TypedExprKind::RealLit(text) => format!("real {text}"),
         TypedExprKind::CharLit(text, unit) => format!("char {unit:?} {text}"),

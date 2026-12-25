@@ -54,6 +54,8 @@ impl ResolverCtx {
 pub struct LateWarnings {
     /// About the cases that no value reaches.
     pub matches: RedundantBranches,
+    /// About unusual indentation.
+    pub precedence: Vec<(Span, Diagnostic)>,
     /// The number of errors that the first step for a module found.
     pub resolver_errors: usize,
     /// The locations of the datatypes without a value.
@@ -201,6 +203,10 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
             let rank = rank_in(&order.rewriter_regions, w.span);
             (key(phase, w.span, rank), w)
         }))
+        .chain((late.precedence.into_iter()).map(|(member, w)| {
+            let rank = rank_in(&order.rewriter_regions, member);
+            (key(Phase::Precedence, member, rank), w)
+        }))
         .chain((module_warnings.into_iter()).map(|(phase, rank, w)| (key(phase, w.span, rank), w)))
         .chain(copies)
         .collect();
@@ -274,6 +280,7 @@ enum Phase {
     Matches,
     Induction,
     Constructors,
+    Precedence,
 }
 
 /// The start and the rank of each part of a file.

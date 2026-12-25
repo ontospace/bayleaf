@@ -1,6 +1,7 @@
 pub mod decl;
 pub mod expr;
 pub mod options;
+pub mod precedence;
 pub mod recover;
 pub mod spec;
 pub mod stmt;
@@ -9,6 +10,7 @@ pub mod ty;
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
 pub use expr::{expr_span, frame_span};
+pub use precedence::lint_precedence;
 pub use ty::type_to_string;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -396,6 +398,7 @@ impl<'a> Parser<'a> {
             decls,
             wildcards,
             null_operators: self.null_operators(),
+            precedence_warnings: Vec::new(),
             span: start.merge(end),
         }
     }
