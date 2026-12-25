@@ -1407,11 +1407,13 @@ pub fn resolve_frame(
             resolve_memloc_on_resolved_rec(ctx, scope, this, Some(field), &[], field.span)
         }
     };
+    // With `--referrers`, a constant is a location like a variable.
     if let TypedExprKind::MemLoc {
         receiver,
         field: Some(field),
         ..
     } = &location.kind
+        && !ctx.referrers
     {
         let owner = receiver.as_ref().map_or_else(
             || scope.this_binding.as_ref().map(|(ty, _)| ty.clone()),
@@ -4684,6 +4686,26 @@ fn resolve_memloc_on_resolved_rec(
             kind: TypedExprKind::MemLoc {
                 receiver: Some(Box::new(r_rec)),
                 field: field.map(|f| f.name.clone()),
+                indices: Vec::new(),
+            },
+            ty: rec_ty,
+            span,
+        };
+    }
+    if !ctx.type_system_refresh {
+        // Dafny gives the position of the name or of the bracket after the backtick.
+        let position = field.map_or_else(
+            || Span {
+                start: r_rec.span.end.saturating_add(1),
+                ..span
+            },
+            |field| field.span,
+        );
+        ctx.error(position, "Requires --type-system-refresh to resolve");
+        return TypedExpr {
+            kind: TypedExprKind::MemLoc {
+                receiver: Some(Box::new(r_rec)),
+                field: None,
                 indices: Vec::new(),
             },
             ty: rec_ty,

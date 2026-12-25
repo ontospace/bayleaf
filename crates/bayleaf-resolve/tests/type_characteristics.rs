@@ -111,11 +111,14 @@ fn elements_of_collections_support_equality_in_all_declarations() {
 }
 
 fn errors_of(program: &str) -> Vec<String> {
-    let opts = DafnyOptions::default();
+    errors_with(program, &DafnyOptions::default())
+}
+
+fn errors_with(program: &str, opts: &DafnyOptions) -> Vec<String> {
     let mut sources = SourceMap::new();
-    let loaded = load_program_with_includes(&mut sources, &[], Some(program.to_owned()), &opts);
+    let loaded = load_program_with_includes(&mut sources, &[], Some(program.to_owned()), opts);
     assert_eq!(loaded.diagnostics, Vec::new(), "{program}");
-    match resolve_units(&loaded.units, &opts) {
+    match resolve_units(&loaded.units, opts) {
         Ok(_) => Vec::new(),
         Err(diagnostics) => diagnostics.into_iter().map(|d| d.message).collect(),
     }
@@ -477,6 +480,33 @@ fn a_frame_names_a_field_of_a_reference() {
             errors.first().map(String::as_str),
             expected,
             "{frame}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn referrers_make_constants_locations_and_need_the_new_type_system() {
+    let decls = "class T { var x: int const c: int } ";
+    for decl in [
+        "function F(t: T): int reads t`c { 0 }",
+        "function F(t: T): int reads t`x { 0 }",
+        "method M(s: set<T>) modifies s`c { }",
+        "twostate predicate P(t: T) { unchanged(t`c) }",
+        "class A { const k := 1 function F(): int reads `k { 0 } }",
+        "function F(a: array<int>): int reads a`[0] { 0 }",
+    ] {
+        let program = format!("{decls}{decl}");
+        let mut opts = DafnyOptions {
+            referrers: true,
+            type_system_refresh: true,
+            ..DafnyOptions::default()
+        };
+        assert_eq!(errors_with(&program, &opts), Vec::<String>::new(), "{decl}");
+        opts.type_system_refresh = false;
+        assert_eq!(
+            errors_with(&program, &opts),
+            ["Requires --type-system-refresh to resolve"],
+            "{decl}"
         );
     }
 }
