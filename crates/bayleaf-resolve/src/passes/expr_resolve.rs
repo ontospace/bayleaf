@@ -325,6 +325,30 @@ fn type_param_mapping(tps: &[TypeParamHir], args: &[Ty]) -> Vec<(u32, Ty)> {
         .collect()
 }
 
+/// The trait `ty` and all its parents with their type arguments. A trait can occur more than once.
+#[must_use]
+pub fn all_implemented_traits(program: &ResolvedProgram, ty: &Ty) -> Vec<Ty> {
+    let mut found: Vec<Ty> = Vec::new();
+    // The types to visit, with their children. A trait that is its own parent is not visited again.
+    let mut work = std::collections::VecDeque::from([(ty.clone(), Vec::<DefId>::new())]);
+    while let Some((current, mut path)) = work.pop_front() {
+        let Ty::Trait { id, args, .. } = current.unwrap_subset_base() else {
+            continue;
+        };
+        if path.contains(id) || found.contains(&current) {
+            continue;
+        }
+        if let Some(decl) = program.traits.iter().find(|t| t.id == *id) {
+            let mut parents = std::collections::VecDeque::new();
+            push_substituted_extends(&decl.type_params, args, &decl.extends, &mut parents);
+            path.push(*id);
+            work.extend(parents.into_iter().map(|parent| (parent, path.clone())));
+        }
+        found.push(current);
+    }
+    found
+}
+
 fn push_substituted_extends(
     tps: &[TypeParamHir],
     args: &[Ty],
@@ -3407,6 +3431,20 @@ fn resolve_new_object_expr(
                 resolved_args.push(resolve_expr(ctx, scope, other, param_exps.first()));
             }
         }
+    }
+    if let Some(ctor_id) = resolved_ctor_id {
+        let position = ctor.map_or_else(
+            || {
+                let length = stripped_ctor_name.as_ref().map(String::len);
+                let length = length.and_then(|length| u32::try_from(length).ok());
+                (length.zip(ty)).map_or(span, |(length, ty)| Span {
+                    start: ty.span().end.saturating_sub(length),
+                    ..ty.span()
+                })
+            },
+            |name| name.span,
+        );
+        ctx.call_positions.push((ctor_id, position));
     }
     let out_ty = ctx.unifier.resolve(&out);
     let (class_id, ctor_id, type_args) = match &out_ty {

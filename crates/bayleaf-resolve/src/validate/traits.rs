@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, GeneralTraits, Span};
-use bayleaf_syntax::{Expr, Ident, TypeExpr};
+use bayleaf_syntax::{Expr, FunctionKind, Ident, MethodKind, TypeExpr};
 
 use crate::model::hir::{FieldHir, TypedDecreases};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::expr_resolve::all_implemented_traits;
 
 use super::meta::{ValidationMeta, has_attr, is_inc};
 
@@ -82,7 +83,6 @@ pub(super) fn validate_traits_and_overrides(
     opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
-    check_diamond_trait_bodies(ctx, pending, diags);
     check_traits_and_overrides(ctx, pending, opts, diags);
 }
 
@@ -136,92 +136,6 @@ fn trait_strictly_extends(ctx: &ResolverCtx, sub: DefId, anc: DefId) -> bool {
     false
 }
 
-fn count_unshadowed_trait_defs(ctx: &ResolverCtx, defs: &BTreeSet<(DefId, DefId)>) -> usize {
-    if defs.len() <= 1 {
-        return defs.len();
-    }
-    defs.iter()
-        .filter(|&&(_, tid)| {
-            !defs
-                .iter()
-                .any(|&(_, other_tid)| trait_strictly_extends(ctx, other_tid, tid))
-        })
-        .count()
-}
-
-fn check_diamond_trait_bodies(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    diags: &mut Vec<(Span, String)>,
-) {
-    let check_type = |extends: &[Ty],
-                      span: Span,
-                      owner_name: &str,
-                      diags: &mut Vec<(Span, String)>| {
-        if extends.len() < 2 {
-            return;
-        }
-        let ancestors = collect_trait_ancestors(ctx, extends);
-        let mut method_bodies: BTreeMap<&str, BTreeSet<(DefId, DefId)>> = BTreeMap::new();
-        let mut func_bodies: BTreeMap<&str, BTreeSet<(DefId, DefId)>> = BTreeMap::new();
-        for tid in ancestors {
-            if let Some(tr) = ctx.trait_decl(tid) {
-                for &mid in &tr.methods {
-                    if let Some(m) = ctx.method(mid)
-                        && m.body.is_some()
-                    {
-                        method_bodies
-                            .entry(m.name.as_str())
-                            .or_default()
-                            .insert((mid, tid));
-                    }
-                }
-                for &fid in &tr.functions {
-                    if let Some(f) = ctx.function(fid)
-                        && f.body.is_some()
-                    {
-                        func_bodies
-                            .entry(f.name.as_str())
-                            .or_default()
-                            .insert((fid, tid));
-                    }
-                }
-            }
-        }
-        for (name, defs) in method_bodies.into_iter().chain(func_bodies) {
-            if count_unshadowed_trait_defs(ctx, &defs) > 1 {
-                diags.push((
-                    span,
-                    format!(
-                        "type '{owner_name}' inherits a member named '{name}' with a body from two traits"
-                    ),
-                ));
-            }
-        }
-    };
-
-    for t in &ctx.program.traits {
-        if !is_inc(pending, t.span) {
-            check_type(&t.extends, t.span, &t.name, diags);
-        }
-    }
-    for c in &ctx.program.classes {
-        if !is_inc(pending, c.span) {
-            check_type(&c.extends, c.span, &c.name, diags);
-        }
-    }
-    for d in &ctx.program.datatypes {
-        if !is_inc(pending, d.span) {
-            check_type(&d.extends, d.span, &d.name, diags);
-        }
-    }
-    for n in &ctx.program.newtypes {
-        if !is_inc(pending, n.span) {
-            check_type(&n.extends, n.span, &n.name, diags);
-        }
-    }
-}
-
 fn check_extends_are_traits(extends: &[Ty], span: Span, diags: &mut Vec<(Span, String)>) {
     for e in extends {
         match e.unwrap_subset_base() {
@@ -242,6 +156,287 @@ fn has_decreases_star(decreases: &[TypedDecreases]) -> bool {
         .any(|d| matches!(d, TypedDecreases::Star(_)))
 }
 
+/// Checks that each type implements the functions and methods of its traits, and that no member
+/// comes from two traits.
+pub(super) fn check_implementations(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+) -> Vec<(Span, String)> {
+    let extern_functions = (pending.functions.iter())
+        .filter(|f| has_attr(&f.decl.attrs, "extern"))
+        .map(|f| f.id);
+    let extern_methods = (pending.methods.iter())
+        .filter(|m| has_attr(&m.decl.attrs, "extern"))
+        .map(|m| m.id);
+    let externs: HashSet<DefId> = extern_functions.chain(extern_methods).collect();
+    let mut diags = Vec::new();
+    let mut known_traits = HashMap::new();
+    for (kind, name, extends, functions, methods) in types_with_traits(ctx, pending) {
+        if is_inc(pending, name.span) {
+            continue;
+        }
+        if kind == "trait" {
+            let constructors = (methods.iter())
+                .filter_map(|id| ctx.method(*id))
+                .filter(|m| m.kind == MethodKind::Constructor);
+            diags.extend(constructors.map(|m| {
+                (
+                    name_span(pending, m.id, m.span),
+                    "a trait is not allowed to declare a constructor".to_owned(),
+                )
+            }));
+        }
+        if extends.is_empty() {
+            continue;
+        }
+        let (mut members, conflicts) = inherited_members(ctx, extends, &mut known_traits);
+        for (first, second) in conflicts {
+            let message = format!(
+                "{kind} '{}' inherits a member named '{}' from both trait '{}' and trait '{}'",
+                name.name, first.name, first.owner_name, second.owner_name
+            );
+            diags.push((name.span, message));
+            members.remove(first.name);
+        }
+        if let Some((first, second)) = different_parents(ctx, extends) {
+            let message = format!(
+                "duplicate trait parents with the same head type must also have the same type arguments; got {first} and {second}"
+            );
+            diags.push((name.span, message));
+        }
+        if kind == "trait" {
+            continue;
+        }
+        let own: HashSet<&str> = (functions.iter().chain(methods))
+            .filter_map(|id| Callable::new(ctx, *id))
+            .map(|member| member.name)
+            .collect();
+        for member in members.into_values() {
+            if let Some(callable) = member.callable
+                && !callable.has_body
+                && !own.contains(member.name)
+                && !externs.contains(&callable.id)
+            {
+                let message = format!(
+                    "{kind} '{}' does not implement trait {} '{}.{}'",
+                    name.name, callable.kind, member.owner_name, member.name
+                );
+                diags.push((name.span, message));
+            }
+        }
+    }
+    diags
+}
+
+type TypeWithTraits<'a> = (&'static str, &'a Ident, &'a [Ty], &'a [DefId], &'a [DefId]);
+
+fn types_with_traits<'a>(
+    ctx: &'a ResolverCtx,
+    pending: &'a PendingUnits,
+) -> Vec<TypeWithTraits<'a>> {
+    let mut types: Vec<TypeWithTraits<'a>> = Vec::new();
+    for t in &pending.traits {
+        if let Some(d) = ctx.trait_decl(t.id) {
+            types.push(("trait", &t.decl.name, &d.extends, &d.functions, &d.methods));
+        }
+    }
+    for c in &pending.classes {
+        if let Some(d) = ctx.class_decl(c.id) {
+            types.push(("class", &c.decl.name, &d.extends, &d.functions, &d.methods));
+        }
+    }
+    for t in &pending.datatypes {
+        if let Some(d) = ctx.datatype(t.id) {
+            let kind = if d.is_codatatype {
+                "codatatype"
+            } else {
+                "datatype"
+            };
+            types.push((kind, &t.decl.name, &d.extends, &d.functions, &d.methods));
+        }
+    }
+    for n in &pending.newtypes {
+        if let Some(d) = ctx.newtype(n.id) {
+            types.push((
+                "newtype",
+                &n.decl.name,
+                &d.extends,
+                &d.functions,
+                &d.methods,
+            ));
+        }
+    }
+    for o in &pending.opaques {
+        if let Some(d) = ctx.opaque(o.id) {
+            let name = &o.decl.name;
+            types.push(("abstract type", name, &d.extends, &d.functions, &d.methods));
+        }
+    }
+    types
+}
+
+/// Two parents, direct or not, that are the same trait with different type arguments.
+fn different_parents(ctx: &ResolverCtx, extends: &[Ty]) -> Option<(String, String)> {
+    let base = |ty: &Ty| -> Ty {
+        fn without_constraints(ty: &Ty) -> Ty {
+            match ty {
+                Ty::Nat => Ty::Int,
+                Ty::Subset { base, .. } => without_constraints(base),
+                _ => ty.map_children(&mut without_constraints),
+            }
+        }
+        without_constraints(ty)
+    };
+    let mut parents: Vec<(Ty, String)> = Vec::new();
+    for parent in extends {
+        parents.push((base(parent), parent.to_string()));
+    }
+    for direct in extends {
+        let Ty::Trait { name: via, .. } = direct.unwrap_subset_base() else {
+            continue;
+        };
+        for ancestor in all_implemented_traits(&ctx.program, direct) {
+            if ancestor != *direct {
+                parents.push((base(&ancestor), format!("{ancestor} (via {via})")));
+            }
+        }
+    }
+    let id = |ty: &Ty| match ty {
+        Ty::Trait { id, .. } => Some(*id),
+        _ => None,
+    };
+    parents.iter().enumerate().find_map(|(index, (ty, text))| {
+        let earlier = parents[..index].iter();
+        let mut different = earlier.filter(|(other, _)| id(other) == id(ty) && other != ty);
+        different
+            .next()
+            .map(|(_, other)| (other.clone(), text.clone()))
+    })
+}
+
+#[derive(Clone)]
+struct Member<'a> {
+    name: &'a str,
+    owner: DefId,
+    owner_name: &'a str,
+    callable: Option<Callable<'a>>,
+}
+
+type Members<'a> = BTreeMap<&'a str, Member<'a>>;
+
+/// The members that a type gets from its traits, and the pairs of members with the same name from
+/// two traits. A trait hides the members of its own parents.
+fn inherited_members<'a>(
+    ctx: &'a ResolverCtx,
+    extends: &[Ty],
+    known_traits: &mut HashMap<DefId, Members<'a>>,
+) -> (Members<'a>, Vec<(Member<'a>, Member<'a>)>) {
+    let mut members: Members<'a> = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for parent in extends {
+        let Ty::Trait { id, .. } = parent.unwrap_subset_base() else {
+            continue;
+        };
+        for (name, member) in members_of_trait(ctx, *id, known_traits) {
+            let Some(known) = members.get(name) else {
+                members.insert(name, member);
+                continue;
+            };
+            if known.owner == member.owner || trait_strictly_extends(ctx, known.owner, member.owner)
+            {
+                continue;
+            }
+            if trait_strictly_extends(ctx, member.owner, known.owner) {
+                members.insert(name, member);
+            } else {
+                conflicts.push((known.clone(), member));
+            }
+        }
+    }
+    (members, conflicts)
+}
+
+fn members_of_trait<'a>(
+    ctx: &'a ResolverCtx,
+    id: DefId,
+    known_traits: &mut HashMap<DefId, Members<'a>>,
+) -> Members<'a> {
+    if let Some(members) = known_traits.get(&id) {
+        return members.clone();
+    }
+    // This entry stops the recursion if a trait is its own parent.
+    known_traits.insert(id, BTreeMap::new());
+    let Some(decl) = ctx.trait_decl(id) else {
+        return BTreeMap::new();
+    };
+    let (mut members, _) = inherited_members(ctx, &decl.extends, known_traits);
+    let callables = (decl.functions.iter().chain(&decl.methods))
+        .filter_map(|member| Callable::new(ctx, *member))
+        .map(|callable| (callable.name, Some(callable)));
+    let consts = (decl.consts.iter())
+        .filter_map(|constant| ctx.const_decl(*constant))
+        .map(|constant| (constant.name.as_str(), None));
+    let fields = (decl.fields.iter()).map(|field| (field.name.as_str(), None));
+    for (name, callable) in callables.chain(consts).chain(fields) {
+        let member = Member {
+            name,
+            owner: id,
+            owner_name: &decl.name,
+            callable,
+        };
+        members.insert(name, member);
+    }
+    known_traits.insert(id, members.clone());
+    members
+}
+
+#[derive(Clone)]
+struct Callable<'a> {
+    id: DefId,
+    name: &'a str,
+    kind: &'static str,
+    has_body: bool,
+}
+
+impl<'a> Callable<'a> {
+    /// The function or method `id`, unless it is static.
+    fn new(ctx: &'a ResolverCtx, id: DefId) -> Option<Self> {
+        if let Some(function) = ctx.function(id) {
+            return (!function.is_static).then(|| Self {
+                id,
+                name: &function.name,
+                kind: match function.kind {
+                    FunctionKind::Function | FunctionKind::FunctionMethod => "function",
+                    FunctionKind::Predicate | FunctionKind::PredicateMethod => "predicate",
+                    FunctionKind::LeastPredicate => "least predicate",
+                    FunctionKind::GreatestPredicate => "greatest predicate",
+                    FunctionKind::TwostateFunction => "twostate function",
+                    FunctionKind::TwostatePredicate => "twostate predicate",
+                },
+                has_body: function.body.is_some(),
+            });
+        }
+        let method = ctx.method(id).filter(|m| !m.is_static)?;
+        Some(Self {
+            id,
+            name: if method.kind == MethodKind::Constructor && method.name == "constructor" {
+                "_ctor"
+            } else {
+                &method.name
+            },
+            kind: match method.kind {
+                MethodKind::Method => "method",
+                MethodKind::Constructor => "constructor",
+                MethodKind::Lemma => "lemma",
+                MethodKind::LeastLemma => "least lemma",
+                MethodKind::GreatestLemma => "greatest lemma",
+                MethodKind::TwostateLemma => "twostate lemma",
+            },
+            has_body: method.body.is_some(),
+        })
+    }
+}
+
 struct OverrideSets {
     owners: HashSet<DefId>,
     fns: HashSet<DefId>,
@@ -255,6 +450,16 @@ struct OwnerMembers<'a> {
     methods: &'a [DefId],
     extends: &'a [Ty],
     is_refining_owner: bool,
+}
+
+/// The position of the name of a function or method.
+fn name_span(pending: &PendingUnits, id: DefId, declaration: Span) -> Span {
+    let functions = (pending.functions.iter()).map(|f| (f.id, f.decl.name.span));
+    let methods =
+        (pending.methods.iter()).filter_map(|m| m.decl.name.as_ref().map(|name| (m.id, name.span)));
+    (functions.chain(methods))
+        .find(|(member, _)| *member == id)
+        .map_or(declaration, |(_, span)| span)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -348,7 +553,7 @@ fn check_member_overrides(
         }
         if let Some(&(_, tname)) = super_methods.get(f.name.as_str()) {
             diags.push((
-                f.span,
+                name_span(pending, fid, f.span),
                 format!(
                     "method '{}' in trait '{tname}' can only be overridden by a method",
                     f.name
@@ -361,7 +566,7 @@ fn check_member_overrides(
             if !sets.fns.contains(&fid) && !owner.is_refining_owner {
                 if sf.is_static {
                     diags.push((
-                        f.span,
+                        name_span(pending, fid, f.span),
                         format!(
                             "static function '{}' is inherited from trait '{tname}' and is not allowed to be re-declared",
                             f.name
@@ -369,7 +574,7 @@ fn check_member_overrides(
                     ));
                 } else if sf.body.is_some() {
                     diags.push((
-                        f.span,
+                        name_span(pending, fid, f.span),
                         format!(
                             "fully defined function '{}' is inherited from trait '{tname}' and is not allowed to be re-declared",
                             f.name
@@ -381,7 +586,7 @@ fn check_member_overrides(
             let child_wild = has_decreases_star(&f.decreases);
             if super_term && child_wild {
                 diags.push((
-                    f.span,
+                    name_span(pending, fid, f.span),
                     format!(
                         "not allowed to override a terminating function with a possibly non-terminating function ('{}')",
                         f.name
@@ -397,7 +602,7 @@ fn check_member_overrides(
         }
         if let Some(&(_, tname)) = super_fns.get(m.name.as_str()) {
             diags.push((
-                m.span,
+                name_span(pending, mid, m.span),
                 format!(
                     "function '{}' in trait '{tname}' can only be overridden by a function",
                     m.name
@@ -409,7 +614,7 @@ fn check_member_overrides(
         {
             if sm.is_static && !sets.methods.contains(&mid) && !owner.is_refining_owner {
                 diags.push((
-                    m.span,
+                    name_span(pending, mid, m.span),
                     format!(
                         "static method '{}' is inherited from trait '{tname}' and is not allowed to be re-declared",
                         m.name
@@ -420,7 +625,7 @@ fn check_member_overrides(
             let child_wild = has_decreases_star(&m.decreases);
             if super_term && child_wild {
                 diags.push((
-                    m.span,
+                    name_span(pending, mid, m.span),
                     format!(
                         "not allowed to override a terminating method with a possibly non-terminating method ('{}')",
                         m.name

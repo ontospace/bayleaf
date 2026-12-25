@@ -4,8 +4,8 @@ use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{ArrowKind, AssignRhs, Expr, MethodKind, SpecClause, Stmt, VarInit};
 
 use crate::model::hir::{
-    TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedStmt,
-    TypedStmtKind, TypedVarInit,
+    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
+    TypedVarInit,
 };
 use crate::model::scope::{RefinedMethodInfo, ResolverCtx};
 use crate::model::types::{DefId, LocalId, Ty};
@@ -41,7 +41,7 @@ pub(super) fn validate_statements(
     check_enforce_determinism_classes(ctx, pending, opts, diags);
     check_ast_flow_and_tests(pending, opts, diags);
     check_tail_recursion(ctx, pending, diags);
-    validate_skeleton_and_loop_decreases(ctx, pending, diags);
+    validate_skeletons(pending, diags);
     validate_refinement_modifications(ctx, diags);
 }
 
@@ -1424,29 +1424,13 @@ fn stmt_is_trivial_ghost(
     }
 }
 
-fn validate_skeleton_and_loop_decreases(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    diags: &mut Vec<(Span, String)>,
-) {
+fn validate_skeletons(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
     for pm in &pending.methods {
         if !is_inc(pending, pm.decl.span)
             && !pm.decl.is_refining
             && let Some(body) = &pm.decl.body
         {
             check_unmerged_skeletons(&body.stmts, diags);
-        }
-    }
-    for m in &ctx.program.methods {
-        if is_inc(pending, m.span) {
-            continue;
-        }
-        let method_has_star = m
-            .decreases
-            .iter()
-            .any(|d| matches!(d, TypedDecreases::Star(_)));
-        if !method_has_star && let Some(body) = &m.body {
-            check_loop_decreases_star(body, diags);
         }
     }
 }
@@ -1477,33 +1461,6 @@ fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
             }
             _ => {}
         }
-    }
-}
-
-fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)>) {
-    struct LoopDecreasesChecker<'a> {
-        diags: &'a mut Vec<(Span, String)>,
-    }
-    impl HirVisitor for LoopDecreasesChecker<'_> {
-        fn visit_stmt(&mut self, stmt: &TypedStmt) {
-            if let TypedStmtKind::While { decreases, .. } | TypedStmtKind::For { decreases, .. } =
-                &stmt.kind
-            {
-                for d in decreases {
-                    if let TypedDecreases::Star(sp) = d {
-                        self.diags.push((
-                            *sp,
-                            "a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating".to_owned(),
-                        ));
-                    }
-                }
-            }
-            walk_stmt(self, stmt);
-        }
-    }
-    let mut checker = LoopDecreasesChecker { diags };
-    for s in stmts {
-        checker.visit_stmt(s);
     }
 }
 

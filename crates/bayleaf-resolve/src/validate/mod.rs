@@ -6,6 +6,7 @@ mod frames;
 mod ghost;
 mod meta;
 mod stmts;
+mod termination;
 mod traits;
 mod types;
 mod visitor;
@@ -42,6 +43,12 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .collect();
     cast_errors
         .retain(|(span, _)| !failed_declarations.contains(&pending.module_spans.module_at(*span)));
+    let termination_errors = termination::validate_termination(ctx, pending);
+    meta.fail_modules(&termination_errors);
+    diags.extend(termination_errors);
+    let member_errors = traits::check_implementations(ctx, pending);
+    meta.fail_modules(&member_errors);
+    diags.extend(member_errors);
     let frame_errors = frames::validate_frames(ctx, pending, &meta);
     meta.fail_modules(&frame_errors);
     diags.extend(frame_errors);

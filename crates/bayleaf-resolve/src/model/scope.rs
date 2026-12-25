@@ -158,6 +158,8 @@ pub struct ResolverCtx {
     /// Tests of variables that got the type `real` from their first value. In the old resolver of
     /// Dafny the test can give such a variable another type, so the test is not an error.
     pub inferred_real_tests: HashSet<Span>,
+    /// The method and the position of each call: the parenthesis, or the name after `new`.
+    pub call_positions: Vec<(DefId, Span)>,
     /// Errors that do not stop the later stages of Dafny.
     pub late_error_spans: HashSet<Span>,
     /// How many of `diagnostics` come from declarations. The others come from bodies.
@@ -211,6 +213,7 @@ impl ResolverCtx {
             report_unresolved_types: false,
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
+            call_positions: Vec::new(),
             late_error_spans: HashSet::new(),
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),

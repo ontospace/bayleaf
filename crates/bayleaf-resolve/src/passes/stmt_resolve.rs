@@ -5468,6 +5468,20 @@ fn try_resolve_method_call(
         &substs,
         args,
     );
+    if let Expr::Call { span, .. } | Expr::Apply { span, .. } | Expr::PrefixCall { span, .. } = expr
+    {
+        let parenthesis = r_args.first().map_or_else(
+            || span.end.saturating_sub(2),
+            |arg| arg.span.start.saturating_sub(1),
+        );
+        ctx.call_positions.push((
+            m_id,
+            Span {
+                start: parenthesis,
+                ..*span
+            },
+        ));
+    }
     let raw_rets: Vec<Ty> = substs
         .export_sig
         .as_ref()
