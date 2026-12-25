@@ -4653,3 +4653,106 @@ fn inherited_declarations_have_the_checks_of_dafny() {
         ],
     );
 }
+
+#[test]
+fn objects_of_a_trait_have_the_same_rank() {
+    same_as_dafny(
+        "trait T { } class C extends T { } class D { }",
+        &[
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) { if n > 0 { M(u, n - 1, t); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) decreases t, n { if n > 0 { M(u, n - 1, t); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) { var i, x := n, t; while i > 0 decreases x, i { i := i - 1; x := u; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) { assert n > 3 ==> (t, n decreases to u, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(t: T, n: nat, u: T) { assert (t decreases to u); }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, d: D) decreases t, n { if n > 0 { N(d, n - 1, t); } } method N(d: D, n: nat, t: T) decreases d, n { if n > 0 { M(t, n - 1, d); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, d: D?) decreases t, n { if n > 0 { N(null, n, t); } } method N(d: D?, n: nat, t: T) decreases d, n { }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, d: D?) decreases t, n { } method N(d: D?, n: nat, t: T) decreases d, n { if n > 0 { M(t, n - 1, d); } }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_part_of_a_sequence_has_a_smaller_rank() {
+    same_as_dafny(
+        "datatype D = A | B(ds: seq<D>)",
+        &[
+            (
+                0,
+                0,
+                "ghost function F(xs: seq<int>): int { if |xs| == 0 then 0 else var i :| 0 <= i < |xs|; i + F(xs[..i] + xs[i+1..]) }",
+            ),
+            (
+                0,
+                0,
+                "method M(xs: seq<int>, i: nat) { if i < |xs| { M(xs[..i] + xs[i+1..], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(xs: seq<int>, i: nat) { if i < |xs| { M(xs[..i] + xs[i..], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(xs: seq<int>, i: nat) { if i < |xs| { M(xs[i+1..] + xs[..i], 0); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(xs: seq<D>, i: nat) decreases xs { if i < |xs| { M(xs[..i] + xs[i+1..], 0); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(d: D, i: nat) decreases d { if d.B? && i < |d.ds| { M(d.ds[i], 0); N(d.ds); N(d.ds[1..]); } } method N(s: seq<D>) decreases s { if s != [] { M(s[0], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(xs: seq<int>, i: nat) decreases xs { if i < |xs| { M(xs[i := 3], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "function F(xs: seq<int>): int { if |xs| == 0 then 0 else F(seq(|xs| - 1, i requires 0 <= i < |xs| - 1 => xs[i])) }",
+            ),
+            (
+                0,
+                0,
+                "trait T { method M(xs: seq<int>) requires |xs| > 2 decreases xs } class C extends T { method M(xs: seq<int>) requires |xs| > 2 decreases xs[..1] + xs[2..] { } }",
+            ),
+        ],
+    );
+}

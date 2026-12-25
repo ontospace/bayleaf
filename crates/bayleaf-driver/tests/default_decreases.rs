@@ -1,6 +1,8 @@
 //! The clause that Dafny uses for a member without `decreases`, and the order of each type. The
 //! numbers of errors are those of Dafny.
 
+#![allow(clippy::literal_string_with_formatting_args)] // `{:axiom}` is Dafny code.
+
 mod audit_support;
 
 use audit_support::cli;
@@ -45,6 +47,7 @@ fn parameters_of_the_clause() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn a_twostate_lemma_has_its_object_in_the_clause() {
     let src = "lemma L() ensures false { assume {:axiom} exists c: C :: allocated(c); var c: C :| allocated(c); H(c); }
 class C { var i: int }
@@ -92,4 +95,54 @@ fn real_numbers_decrease_in_steps() {
     ] {
         assert_errors(method, expected);
     }
+}
+
+/// Without `--general-traits`, each trait is a reference type, also without `extends object`.
+#[test]
+fn objects_of_traits_have_the_same_rank() {
+    let types = "trait A { } trait B extends A { } class C extends B { constructor () { } }";
+    for (member, expected) in [
+        (
+            "method M(a: A, b: A, n: nat) { if n > 0 { M(b, a, n - 1); } }",
+            0,
+        ),
+        (
+            "method M(a: A, b: B, n: nat) { if n > 0 { M(b, b, n - 1); } }",
+            0,
+        ),
+        (
+            "method M(a: A, n: nat) { if n > 0 { var c := new C(); M(c, n - 1); } }",
+            0,
+        ),
+        (
+            "lemma M(a: A, b: A, n: nat) { if n > 0 { M(b, a, n - 1); } }",
+            0,
+        ),
+        (
+            "ghost function F(a: A, b: A, n: nat): int { if n > 0 then F(b, a, n - 1) else 0 }",
+            0,
+        ),
+        (
+            "method M(a: A, b: A, n: nat) decreases a, n { if n > 0 { M(b, a, n - 1); } }",
+            0,
+        ),
+        ("method M(a: A, b: A) decreases a { M(b, a); }", 1),
+        (
+            "ghost function G(): A lemma L() { H(G()); } lemma H(x: A) { if * { L(); } }",
+            1,
+        ),
+    ] {
+        assert_errors(&format!("{types} {member}"), expected);
+    }
+    let src = "trait T { method M(n: nat) { if n > 0 { N(this, n - 1); } } } method N(t: T, n: nat) { if n > 0 { t.M(n - 1); } }";
+    let args = [
+        "verify",
+        "--stdin",
+        "--no-cache",
+        "--type-system-refresh=true",
+        "--general-traits=datatype",
+    ];
+    let (_, out) = cli(&args, Some(src));
+    assert!(out.contains("verified, 0 errors"), "{out}");
+    assert_errors(src, 2);
 }

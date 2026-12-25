@@ -20,7 +20,7 @@ use crate::lower::expr::{
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
-    measure_of_call, measure_of_override, sequence_rank_fact,
+    measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
 };
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
@@ -1129,8 +1129,8 @@ fn is_default_decreases_ty(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
         | Ty::Tuple(_)
         | Ty::Object { .. }
         | Ty::Class { .. }
-        | Ty::Trait { .. }
         | Ty::Array { .. } => true,
+        Ty::Trait { id, .. } => ctx.datatype_rules.is_reference_trait(*id),
         Ty::Datatype { id, .. } => !ctx.datatypes_by_id.get(id).is_some_and(|d| d.is_codatatype),
         _ => false,
     }
@@ -1277,6 +1277,19 @@ pub fn build_lex_decreases(
     old_tys: &[Ty],
 ) -> BoogieExpr {
     measure_of_call(ctx, (new_decs, new_tys), (old_decs, old_tys))
+}
+
+/// The condition that a call terminates: `build_lex_decreases`, with the facts that it can need.
+#[must_use]
+pub fn call_terminates(
+    ctx: &LowerCtx<'_>,
+    new_decs: &[BoogieExpr],
+    new_tys: &[Ty],
+    old_decs: &[BoogieExpr],
+    old_tys: &[Ty],
+) -> BoogieExpr {
+    let term = build_lex_decreases(ctx, new_decs, new_tys, old_decs, old_tys);
+    with_rank_fact(new_tys, old_tys, term)
 }
 
 /// An `ensures` clause of `f` in which a local variable, also returned, stands for the result.
@@ -6592,7 +6605,7 @@ pub(crate) fn method_call_termination(
     let (new, new_tys) = callee_measure(ctx, callee, args, prefix_k);
     let entry_heap = ctx.old_heap.clone();
     let (old, old_tys) = caller.lower(ctx, entry_heap);
-    let condition = build_lex_decreases(ctx, &new, &new_tys, &old, &old_tys);
+    let condition = call_terminates(ctx, &new, &new_tys, &old, &old_tys);
     Some((caller, condition))
 }
 

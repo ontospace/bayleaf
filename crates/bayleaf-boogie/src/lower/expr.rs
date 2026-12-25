@@ -8269,7 +8269,7 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     let heap = ctx.cur_heap.clone();
     let (old_decs, old_tys) = caller.lower(ctx, heap);
     let mut cond =
-        crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, &old_decs, &old_tys);
+        crate::lower::stmt::call_terminates(ctx, &new_decs, &new_tys, &old_decs, &old_tys);
     if let Some(own_result) = caller.own_result(ctx, callee, &params) {
         cond = BoogieExpr::or(own_result, cond);
     }
