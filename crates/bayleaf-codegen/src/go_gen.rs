@@ -11,18 +11,19 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, GO_RESERVED, LoopFrame, NamingConfig,
-    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
-    exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, merge_or_bindings,
+    CodeWriter, CodegenCtx, GO_RESERVED, LoopFrame, NamingConfig, chain_lefts,
+    compute_abstract_bodyless_callers, decimal_digits, exec_call_args, exec_ctor_args,
+    exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
+    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, collect_class_traits,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_string_lit,
-    expr_has_tail_fn_call, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    owner_type_params, stmts_have_tail_self_call, tail_fn_assign_call,
+    expr_has_tail_fn_call, func_is_callable, grounding_ctor, infer_enclosing_type_args,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, print_form, stmts_have_tail_self_call,
+    tail_fn_assign_call,
 };
 use crate::go_domain::{
     emit_go_forall, emit_go_such_that_stmt, go_comprehension, go_let_such_that, go_quantifier,
@@ -30,6 +31,8 @@ use crate::go_domain::{
 use crate::go_runtime::{
     GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident, go_string_lit,
 };
+use crate::native_ints;
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const GO_CFG: NamingConfig = NamingConfig {
     reserved: GO_RESERVED,
@@ -138,11 +141,11 @@ fn collect_go_captures_all_locals(g: &GoGen<'_>, code: &str) -> Vec<String> {
 }
 
 fn push_this_capture(g: &GoGen<'_>, code: &str, caps: &mut Vec<String>) {
-    if g.this_override.as_deref() == Some("_dafny_this")
-        && contains_ident_token(code, "_dafny_this")
-        && !caps.iter().any(|c| c == "_dafny_this")
+    if let Some(this) = &g.this_override
+        && contains_ident_token(code, this)
+        && !caps.contains(this)
     {
-        caps.push("_dafny_this".to_owned());
+        caps.push(this.clone());
     }
 }
 
@@ -332,7 +335,7 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     g.ctx.blank();
     g.ctx.line("import (");
     g.ctx.indent();
-    for pkg in ["fmt", "math/big", "os", "sort", "strings"] {
+    for pkg in ["fmt", "math/big", "os", "strings", "unicode/utf16"] {
         g.ctx.line(&format!("\"{pkg}\""));
     }
     g.ctx.dedent();
@@ -340,16 +343,16 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     g.ctx.writer.push_str(GO_PRELUDE);
     g.ctx.blank();
 
-    for dt in &cp.program.datatypes {
+    for dt in (cp.program.datatypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_datatype(&mut g, dt)?;
     }
-    for tr in &cp.program.traits {
+    for tr in (cp.program.traits.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_trait(&mut g, tr)?;
     }
-    for nt in &cp.program.newtypes {
+    for nt in (cp.program.newtypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_newtype(&mut g, nt)?;
     }
-    for cls in &cp.program.classes {
+    for cls in (cp.program.classes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_class(&mut g, cls)?;
     }
     emit_top_consts(&mut g, opts)?;
@@ -370,7 +373,7 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
         }
     }
 
-    emit_go_main(&mut g, opts);
+    emit_go_main(&mut g, opts)?;
     Ok(g.ctx.writer.finish())
 }
 
@@ -433,40 +436,47 @@ fn emit_static_consts(
     Ok(())
 }
 
-fn emit_go_main(g: &mut GoGen<'_>, opts: &CodegenOptions) {
+impl<'a> TestTarget<'a> for GoGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r"_success := true",
+        try_open: r"DafnyTry(func() {",
+        catch: &[
+            r"}, func(_msg string) {",
+            r#"    fmt.Print("FAILED\n\t" + _msg + "\n")"#,
+            r"    _success = false",
+            r"})",
+        ],
+        if_open: (r"if DafnyBool(", r") {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false",
+        finish: (r#"if !_success { panic(DafnyHalt(""#, r#"")) }"#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        go_expr(self, e)
+    }
+}
+
+fn emit_go_main(g: &mut GoGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     g.ctx.line("func main() {");
     g.ctx.indent();
     if opts.test_mode {
-        g.ctx.line("passed := 0");
-        g.ctx.line("failed := 0");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = go_method_name(g, tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("func() {");
-            g.ctx.indent();
-            g.ctx.line("defer func() {");
-            g.ctx.indent();
-            g.ctx.line("if r := recover(); r != nil {");
-            g.ctx.indent();
-            g.ctx
-                .line(&format!("fmt.Printf(\"FAIL {label}: %v\\n\", r); failed++"));
-            g.ctx.dedent();
-            g.ctx.line("}");
-            g.ctx.dedent();
-            g.ctx.line("}()");
-            g.ctx.line(&format!("{mname}()"));
-            g.ctx
-                .line(&format!("fmt.Println(\"PASS {label}\"); passed++"));
-            g.ctx.dedent();
-            g.ctx.line("}()");
-        }
-        g.ctx
-            .line("fmt.Printf(\"Test summary: %d passed, %d failed\\n\", passed, failed)");
-        g.ctx.line("if failed > 0 { DafnyExit(1) }");
+        g.ctx.line("defer DafnyCatchHalt()");
+        emit_tests(g)?;
     } else if let Some(main_m) = g.ctx.cp.main_method {
+        g.ctx.line("defer DafnyCatchHalt()");
         let mname = go_method_name(g, main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "DafnySeqFromItems(DafnyStrFromString(\"\"))"
+            "DafnyMainArgs()"
         } else {
             ""
         };
@@ -481,6 +491,7 @@ fn emit_go_main(g: &mut GoGen<'_>, opts: &CodegenOptions) {
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
 }
 
 fn emit_datatype(g: &mut GoGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
@@ -546,6 +557,12 @@ fn emit_datatype_interface_members(
             if seen_consts.insert(fname.clone()) {
                 g.ctx.line(&format!("_get_{fname}({ps}) any"));
             }
+        }
+    }
+    for (c, _, _) in collect_inherited_consts(g.ctx.cp, dt.id, &[]) {
+        let fname = go_ident(&c.name);
+        if seen_consts.insert(fname.clone()) {
+            g.ctx.line(&format!("_get_{fname}() any"));
         }
     }
     let mut seen_fns = HashSet::new();
@@ -622,7 +639,7 @@ fn emit_datatype_ctor(
 ) -> Result<(), String> {
     let cname = format!("C_{dt_name}_{}", go_ident(&ctor.name));
     let raw_cname = escape_string_lit(&ctor.name, false);
-    let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
+    let display_name = escape_string_lit(&dt_ctor_display_name(dt, ctor), false);
     let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
     let fields: Vec<String> = non_ghost.iter().map(|p| go_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost
@@ -748,6 +765,23 @@ fn emit_datatype_ctor_methods(
             ));
         }
     }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = go_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = go_ident(&c.name);
+        let prev_this = g.this_override.replace("_dafny_this".to_owned());
+        let val = go_const_value(g, c)?;
+        g.this_override = prev_this;
+        g.ctx.line(&format!(
+            "func (_dafny_this *{cname}) _get_{fname}() any {{ return {val} }}"
+        ));
+    }
     g.type_param_defaults = prev_td;
 
     let recv = format!("*{cname}");
@@ -823,20 +857,29 @@ fn emit_trait_interface(g: &mut GoGen<'_>, tr: &TraitHir, tname: &str) {
     g.ctx.line(&format!("type I_{tname} interface {{"));
     g.ctx.indent();
     g.ctx.line("IDafnyTyped");
-    for fld in &tr.fields {
-        if !fld.is_ghost {
-            let fname = go_ident(&fld.name);
-            g.ctx.line(&format!("_get_{fname}() any"));
-            g.ctx.line(&format!("_set_{fname}(v any)"));
+    // An expression of this type can also read the fields and constants of the parent traits.
+    let parents = collect_transitive_traits(g.ctx.cp, tr.id, &identity_type_args(&tr.type_params));
+    let mut seen = HashSet::new();
+    for owner in std::iter::once(tr).chain(parents.iter().map(|(p, _)| *p)) {
+        for fld in &owner.fields {
+            if !fld.is_ghost && seen.insert(go_ident(&fld.name)) {
+                let fname = go_ident(&fld.name);
+                g.ctx.line(&format!("_get_{fname}() any"));
+                g.ctx.line(&format!("_set_{fname}(v any)"));
+            }
         }
-    }
-    for c in &g.ctx.cp.program.consts {
-        if !c.is_ghost && !c.is_static && c.enclosing_type == Some(tr.id) {
-            let cname = go_ident(&c.name);
-            let ps = td_param_decls(owner_td_params(g.ctx.cp, Some(tr.id), false))
-                .collect::<Vec<_>>()
-                .join(", ");
-            g.ctx.line(&format!("_get_{cname}({ps}) any"));
+        for c in &g.ctx.cp.program.consts {
+            if !c.is_ghost
+                && !c.is_static
+                && c.enclosing_type == Some(owner.id)
+                && seen.insert(go_ident(&c.name))
+            {
+                let cname = go_ident(&c.name);
+                let ps = td_param_decls(owner_td_params(g.ctx.cp, Some(owner.id), false))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                g.ctx.line(&format!("_get_{cname}({ps}) any"));
+            }
         }
     }
     for fid in &tr.functions {
@@ -974,9 +1017,7 @@ fn emit_class(g: &mut GoGen<'_>, cls: &ClassHir) -> Result<(), String> {
         g.ctx.line(&format!("f_{fname} any"));
     }
     if cls.is_iterator {
-        g.ctx.line("_gen [][]any");
-        g.ctx.line("_genIdx int");
-        g.ctx.line("_genInit bool");
+        g.ctx.line("_gen *DafnyIter");
     }
     g.ctx.dedent();
     g.ctx.line("}");
@@ -1136,7 +1177,8 @@ fn emit_go_iterator_methods(
             let lname = g.ctx.local_name(p);
             g.ctx.line(&format!("_dafny_this.{fname} = {lname}"));
         }
-        g.ctx.line("_dafny_this._IterBody()");
+        g.ctx
+            .line("_dafny_this._gen = DafnyNewIter(_dafny_this._IterBody)");
         g.ctx.dedent();
         g.ctx.line("}");
     }
@@ -1148,15 +1190,11 @@ fn emit_go_iterator_methods(
         let prev_yields = std::mem::replace(&mut g.iter_yields, cls.iterator_yields.clone());
         let prev_ghost =
             std::mem::replace(&mut g.ghost_locals, collect_ghost_locals(&[], &[], body));
-        g.ctx
-            .line(&format!("func (_dafny_this *{cname}) _IterBody() {{"));
+        g.ctx.line(&format!(
+            "func (_dafny_this *{cname}) _IterBody(_yield func()) {{"
+        ));
         g.ctx.indent();
-        g.ctx.line("_yielded := make([][]any, 0)");
-        g.ctx.line("_ = _yielded");
         emit_stmt_seq(g, body, &[], false)?;
-        g.ctx.line("_dafny_this._gen = _yielded");
-        g.ctx.line("_dafny_this._genIdx = 0");
-        g.ctx.line("_dafny_this._genInit = true");
         g.ctx.dedent();
         g.ctx.line("}");
         g.ghost_locals = prev_ghost;
@@ -1169,17 +1207,7 @@ fn emit_go_iterator_methods(
         g.ctx
             .line(&format!("func (_dafny_this *{cname}) {mname}() any {{"));
         g.ctx.indent();
-        g.ctx
-            .line("if !_dafny_this._genInit { _dafny_this._IterBody() }");
-        g.ctx
-            .line("if _dafny_this._genIdx >= len(_dafny_this._gen) { return false }");
-        g.ctx.line("_row := _dafny_this._gen[_dafny_this._genIdx]");
-        g.ctx.line("_dafny_this._genIdx++");
-        for (i, yf) in cls.iterator_yields.iter().enumerate() {
-            let f_ident = go_field_ident(yf);
-            g.ctx.line(&format!("_dafny_this.{f_ident} = _row[{i}]"));
-        }
-        g.ctx.line("return true");
+        g.ctx.line("return _dafny_this._gen.MoveNext()");
         g.ctx.dedent();
         g.ctx.line("}");
     }
@@ -1579,8 +1607,8 @@ fn emit_go_tail_continue(
         let rv = go_expr(g, recv)?;
         let this_s = go_this(g);
         if rv != this_s {
-            names.push(this_s);
-            vals.push(rv);
+            names.insert(0, this_s);
+            vals.insert(0, rv);
         }
     }
     if names.len() == 1 {
@@ -1697,11 +1725,12 @@ fn emit_go_labeled<'a>(
         continue_label: String::new(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let res = go_capture(g, body);
-    g.ctx.loop_stack.pop();
+    let frame = g.ctx.loop_stack.pop();
     let body_s = res?;
-    if body_s.contains(&brk) {
+    if frame.is_some_and(|f| f.is_targeted) {
         g.ctx.line(&format!(
             "{brk}: for {once} := true; {once}; {once} = false {{"
         ));
@@ -1787,14 +1816,17 @@ fn emit_stmt_misc(
             let es = format!("DafnyBool({})", go_expr(g, expr)?);
             let ms = match msg.as_ref() {
                 None => "\"expectation violation\"".to_owned(),
-                Some(m) => go_expr(g, m)?,
+                Some(m) => print_arg(g, m, false)?,
             };
-            g.ctx.line(&format!("DafnyExpect({es}, {ms})"));
+            let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
+            g.ctx.line(&format!(
+                "if !{es} {{ panic(DafnyHalt(\"{at}\" + DafnyStrRaw({ms}))) }}"
+            ));
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
         TypedStmtKind::Break { label, count } => {
-            if label.is_none() && *count <= 1 {
+            if label.is_none() && *count <= 1 && g.ctx.innermost_frame_is_loop() {
                 g.ctx.line("break");
                 Ok(())
             } else if let Some(frame) = g.ctx.resolve_break_target(label.as_deref(), *count) {
@@ -1806,7 +1838,7 @@ fn emit_stmt_misc(
             }
         }
         TypedStmtKind::Continue { label, count } => {
-            if label.is_none() && *count <= 1 {
+            if label.is_none() && *count <= 1 && g.ctx.innermost_frame_is_loop() {
                 g.ctx.line("continue");
                 Ok(())
             } else if let Some(frame) = g.ctx.resolve_continue_target(label.as_deref(), *count) {
@@ -1855,33 +1887,29 @@ fn emit_stmt_misc(
                 let f_ident = go_field_ident(yf);
                 g.ctx.line(&format!("_dafny_this.{f_ident} = {v_s}"));
             }
-            let vals: Vec<String> = yf_names
-                .iter()
-                .map(|yf| format!("_dafny_this.{}", go_field_ident(yf)))
-                .collect();
-            g.ctx.line(&format!(
-                "_yielded = append(_yielded, []any{{ {} }})",
-                vals.join(", ")
-            ));
+            g.ctx.line("_yield()");
             Ok(())
         }
         _ => Ok(()),
     }
 }
 
+/// A value as `print` shows it, or as a halt shows it.
+fn print_arg(g: &mut GoGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, String> {
+    let s = go_expr(g, arg)?;
+    if print_form(g.ctx.cp, &arg.ty, erase) == PrintForm::Text {
+        Ok(format!("DafnyPrintStr({s})"))
+    } else {
+        Ok(s)
+    }
+}
+
 fn emit_print_stmt(g: &mut GoGen<'_>, args: &[TypedExpr]) -> Result<(), String> {
-    let ps: Vec<String> = args
-        .iter()
-        .map(|a| {
-            let s = go_expr(g, a)?;
-            if is_string_ty(g.ctx.cp, &a.ty) {
-                Ok(format!("DafnyPrintStr({s})"))
-            } else {
-                Ok(s)
-            }
-        })
-        .collect::<Result<_, String>>()?;
-    g.ctx.line(&format!("DafnyPrint({})", ps.join(", ")));
+    // Dafny prints each value before it calculates the next one.
+    for a in args {
+        let value = print_arg(g, a, true)?;
+        g.ctx.line(&format!("DafnyPrint({value})"));
+    }
     Ok(())
 }
 
@@ -1898,6 +1926,15 @@ fn emit_block_stmt(
     }
 }
 
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn go_guard(g: &mut GoGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    match cond {
+        None => Ok(star.to_string()),
+        Some(c) => Ok(format!("DafnyBool({})", go_expr(g, c)?)),
+    }
+}
+
 fn emit_if_stmt(
     g: &mut GoGen<'_>,
     cond: Option<&TypedExpr>,
@@ -1906,10 +1943,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", go_expr(g, c)?),
-    };
+    let cs = go_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if {cs} {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -1950,10 +1984,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", go_expr(g, c)?),
-    };
+    let cs = go_guard(g, cond, false)?;
     let loop_lbl = g.ctx.fresh_tmp("_lp");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1961,13 +1992,15 @@ fn emit_while_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let res = go_capture(g, |g| {
         body.map_or(Ok(()), |b| emit_stmt_seq(g, b, all_returns, false))
     });
-    g.ctx.loop_stack.pop();
+    let frame = g.ctx.loop_stack.pop();
     let body_s = res?;
-    let prefix = if body_s.contains(&loop_lbl) {
+    // Go rejects a label that no statement uses.
+    let prefix = if frame.is_some_and(|f| f.is_targeted) {
         format!("{loop_lbl}: ")
     } else {
         String::new()
@@ -2001,6 +2034,7 @@ fn emit_for_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     let end_decl = if let Some(end_e) = spec.end {
         let ev = g.ctx.fresh_tmp("_end");
@@ -2013,9 +2047,10 @@ fn emit_for_stmt(
         spec.body
             .map_or(Ok(()), |b| emit_stmt_seq(g, b, all_returns, false))
     });
-    g.ctx.loop_stack.pop();
+    let frame = g.ctx.loop_stack.pop();
     let body_s = res?;
-    let prefix = if body_s.contains(&loop_lbl) {
+    // Go rejects a label that no statement uses.
+    let prefix = if frame.is_some_and(|f| f.is_targeted) {
         format!("{loop_lbl}: ")
     } else {
         String::new()
@@ -2089,13 +2124,34 @@ fn emit_var_decl(
     Ok(())
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_go(
+    g: &mut GoGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = go_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    go_declare(g, &tmp, &value);
+    Ok(tmp)
+}
+
 enum PreparedGoLhs {
     Local(String),
     Field(String, String, String, bool),
     Index(String, Vec<String>),
 }
 
-fn prepare_go_lhs(g: &mut GoGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedGoLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_go_lhs(
+    g: &mut GoGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedGoLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedGoLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -2103,9 +2159,7 @@ fn prepare_go_lhs(g: &mut GoGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedGoL
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = go_expr(g, receiver)?;
-            go_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_go(g, receiver, of_call, "_lr")?;
             let (owner, is_trait) = go_field_owner(g, &receiver.ty);
             Ok(PreparedGoLhs::Field(
                 r_tmp,
@@ -2117,18 +2171,13 @@ fn prepare_go_lhs(g: &mut GoGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedGoL
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = go_expr(g, receiver)?;
-            go_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_go(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("big.NewInt(0)".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = go_expr(g, idx)?;
-                    go_declare(g, &it, &is);
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_go(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedGoLhs::Index(r_tmp, idx_tmps))
@@ -2168,18 +2217,45 @@ fn emit_assign(
             continue;
         }
         let Some(r) = rhs.get(i) else { continue };
+        // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+        // constructor can change the heap that the target reads.
+        let first = match lhs {
+            [_] => Some(prepare_go_lhs(g, l, true)?),
+            _ => None,
+        };
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = match r {
             TypedAssignRhs::Expr(e) => go_expr(g, e)?,
             TypedAssignRhs::Havoc(_) => go_default(g, l.ty())?,
         };
         go_declare(g, &tmp, &rs);
-        pairs.push((prepare_go_lhs(g, l)?, tmp));
+        let target = match first {
+            Some(target) => target,
+            None => prepare_go_lhs(g, l, false)?,
+        };
+        pairs.push((target, tmp));
     }
     for (target, tmp) in pairs {
         write_go_lhs(g, target, &tmp);
     }
     Ok(())
+}
+
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_go_out_targets(
+    g: &mut GoGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedGoLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_go_lhs(g, l, true).map(Some)
+            }
+        })
+        .collect()
 }
 
 fn emit_method_call(
@@ -2230,21 +2306,20 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_go_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&call);
-    } else if exec_outs.len() == 1 {
+    } else if targets.len() == 1 {
         let tmp = g.ctx.fresh_tmp("_call");
         go_declare(g, &tmp, &call);
-        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, exec_outs[0]) {
-            let target = prepare_go_lhs(g, exec_outs[0])?;
+        for target in targets.into_iter().flatten() {
             write_go_lhs(g, target, &tmp);
         }
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("{tmp} := ({call}).([]any)"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let target = prepare_go_lhs(g, l)?;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
                 write_go_lhs(g, target, &format!("{tmp}[{i}]"));
             }
         }
@@ -2493,7 +2568,7 @@ fn go_default_datatype(
     let Some(dt) = cp.datatypes.get(&id).copied() else {
         return Ok("nil".to_owned());
     };
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = grounding_ctor(cp, dt) else {
         return Ok("nil".to_owned());
     };
     let dt_name = g.ctx.ty_name(dt.id);
@@ -2505,7 +2580,7 @@ fn go_default_datatype(
         .zip(args.iter().cloned())
         .collect();
     let mut fields = Vec::new();
-    for p in &ctor.params {
+    for p in ctor.params.iter().filter(|_| !ctor.is_ghost) {
         if !p.is_ghost {
             let pty = if tp_map.is_empty() {
                 p.ty.clone()
@@ -2518,7 +2593,7 @@ fn go_default_datatype(
         }
     }
     let call = format!("&{cname}{{{}}}", fields.join(", "));
-    if dt.is_codatatype {
+    if dt.is_codatatype && !ctor.is_ghost {
         Ok(format!("NewDafnyLazy(func() any {{ return {call} }})"))
     } else {
         Ok(call)
@@ -2527,12 +2602,10 @@ fn go_default_datatype(
 
 pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_go_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "DafnyRealFromStr(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("DafnyRealFromStr(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)
@@ -2542,7 +2615,7 @@ pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, Str
         }
         TypedExprKind::StringLit(s, raw_units) => Ok(go_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             go_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(go_this(g)),
@@ -2774,30 +2847,34 @@ fn go_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut decls = String::new();
+    // Each operand is evaluated once, and only after the comparisons before it succeed.
+    let mut body = String::new();
+    let mut operands = Vec::with_capacity(ops.len() + 1);
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = go_expr(g, first)?;
-    let _ = write!(decls, "var {first_tmp} any = {first_s}; _ = {first_tmp}; ");
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let _ = write!(body, "var {first_tmp} any = {first_s}; _ = {first_tmp}; ");
+    operands.push((first_tmp, &first.ty));
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = go_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = go_expr(g, rhs)?;
-            let _ = write!(decls, "var {tmp} any = {rs}; _ = {tmp}; ");
-            let cmp = go_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("if !DafnyBool({cmp}) {{ return false }};"));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = go_expr(g, rhs)?;
-            let cmp = go_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("return {cmp}"));
+            let _ = write!(body, "var {tmp} any = {operand}; _ = {tmp}; ");
+            operand = tmp;
         }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = go_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            if is_last && left == idx {
+                let _ = write!(body, "return {cmp};");
+            } else {
+                let _ = write!(body, "if !DafnyBool({cmp}) {{ return false }}; ");
+            }
+        }
+        operands.push((operand, &rhs.ty));
     }
-    let body_s = format!("{decls}{}", checks.join(" "));
-    Ok(wrap_go_iife_captures(g, expr, &HashSet::new(), &body_s))
+    Ok(wrap_go_iife_captures(g, expr, &HashSet::new(), &body))
 }
 
 fn go_cast_expr(g: &mut GoGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -2955,10 +3032,11 @@ fn go_call_and_heap_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, 
                     "Offset" => Ok(format!("({rs})")),
                     _ => Err(format!("unknown ORDINAL member `{field}` in Go codegen")),
                 },
+                // A constant with a value, for example of a trait, has only the method.
                 Ty::Class { id, .. } => Ok(format!(
-                    "DafnyForce({rs}).(*{}).{}",
+                    "DafnyForce({rs}).(*{})._get_{}()",
                     g.ctx.ty_name(*id),
-                    go_field_ident(field)
+                    go_ident(field)
                 )),
                 Ty::Trait { id, .. } => Ok(format!(
                     "DafnyForce({rs}).(I_{})._get_{}()",
@@ -3516,6 +3594,10 @@ pub(crate) fn go_is_type_expr(
             let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
             conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", {nullable})"));
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", false)"));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3544,7 +3626,7 @@ pub(crate) fn go_is_type_expr(
         }
         _ => {}
     }
-    for c in binder_type_constraints(cp, tmp_id, &v_name, target) {
+    for c in binder_type_constraints(cp, tmp_id, &v_name, target)? {
         conds.push(format!("DafnyBool({})", go_expr(g, &c)?));
     }
     match prev_local {
@@ -3611,7 +3693,7 @@ fn go_binary_parts(
         BinOp::Equiv | BinOp::Eq => Ok(format!("DafnyEq({ls}, {rs})")),
         BinOp::Neq => Ok(format!("(!DafnyEq({ls}, {rs}))")),
         BinOp::Implies => Ok(format!("(!DafnyBool({ls}) || DafnyBool({rs}))")),
-        BinOp::Explies => Ok(format!("(DafnyBool({ls}) || !DafnyBool({rs}))")),
+        BinOp::Explies => Ok(format!("(!DafnyBool({rs}) || DafnyBool({ls}))")),
         BinOp::And => Ok(format!("(DafnyBool({ls}) && DafnyBool({rs}))")),
         BinOp::Or => Ok(format!("(DafnyBool({ls}) || DafnyBool({rs}))")),
         BinOp::Lt if is_prim_int(lty) && is_prim_int(rty) => {
@@ -3637,7 +3719,12 @@ fn go_binary_parts(
         BinOp::Sub => Ok(bv_mask(format!("DafnySub({ls}, {rs})"))),
         BinOp::Mul => Ok(bv_mask(format!("DafnyMul({ls}, {rs})"))),
         BinOp::Div => Ok(format!("DafnyDiv({ls}, {rs})")),
-        BinOp::Mod => Ok(format!("DafnyMod({ls}, {rs})")),
+        BinOp::Mod => Ok(
+            native_ints::signed_width_with_minimum(cp, lty_raw).map_or_else(
+                || format!("DafnyMod({ls}, {rs})"),
+                |width| format!("DafnyModNative({ls}, {rs}, {width})"),
+            ),
+        ),
         BinOp::ShiftLeft => Ok(bv_mask(format!(
             "new(big.Int).Lsh(DafnyInt({ls}), uint(DafnyInt({rs}).Int64()))"
         ))),

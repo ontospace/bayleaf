@@ -37,6 +37,9 @@ struct DatatypeFacts {
 pub struct DatatypeRules {
     facts: HashMap<DefId, DatatypeFacts>,
     reference_traits: HashSet<DefId>,
+    /// The concrete types of the refined abstract types. Only compiled code uses them: the
+    /// verifier checks an abstract module without its refinements.
+    refined: HashMap<DefId, Ty>,
 }
 
 impl DatatypeRules {
@@ -46,6 +49,26 @@ impl DatatypeRules {
         program: &ResolvedProgram,
         general_traits: GeneralTraits,
         has_witness: impl Fn(DefId) -> bool,
+    ) -> Self {
+        Self::with_refinements(program, general_traits, has_witness, HashMap::new())
+    }
+
+    /// The rules for compiled code, where the refined abstract types are concrete.
+    #[must_use]
+    pub fn for_compilation(
+        program: &ResolvedProgram,
+        general_traits: GeneralTraits,
+        has_witness: impl Fn(DefId) -> bool,
+    ) -> Self {
+        let refined = program.refined_opaque_tys.clone();
+        Self::with_refinements(program, general_traits, has_witness, refined)
+    }
+
+    fn with_refinements(
+        program: &ResolvedProgram,
+        general_traits: GeneralTraits,
+        has_witness: impl Fn(DefId) -> bool,
+        refined: HashMap<DefId, Ty>,
     ) -> Self {
         let datatypes: Vec<&DatatypeHir> = program.datatypes.iter().collect();
         let index: HashMap<DefId, usize> = datatypes
@@ -61,6 +84,11 @@ impl DatatypeRules {
                     // Dafny finishes the imported modules first.
                     for ty in field_types(dt) {
                         add_imported(ty, dt, &datatypes, &index, &mut targets);
+                    }
+                    for ty in field_types(dt) {
+                        for_each_refined(ty, &refined, &mut |concrete| {
+                            add_imported(concrete, dt, &datatypes, &index, &mut targets);
+                        });
                     }
                     for ty in field_types(dt) {
                         add_dependencies(ty, dt, &datatypes, &index, &mut targets);
@@ -85,6 +113,7 @@ impl DatatypeRules {
                 })
                 .collect(),
             reference_traits: reference_traits(&program.traits, general_traits),
+            refined,
         };
         // Components come with their dependencies first. The order in a component is also that of
         // Dafny; it can decide which constructor is found first.
@@ -102,7 +131,8 @@ impl DatatypeRules {
 
     /// The constructor that Dafny uses for a default value, or `None` if no constructor of an
     /// inductive datatype can build a value.
-    fn usable_grounding_ctor<'d>(&self, dt: &'d DatatypeHir) -> Option<&'d DatatypeCtorHir> {
+    #[must_use]
+    pub fn usable_grounding_ctor<'d>(&self, dt: &'d DatatypeHir) -> Option<&'d DatatypeCtorHir> {
         let facts = self.facts.get(&dt.id)?;
         if !facts.is_codatatype && facts.grounding_params.is_none() {
             return None;
@@ -208,6 +238,16 @@ impl DatatypeRules {
                         .all(|(&needed, a)| !needed || self.can_construct(a, has_witness, used))
                 })
             }
+            // The concrete type has the type parameters of its own declaration. If it needs one of
+            // them, count all arguments: the program does not say which parameter belongs to which.
+            Ty::Opaque { id, args, .. } => self.refined.get(id).is_none_or(|concrete| {
+                let mut own = HashSet::new();
+                self.can_construct(concrete, has_witness, &mut own)
+                    && (own.is_empty()
+                        || args
+                            .iter()
+                            .all(|a| self.can_construct(a, has_witness, used)))
+            }),
             // Null is a value only of a reference type.
             Ty::Trait { id, .. } => self.is_reference_trait(*id),
             _ => true,
@@ -555,6 +595,15 @@ fn add_imported(
     for_each_part(ty, &mut |part| {
         add_imported(part, dt, datatypes, index, out);
     });
+}
+
+fn for_each_refined(ty: &Ty, refined: &HashMap<DefId, Ty>, f: &mut dyn FnMut(&Ty)) {
+    if let Ty::Opaque { id, .. } = ty
+        && let Some(concrete) = refined.get(id)
+    {
+        f(concrete);
+    }
+    for_each_part(ty, &mut |part| for_each_refined(part, refined, f));
 }
 
 fn add_type_params(ty: &Ty, used: &mut HashSet<u32>) {

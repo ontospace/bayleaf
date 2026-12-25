@@ -6,8 +6,9 @@ use bayleaf_codegen::common::{
 use bayleaf_codegen::dast::{
     CompiledProgram, escape_go_rune_lit, method_is_compiled, sanitize_ident,
 };
+use bayleaf_codegen::outline::Outline;
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
-use bayleaf_core::{DafnyOptions, FileId, SourceMap, Span};
+use bayleaf_core::{DafnyOptions, FileId, GeneralTraits, SourceMap, Span};
 use bayleaf_resolve::hir::{
     DatatypeCtorHir, DatatypeFieldHir, MethodHir, ResolvedProgram, TypedAssignLhs, TypedAssignRhs,
     TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
@@ -36,6 +37,9 @@ fn options(target: Target, stem: &str) -> CodegenOptions {
         test_filters: Vec::new(),
         optimize_erasable_datatype_wrappers: true,
         unicode_char: true,
+        enforce_determinism: true,
+        general_traits: GeneralTraits::Legacy,
+        outline: Outline::default(),
     }
 }
 
@@ -64,8 +68,8 @@ fn all_targets() -> [Target; 6] {
 fn euclidean_div_mod_helpers_handle_negative_divisors() {
     let src = "method Main() { print -7 / -3, -7 % -3, 7 / -3, 7 % -3; }";
     let rs = compile_src(src, Target::Rs).expect("rs");
-    assert!(rs.contains("a.div_euclid(b)"), "{rs}");
-    assert!(rs.contains("a.rem_euclid(b)"), "{rs}");
+    assert!(rs.contains("a.checked_div_euclid(b)"), "{rs}");
+    assert!(rs.contains("a.checked_rem_euclid(b)"), "{rs}");
 
     let js = compile_src(src, Target::Js).expect("js");
     assert!(
@@ -115,6 +119,7 @@ fn make_one_tuple_program() -> ResolvedProgram {
         span,
     };
     prog.methods.push(MethodHir {
+        body_start: None,
         id: DefId(1),
         module_path: Vec::new(),
         name: "Main".to_owned(),
@@ -164,7 +169,6 @@ fn make_one_tuple_program() -> ResolvedProgram {
                 span,
             },
         ]),
-        refined_own_body_span: None,
         file_id: FileId(0),
         is_included: false,
         span,
@@ -184,9 +188,12 @@ fn one_tuples_emit_valid_rust_and_target_shapes() {
             .clone();
         match target {
             Target::Rs => {
-                assert!(code.contains("(i128,)"), "missing 1-tuple ty in:\n{code}");
                 assert!(
-                    code.contains("(42_i128,)"),
+                    code.contains("(DafnyInt,)"),
+                    "missing 1-tuple ty in:\n{code}"
+                );
+                assert!(
+                    code.contains("(DafnyInt::S(42),)"),
                     "missing 1-tuple expr in:\n{code}"
                 );
                 assert!(
@@ -339,6 +346,7 @@ fn make_or_pattern_hir_program() -> ResolvedProgram {
             span,
         }),
         by_method: None,
+        by_span: None,
         file_id: FileId(0),
         is_included: false,
         span,
@@ -424,7 +432,7 @@ method Main() {
     }
 
     let unbounded = r"
-method Main() {
+method Main() decreases * {
   var i := 0;
   for k := 0 to * {
     i := i + 1;
@@ -438,7 +446,9 @@ method Main() {
             Target::Rs => "loop {",
             Target::Js => "for (; ;",
             Target::Py => "while True:",
-            Target::Cs | Target::Java | Target::Go => "; ; ",
+            // Java rejects a statement after a loop without a condition.
+            Target::Java => "; DafnyBool(true); ",
+            Target::Cs | Target::Go => "; ; ",
         };
         assert!(
             code.contains(needle),
@@ -541,10 +551,10 @@ method Main() {
 ";
     let rs = compile_src(src, Target::Rs).expect("rs");
     assert!(
-        rs.contains("Box<IntList>"),
+        rs.contains("Rc<IntList>"),
         "recursive field must be boxed:\n{rs}"
     );
-    assert!(rs.contains("Box::new("), "recursive ctor must box:\n{rs}");
+    assert!(rs.contains("Rc::new("), "recursive ctor must box:\n{rs}");
     assert!(
         rs.contains("impl Default for IntList"),
         "datatype must impl Default:\n{rs}"
@@ -654,12 +664,12 @@ method Main() {
         "Rust This in class:\n{rs}"
     );
     assert!(
-        rs.contains("BTreeSet::<i128>::new()"),
+        rs.contains("BTreeSet::<DafnyInt>::new()"),
         "Rust empty SetDisplay turbofish:\n{rs}"
     );
     assert!(rs.contains("is_disjoint"), "Rust multiset disjoint:\n{rs}");
     assert!(rs.contains("is_submultiset"), "Rust multiset <=:\n{rs}");
-    assert!(rs.contains("fn norm(self)"), "Rust DafnyReal norm:\n{rs}");
+    assert!(rs.contains("num.gcd(&den)"), "Rust DafnyReal norm:\n{rs}");
 
     // JS / Python: array ref eq vs seq value eq, seq prefix, empty-block pass, JS multiset/map ops
     let js_py_src = r"
@@ -707,10 +717,14 @@ fn unsupported_constructs_return_explicit_errors() {
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
     for src in [quantifier_src, set_comp_src, assign_st_src] {
         for target in all_targets() {
-            assert!(
-                compile_src(src, target).is_ok(),
-                "expected Ok for {target:?} on:\n{src}"
-            );
+            let result = compile_src(src, target);
+            if src == assign_st_src && target == Target::Rs {
+                // Dafny's Rust backend has no search without an upper bound.
+                let error = result.expect_err("a refusal");
+                assert!(error.contains("<i>EmitNull</i>"), "{error}");
+            } else {
+                assert!(result.is_ok(), "expected Ok for {target:?} on:\n{src}");
+            }
         }
     }
 }
@@ -728,6 +742,7 @@ fn common_naming_and_method_compiled_edge_cases() {
 
     let span = Span::dummy();
     let bodyless_with_req = MethodHir {
+        body_start: None,
         id: DefId(10),
         module_path: Vec::new(),
         name: "NoBody".to_owned(),
@@ -773,7 +788,6 @@ fn common_naming_and_method_compiled_edge_cases() {
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
-        refined_own_body_span: None,
         file_id: FileId(0),
         is_included: false,
         span,
@@ -924,5 +938,31 @@ method Main() {
     ] {
         let code = compile_src(src, target).expect("compile");
         assert!(!code.contains(rebuilds), "{target:?} still has {rebuilds}");
+    }
+}
+
+/// A `for` loop with only ghost statements is ghost. Its bounds can be ghost variables, which do not
+/// exist in the compiled program.
+#[test]
+fn a_ghost_for_loop_is_not_compiled() {
+    let src = r"
+method Main() {
+  ghost var ghostEnd := 3;
+  ghost var last := 0;
+  for i := 0 to ghostEnd { last := i; }
+  for i := 0 to ghostEnd { }
+  print 1;
+}
+";
+    for target in [
+        Target::Rs,
+        Target::Py,
+        Target::Js,
+        Target::Go,
+        Target::Java,
+        Target::Cs,
+    ] {
+        let code = compile_src(src, target).expect("compile ghost for");
+        assert!(!code.contains("ghostEnd"), "{code}");
     }
 }

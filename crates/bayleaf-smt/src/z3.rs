@@ -4,10 +4,13 @@ use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 use bayleaf_core::DafnyOptions;
 
-use crate::cancel::is_cancelled;
+use crate::strategy::{
+    self, Answer, Backend, Outcome, Query, QueryLimits, UserLimits, WHOLE_RLIMIT,
+};
 
 static Z3_VERSION_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -28,7 +31,7 @@ pub struct Z3EvalOutput {
     pub resource_count: u64,
     pub error_detail: Option<String>,
     pub counterexample: Option<String>,
-    pub from_incomplete: bool,
+    pub uncertain: bool,
 }
 
 /// Locate the Z3 executable using CLI override, environment variable, `PATH`, or Homebrew defaults.
@@ -97,38 +100,6 @@ pub struct Z3Worker {
     strict_fresh: bool,
 }
 
-struct RangeEvalOutcome {
-    failing: Vec<usize>,
-    err: Option<Z3Status>,
-}
-
-impl RangeEvalOutcome {
-    const fn ok(failing: Vec<usize>) -> Self {
-        Self { failing, err: None }
-    }
-
-    const fn err(err: Z3Status) -> Self {
-        Self {
-            failing: Vec::new(),
-            err: Some(err),
-        }
-    }
-}
-
-impl Z3EvalOutput {
-    /// An `Unknown` verdict for a query the solver could not run.
-    pub(crate) fn failed(error_detail: String) -> Self {
-        Self {
-            status: Z3Status::Unknown,
-            failing_flags: Vec::new(),
-            resource_count: 0,
-            error_detail: Some(error_detail),
-            counterexample: None,
-            from_incomplete: false,
-        }
-    }
-}
-
 impl Z3Worker {
     /// Spawn a persistent Z3 child process speaking SMT-LIB2 over stdin/stdout pipes.
     ///
@@ -158,109 +129,58 @@ impl Z3Worker {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn eval_vc(
         &mut self,
         smt2: &str,
         flag_names: &[String],
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
-        let Some(lines) = self.send_script(smt2, "__BAYLEAF_RES__") else {
-            self.respawn();
-            return Z3EvalOutput::failed("z3 communication failed".to_owned());
+        let user = UserLimits {
+            timeout_ms: last_option(smt2, "timeout"),
+            rlimit: last_option(smt2, "rlimit"),
         };
-
-        let (mut status, mut error_detail) = parse_check_sat_with_errors(&lines);
-        let mut incomplete_single = false;
-        if status == Z3Status::Unknown
-            && error_detail.is_none()
-            && let Some(joined) = self.reason_unknown("__BAYLEAF_REASON__")
-        {
-            if joined.contains("timeout") || joined.contains("canceled") {
-                status = Z3Status::TimedOut;
-            } else if joined.contains("rlimit") || joined.contains("resource") {
-                status = Z3Status::OutOfResource;
-            } else if joined.contains("incomplete") && flag_names.len() <= 1 {
-                status = Z3Status::Sat;
-                incomplete_single = true;
-            }
-        }
-
-        let mut failing_flags = Vec::new();
-        let mut split_rlimit = None;
-        if status == Z3Status::Sat && !flag_names.is_empty() {
-            if incomplete_single {
-                failing_flags = vec![0];
-            } else {
-                let query = format!(
-                    "(get-value ({}))\n",
-                    flag_names
-                        .iter()
-                        .map(|f| bayleaf_vc::smt2::smt_sym(f))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
-                if let Some(val_lines) = self.send_and_read(&query, "__BAYLEAF_VALS__") {
-                    failing_flags = parse_failing_flags(&val_lines.join(" "), flag_names);
-                }
-            }
-        } else if matches!(
-            status,
-            Z3Status::Unknown | Z3Status::TimedOut | Z3Status::OutOfResource
-        ) && error_detail.is_none()
-            && flag_names.len() > 1
-            && let Some((base_smt2, _)) = smt2.rsplit_once("\n(assert ")
-        {
-            let (split, rlimit) = self.eval_split_flags(base_smt2, flag_names);
-            split_rlimit = Some(rlimit);
-            (status, failing_flags, error_detail) = split_verdict(split.failing, split.err);
-        }
-
-        let counterexample = if status == Z3Status::Sat && extract_counterexample {
-            let model_ready = if incomplete_single {
-                smt2.rsplit_once("(check-sat)").is_some_and(|(prefix, _)| {
-                    self.load_base(prefix)
-                        && self
-                            .send_and_read("(push 1)\n(check-sat)\n", "__BAYLEAF_MOD_PREP__")
-                            .is_some()
-                })
-            } else if split_rlimit.is_some()
-                && let Some(&fidx) = failing_flags.first()
-                && let Some(flag_name) = flag_names.get(fidx)
-                && let Some((base_smt2, _)) = smt2.rsplit_once("\n(assert ")
-                && self.load_base(base_smt2)
-            {
-                let sym = bayleaf_vc::smt2::smt_sym(flag_name);
-                let q = format!("(push 1)\n(assert {sym})\n(check-sat)\n");
-                self.send_and_read(&q, "__BAYLEAF_SUBMOD__").is_some()
-            } else {
-                true
-            };
-            if model_ready
-                && let Some(mlines) = self.send_and_read("(get-model)\n", "__BAYLEAF_MODEL__")
-            {
-                format_counterexample(&mlines)
-            } else {
-                None
-            }
-        } else {
-            None
+        let mut vc = PipeVc {
+            body: smt2
+                .rsplit_once("(check-sat)")
+                .map_or(smt2, |(body, _)| body),
+            base: smt2.rsplit_once("\n(assert ").map(|(base, _)| base),
+            worker: self,
+            flag_names,
+            started: Instant::now(),
+            base_loaded: false,
         };
-
-        let resource_count = split_rlimit.unwrap_or_else(|| self.query_rlimit_count());
-
-        if self.strict_fresh || error_detail.is_some() || !self.reset() {
+        let outcome = strategy::solve(&mut vc, flag_names.len(), user);
+        let resource_count = vc.worker.query_rlimit_count();
+        let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
+            .then(|| vc.counterexample(&outcome))
+            .flatten();
+        let failed = outcome.status == Z3Status::Unknown;
+        if self.strict_fresh || failed || !self.reset() {
             self.respawn();
         }
-
         Z3EvalOutput {
-            status,
-            failing_flags,
+            status: outcome.status,
+            failing_flags: outcome.failing,
             resource_count,
-            error_detail,
+            error_detail: outcome.detail,
             counterexample,
-            from_incomplete: incomplete_single,
+            uncertain: outcome.uncertain,
         }
+    }
+
+    /// Check a disjunctive VC batch once. Only `Unsat` counts; `smt2` can set other limits.
+    pub(crate) fn check_batch(&mut self, smt2: &str, rlimit: u32) -> (Z3Status, u64) {
+        let script = format!("(set-option :rlimit {rlimit})\n{smt2}");
+        let status = self
+            .send_script(&script, "__BAYLEAF_RES__")
+            .map_or(Z3Status::Unknown, |lines| {
+                parse_check_sat_with_errors(&lines).0
+            });
+        let resource_count = self.query_rlimit_count();
+        if self.strict_fresh || !self.reset() {
+            self.respawn();
+        }
+        (status, resource_count)
     }
 
     fn query_rlimit_count(&mut self) -> u64 {
@@ -284,211 +204,19 @@ impl Z3Worker {
             .map(|lines| lines.join(" "))
     }
 
-    fn load_base(&mut self, base_smt2: &str) -> bool {
+    /// Load `script` into an empty solver.
+    fn load(&mut self, script: &str) -> Result<(), String> {
         if !self.reset() {
             self.respawn();
         }
-        let Some(lines) = self.send_script(base_smt2, "__BAYLEAF_BASE__") else {
+        let Some(lines) = self.send_script(script, "__BAYLEAF_BASE__") else {
             self.respawn();
-            return false;
+            return Err("z3 communication failed".to_owned());
         };
-        if lines.iter().any(|l| l.trim().starts_with("(error")) {
-            self.respawn();
-            return false;
-        }
-        true
-    }
-
-    fn eval_split_flags(
-        &mut self,
-        base_smt2: &str,
-        flag_names: &[String],
-    ) -> (RangeEvalOutcome, u64) {
-        let mut rlimit = self.query_rlimit_count();
-        let mut base_loaded = self.load_base(base_smt2);
-        if !base_loaded {
-            return (RangeEvalOutcome::err(Z3Status::Unknown), rlimit);
-        }
-        let per_vc_ms = base_smt2
-            .lines()
-            .rfind(|l| l.trim().starts_with("(set-option :timeout "))
-            .and_then(|l| {
-                l.trim()
-                    .strip_prefix("(set-option :timeout ")
-                    .and_then(|rest| rest.trim().strip_suffix(')'))
-                    .and_then(|n| n.trim().parse::<u64>().ok())
-            })
-            .filter(|&n| n > 0)
-            .unwrap_or(5000);
-        let split_budget_ms = if flag_names.len() > 64 {
-            per_vc_ms.saturating_mul(3).clamp(15_000, 30_000)
-        } else {
-            per_vc_ms.saturating_mul(2).clamp(10_000, 30_000)
-        };
-        let budget = SplitBudget {
-            start: std::time::Instant::now(),
-            limit: std::time::Duration::from_millis(split_budget_ms),
-            per_vc_ms,
-        };
-        let chunks = split_chunks(flag_names.len());
-        let outcome = self.eval_ranges(base_smt2, flag_names, chunks, &mut base_loaded, budget);
-        rlimit = rlimit.saturating_add(self.query_rlimit_count());
-        (outcome, rlimit)
-    }
-
-    /// Evaluate flag ranges in order, stopping once the budget or a resource limit is exhausted.
-    fn eval_ranges(
-        &mut self,
-        base_smt2: &str,
-        flag_names: &[String],
-        ranges: impl IntoIterator<Item = (usize, usize)>,
-        base_loaded: &mut bool,
-        budget: SplitBudget,
-    ) -> RangeEvalOutcome {
-        let mut total = RangeEvalOutcome::ok(Vec::new());
-        for (lo, hi) in ranges {
-            if budget.expired() {
-                total.err.get_or_insert(Z3Status::TimedOut);
-                break;
-            }
-            let mut sub = self.eval_flag_range(base_smt2, flag_names, lo, hi, base_loaded, budget);
-            total.failing.append(&mut sub.failing);
-            if let Some(err) = sub.err {
-                total.err.get_or_insert(err);
-                if matches!(err, Z3Status::TimedOut | Z3Status::OutOfResource) {
-                    break;
-                }
-            }
-        }
-        total
-    }
-
-    fn eval_flag_range(
-        &mut self,
-        base_smt2: &str,
-        flag_names: &[String],
-        start: usize,
-        end: usize,
-        base_loaded: &mut bool,
-        budget: SplitBudget,
-    ) -> RangeEvalOutcome {
-        if budget.expired() {
-            return RangeEvalOutcome::err(Z3Status::TimedOut);
-        }
-        if !*base_loaded {
-            *base_loaded = self.load_base(base_smt2);
-            if !*base_loaded {
-                return RangeEvalOutcome::err(Z3Status::Unknown);
-            }
-        }
-        let slice = flag_names.get(start..end).unwrap_or(&[]);
-        if slice.is_empty() {
-            return RangeEvalOutcome::ok(Vec::new());
-        }
-        let cond = if slice.len() == 1 {
-            bayleaf_vc::smt2::smt_sym(&slice[0])
-        } else {
-            let parts: Vec<String> = slice.iter().map(|f| bayleaf_vc::smt2::smt_sym(f)).collect();
-            format!("(or {})", parts.join(" "))
-        };
-        let large_vc = flag_names.len() > 64;
-        let q_ms = split_query_ms(budget, large_vc, slice.len());
-        let query =
-            format!("(set-option :timeout {q_ms})\n(push 1)\n(assert {cond})\n(check-sat)\n");
-        let Some(lines) = self.send_and_read(&query, "__BAYLEAF_SUB__") else {
-            *base_loaded = false;
-            return RangeEvalOutcome::err(Z3Status::Unknown);
-        };
-        let (sub_status, _) = parse_check_sat_with_errors(&lines);
-        if !self.pop() {
-            *base_loaded = false;
-        }
-
-        match sub_status {
-            Z3Status::Unsat => RangeEvalOutcome::ok(Vec::new()),
-            Z3Status::Sat if slice.len() == 1 => RangeEvalOutcome::ok(vec![start]),
-            _ if slice.len() > 1 => {
-                if large_vc && !matches!(sub_status, Z3Status::Sat) {
-                    *base_loaded = false;
-                }
-                let mid = start + slice.len() / 2;
-                let halves = [(start, mid), (mid, end)];
-                self.eval_ranges(base_smt2, flag_names, halves, base_loaded, budget)
-            }
-            other => {
-                *base_loaded = false;
-                if budget.expired() {
-                    return RangeEvalOutcome::err(Z3Status::TimedOut);
-                }
-                let fresh_ms = budget.rem_ms();
-                let use_push = base_smt2.len() > 65_536 || flag_names.len() > 32;
-                self.eval_single_flag_fresh(
-                    base_smt2,
-                    &cond,
-                    start,
-                    fresh_ms,
-                    use_push,
-                    other,
-                    base_loaded,
-                )
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_single_flag_fresh(
-        &mut self,
-        base_smt2: &str,
-        cond: &str,
-        flag_idx: usize,
-        fresh_ms: u64,
-        use_push: bool,
-        warm_status: Z3Status,
-        base_loaded: &mut bool,
-    ) -> RangeEvalOutcome {
-        if !self.load_base(base_smt2) {
-            *base_loaded = false;
-            return RangeEvalOutcome::err(warm_status);
-        }
-        let fresh_q = if use_push {
-            format!("(set-option :timeout {fresh_ms})\n(push 1)\n(assert {cond})\n(check-sat)\n")
-        } else {
-            format!("(set-option :timeout {fresh_ms})\n(assert {cond})\n(check-sat)\n")
-        };
-        let Some(flines) = self.send_and_read(&fresh_q, "__BAYLEAF_FRESH__") else {
-            *base_loaded = false;
-            return RangeEvalOutcome::err(Z3Status::Unknown);
-        };
-        let (fresh_status, fresh_err) = parse_check_sat_with_errors(&flines);
-        if fresh_err.is_some() {
-            *base_loaded = false;
-            return RangeEvalOutcome::err(Z3Status::Unknown);
-        }
-        match fresh_status {
-            Z3Status::Unsat => {
-                *base_loaded = use_push && self.pop();
-                RangeEvalOutcome::ok(Vec::new())
-            }
-            Z3Status::Sat => {
-                *base_loaded = false;
-                RangeEvalOutcome::ok(vec![flag_idx])
-            }
-            Z3Status::Unknown => {
-                *base_loaded = false;
-                let Some(joined) = self.reason_unknown("__BAYLEAF_FREASON__") else {
-                    return RangeEvalOutcome::err(Z3Status::Unknown);
-                };
-                if joined.contains("incomplete") {
-                    RangeEvalOutcome::ok(vec![flag_idx])
-                } else {
-                    RangeEvalOutcome::err(inconclusive_status(&joined))
-                }
-            }
-            s => {
-                *base_loaded = false;
-                RangeEvalOutcome::err(s)
-            }
-        }
+        lines
+            .into_iter()
+            .find(|line| line.trim().starts_with("(error"))
+            .map_or(Ok(()), Err)
     }
 
     /// Send newline-terminated commands and collect output up to the echoed `marker`.
@@ -530,77 +258,148 @@ impl Z3Worker {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SplitBudget {
-    pub(crate) start: std::time::Instant,
-    pub(crate) limit: std::time::Duration,
-    pub(crate) per_vc_ms: u64,
+/// The last value that the script gives to a numeric option, or zero.
+fn last_option(smt2: &str, name: &str) -> u64 {
+    let prefix = format!("(set-option :{name} ");
+    smt2.lines()
+        .rev()
+        .filter_map(|line| line.trim().strip_prefix(&prefix))
+        .find_map(|rest| rest.strip_suffix(')')?.trim().parse().ok())
+        .unwrap_or(0)
 }
 
-impl SplitBudget {
-    /// Whether the time is used up or the solve was cancelled.
-    pub(crate) fn expired(self) -> bool {
-        is_cancelled() || self.start.elapsed() >= self.limit
+/// One VC in SMT-LIB2 form, solved by an external Z3 process.
+struct PipeVc<'a> {
+    worker: &'a mut Z3Worker,
+    /// The script without its final `(check-sat)`.
+    body: &'a str,
+    /// The script without the goal assertion.
+    base: Option<&'a str>,
+    flag_names: &'a [String],
+    started: Instant,
+    /// The solver is incremental and holds exactly `base`.
+    base_loaded: bool,
+}
+
+impl PipeVc<'_> {
+    fn goal(&self, lo: usize, hi: usize) -> String {
+        let parts: Vec<String> = self.flag_names[lo..hi]
+            .iter()
+            .map(|flag| bayleaf_vc::smt2::smt_sym(flag))
+            .collect();
+        if parts.len() == 1 {
+            format!("(assert {})\n", parts[0])
+        } else {
+            format!("(assert (or {}))\n", parts.join(" "))
+        }
     }
 
-    pub(crate) fn rem_ms(self) -> u64 {
-        let max_ms = self.per_vc_ms.max(500);
-        u64::try_from(self.limit.saturating_sub(self.start.elapsed()).as_millis())
-            .unwrap_or(max_ms)
-            .clamp(500, max_ms)
+    fn try_check(&mut self, query: Query, limits: QueryLimits) -> Result<(Answer, u64), String> {
+        let base = self.base.ok_or_else(|| "missing goal assertion".to_owned());
+        let goal = match query {
+            Query::Whole | Query::WholeIncremental => {
+                self.base_loaded = false;
+                self.worker.load(self.body)?;
+                if query == Query::Whole {
+                    ""
+                } else {
+                    "(push 1)\n"
+                }
+                .to_owned()
+            }
+            Query::WholeAfterLoad => {
+                self.base_loaded = false;
+                self.worker.load(base?)?;
+                format!("(push 1)\n{}", self.goal(0, self.flag_names.len()))
+            }
+            Query::Single(idx) => {
+                self.base_loaded = false;
+                self.worker.load(base?)?;
+                self.goal(idx, idx + 1)
+            }
+            Query::Range(lo, hi) => {
+                if !self.base_loaded {
+                    self.worker.load(base?)?;
+                }
+                format!("(push 1)\n{}", self.goal(lo, hi))
+            }
+            Query::OtherArith(_) => return Ok((Answer::Cut, 0)),
+        };
+        let before = self.worker.query_rlimit_count();
+        // `4294967295` is the Z3 value for "no timeout".
+        let script = format!(
+            "(set-option :timeout {})\n(set-option :rlimit {})\n{goal}(check-sat)\n",
+            limits.timeout_ms.unwrap_or(u32::MAX),
+            limits.rlimit
+        );
+        let lines = self
+            .worker
+            .send_and_read(&script, "__BAYLEAF_RES__")
+            .ok_or_else(|| "z3 communication failed".to_owned())?;
+        let (status, error) = parse_check_sat_with_errors(&lines);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let answer = match status {
+            Z3Status::Unsat => Answer::Unsat,
+            Z3Status::Sat => Answer::Sat,
+            Z3Status::Unknown | Z3Status::TimedOut | Z3Status::OutOfResource => {
+                let reason = self.worker.reason_unknown("__BAYLEAF_REASON__");
+                Answer::from_unknown_reason(&reason.unwrap_or_default())
+            }
+        };
+        let used = self.worker.query_rlimit_count().saturating_sub(before);
+        if matches!(query, Query::Range(..)) {
+            // A cut search can leave a large state behind, so start again after one.
+            self.base_loaded = self.worker.pop() && answer != Answer::Cut;
+        }
+        Ok((answer, used))
+    }
+
+    fn counterexample(&mut self, outcome: &Outcome) -> Option<String> {
+        if !outcome.whole_model {
+            let goal = self.goal(*outcome.failing.first()?, outcome.failing.first()? + 1);
+            self.worker.load(self.base?).ok()?;
+            let query =
+                format!("(set-option :rlimit {WHOLE_RLIMIT})\n(push 1)\n{goal}(check-sat)\n");
+            self.worker.send_and_read(&query, "__BAYLEAF_SUBMOD__")?;
+        }
+        let model = self
+            .worker
+            .send_and_read("(get-model)\n", "__BAYLEAF_MODEL__")?;
+        format_counterexample(&model)
     }
 }
 
-/// Flag index ranges checked together in the first pass of split evaluation.
-pub(crate) fn split_chunks(flag_count: usize) -> impl Iterator<Item = (usize, usize)> {
-    let chunk_size = if flag_count > 64 {
-        16
-    } else if flag_count > 16 {
-        8
-    } else {
-        4
-    };
-    (0..flag_count)
-        .step_by(chunk_size)
-        .map(move |start| (start, (start + chunk_size).min(flag_count)))
-}
-
-/// Timeout for one split query over `slice_len` flags.
-pub(crate) fn split_query_ms(budget: SplitBudget, large_vc: bool, slice_len: usize) -> u64 {
-    let cap_ms = match (slice_len > 1, large_vc) {
-        (true, true) => 350,
-        (true, false) => 1000,
-        (false, true) => 400,
-        (false, false) => 1500,
-    };
-    budget.rem_ms().min(cap_ms)
-}
-
-/// Fold split-evaluation results into `(status, failing_flags, error_detail)`.
-pub(crate) fn split_verdict(
-    failing: Vec<usize>,
-    err: Option<Z3Status>,
-) -> (Z3Status, Vec<usize>, Option<String>) {
-    match err {
-        None if failing.is_empty() => (Z3Status::Unsat, failing, None),
-        None => (Z3Status::Sat, failing, None),
-        Some(status) if failing.is_empty() => (status, failing, None),
-        Some(_) => (
-            Z3Status::Sat,
-            failing,
-            Some("some assertions remained inconclusive during split".to_owned()),
-        ),
+impl Backend for PipeVc<'_> {
+    fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64) {
+        self.try_check(query, limits)
+            .unwrap_or_else(|detail| (Answer::Failed(detail), 0))
     }
-}
 
-/// Classify a `reason-unknown` answer that is not an incompleteness report.
-pub(crate) fn inconclusive_status(reason: &str) -> Z3Status {
-    if reason.contains("timeout") || reason.contains("canceled") {
-        Z3Status::TimedOut
-    } else if reason.contains("rlimit") || reason.contains("resource") {
-        Z3Status::OutOfResource
-    } else {
-        Z3Status::Unknown
+    fn model_flags(&mut self) -> Vec<usize> {
+        if self.flag_names.is_empty() {
+            return Vec::new();
+        }
+        let symbols: Vec<String> = self
+            .flag_names
+            .iter()
+            .map(|flag| bayleaf_vc::smt2::smt_sym(flag))
+            .collect();
+        let query = format!("(get-value ({}))\n", symbols.join(" "));
+        self.worker
+            .send_and_read(&query, "__BAYLEAF_VALS__")
+            .map_or_else(Vec::new, |values| {
+                parse_failing_flags(&values.join(" "), self.flag_names)
+            })
+    }
+
+    fn has_other_arith(&self) -> bool {
+        false
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
 

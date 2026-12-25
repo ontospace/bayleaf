@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 
 use bayleaf_core::{DafnyOptions, Span};
@@ -7,9 +8,9 @@ use crate::model::hir::{
     TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedStmt,
     TypedStmtKind, TypedVarInit,
 };
-use crate::model::scope::{RefinedMethodInfo, ResolverCtx};
+use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
-use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::decl_resolve::{PendingUnits, while_template};
 
 use super::meta::{ValidationMeta, attr_is_true_flag, has_attr, is_inc};
 use super::visitor::{HirVisitor, walk_stmt};
@@ -42,11 +43,12 @@ pub(super) fn validate_statements(
     check_ast_flow_and_tests(pending, opts, diags);
     check_tail_recursion(ctx, pending, diags);
     validate_skeleton_and_loop_decreases(ctx, pending, diags);
-    validate_refinement_modifications(ctx, diags);
 }
 
 struct BodyContext {
-    in_constructor: bool,
+    /// Whether the visited statements are in the first division of a constructor body, the part
+    /// before `new;` that can assign to consts.
+    in_first_division: Cell<bool>,
     pure_lambda_locals: HashSet<LocalId>,
 }
 
@@ -109,6 +111,7 @@ impl HirVisitor for StmtHirValidator<'_> {
                     check_assign_lhs(self.ctx, self.meta, self.bctx, o, None, self.diags);
                 }
             }
+            TypedStmtKind::ConstructorDivider => self.bctx.in_first_division.set(false),
             _ => {}
         }
         walk_stmt(self, stmt);
@@ -122,7 +125,7 @@ fn check_resolved_stmts(
     diags: &mut Vec<(Span, String)>,
 ) {
     let empty_bctx = BodyContext {
-        in_constructor: false,
+        in_first_division: Cell::new(false),
         pure_lambda_locals: HashSet::new(),
     };
     let mut empty_validator = StmtHirValidator {
@@ -159,7 +162,7 @@ fn check_resolved_stmts(
             collect_pure_lambda_locals(stmts, meta)
         });
         let bctx = BodyContext {
-            in_constructor: false,
+            in_first_division: Cell::new(false),
             pure_lambda_locals,
         };
         let mut validator = StmtHirValidator {
@@ -194,7 +197,7 @@ fn check_resolved_stmts(
             collect_pure_lambda_locals(stmts, meta)
         });
         let bctx = BodyContext {
-            in_constructor: m.kind == MethodKind::Constructor,
+            in_first_division: Cell::new(m.kind == MethodKind::Constructor),
             pure_lambda_locals,
         };
         let mut validator = StmtHirValidator {
@@ -236,7 +239,7 @@ fn check_assign_lhs(
                 ctx,
                 &receiver.ty,
                 field,
-                bctx.in_constructor && matches!(receiver.kind, TypedExprKind::This),
+                bctx.in_first_division.get() && matches!(receiver.kind, TypedExprKind::This),
             ) {
                 diags.push((
                     *span,
@@ -434,7 +437,7 @@ fn is_mutable_member_on_ty(
                 if c.fields.iter().any(|f| f.name == member) {
                     return true;
                 }
-                if allow_const && has_const_named(ctx, &c.consts, member) {
+                if allow_const && has_unset_const_named(ctx, &c.consts, member) {
                     return true;
                 }
                 if c.functions
@@ -443,7 +446,7 @@ fn is_mutable_member_on_ty(
                     || c.methods
                         .iter()
                         .any(|&mid| ctx.method(mid).is_some_and(|m| m.name == member))
-                    || (!allow_const && has_const_named(ctx, &c.consts, member))
+                    || has_const_named(ctx, &c.consts, member)
                 {
                     return false;
                 }
@@ -464,7 +467,7 @@ fn is_mutable_member_on_ty(
                 if t.fields.iter().any(|f| f.name == member) {
                     return true;
                 }
-                if allow_const && has_const_named(ctx, &t.consts, member) {
+                if allow_const && has_unset_const_named(ctx, &t.consts, member) {
                     return true;
                 }
                 let mut visited = HashSet::new();
@@ -489,6 +492,14 @@ fn has_const_named(ctx: &ResolverCtx, consts: &[DefId], name: &str) -> bool {
         .any(|&cid| ctx.const_decl(cid).is_some_and(|c| c.name == name))
 }
 
+/// Whether `consts` has an instance const `name` without a definition, which a constructor sets.
+fn has_unset_const_named(ctx: &ResolverCtx, consts: &[DefId], name: &str) -> bool {
+    consts.iter().any(|&cid| {
+        ctx.const_decl(cid)
+            .is_some_and(|c| c.name == name && !c.is_static && c.init.is_none())
+    })
+}
+
 fn extends_has_mutable_field(
     ctx: &ResolverCtx,
     extends: &[Ty],
@@ -503,7 +514,7 @@ fn extends_has_mutable_field(
             }
             if let Some(t) = ctx.trait_decl(*id)
                 && (t.fields.iter().any(|f| f.name == member)
-                    || (allow_const && has_const_named(ctx, &t.consts, member))
+                    || (allow_const && has_unset_const_named(ctx, &t.consts, member))
                     || extends_has_mutable_field(ctx, &t.extends, member, allow_const, visited))
             {
                 return true;
@@ -1379,6 +1390,7 @@ fn stmt_is_trivial_ghost(
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
@@ -1429,6 +1441,13 @@ fn validate_skeleton_and_loop_decreases(
     pending: &PendingUnits,
     diags: &mut Vec<(Span, String)>,
 ) {
+    for it in &pending.iterators {
+        if !is_inc(pending, it.decl.span)
+            && let Some(body) = &it.decl.body
+        {
+            check_unmerged_skeletons(&body.stmts, diags);
+        }
+    }
     for pm in &pending.methods {
         if !is_inc(pending, pm.decl.span)
             && !pm.decl.is_refining
@@ -1445,14 +1464,36 @@ fn validate_skeleton_and_loop_decreases(
             .decreases
             .iter()
             .any(|d| matches!(d, TypedDecreases::Star(_)));
-        if !method_has_star && let Some(body) = &m.body {
-            check_loop_decreases_star(body, diags);
+        if let Some(body) = &m.body {
+            check_loop_decreases(body, method_has_star, diags);
+        }
+    }
+    for f in &ctx.program.functions {
+        if !f.is_included
+            && !is_inc(pending, f.span)
+            && let Some(body) = &f.by_method
+        {
+            check_loop_decreases(body, false, diags);
+        }
+    }
+    for c in &ctx.program.classes {
+        if !is_inc(pending, c.span)
+            && let Some(body) = &c.iterator_body
+        {
+            check_loop_decreases(body, false, diags);
         }
     }
 }
 
 fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
     for s in stmts {
+        if let Some(at) = while_template(s) {
+            diags.push((
+                at,
+                "skeleton statements are allowed only in refining methods".to_owned(),
+            ));
+            continue;
+        }
         match s {
             Stmt::Skeleton(sp) => {
                 diags.push((
@@ -1480,8 +1521,9 @@ fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
     }
 }
 
-fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)>) {
+fn check_loop_decreases(stmts: &[TypedStmt], may_diverge: bool, diags: &mut Vec<(Span, String)>) {
     struct LoopDecreasesChecker<'a> {
+        may_diverge: bool,
         diags: &'a mut Vec<(Span, String)>,
     }
     impl HirVisitor for LoopDecreasesChecker<'_> {
@@ -1489,10 +1531,30 @@ fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)
             if let TypedStmtKind::While { decreases, .. } | TypedStmtKind::For { decreases, .. } =
                 &stmt.kind
             {
-                for d in decreases {
-                    if let TypedDecreases::Star(sp) = d {
+                if let TypedStmtKind::For { end: Some(_), .. } = &stmt.kind
+                    && let Some(first) = decreases.first()
+                {
+                    let sp = match first {
+                        TypedDecreases::Star(sp) => *sp,
+                        TypedDecreases::Expr(e) => e.origin(),
+                    };
+                    self.diags.push((
+                        sp,
+                        "a 'for' loop is allowed an explicit 'decreases' clause only if the end-expression is '*'".to_owned(),
+                    ));
+                }
+                let endless_for = match &stmt.kind {
+                    TypedStmtKind::For { end: None, .. } if decreases.is_empty() => Some(stmt.span),
+                    _ => None,
+                };
+                let stars = decreases.iter().filter_map(|d| match d {
+                    TypedDecreases::Star(sp) => Some(*sp),
+                    TypedDecreases::Expr(_) => None,
+                });
+                if !self.may_diverge {
+                    for sp in stars.chain(endless_for) {
                         self.diags.push((
-                            *sp,
+                            sp,
                             "a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating".to_owned(),
                         ));
                     }
@@ -1501,136 +1563,7 @@ fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)
             walk_stmt(self, stmt);
         }
     }
-    let mut checker = LoopDecreasesChecker { diags };
-    for s in stmts {
-        checker.visit_stmt(s);
-    }
-}
-
-fn validate_refinement_modifications(ctx: &ResolverCtx, diags: &mut Vec<(Span, String)>) {
-    if ctx.refined_method_info.is_empty() {
-        return;
-    }
-    for m in &ctx.program.methods {
-        let Some(info) = ctx.refined_method_info.get(&m.id) else {
-            continue;
-        };
-        let Some(body) = &m.body else {
-            continue;
-        };
-        check_refinement_stmts(ctx, info, body, diags);
-    }
-}
-
-fn span_within(inner: Span, outer: Span) -> bool {
-    inner.file == outer.file && inner.start >= outer.start && inner.end <= outer.end
-}
-
-fn check_refinement_lhs(
-    info: &RefinedMethodInfo,
-    lhs: &[TypedAssignLhs],
-    diags: &mut Vec<(Span, String)>,
-) {
-    for l in lhs {
-        match l {
-            TypedAssignLhs::Local(_, name, _, sp) => {
-                if info.parent_vars.contains(name) {
-                    diags.push((
-                        *sp,
-                        format!(
-                            "refinement method cannot assign to variable defined in parent module ('{name}')"
-                        ),
-                    ));
-                }
-            }
-            TypedAssignLhs::Field {
-                receiver,
-                field,
-                span,
-                ..
-            } => {
-                if matches!(receiver.kind, TypedExprKind::This)
-                    && info.parent_fields.contains(field)
-                {
-                    diags.push((
-                        *span,
-                        format!(
-                            "refinement method cannot assign to a field defined in parent module ('{field}')"
-                        ),
-                    ));
-                }
-            }
-            TypedAssignLhs::Index { span, .. } => {
-                diags.push((
-                    *span,
-                    "new assignments in a refinement method can only assign to state that the module defines (which never includes array elements)".to_owned(),
-                ));
-            }
-        }
-    }
-}
-
-fn check_refinement_rhs_side_effects(
-    ctx: &ResolverCtx,
-    rhs: &[TypedAssignRhs],
-    diags: &mut Vec<(Span, String)>,
-) {
-    for r in rhs {
-        if let TypedAssignRhs::Expr(e) = r
-            && let TypedExprKind::NewObject {
-                ctor_id: Some(cid), ..
-            } = &e.kind
-            && let Some(ctor) = ctx.method(*cid)
-            && ctor
-                .modifies
-                .iter()
-                .any(|me| !matches!(me.kind, TypedExprKind::This))
-        {
-            diags.push((
-                e.span,
-                "assignment RHS in refinement method is not allowed to affect previously defined state"
-                    .to_owned(),
-            ));
-        }
-    }
-}
-
-fn check_refinement_stmts(
-    ctx: &ResolverCtx,
-    info: &RefinedMethodInfo,
-    stmts: &[TypedStmt],
-    diags: &mut Vec<(Span, String)>,
-) {
-    struct RefinementChecker<'a> {
-        ctx: &'a ResolverCtx,
-        info: &'a RefinedMethodInfo,
-        diags: &'a mut Vec<(Span, String)>,
-    }
-    impl HirVisitor for RefinementChecker<'_> {
-        fn visit_stmt(&mut self, stmt: &TypedStmt) {
-            let in_child = span_within(stmt.span, self.info.child_own_body_span);
-            if in_child {
-                match &stmt.kind {
-                    TypedStmtKind::Assign { lhs, rhs } => {
-                        check_refinement_lhs(self.info, lhs, self.diags);
-                        check_refinement_rhs_side_effects(self.ctx, rhs, self.diags);
-                    }
-                    TypedStmtKind::VarDecl {
-                        init: Some(TypedVarInit::Assign(rhs)),
-                        ..
-                    } => {
-                        check_refinement_rhs_side_effects(self.ctx, rhs, self.diags);
-                    }
-                    TypedStmtKind::MethodCall { outs, .. } => {
-                        check_refinement_lhs(self.info, outs, self.diags);
-                    }
-                    _ => {}
-                }
-            }
-            walk_stmt(self, stmt);
-        }
-    }
-    let mut checker = RefinementChecker { ctx, info, diags };
+    let mut checker = LoopDecreasesChecker { may_diverge, diags };
     for s in stmts {
         checker.visit_stmt(s);
     }

@@ -70,6 +70,7 @@ pub(crate) fn make_lambda_canon_key(
             .collect(),
         binders: HashMap::new(),
         next_depth: 0,
+        nat_is_distinct: false,
         buf: String::with_capacity(256),
     };
     enc.push_str("(lam ");
@@ -243,7 +244,9 @@ fn collect_expr_simple_children<S: BuildHasher>(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
             collect_expr_ordered(e, bound, env, seen, out);
         }
@@ -461,6 +464,7 @@ struct CanonEncoder<'a> {
     cap_slots: HashMap<LocalId, usize>,
     binders: HashMap<LocalId, usize>,
     next_depth: usize,
+    nat_is_distinct: bool,
     buf: String,
 }
 
@@ -547,7 +551,7 @@ impl CanonEncoder<'_> {
                 self.push_resolved_ty_list(args);
                 self.buf.push(')');
             }
-            Ty::Nat => self.buf.push('I'),
+            Ty::Nat if !self.nat_is_distinct => self.buf.push('I'),
             Ty::Subset { base, .. } => self.push_resolved_ty_key(base),
             _ => self.buf.push_str(&canonical_ty_key(ty)),
         }
@@ -603,13 +607,16 @@ impl CanonEncoder<'_> {
         }
     }
 
+    /// Encodes the type arguments of a member. They select its value, so `nat` and `int` differ.
     fn push_type_args(&mut self, type_args: &[Ty]) {
+        let prev = std::mem::replace(&mut self.nat_is_distinct, true);
         self.buf.push('[');
         for ta in type_args {
             self.push_ty_key(ta);
             self.buf.push(',');
         }
         self.buf.push(']');
+        self.nat_is_distinct = prev;
     }
 
     fn encode_expr(&mut self, expr: &TypedExpr) {
@@ -650,8 +657,13 @@ impl CanonEncoder<'_> {
                     let _ = write!(self.buf, "L{}", id.0);
                 }
             }
-            TypedExprKind::ConstRef(id, _, _) => {
+            TypedExprKind::ConstRef(id, _, receiver, owner_args) => {
                 let _ = write!(self.buf, "G{}", id.0);
+                self.push_type_args(owner_args);
+                if let Some(r) = receiver {
+                    self.buf.push('.');
+                    self.encode_expr(r);
+                }
             }
             TypedExprKind::This => self.buf.push_str("this"),
             TypedExprKind::Null => self.buf.push_str("null"),
@@ -701,12 +713,14 @@ impl CanonEncoder<'_> {
             }
             TypedExprKind::FunctionCall {
                 func,
+                owner_args,
                 type_args,
                 receiver,
                 args,
                 prefix_k,
             } => {
                 let _ = write!(self.buf, "call:{}", func.0);
+                self.push_type_args(owner_args);
                 self.push_type_args(type_args);
                 if let Some(k) = prefix_k {
                     self.buf.push('#');
@@ -901,7 +915,8 @@ impl CanonEncoder<'_> {
             TypedExprKind::Cardinality(e)
             | TypedExprKind::MultiSetFrom(e)
             | TypedExprKind::RealFloor(e)
-            | TypedExprKind::Allocated(e) => {
+            | TypedExprKind::Allocated(e)
+            | TypedExprKind::Assigned(e) => {
                 let tag = match &expr.kind {
                     TypedExprKind::Cardinality(_) => "card ",
                     TypedExprKind::MultiSetFrom(_) => "mfrom ",

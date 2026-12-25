@@ -540,6 +540,10 @@ fn make_valid_call_expr(valid_id: DefId, receiver: TypedExpr, span: Span) -> Typ
     TypedExpr {
         kind: TypedExprKind::FunctionCall {
             func: valid_id,
+            owner_args: match &receiver.ty {
+                Ty::Class { args, .. } | Ty::Trait { args, .. } => args.clone(),
+                _ => Vec::new(),
+            },
             type_args: Vec::new(),
             receiver: Some(Box::new(receiver)),
             prefix_k: None,
@@ -770,6 +774,7 @@ fn build_autocontracts_repr_maintenance(
     let field_lhs = TypedAssignLhs::Field {
         receiver: Box::new(this_expr.clone()),
         owner: Some(owner),
+        const_id: None,
         field: "Repr".to_owned(),
         ty: repr_ty.clone(),
         span,
@@ -918,7 +923,7 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let r_witness = resolve_witness(ctx, &mut scope, pn.decl.witness.as_ref(), &nt.base);
         let unresolved_base = pn.decl.base.is_none()
             && !pn.decl.is_refining
-            && !ctx.included_files.contains(&pn.decl.span.file)
+            && !ctx.included_files.contains(&pn.decl.span.file.source())
             && matches!(
                 ctx.unifier.resolve(&nt.base),
                 Ty::Proxy(id) if !ctx.unifier.is_numeric_proxy(id)
@@ -958,29 +963,7 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
 }
 
-pub(crate) fn owner_self_ty_public(program: &ResolvedProgram, owner: DefId) -> Option<Ty> {
-    if let Some(cl) = program.classes.iter().find(|c| c.id == owner) {
-        let args = type_param_args(&cl.type_params);
-        return Some(Ty::Class {
-            id: cl.id,
-            name: cl.name.clone(),
-            args,
-            nullable: false,
-        });
-    }
-    if let Some(tr) = program.traits.iter().find(|t| t.id == owner) {
-        let args = type_param_args(&tr.type_params);
-        return Some(Ty::Trait {
-            id: tr.id,
-            name: tr.name.clone(),
-            args,
-            nullable: false,
-        });
-    }
-    None
-}
-
-fn owner_type_info(ctx: &ResolverCtx, owner: DefId) -> Option<(Vec<TypeParamHir>, Ty)> {
+pub(crate) fn owner_type_info(ctx: &ResolverCtx, owner: DefId) -> Option<(Vec<TypeParamHir>, Ty)> {
     if let Some(dt) = ctx.datatype(owner) {
         let args = type_param_args(&dt.type_params);
         return Some((
@@ -1062,7 +1045,10 @@ fn resolve_const_inits(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let r_init = resolve_expr(ctx, &mut scope, init, Some(&c_hir.ty));
         let final_ty = ctx.unifier.resolve(&r_init.ty);
         if let Some(target) = ctx.program.consts.iter_mut().find(|c| c.id == pc.id) {
-            target.ty = final_ty;
+            // The declared type stays: the initializer can have a narrower one.
+            if pc.decl.ty.is_none() {
+                target.ty = final_ty;
+            }
             target.init = Some(r_init);
         }
     }
@@ -1073,7 +1059,7 @@ fn resolve_datatype_param_defaults(ctx: &mut ResolverCtx, pending: &PendingUnits
         let Some(dt) = ctx.datatype(pdt.id).cloned() else {
             continue;
         };
-        let is_included = ctx.included_files.contains(&pdt.decl.span.file);
+        let is_included = ctx.included_files.contains(&pdt.decl.span.file.source());
         for (ci, ctor) in pdt.decl.ctors.iter().enumerate() {
             let Some(ctor_hir) = dt.ctors.get(ci) else {
                 continue;
@@ -1302,6 +1288,7 @@ fn resolve_function_bodies(
             target.has_explicit_decreases = has_explicit_decreases;
             target.body = body;
             target.by_method = by_method;
+            target.by_span = pf.decl.by_span;
         }
         generalize_fn_signature_proxies(ctx, pf.id);
     }
@@ -1474,7 +1461,8 @@ fn expr_contains_alloc(expr: &TypedExpr) -> bool {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => expr_contains_alloc(e),
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e) => expr_contains_alloc(e),
         TypedExprKind::Binary { left, right, .. } => {
             expr_contains_alloc(left) || expr_contains_alloc(right)
         }
@@ -1838,6 +1826,7 @@ fn apply_autocontracts_to_one_method(
                 lhs: vec![TypedAssignLhs::Field {
                     receiver: Box::new(this_expr.clone()),
                     owner: Some(owner),
+                    const_id: None,
                     field: "Repr".to_owned(),
                     ty: this_repr.ty.clone(),
                     span,
@@ -2027,6 +2016,48 @@ fn bind_arrow_read_elem_proxies(ctx: &mut ResolverCtx, ty: &Ty) {
     }
 }
 
+/// Resolves a frame of a `modifies` clause or a `modify` statement; the frame `*` has no expression.
+pub(super) fn resolve_modified_frame(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    frame: &FrameExpr,
+) -> Option<TypedExpr> {
+    if let FrameExpr::Expr(e) = frame
+        && let Some(ty) = type_of_empty_display(e)
+    {
+        return Some(resolve_expr(ctx, scope, e, Some(&ty)));
+    }
+    resolve_frame(ctx, scope, frame)
+}
+
+/// The type of a frame whose value is an empty display, which does not give the type of the
+/// elements.
+fn type_of_empty_display(e: &Expr) -> Option<Ty> {
+    let objects = || Box::new(Ty::Object { nullable: true });
+    match e {
+        Expr::SetDisplay { elems, is_iset, .. } if elems.is_empty() => Some(if *is_iset {
+            Ty::ISet(objects())
+        } else {
+            Ty::Set(objects())
+        }),
+        Expr::MultisetDisplay { elems, .. } if elems.is_empty() => Some(Ty::MultiSet(objects())),
+        Expr::SeqDisplay(elems, _) if elems.is_empty() => Some(Ty::Seq(objects())),
+        Expr::Paren(e, _) | Expr::StmtExpr { expr: e, .. } | Expr::Let { body: e, .. } => {
+            type_of_empty_display(e)
+        }
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => type_of_empty_display(then_branch).and_then(|_| type_of_empty_display(else_branch)),
+        Expr::Match { cases, .. } => {
+            let mut types = cases.iter().map(|c| type_of_empty_display(&c.body));
+            types.try_fold(None, |_, ty| ty.map(Some)).flatten()
+        }
+        _ => None,
+    }
+}
+
 pub fn resolve_modifies_clauses(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -2038,9 +2069,7 @@ pub fn resolve_modifies_clauses(
     for sp in specs {
         if let SpecClause::Modifies { frames, .. } = sp {
             for fr in frames {
-                let frame = resolve_frame(ctx, scope, fr);
-                // The verifier does not know frames of a single field of `this`.
-                modifies.extend(frame.filter(|_| !matches!(fr, FrameExpr::Backtick(_))));
+                modifies.extend(resolve_modified_frame(ctx, scope, fr));
             }
         }
     }
@@ -2111,7 +2140,8 @@ fn apply_widened_local_tys_expr(expr: &mut TypedExpr, widened: &HashMap<LocalId,
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => apply_widened_local_tys_expr(e, widened),
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e) => apply_widened_local_tys_expr(e, widened),
         TypedExprKind::Binary {
             left: a, right: b, ..
         }
@@ -2462,6 +2492,7 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
             }
             TypedStmtKind::Return { values }
             | TypedStmtKind::Print(values)
+            | TypedStmtKind::Modify { frames: values, .. }
             | TypedStmtKind::Yield(values) => {
                 for v in values {
                     apply_widened_local_tys_expr(v, widened);
@@ -2622,6 +2653,44 @@ fn resolve_spec_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
     }
 }
 
+fn return_var_lhs(scope: &LocalScope, var: &LocalBinding, span: Span) -> TypedAssignLhs {
+    let mut bindings = scope.frames.iter().rev().flat_map(|f| f.iter());
+    let name = bindings
+        .find_map(|(n, b)| (b.id == var.id).then(|| n.clone()))
+        .unwrap_or_default();
+    TypedAssignLhs::Local(var.id, name, var.ty.clone(), span)
+}
+
+/// `return *, e;` is `x, y := *, e; return;`, where `x` and `y` are the out-parameters.
+fn resolve_return_havoc(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    values: &[Expr],
+    span: Span,
+) -> TypedStmt {
+    let vars = scope.return_vars.clone();
+    let lhs = vars
+        .iter()
+        .map(|v| return_var_lhs(scope, v, span))
+        .collect();
+    let rhs = vars
+        .iter()
+        .zip(values)
+        .map(|(var, value)| match value {
+            Expr::Wildcard(sp) => TypedAssignRhs::Havoc(*sp),
+            _ => TypedAssignRhs::Expr(resolve_expr(ctx, scope, value, Some(&var.ty))),
+        })
+        .collect();
+    let kinds = [
+        TypedStmtKind::Assign { lhs, rhs },
+        TypedStmtKind::Return { values: Vec::new() },
+    ];
+    TypedStmt {
+        kind: TypedStmtKind::Block(kinds.map(|kind| TypedStmt { kind, span }).into()),
+        span,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) -> TypedStmt {
     match stmt {
@@ -2653,6 +2722,12 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 kind: TypedStmtKind::Expect { expr: re, msg: rm },
                 span: *span,
             }
+        }
+        Stmt::Return { values, span }
+            if values.iter().any(|v| matches!(v, Expr::Wildcard(_)))
+                && values.len() == scope.return_vars.len() =>
+        {
+            resolve_return_havoc(ctx, scope, values, *span)
         }
         Stmt::Return { values, span } => {
             let ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
@@ -2721,7 +2796,11 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 span: *span,
             }
         }
-        Stmt::New(span) | Stmt::Skeleton(span) => TypedStmt {
+        Stmt::New(span) => TypedStmt {
+            kind: TypedStmtKind::ConstructorDivider,
+            span: *span,
+        },
+        Stmt::Skeleton(span) => TypedStmt {
             kind: TypedStmtKind::Block(Vec::new()),
             span: *span,
         },
@@ -2757,9 +2836,11 @@ fn resolve_assign_such_that_stmt(
     }
 }
 
-fn expect_info(rhs: &AssignRhs) -> (Option<ExpectKind>, Option<&Expr>) {
+fn expect_info(rhs: &AssignRhs) -> (Option<(ExpectKind, Span)>, Option<&Expr>) {
     match rhs {
-        AssignRhs::Expect { kind, msg, .. } => (Some(*kind), msg.as_ref()),
+        AssignRhs::Expect {
+            kind, msg, span, ..
+        } => (Some((*kind, *span)), msg.as_ref()),
         _ => (None, None),
     }
 }
@@ -2783,7 +2864,7 @@ fn resolve_var_decl_stmt(
     resolve_var_decl_exprs(ctx, scope, attrs, is_ghost, vars, init, span)
 }
 
-fn ty_has_proxy(ty: &Ty) -> bool {
+pub(crate) fn ty_has_proxy(ty: &Ty) -> bool {
     if matches!(ty, Ty::Proxy(_)) {
         return true;
     }
@@ -3603,10 +3684,12 @@ fn resolve_call_or_expr_stmt(
         && args.is_empty()
         && let Some(reveal_expr) = strip_reveal_prefix_expr(callee)
     {
-        if let RevealLookup::Def(id) = resolve_reveal_target(ctx, scope, &reveal_expr) {
+        let (lookup, const_ref) = resolve_reveal(ctx, scope, &reveal_expr);
+        if let RevealLookup::Def(id) = lookup {
             return TypedStmt {
                 kind: TypedStmtKind::Reveal {
                     targets: vec![id],
+                    consts: const_ref.into_iter().collect(),
                     labels: Vec::new(),
                 },
                 span,
@@ -3618,6 +3701,7 @@ fn resolve_call_or_expr_stmt(
             return TypedStmt {
                 kind: TypedStmtKind::Reveal {
                     targets: Vec::new(),
+                    consts: Vec::new(),
                     labels: vec![id.name.clone()],
                 },
                 span,
@@ -3798,7 +3882,7 @@ fn resolve_match_stmt(
             r_scrut.kind,
             TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
         )
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             r_scrut.span,
@@ -3865,6 +3949,7 @@ fn resolve_hide_or_reveal_stmt(
     span: Span,
 ) -> TypedStmt {
     let mut ids = Vec::new();
+    let mut consts = Vec::new();
     let mut labels = Vec::new();
     let mut hide_all = false;
     let err_msg = if is_reveal {
@@ -3879,9 +3964,11 @@ fn resolve_hide_or_reveal_stmt(
             }
             continue;
         }
-        match resolve_reveal_target(ctx, scope, t) {
+        let (lookup, const_ref) = resolve_reveal(ctx, scope, t);
+        match lookup {
             RevealLookup::Def(id) => {
                 ids.push(id);
+                consts.extend(const_ref);
             }
             RevealLookup::MethodError(sp) => ctx.error(sp, err_msg),
             RevealLookup::Missing => {
@@ -3894,7 +3981,7 @@ fn resolve_hide_or_reveal_stmt(
                         if !is_reveal {
                             hide_all = true;
                         }
-                    } else if !ctx.included_files.contains(&span.file) {
+                    } else if !ctx.included_files.contains(&span.file.source()) {
                         ctx.error(id.span, format!("unresolved identifier: {}", id.name));
                     }
                 }
@@ -3904,6 +3991,7 @@ fn resolve_hide_or_reveal_stmt(
     let kind = if is_reveal {
         TypedStmtKind::Reveal {
             targets: ids,
+            consts,
             labels,
         }
     } else {
@@ -3997,11 +4085,24 @@ fn resolve_modify_stmt(
 ) -> TypedStmt {
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
-    for fr in frames {
-        let _ = resolve_frame(ctx, scope, fr);
-    }
+    let frames = frames
+        .iter()
+        .filter_map(|fr| resolve_modified_frame(ctx, scope, fr))
+        .collect();
     scope.in_ghost_or_spec = prev_ghost;
-    let stmts = body.map_or_else(Vec::new, |b| resolve_stmts(ctx, scope, &b.stmts));
+    let modify = TypedStmt {
+        kind: TypedStmtKind::Modify {
+            frames,
+            is_block_start: body.is_some(),
+        },
+        span,
+    };
+    let Some(body) = body else {
+        return modify;
+    };
+    let mut stmts = vec![modify];
+    // Dafny does not open a scope: the locals of the body stay visible.
+    stmts.extend(resolve_stmts(ctx, scope, &body.stmts));
     TypedStmt {
         kind: TypedStmtKind::Block(stmts),
         span,
@@ -4035,6 +4136,7 @@ fn resolve_assign_lhs(
             {
                 let owner =
                     crate::passes::expr_resolve::lookup_field_owner_on_ty(ctx, &this_ty, &id.name);
+                let const_id = instance_const_on_ty(ctx, &this_ty, &id.name);
                 return Some(TypedAssignLhs::Field {
                     receiver: Box::new(TypedExpr {
                         kind: TypedExprKind::This,
@@ -4042,6 +4144,7 @@ fn resolve_assign_lhs(
                         span: id.span,
                     }),
                     owner,
+                    const_id,
                     field: id.name.clone(),
                     ty: field_ty,
                     span: id.span,
@@ -4112,6 +4215,11 @@ fn resolve_assign_lhs(
     }
 }
 
+fn instance_const_on_ty(ctx: &ResolverCtx, ty: &Ty, name: &str) -> Option<DefId> {
+    crate::passes::expr_resolve::lookup_const_on_ty(ctx, ty, name)
+        .filter(|cid| ctx.const_decl(*cid).is_some_and(|c| !c.is_static))
+}
+
 fn resolve_assign_field_lhs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4122,6 +4230,7 @@ fn resolve_assign_field_lhs(
     let rec = resolve_expr(ctx, scope, receiver, None);
     let rec_ty = ctx.unifier.resolve(&rec.ty);
     let owner = crate::passes::expr_resolve::lookup_field_owner_on_ty(ctx, &rec_ty, field_name);
+    let const_id = instance_const_on_ty(ctx, &rec_ty, field_name);
     let ty = if matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
         let res = ctx.unifier.fresh_proxy();
         if matches!(rec_ty, Ty::Proxy(_)) {
@@ -4148,6 +4257,7 @@ fn resolve_assign_field_lhs(
     Some(TypedAssignLhs::Field {
         receiver: Box::new(rec),
         owner,
+        const_id,
         field: field_name.to_owned(),
         ty,
         span,
@@ -4287,7 +4397,8 @@ fn check_bind_or_return_stmt(
 
 pub(crate) enum TmpMemberResolved {
     Expr(TypedExpr),
-    Method(DefId, Vec<Ty>, Option<TypedExpr>, Vec<TypedExpr>),
+    /// The method, its owner type arguments, its type arguments, the receiver and the arguments.
+    Method(DefId, Vec<Ty>, Vec<Ty>, Option<TypedExpr>, Vec<TypedExpr>),
 }
 
 pub(crate) fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bool {
@@ -4331,7 +4442,13 @@ pub(crate) fn resolve_tmp_member(
     if lookup_method_on_ty(ctx, tmp_ty.unwrap_subset_base(), member, &mut visited).is_some()
         && let Some(call) = try_resolve_method_call(ctx, scope, &call_ast)
     {
-        return TmpMemberResolved::Method(call.method, call.type_args, call.receiver, call.args);
+        return TmpMemberResolved::Method(
+            call.method,
+            call.owner_args,
+            call.type_args,
+            call.receiver,
+            call.args,
+        );
     }
     if matches!(
         crate::passes::pretype::lookup_member_type_on_ty(ctx, tmp_ty.unwrap_subset_base(), member),
@@ -4380,15 +4497,18 @@ fn store_member_stmt(member: TmpMemberResolved, lhs: TypedAssignLhs, span: Span)
             lhs: vec![lhs],
             rhs: vec![TypedAssignRhs::Expr(e)],
         },
-        TmpMemberResolved::Method(method, type_args, receiver, args) => TypedStmtKind::MethodCall {
-            method,
-            type_args,
-            receiver,
-            prefix_k: None,
-            args,
-            outs: vec![lhs],
-            by_block: None,
-        },
+        TmpMemberResolved::Method(method, owner_args, type_args, receiver, args) => {
+            TypedStmtKind::MethodCall {
+                method,
+                owner_args,
+                type_args,
+                receiver,
+                prefix_k: None,
+                args,
+                outs: vec![lhs],
+                by_block: None,
+            }
+        }
     };
     TypedStmt { kind, span }
 }
@@ -4438,34 +4558,44 @@ fn append_bind_check_stmts(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     tmp: BindTmp<'_>,
-    expect_kind: Option<bayleaf_syntax::ExpectKind>,
+    expect_kind: Option<(ExpectKind, Span)>,
     expect_msg: Option<&Expr>,
     stmts: &mut Vec<TypedStmt>,
 ) {
     let fail_expr = resolve_is_failure_expr(ctx, scope, tmp, stmts);
-    if let Some(kind) = expect_kind {
+    if let Some((kind, span)) = expect_kind {
+        let mut span_of_check = tmp.span;
         let rm = expect_msg.map(|m| resolve_expr(ctx, scope, m, Some(&Ty::string())));
         let ok_expr = make_not(fail_expr, tmp.span);
         let stmt_kind = match kind {
-            bayleaf_syntax::ExpectKind::Expect => TypedStmtKind::Expect {
-                expr: ok_expr,
-                msg: rm,
-            },
-            bayleaf_syntax::ExpectKind::Assert => TypedStmtKind::Assert {
+            ExpectKind::Expect => {
+                // The program halts at the word `expect`, with the failure value as the message.
+                span_of_check = span;
+                let failure = (scope.lookup(tmp.name)).map(|binding| TypedExpr {
+                    kind: TypedExprKind::Local(binding.id, tmp.name.to_owned()),
+                    ty: tmp.ty.clone(),
+                    span,
+                });
+                TypedStmtKind::Expect {
+                    expr: ok_expr,
+                    msg: rm.or(failure),
+                }
+            }
+            ExpectKind::Assert => TypedStmtKind::Assert {
                 label: None,
                 expr: ok_expr,
                 by_block: None,
                 is_split_here: false,
                 is_focus: false,
             },
-            bayleaf_syntax::ExpectKind::Assume => TypedStmtKind::Assume {
+            ExpectKind::Assume => TypedStmtKind::Assume {
                 expr: ok_expr,
                 assume_wf: false,
             },
         };
         stmts.push(TypedStmt {
             kind: stmt_kind,
-            span: tmp.span,
+            span: span_of_check,
         });
         return;
     }
@@ -4473,14 +4603,7 @@ fn append_bind_check_stmts(
     if let Some(ret0) = scope.return_vars.first().cloned()
         && has_failure_member(ctx, tmp.ty, "PropagateFailure")
     {
-        let ret0_name = scope
-            .frames
-            .iter()
-            .rev()
-            .flat_map(|f| f.iter())
-            .find_map(|(n, b)| (b.id == ret0.id).then(|| n.clone()))
-            .unwrap_or_default();
-        let ret0_lhs = TypedAssignLhs::Local(ret0.id, ret0_name, ret0.ty.clone(), tmp.span);
+        let ret0_lhs = return_var_lhs(scope, &ret0, tmp.span);
         let member = resolve_tmp_member(
             ctx,
             scope,
@@ -4554,6 +4677,7 @@ fn hoist_bind_lhs(
             TypedAssignLhs::Field {
                 receiver,
                 owner,
+                const_id,
                 field,
                 ty,
                 span,
@@ -4571,6 +4695,7 @@ fn hoist_bind_lhs(
                     TypedAssignLhs::Field {
                         receiver: Box::new(rec),
                         owner: *owner,
+                        const_id: *const_id,
                         field: field.clone(),
                         ty: ty.clone(),
                         span: *span,
@@ -4608,7 +4733,7 @@ fn hoist_bind_lhs(
 #[derive(Clone, Copy)]
 struct BindCheckSpec<'a> {
     is_ghost: bool,
-    expect_kind: Option<ExpectKind>,
+    expect_kind: Option<(ExpectKind, Span)>,
     expect_msg: Option<&'a Expr>,
     span: Span,
 }
@@ -5045,6 +5170,7 @@ fn lookup_method_in_owner(
 #[derive(Clone)]
 struct ResolvedMethodCall {
     method: DefId,
+    owner_args: Vec<Ty>,
     type_args: Vec<Ty>,
     receiver: Option<TypedExpr>,
     prefix_k: Option<TypedExpr>,
@@ -5062,6 +5188,7 @@ impl ResolvedMethodCall {
         TypedStmt {
             kind: TypedStmtKind::MethodCall {
                 method: self.method,
+                owner_args: self.owner_args,
                 type_args: self.type_args,
                 receiver: self.receiver,
                 prefix_k: self.prefix_k.map(Box::new),
@@ -5174,17 +5301,22 @@ fn resolve_method_callee(
         Expr::Member {
             receiver, member, ..
         } => {
-            let type_path_opt: Option<Vec<String>> = match receiver.as_ref() {
-                Expr::TypeAppliedIdent { ident, .. } => Some(vec![ident.name.clone()]),
-                _ => try_extract_module_path(receiver),
-            };
+            let (type_path_opt, receiver_ta) =
+                crate::passes::expr_resolve::extract_receiver_type_path(ctx, scope, receiver, true);
             if let Some(mod_path) = type_path_opt {
                 let shadowed_by_local = mod_path.len() == 1 && scope.lookup(&mod_path[0]).is_some();
                 if !shadowed_by_local
                     && let Some(tdef) = ctx.lookup_type_def(scope.mod_idx, &mod_path)
                 {
                     let mid = lookup_method_in_typedef(ctx, &tdef, &member.name)?;
-                    return Some((mid, None, None, Vec::new()));
+                    let decl = ctx.method(mid).and_then(|m| m.enclosing_datatype);
+                    let owner_args = crate::passes::expr_resolve::typedef_owner_args(
+                        ctx,
+                        &tdef,
+                        decl,
+                        &receiver_ta,
+                    );
+                    return Some((mid, None, None, owner_args));
                 }
                 if !shadowed_by_local
                     && let Some(raw_t_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
@@ -5423,7 +5555,7 @@ fn try_resolve_method_call(
     let (m_id, receiver, target_mod, extra_type_args) = resolve_method_callee(ctx, scope, callee)?;
     let m = MethodSig::new(ctx.method(m_id)?);
     let rk = prefix_k.map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
-    let targs: Vec<Ty> = if type_args.is_empty() {
+    let mut targs: Vec<Ty> = if type_args.is_empty() {
         m.type_params
             .iter()
             .map(|_| ctx.unifier.fresh_proxy())
@@ -5472,6 +5604,17 @@ fn try_resolve_method_call(
         .export_sig
         .as_ref()
         .map_or_else(|| m.returns.clone(), |(_, er)| er.clone());
+    if type_args.is_empty() {
+        let tp_ids: Vec<u32> = m.type_params.iter().map(|tp| tp.id).collect();
+        let param_tys: Vec<Ty> = m.params.iter().map(|p| p.ty.clone()).collect();
+        targs =
+            crate::passes::expr_resolve::widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs);
+        for (id, ty) in &mut substs.mapping {
+            if let Some(i) = tp_ids.iter().position(|tp| tp == id) {
+                *ty = targs[i].clone();
+            }
+        }
+    }
     let sub_returns: Vec<Ty> = raw_rets
         .iter()
         .map(|r| {
@@ -5479,8 +5622,16 @@ fn try_resolve_method_call(
             ctx.unifier.resolve(&ty)
         })
         .collect();
+    let owner_args = m.enclosing_datatype.map_or_else(Vec::new, |owner_id| {
+        owner_type_param_ids(ctx, owner_id)
+            .into_iter()
+            .filter_map(|tp| substs.mapping.iter().find(|(id, _)| *id == tp))
+            .map(|(_, t)| ctx.unifier.resolve(t))
+            .collect()
+    });
     Some(ResolvedMethodCall {
         method: m_id,
+        owner_args,
         type_args: targs.into_iter().map(|t| ctx.unifier.resolve(&t)).collect(),
         receiver: clean_receiver,
         prefix_k: rk,
@@ -5555,6 +5706,58 @@ enum RevealLookup {
     Def(DefId),
     MethodError(bayleaf_core::Span),
     Missing,
+}
+
+/// The definition that `expr` names in a `reveal` or `hide`, with its `ConstRef` if it is a const.
+fn resolve_reveal(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    expr: &Expr,
+) -> (RevealLookup, Option<TypedExpr>) {
+    let target = match expr {
+        Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } if args.is_empty() => {
+            callee.as_ref()
+        }
+        _ => expr,
+    };
+    let is_value_member = match target {
+        Expr::Ident(id) => {
+            scope.lookup(&id.name).is_none()
+                && scope
+                    .enclosing_datatype
+                    .and_then(|owner| owner_type_info(ctx, owner))
+                    .is_some_and(|(_, ty)| {
+                        crate::passes::expr_resolve::lookup_const_on_ty(ctx, &ty, &id.name)
+                            .is_some()
+                    })
+        }
+        Expr::Member { receiver, .. } => try_extract_module_path(receiver)
+            .is_none_or(|p| p.first().is_some_and(|x| scope.lookup(x).is_some())),
+        _ => false,
+    };
+    let lookup = if is_value_member {
+        RevealLookup::Missing
+    } else {
+        resolve_reveal_target(ctx, scope, expr)
+    };
+    let needs_expr = match lookup {
+        RevealLookup::Def(id) => ctx.const_decl(id).is_some(),
+        RevealLookup::Missing => is_value_member,
+        RevealLookup::MethodError(_) => false,
+    };
+    if !needs_expr {
+        return (lookup, None);
+    }
+    let diag_len = ctx.diagnostics.len();
+    let resolved = resolve_expr(ctx, &mut scope.clone(), target, None);
+    match &resolved.kind {
+        TypedExprKind::ConstRef(id, ..) => (RevealLookup::Def(*id), Some(resolved)),
+        TypedExprKind::FunctionCall { func, .. } => (RevealLookup::Def(*func), None),
+        _ => {
+            ctx.diagnostics.truncate(diag_len);
+            (lookup, None)
+        }
+    }
 }
 
 fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> RevealLookup {

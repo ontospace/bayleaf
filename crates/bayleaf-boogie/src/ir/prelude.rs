@@ -3158,6 +3158,13 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: uses.clone(),
     });
     d.push(BoogieDecl::Function {
+        name: "$IsGhostField".to_owned(),
+        params: vec![("f".to_owned(), BoogieSort::Field)],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: vec!["$IsGhostField".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
         name: "dtype".to_owned(),
         params: vec![("r".to_owned(), BoogieSort::Ref)],
         ret: BoogieSort::Int,

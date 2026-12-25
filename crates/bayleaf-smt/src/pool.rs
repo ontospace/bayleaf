@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,20 +7,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bayleaf_core::DafnyOptions;
-use bayleaf_vc::{PrunedDecls, VcPlan, VerificationCondition};
+use bayleaf_vc::VerificationCondition;
 
-use crate::ast_bridge::AstEnv;
 use crate::cache::{CachedVcVerdict, DeclHashCache, UnsatCache};
 use crate::cancel::{current_token, is_cancelled, with_inherited_token};
 use crate::inproc::{
-    InProcZ3Worker, check_status, inproc_z3_version, read_rlimit_count, set_ast_params,
-    with_batch_z3_context, with_dafny_z3_context,
+    InProcZ3Worker, inproc_z3_version, with_batch_z3_context, with_dafny_z3_context,
 };
-use z3::Solver;
 
-/// Time cap for one disjunctive batch check. A batch that needs longer is
+/// Resource cap for one disjunctive batch check. A batch that needs more is
 /// cheaper to split into its members than to keep searching.
-const BATCH_CHECK_CAP_MS: u64 = 400;
+const BATCH_RLIMIT: u32 = 2_000_000;
+
+use crate::strategy::QueryLimits;
 use crate::z3::{Z3EvalOutput, Z3Status, Z3Worker, query_z3_version};
 use crate::{SolverVerdict, VcSolveResult};
 
@@ -130,12 +130,22 @@ pub fn parallel_map_with<S, T: Send + Sync>(
     init: impl Fn() -> S + Sync,
     job: impl Fn(&mut S, usize) -> T + Sync,
 ) -> Vec<T> {
+    map_on_workers(choose_worker_count(opts, count), count, init, job)
+}
+
+/// [`parallel_map_with`] on at most `worker_count` threads.
+fn map_on_workers<S, T: Send + Sync>(
+    worker_count: usize,
+    count: usize,
+    init: impl Fn() -> S + Sync,
+    job: impl Fn(&mut S, usize) -> T + Sync,
+) -> Vec<T> {
     if count == 0 {
         return Vec::new();
     }
     let next_pos = AtomicUsize::new(0);
     let slots: Vec<OnceLock<T>> = (0..count).map(|_| OnceLock::new()).collect();
-    run_workers(choose_worker_count(opts, count), || {
+    run_workers(worker_count, || {
         let mut state = init();
         loop {
             let idx = next_pos.fetch_add(1, Ordering::Relaxed);
@@ -146,100 +156,6 @@ pub fn parallel_map_with<S, T: Send + Sync>(
         }
     });
     slots.into_iter().filter_map(OnceLock::into_inner).collect()
-}
-
-/// Check one batch on the warm preamble solver when possible, else standalone.
-fn check_batch_smt2(
-    shared_solver: &mut Option<Solver>,
-    shared_preamble: &str,
-    batch: &bayleaf_vc::VcBatch,
-) -> (Z3Status, u64) {
-    let standalone = || InProcZ3Worker::new().check_batch(&batch.smt2, BATCH_CHECK_CAP_MS);
-    if batch.uses_shared
-        && !batch.smt2_delta.is_empty()
-        && let Some(solver) = shared_solver.as_ref()
-    {
-        InProcZ3Worker::check_batch_on_solver(solver, &batch.smt2_delta, BATCH_CHECK_CAP_MS)
-            .unwrap_or_else(|| {
-                *shared_solver = InProcZ3Worker::load_shared_preamble(shared_preamble);
-                standalone()
-            })
-    } else {
-        standalone()
-    }
-}
-
-/// Solve disjunctive VC batches in parallel, reusing a pre-loaded `shared_preamble`
-/// solver per worker thread via `push`/`pop` for every batch with `uses_shared`.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn solve_vc_batches_with_preamble(
-    batches: &[bayleaf_vc::VcBatch],
-    shared_preamble: &str,
-    opts: &DafnyOptions,
-) -> Vec<BatchSolveResult> {
-    if batches.is_empty() {
-        return Vec::new();
-    }
-    let external_z3 = explicit_external_z3(opts);
-    if let Some(ref p) = external_z3
-        && !p.exists()
-    {
-        return vec![BatchSolveResult::UNSOLVED; batches.len()];
-    }
-    let worker_count = choose_batch_worker_count(opts, batches.len());
-    let next_pos = AtomicUsize::new(0);
-    let slots = vec![OnceLock::new(); batches.len()];
-    let ext_path = external_z3.as_deref();
-
-    let run_worker = || {
-        if let Some(z3_path) = ext_path {
-            let mut worker: Option<Z3Worker> = None;
-            loop {
-                let idx = next_pos.fetch_add(1, Ordering::Relaxed);
-                let Some(batch) = batches.get(idx) else {
-                    break;
-                };
-                let started = Instant::now();
-                if worker.is_none() {
-                    worker = Z3Worker::spawn(z3_path, opts.strict_fresh_solver).ok();
-                }
-                let res = worker.as_mut().map_or(BatchSolveResult::UNSOLVED, |w| {
-                    let eval = w.eval_vc(&batch.smt2, &[], false);
-                    BatchSolveResult {
-                        status: eval.status,
-                        duration_micros: elapsed_micros(started),
-                        resource_count: eval.resource_count,
-                    }
-                });
-                let _ = slots[idx].set(res);
-            }
-        } else {
-            with_batch_z3_context(|| {
-                let mut shared_solver = InProcZ3Worker::load_shared_preamble(shared_preamble);
-                loop {
-                    let idx = next_pos.fetch_add(1, Ordering::Relaxed);
-                    let Some(batch) = batches.get(idx) else {
-                        break;
-                    };
-                    let started = Instant::now();
-                    let (status, resource_count) =
-                        check_batch_smt2(&mut shared_solver, shared_preamble, batch);
-                    let _ = slots[idx].set(BatchSolveResult {
-                        status,
-                        duration_micros: elapsed_micros(started),
-                        resource_count,
-                    });
-                }
-            });
-        }
-    };
-    run_workers(worker_count, run_worker);
-
-    slots
-        .into_iter()
-        .map(|s| s.into_inner().unwrap_or(BatchSolveResult::UNSOLVED))
-        .collect()
 }
 
 fn explicit_external_z3(opts: &DafnyOptions) -> Option<PathBuf> {
@@ -455,18 +371,10 @@ fn write_solver_log(path: &Path, content: &str) -> std::io::Result<()> {
     fs::write(path, content)
 }
 
-/// Summary returned by [`solve_vc_batches_ast`].
+/// Summary returned by [`solve_vcs_cached`].
 #[derive(Debug, Clone)]
-pub struct AstBatchOutcome {
-    pub results: Vec<BatchSolveResult>,
-    pub ast_ok: usize,
-    pub ast_fallback: usize,
-}
-
-/// Summary returned by [`solve_vcs_detailed_ast`].
-#[derive(Debug, Clone)]
-pub struct AstVcDetailedOutcome {
-    /// `Some(res)` for VCs solved natively via Z3 AST (or structural cache); `None` for VCs requiring SMT-LIB2 fallback.
+pub struct CachedSolveOutcome {
+    /// `None` for a VC that needs [`solve_vcs_detailed`] (it has its own resource limit).
     pub results: Vec<Option<VcSolveResult>>,
     pub ast_ok: usize,
     pub ast_fallback: usize,
@@ -524,7 +432,7 @@ pub fn store_structural_vc_unsat(
     }
 }
 
-/// Returns `true` when the options allow authoritative native Z3 AST solving.
+/// Whether the options allow the default path: in-process Z3 and the structural cache.
 #[must_use]
 pub fn can_use_ast_path(opts: &DafnyOptions) -> bool {
     explicit_external_z3(opts).is_none()
@@ -535,170 +443,80 @@ pub fn can_use_ast_path(opts: &DafnyOptions) -> bool {
         && opts.resource_limit.is_none()
 }
 
-/// Solve disjunctive VC batches directly via native Z3 AST construction with persistent
-/// per-worker shared-preamble solvers, falling back to SMT-LIB2 on unsupported constructs.
+/// Try to prove each disjunctive batch of `prepared` with one capped check.
+///
+/// Every status except `Unsat` only means that the caller must solve the members one by one.
 #[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn solve_vc_batches_ast(
+pub fn solve_vc_batches(
     prepared: &bayleaf_vc::PreparedVerification<'_>,
     opts: &DafnyOptions,
-) -> AstBatchOutcome {
-    let batches = &prepared.batches;
-    if batches.is_empty() {
-        return AstBatchOutcome {
-            results: Vec::new(),
-            ast_ok: 0,
-            ast_fallback: 0,
-        };
+) -> Vec<BatchSolveResult> {
+    let batches = prepared.batches.as_slice();
+    let external_z3 = explicit_external_z3(opts);
+    if external_z3.as_ref().is_some_and(|path| !path.exists()) {
+        return vec![BatchSolveResult::UNSOLVED; batches.len()];
     }
-    if !can_use_ast_path(opts) {
-        let results = solve_vc_batches_with_preamble(batches, &prepared.shared_preamble, opts);
-        return AstBatchOutcome {
-            results,
-            ast_ok: 0,
-            ast_fallback: batches.len(),
-        };
-    }
-    let all_decls = prepared.boogie_decls();
-    let core_decl_count = prepared.core_decl_count();
-    let shared_indices = prepared.shared_indices();
-    let worker_count = choose_batch_worker_count(opts, batches.len());
-    let next_pos = AtomicUsize::new(0);
-    let ast_ok_count = AtomicUsize::new(0);
-    let ast_fb_count = AtomicUsize::new(0);
-    let slots = vec![OnceLock::new(); batches.len()];
-
-    let run_worker = || {
-        with_batch_z3_context(|| {
-            let mut shared_ctx: Option<(Solver, AstEnv<'_>)> = if shared_indices.is_empty() {
-                None
-            } else {
-                let s = Solver::new();
-                if set_ast_params(&s, None, opts) {
-                    AstEnv::build_shared(all_decls, shared_indices, &s)
-                        .ok()
-                        .map(|env| (s, env))
-                } else {
-                    None
-                }
+    map_on_workers(
+        choose_batch_worker_count(opts, batches.len()),
+        batches.len(),
+        || None::<Z3Worker>,
+        |worker, idx| {
+            let batch = &batches[idx];
+            let started = Instant::now();
+            let plans = || {
+                let plan_of = |&vc_idx| prepared.plan_and_pruned(vc_idx).map(|(plan, _)| plan);
+                batch.vc_indices.iter().filter_map(plan_of)
             };
-            let mut smt_fallback_solver: Option<Solver> = None;
-
-            while !is_cancelled() {
-                let idx = next_pos.fetch_add(1, Ordering::Relaxed);
-                let Some(batch) = batches.get(idx) else {
-                    break;
-                };
-                let started = Instant::now();
-                let items_opt: Option<Vec<(&VcPlan, &PrunedDecls<'_>)>> = batch
-                    .vc_indices
-                    .iter()
-                    .map(|&vi| prepared.plan_and_pruned(vi))
-                    .collect();
-                let all_eligible = !shared_indices.is_empty()
-                    && batch
-                        .vc_indices
-                        .iter()
-                        .all(|&vi| prepared.is_eligible_shared(vi));
-                let any_custom_rlimit = items_opt
-                    .as_ref()
-                    .is_some_and(|items| items.iter().any(|(p, _)| p.resource_limit.is_some()));
-                let timeout_cap = items_opt
-                    .as_ref()
-                    .and_then(|items| items.first())
-                    .and_then(|(p, _)| p.time_limit.or(opts.verification_time_limit))
-                    .map_or(BATCH_CHECK_CAP_MS, |secs| {
-                        secs.saturating_mul(1000).min(BATCH_CHECK_CAP_MS)
-                    });
-
-                let mut solved: Option<(Z3Status, u64)> = None;
-                if let Some(ref items) = items_opt
-                    && !any_custom_rlimit
-                {
-                    if all_eligible && let Some((ref solver, ref mut env)) = shared_ctx {
-                        if set_ast_params(solver, Some(timeout_cap), opts) {
-                            solver.push();
-                            let asserted = env
-                                .assert_delta_batch(all_decls, items, core_decl_count, solver)
-                                .is_ok();
-                            if asserted {
-                                solved = Some((check_status(solver), read_rlimit_count(solver)));
-                            }
-                            let pop_ok = solver.pop(1).is_ok();
-                            env.end_delta_frame();
-                            if !pop_ok {
-                                shared_ctx = None;
-                            }
-                        }
-                    } else {
-                        let fresh = Solver::new();
-                        if set_ast_params(&fresh, Some(timeout_cap), opts)
-                            && let Ok(mut env) = AstEnv::build_shared(all_decls, &[], &fresh)
-                            && env
-                                .assert_delta_batch(all_decls, items, core_decl_count, &fresh)
-                                .is_ok()
-                        {
-                            solved = Some((check_status(&fresh), read_rlimit_count(&fresh)));
-                        }
-                    }
+            let smt2 = if !batch.smt2.is_empty() {
+                Cow::Borrowed(batch.smt2.as_str())
+            } else if plans().any(|plan| plan.resource_limit.is_some()) {
+                return BatchSolveResult::UNSOLVED;
+            } else if let Some(smt2) = prepared.batch_smt2(batch, opts) {
+                Cow::Owned(smt2)
+            } else {
+                return BatchSolveResult::UNSOLVED;
+            };
+            let (status, resource_count) = if let Some(z3_path) = external_z3.as_deref() {
+                if worker.is_none() {
+                    *worker = Z3Worker::spawn(z3_path, opts.strict_fresh_solver).ok();
                 }
-
-                let (status, resource_count) = solved.map_or_else(
-                    || {
-                        ast_fb_count.fetch_add(1, Ordering::Relaxed);
-                        if batch.smt2.is_empty() {
-                            return (Z3Status::Unknown, 0);
-                        }
-                        if batch.uses_shared
-                            && !batch.smt2_delta.is_empty()
-                            && smt_fallback_solver.is_none()
-                        {
-                            smt_fallback_solver =
-                                InProcZ3Worker::load_shared_preamble(&prepared.shared_preamble);
-                        }
-                        check_batch_smt2(&mut smt_fallback_solver, &prepared.shared_preamble, batch)
-                    },
-                    |pair| {
-                        ast_ok_count.fetch_add(1, Ordering::Relaxed);
-                        pair
-                    },
-                );
-
-                let _ = slots[idx].set(BatchSolveResult {
-                    status,
-                    duration_micros: elapsed_micros(started),
-                    resource_count,
-                });
+                let Some(worker) = worker else {
+                    return BatchSolveResult::UNSOLVED;
+                };
+                worker.check_batch(&smt2, BATCH_RLIMIT)
+            } else {
+                let limits = QueryLimits {
+                    rlimit: BATCH_RLIMIT,
+                    timeout_ms: plans()
+                        .next()
+                        .and_then(|plan| plan.time_limit)
+                        .or(opts.verification_time_limit)
+                        .filter(|&secs| secs > 0)
+                        .map(|secs| u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)),
+                };
+                with_batch_z3_context(|| InProcZ3Worker::check_batch(&smt2, limits))
+            };
+            BatchSolveResult {
+                status,
+                duration_micros: elapsed_micros(started),
+                resource_count,
             }
-        });
-    };
-    run_workers(worker_count, run_worker);
-
-    let results = slots
-        .into_iter()
-        .map(|s| s.into_inner().unwrap_or(BatchSolveResult::UNSOLVED))
-        .collect();
-    AstBatchOutcome {
-        results,
-        ast_ok: ast_ok_count.load(Ordering::Relaxed),
-        ast_fallback: ast_fb_count.load(Ordering::Relaxed),
-    }
+        },
+    )
 }
 
-/// Authoritative single-pass native Z3 AST solving for individual VCs.
+/// Solve single VCs in process, with the structural cache.
 ///
-/// Each VC runs in a fresh thread-local Z3 context (using `models=false` when
-/// `flag_names.len() <= 1 && !opts.extract_counterexample`, else `models=true`).
-/// Returns `None` for any VC that requires SMT-LIB2 fallback.
+/// Each VC runs on the first solver of a new Z3 context, as in a new Z3 process.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn solve_vcs_detailed_ast(
+pub fn solve_vcs_cached(
     prepared: &bayleaf_vc::PreparedVerification<'_>,
     vc_indices: &[usize],
     opts: &DafnyOptions,
-) -> AstVcDetailedOutcome {
+) -> CachedSolveOutcome {
     if vc_indices.is_empty() || !can_use_ast_path(opts) {
-        return AstVcDetailedOutcome {
+        return CachedSolveOutcome {
             results: vec![None; vc_indices.len()],
             ast_ok: 0,
             ast_fallback: vc_indices.len(),
@@ -756,43 +574,33 @@ pub fn solve_vcs_detailed_ast(
                 miss_cnt.fetch_add(1, Ordering::Relaxed);
             }
             let flag_names = &prepared.vcs[vc_idx].flag_names;
-            let need_models = flag_names.len() > 1 || opts.extract_counterexample;
-            let eval_res = if need_models {
-                with_dafny_z3_context(|| {
-                    InProcZ3Worker::new().eval_vc_ast(all_decls, plan, pruned, flag_names, opts)
-                })
-            } else {
-                with_batch_z3_context(|| {
-                    InProcZ3Worker::new().eval_vc_ast(all_decls, plan, pruned, flag_names, opts)
-                })
+            let Some(smt2) = prepared.vc_smt2(vc_idx, opts) else {
+                fb_cnt.fetch_add(1, Ordering::Relaxed);
+                continue;
             };
-            match eval_res {
-                Ok(eval) => {
-                    ok_cnt.fetch_add(1, Ordering::Relaxed);
-                    if let Some(ref k) = cache_key
-                        && eval.error_detail.is_none()
-                        && !is_cancelled()
-                    {
-                        if eval.status == Z3Status::Unsat {
-                            cache.store_unsat(k, eval.resource_count);
-                        } else if eval.status == Z3Status::Sat && allow_sat && !eval.from_incomplete
-                        {
-                            cache.store_sat(k, &eval.failing_flags, eval.resource_count);
-                        }
-                    }
-                    let res = VcSolveResult::from_eval(vc_idx, eval, elapsed_micros(started));
-                    let _ = slots[local_idx].set(res);
-                }
-                Err(_) => {
-                    fb_cnt.fetch_add(1, Ordering::Relaxed);
+            let extract_ce = opts.extract_counterexample;
+            let eval = with_dafny_z3_context(|| {
+                InProcZ3Worker::new().eval_vc(&smt2, flag_names, extract_ce)
+            });
+            ok_cnt.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref k) = cache_key
+                && eval.error_detail.is_none()
+                && !is_cancelled()
+            {
+                if eval.status == Z3Status::Unsat {
+                    cache.store_unsat(k, eval.resource_count);
+                } else if eval.status == Z3Status::Sat && allow_sat && !eval.uncertain {
+                    cache.store_sat(k, &eval.failing_flags, eval.resource_count);
                 }
             }
+            let res = VcSolveResult::from_eval(vc_idx, eval, elapsed_micros(started));
+            let _ = slots[local_idx].set(res);
         }
     };
     run_workers(worker_count, run_worker);
 
     let results = slots.into_iter().map(OnceLock::into_inner).collect();
-    AstVcDetailedOutcome {
+    CachedSolveOutcome {
         results,
         ast_ok: ok_cnt.load(Ordering::Relaxed),
         ast_fallback: fb_cnt.load(Ordering::Relaxed),

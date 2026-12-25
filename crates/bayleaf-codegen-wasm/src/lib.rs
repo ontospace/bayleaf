@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use bayleaf_codegen::outline::{Outline, Unit};
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
 use bayleaf_core::{
     DafnyOptions, Diagnostic, JsonVal, Severity, SourceMap, Span, json_string, parse_json,
@@ -103,6 +104,8 @@ fn parse_codegen_opts(opts_json: &str, target_raw: &str) -> (DafnyOptions, bool,
     let mut opts = DafnyOptions {
         no_cache: true,
         translate_target: Some(target_raw.to_owned()),
+        // Dafny translates to Rust only with this option, and the playground has no other command.
+        enforce_determinism: target_raw == "rs",
         ..DafnyOptions::default()
     };
     let mut test_mode = false;
@@ -120,6 +123,9 @@ fn parse_codegen_opts(opts_json: &str, target_raw: &str) -> (DafnyOptions, bool,
     if let Some(b) = val.get("unicode_char").and_then(JsonVal::as_bool) {
         opts.unicode_char = b;
         opts.unicode_char_explicit_false = !b;
+    }
+    if let Some(b) = val.get("enforce_determinism").and_then(JsonVal::as_bool) {
+        opts.enforce_determinism = b;
     }
     if let Some(b) = val.get("standard_libraries").and_then(JsonVal::as_bool) {
         opts.standard_libraries = b;
@@ -183,6 +189,16 @@ pub fn translate_project(
             return err_response(&diags_json, "resolution failed");
         }
     };
+    let programs: Vec<_> = (loaded.units.iter())
+        .map(|u| resolved.with_inherited(&u.program))
+        .collect();
+    let units: Vec<Unit<'_>> = (loaded.units.iter().zip(&programs))
+        .map(|(u, program)| Unit {
+            program,
+            is_included: !u.is_root,
+            is_library: u.is_library,
+        })
+        .collect();
     let cg_opts = CodegenOptions {
         target: parsed_target,
         stem: file_stem_of(entry_file),
@@ -190,6 +206,9 @@ pub fn translate_project(
         test_filters: Vec::new(),
         optimize_erasable_datatype_wrappers: optimize_wrappers,
         unicode_char: opts.unicode_char,
+        enforce_determinism: opts.enforce_determinism,
+        general_traits: opts.general_traits,
+        outline: Outline::new(&units),
     };
     match compile_program(&resolved, &cg_opts) {
         Ok(generated) => {
@@ -234,7 +253,8 @@ mod tests {
         }
         let js_test = translate_project(files, "main.dfy", "js", r#"{"test_mode":true}"#);
         assert!(js_test.contains("\"ok\":true"), "js_test={js_test}");
-        assert!(js_test.contains("Test summary:"), "js_test={js_test}");
+        assert!(js_test.contains("TestDouble: "), "js_test={js_test}");
+        assert!(js_test.contains("PASSED"), "js_test={js_test}");
 
         let bad_target = translate_project(files, "main.dfy", "brainfuck", "{}");
         assert!(bad_target.contains("\"ok\":false"), "bad={bad_target}");

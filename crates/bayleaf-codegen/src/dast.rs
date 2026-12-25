@@ -1,13 +1,30 @@
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
+use bayleaf_core::{Diagnostic, FileId, GeneralTraits, SourceMap, Span};
+use bayleaf_resolve::datatypes::DatatypeRules;
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir,
+    ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FieldHir, FunctionHir, MethodHir, NewtypeHir,
     ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
-    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
+    TypedExpr, TypedExprKind, TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind,
+    TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind, UnOp};
+
+use crate::common::{collect_def_refs, collect_expr_refs};
+use crate::outline::Outline;
+use crate::visit::for_each_child;
+
+/// The source files, and how the program shows their names.
+#[derive(Clone, Copy)]
+pub struct SourceNames<'a> {
+    pub map: &'a SourceMap,
+    pub use_basename: bool,
+    pub show_snippets: bool,
+}
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
 pub struct CompiledProgram<'a> {
@@ -23,12 +40,43 @@ pub struct CompiledProgram<'a> {
     pub main_method: Option<&'a MethodHir>,
     pub test_methods: Vec<&'a MethodHir>,
     pub optimize_erasable_datatype_wrappers: bool,
+    pub unicode_char: bool,
+    pub(crate) pure_lambdas: OnceCell<HashSet<LocalId>>,
+    /// The source files, if known, to give the location of a halt.
+    pub sources: Option<SourceNames<'a>>,
+    /// For each trait function and method, the members of other types that override it.
+    pub overrides: HashMap<DefId, Vec<DefId>>,
+    /// The members of the modules and types that Dafny does not compile. The generated code has
+    /// them only if other code uses them.
+    pub uncompiled: HashSet<DefId>,
+    /// The abstract modules and the replaceable modules.
+    abstract_modules: HashSet<Vec<String>>,
+    pub(crate) datatype_rules: DatatypeRules,
 }
 
 impl<'a> CompiledProgram<'a> {
+    /// Whether the generated code has the types of the module. A refining module has its own copies
+    /// of the types of an abstract module.
+    #[must_use]
+    pub fn has_types_of(&self, module_path: &[String]) -> bool {
+        !self.abstract_modules.contains(module_path)
+    }
+
+    /// Whether the generated code has the member `id` also if no code uses it.
+    #[must_use]
+    pub fn is_always_emitted(&self, id: DefId, is_included: bool) -> bool {
+        !is_included && !self.uncompiled.contains(&id)
+    }
+
     #[must_use]
     pub fn build(program: &'a ResolvedProgram, test_filters: &[String]) -> Self {
-        Self::build_with_options(program, test_filters, true)
+        Self::build_with_options(
+            program,
+            test_filters,
+            true,
+            GeneralTraits::Legacy,
+            &Outline::default(),
+        )
     }
 
     #[must_use]
@@ -36,43 +84,50 @@ impl<'a> CompiledProgram<'a> {
         program: &'a ResolvedProgram,
         test_filters: &[String],
         optimize_erasable_datatype_wrappers: bool,
+        general_traits: GeneralTraits,
+        outline: &Outline,
     ) -> Self {
-        let datatypes: HashMap<DefId, &'a DatatypeHir> =
+        let mut datatypes: HashMap<DefId, &'a DatatypeHir> =
             program.datatypes.iter().map(|d| (d.id, d)).collect();
-        let classes: HashMap<DefId, &'a ClassHir> =
+        let mut classes: HashMap<DefId, &'a ClassHir> =
             program.classes.iter().map(|c| (c.id, c)).collect();
-        let traits: HashMap<DefId, &'a TraitHir> =
+        let mut traits: HashMap<DefId, &'a TraitHir> =
             program.traits.iter().map(|t| (t.id, t)).collect();
-        let consts: HashMap<DefId, &'a ConstHir> =
+        let mut consts: HashMap<DefId, &'a ConstHir> =
             program.consts.iter().map(|c| (c.id, c)).collect();
-        let functions: HashMap<DefId, &'a FunctionHir> =
+        let mut functions: HashMap<DefId, &'a FunctionHir> =
             program.functions.iter().map(|f| (f.id, f)).collect();
-        let methods: HashMap<DefId, &'a MethodHir> =
+        let mut methods: HashMap<DefId, &'a MethodHir> =
             program.methods.iter().map(|m| (m.id, m)).collect();
-        let newtypes: HashMap<DefId, &'a NewtypeHir> =
+        let mut newtypes: HashMap<DefId, &'a NewtypeHir> =
             program.newtypes.iter().map(|n| (n.id, n)).collect();
-        let subsets: HashMap<DefId, &'a SubsetTypeHir> =
+        let mut subsets: HashMap<DefId, &'a SubsetTypeHir> =
             program.subsets.iter().map(|s| (s.id, s)).collect();
 
-        let is_main = |m: &&MethodHir| !m.is_ghost && m.body.is_some() && m.name == "Main";
-        let is_top_level = |m: &&MethodHir| is_main(m) && m.enclosing_datatype.is_none();
-        let main_method = program
-            .methods
-            .iter()
-            .find(|m| is_top_level(m) && !m.is_included)
-            .or_else(|| program.methods.iter().find(is_top_level))
-            .or_else(|| {
-                program
-                    .methods
-                    .iter()
-                    .find(|m| is_main(m) && !m.is_included)
-            })
-            .or_else(|| program.methods.iter().find(is_main));
+        for (from, to) in &program.replaced_defs {
+            replace_def(&mut datatypes, *from, *to);
+            replace_def(&mut classes, *from, *to);
+            replace_def(&mut traits, *from, *to);
+            replace_def(&mut consts, *from, *to);
+            replace_def(&mut functions, *from, *to);
+            replace_def(&mut methods, *from, *to);
+            replace_def(&mut newtypes, *from, *to);
+            replace_def(&mut subsets, *from, *to);
+        }
 
-        let test_methods = program
+        let main_start = outline.main_method();
+        let main_method = program.methods.iter().find(|m| {
+            main_start.map_or_else(
+                // The caller gave no outline.
+                || outline.modules.is_empty() && m.name == "Main" && m.body.is_some(),
+                |start| (m.span.file, m.span.start) == start,
+            )
+        });
+
+        let mut test_methods: Vec<&MethodHir> = program
             .methods
             .iter()
-            .filter(|m| !m.is_ghost && !m.is_included && m.body.is_some() && m.is_test)
+            .filter(|m| !m.is_ghost && m.body.is_some() && m.is_test)
             .filter(|m| {
                 test_filters.is_empty()
                     || test_filters
@@ -80,8 +135,28 @@ impl<'a> CompiledProgram<'a> {
                         .any(|pat| m.full_name.contains(pat) || m.name.contains(pat))
             })
             .collect();
+        // Dafny compiles the default module last, and the members of a module before its types.
+        let mut modules: Vec<&[String]> =
+            outline.modules.iter().map(|m| m.path.as_slice()).collect();
+        for m in &test_methods {
+            if !modules.contains(&m.module_path.as_slice()) {
+                modules.push(&m.module_path);
+            }
+        }
+        test_methods.sort_by_key(|m| {
+            let module = modules.iter().position(|p| *p == m.module_path.as_slice());
+            (
+                m.module_path.is_empty(),
+                module,
+                m.enclosing_datatype.is_some(),
+                m.is_included,
+            )
+        });
 
-        Self {
+        let datatype_rules = DatatypeRules::for_compilation(program, general_traits, |id| {
+            (subsets.get(&id)).is_some_and(|s| matches!(s.witness, TypedWitness::Expr(_)))
+        });
+        let mut compiled = Self {
             program,
             datatypes,
             classes,
@@ -94,7 +169,71 @@ impl<'a> CompiledProgram<'a> {
             main_method,
             test_methods,
             optimize_erasable_datatype_wrappers,
-        }
+            unicode_char: true,
+            pure_lambdas: OnceCell::new(),
+            sources: None,
+            overrides: HashMap::new(),
+            uncompiled: HashSet::new(),
+            abstract_modules: (outline.modules.iter())
+                .filter(|m| m.is_abstract)
+                .map(|m| m.path.clone())
+                .collect(),
+            datatype_rules,
+        };
+        compiled.overrides = compute_overrides(&compiled);
+        compiled.uncompiled = uncompiled_members(&compiled, outline);
+        compiled
+    }
+
+    /// The text of an error. Without the source files, the error has no location.
+    #[must_use]
+    pub fn render(&self, error: &Diagnostic) -> String {
+        let error = (error.clone()).with_refining_module(&self.program.refining_modules);
+        self.sources.map_or_else(
+            || format!("(0,-1): Error: {}", error.message),
+            |s| {
+                let text = error.render(s.map, s.use_basename, s.show_snippets);
+                // Only a snippet has an empty line after it.
+                let lines = if s.show_snippets {
+                    &text
+                } else {
+                    text.trim_end()
+                };
+                lines.to_owned()
+            },
+        )
+    }
+
+    /// The text `file(line,col)` for a location.
+    #[must_use]
+    pub fn location(&self, span: Span) -> String {
+        let prefix = self.halt_prefix(span);
+        prefix.strip_suffix(": ").unwrap_or(&prefix).to_owned()
+    }
+
+    /// The `file(line,col): ` text that Dafny puts before the message of a halt.
+    #[must_use]
+    pub fn halt_prefix(&self, span: Span) -> String {
+        self.sources
+            .and_then(|s| Some((s.map.get(span.file)?, s.use_basename)))
+            .map_or_else(String::new, |(file, use_basename)| {
+                let at = file.line_col(span.start);
+                let path = file.display_path(use_basename);
+                format!("{path}({},{}): ", at.line, at.col_zero_based)
+            })
+    }
+
+    /// The halt prefix for the first token of the first source file.
+    #[must_use]
+    pub fn first_token_prefix(&self) -> String {
+        let file = FileId(0);
+        let start = (self.sources.and_then(|s| s.map.get(file)))
+            .map_or(0, |f| crate::target_limits::first_token_offset(&f.text));
+        self.halt_prefix(Span {
+            file,
+            start,
+            end: start,
+        })
     }
 
     #[must_use]
@@ -129,6 +268,8 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
@@ -375,16 +516,61 @@ pub fn is_ghost_lhs<S: std::hash::BuildHasher>(
             ..
         } => {
             let cid = owner.or_else(|| match cp.unwrap_ty(&receiver.ty) {
-                Ty::Class { id, .. } => Some(*id),
+                Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
                 _ => None,
             });
+            let has_ghost_field =
+                |fields: &[FieldHir]| fields.iter().any(|f| f.name == *field && f.is_ghost);
             cid.is_some_and(|id| {
-                cp.classes
-                    .get(&id)
-                    .is_some_and(|cls| cls.fields.iter().any(|f| f.name == *field && f.is_ghost))
+                (cp.classes.get(&id)).is_some_and(|cls| has_ghost_field(&cls.fields))
+                    || (cp.traits.get(&id)).is_some_and(|tr| has_ghost_field(&tr.fields))
+                    || (collect_transitive_traits(cp, id, &[]).iter())
+                        .any(|(tr, _)| has_ghost_field(&tr.fields))
             })
         }
         TypedAssignLhs::Index { .. } => false,
+    }
+}
+
+/// How Dafny shows a value in `print` or in the message of a halt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintForm {
+    /// The characters of a string.
+    Text,
+    /// A sequence of characters whose static type does not show it: `['a', 'b']`.
+    MaybeCharacters,
+    Value,
+}
+
+fn is_abstract(ty: &Ty) -> bool {
+    matches!(ty, Ty::TypeParam { .. } | Ty::Opaque { .. })
+}
+
+/// Dafny decides from the static type `ty`. With `erase`, a wrapper datatype has the type of its
+/// field; Dafny looks through wrappers in `print`, but only in some targets in a halt.
+#[must_use]
+pub fn print_form(cp: &CompiledProgram<'_>, ty: &Ty, erase: bool) -> PrintForm {
+    match cp.unwrap_ty(ty) {
+        Ty::Seq(elem) if matches!(cp.unwrap_ty(elem), Ty::Char) => PrintForm::Text,
+        Ty::Seq(elem) if is_abstract(cp.unwrap_ty(elem)) => PrintForm::MaybeCharacters,
+        ty if is_abstract(ty) => PrintForm::MaybeCharacters,
+        Ty::Datatype { id, args, .. } => {
+            let wrapper = (cp.datatypes.get(id)).filter(|dt| is_erasable_wrapper_dt(cp, dt));
+            let Some(wrapper) = wrapper else {
+                return PrintForm::Value;
+            };
+            let ctor = wrapper.ctors.iter().find(|c| !c.is_ghost);
+            let field = ctor.and_then(|c| c.params.iter().find(|p| !p.is_ghost));
+            match field {
+                Some(field) if erase => {
+                    let params = wrapper.type_params.iter().map(|tp| tp.id);
+                    let map: HashMap<u32, Ty> = params.zip(args.iter().cloned()).collect();
+                    print_form(cp, &subst_ty_params(&field.ty, &map), erase)
+                }
+                _ => PrintForm::MaybeCharacters,
+            }
+        }
+        _ => PrintForm::Value,
     }
 }
 
@@ -457,7 +643,9 @@ pub fn is_compiled_noop<S: std::hash::BuildHasher>(
                     .as_deref()
                     .is_none_or(|e| is_compiled_noop(cp, ghost_locals, e))
         }
-        TypedStmtKind::While { body, .. } | TypedStmtKind::Forall { body, .. } => body
+        TypedStmtKind::While { body, .. }
+        | TypedStmtKind::For { body, .. }
+        | TypedStmtKind::Forall { body, .. } => body
             .as_deref()
             .is_none_or(|b| b.iter().all(|s| is_compiled_noop(cp, ghost_locals, s))),
         TypedStmtKind::Label { stmt: inner, .. } => is_compiled_noop(cp, ghost_locals, inner),
@@ -525,7 +713,7 @@ pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_mentions_any_local(inner, ids),
+        | TypedExprKind::ConstRef(_, _, Some(inner), _) => expr_mentions_any_local(inner, ids),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -585,23 +773,25 @@ pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
 }
 
 pub enum BinderDomain<'a> {
+    /// The one value that an equality permits.
+    Exact(Cow<'a, TypedExpr>),
     Collection(&'a TypedExpr),
     Subsets {
         superset: &'a TypedExpr,
         strict: bool,
     },
     IntRange {
-        lo: &'a TypedExpr,
+        lo: Cow<'a, TypedExpr>,
         lo_inc: bool,
-        hi: &'a TypedExpr,
+        hi: Cow<'a, TypedExpr>,
         hi_inc: bool,
     },
     IntFrom {
-        lo: &'a TypedExpr,
+        lo: Cow<'a, TypedExpr>,
         lo_inc: bool,
     },
     IntUpTo {
-        hi: &'a TypedExpr,
+        hi: Cow<'a, TypedExpr>,
         hi_inc: bool,
     },
     IntUnbounded,
@@ -665,31 +855,34 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     }
 
     let mut atoms = Vec::new();
-    for c in conjuncts {
-        collect_atoms(c, &mut atoms);
-    }
-    for (op, lhs, rhs) in &atoms {
-        if *op == BinOp::In
-            && is_binder_local(lhs, var_id)
-            && !expr_mentions_any_local(rhs, unbound)
+    for (idx, c) in conjuncts.iter().enumerate() {
+        if let TypedExprKind::Binary {
+            op: BinOp::In,
+            left,
+            right,
+        } = &c.kind
+            && is_binder_local(left, var_id)
+            && !expr_mentions_any_local(right, unbound)
         {
-            let rem = conjuncts
-                .iter()
-                .copied()
-                .filter(|c| match &c.kind {
-                    TypedExprKind::Binary {
-                        op: BinOp::In,
-                        left,
-                        ..
-                    } => !is_binder_local(left, var_id),
-                    _ => true,
-                })
-                .collect();
-            return Some((BinderDomain::Collection(rhs), rem));
+            // The domain implies this conjunct only; each other `in` is still a filter.
+            let mut rem = conjuncts.to_vec();
+            rem.remove(idx);
+            return Some((BinderDomain::Collection(right), rem));
         }
+        collect_atoms(c, &mut atoms);
     }
 
     let unwrapped = cp.unwrap_ty(var_ty);
+    let is_integer = |ty: &Ty| matches!(cp.unwrap_ty(ty), Ty::Int | Ty::Nat);
+    for (op, lhs, rhs) in &atoms {
+        if *op == BinOp::Eq
+            && let Some((value, _)) = solve_for(cp, lhs, rhs, var_id, unbound)
+            && (cp.unwrap_ty(&value.ty) == unwrapped
+                || is_integer(&value.ty) && is_integer(unwrapped))
+        {
+            return Some((BinderDomain::Exact(value), conjuncts.to_vec()));
+        }
+    }
     if matches!(unwrapped, Ty::Set(_) | Ty::ISet(_)) {
         for (op, lhs, rhs) in &atoms {
             let candidate = match op {
@@ -721,10 +914,14 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     if matches!(unwrapped, Ty::Char) {
         return Some((BinderDomain::Char, conjuncts.to_vec()));
     }
-    if let Ty::BitVec(w) = unwrapped
-        && *w <= 20
-    {
-        return Some((BinderDomain::BitVec(*w), conjuncts.to_vec()));
+    if let Ty::BitVec(w) = unwrapped {
+        // Dafny has no search over bit vectors for `:|`.
+        if allow_unbounded {
+            return None;
+        }
+        if *w <= 20 {
+            return Some((BinderDomain::BitVec(*w), conjuncts.to_vec()));
+        }
     }
     if let Ty::Datatype { id, .. } = unwrapped
         && let Some(dt) = cp.datatypes.get(id)
@@ -737,18 +934,27 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
         return Some((BinderDomain::NullaryDatatype(*id), conjuncts.to_vec()));
     }
     if matches!(unwrapped, Ty::Int | Ty::Nat | Ty::Ordinal | Ty::BitVec(_)) {
-        let mut edges: Vec<(&'a TypedExpr, bool, &'a TypedExpr)> = Vec::new();
+        let mut edges: Vec<BoundEdge<'a>> = Vec::new();
         for (op, l, r) in atoms {
-            match op {
-                BinOp::Lt => edges.push((l, true, r)),
-                BinOp::Le => edges.push((l, false, r)),
-                BinOp::Gt => edges.push((r, true, l)),
-                BinOp::Ge => edges.push((r, false, l)),
-                _ => {}
-            }
+            let (strict, small, large) = match op {
+                BinOp::Lt => (true, l, r),
+                BinOp::Le => (false, l, r),
+                BinOp::Gt => (true, r, l),
+                BinOp::Ge => (false, r, l),
+                _ => continue,
+            };
+            // `x + 1 < y` is a bound of `x` too.
+            edges.push(match solve_for(cp, small, large, var_id, unbound) {
+                Some((value, true)) => (Cow::Borrowed(binder_side(small, var_id)), strict, value),
+                Some((value, false)) => (value, strict, Cow::Borrowed(binder_side(large, var_id))),
+                None => (Cow::Borrowed(small), strict, Cow::Borrowed(large)),
+            });
         }
-        let lo = find_bound(&edges, var_id, unbound, true);
-        let hi = find_bound(&edges, var_id, unbound, false);
+        // A search with `:|` needs no upper or lower bound, so Dafny does not look for bounds
+        // through other variables there.
+        let hops = if allow_unbounded { 0 } else { 4 };
+        let lo = find_bound(&edges, var_id, unbound, true, hops);
+        let hi = find_bound(&edges, var_id, unbound, false, hops);
         match (lo, hi) {
             (Some((lo_e, lo_strict)), Some((hi_e, hi_strict))) => {
                 return Some((
@@ -788,48 +994,244 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     None
 }
 
+/// Splits the conjuncts that remain after a binder gets its domain into those to test now and those
+/// to test when the `later` binders have values.
+///
+/// The type constraints come first because the other conjuncts can be well-formed only for values of
+/// the binder's type. For the same reason, a conjunct never moves in front of one that precedes it.
+#[must_use]
+pub fn split_binder_guards<'a, S: std::hash::BuildHasher>(
+    remaining: Vec<&'a TypedExpr>,
+    type_constraints: &[TypedExpr],
+    later: &HashSet<LocalId, S>,
+) -> (Vec<&'a TypedExpr>, Vec<&'a TypedExpr>) {
+    let (types, conjuncts): (Vec<_>, Vec<_>) = remaining
+        .into_iter()
+        .partition(|c| type_constraints.iter().any(|t| std::ptr::eq(t, *c)));
+    let (mut deferred, mut now): (Vec<_>, Vec<_>) = types
+        .into_iter()
+        .partition(|c| expr_mentions_any_local(c, later));
+    let first_deferred = conjuncts
+        .iter()
+        .position(|c| expr_mentions_any_local(c, later))
+        .unwrap_or(conjuncts.len());
+    let (head, tail) = conjuncts.split_at(first_deferred);
+    now.extend(head);
+    deferred.extend(tail);
+    (now, deferred)
+}
+
+/// The target's code for a search with a limit. `$l` is the limit and `$c` counts down one loop.
+pub struct SearchSyntax {
+    pub start: &'static str,
+    pub count: &'static str,
+    pub check: &'static str,
+}
+
+/// Adds Dafny's limit to the loops of a `:|` search.
+///
+/// An endless inner loop would never give the outer loops their next value. For that reason each
+/// loop tries only 5 values at first, and the search starts again with twice as many.
+pub struct SearchLimit {
+    var: String,
+    syntax: &'static SearchSyntax,
+}
+
+impl SearchLimit {
+    pub fn start(var: String, syntax: &'static SearchSyntax, opens: &mut Vec<String>) -> Self {
+        opens.push(syntax.start.replace("$l", &var));
+        Self { var, syntax }
+    }
+
+    /// Puts the type constraints first, because Dafny takes a bound from the type if there is one.
+    pub fn order_conjuncts<'a>(
+        conjuncts: &mut Vec<&'a TypedExpr>,
+        type_constraints: &'a [TypedExpr],
+    ) {
+        conjuncts.rotate_right(type_constraints.len());
+    }
+
+    /// `loop_start` is the index in `opens` of the loop to limit, and `opens` ends in its body.
+    pub fn count(&self, counter: &str, loop_start: usize, opens: &mut Vec<String>) {
+        let text = |template: &str| template.replace("$l", &self.var).replace("$c", counter);
+        opens.insert(loop_start, text(self.syntax.count));
+        opens.push(text(self.syntax.check));
+    }
+}
+
+/// Whether Dafny limits the loops of a search: it has more than one variable, and one is unbounded.
+#[must_use]
+pub fn search_needs_limit(
+    cp: &CompiledProgram<'_>,
+    binders: &[(LocalId, String, Ty)],
+    conjuncts: &[&TypedExpr],
+    type_constraints: &[TypedExpr],
+) -> bool {
+    if binders.len() < 2 {
+        return false;
+    }
+    let mut rem = conjuncts.to_vec();
+    let mut unbounded = false;
+    for (idx, (id, _, ty)) in binders.iter().enumerate() {
+        let unbound: HashSet<LocalId> = binders[idx..].iter().map(|b| b.0).collect();
+        let later: HashSet<LocalId> = binders[idx + 1..].iter().map(|b| b.0).collect();
+        let Some((domain, next)) = extract_binder_domain(&rem, *id, ty, &unbound, cp, true) else {
+            return false;
+        };
+        unbounded |= matches!(
+            domain,
+            BinderDomain::IntFrom { .. }
+                | BinderDomain::IntUpTo { .. }
+                | BinderDomain::IntUnbounded
+        );
+        rem = split_binder_guards(next, type_constraints, &later).1;
+    }
+    unbounded
+}
+
+/// Splits `guards` into type constraints, which Dafny tests before it counts a value, and others.
+#[must_use]
+pub fn split_type_guards<'a>(
+    guards: Vec<&'a TypedExpr>,
+    type_constraints: &[TypedExpr],
+) -> (Vec<&'a TypedExpr>, Vec<&'a TypedExpr>) {
+    guards
+        .into_iter()
+        .partition(|c| type_constraints.iter().any(|t| std::ptr::eq(t, *c)))
+}
+
+type BoundEdge<'a> = (Cow<'a, TypedExpr>, bool, Cow<'a, TypedExpr>);
+
+/// Removes the terms that Dafny moves to the other side of a comparison, down to the binder.
+fn binder_side(mut expr: &TypedExpr, var_id: LocalId) -> &TypedExpr {
+    let only_var = HashSet::from([var_id]);
+    while let TypedExprKind::Binary {
+        op: op @ (BinOp::Add | BinOp::Sub),
+        left,
+        right,
+    } = &expr.kind
+    {
+        expr = match (op, expr_mentions_any_local(left, &only_var)) {
+            (_, true) => left,
+            (BinOp::Add, false) => right,
+            _ => break,
+        };
+    }
+    expr
+}
+
+/// Solves a comparison of `left` and `right` for the binder: `x + a == b` gives `b - a`.
+///
+/// The flag tells whether the binder is in `left`. There is no solution if the binder is on both
+/// sides, or if the result needs a variable that has no value yet.
+fn solve_for<'a, S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    left: &'a TypedExpr,
+    right: &'a TypedExpr,
+    var_id: LocalId,
+    unbound: &HashSet<LocalId, S>,
+) -> Option<(Cow<'a, TypedExpr>, bool)> {
+    let only_var = HashSet::from([var_id]);
+    let in_left = expr_mentions_any_local(left, &only_var);
+    if in_left == expr_mentions_any_local(right, &only_var) {
+        return None;
+    }
+    let (mut side, other) = if in_left {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut value = Cow::Borrowed(other);
+    while let TypedExprKind::Binary {
+        op: op @ (BinOp::Add | BinOp::Sub),
+        left: a,
+        right: b,
+    } = &side.kind
+    {
+        // Integers only: the result of a subtraction can be outside of a `newtype`.
+        if !matches!(cp.unwrap_ty(&side.ty), Ty::Int | Ty::Nat) {
+            return None;
+        }
+        let in_a = expr_mentions_any_local(a, &only_var);
+        let (rest, term, inverse) = match op {
+            _ if in_a && expr_mentions_any_local(b, &only_var) => return None,
+            BinOp::Add if in_a => (a, b, BinOp::Sub),
+            BinOp::Add => (b, a, BinOp::Sub),
+            _ if in_a => (a, b, BinOp::Add),
+            _ => return None,
+        };
+        value = Cow::Owned(TypedExpr {
+            span: side.span,
+            ty: Ty::Int,
+            kind: TypedExprKind::Binary {
+                op: inverse,
+                left: Box::new(value.into_owned()),
+                right: term.clone(),
+            },
+        });
+        side = rest;
+    }
+    let is_binder = matches!(side.kind, TypedExprKind::Local(id, _) if id == var_id);
+    (is_binder && !expr_mentions_any_local(&value, unbound)).then_some((value, in_left))
+}
+
+/// The value of an integer literal.
+fn literal_value(expr: &TypedExpr) -> Option<i128> {
+    match &expr.kind {
+        TypedExprKind::IntLit(text) => text.replace('_', "").parse().ok(),
+        TypedExprKind::Cast { expr, .. } => literal_value(expr),
+        _ => None,
+    }
+}
+
+/// Finds the bound that Dafny uses: the first one, or the tightest one if all are literals.
 fn find_bound<'a, S: std::hash::BuildHasher>(
-    edges: &[(&'a TypedExpr, bool, &'a TypedExpr)],
+    edges: &[BoundEdge<'a>],
     var_id: LocalId,
     unbound: &HashSet<LocalId, S>,
     find_lower: bool,
-) -> Option<(&'a TypedExpr, bool)> {
-    // Prefer a direct 1-hop bound, falling back to <= 4 hops across other locals.
-    for &(l, strict, r) in edges {
-        if find_lower {
-            if is_binder_local(r, var_id) && !expr_mentions_any_local(l, unbound) {
-                return Some((l, strict));
-            }
-        } else if is_binder_local(l, var_id) && !expr_mentions_any_local(r, unbound) {
-            return Some((r, strict));
+    max_hops: usize,
+) -> Option<(Cow<'a, TypedExpr>, bool)> {
+    // Prefer a direct bound to a bound through other locals.
+    let mut best: Option<(&Cow<'a, TypedExpr>, bool)> = None;
+    for (l, strict, r) in edges {
+        let (binder, bound) = if find_lower { (r, l) } else { (l, r) };
+        if !is_binder_local(binder, var_id) || expr_mentions_any_local(bound, unbound) {
+            continue;
         }
+        // Dafny writes `x > 3` as `x >= 3 + 1` and `x <= 3` as `x < 3 + 1`: not literals.
+        let literal = |e: &TypedExpr, strict: bool| {
+            (strict != find_lower).then(|| literal_value(e)).flatten()
+        };
+        let is_better = best.is_none_or(|(old, old_strict)| {
+            let values = (literal(old, old_strict), literal(bound, *strict));
+            matches!(values, (Some(old), Some(new)) if if find_lower { new > old } else { new < old })
+        });
+        if is_better {
+            best = Some((bound, *strict));
+        }
+    }
+    if let Some((bound, strict)) = best {
+        return Some((bound.clone(), strict));
     }
     let mut visited = HashSet::from([var_id]);
     let mut frontier = vec![(var_id, false)];
-    for _ in 0..4 {
+    for _ in 0..max_hops {
         let mut next = Vec::new();
         for (cur_id, cur_strict) in frontier {
-            for &(l, strict, r) in edges {
-                if find_lower {
-                    if matches!(r.kind, TypedExprKind::Local(id, _) if id == cur_id) {
-                        if !expr_mentions_any_local(l, unbound) {
-                            return Some((l, cur_strict || strict));
-                        }
-                        if let TypedExprKind::Local(lid, _) = l.kind
-                            && visited.insert(lid)
-                        {
-                            next.push((lid, cur_strict || strict));
-                        }
-                    }
-                } else if matches!(l.kind, TypedExprKind::Local(id, _) if id == cur_id) {
-                    if !expr_mentions_any_local(r, unbound) {
-                        return Some((r, cur_strict || strict));
-                    }
-                    if let TypedExprKind::Local(rid, _) = r.kind
-                        && visited.insert(rid)
-                    {
-                        next.push((rid, cur_strict || strict));
-                    }
+            for (l, strict, r) in edges {
+                let (end, bound) = if find_lower { (r, l) } else { (l, r) };
+                if !matches!(end.kind, TypedExprKind::Local(id, _) if id == cur_id) {
+                    continue;
+                }
+                let strict = cur_strict || *strict;
+                if !expr_mentions_any_local(bound, unbound) {
+                    return Some((bound.clone(), strict));
+                }
+                if let TypedExprKind::Local(id, _) = bound.kind
+                    && visited.insert(id)
+                {
+                    next.push((id, strict));
                 }
             }
         }
@@ -984,96 +1386,35 @@ pub fn empty_collection_quantifier<'a>(
     }
 }
 
-fn collect_const_deps(e: &TypedExpr, out: &mut Vec<DefId>) {
-    match &e.kind {
-        TypedExprKind::ConstRef(id, _, r) => {
-            out.push(*id);
-            if let Some(rec) = r {
-                collect_const_deps(rec, out);
+/// Collects the declarations that the default value of `ty` uses.
+fn collect_default_value_refs(
+    cp: &CompiledProgram<'_>,
+    ty: &Ty,
+    visited: &mut HashSet<DefId>,
+    out: &mut VecDeque<DefId>,
+) {
+    match ty {
+        Ty::Subset { id, base, .. } | Ty::Newtype { id, base, .. } => {
+            let witness = (cp.subsets.get(id).map(|s| &s.witness))
+                .or_else(|| cp.newtypes.get(id).map(|n| &n.witness));
+            if let Some(TypedWitness::Expr(w)) = witness {
+                collect_expr_refs(w, out);
+            } else {
+                collect_default_value_refs(cp, base, visited, out);
             }
         }
-        TypedExprKind::Unary { expr: i, .. }
-        | TypedExprKind::Cardinality(i)
-        | TypedExprKind::TupleIndex { receiver: i, .. }
-        | TypedExprKind::DatatypeDiscriminator { receiver: i, .. }
-        | TypedExprKind::DatatypeDestructor { receiver: i, .. }
-        | TypedExprKind::MultiSetFrom(i)
-        | TypedExprKind::MapMember { receiver: i, .. }
-        | TypedExprKind::RealFloor(i)
-        | TypedExprKind::FieldRead { receiver: i, .. }
-        | TypedExprKind::ArrayLength { receiver: i, .. }
-        | TypedExprKind::Cast { expr: i, .. } => collect_const_deps(i, out),
-        TypedExprKind::Binary { left, right, .. }
-        | TypedExprKind::SeqComprehension {
-            len: left,
-            init: right,
-        } => {
-            collect_const_deps(left, out);
-            collect_const_deps(right, out);
-        }
-        TypedExprKind::ChainedRel { first, ops } => {
-            collect_const_deps(first, out);
-            for (_, r) in ops {
-                collect_const_deps(r, out);
+        Ty::Tuple(elems) => {
+            for e in elems {
+                collect_default_value_refs(cp, e, visited, out);
             }
         }
-        TypedExprKind::Tuple(xs)
-        | TypedExprKind::SeqDisplay(xs)
-        | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. }
-        | TypedExprKind::NewObject { args: xs, .. } => {
-            for x in xs {
-                collect_const_deps(x, out);
-            }
-        }
-        TypedExprKind::MapDisplay { entries, .. } => {
-            for (k, v) in entries {
-                collect_const_deps(k, out);
-                collect_const_deps(v, out);
-            }
-        }
-        TypedExprKind::FunctionCall { receiver, args, .. } => {
-            if let Some(r) = receiver {
-                collect_const_deps(r, out);
-            }
+        Ty::Datatype { id, args, .. } if visited.insert(*id) => {
             for a in args {
-                collect_const_deps(a, out);
+                collect_default_value_refs(cp, a, visited, out);
             }
-        }
-        TypedExprKind::Apply { callee, args } => {
-            collect_const_deps(callee, out);
-            for a in args {
-                collect_const_deps(a, out);
-            }
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_const_deps(cond, out);
-            collect_const_deps(then_branch, out);
-            collect_const_deps(else_branch, out);
-        }
-        TypedExprKind::Let { rhs, body, .. } => {
-            for r in rhs {
-                collect_const_deps(r, out);
-            }
-            collect_const_deps(body, out);
-        }
-        TypedExprKind::Match { scrutinee, cases } => {
-            collect_const_deps(scrutinee, out);
-            for c in cases {
-                collect_const_deps(&c.body, out);
-            }
-        }
-        TypedExprKind::NewArray { dims, init, .. } => {
-            for d in dims {
-                collect_const_deps(d, out);
-            }
-            if let Some(i) = init {
-                collect_const_deps(i, out);
+            let ctor = (cp.datatypes.get(id)).and_then(|dt| choose_grounding_ctor(cp, dt));
+            for p in ctor.iter().flat_map(|c| &c.params) {
+                collect_default_value_refs(cp, &p.ty, visited, out);
             }
         }
         _ => {}
@@ -1085,25 +1426,30 @@ pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
     cp: &CompiledProgram<'a>,
     reachable: &HashSet<DefId, S>,
 ) -> Vec<&'a ConstHir> {
+    /// Puts the constants that the code of `id` reads, also through calls, before `id` itself.
     fn visit<'a>(
-        c: &'a ConstHir,
+        cp: &CompiledProgram<'a>,
+        id: DefId,
         by_id: &HashMap<DefId, &'a ConstHir>,
         visited: &mut HashSet<DefId>,
         ordered: &mut Vec<&'a ConstHir>,
     ) {
-        if !visited.insert(c.id) {
+        if !visited.insert(id) {
             return;
         }
-        if let Some(init) = &c.init {
-            let mut deps = Vec::new();
-            collect_const_deps(init, &mut deps);
-            for d in deps {
-                if let Some(dep_c) = by_id.get(&d) {
-                    visit(dep_c, by_id, visited, ordered);
-                }
-            }
+        let mut deps = VecDeque::new();
+        if let Some(c) = cp.consts.get(&id)
+            && c.init.is_none()
+        {
+            collect_default_value_refs(cp, &c.ty, &mut HashSet::new(), &mut deps);
         }
-        ordered.push(c);
+        collect_def_refs(cp, id, &mut deps);
+        for dep in deps {
+            visit(cp, dep, by_id, visited, ordered);
+        }
+        if let Some(c) = by_id.get(&id) {
+            ordered.push(c);
+        }
     }
 
     let top_consts: Vec<&ConstHir> = cp
@@ -1111,14 +1457,15 @@ pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
         .consts
         .iter()
         .filter(|c| {
-            should_emit_top_const_base(cp, c) && (!c.is_included || reachable.contains(&c.id))
+            should_emit_top_const_base(cp, c)
+                && (cp.is_always_emitted(c.id, c.is_included) || reachable.contains(&c.id))
         })
         .collect();
     let by_id: HashMap<DefId, &ConstHir> = top_consts.iter().map(|c| (c.id, *c)).collect();
     let mut visited = HashSet::new();
     let mut ordered = Vec::with_capacity(top_consts.len());
     for c in top_consts {
-        visit(c, &by_id, &mut visited, &mut ordered);
+        visit(cp, c.id, &by_id, &mut visited, &mut ordered);
     }
     ordered
 }
@@ -1153,7 +1500,7 @@ pub fn expr_uses_this(e: &TypedExpr) -> bool {
         | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::StmtExpr { expr: inner, .. }
-        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_uses_this(inner),
+        | TypedExprKind::ConstRef(_, _, Some(inner), _) => expr_uses_this(inner),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -1347,80 +1694,124 @@ pub fn tail_fn_assign_call<'a, S: std::hash::BuildHasher>(
 
 /// Formats the Dafny display label for a datatype constructor (`Module.Dt.Ctor` or `Dt.Ctor`).
 #[must_use]
-pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
+pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor: &DatatypeCtorHir) -> String {
+    if ctor.is_ghost {
+        // Such a value exists only as the default value, which is `null` in Dafny's code.
+        return "null".to_owned();
+    }
+    let ctor_name = &ctor.name;
     dt.module_path.last().map_or_else(
         || format!("{}.{ctor_name}", dt.name),
         |last| format!("{last}.{}.{ctor_name}", dt.name),
     )
 }
 
-fn ty_is_finitely_groundable(
-    cp: &CompiledProgram<'_>,
-    ty: &Ty,
-    visiting: &mut HashSet<DefId>,
-) -> bool {
-    match cp.unwrap_ty(ty) {
-        Ty::Datatype { id, args, .. } => {
-            if !args
-                .iter()
-                .all(|a| ty_is_finitely_groundable(cp, a, visiting))
-            {
-                return false;
-            }
-            if !visiting.insert(*id) {
-                return false;
-            }
-            let ok = cp.datatypes.get(id).is_some_and(|dt| {
-                if dt.is_codatatype {
-                    return true;
-                }
-                dt.ctors.iter().any(|c| {
-                    c.params
-                        .iter()
-                        .filter(|p| !p.is_ghost)
-                        .all(|p| ty_is_finitely_groundable(cp, &p.ty, visiting))
-                })
-            });
-            visiting.remove(id);
-            ok
-        }
-        Ty::Tuple(ts) => ts
-            .iter()
-            .filter(|t| !matches!(t, Ty::Ghost(_)))
-            .all(|t| ty_is_finitely_groundable(cp, t, visiting)),
-        _ => true,
+/// Uses the declaration `to` for `from`, which is in a replaced module.
+fn replace_def<T>(defs: &mut HashMap<DefId, &T>, from: DefId, to: DefId) {
+    if let Some(new) = defs.get(&to).copied() {
+        defs.insert(from, new);
     }
 }
 
-/// Picks a grounding constructor for default datatype initialization, preferring nullary compiled ctors.
+/// Finds the members of the modules and types that Dafny does not compile.
+fn uncompiled_members(cp: &CompiledProgram<'_>, outline: &Outline) -> HashSet<DefId> {
+    let mut modules: HashSet<&[String]> = HashSet::new();
+    let mut types: HashSet<(&[String], &str)> = HashSet::new();
+    for module in &outline.modules {
+        if !module.is_compiled {
+            modules.insert(&module.path);
+        }
+        let uncompiled = module.types.iter().filter(|t| !t.is_compiled);
+        types.extend(uncompiled.map(|t| (module.path.as_slice(), t.name.as_str())));
+    }
+    if modules.is_empty() && types.is_empty() {
+        return HashSet::new();
+    }
+    let type_name = |id: DefId| {
+        let class = cp.classes.get(&id).map(|c| c.name.as_str());
+        let datatype = || cp.datatypes.get(&id).map(|d| d.name.as_str());
+        let newtype = || cp.newtypes.get(&id).map(|n| n.name.as_str());
+        let trait_name = || cp.traits.get(&id).map(|t| t.name.as_str());
+        class.or_else(datatype).or_else(newtype).or_else(trait_name)
+    };
+    let functions = cp.program.functions.iter();
+    let methods = cp.program.methods.iter();
+    let consts = cp.program.consts.iter();
+    functions
+        .map(|f| (f.id, &f.module_path, f.enclosing_datatype))
+        .chain(methods.map(|m| (m.id, &m.module_path, m.enclosing_datatype)))
+        .chain(consts.map(|c| (c.id, &c.module_path, c.enclosing_type)))
+        .filter(|(_, path, owner)| {
+            let owner = owner.and_then(type_name);
+            modules.contains(path.as_slice())
+                || owner.is_some_and(|name| types.contains(&(path.as_slice(), name)))
+        })
+        .map(|(id, _, _)| id)
+        .collect()
+}
+
+/// Maps each trait function and method to the members that override it.
+fn compute_overrides(cp: &CompiledProgram<'_>) -> HashMap<DefId, Vec<DefId>> {
+    let program = cp.program;
+    let owners = (program.classes.iter())
+        .map(|c| (c.id, &c.functions, &c.methods))
+        .chain((program.traits.iter()).map(|t| (t.id, &t.functions, &t.methods)))
+        .chain((program.datatypes.iter()).map(|d| (d.id, &d.functions, &d.methods)))
+        .chain((program.newtypes.iter()).map(|n| (n.id, &n.functions, &n.methods)));
+    let mut overrides: HashMap<DefId, Vec<DefId>> = HashMap::new();
+    for (owner, functions, methods) in owners {
+        if owner_extends(cp, owner).is_empty() {
+            continue;
+        }
+        let mut members: HashMap<&str, DefId> = HashMap::new();
+        for id in functions {
+            if let Some(f) = cp.functions.get(id).filter(|f| !f.is_static) {
+                members.insert(&f.name, *id);
+            }
+        }
+        for id in methods {
+            if let Some(m) = cp.methods.get(id).filter(|m| !m.is_static) {
+                members.insert(&m.name, *id);
+            }
+        }
+        for (tr, _) in collect_transitive_traits(cp, owner, &[]) {
+            let inherited = (tr.functions.iter())
+                .filter_map(|id| cp.functions.get(id).map(|f| (*id, f.name.as_str())))
+                .chain(
+                    (tr.methods.iter())
+                        .filter_map(|id| cp.methods.get(id).map(|m| (*id, m.name.as_str()))),
+                );
+            for (id, name) in inherited {
+                if let Some(own) = members.get(name) {
+                    overrides.entry(id).or_default().push(*own);
+                }
+            }
+        }
+    }
+    overrides
+}
+
+/// The compiled constructor that Dafny uses for the default value of `dt`.
+///
+/// There is none if Dafny uses a ghost constructor.
 #[must_use]
 pub fn choose_grounding_ctor<'a>(
     cp: &CompiledProgram<'_>,
     dt: &'a DatatypeHir,
 ) -> Option<&'a DatatypeCtorHir> {
-    let is_ground = |c: &DatatypeCtorHir| {
-        let mut visiting = HashSet::from([dt.id]);
-        c.params
-            .iter()
-            .filter(|p| !p.is_ghost)
-            .all(|p| ty_is_finitely_groundable(cp, &p.ty, &mut visiting))
-    };
-    let ground = dt
-        .ctors
-        .iter()
-        .find(|c| !c.is_ghost && c.params.iter().all(|p| p.is_ghost))
-        .or_else(|| dt.ctors.iter().find(|c| !c.is_ghost && is_ground(c)))
-        .or_else(|| dt.ctors.iter().find(|c| is_ground(c)));
-    if dt.is_codatatype {
-        ground.or_else(|| {
-            dt.ctors
-                .iter()
-                .find(|c| !c.is_ghost)
-                .or_else(|| dt.ctors.first())
-        })
-    } else {
-        ground
-    }
+    grounding_ctor(cp, dt).filter(|c| !c.is_ghost)
+}
+
+/// The constructor that Dafny uses for the default value of `dt`.
+///
+/// A ghost constructor has no compiled fields. Dafny's default is `null` then, but a program can
+/// still call the members of that value. The generated code uses an instance that prints as `null`.
+#[must_use]
+pub fn grounding_ctor<'a>(
+    cp: &CompiledProgram<'_>,
+    dt: &'a DatatypeHir,
+) -> Option<&'a DatatypeCtorHir> {
+    cp.datatype_rules.usable_grounding_ctor(dt)
 }
 
 fn collect_pat_bound_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
@@ -1474,7 +1865,8 @@ fn collect_free_locals_rec(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
-        | TypedExprKind::ConstRef(_, _, Some(e)) => collect_free_locals_rec(e, bound, seen, out),
+        | TypedExprKind::Assigned(e)
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => collect_free_locals_rec(e, bound, seen, out),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -1655,6 +2047,7 @@ pub fn collect_free_locals<S: std::hash::BuildHasher>(
 #[allow(clippy::too_many_lines)]
 fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> TypedExprKind {
     let boxed = |e: &TypedExpr| Box::new(rec(e));
+    let all = |es: &[TypedExpr]| es.iter().map(rec).collect::<Vec<_>>();
     match kind {
         TypedExprKind::Unary { op, expr } => TypedExprKind::Unary {
             op: *op,
@@ -1679,12 +2072,14 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
         },
         TypedExprKind::FunctionCall {
             func,
+            owner_args,
             type_args,
             receiver,
             prefix_k,
             args,
         } => TypedExprKind::FunctionCall {
             func: *func,
+            owner_args: owner_args.clone(),
             type_args: type_args.clone(),
             receiver: receiver.as_deref().map(boxed),
             prefix_k: prefix_k.as_deref().map(boxed),
@@ -1740,9 +2135,153 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             datatype: *datatype,
             field_name: field_name.clone(),
         },
-        TypedExprKind::ConstRef(id, name, receiver) => {
-            TypedExprKind::ConstRef(*id, name.clone(), receiver.as_deref().map(boxed))
-        }
+        TypedExprKind::ConstRef(id, name, receiver, owner_args) => TypedExprKind::ConstRef(
+            *id,
+            name.clone(),
+            receiver.as_deref().map(boxed),
+            owner_args.clone(),
+        ),
+        TypedExprKind::Tuple(xs) => TypedExprKind::Tuple(all(xs)),
+        TypedExprKind::SeqDisplay(xs) => TypedExprKind::SeqDisplay(all(xs)),
+        TypedExprKind::MultiSetDisplay(xs) => TypedExprKind::MultiSetDisplay(all(xs)),
+        TypedExprKind::MultiSetFrom(e) => TypedExprKind::MultiSetFrom(boxed(e)),
+        TypedExprKind::SetDisplay { is_iset, elems } => TypedExprKind::SetDisplay {
+            is_iset: *is_iset,
+            elems: all(elems),
+        },
+        TypedExprKind::SeqComprehension { len, init } => TypedExprKind::SeqComprehension {
+            len: boxed(len),
+            init: boxed(init),
+        },
+        TypedExprKind::MapDisplay { is_imap, entries } => TypedExprKind::MapDisplay {
+            is_imap: *is_imap,
+            entries: entries.iter().map(|(k, v)| (rec(k), rec(v))).collect(),
+        },
+        TypedExprKind::MapMember { receiver, member } => TypedExprKind::MapMember {
+            receiver: boxed(receiver),
+            member: *member,
+        },
+        TypedExprKind::DatatypeCtor {
+            datatype,
+            ctor_idx,
+            type_args,
+            args,
+        } => TypedExprKind::DatatypeCtor {
+            datatype: *datatype,
+            ctor_idx: *ctor_idx,
+            type_args: type_args.clone(),
+            args: all(args),
+        },
+        TypedExprKind::DatatypeUpdate {
+            receiver,
+            datatype,
+            updates,
+        } => TypedExprKind::DatatypeUpdate {
+            receiver: boxed(receiver),
+            datatype: *datatype,
+            updates: updates.iter().map(|(n, v)| (n.clone(), rec(v))).collect(),
+        },
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => TypedExprKind::IndexUpdate {
+            receiver: boxed(receiver),
+            index: boxed(index),
+            value: boxed(value),
+        },
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => TypedExprKind::Slice {
+            receiver: boxed(receiver),
+            start: start.as_deref().map(boxed),
+            end: end.as_deref().map(boxed),
+        },
+        TypedExprKind::ArrayLength { receiver, dim } => TypedExprKind::ArrayLength {
+            receiver: boxed(receiver),
+            dim: *dim,
+        },
+        TypedExprKind::Let {
+            is_ghost,
+            vars,
+            is_such_that,
+            rhs,
+            body,
+        } => TypedExprKind::Let {
+            is_ghost: *is_ghost,
+            vars: vars.clone(),
+            is_such_that: *is_such_that,
+            rhs: all(rhs),
+            body: boxed(body),
+        },
+        TypedExprKind::Match { scrutinee, cases } => TypedExprKind::Match {
+            scrutinee: boxed(scrutinee),
+            cases: (cases.iter())
+                .map(|c| TypedMatchCaseExpr {
+                    pattern: c.pattern.clone(),
+                    body: rec(&c.body),
+                    span: c.span,
+                })
+                .collect(),
+        },
+        TypedExprKind::StmtExpr { stmt, expr } => TypedExprKind::StmtExpr {
+            stmt: stmt.clone(),
+            expr: boxed(expr),
+        },
+        TypedExprKind::Lambda {
+            params,
+            requires,
+            reads,
+            reads_star,
+            body,
+        } => TypedExprKind::Lambda {
+            params: params.clone(),
+            requires: requires.clone(),
+            reads: reads.clone(),
+            reads_star: *reads_star,
+            body: boxed(body),
+        },
+        TypedExprKind::SetComprehension {
+            kind,
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+        } => TypedExprKind::SetComprehension {
+            kind: *kind,
+            binders: binders.clone(),
+            range: range.as_deref().map(boxed),
+            term: term.as_deref().map(boxed),
+            map_val: map_val.as_deref().map(boxed),
+            triggers: triggers.clone(),
+        },
+        TypedExprKind::Quantifier {
+            kind,
+            binders,
+            range,
+            body,
+            triggers,
+            has_induction,
+            induction_disabled,
+            no_split,
+            allow_matching_loop,
+            no_matching_loop_rewrite,
+        } => TypedExprKind::Quantifier {
+            kind: *kind,
+            binders: binders.clone(),
+            range: range.as_deref().map(boxed),
+            body: boxed(body),
+            triggers: triggers.clone(),
+            has_induction: *has_induction,
+            induction_disabled: *induction_disabled,
+            no_split: *no_split,
+            allow_matching_loop: *allow_matching_loop,
+            no_matching_loop_rewrite: *no_matching_loop_rewrite,
+        },
+        // The other kinds have no subexpressions or cannot occur in a compilable constraint.
         other => other.clone(),
     }
 }
@@ -1766,65 +2305,25 @@ fn subst_expr_local(
     }
 }
 
-fn expr_is_runtime_constraint(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Unary { expr: e, .. }
-        | TypedExprKind::Cardinality(e)
-        | TypedExprKind::Cast { expr: e, .. }
-        | TypedExprKind::IsType { expr: e, .. }
-        | TypedExprKind::FieldRead { receiver: e, .. }
-        | TypedExprKind::TupleIndex { receiver: e, .. }
-        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
-        | TypedExprKind::DatatypeDestructor { receiver: e, .. } => {
-            expr_is_runtime_constraint(cp, e)
+/// Whether all parts of `expr` have a meaning in compiled code.
+pub fn expr_is_compilable(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
+    let is_ghost_member = match &expr.kind {
+        TypedExprKind::FunctionCall { func, .. } => {
+            (cp.functions.get(func)).is_some_and(|f| !func_is_callable(cp, f))
         }
-        TypedExprKind::Binary { left, right, .. } => {
-            expr_is_runtime_constraint(cp, left) && expr_is_runtime_constraint(cp, right)
-        }
-        TypedExprKind::ChainedRel { first, ops } => {
-            expr_is_runtime_constraint(cp, first)
-                && ops.iter().all(|(_, r)| expr_is_runtime_constraint(cp, r))
-        }
-        TypedExprKind::FunctionCall {
-            func,
-            receiver,
-            args,
-            ..
-        } => {
-            cp.functions.get(func).is_none_or(|f| func_is_compiled(f))
-                && receiver
-                    .as_deref()
-                    .is_none_or(|r| expr_is_runtime_constraint(cp, r))
-                && args.iter().all(|a| expr_is_runtime_constraint(cp, a))
-        }
-        TypedExprKind::Apply { callee, args } => {
-            expr_is_runtime_constraint(cp, callee)
-                && args.iter().all(|a| expr_is_runtime_constraint(cp, a))
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_is_runtime_constraint(cp, cond)
-                && expr_is_runtime_constraint(cp, then_branch)
-                && expr_is_runtime_constraint(cp, else_branch)
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            expr_is_runtime_constraint(cp, receiver)
-                && indices.iter().all(|i| expr_is_runtime_constraint(cp, i))
-        }
-        TypedExprKind::BoolLit(_)
-        | TypedExprKind::IntLit(_)
-        | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(..)
-        | TypedExprKind::StringLit(..)
-        | TypedExprKind::Local(..)
-        | TypedExprKind::Null
-        | TypedExprKind::ConstRef(_, _, None) => true,
-        TypedExprKind::ConstRef(_, _, Some(r)) => expr_is_runtime_constraint(cp, r),
+        TypedExprKind::ConstRef(id, _, _, _) => cp.consts.get(id).is_some_and(|c| c.is_ghost),
+        TypedExprKind::Old { .. }
+        | TypedExprKind::Fresh { .. }
+        | TypedExprKind::Allocated(_)
+        | TypedExprKind::Unchanged { .. }
+        | TypedExprKind::PrefixEq { .. }
+        | TypedExprKind::ArrowRequires { .. }
+        | TypedExprKind::ArrowReads { .. } => true,
         _ => false,
-    }
+    };
+    let mut ok = !is_ghost_member;
+    for_each_child(expr, &mut |e| ok = ok && expr_is_compilable(cp, e));
+    ok
 }
 
 #[must_use]
@@ -1862,21 +2361,33 @@ fn subst_expr_ty_params(expr: &TypedExpr, map: &HashMap<u32, Ty>) -> TypedExpr {
     }
 }
 
-/// Extracts compiled refinement constraints for a binder's newtype or subset type.
-#[must_use]
+/// The constraints that a run-time test of a newtype or subset type must check for local `bid`.
+///
+/// # Errors
+/// Returns an error if a constraint has a ghost part, because the test cannot be compiled then.
 pub fn binder_type_constraints(
     cp: &CompiledProgram<'_>,
     bid: LocalId,
     bname: &str,
     bty: &Ty,
-) -> Vec<TypedExpr> {
-    let mut out = Vec::new();
+) -> Result<Vec<TypedExpr>, String> {
+    let check = |name: &str, c: &TypedExpr| {
+        if expr_is_compilable(cp, c) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the constraint of type '{name}' is not compilable, so the type cannot be tested at run time"
+            ))
+        }
+    };
+    let mut levels: Vec<Vec<TypedExpr>> = Vec::new();
     let mut cur: Option<Ty> = Some(bty.clone());
     let mut depth = 0_usize;
     while let Some(ty) = cur
         && depth < 16
     {
         depth += 1;
+        let mut out = Vec::new();
         match &ty {
             Ty::Newtype { id, base, .. } => {
                 if let Some(nt) = cp.newtypes.get(id).copied()
@@ -1885,9 +2396,8 @@ pub fn binder_type_constraints(
                     let mut conjs = Vec::new();
                     collect_conjuncts(constraint, &mut conjs);
                     for c in conjs {
-                        if !matches!(c.kind, TypedExprKind::BoolLit(true))
-                            && expr_is_runtime_constraint(cp, c)
-                        {
+                        if !matches!(c.kind, TypedExprKind::BoolLit(true)) {
+                            check(&nt.name, c)?;
                             out.push(subst_expr_local(c, bv.id, bid, bname));
                         }
                     }
@@ -1903,9 +2413,8 @@ pub fn binder_type_constraints(
                     let mut conjs = Vec::new();
                     collect_conjuncts(&sub.constraint, &mut conjs);
                     for c in conjs {
-                        if !matches!(c.kind, TypedExprKind::BoolLit(true))
-                            && expr_is_runtime_constraint(cp, c)
-                        {
+                        if !matches!(c.kind, TypedExprKind::BoolLit(true)) {
+                            check(&sub.name, c)?;
                             let s1 = subst_expr_local(c, sub.binder.id, bid, bname);
                             out.push(subst_expr_ty_params(&s1, &tp_map));
                         }
@@ -1936,8 +2445,25 @@ pub fn binder_type_constraints(
             }
             _ => cur = None,
         }
+        levels.push(out);
     }
-    out
+    // A constraint can be well-formed only for values of the base type, so test the base first.
+    Ok(levels.into_iter().rev().flatten().collect())
+}
+
+/// The type constraints of all `binders`.
+///
+/// # Errors
+/// Returns an error if a constraint is not compilable.
+pub fn binders_type_constraints(
+    cp: &CompiledProgram<'_>,
+    binders: &[(LocalId, String, Ty)],
+) -> Result<Vec<TypedExpr>, String> {
+    let mut out = Vec::new();
+    for (id, name, ty) in binders {
+        out.extend(binder_type_constraints(cp, *id, name, ty)?);
+    }
+    Ok(out)
 }
 
 /// Returns the type parameters declared by a class, trait, datatype, newtype, or subset type.
@@ -1972,6 +2498,8 @@ fn owner_extends<'a>(cp: &'a CompiledProgram<'a>, oid: DefId) -> &'a [Ty] {
         &tr.extends
     } else if let Some(dt) = cp.datatypes.get(&oid) {
         &dt.extends
+    } else if let Some(nt) = cp.newtypes.get(&oid) {
+        &nt.extends
     } else {
         &[]
     }
@@ -2018,6 +2546,30 @@ pub fn collect_transitive_traits<'a>(
     let mut visited = HashSet::new();
     let mut out = Vec::new();
     visit(cp, oid, owner_args, &mut visited, &mut out);
+    out
+}
+
+/// The compiled instance constants that `owner` inherits from its traits, with the trait and the
+/// type arguments of the trait.
+#[must_use]
+pub fn collect_inherited_consts<'a>(
+    cp: &'a CompiledProgram<'a>,
+    owner: DefId,
+    owner_args: &[Ty],
+) -> Vec<(&'a ConstHir, &'a TraitHir, Vec<Ty>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (tr, args) in collect_transitive_traits(cp, owner, owner_args) {
+        for c in &cp.program.consts {
+            if !c.is_ghost
+                && !c.is_static
+                && c.enclosing_type == Some(tr.id)
+                && seen.insert(c.name.as_str())
+            {
+                out.push((c, tr, args.clone()));
+            }
+        }
+    }
     out
 }
 

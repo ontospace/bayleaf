@@ -8,8 +8,8 @@ use bayleaf_core::DafnyOptions;
 use bayleaf_vc::{PreparedVerification, PrunedDecls, VcPlan, VerificationCondition};
 
 use crate::pool::{
-    AstVcDetailedOutcome, SolveReport, can_use_ast_path, lookup_structural_vc_cache,
-    parallel_map_with, solve_vc_batches_ast, solve_vcs_detailed, solve_vcs_detailed_ast,
+    CachedSolveOutcome, SolveReport, can_use_ast_path, lookup_structural_vc_cache,
+    parallel_map_with, solve_vc_batches, solve_vcs_cached, solve_vcs_detailed,
     store_structural_vc_unsat,
 };
 use crate::{SolverVerdict, VcSolveResult, Z3Status};
@@ -32,7 +32,7 @@ pub struct PreparedSolveStats {
 }
 
 impl PreparedSolveStats {
-    const fn add_ast_outcome(&mut self, ast: &AstVcDetailedOutcome) {
+    const fn add_ast_outcome(&mut self, ast: &CachedSolveOutcome) {
         self.ast_vc_ok = ast.ast_ok;
         self.ast_vc_fallback = ast.ast_fallback;
         self.cache_hits += ast.cache_hits;
@@ -98,13 +98,12 @@ pub fn solve_prepared_vcs(
     prepared.batches = multi_batches;
     if !prepared.batches.is_empty() {
         let started = Instant::now();
-        let ast_batch = solve_vc_batches_ast(prepared, opts);
+        let batch_results = solve_vc_batches(prepared, opts);
         stats.batch_solve_us = started.elapsed().as_micros();
-        stats.ast_batch_ok = ast_batch.ast_ok;
-        stats.ast_batch_fallback = ast_batch.ast_fallback;
+        stats.ast_batch_ok = batch_results.len();
         let batches = std::mem::take(&mut prepared.batches);
         let mut batch_unsat_entries: Vec<(usize, u64)> = Vec::new();
-        for (batch, bres) in batches.iter().zip(ast_batch.results) {
+        for (batch, bres) in batches.iter().zip(batch_results) {
             if bres.status == Z3Status::Unsat {
                 stats.batch_unsat += 1;
                 let n = u64::try_from(batch.vc_indices.len().max(1)).unwrap_or(1);
@@ -176,14 +175,14 @@ fn solve_without_z3(
     results
 }
 
-/// Solve `indices` on the AST path, sending VCs it cannot handle to the SMT-LIB pipe.
+/// Solve `indices` with the structural cache, and the VCs that it cannot key without it.
 fn solve_with_smt_fallback(
     prepared: &mut PreparedVerification<'_>,
     indices: Vec<usize>,
     opts: &DafnyOptions,
     results: &mut [Option<VcSolveResult>],
-) -> AstVcDetailedOutcome {
-    let mut ast = solve_vcs_detailed_ast(prepared, &indices, opts);
+) -> CachedSolveOutcome {
+    let mut ast = solve_vcs_cached(prepared, &indices, opts);
     let mut smt_indices: Vec<usize> = Vec::new();
     for (orig_idx, solved) in indices.into_iter().zip(std::mem::take(&mut ast.results)) {
         if let Some(res) = solved {

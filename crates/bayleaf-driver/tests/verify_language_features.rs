@@ -966,7 +966,12 @@ ghost function StepFlatten(m: CoList<CoList<int>>): CoList<int> {
 }
 ";
     let (exit, out) = verify_src(src, &[]);
-    assert_eq!(exit, ExitValue::Success, "out={out}");
+    // A codatatype is not in the default clause, so Dafny refuses the call without a guard.
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(
+        out.contains("(9,") && out.contains("verified, 1 error"),
+        "out={out}"
+    );
 }
 
 #[test]

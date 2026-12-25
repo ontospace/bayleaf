@@ -277,6 +277,7 @@ impl HirVisitor for FrameCheck<'_> {
             TypedStmtKind::While { modifies, .. } | TypedStmtKind::For { modifies, .. } => {
                 self.frame(Frame::Modifies, modifies);
             }
+            TypedStmtKind::Modify { frames, .. } => self.frame(Frame::Modifies, frames),
             _ => {}
         }
         walk_stmt(self, stmt);

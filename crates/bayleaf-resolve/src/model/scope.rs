@@ -10,7 +10,7 @@ use crate::model::hir::{
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::TypeUnifier;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeDef {
     Datatype(DefId),
     Subset(DefId),
@@ -109,12 +109,14 @@ pub struct DeferredMemberCheck {
     pub span: Span,
 }
 
+/// The const that a deferred member read names, once its receiver type is known.
 #[derive(Debug, Clone)]
-pub struct RefinedMethodInfo {
-    pub child_own_body_span: Span,
-    pub is_body_skeleton: bool,
-    pub parent_vars: HashSet<String>,
-    pub parent_fields: HashSet<String>,
+pub struct LateConst {
+    pub rec_ty: Ty,
+    pub name: String,
+    pub id: DefId,
+    pub is_static: bool,
+    pub owner_args: Vec<Ty>,
 }
 
 pub type SynonymAstEntry = (
@@ -140,6 +142,12 @@ pub struct ResolverCtx {
     pub diagnostics: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
+    /// Consts whose reads were resolved before the receiver type was known.
+    pub late_consts: Vec<LateConst>,
+    /// Expressions whose type was read while it still depended on an inferred type: the position,
+    /// the type at that time, and the type with its inferred parts. A later use can widen the
+    /// inferred part, for example from `nat` to `int`.
+    pub provisional_types: Vec<(Span, Ty, Ty)>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
@@ -164,7 +172,6 @@ pub struct ResolverCtx {
     pub declaration_error_count: usize,
     pub assume_such_that_spans: HashSet<Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
-    pub refined_method_info: HashMap<DefId, RefinedMethodInfo>,
     datatype_idx: HashMap<DefId, usize>,
     class_idx: HashMap<DefId, usize>,
     trait_idx: HashMap<DefId, usize>,
@@ -196,6 +203,8 @@ impl ResolverCtx {
             diagnostics: Vec::new(),
             warnings: Vec::new(),
             deferred_members: Vec::new(),
+            late_consts: Vec::new(),
+            provisional_types: Vec::new(),
             deferred_in_bounds: Vec::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),
@@ -215,7 +224,6 @@ impl ResolverCtx {
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
             bind_or_return_info: HashMap::new(),
-            refined_method_info: HashMap::new(),
             datatype_idx: HashMap::new(),
             class_idx: HashMap::new(),
             trait_idx: HashMap::new(),
@@ -509,7 +517,7 @@ impl ResolverCtx {
         if !self.report_unresolved_types
             || path.len() != 1
             || span == Span::dummy()
-            || self.included_files.contains(&span.file)
+            || self.included_files.contains(&span.file.source())
         {
             return;
         }
@@ -563,7 +571,7 @@ impl ResolverCtx {
     pub fn check_value_ambiguity(&mut self, mod_idx: usize, name: &str, span: Span) {
         if !self.report_unresolved_types
             || span == Span::dummy()
-            || self.included_files.contains(&span.file)
+            || self.included_files.contains(&span.file.source())
         {
             return;
         }

@@ -193,6 +193,21 @@ pub struct AssertMeta {
     pub kind: &'static str,
     pub is_split_here: bool,
     pub is_focus: bool,
+    /// Whether the check stays when the code comes from a refined module.
+    pub is_forced: bool,
+}
+
+impl AssertMeta {
+    /// The kind of a check that a value has a type.
+    pub const TYPE_CHECK: &'static str = "type check";
+    /// The kind of a check of a loop invariant.
+    pub const INVARIANT: &'static str = "invariant violation";
+
+    /// Boogie sees a type test or an implication here, not the condition.
+    #[must_use]
+    pub fn has_opaque_condition(&self) -> bool {
+        self.kind == Self::TYPE_CHECK || self.kind == Self::INVARIANT
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +231,60 @@ pub enum BoogieCmd {
     Continue(Option<String>),
     ContinueTarget,
     Label(String, Box<Self>),
+}
+
+impl BoogieCmd {
+    /// Calls `visit` for this command and for each command in it.
+    fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
+        visit(self);
+        match self {
+            Self::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                for cmd in then_cmds.iter_mut().chain(else_cmds) {
+                    cmd.visit_mut(visit);
+                }
+            }
+            Self::Block(cmds) | Self::LoopScope { body: cmds, .. } => {
+                for cmd in cmds {
+                    cmd.visit_mut(visit);
+                }
+            }
+            Self::Label(_, cmd) => cmd.visit_mut(visit),
+            Self::Assert(..)
+            | Self::Assume(_)
+            | Self::Assign(_)
+            | Self::Havoc(_)
+            | Self::Return
+            | Self::Break(_)
+            | Self::Continue(_)
+            | Self::ContinueTarget => {}
+        }
+    }
+
+    /// Assumes the conditions of inherited code. The verification of the refined module proves them.
+    pub fn assume_inherited(&mut self) {
+        self.visit_mut(&mut |cmd| {
+            if let Self::Assert(meta, condition) = cmd
+                && meta.span.is_copy()
+                && !meta.is_forced
+            {
+                let condition = std::mem::replace(condition, BoogieExpr::BoolLit(true));
+                *cmd = Self::Assume(condition);
+            }
+        });
+    }
+
+    /// Keeps the checks also if their location is in inherited code.
+    pub fn force_checks(&mut self) {
+        self.visit_mut(&mut |cmd| {
+            if let Self::Assert(meta, _) = cmd {
+                meta.is_forced = true;
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +329,41 @@ pub struct BoogieProc {
     pub params: Vec<(String, BoogieSort)>,
     pub locals: Vec<(String, BoogieSort)>,
     pub body: Vec<BoogieCmd>,
+    /// The Dafny source calls a method, or has an assertion that is always true and is not here, as
+    /// for a literal of type `nat`. Boogie counts such a procedure as verified also if it has no
+    /// other assertion.
+    pub has_call: bool,
+}
+
+/// The start of the name of each variable that says if a Dafny variable has a value.
+pub const TRACKER_PREFIX: &str = "$defass_";
+
+impl BoogieProc {
+    /// The procedure asserts that a variable has a value.
+    #[must_use]
+    pub fn asserts_an_assignment(&self) -> bool {
+        fn is_tracker(e: &BoogieExpr) -> bool {
+            match e {
+                BoogieExpr::Var(name) => name.starts_with(TRACKER_PREFIX),
+                BoogieExpr::Binary(BBinOp::Implies, _, e) => is_tracker(e),
+                _ => false,
+            }
+        }
+        fn in_cmds(cmds: &[BoogieCmd]) -> bool {
+            cmds.iter().any(|cmd| match cmd {
+                BoogieCmd::Assert(_, e) => is_tracker(e),
+                BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => in_cmds(body),
+                BoogieCmd::If {
+                    then_cmds,
+                    else_cmds,
+                    ..
+                } => in_cmds(then_cmds) || in_cmds(else_cmds),
+                BoogieCmd::Label(_, inner) => in_cmds(std::slice::from_ref(inner)),
+                _ => false,
+            })
+        }
+        in_cmds(&self.body)
+    }
 }
 
 #[derive(Debug, Default, Clone)]

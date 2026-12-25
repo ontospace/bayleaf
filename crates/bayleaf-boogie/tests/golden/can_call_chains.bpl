@@ -656,7 +656,7 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assert {:msg "target object might be null"} ((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) ==> (v_82 != null));
   assert {:msg "insufficient reads clause to read field"} ((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) ==> ((v_82 == v_82) || (v_82 == v_83)));
   assert {:msg "argument could not be proved to be allocated in the state in which the function is invoked"} (((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> ((v_82 == null) || Unbox_Bool(read($Heap, v_82, alloc))));
-  assert {:msg "argument might not satisfy parameter type 'Cell'"} (((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> (v_82 != null));
+  assume (((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> (v_82 != null));
   assert {:msg "target object might be null"} ((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) ==> (v_82 != null));
   assert {:msg "insufficient reads clause to read field"} ((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) ==> ((v_82 == v_82) || (v_82 == v_83)));
   assert {:msg "target object might be null"} (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> (v_83 != null));
@@ -678,7 +678,7 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assert {:msg "target object might be null"} (v_85 != null);
   assert {:msg "target object might not be allocated in the old state"} ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
   assert {:msg "argument could not be proved to be allocated in the state in which the function is invoked"} ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> ((v_85 == null) || Unbox_Bool(read($Heap, v_85, alloc))));
-  assert {:msg "argument might not satisfy parameter type 'Cell'"} ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (v_85 != null));
+  assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (v_85 != null));
   assert {:msg "target object might be null"} (((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) ==> (v_85 != null));
   assert {:msg "insufficient reads clause to read field"} (((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) ==> (v_85 == v_85));
   assert {:msg "target object might be null"} ((((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) && _module.__default.P(Unbox_Int(read($Heap, v_85, _module.Cell.data)))) ==> (v_85 != null));
@@ -691,9 +691,9 @@ procedure {:verboseName "Recursive (well-formedness)"} CheckWellformed$$_module.
   var res_42: bool;
   assume (0 <= v_87);
   assert {:msg "argument might not satisfy parameter type 'nat'"} (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) ==> (0 <= (v_87 - 1)));
-  assert {:msg "decreases expression might not decrease"} (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) ==> (((0 <= v_87) && ((v_87 - 1) < v_87)) || (((v_87 - 1) == v_87) && false)));
+  assert {:msg "decreases expression might not decrease"} (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) ==> ((0 <= v_87) && ((v_87 - 1) < v_87)));
   assert {:msg "argument might not satisfy parameter type 'nat'"} ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_81(v_87, v_88)))) ==> (0 <= (v_87 - 1)));
-  assert {:msg "decreases expression might not decrease"} ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_81(v_87, v_88)))) ==> (((0 <= v_87) && ((v_87 - 1) < v_87)) || (((v_87 - 1) == v_87) && false)));
+  assert {:msg "decreases expression might not decrease"} ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_81(v_87, v_88)))) ==> ((0 <= v_87) && ((v_87 - 1) < v_87)));
   res_42 := (((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LZ, (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_83(v_87, v_88)))) && _module.__default.Recursive($LZ, (v_87 - 1), _module.__default.F(v_88))) && _module.__default.P(_module.__default.F(v_87)));
 }
 
@@ -702,7 +702,7 @@ procedure {:verboseName "Even (well-formedness)"} CheckWellformed$$_module.__def
   var res_43: bool;
   assume (0 <= v_89);
   assert {:msg "argument might not satisfy parameter type 'nat'"} (!((v_89 == LitInt(0))) ==> (((LitInt(1) < v_89) && _module.__default.P(v_89)) ==> (0 <= (v_89 - 1))));
-  assert {:msg "decreases expression might not decrease"} (!((v_89 == LitInt(0))) ==> (((LitInt(1) < v_89) && _module.__default.P(v_89)) ==> (((0 <= v_89) && ((v_89 - 1) < v_89)) || (((v_89 - 1) == v_89) && false))));
+  assert {:msg "decreases expression might not decrease"} (!((v_89 == LitInt(0))) ==> (((LitInt(1) < v_89) && _module.__default.P(v_89)) ==> ((0 <= v_89) && ((v_89 - 1) < v_89))));
   res_43 := ((v_89 == LitInt(0)) || ((((LitInt(1) < v_89) && _module.__default.P(v_89)) && !(_module.__default.Odd($LZ, (v_89 - 1)))) && _module.__default.P(_module.__default.F(v_89))));
 }
 
@@ -711,15 +711,6 @@ procedure {:verboseName "Odd (well-formedness)"} CheckWellformed$$_module.__defa
   var res_44: bool;
   assume (0 <= v_90);
   assert {:msg "argument might not satisfy parameter type 'nat'"} (((LitInt(0) < v_90) && _module.__default.P(v_90)) ==> (0 <= (v_90 - 1)));
-  assert {:msg "decreases expression might not decrease"} (((LitInt(0) < v_90) && _module.__default.P(v_90)) ==> (((0 <= v_90) && ((v_90 - 1) < v_90)) || (((v_90 - 1) == v_90) && false)));
+  assert {:msg "decreases expression might not decrease"} (((LitInt(0) < v_90) && _module.__default.P(v_90)) ==> ((0 <= v_90) && ((v_90 - 1) < v_90)));
   res_44 := ((((LitInt(0) < v_90) && _module.__default.P(v_90)) && _module.__default.Even($LZ, (v_90 - 1))) && _module.__default.P(_module.__default.F(v_90)));
-}
-
-procedure {:verboseName "CallsRecursive (well-formedness)"} CheckWellformed$$_module.__default.CallsRecursive(v_91: int, v_92: int)
-{
-  var res_45: bool;
-  assume (0 <= v_91);
-  assert {:msg "argument might not satisfy parameter type 'nat'"} (0 <= v_91);
-  assert {:msg "argument might not satisfy parameter type 'nat'"} ((_module.__default.Even($LS($LZ), v_91) && _module.__default.P(v_92)) ==> (0 <= v_91));
-  res_45 := (((_module.__default.Even($LS($LZ), v_91) && _module.__default.P(v_92)) && _module.__default.Odd($LS($LZ), v_91)) && _module.__default.P(_module.__default.F(v_92)));
 }

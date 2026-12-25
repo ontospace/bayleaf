@@ -43,7 +43,7 @@ pub trait HirVisitor {
 #[allow(clippy::too_many_lines)]
 pub fn walk_expr<V: HirVisitor + ?Sized>(visitor: &mut V, expr: &TypedExpr) {
     match &expr.kind {
-        TypedExprKind::ConstRef(_, _, Some(r)) => {
+        TypedExprKind::ConstRef(_, _, Some(r), _) => {
             visitor.visit_expr(r);
         }
         TypedExprKind::BoolLit(_)
@@ -52,7 +52,7 @@ pub fn walk_expr<V: HirVisitor + ?Sized>(visitor: &mut V, expr: &TypedExpr) {
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -81,6 +81,7 @@ pub fn walk_expr<V: HirVisitor + ?Sized>(visitor: &mut V, expr: &TypedExpr) {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
             visitor.visit_expr(e);
@@ -485,6 +486,7 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for val in values {
                 visitor.visit_expr(val);
@@ -502,6 +504,7 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             }
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}

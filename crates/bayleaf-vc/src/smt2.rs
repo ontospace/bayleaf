@@ -39,6 +39,8 @@ const BASE_Z3_BATCH_OPTIONS: &str = "\
 (set-option :smt.arith.solver 2)
 ";
 
+/// The assertion about `tickleBool` comes from Boogie. Without an uninterpreted function, Z3 uses a
+/// tactic for pure arithmetic that eliminates quantifiers: it proves formulas that Dafny rejects.
 const CORE_SORTS_HEADER: &str = "\
 (declare-sort DafnyBox 0)
 (declare-sort DafnyTy 0)
@@ -52,6 +54,26 @@ const CORE_SORTS_HEADER: &str = "\
 (declare-sort DafnyRef 0)
 (declare-sort DafnyField 0)
 ";
+
+/// Boogie asserts this in each query. Without an uninterpreted function, Z3 selects a tactic that
+/// eliminates quantifiers, and proves goals that Dafny does not prove.
+const TICKLE_BOOL: &str = "\
+(declare-fun tickleBool (Bool) Bool)
+(assert (and (tickleBool true) (tickleBool false)))
+";
+
+/// Writes `TICKLE_BOOL` if `decls` do not already keep Z3 on its general solver. The other queries
+/// stay as they are, because a new symbol changes the order of the proof search.
+fn write_tickle_bool<'d>(out: &mut String, decls: impl Iterator<Item = &'d BoogieDecl>) {
+    let (mut has_function, mut has_axiom) = (false, false);
+    for decl in decls {
+        has_function |= matches!(decl, BoogieDecl::Function { body: None, .. });
+        has_axiom |= is_axiom(decl);
+    }
+    if !(has_function && has_axiom) {
+        out.push_str(TICKLE_BOOL);
+    }
+}
 
 const fn is_core_sort_name(name: &str) -> bool {
     matches!(
@@ -388,6 +410,7 @@ const fn is_axiom(decl: &BoogieDecl) -> bool {
 }
 
 fn write_decls<T: AsRef<str>>(out: &mut String, decls: &[(&BoogieDecl, T)]) {
+    write_tickle_bool(out, decls.iter().map(|(decl, _)| *decl));
     write_decls_before_axioms(out, decls, std::iter::empty());
     for (decl, rendered) in decls {
         if is_axiom(decl) {
@@ -652,6 +675,7 @@ pub fn emit_batched_smt2(
         }
     }
 
+    write_tickle_bool(&mut out, decl_members.keys().map(|&idx| &cache.decls[idx]));
     write_batch_selectors(&mut out, items.len());
     write_decls_before_axioms(
         &mut out,

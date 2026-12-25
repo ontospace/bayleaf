@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, Span};
@@ -19,7 +20,7 @@ use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 #[inline]
 pub(super) fn is_inc(pending: &PendingUnits, span: Span) -> bool {
-    pending.included_files.contains(&span.file)
+    pending.included_files.contains(&span.file.source())
 }
 
 #[inline]
@@ -98,6 +99,8 @@ pub(super) struct ValidationMeta {
     pub(super) tp_chars: HashMap<u32, TypeCharReq>,
     pub(super) opaque_chars: HashMap<DefId, TypeCharReq>,
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
+    /// Filled by the ghost checks, see `ResolvedProgram::ghost_frames`.
+    pub(super) ghost_frames: RefCell<HashSet<Span>>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     pub(super) module_spans: ModuleSpans,
@@ -172,6 +175,14 @@ fn populate_tp_meta(
 }
 
 impl ValidationMeta {
+    pub(super) fn ghost_witnesses(&self) -> HashSet<DefId> {
+        let witnesses = self.subset_witness.iter().chain(&self.newtype_witness);
+        witnesses
+            .filter(|(_, kind)| matches!(kind, WitnessKind::Ghost))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Records the modules of `errors`, which come from a stage before the ghost check.
     pub(super) fn fail_modules(&mut self, errors: &[(Span, String)]) {
         let modules = errors
@@ -239,77 +250,6 @@ impl ValidationMeta {
                 .filter(|p| p.default.is_none())
                 .count();
             method_arity.insert(pm.id, (min, max));
-        }
-
-        // Propagate inherited default-parameter minimums across module/type refinements.
-        let mut fn_by_key: HashMap<(usize, Option<DefId>, &str), DefId> = HashMap::new();
-        for pf in &pending.functions {
-            fn_by_key.insert(
-                (
-                    pf.mod_idx,
-                    pf.enclosing_datatype,
-                    pf.decl.name.name.as_str(),
-                ),
-                pf.id,
-            );
-        }
-        let mut m_by_key: HashMap<(usize, Option<DefId>, &str), DefId> = HashMap::new();
-        for pm in &pending.methods {
-            if let Some(mname) = &pm.decl.name {
-                m_by_key.insert(
-                    (pm.mod_idx, pm.enclosing_datatype, mname.name.as_str()),
-                    pm.id,
-                );
-            }
-        }
-        loop {
-            let mut changed = false;
-            for &(child_mod, parent_mod) in &pending.resolved_refinements {
-                for pf in &pending.functions {
-                    if pf.mod_idx != child_mod {
-                        continue;
-                    }
-                    let parent_owner = pf
-                        .enclosing_datatype
-                        .and_then(|cid| ctx.program.refined_type_parents.get(&cid).copied())
-                        .or(pf.enclosing_datatype);
-                    if let Some(&pid) = fn_by_key
-                        .get(&(parent_mod, parent_owner, pf.decl.name.name.as_str()))
-                        .or_else(|| fn_by_key.get(&(parent_mod, None, pf.decl.name.name.as_str())))
-                        && let Some(&(pmin, _)) = fn_arity.get(&pid)
-                        && let Some((cmin, _)) = fn_arity.get_mut(&pf.id)
-                        && pmin < *cmin
-                    {
-                        *cmin = pmin;
-                        changed = true;
-                    }
-                }
-                for pm in &pending.methods {
-                    if pm.mod_idx != child_mod {
-                        continue;
-                    }
-                    let Some(mname) = &pm.decl.name else {
-                        continue;
-                    };
-                    let parent_owner = pm
-                        .enclosing_datatype
-                        .and_then(|cid| ctx.program.refined_type_parents.get(&cid).copied())
-                        .or(pm.enclosing_datatype);
-                    if let Some(&pid) = m_by_key
-                        .get(&(parent_mod, parent_owner, mname.name.as_str()))
-                        .or_else(|| m_by_key.get(&(parent_mod, None, mname.name.as_str())))
-                        && let Some(&(pmin, _)) = method_arity.get(&pid)
-                        && let Some((cmin, _)) = method_arity.get_mut(&pm.id)
-                        && pmin < *cmin
-                    {
-                        *cmin = pmin;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
         }
 
         let mut ctor_arity: HashMap<(DefId, usize), (usize, usize)> = HashMap::new();
@@ -715,6 +655,7 @@ impl ValidationMeta {
                 )
             }),
             subset_witness,
+            ghost_frames: RefCell::default(),
             newtype_witness,
             module_spans: pending.module_spans.clone(),
             failed_modules: (ctx.diagnostics.iter())
@@ -791,7 +732,7 @@ fn constraint_expr_uses_ghost(
                 return;
             }
             match &expr.kind {
-                TypedExprKind::ConstRef(cid, _, _) if self.ghost_consts.contains(cid) => {
+                TypedExprKind::ConstRef(cid, _, _, _) if self.ghost_consts.contains(cid) => {
                     self.found = true;
                 }
                 TypedExprKind::FunctionCall { func, .. }
@@ -834,6 +775,7 @@ fn constraint_expr_uses_ghost(
                 TypedExprKind::Old { .. }
                 | TypedExprKind::Fresh { .. }
                 | TypedExprKind::Allocated(_)
+                | TypedExprKind::Assigned(_)
                 | TypedExprKind::Unchanged { .. } => {
                     self.found = true;
                 }

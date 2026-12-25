@@ -2,6 +2,14 @@
 
 `bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for Dafny `4.11.0` targeting Boogie `3.5.5` semantics with Z3 bundled in-process (vendored `z3` crate). An external Z3 process over pipes is used only with `--solver-path` or `BAYLEAF_Z3_PATH`. See [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` updates.
 
+## Hard Rule: 1:1 Parity with Dafny
+
+`bayleaf` must behave exactly like Dafny `4.11.0`. This rule has priority over compatibility with older `bayleaf` versions, speed, and convenience.
+
+- **Same behavior:** verdicts, exit codes, diagnostics (text and position), summary lines, option defaults, output file names and layout, and the behavior of compiled programs. If Dafny rejects a program or a target, `bayleaf` rejects it too.
+- **Dafny decides:** take expected results from a real Dafny `4.11.0` run, never from `bayleaf` output or from memory.
+- **A difference is a bug:** fix it. Do not document it as intended, and do not add an exception, unless the project owner approves that exception.
+
 ## Compatibility Baseline
 
 - **Golden Oracle:** Dafny `4.11.0` + Boogie `3.5.5` + pinned Z3 (`4.12.1` in CI oracle, `5.5.0` local Homebrew parity).
@@ -18,7 +26,7 @@
 - `crates/bayleaf-boogie`: Boogie `3.5.5` AST, `DafnyPrelude.bpl`, Dafny->Boogie lowering (including lambda lifting).
 - `crates/bayleaf-vc`: CFG, DSA/WP VCGen, `uses {}` pruning, `VCExpr` type erasure, SMT-LIB2 emission, model localization.
 - `crates/bayleaf-prover`: Pure-Rust proof utilities and fast-path prover helpers (no external solver process I/O).
-- `crates/bayleaf-smt`: In-process Z3 workers (native AST or SMT-LIB2) by default, external Z3 pipe orchestration as an override, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 VC cache.
+- `crates/bayleaf-smt`: In-process Z3 workers (each VC as SMT-LIB2 in a new context) by default, external Z3 pipe orchestration as an override, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 VC cache.
 - `crates/bayleaf-codegen`: Target-neutral DAST lowering and multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`).
 - `crates/bayleaf-lsp`: Zero-dependency JSON-RPC stdio LSP server and gutter status provider.
 - `crates/bayleaf-wasm`: `wasm32-unknown-unknown` bindings for in-memory parsing, resolution, formatting, project analysis, Boogie and VC compilation, and report formatting (isolated from `smt`/`driver`/`lsp`/`codegen`).

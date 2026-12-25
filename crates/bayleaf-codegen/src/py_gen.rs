@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir, NewtypeHir, TraitHir,
@@ -10,22 +11,25 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodegenCtx, LoopFrame, NamingConfig, PY_RESERVED, exec_call_args, exec_ctor_args,
-    exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
-    exec_var_decl_inits, is_ghost_stmt_in, merge_or_bindings,
+    CodegenCtx, DAFNY_PY_RENAMED, LoopFrame, NamingConfig, PY_RESERVED, chain_lefts,
+    decimal_digits, exec_call_args, exec_ctor_args, exec_let_bindings, exec_method_outs,
+    exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
+    is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, collect_class_traits,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_char_lit,
-    escape_string_lit, expr_has_tail_fn_call, func_is_callable, infer_enclosing_type_args,
-    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
-    order_emitted_top_consts, owner_type_params, stmts_have_tail_self_call, tail_fn_assign_call,
+    escape_string_lit, expr_has_tail_fn_call, func_is_callable, grounding_ctor,
+    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
+    stmts_have_tail_self_call, tail_fn_assign_call,
 };
 use crate::py_domain::{
     emit_py_forall, emit_py_such_that_stmt, py_comprehension, py_let_such_that, py_quantifier,
 };
 use crate::py_runtime::{PY_PRELUDE, clean_py_int_lit, py_ident, py_string_lit};
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const PY_CFG: NamingConfig = NamingConfig {
     reserved: PY_RESERVED,
@@ -111,22 +115,18 @@ pub fn emit_python(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<St
         .line("sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))");
     g.ctx.blank();
 
-    for dt in &cp.program.datatypes {
+    for dt in (cp.program.datatypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_datatype(&mut g, dt)?;
     }
-    for tr in &cp.program.traits {
+    for tr in (cp.program.traits.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_trait(&mut g, tr)?;
     }
-    for nt in &cp.program.newtypes {
+    for nt in (cp.program.newtypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_newtype(&mut g, nt)?;
     }
-    for cls in &cp.program.classes {
+    for cls in (cp.program.classes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_class(&mut g, cls)?;
     }
-    for c in order_emitted_top_consts(cp, &g.ctx.reachable) {
-        emit_const(&mut g, c)?;
-    }
-    g.ctx.blank();
     for f in &cp.program.functions {
         if f.enclosing_datatype.is_none() && g.ctx.is_fn_emitted(f) {
             emit_function_ex(&mut g, f, false, false, None)?;
@@ -137,58 +137,72 @@ pub fn emit_python(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<St
             emit_method_ex(&mut g, m, false, false, None)?;
         }
     }
+    // Python runs these at once, so all functions that they call must exist before them.
+    for c in order_emitted_top_consts(cp, &g.ctx.reachable) {
+        emit_const(&mut g, c)?;
+    }
 
-    emit_py_main(&mut g, opts);
+    emit_py_main(&mut g, opts)?;
     Ok(g.ctx.writer.finish())
 }
 
-fn emit_py_main(g: &mut PyGen<'_>, opts: &CodegenOptions) {
+impl<'a> TestTarget<'a> for PyGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r"_success = True",
+        try_open: r"try:",
+        catch: &[
+            r"except _DafnyHalt as _e:",
+            r#"    _dafny_print("FAILED\n\t" + str(_e) + "\n")"#,
+            r"    _success = False",
+        ],
+        if_open: (r"if ", r":"),
+        if_else: r"else:",
+        if_close: r"",
+        fail: r"_success = False",
+        finish: (r#"if not _success: raise _DafnyHalt(""#, r#"")"#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        py_expr(self, e)
+    }
+}
+
+fn emit_py_main(g: &mut PyGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     g.ctx.line("if __name__ == \"__main__\":");
     g.ctx.indent();
     if opts.test_mode {
-        g.ctx.line("_passed = 0");
-        g.ctx.line("_failed = 0");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("try:");
-            g.ctx.indent();
-            g.ctx.line(&format!("{mname}()"));
-            g.ctx.line(&format!("print(\"PASS {label}\")"));
-            g.ctx.line("_passed += 1");
-            g.ctx.dedent();
-            g.ctx.line("except Exception as _err:");
-            g.ctx.indent();
-            g.ctx
-                .line(&format!("print(\"FAIL {label}: \" + str(_err))"));
-            g.ctx.line("_failed += 1");
-            g.ctx.dedent();
-        }
-        g.ctx
-            .line("print(f\"Test summary: {_passed} passed, {_failed} failed\")");
-        g.ctx.line("if _failed > 0:");
-        g.ctx.line("    sys.exit(1)");
+        g.ctx.line("def _run_tests(_args):");
+        g.ctx.indent();
+        emit_tests(g)?;
+        g.ctx.dedent();
+        g.ctx.line("_dafny_run_main(_run_tests)");
     } else if let Some(main_m) = g.ctx.cp.main_method {
         let mname = g.ctx.method_name(main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "[\"\"]"
+            "_args"
         } else {
             ""
         };
-        if let Some(cid) = main_m.enclosing_datatype {
-            let cname = g.ctx.ty_name(cid);
-            if main_m.is_static {
-                g.ctx.line(&format!("{cname}.{mname}({arg})"));
-            } else {
-                g.ctx.line(&format!("{cname}().{mname}({arg})"));
-            }
-        } else {
-            g.ctx.line(&format!("{mname}({arg})"));
-        }
+        let callee = match main_m.enclosing_datatype {
+            Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
+            Some(cid) => format!("{}().{mname}", g.ctx.ty_name(cid)),
+            None => mname,
+        };
+        g.ctx
+            .line(&format!("_dafny_run_main(lambda _args: {callee}({arg}))"));
     } else {
         g.ctx.line("pass");
     }
     g.ctx.dedent();
+    Ok(())
 }
 
 fn emit_datatype(g: &mut PyGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
@@ -269,7 +283,7 @@ fn emit_datatype_ctor(
 ) {
     let cname = py_ident(&ctor.name);
     let raw_cname = escape_string_lit(&ctor.name, false);
-    let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
+    let display_name = escape_string_lit(&dt_ctor_display_name(dt, ctor), false);
     let non_ghost_params: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
     let fields: Vec<String> = non_ghost_params.iter().map(|p| py_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost_params
@@ -344,6 +358,20 @@ fn emit_datatype_consts(g: &mut PyGen<'_>, dt: &DatatypeHir) -> Result<(), Strin
             }
         }
     }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = py_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = py_ident(&c.name);
+        let val = py_const_value(g, c)?;
+        g.ctx.line("@property");
+        g.ctx.line(&format!("def {fname}(self): return {val}"));
+    }
     g.type_param_defaults = prev_td;
     Ok(())
 }
@@ -397,6 +425,28 @@ fn emit_static_const_factories(
     }
     g.type_param_defaults = prev_td;
     Ok(())
+}
+
+/// Whether Dafny's Python code loses the value that a constructor gives to this constant.
+///
+/// If a class inherits a constant from a trait and its name is a Python word, the constructor
+/// writes one attribute and the getter reads another. The constant keeps its default value.
+fn is_lost_trait_const(cp: &CompiledProgram<'_>, receiver: &Ty, name: &str) -> bool {
+    let Ty::Class { id, .. } = cp.unwrap_ty(receiver) else {
+        return false;
+    };
+    let Some(class) = cp.classes.get(id) else {
+        return false;
+    };
+    let is_const_of = |id: DefId| {
+        let mut consts = cp.program.consts.iter();
+        consts.any(|c| c.enclosing_type == Some(id) && !c.is_static && c.name == name)
+    };
+    DAFNY_PY_RENAMED.contains(&name)
+        && !is_const_of(class.id)
+        && collect_class_traits(cp, class)
+            .iter()
+            .any(|t| is_const_of(t.id))
 }
 
 fn emit_trait(g: &mut PyGen<'_>, tr: &TraitHir) -> Result<(), String> {
@@ -673,6 +723,8 @@ fn emit_py_iterator_methods(
             std::mem::replace(&mut g.ghost_locals, collect_ghost_locals(&[], &[], body));
         g.ctx.line("def _iter_body(self):");
         g.ctx.indent();
+        // Makes this a generator also if the body has no `yield`.
+        g.ctx.line("if False: yield");
         emit_py_block_body(g, body, &[])?;
         g.ctx.dedent();
         g.ghost_locals = prev_ghost;
@@ -962,7 +1014,7 @@ fn emit_stmt_tail(
             then_branch,
             else_branch,
         } => {
-            let cs = py_guard(g, cond.as_ref())?;
+            let cs = py_guard(g, cond.as_ref(), else_branch.is_some())?;
             g.ctx.line(&format!("if {cs}:"));
             g.ctx.indent();
             emit_stmt_seq(g, then_branch, all_returns, true)?;
@@ -1041,8 +1093,8 @@ fn emit_py_tail_continue(
         let rv = py_expr(g, recv)?;
         let this_s = g.this_name().to_owned();
         if rv != this_s {
-            names.push(this_s);
-            vals.push(rv);
+            names.insert(0, this_s);
+            vals.insert(0, rv);
         }
     }
     if names.len() == 1 {
@@ -1174,6 +1226,7 @@ fn emit_py_labeled_block(
         continue_label: id.clone(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line("try:");
     g.ctx.indent();
@@ -1264,7 +1317,11 @@ fn emit_stmt_inner(
         TypedStmtKind::Match { scrutinee, cases } => {
             emit_match_stmt(g, scrutinee, cases, all_returns)
         }
-        TypedStmtKind::Expect { expr, msg } => emit_py_expect(g, expr, msg.as_ref()),
+        TypedStmtKind::Expect { expr, msg } => {
+            let call = py_expect_call(g, stmt.span, expr, msg.as_ref())?;
+            g.ctx.line(&call);
+            Ok(())
+        }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
         TypedStmtKind::Break { label, count } => {
             emit_py_loop_exit(g, label.as_deref(), *count, false)
@@ -1276,18 +1333,11 @@ fn emit_stmt_inner(
             emit_stmt(g, stmt, all_returns, Some(label.clone()))
         }
         TypedStmtKind::Print(args) => {
-            let ps: Vec<String> = args
-                .iter()
-                .map(|a| {
-                    let s = py_expr(g, a)?;
-                    if is_char_seq(g.ctx.cp, &a.ty) {
-                        Ok(format!("_dafny_print_str({s})"))
-                    } else {
-                        Ok(s)
-                    }
-                })
-                .collect::<Result<_, String>>()?;
-            g.ctx.line(&format!("_dafny_print({})", ps.join(", ")));
+            // Dafny prints each value before it calculates the next one.
+            for a in args {
+                let value = print_arg(g, a)?;
+                g.ctx.line(&format!("_dafny_print({value})"));
+            }
             Ok(())
         }
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {
@@ -1310,6 +1360,8 @@ fn emit_stmt_inner(
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => Ok(()),
@@ -1363,24 +1415,36 @@ fn emit_block_stmt(
     }
 }
 
-fn emit_py_expect(
-    g: &mut PyGen<'_>,
-    expr: &TypedExpr,
-    msg: Option<&TypedExpr>,
-) -> Result<(), String> {
-    let es = py_expr(g, expr)?;
-    match msg {
-        Some(m) => {
-            let ms = py_expr(g, m)?;
-            g.ctx.line(&format!("_dafny_expect({es}, {ms})"));
-        }
-        None => g.ctx.line(&format!("_dafny_expect({es})")),
-    }
-    Ok(())
+/// A value as `print` and a halt show it.
+fn print_arg(g: &mut PyGen<'_>, arg: &TypedExpr) -> Result<String, String> {
+    let s = py_expr(g, arg)?;
+    Ok(match print_form(g.ctx.cp, &arg.ty, true) {
+        PrintForm::Text => format!("_dafny_print_str({s})"),
+        PrintForm::MaybeCharacters => format!("_dafny_print_value({s})"),
+        PrintForm::Value => s,
+    })
 }
 
-fn py_guard(g: &mut PyGen<'_>, cond: Option<&TypedExpr>) -> Result<String, String> {
-    cond.map_or_else(|| Ok("True".to_owned()), |c| py_expr(g, c))
+fn py_expect_call(
+    g: &mut PyGen<'_>,
+    span: bayleaf_core::Span,
+    expr: &TypedExpr,
+    msg: Option<&TypedExpr>,
+) -> Result<String, String> {
+    let es = py_expr(g, expr)?;
+    let ms = match msg {
+        Some(m) => print_arg(g, m)?,
+        None => "\"expectation violation\"".to_owned(),
+    };
+    let at = py_quoted(&g.ctx.cp.halt_prefix(span));
+    Ok(format!("_dafny_expect({es}, {at}, lambda: {ms})"))
+}
+
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn py_guard(g: &mut PyGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    let star_s = if star { "True" } else { "False" };
+    cond.map_or_else(|| Ok(star_s.to_owned()), |c| py_expr(g, c))
 }
 
 fn emit_if_stmt(
@@ -1390,7 +1454,7 @@ fn emit_if_stmt(
     else_branch: Option<&TypedStmt>,
     all_returns: &[VarDeclHir],
 ) -> Result<(), String> {
-    let cs = py_guard(g, cond)?;
+    let cs = py_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if {cs}:"));
     g.ctx.indent();
     emit_py_block_body(g, then_branch, all_returns)?;
@@ -1427,7 +1491,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = py_guard(g, cond)?;
+    let cs = py_guard(g, cond, false)?;
     let id = g.ctx.fresh_tmp("_loop");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1435,6 +1499,7 @@ fn emit_while_stmt(
         continue_label: id.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line("try:");
     g.ctx.indent();
@@ -1474,6 +1539,7 @@ fn emit_for_stmt(
         continue_label: id.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line("try:");
     g.ctx.indent();
@@ -1530,16 +1596,10 @@ fn emit_py_loop_exit(
         g.ctx.line(keyword);
         return Ok(());
     }
-    let target = if let Some(lbl) = label {
-        // Only `break` may target a labelled non-loop statement.
-        g.ctx
-            .loop_stack
-            .iter()
-            .rev()
-            .find(|f| f.dafny_label.as_deref() == Some(lbl) && (f.is_loop || !is_continue))
+    let target = if is_continue {
+        g.ctx.resolve_continue_target(label, count)
     } else {
-        let mut loops = g.ctx.loop_stack.iter().rev().filter(|f| f.is_loop);
-        loops.nth(count.saturating_sub(1))
+        g.ctx.resolve_break_target(label, count)
     };
     let Some(frame) = target else {
         return Err(format!(
@@ -1627,13 +1687,34 @@ fn py_rhs(g: &mut PyGen<'_>, rhs: &TypedAssignRhs, ty: &Ty) -> Result<String, St
     }
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_py(
+    g: &mut PyGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = py_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    g.ctx.line(&format!("{tmp} = {value}"));
+    Ok(tmp)
+}
+
 enum PreparedPyLhs {
     Local(String),
     Field(String, String),
     Index(String, Vec<String>),
 }
 
-fn prepare_py_lhs(g: &mut PyGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedPyLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_py_lhs(
+    g: &mut PyGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedPyLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedPyLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -1641,26 +1722,22 @@ fn prepare_py_lhs(g: &mut PyGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedPyL
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = py_expr(g, receiver)?;
-            g.ctx.line(&format!("{r_tmp} = {rs}"));
+            let r_tmp = hold_py(g, receiver, of_call, "_lr")?;
+            if is_lost_trait_const(g.ctx.cp, &receiver.ty, field) {
+                return Ok(PreparedPyLhs::Field(r_tmp, format!("_{field}_")));
+            }
             Ok(PreparedPyLhs::Field(r_tmp, py_ident(field)))
         }
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = py_expr(g, receiver)?;
-            g.ctx.line(&format!("{r_tmp} = {rs}"));
+            let r_tmp = hold_py(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("0".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = py_expr(g, idx)?;
-                    g.ctx.line(&format!("{it} = {is}"));
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_py(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedPyLhs::Index(r_tmp, idx_tmps))
@@ -1673,7 +1750,6 @@ fn write_py_lhs(g: &mut PyGen<'_>, target: PreparedPyLhs, val: &str) {
         PreparedPyLhs::Local(name) => g.ctx.line(&format!("{name} = {val}")),
         PreparedPyLhs::Field(recv, field) => g.ctx.line(&format!("{recv}.{field} = {val}")),
         PreparedPyLhs::Index(recv, idxs) => {
-            use std::fmt::Write as _;
             let mut chain = String::new();
             for i in &idxs {
                 let _ = write!(chain, "[{i}]");
@@ -1694,15 +1770,42 @@ fn emit_assign(
             continue;
         }
         let Some(r) = rhs.get(i) else { continue };
+        // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+        // constructor can change the heap that the target reads.
+        let first = match lhs {
+            [_] => Some(prepare_py_lhs(g, l, true)?),
+            _ => None,
+        };
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = py_rhs(g, r, l.ty())?;
         g.ctx.line(&format!("{tmp} = {rs}"));
-        pairs.push((prepare_py_lhs(g, l)?, tmp));
+        let target = match first {
+            Some(target) => target,
+            None => prepare_py_lhs(g, l, false)?,
+        };
+        pairs.push((target, tmp));
     }
     for (target, tmp) in pairs {
         write_py_lhs(g, target, &tmp);
     }
     Ok(())
+}
+
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_py_out_targets(
+    g: &mut PyGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedPyLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_py_lhs(g, l, true).map(Some)
+            }
+        })
+        .collect()
 }
 
 fn emit_method_call(
@@ -1753,19 +1856,20 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_py_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&call);
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("{tmp} = {call}"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let val = if exec_outs.len() == 1 {
+        let is_single = targets.len() == 1;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
+                let val = if is_single {
                     tmp.clone()
                 } else {
                     format!("{tmp}[{i}]")
                 };
-                let target = prepare_py_lhs(g, l)?;
                 write_py_lhs(g, target, &val);
             }
         }
@@ -1980,7 +2084,7 @@ fn py_default_datatype(
     let Some(dt) = cp.datatypes.get(&id).copied() else {
         return Ok("None".to_owned());
     };
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = grounding_ctor(cp, dt) else {
         return Ok("None".to_owned());
     };
     let dt_name = g.ctx.ty_name(dt.id);
@@ -1992,7 +2096,7 @@ fn py_default_datatype(
         .zip(args.iter().cloned())
         .collect();
     let mut ctor_args = Vec::new();
-    for p in &ctor.params {
+    for p in ctor.params.iter().filter(|_| !ctor.is_ghost) {
         if !p.is_ghost {
             let pty = if tp_map.is_empty() {
                 p.ty.clone()
@@ -2003,7 +2107,7 @@ fn py_default_datatype(
         }
     }
     let call = format!("{dt_name}.{cname}({})", ctor_args.join(", "));
-    if dt.is_codatatype {
+    if dt.is_codatatype && !ctor.is_ghost {
         Ok(format!("_dafny_lazy(lambda: {call})"))
     } else {
         Ok(call)
@@ -2012,19 +2116,17 @@ fn py_default_datatype(
 
 pub(crate) fn py_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "True" } else { "False" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_py_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "_dafny_real_from_str(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("_dafny_real_from_str(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => Ok(raw_unit.as_ref().map_or_else(
             || format!("_DafnyChar('{}')", escape_char_lit(s, false)),
             |u| format!("_DafnyChar(0x{u:04x})"),
         )),
         TypedExprKind::StringLit(s, raw_units) => Ok(py_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             py_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(g.this_name().to_owned()),
@@ -2196,7 +2298,7 @@ fn py_collection_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, Str
                 return Err("infinite set (`iset`) is not supported in Python codegen".to_owned());
             }
             let es = py_exprs(g, elems)?;
-            Ok(format!("_DafnySet([{}])", es.join(", ")))
+            Ok(format!("_DafnySet.display([{}])", es.join(", ")))
         }
         TypedExprKind::MultiSetDisplay(elems) => {
             let es = py_exprs(g, elems)?;
@@ -2245,46 +2347,30 @@ fn py_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut tmps = Vec::with_capacity(ops.len());
-    let mut arg_exprs = Vec::with_capacity(ops.len());
+    // Nested lambdas evaluate each operand once, and only after the comparisons before it succeed.
     let first_tmp = g.ctx.fresh_tmp("_cr");
-    tmps.push(first_tmp.clone());
-    arg_exprs.push(py_expr(g, first)?);
-
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let mut head = format!("(lambda {first_tmp}: ");
+    let mut tail = format!(")({})", py_expr(g, first)?);
+    let mut operands = vec![(first_tmp, &first.ty)];
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        // Every operand but the last is bound to a temporary so it is evaluated once.
-        let operand = if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = py_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            arg_exprs.push(py_expr(g, rhs)?);
-            tmps.push(tmp.clone());
-            tmp
-        } else {
-            py_expr(g, rhs)?
-        };
-        checks.push(format!(
-            "({})",
-            py_binary_parts(
-                g.ctx.cp,
-                *op,
-                &prev_var,
-                prev_ty,
-                &operand,
-                &rhs.ty,
-                &Ty::Bool
-            )?
-        ));
-        prev_var = operand;
-        prev_ty = &rhs.ty;
+            let _ = write!(head, "(lambda {tmp}: ");
+            tail = format!(")({operand}){tail}");
+            operand = tmp;
+        }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = py_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            let and = if is_last && left == idx { "" } else { " and " };
+            let _ = write!(head, "({cmp}){and}");
+        }
+        operands.push((operand, &rhs.ty));
     }
-    Ok(format!(
-        "(lambda {}: {})({})",
-        tmps.join(", "),
-        checks.join(" and "),
-        arg_exprs.join(", ")
-    ))
+    Ok(head + &tail)
 }
 
 fn py_cast_expr(g: &mut PyGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -2411,6 +2497,10 @@ fn wrap_py_free_captures(
         if !caps.contains(&lname) {
             caps.push(lname);
         }
+    }
+    // A tail call assigns to the receiver, so a closure must keep its own copy.
+    if crate::dast::expr_uses_this(node) {
+        caps.push(g.this_name().to_owned());
     }
     if caps.is_empty() {
         inner_expr.to_owned()
@@ -2891,15 +2981,9 @@ fn py_stmt_expr(g: &mut PyGen<'_>, stmt: &TypedStmt, inner: &TypedExpr) -> Resul
     }
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
-            let es = py_expr(g, expr)?;
+            let call = py_expect_call(g, stmt.span, expr, msg.as_ref())?;
             let ins = py_expr(g, inner)?;
-            match msg {
-                Some(m) => Ok(format!(
-                    "(_dafny_expect({es}, {}), {ins})[1]",
-                    py_expr(g, m)?
-                )),
-                None => Ok(format!("(_dafny_expect({es}), {ins})[1]")),
-            }
+            Ok(format!("({call}, {ins})[1]"))
         }
         TypedStmtKind::Print(args) => {
             let ps = py_exprs(g, args)?;
@@ -2950,14 +3034,8 @@ fn py_stmt_expr(g: &mut PyGen<'_>, stmt: &TypedStmt, inner: &TypedExpr) -> Resul
 fn py_stmt_wrap_expr_str(g: &mut PyGen<'_>, stmt: &TypedStmt, acc: &str) -> Result<String, String> {
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
-            let es = py_expr(g, expr)?;
-            match msg {
-                Some(m) => Ok(format!(
-                    "(_dafny_expect({es}, {}), {acc})[1]",
-                    py_expr(g, m)?
-                )),
-                None => Ok(format!("(_dafny_expect({es}), {acc})[1]")),
-            }
+            let call = py_expect_call(g, stmt.span, expr, msg.as_ref())?;
+            Ok(format!("({call}, {acc})[1]"))
         }
         TypedStmtKind::Print(args) => {
             let ps = py_exprs(g, args)?;
@@ -2974,7 +3052,7 @@ fn py_match_expr(
 ) -> Result<String, String> {
     let sc = py_expr(g, scrutinee)?;
     let scrut_var = g.ctx.fresh_tmp("_pm");
-    let mut acc = "(_dafny_expect(False, \"non-exhaustive match\"))".to_owned();
+    let mut acc = "(_dafny_expect(False, \"\", lambda: \"non-exhaustive match\"))".to_owned();
     for c in cases.iter().rev() {
         g.ctx.register_pattern_aliases(&c.pattern);
         let mut binds = Vec::new();
@@ -3019,6 +3097,10 @@ pub(crate) fn py_is_type_expr(
                 py_bool(*nullable)
             ));
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!("_dafny_is_type_obj(_v, \"{tname}\", False)"));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3041,7 +3123,7 @@ pub(crate) fn py_is_type_expr(
         }
         _ => {}
     }
-    for c in binder_type_constraints(cp, tmp_id, "_v", target) {
+    for c in binder_type_constraints(cp, tmp_id, "_v", target)? {
         conds.push(format!("({})", py_expr(g, &c)?));
     }
     match prev_local {
@@ -3115,7 +3197,7 @@ fn py_binary_parts(
             }
         }
         BinOp::Implies => Ok(format!("((not ({ls})) or ({rs}))")),
-        BinOp::Explies => Ok(format!("(({ls}) or (not ({rs})))")),
+        BinOp::Explies => Ok(format!("((not ({rs})) or ({ls}))")),
         BinOp::And => Ok(format!("(({ls}) and ({rs}))")),
         BinOp::Or => Ok(format!("(({ls}) or ({rs}))")),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => py_cmp_binary(op, lty, ls, rs),

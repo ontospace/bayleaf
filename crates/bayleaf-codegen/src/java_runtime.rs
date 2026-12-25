@@ -177,11 +177,36 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
         @Override public int hashCode() {
-            int h = 0;
-            for (int c : codes) h = ((h << 3) | (h >>> 29)) ^ c;
+            int h = 1;
+            for (int c : codes) h = 31 * h + c;
             return h;
         }
         @Override public String toString() { return rawString(); }
+    }
+
+    // A value of a native type. Java's types have a sign, and Dafny prints the value with that
+    // sign if it does not know the type, for example in a collection.
+    public static final class DafnyUnsigned {
+        public final BigInteger value;
+        private final long bits;
+        private final int width;
+        private DafnyUnsigned(BigInteger value, int width) {
+            this.value = value;
+            this.width = width;
+            this.bits = switch (width) {
+                case 8 -> value.byteValue();
+                case 16 -> value.shortValue();
+                case 32 -> value.intValue();
+                default -> value.longValue();
+            };
+        }
+        public static Object of(Object v, int width) {
+            v = DafnyForce(v);
+            return v instanceof DafnyUnsigned u && u.width == width ? u : new DafnyUnsigned(DafnyInt(v), width);
+        }
+        @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
+        @Override public int hashCode() { return width == 64 ? Long.hashCode(bits) : (int) bits; }
+        @Override public String toString() { return Long.toString(bits); }
     }
 
     public static final class DafnyReal {
@@ -204,15 +229,13 @@ pub const JAVA_PRELUDE: &str = r#"
             BigInteger den = BigInteger.TEN.pow(fp.length());
             return new DafnyReal(num, den);
         }
+        // Uses the least common denominator and does not reduce the result, as Dafny does.
         public DafnyReal add(DafnyReal b) {
-            if (den.equals(b.den)) return new DafnyReal(num.add(b.num), den);
-            if (b.den.remainder(den).signum() == 0) {
-                return new DafnyReal(num.multiply(b.den.divide(den)).add(b.num), b.den);
-            }
-            if (den.remainder(b.den).signum() == 0) {
-                return new DafnyReal(num.add(b.num.multiply(den.divide(b.den))), den);
-            }
-            return new DafnyReal(num.multiply(b.den).add(b.num.multiply(den)), den.multiply(b.den));
+            if (num.signum() == 0) return b;
+            if (b.num.signum() == 0) return this;
+            BigInteger gcd = den.gcd(b.den);
+            BigInteger yy = b.den.divide(gcd);
+            return new DafnyReal(num.multiply(yy).add(b.num.multiply(den.divide(gcd))), den.multiply(yy));
         }
         public DafnyReal sub(DafnyReal b) { return add(new DafnyReal(b.num.negate(), b.den)); }
         public DafnyReal mul(DafnyReal b) { return new DafnyReal(num.multiply(b.num), den.multiply(b.den)); }
@@ -226,7 +249,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return num.multiply(b.den).compareTo(b.num.multiply(den));
         }
         @Override public boolean equals(Object obj) { return obj instanceof DafnyReal r && cmp(r) == 0; }
-        @Override public int hashCode() { return 0; }
+        @Override public int hashCode() { return num.hashCode() + 29 * den.hashCode(); }
         @Override public String toString() {
             if (num.signum() == 0) return "0.0";
             if (den.equals(BigInteger.ONE)) return num.toString() + ".0";
@@ -329,7 +352,11 @@ pub const JAVA_PRELUDE: &str = r#"
             return true;
         }
         @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
-        @Override public int hashCode() { return elems.size(); }
+        @Override public int hashCode() { 
+            int h = 1;
+            for (Object e : elems) h = 31 * h + DafnyHash(e);
+            return h;
+        }
         @Override public String toString() { return DafnyToString(this); }
     }
 
@@ -348,7 +375,7 @@ pub const JAVA_PRELUDE: &str = r#"
         public static DafnySet fromItems(Object... items) { return new DafnySet(Arrays.asList(items)); }
         public int count() { return elems.size(); }
         public boolean contains(Object x) {
-            for (Object e : elems) if (DafnyEq(e, x)) return true;
+            for (Object e : elems) if (DafnyKeyEq(e, x)) return true;
             return false;
         }
         public DafnySet union(DafnySet other) {
@@ -392,7 +419,11 @@ pub const JAVA_PRELUDE: &str = r#"
             };
         }
         @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
-        @Override public int hashCode() { return elems.size(); }
+        @Override public int hashCode() { 
+            int h = 0;
+            for (Object e : elems) h += DafnyHash(e);
+            return h;
+        }
         @Override public String toString() { return DafnyToString(this); }
     }
 
@@ -408,7 +439,7 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         private static void add(List<DafnyPair> pairs, Object k, BigInteger c) {
             for (int i = 0; i < pairs.size(); i++) {
-                if (DafnyEq(pairs.get(i).key, k)) {
+                if (DafnyKeyEq(pairs.get(i).key, k)) {
                     BigInteger nc = ((BigInteger) pairs.get(i).val).add(c);
                     pairs.set(i, new DafnyPair(pairs.get(i).key, nc));
                     return;
@@ -426,7 +457,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return new DafnyMultiSet(ps);
         }
         public BigInteger countOf(Object k) {
-            for (DafnyPair p : pairs) if (DafnyEq(p.key, k)) return (BigInteger) p.val;
+            for (DafnyPair p : pairs) if (DafnyKeyEq(p.key, k)) return (BigInteger) p.val;
             return BigInteger.ZERO;
         }
         public BigInteger totalCount() {
@@ -436,7 +467,7 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         public DafnyMultiSet update(Object k, BigInteger n) {
             ArrayList<DafnyPair> ps = new ArrayList<>();
-            for (DafnyPair p : pairs) if (!DafnyEq(p.key, k)) ps.add(p);
+            for (DafnyPair p : pairs) if (!DafnyKeyEq(p.key, k)) ps.add(p);
             if (n.signum() > 0) ps.add(new DafnyPair(k, n));
             return ofUnique(ps);
         }
@@ -472,7 +503,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return true;
         }
         @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
-        @Override public int hashCode() { return pairs.size(); }
+        @Override public int hashCode() { return DafnyHashPairs(pairs); }
         @Override public String toString() { return DafnyToString(this); }
     }
 
@@ -486,7 +517,7 @@ pub const JAVA_PRELUDE: &str = r#"
         // A later equal key replaces both the key and the value, in place.
         private static void put(List<DafnyPair> entries, Object k, Object v) {
             for (int i = 0; i < entries.size(); i++) {
-                if (DafnyEq(entries.get(i).key, k)) {
+                if (DafnyKeyEq(entries.get(i).key, k)) {
                     entries.set(i, new DafnyPair(k, v));
                     return;
                 }
@@ -499,11 +530,11 @@ pub const JAVA_PRELUDE: &str = r#"
         public static DafnyMap fromPairs(DafnyPair... pairs) { return new DafnyMap(Arrays.asList(pairs)); }
         public int count() { return entries.size(); }
         public boolean contains(Object k) {
-            for (DafnyPair p : entries) if (DafnyEq(p.key, k)) return true;
+            for (DafnyPair p : entries) if (DafnyKeyEq(p.key, k)) return true;
             return false;
         }
         public Object get(Object k) {
-            for (DafnyPair p : entries) if (DafnyEq(p.key, k)) return p.val;
+            for (DafnyPair p : entries) if (DafnyKeyEq(p.key, k)) return p.val;
             throw new RuntimeException("key not found in map");
         }
         public DafnyMap update(Object k, Object v) {
@@ -537,7 +568,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return DafnySet.ofUnique(its);
         }
         @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
-        @Override public int hashCode() { return entries.size(); }
+        @Override public int hashCode() { return DafnyHashPairs(entries); }
         @Override public String toString() { return DafnyToString(this); }
     }
 
@@ -549,7 +580,7 @@ pub const JAVA_PRELUDE: &str = r#"
             for (int i = 0; i < elems.length; i++) if (!DafnyEq(elems[i], other.elems[i])) return false;
             return true;
         }
-        @Override public int hashCode() { return elems.length; }
+        @Override public int hashCode() { return DafnyHashFields(0, elems); }
         @Override public String toString() { return DafnyToString(this); }
     }
 
@@ -563,6 +594,7 @@ pub const JAVA_PRELUDE: &str = r#"
     public abstract static class DafnyDt implements IDafnyTyped {
         public abstract String _dafnyDt();
         public abstract String _tag();
+        public abstract int _tagIndex();
         public abstract String _display();
         public abstract boolean _unwrapped();
         public abstract boolean _isCo();
@@ -571,7 +603,12 @@ pub const JAVA_PRELUDE: &str = r#"
         public abstract Object[] _fieldValues();
         public abstract DafnyDt _dafnyUpdate(DafnyPair... updates);
         @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
-        @Override public int hashCode() { return 0; }
+        @Override public int hashCode() { 
+            // The fields of a codatatype can be infinite.
+            if (_isCo()) return 0;
+            Object[] vals = _fieldValues();
+            return _unwrapped() && vals.length == 1 ? DafnyHash(vals[0]) : DafnyHashFields(_tagIndex(), vals);
+        }
         @Override public String toString() { return DafnyToString(this); }
     }
 
@@ -581,6 +618,7 @@ pub const JAVA_PRELUDE: &str = r#"
     public static BigInteger DafnyInt(Object v) {
         v = DafnyForce(v);
         if (v instanceof BigInteger bi) return bi;
+        if (v instanceof DafnyUnsigned u) return u.value;
         if (v instanceof java.lang.Integer i) return BigInteger.valueOf(i);
         if (v instanceof Long l) return BigInteger.valueOf(l);
         if (v instanceof DafnyChar c) return BigInteger.valueOf(c.code);
@@ -605,12 +643,41 @@ pub const JAVA_PRELUDE: &str = r#"
         throw new ClassCastException("Expected DafnyStr");
     }
 
+    // Dafny's sets and maps use the hash code first, and equal reals can have different ones: 1.0 is
+    // not 2.0 / 2.0 there.
+    static boolean DafnyKeyEq(Object a, Object b) { return DafnyEq(a, b) && DafnySameReals(a, b); }
+    private static boolean DafnySameReals(Object a, Object b) {
+        a = DafnyForce(a);
+        b = DafnyForce(b);
+        if (a == b) return true;
+        if (a instanceof DafnyReal ra && b instanceof DafnyReal rb) {
+            return ra.num.equals(rb.num) && ra.den.equals(rb.den);
+        }
+        if (a instanceof DafnySeq qa && b instanceof DafnySeq qb) {
+            for (int i = 0; i < qa.elems.size(); i++) if (!DafnySameReals(qa.elems.get(i), qb.elems.get(i))) return false;
+        }
+        if (a instanceof DafnyMap ma && b instanceof DafnyMap mb) {
+            for (DafnyPair p : ma.entries) if (!DafnySameReals(p.val, mb.get(p.key))) return false;
+        }
+        if (a instanceof DafnyTuple ta && b instanceof DafnyTuple tb) return DafnySameReals(ta.elems, tb.elems);
+        if (a instanceof DafnyDt da && b instanceof DafnyDt db) {
+            return DafnySameReals(da._fieldValues(), db._fieldValues());
+        }
+        return true;
+    }
+    private static boolean DafnySameReals(Object[] a, Object[] b) {
+        for (int i = 0; i < a.length; i++) if (!DafnySameReals(a[i], b[i])) return false;
+        return true;
+    }
+
     public static boolean DafnyEq(Object a, Object b) {
         if (a == b) return true;
         if (a instanceof BigInteger bia && b instanceof BigInteger bib) return bia.equals(bib);
         if (a instanceof Boolean baa && b instanceof Boolean bbb) return baa.booleanValue() == bbb.booleanValue();
         a = DafnyForce(a);
         b = DafnyForce(b);
+        if (a instanceof DafnyUnsigned ua) a = ua.value;
+        if (b instanceof DafnyUnsigned ub) b = ub.value;
         if (a == b) return true;
         if (a == null || b == null) return false;
         if (a instanceof DafnyArray || b instanceof DafnyArray) return false;
@@ -665,6 +732,8 @@ pub const JAVA_PRELUDE: &str = r#"
         if (a instanceof Boolean baa && b instanceof Boolean bbb) return Boolean.compare(baa, bbb);
         a = DafnyForce(a);
         b = DafnyForce(b);
+        if (a instanceof DafnyUnsigned ua) a = ua.value;
+        if (b instanceof DafnyUnsigned ub) b = ub.value;
         if (a instanceof Boolean ba && b instanceof Boolean bb) return Boolean.compare(ba, bb);
         if ((a instanceof BigInteger || a instanceof java.lang.Integer || a instanceof Long)
             && (b instanceof BigInteger || b instanceof java.lang.Integer || b instanceof Long)) {
@@ -714,23 +783,55 @@ pub const JAVA_PRELUDE: &str = r#"
         return orEq ? dv <= 0 : dv < 0;
     }
 
+    // The hash codes are those of Dafny's runtime, because they give the print order of
+    // collections.
+    public static int DafnyHash(Object v) {
+        v = DafnyForce(v);
+        return v == null ? 0 : v.hashCode();
+    }
+    public static int DafnyHashFields(int tagIndex, Object[] fields) {
+        long hash = 5381;
+        hash = ((hash << 5) + hash) + tagIndex;
+        for (Object f : fields) hash = ((hash << 5) + hash) + DafnyHash(f);
+        return (int) hash;
+    }
+    public static int DafnyHashPairs(List<DafnyPair> pairs) {
+        int h = 0;
+        for (DafnyPair p : pairs) h += DafnyHash(p.key) ^ DafnyHash(p.val);
+        return h;
+    }
+    private record HashKey(int hash) {
+        @Override public boolean equals(Object obj) { return this == obj; }
+        @Override public int hashCode() { return hash; }
+    }
+    // The order of a java.util.HashMap whose keys are the keys of `items`.
+    private static <T> ArrayList<T> DafnyHashOrder(List<T> items, java.util.function.Function<T, Object> key) {
+        java.util.HashMap<HashKey, T> table = new java.util.HashMap<>();
+        for (T item : items) table.put(new HashKey(DafnyHash(key.apply(item))), item);
+        return new ArrayList<>(table.values());
+    }
+
+    // Without Unicode characters a sequence of characters prints as a string, as in Dafny.
+    private static boolean DafnyIsText(DafnySeq q) {
+        for (Object c : q.elems) if (!(c instanceof DafnyChar)) return false;
+        return DafnyLen(q).signum() > 0;
+    }
+
     public static String DafnyToString(Object v) {
         v = DafnyForce(v);
         if (v == null) return "null";
         if (v instanceof Boolean b) return b ? "true" : "false";
         if (v instanceof BigInteger bi) return bi.toString();
+        if (v instanceof DafnyUnsigned u) return u.toString();
         if (v instanceof java.lang.Integer i) return i.toString();
         if (v instanceof Long l) return l.toString();
         if (v instanceof DafnyReal r) return r.toString();
-        if (v instanceof DafnyChar c) return c.toString();
-        if (v instanceof DafnyStr s) return s.seqString();
+        if (v instanceof DafnyChar c) return _unicodeChar ? c.toString() : c.val();
+        if (v instanceof DafnyStr s) return _unicodeChar ? s.seqString() : s.rawString();
+        if (!_unicodeChar && v instanceof DafnySeq q && DafnyIsText(q)) return DafnyStr.fromSeq(q.elems).rawString();
         if (v instanceof String st) return DafnyStr.fromString(st).seqString();
         if (v instanceof DafnySet ds) {
-            ArrayList<Object> sorted = new ArrayList<>(ds.elems);
-            sorted.sort((x, y) -> {
-                java.lang.Integer d = DafnyCmp(x, y);
-                return d == null ? 0 : d;
-            });
+            ArrayList<Object> sorted = DafnyHashOrder(ds.elems, x -> x);
             StringBuilder sb = new StringBuilder("{");
             for (int k = 0; k < sorted.size(); k++) {
                 if (k > 0) sb.append(", ");
@@ -739,11 +840,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return sb.append("}").toString();
         }
         if (v instanceof DafnyMultiSet ms) {
-            ArrayList<DafnyPair> sorted = new ArrayList<>(ms.pairs);
-            sorted.sort((x, y) -> {
-                java.lang.Integer d = DafnyCmp(x.key, y.key);
-                return d == null ? 0 : d;
-            });
+            ArrayList<DafnyPair> sorted = DafnyHashOrder(ms.pairs, p -> p.key);
             StringBuilder sb = new StringBuilder("multiset{");
             boolean first = true;
             for (DafnyPair p : sorted) {
@@ -758,11 +855,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return sb.append("}").toString();
         }
         if (v instanceof DafnyMap mp) {
-            ArrayList<DafnyPair> sorted = new ArrayList<>(mp.entries);
-            sorted.sort((x, y) -> {
-                java.lang.Integer d = DafnyCmp(x.key, y.key);
-                return d == null ? 0 : d;
-            });
+            ArrayList<DafnyPair> sorted = DafnyHashOrder(mp.entries, p -> p.key);
             StringBuilder sb = new StringBuilder("map[");
             for (int k = 0; k < sorted.size(); k++) {
                 if (k > 0) sb.append(", ");
@@ -779,7 +872,7 @@ pub const JAVA_PRELUDE: &str = r#"
             StringBuilder sb = new StringBuilder(dt._display()).append("(");
             for (int k = 0; k < vals.length; k++) {
                 if (k > 0) sb.append(", ");
-                sb.append(strFields.contains(fnames[k]) ? DafnyAsStr(vals[k]).escapedString() : DafnyToString(vals[k]));
+                sb.append(_unicodeChar && strFields.contains(fnames[k]) ? DafnyAsStr(vals[k]).escapedString() : DafnyToString(vals[k]));
             }
             return sb.append(")").toString();
         }
@@ -806,24 +899,29 @@ pub const JAVA_PRELUDE: &str = r#"
         return v.toString();
     }
 
-    public static String DafnyStrRaw(Object v) {
+    // The value in each erased wrapper around `v`.
+    static Object _dafnyUnwrap(Object v) {
         v = DafnyForce(v);
         while (v instanceof DafnyDt dt && dt._unwrapped()) {
             Object[] vals = dt._fieldValues();
             if (vals.length != 1) break;
             v = DafnyForce(vals[0]);
         }
-        if (v instanceof DafnyStr s) return s.rawString();
+        return v;
+    }
+
+    public static String DafnyStrRaw(Object v) {
+        v = _dafnyUnwrap(v);
         if (v instanceof String st) return st;
         if (!_unicodeChar && v instanceof DafnyChar c) return c.val();
         return DafnyToString(v);
     }
 
+    // The text of a string, as a Java string.
     public static Object DafnyPrintStr(Object v) {
-        v = DafnyForce(v);
-        if (v instanceof DafnyStr s) return s;
-        if (v instanceof DafnySeq q) return DafnyStr.fromSeq(q.elems);
-        return v;
+        v = _dafnyUnwrap(v);
+        if (v instanceof DafnySeq q) v = DafnyStr.fromSeq(q.elems);
+        return v instanceof DafnyStr s ? s.rawString() : v;
     }
 
     public static void DafnyPrint(Object... args) {
@@ -965,8 +1063,23 @@ pub const JAVA_PRELUDE: &str = r#"
         if (a instanceof DafnyMultiSet msa && b instanceof DafnyMultiSet msb) return msa.isDisjoint(msb);
         return true;
     }
-    public static void DafnyExpect(boolean cond, Object msg) {
-        if (!cond) throw new RuntimeException(DafnyStrRaw(msg));
+    /** A failed `expect`. */
+    public static final class DafnyHalt extends RuntimeException {
+        public DafnyHalt(String message) { super(message); }
+    }
+    public static void DafnyRunMain(Runnable main) {
+        try {
+            main.run();
+        } catch (DafnyHalt e) {
+            System.out.println("[Program halted] " + e.getMessage());
+            System.exit(1);
+        }
+    }
+    public static Object DafnyMainArgs(String[] args) {
+        Object[] all = new Object[args.length + 1];
+        all[0] = DafnyStr.fromString("java");
+        for (int i = 0; i < args.length; i++) all[i + 1] = DafnyStr.fromString(args[i]);
+        return DafnySeq.fromItems(all);
     }
     public static boolean DafnyIsTypeObj(Object v, String tname, boolean nullable) {
         if (v == null) return nullable;
@@ -975,7 +1088,7 @@ pub const JAVA_PRELUDE: &str = r#"
     }
     public static Iterable<Object> DafnyIterColl(Object c) {
         c = DafnyForce(c);
-        if (c instanceof DafnySet s) return s.elems;
+        if (c instanceof DafnySet s) return DafnyHashOrder(s.elems, x -> x);
         if (c instanceof DafnySeq q) return q.elems;
         if (c instanceof DafnyStr st) {
             ArrayList<Object> list = new ArrayList<>(st.codes.length);
@@ -984,12 +1097,12 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         if (c instanceof DafnyMap m) {
             ArrayList<Object> list = new ArrayList<>(m.entries.size());
-            for (DafnyPair p : m.entries) list.add(p.key);
+            for (DafnyPair p : DafnyHashOrder(m.entries, e -> e.key)) list.add(p.key);
             return list;
         }
         if (c instanceof DafnyMultiSet ms) {
             ArrayList<Object> list = new ArrayList<>(ms.pairs.size());
-            for (DafnyPair p : ms.pairs) if (((BigInteger) p.val).signum() > 0) list.add(p.key);
+            for (DafnyPair p : DafnyHashOrder(ms.pairs, e -> e.key)) if (((BigInteger) p.val).signum() > 0) list.add(p.key);
             return list;
         }
         return java.util.Collections.emptyList();

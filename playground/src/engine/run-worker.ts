@@ -16,6 +16,8 @@ self.onmessage = (event: MessageEvent<RunRequest>) => {
 
   const processShim = {
     exitCode: 0,
+    // The generated `main` passes these to `Main(args: seq<string>)`.
+    argv: ["node", "main.js"],
     stdout: {
       write(chunk: unknown) {
         post({ type: "stdout", text: String(chunk) })

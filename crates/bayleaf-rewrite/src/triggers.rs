@@ -371,6 +371,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 rewrite_expr_quantifiers(v, ctx);
@@ -378,6 +379,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
         }
         TypedStmtKind::Label { stmt: inner, .. } => rewrite_stmt(inner, ctx),
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -400,6 +402,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => rewrite_expr_quantifiers(e, ctx),
         TypedExprKind::Binary { left, right, .. }
@@ -706,14 +709,14 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                 rewrite_expr_quantifiers(i, ctx);
             }
         }
-        TypedExprKind::ConstRef(_, _, Some(r)) => rewrite_expr_quantifiers(r, ctx),
+        TypedExprKind::ConstRef(_, _, Some(r), _) => rewrite_expr_quantifiers(r, ctx),
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Error
@@ -1127,7 +1130,9 @@ fn subst_expr_by_key_in_place(expr: &mut TypedExpr, sub_map: &HashMap<String, Ty
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
             subst_expr_by_key_in_place(e, sub_map);
         }
@@ -1443,7 +1448,8 @@ fn collect_trigger_candidates(
         | TypedExprKind::MultiSetFrom(inner)
         | TypedExprKind::RealFloor(inner)
         | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::Allocated(inner) => {
+        | TypedExprKind::Allocated(inner)
+        | TypedExprKind::Assigned(inner) => {
             collect_trigger_candidates(inner, bound, out);
         }
         TypedExprKind::Old {
@@ -1513,7 +1519,10 @@ fn collect_trigger_candidates(
                 collect_trigger_candidates(i, bound, out);
             }
         }
-        TypedExprKind::ConstRef(_, _, Some(r)) => collect_trigger_candidates(r, bound, out),
+        TypedExprKind::ConstRef(_, _, Some(r), _) => {
+            push_candidate(expr, bound, out);
+            collect_trigger_candidates(r, bound, out);
+        }
         // Do not descend into inner quantifiers, lambdas, comprehensions, or stmt-exprs when
         // finding triggers for an outer quantifier.
         TypedExprKind::Quantifier { .. }
@@ -1526,7 +1535,7 @@ fn collect_trigger_candidates(
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -1857,6 +1866,7 @@ fn collect_free_locals_stmt(
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 collect_free_locals(v, target, out);
@@ -1867,6 +1877,7 @@ fn collect_free_locals_stmt(
             collect_free_locals_stmt(inner, &mut scoped, out);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -1894,6 +1905,7 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => collect_free_locals(e, target, out),
         TypedExprKind::Binary { left, right, .. }
@@ -2106,13 +2118,13 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
                 collect_free_locals(i, target, out);
             }
         }
-        TypedExprKind::ConstRef(_, _, Some(r)) => collect_free_locals(r, target, out),
+        TypedExprKind::ConstRef(_, _, Some(r), _) => collect_free_locals(r, target, out),
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -2214,6 +2226,7 @@ fn for_each_subterm_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => f(e),
         TypedExprKind::Binary { left, right, .. }
@@ -2349,7 +2362,7 @@ fn for_each_subterm_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
                 f(i);
             }
         }
-        TypedExprKind::ConstRef(_, _, Some(r)) => f(r),
+        TypedExprKind::ConstRef(_, _, Some(r), _) => f(r),
         _ => {}
     }
 }
@@ -2390,6 +2403,7 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => uses_arith_on_bound(e, bound),
         TypedExprKind::Binary { left, right, .. }
@@ -2508,7 +2522,7 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
             dims.iter().any(|d| uses_arith_on_bound(d, bound))
                 || init.as_ref().is_some_and(|i| uses_arith_on_bound(i, bound))
         }
-        TypedExprKind::ConstRef(_, _, Some(r)) => uses_arith_on_bound(r, bound),
+        TypedExprKind::ConstRef(_, _, Some(r), _) => uses_arith_on_bound(r, bound),
         TypedExprKind::Quantifier { .. }
         | TypedExprKind::Lambda { .. }
         | TypedExprKind::SetComprehension { .. }
@@ -2519,7 +2533,7 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -2590,6 +2604,15 @@ fn is_field_trigger(expr: &TypedExpr) -> bool {
 pub(crate) fn write_canonical_expr_key(out: &mut String, expr: &TypedExpr) {
     let mut binders = Vec::new();
     write_expr_key(out, expr, &mut binders);
+}
+
+/// The type arguments of the owner of a const or function; nothing if the owner is not generic.
+fn write_owner_args_key(out: &mut String, owner_args: &[Ty]) {
+    if !owner_args.is_empty() {
+        out.push('<');
+        write_ty_list_key(out, owner_args);
+        out.push('>');
+    }
 }
 
 fn write_ty_list_key(out: &mut String, tys: &[Ty]) {
@@ -2999,6 +3022,14 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             out.push(')');
         }
+        TypedStmtKind::Modify {
+            frames,
+            is_block_start,
+        } => {
+            let _ = write!(out, "modify({is_block_start};");
+            write_comma_exprs_key(out, frames, binders);
+            out.push(')');
+        }
         TypedStmtKind::ExprStmt(e) => {
             out.push_str("expr(");
             write_expr_key(out, e, binders);
@@ -3153,10 +3184,19 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             out.push(')');
         }
         TypedStmtKind::Hide { .. } => out.push_str("hide;"),
-        TypedStmtKind::Reveal { targets, labels } => {
+        TypedStmtKind::ConstructorDivider => out.push_str("new;"),
+        TypedStmtKind::Reveal {
+            targets,
+            consts,
+            labels,
+        } => {
             out.push_str("reveal(");
             for t in targets {
                 let _ = write!(out, "{},", t.0);
+            }
+            for c in consts {
+                write_expr_key(out, c, binders);
+                out.push(',');
             }
             for l in labels {
                 let _ = write!(out, "{l},");
@@ -3280,8 +3320,9 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             let _ = write!(out, "s:{s:?}:{raw:?}");
         }
         TypedExprKind::Local(id, _) => write_local_ref_key(out, *id, binders),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, owner_args) => {
             let _ = write!(out, "K{}", id.0);
+            write_owner_args_key(out, owner_args);
             if let Some(r) = receiver {
                 out.push('(');
                 write_expr_key(out, r, binders);
@@ -3451,12 +3492,15 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
         }
         TypedExprKind::FunctionCall {
             func,
+            owner_args,
             type_args,
             receiver,
             prefix_k,
             args,
         } => {
-            let _ = write!(out, "call({}[", func.0);
+            let _ = write!(out, "call({}", func.0);
+            write_owner_args_key(out, owner_args);
+            out.push('[');
             write_ty_list_key(out, type_args);
             out.push_str("](");
             if let Some(k) = prefix_k {
@@ -3675,6 +3719,11 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
         }
         TypedExprKind::Fresh { at_label, expr: e } => {
             let _ = write!(out, "fresh({at_label:?},");
+            write_expr_key(out, e, binders);
+            out.push(')');
+        }
+        TypedExprKind::Assigned(e) => {
+            out.push_str("assigned(");
             write_expr_key(out, e, binders);
             out.push(')');
         }

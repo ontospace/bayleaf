@@ -15,6 +15,12 @@ const CS_OBJECT_MEMBERS: &[&str] = &[
     "Main",
 ];
 
+/// The C# name of a field, constant or destructor. C# does not allow a member with the name of its
+/// enclosing type, and Dafny does, so the prefix keeps the two apart.
+pub fn cs_member_ident(raw: &str) -> String {
+    format!("_m_{}", sanitize_ident(raw, CS_RESERVED))
+}
+
 pub fn cs_ident(raw: &str) -> String {
     let s = sanitize_ident(raw, CS_RESERVED);
     if CS_OBJECT_MEMBERS.contains(&s.as_str()) {
@@ -234,16 +240,20 @@ pub const CS_PRELUDE: &str = r#"
             var den = BigInteger.Pow(10, fp.Length);
             return new DafnyReal(num, den);
         }
+        // Uses the least common denominator and does not reduce the result, as Dafny does.
         public DafnyReal Add(DafnyReal b) {
-            if (Den == b.Den) return new DafnyReal(Num + b.Num, Den);
-            if (b.Den % Den == 0) return new DafnyReal(Num * (b.Den / Den) + b.Num, b.Den);
-            if (Den % b.Den == 0) return new DafnyReal(Num + b.Num * (Den / b.Den), Den);
-            return new DafnyReal(Num * b.Den + b.Num * Den, Den * b.Den);
+            if (Num.IsZero) return b;
+            if (b.Num.IsZero) return this;
+            var gcd = BigInteger.GreatestCommonDivisor(Den, b.Den);
+            var yy = b.Den / gcd;
+            return new DafnyReal(Num * yy + b.Num * (Den / gcd), Den * yy);
         }
         public DafnyReal Sub(DafnyReal b) => Add(new DafnyReal(-b.Num, b.Den));
         public DafnyReal Mul(DafnyReal b) => new DafnyReal(Num * b.Num, Den * b.Den);
         public DafnyReal Div(DafnyReal b) => new DafnyReal(Num * b.Den, Den * b.Num);
         public DafnyReal Neg() => new DafnyReal(-Num, Den);
+        public override bool Equals(object? obj) => DafnyEq(this, obj);
+        public override int GetHashCode() => Num.GetHashCode() + 29 * Den.GetHashCode();
         public BigInteger Floor() {
             var q = BigInteger.Divide(Num, Den);
             var r = BigInteger.Remainder(Num, Den);
@@ -355,13 +365,23 @@ pub const CS_PRELUDE: &str = r#"
             return true;
         }
         public override bool Equals(object? obj) => DafnyEq(this, obj);
-        public override int GetHashCode() => Elems.Count;
+        public override int GetHashCode() {
+            int hashCode = 0;
+            foreach (var e in Elems) hashCode = (hashCode << 3) | (hashCode >> 29) ^ DafnyHash(e);
+            return hashCode;
+        }
         public override string ToString() => DafnyToString(this);
     }
 
     public sealed class DafnySet {
         public readonly List<object?> Elems;
         public DafnySet() { Elems = new List<object?>(); }
+        public override bool Equals(object? obj) => DafnyEq(this, obj);
+        public override int GetHashCode() {
+            int hashCode = 1;
+            foreach (var e in Elems) hashCode *= DafnyHash(e) + 3;
+            return hashCode;
+        }
         public DafnySet(IEnumerable<object?> items) {
             Elems = new List<object?>();
             foreach (var item in items) {
@@ -374,7 +394,7 @@ pub const CS_PRELUDE: &str = r#"
         public static DafnySet FromItems(params object?[] items) => new DafnySet(items);
         public int Count => Elems.Count;
         public bool Contains(object? x) {
-            foreach (var e in Elems) if (DafnyEq(e, x)) return true;
+            foreach (var e in Elems) if (DafnyKeyEq(e, x)) return true;
             return false;
         }
         public DafnySet Union(DafnySet other) {
@@ -416,6 +436,8 @@ pub const CS_PRELUDE: &str = r#"
 
     public sealed class DafnyMultiSet {
         public readonly List<(object? Key, BigInteger Count)> Pairs;
+        public override bool Equals(object? obj) => DafnyEq(this, obj);
+        public override int GetHashCode() => DafnyHashPairs(Pairs.ConvertAll(p => (p.Key, (object?)p.Count)));
         public DafnyMultiSet() { Pairs = new List<(object?, BigInteger)>(); }
         public DafnyMultiSet(IEnumerable<(object?, BigInteger)> pairs) {
             Pairs = new List<(object?, BigInteger)>();
@@ -425,7 +447,7 @@ pub const CS_PRELUDE: &str = r#"
         }
         private static void Add(List<(object? Key, BigInteger Count)> pairs, object? k, BigInteger c) {
             for (int i = 0; i < pairs.Count; i++) {
-                if (DafnyEq(pairs[i].Key, k)) {
+                if (DafnyKeyEq(pairs[i].Key, k)) {
                     pairs[i] = (pairs[i].Key, pairs[i].Count + c);
                     return;
                 }
@@ -442,7 +464,7 @@ pub const CS_PRELUDE: &str = r#"
             return new DafnyMultiSet(ps);
         }
         public BigInteger CountOf(object? k) {
-            foreach (var (ek, ec) in Pairs) if (DafnyEq(ek, k)) return ec;
+            foreach (var (ek, ec) in Pairs) if (DafnyKeyEq(ek, k)) return ec;
             return BigInteger.Zero;
         }
         public BigInteger TotalCount {
@@ -454,7 +476,7 @@ pub const CS_PRELUDE: &str = r#"
         }
         public DafnyMultiSet Update(object? k, BigInteger n) {
             var ps = new List<(object?, BigInteger)>();
-            foreach (var (ek, ec) in Pairs) if (!DafnyEq(ek, k)) ps.Add((ek, ec));
+            foreach (var (ek, ec) in Pairs) if (!DafnyKeyEq(ek, k)) ps.Add((ek, ec));
             if (n > 0) ps.Add((k, n));
             return OfUnique(ps);
         }
@@ -491,6 +513,8 @@ pub const CS_PRELUDE: &str = r#"
 
     public sealed class DafnyMap {
         public readonly List<(object? Key, object? Val)> Entries;
+        public override bool Equals(object? obj) => DafnyEq(this, obj);
+        public override int GetHashCode() => DafnyHashPairs(Entries);
         public DafnyMap() { Entries = new List<(object?, object?)>(); }
         public DafnyMap(IEnumerable<(object?, object?)> entries) {
             Entries = new List<(object?, object?)>();
@@ -499,7 +523,7 @@ pub const CS_PRELUDE: &str = r#"
         // A later equal key replaces both the key and the value, in place.
         private static void Put(List<(object? Key, object? Val)> entries, object? k, object? v) {
             for (int i = 0; i < entries.Count; i++) {
-                if (DafnyEq(entries[i].Key, k)) {
+                if (DafnyKeyEq(entries[i].Key, k)) {
                     entries[i] = (k, v);
                     return;
                 }
@@ -511,11 +535,11 @@ pub const CS_PRELUDE: &str = r#"
         private static DafnyMap OfUnique(List<(object? Key, object? Val)> unique) => new DafnyMap(unique, true);
         public int Count => Entries.Count;
         public bool Contains(object? k) {
-            foreach (var (ek, _) in Entries) if (DafnyEq(ek, k)) return true;
+            foreach (var (ek, _) in Entries) if (DafnyKeyEq(ek, k)) return true;
             return false;
         }
         public object? Get(object? k) {
-            foreach (var (ek, ev) in Entries) if (DafnyEq(ek, k)) return ev;
+            foreach (var (ek, ev) in Entries) if (DafnyKeyEq(ek, k)) return ev;
             throw new KeyNotFoundException();
         }
         public DafnyMap Update(object? k, object? v) {
@@ -558,7 +582,8 @@ pub const CS_PRELUDE: &str = r#"
             }
             return true;
         }
-        public override int GetHashCode() => Elems.Length;
+        public override int GetHashCode() =>
+            _optimizeWrappers && Elems.Length == 1 ? DafnyHash(Elems[0]) : DafnyHashFields(0, Elems);
         public override string ToString() => DafnyToString(this);
     }
 
@@ -576,6 +601,7 @@ pub const CS_PRELUDE: &str = r#"
     public abstract class DafnyDt : IDafnyTyped {
         public abstract string _dafnyDt { get; }
         public abstract string _tag { get; }
+        public abstract int _tagIndex { get; }
         public abstract string _display { get; }
         public abstract bool _unwrapped { get; }
         public abstract bool _isCo { get; }
@@ -585,7 +611,12 @@ pub const CS_PRELUDE: &str = r#"
         public abstract object?[] _fieldValues();
         public abstract DafnyDt _dafnyUpdate(params (string Key, object? Val)[] updates);
         public override bool Equals(object? obj) => DafnyEq(this, obj);
-        public override int GetHashCode() => 0;
+        public override int GetHashCode() {
+            // The fields of a codatatype can be infinite.
+            if (_isCo) return 0;
+            var vals = _fieldValues();
+            return _unwrapped && vals.Length == 1 ? DafnyHash(vals[0]) : DafnyHashFields(_tagIndex, vals);
+        }
         public override string ToString() => DafnyToString(this);
     }
 
@@ -615,6 +646,27 @@ pub const CS_PRELUDE: &str = r#"
         if (v is DafnySeq q) return DafnyStr.FromSeq(q.Elems);
         if (v is string st) return DafnyStr.FromString(st);
         throw new InvalidCastException("Expected DafnyStr");
+    }
+
+    // Dafny's sets and maps use the hash code first, and equal reals can have different ones: 1.0 is
+    // not 2.0 / 2.0 there.
+    static bool DafnyKeyEq(object? a, object? b) => DafnyEq(a, b) && DafnySameReals(a, b);
+    private static bool DafnySameReals(object? a, object? b) {
+        a = DafnyForce(a);
+        b = DafnyForce(b);
+        if (ReferenceEquals(a, b)) return true;
+        if (a is DafnyReal ra && b is DafnyReal rb) return ra.Num == rb.Num && ra.Den == rb.Den;
+        if (a is DafnySeq qa && b is DafnySeq qb) {
+            for (int i = 0; i < qa.Elems.Count; i++) if (!DafnySameReals(qa.Elems[i], qb.Elems[i])) return false;
+        }
+        if (a is DafnyMap ma && b is DafnyMap mb) {
+            foreach (var (k, v) in ma.Entries) if (!DafnySameReals(v, mb.Get(k))) return false;
+        }
+        object?[] va = [], vb = [];
+        if (a is DafnyTuple ta && b is DafnyTuple tb) { va = ta.Elems; vb = tb.Elems; }
+        if (a is DafnyDt da && b is DafnyDt db) { va = da._fieldValues(); vb = db._fieldValues(); }
+        for (int i = 0; i < va.Length; i++) if (!DafnySameReals(va[i], vb[i])) return false;
+        return true;
     }
 
     public static bool DafnyEq(object? a, object? b) {
@@ -715,6 +767,31 @@ pub const CS_PRELUDE: &str = r#"
         return orEq ? d <= 0 : d < 0;
     }
 
+    // The hash codes are those of Dafny's runtime, because they give the print order of
+    // collections.
+    public static int DafnyHash(object? v) {
+        v = DafnyForce(v);
+        return v is null ? 1001 : v.GetHashCode();
+    }
+    public static int DafnyHashFields(int tagIndex, object?[] fields) {
+        ulong hash = 5381;
+        hash = unchecked((hash << 5) + hash + (ulong)tagIndex);
+        foreach (var f in fields) hash = unchecked((hash << 5) + hash + (ulong)DafnyHash(f));
+        return unchecked((int)hash);
+    }
+    public static int DafnyHashPairs(List<(object? Key, object? Val)> pairs) {
+        int hashCode = 1;
+        foreach (var (k, v) in pairs) {
+            int key = DafnyHash(k);
+            key = (key << 3) | (key >> 29) ^ DafnyHash(v);
+            hashCode *= key + 3;
+        }
+        return hashCode;
+    }
+    // Null comes first, and values with equal hash codes stay in insertion order.
+    private static IEnumerable<T> DafnyHashOrder<T>(IEnumerable<T> items, Func<T, object?> key) =>
+        items.OrderBy(x => key(x) is null ? 0 : 1).ThenBy(x => DafnyHash(key(x)));
+
     public static string DafnyToString(object? v) {
         v = DafnyForce(v);
         if (v is null) return "null";
@@ -723,36 +800,25 @@ pub const CS_PRELUDE: &str = r#"
         if (v is int i) return i.ToString();
         if (v is long l) return l.ToString();
         if (v is DafnyReal r) return r.ToString();
-        if (v is DafnyChar c) return c.ToString();
-        if (v is DafnyStr s) return s.SeqString();
+        if (v is DafnyChar c) return _unicodeChar ? c.ToString() : c.Val;
+        if (v is DafnyStr s) return _unicodeChar ? s.SeqString() : s.RawString();
+        // Without Unicode characters a sequence of characters prints as a string, as in Dafny.
+        if (!_unicodeChar && v is DafnySeq q && q.Elems.Any() && q.Elems.All(e => e is DafnyChar)) return DafnyStr.FromSeq(q.Elems).RawString();
         if (v is string st) return DafnyStr.FromString(st).SeqString();
         if (v is DafnySet ds) {
-            var sorted = new List<object?>(ds.Elems);
-            sorted.Sort((x, y) => {
-                int hx = x is null ? 1001 : x.GetHashCode();
-                int hy = y is null ? 1001 : y.GetHashCode();
-                int hc = hx.CompareTo(hy);
-                return hc != 0 ? hc : (DafnyCmp(x, y) ?? 0);
-            });
-            var parts = new string[sorted.Count];
-            for (int k = 0; k < sorted.Count; k++) parts[k] = DafnyToString(sorted[k]);
-            return "{" + string.Join(", ", parts) + "}";
+            return "{" + string.Join(", ", DafnyHashOrder(ds.Elems, x => x).Select(DafnyToString)) + "}";
         }
         if (v is DafnyMultiSet ms) {
-            var sorted = new List<(object? Key, BigInteger Count)>(ms.Pairs);
-            sorted.Sort((x, y) => DafnyCmp(x.Key, y.Key) ?? 0);
             var parts = new List<string>();
-            foreach (var (key, cnt) in sorted) {
+            foreach (var (key, cnt) in DafnyHashOrder(ms.Pairs, p => p.Key)) {
                 var ks = DafnyToString(key);
                 for (BigInteger j = 0; j < cnt; j++) parts.Add(ks);
             }
             return "multiset{" + string.Join(", ", parts) + "}";
         }
         if (v is DafnyMap mp) {
-            var sorted = new List<(object? Key, object? Val)>(mp.Entries);
-            sorted.Sort((x, y) => DafnyCmp(x.Key, y.Key) ?? 0);
-            var parts = new string[sorted.Count];
-            for (int k = 0; k < sorted.Count; k++) parts[k] = DafnyToString(sorted[k].Key) + " := " + DafnyToString(sorted[k].Val);
+            var parts = DafnyHashOrder(mp.Entries, p => p.Key)
+                .Select(p => DafnyToString(p.Key) + " := " + DafnyToString(p.Val));
             return "map[" + string.Join(", ", parts) + "]";
         }
         if (v is DafnyDt dt) {
@@ -761,7 +827,7 @@ pub const CS_PRELUDE: &str = r#"
             if (dt._isCo || vals.Length == 0) return dt._display;
             var parts = new string[vals.Length];
             for (int k = 0; k < vals.Length; k++) {
-                parts[k] = dt._strFields.Contains(dt._fieldNames[k]) ? DafnyAsStr(vals[k]).EscapedString() : DafnyToString(vals[k]);
+                parts[k] = _unicodeChar && dt._strFields.Contains(dt._fieldNames[k]) ? DafnyAsStr(vals[k]).EscapedString() : DafnyToString(vals[k]);
             }
             return dt._display + "(" + string.Join(", ", parts) + ")";
         }
@@ -780,24 +846,29 @@ pub const CS_PRELUDE: &str = r#"
         return v.ToString() ?? "";
     }
 
-    public static string DafnyStrRaw(object? v) {
+    // The value in each erased wrapper around `v`.
+    static object? _dafnyUnwrap(object? v) {
         v = DafnyForce(v);
         while (v is DafnyDt dt && dt._unwrapped) {
             var vals = dt._fieldValues();
             if (vals.Length != 1) break;
             v = DafnyForce(vals[0]);
         }
-        if (v is DafnyStr s) return s.RawString();
+        return v;
+    }
+
+    public static string DafnyStrRaw(object? v) {
+        v = _dafnyUnwrap(v);
         if (v is string st) return st;
         if (!_unicodeChar && v is DafnyChar c) return c.Val;
         return DafnyToString(v);
     }
 
+    // The text of a string, as a C# string.
     public static object? DafnyPrintStr(object? v) {
-        v = DafnyForce(v);
-        if (v is DafnyStr s) return s;
-        if (v is DafnySeq q) return DafnyStr.FromSeq(q.Elems);
-        return v;
+        v = _dafnyUnwrap(v);
+        if (v is DafnySeq q) v = DafnyStr.FromSeq(q.Elems);
+        return v is DafnyStr s ? s.RawString() : v;
     }
 
     public static void DafnyPrint(params object?[] args) {
@@ -939,8 +1010,24 @@ pub const CS_PRELUDE: &str = r#"
         if (a is DafnyMultiSet msa && b is DafnyMultiSet msb) return msa.IsDisjoint(msb);
         return true;
     }
-    public static void DafnyExpect(bool cond, object? msg) {
-        if (!cond) throw new Exception(DafnyStrRaw(msg));
+    /// <summary>A failed `expect`.</summary>
+    public sealed class DafnyHalt : Exception {
+        public DafnyHalt(string message) : base(message) { }
+    }
+    public static int DafnyRunMain(Action main) {
+        try {
+            main();
+            return 0;
+        } catch (DafnyHalt e) {
+            Console.WriteLine("[Program halted] " + e.Message);
+            return 1;
+        }
+    }
+    public static object? DafnyMainArgs(string[] args) {
+        var all = new object?[args.Length + 1];
+        all[0] = DafnyStr.FromString("dotnet");
+        for (var i = 0; i < args.Length; i++) all[i + 1] = DafnyStr.FromString(args[i]);
+        return DafnySeq.FromItems(all);
     }
     public static bool DafnyIsTypeObj(object? v, string tname, bool nullable) {
         if (v is null) return nullable;
@@ -949,7 +1036,7 @@ pub const CS_PRELUDE: &str = r#"
     }
     public static IEnumerable<object?> DafnyIterColl(object? c) {
         c = DafnyForce(c);
-        if (c is DafnySet s) return s.Elems;
+        if (c is DafnySet s) return DafnyHashOrder(s.Elems, x => x);
         if (c is DafnySeq q) return q.Elems;
         if (c is DafnyStr st) {
             var list = new List<object?>(st.Codes.Length);
@@ -958,12 +1045,12 @@ pub const CS_PRELUDE: &str = r#"
         }
         if (c is DafnyMap m) {
             var list = new List<object?>(m.Entries.Count);
-            foreach (var (k, _) in m.Entries) list.Add(k);
+            foreach (var (k, _) in DafnyHashOrder(m.Entries, p => p.Key)) list.Add(k);
             return list;
         }
         if (c is DafnyMultiSet ms) {
             var list = new List<object?>(ms.Pairs.Count);
-            foreach (var (k, cnt) in ms.Pairs) if (cnt > 0) list.Add(k);
+            foreach (var (k, cnt) in DafnyHashOrder(ms.Pairs, p => p.Key)) if (cnt > 0) list.Add(k);
             return list;
         }
         return Array.Empty<object?>();

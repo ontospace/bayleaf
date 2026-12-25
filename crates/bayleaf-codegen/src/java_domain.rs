@@ -6,8 +6,9 @@ use bayleaf_resolve::types::{LocalId, Ty};
 use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
-    BinderDomain, binder_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    expr_mentions_any_local, extract_binder_domain, quantifier_domain_parts, unwrap_single_assign,
+    BinderDomain, SearchLimit, SearchSyntax, binders_type_constraints, collect_conjuncts,
+    empty_collection_quantifier, extract_binder_domain, quantifier_domain_parts,
+    search_needs_limit, split_binder_guards, split_type_guards, unwrap_single_assign,
 };
 use crate::java_gen::{
     JavaGen, emit_stmt, java_capture, java_default, java_expr, java_exprs, java_field_owner,
@@ -107,6 +108,12 @@ fn emit_java_domain_step(
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
         | BinderDomain::IntUnbounded => emit_java_int_domain_step(g, dom, cand_var, opens)?,
+        BinderDomain::Exact(value) => {
+            let vs = java_expr(g, value)?;
+            opens.push(format!(
+                "for (Object {cand_var} : new Object[]{{ {vs} }}) {{"
+            ));
+        }
         BinderDomain::Bool => {
             opens.push(format!(
                 "for (Object {cand_var} : new Object[]{{ false, true }}) {{"
@@ -168,6 +175,12 @@ fn binder_ids(binders: &[(LocalId, String, Ty)]) -> HashSet<LocalId> {
     binders.iter().map(|(id, _, _)| *id).collect()
 }
 
+const JAVA_SEARCH: SearchSyntax = SearchSyntax {
+    start: "for (long $l = 5; ; $l *= 2) {",
+    count: "long $c = $l;",
+    check: "if ($c == 0) break; $c--;",
+};
+
 type JavaDomainBodyFn<'a> = dyn FnMut(&mut JavaGen<'_>, &[String]) -> Result<String, String> + 'a;
 
 fn emit_java_domain_loops(
@@ -177,13 +190,16 @@ fn emit_java_domain_loops(
     assign_existing: bool,
     inner_body: &mut JavaDomainBodyFn<'_>,
 ) -> Result<Option<String>, String> {
-    let extra: Vec<TypedExpr> = binders
-        .iter()
-        .flat_map(|(id, name, ty)| binder_type_constraints(g.ctx.cp, *id, name, ty))
-        .collect();
+    let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
+    let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
+        .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &JAVA_SEARCH, &mut opens));
+
+    if limit.is_some() {
+        SearchLimit::order_conjuncts(&mut rem, &extra);
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound = binder_ids(&binders[idx..]);
@@ -194,15 +210,22 @@ fn emit_java_domain_loops(
         };
         let later_unbound = binder_ids(&binders[idx + 1..]);
         let cand_var = g.ctx.fresh_tmp("_cand");
+        let loop_start = opens.len();
         emit_java_domain_step(g, &dom, &cand_var, bty, &mut opens)?;
         if assign_existing {
             opens.push(format!("{bname} = {cand_var};"));
         } else {
             opens.push(format!("Object {bname} = {cand_var};"));
         }
-        let (mut later, early): (Vec<_>, Vec<_>) = next_rem
-            .into_iter()
-            .partition(|c| expr_mentions_any_local(c, &later_unbound));
+        let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if let Some(limit) = &limit {
+            let (types, others) = split_type_guards(early, &extra);
+            for e in types {
+                opens.push(format!("if (!DafnyBool({})) continue;", java_expr(g, e)?));
+            }
+            limit.count(&g.ctx.fresh_tmp("_count"), loop_start, &mut opens);
+            early = others;
+        }
         if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if (!DafnyBool({})) continue;", java_expr(g, e)?));
@@ -219,7 +242,7 @@ fn emit_java_domain_loops(
         .collect::<Result<_, String>>()?;
     let inner = inner_body(g, &guard_parts)?;
     // Each binder opened exactly one loop.
-    let close_str = "} ".repeat(binders.len());
+    let close_str = "} ".repeat(binders.len() + usize::from(limit.is_some()));
     Ok(Some(format!("{} {inner} {close_str}", opens.join(" "))))
 }
 

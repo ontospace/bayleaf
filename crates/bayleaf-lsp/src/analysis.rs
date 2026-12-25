@@ -274,13 +274,13 @@ fn document_diagnostics(diags: &[Diagnostic], sources: &SourceMap) -> Vec<LspDia
     let document = files.next().map(|f| f.id);
     let mut out: Vec<LspDiag> = diags
         .iter()
-        .filter(|d| Some(d.span.file) == document)
+        .filter(|d| Some(d.span.file.source()) == document)
         .map(|d| diag_to_lsp(d, sources))
         .collect();
     out.extend(files.filter_map(|file| {
         let first = diags
             .iter()
-            .find(|d| d.span.file == file.id && d.severity == Severity::Error)?;
+            .find(|d| d.span.file.source() == file.id && d.severity == Severity::Error)?;
         Some(LspDiag {
             start_line: 0,
             start_char: 0,

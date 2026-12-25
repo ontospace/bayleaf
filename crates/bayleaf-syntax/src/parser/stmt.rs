@@ -5,7 +5,7 @@ use crate::model::ast::{
     FrameExpr, MatchCaseStmt, Pattern, QuantKind, SpecClause, Stmt, UnOp, VarInit,
 };
 use crate::model::token::TokenKind;
-use crate::parser::expr::{QuantifierDomain, expr_span};
+use crate::parser::expr::{QuantifierDomain, expr_span, frame_span};
 use crate::parser::recover::{may_follow_stmt, starts_expr, starts_ident, starts_stmt};
 use crate::parser::spec::SpecContext;
 use crate::parser::{Parser, is_ident_like, is_ident_or_int};
@@ -694,15 +694,32 @@ impl Parser<'_> {
             let cases = self.parse_alternative_block(false);
             return desugar_while_cases(specs, cases, start.merge(self.prev_span()));
         }
-        let cond = if self.eat_ellipsis() {
-            None
+        let mut is_template = self.eat_ellipsis();
+        let cond = if is_template {
+            Some(Expr::Wildcard(self.prev_span()))
         } else {
             self.parse_guard("WhileStmt")
         };
         let specs = self.parse_spec_clauses(SpecContext::Loop);
-        let body = self.parse_optional_block();
-        if body.is_none() && !self.eat_ellipsis() {
-            self.check_omitted_body("WhileStmt");
+        let mut body = self.parse_optional_block();
+        if body.is_none() {
+            if self.eat_ellipsis() {
+                is_template = true;
+                body = Some(BlockStmt {
+                    stmts: vec![Stmt::Skeleton(start)],
+                    span: self.prev_span(),
+                });
+            } else {
+                self.check_omitted_body("WhileStmt");
+            }
+        }
+        if is_template
+            && let Some(at) = specs.iter().find_map(|s| match s {
+                SpecClause::Modifies { frames, .. } => frames.first().map(frame_span),
+                _ => None,
+            })
+        {
+            self.sem_err(at, "'modifies' clauses are not allowed on refining loops");
         }
         Stmt::While {
             cond,

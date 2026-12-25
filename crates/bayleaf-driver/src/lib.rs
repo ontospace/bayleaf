@@ -496,6 +496,14 @@ fn verify_collecting_logs(
             continue;
         }
         let Some(vc_idxs) = dirty_by_proc.remove(proc_decl.name.as_str()) else {
+            // Boogie also counts a procedure that has a call or an assertion, but nothing to prove.
+            // Dafny does not write each assertion of ours, so only the known case is here.
+            if (proc_decl.has_call || proc_decl.asserts_an_assignment())
+                && proc_matches_filters(proc_decl, opts, sources)
+            {
+                verified_count += 1;
+                log_members.push(build_cached_log_member(proc_decl, 0, sources, &to_log_span));
+            }
             continue;
         };
         for vc_idx in vc_idxs {
@@ -532,6 +540,8 @@ fn verify_collecting_logs(
                                 .unwrap_or("this proposition could not be proved");
                             diag = diag.with_related(rel, rel_msg);
                         }
+                        let modules = &rewritten.program.refining_modules;
+                        let diag = diag.with_refining_module(modules);
                         write_diagnostic(&diag, sources, opts, diag_out);
                     }
                     if vc_errors == 0 {

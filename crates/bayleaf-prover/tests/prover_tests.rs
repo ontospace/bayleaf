@@ -580,3 +580,46 @@ fn bool_eval_true_does_not_loop_and_false_proves() {
     );
     assert_proves(&decls, &unsat_false, &pruned, "should prove 1+1==3 false");
 }
+
+/// `a == b && f(g(a)) != f(g(b))` has a proof only if `g` is compared before `f`.
+fn nested_congruence() -> (Vec<BoogieDecl>, VcPlan) {
+    let sort = || BoogieSort::Named("T".to_owned());
+    let func = |name: &str| BoogieDecl::Function {
+        name: name.to_owned(),
+        params: vec![("x".to_owned(), sort())],
+        ret: sort(),
+        body: None,
+        uses: Vec::new(),
+    };
+    let decls = vec![
+        BoogieDecl::Sort("T".to_owned()),
+        konst("a", sort(), false),
+        konst("b", sort(), false),
+        func("f"),
+        func("g"),
+    ];
+    let nested =
+        |v: &str| BoogieExpr::app("f", vec![BoogieExpr::app("g", vec![BoogieExpr::var(v)])]);
+    let goal = BoogieExpr::and(
+        BoogieExpr::eq(BoogieExpr::var("a"), BoogieExpr::var("b")),
+        BoogieExpr::not(BoogieExpr::eq(nested("a"), nested("b"))),
+    );
+    (decls, mk_plan(Vec::new(), Vec::new(), goal))
+}
+
+#[test]
+fn proof_search_does_not_depend_on_hash_order() {
+    let (decls, plan) = nested_congruence();
+    let pruned = empty_pruned(&decls);
+    // Each search makes new hash maps, and each map has its own order.
+    for _ in 0..32 {
+        assert_proves(&decls, &plan, &pruned, "should always prove nested calls");
+    }
+}
+
+#[test]
+fn a_resource_limit_leaves_the_vc_to_z3() {
+    let (decls, mut plan) = nested_congruence();
+    plan.resource_limit = Some(1);
+    assert_eq!(try_prove_unsat(&decls, &plan, &empty_pruned(&decls)), None);
+}
