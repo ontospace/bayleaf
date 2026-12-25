@@ -1,3 +1,4 @@
+mod bodyless;
 mod decls;
 mod exprs;
 mod ghost;
@@ -22,9 +23,11 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     decls::validate_declarations(ctx, pending, &meta, opts, &mut diags);
     traits::validate_traits_and_overrides(ctx, pending, opts, &mut diags);
     types::validate_types(ctx, pending, &mut diags);
-    ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut diags);
+    let ghost_locals = ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut diags);
     exprs::validate_expressions(ctx, pending, &meta, &mut diags);
     stmts::validate_statements(ctx, pending, &meta, opts, &mut diags);
+    ctx.program.ghost_locals = ghost_locals;
+    bodyless::find_missing_bodies(ctx);
 
     for (span, msg) in diags {
         ctx.error(span, msg);

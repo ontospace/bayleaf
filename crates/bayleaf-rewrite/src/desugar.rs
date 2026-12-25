@@ -527,7 +527,8 @@ fn is_trivial_for_bound(expr: &TypedExpr, body: Option<&[TypedStmt]>) -> bool {
     match &expr.kind {
         TypedExprKind::IntLit(_) | TypedExprKind::ConstRef(_, _, None, _) => true,
         TypedExprKind::Local(id, _) => !body.is_some_and(|stmts| stmts_modify_local(stmts, *id)),
-        _ => false,
+        // The variables of the bound are in the frame of a loop without a body.
+        _ => body.is_none(),
     }
 }
 
@@ -824,7 +825,13 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     } else {
                         BinOp::Sub
                     };
-                    (op, None, None, None)
+                    // Only `break` ends such a loop.
+                    let always = TypedExpr {
+                        kind: TypedExprKind::BoolLit(true),
+                        ty: Ty::Bool,
+                        span: sp,
+                    };
+                    (op, Some(always), None, None)
                 }
             };
 
@@ -1141,7 +1148,12 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     check_branch.extend(b.clone());
                 }
                 for ens in &effective_ensures {
-                    check_branch.push(assert_stmt(ens.clone(), ens.span));
+                    // Without a body, only the well-formedness of the conclusion is checked.
+                    check_branch.push(if body.is_some() {
+                        assert_stmt(ens.clone(), ens.span)
+                    } else {
+                        assume_stmt(ens.clone(), ens.span)
+                    });
                 }
                 out.push(isolated_branch(check_branch, sp));
             }

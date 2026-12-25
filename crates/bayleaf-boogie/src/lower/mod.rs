@@ -57,6 +57,7 @@ pub struct LowerCtx<'a> {
     pub has_hide_all: bool,
     pub auto_reveal_opacity: bool,
     pub consts_by_id: HashMap<DefId, &'a bayleaf_resolve::ConstHir>,
+    pub bodyless_loops: &'a HashMap<Span, bayleaf_resolve::LoopFrame>,
     pub cur_heap: BoogieExpr,
     pub old_heap: BoogieExpr,
     pub cur_this: Option<BoogieExpr>,
@@ -477,6 +478,7 @@ impl<'a> LowerCtx<'a> {
             auto_reveal_opacity: opts.default_function_opacity.as_deref()
                 == Some("autoRevealDependencies"),
             consts_by_id: prog.program.consts.iter().map(|c| (c.id, c)).collect(),
+            bodyless_loops: &prog.program.bodyless_loops,
             cur_heap: BoogieExpr::var("$Heap"),
             old_heap: BoogieExpr::var("$Heap_old"),
             cur_this: None,

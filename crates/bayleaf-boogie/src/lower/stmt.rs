@@ -8165,13 +8165,13 @@ fn is_alternative_loop(spec: &WhileSpec<'_>) -> bool {
 }
 
 /// The measure to check, or `None` if Dafny does not check that the loop terminates: a loop with
-/// `decreases *`, a loop without a body, and a `for` loop with a bound.
+/// `decreases *`, and a `for` loop with a bound.
 fn loop_measure(
     pb: &mut ProcBuilder<'_, '_>,
     spec: &WhileSpec<'_>,
     has_for_bound: bool,
 ) -> Option<LoopMeasure> {
-    if has_for_bound || spec.body.is_none() {
+    if has_for_bound {
         return None;
     }
     // Resolution permits `for i := a to *` without a measure only in a method that has
@@ -8399,8 +8399,16 @@ fn havoc_while_state(
             }
         }
     }
-    let loop_mutates_heap =
-        caller_uses_heap && (!spec.modifies.is_empty() || spec.body.is_some_and(stmts_mutate_heap));
+    let changes_heap = spec.body.map_or_else(
+        || {
+            pb.ctx
+                .bodyless_loops
+                .get(&spec.span)
+                .is_some_and(|f| f.heap)
+        },
+        stmts_mutate_heap,
+    );
+    let loop_mutates_heap = caller_uses_heap && (!spec.modifies.is_empty() || changes_heap);
     if loop_mutates_heap {
         let before = pb.ctx.cur_heap.clone();
         let lh0 = pb.bind_local("loop_h0", BoogieSort::Heap, before, out);
@@ -8463,7 +8471,15 @@ fn lower_while_iter_branch(
     invariants: &[SpecClauseHir],
     eff_label: &str,
     measure: Option<&LoopMeasure>,
+    targets: &[String],
 ) -> Vec<BoogieCmd> {
+    if spec.body.is_none() {
+        // The havoc tells the interval analysis what an iteration can change.
+        return vec![
+            BoogieCmd::Havoc(targets.to_vec()),
+            BoogieCmd::Assume(BoogieExpr::BoolLit(false)),
+        ];
+    }
     let mut iter_cmds = Vec::new();
     let measure = measure.map(|m| (m, m.save(pb, "decr", &mut iter_cmds)));
 
@@ -8555,9 +8571,13 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     }
     let initial = measure.as_ref().map(|m| m.save(pb, "decr_init", out));
 
-    let modified_ids = spec.body.map_or_else(BTreeSet::new, |stmts| {
-        collect_loop_carried_modified(stmts, &pb.loop_labels)
-    });
+    let modified_ids = spec.body.map_or_else(
+        || {
+            let frame = pb.ctx.bodyless_loops.get(&spec.span);
+            frame.into_iter().flat_map(|f| &f.locals).copied().collect()
+        },
+        |stmts| collect_loop_carried_modified(stmts, &pb.loop_labels),
+    );
     let mut head = Vec::new();
     let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
 
@@ -8599,7 +8619,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         }
     }
     let mut loop_body = vec![
-        BoogieCmd::Havoc(havoc_vars),
+        BoogieCmd::Havoc(havoc_vars.clone()),
         BoogieCmd::Block(head),
         BoogieCmd::Block(facts),
         BoogieCmd::Block(measure_wf),
@@ -8617,7 +8637,14 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         }
         (None, None) => None,
     };
-    let then_cmds = lower_while_iter_branch(pb, spec, invariants, &eff_label, measure.as_ref());
+    let then_cmds = lower_while_iter_branch(
+        pb,
+        spec,
+        invariants,
+        &eff_label,
+        measure.as_ref(),
+        &havoc_vars,
+    );
     let else_cmds = lcond
         .iter()
         .map(|c| BoogieCmd::Assume(BoogieExpr::not(c.clone())))

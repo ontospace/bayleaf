@@ -720,3 +720,61 @@ lemma LemmaPowAdds(b: int, e1: nat, e2: nat)
     assert_eq!(exit, ExitValue::Success, "{out}");
     assert!(out.contains("2 verified, 0 errors"), "{out}");
 }
+
+/// In a loop without a body, an iteration can change the variables and the heap that the guard and
+/// the specification read. Dafny names them in a warning. It checks the invariants on entry only,
+/// and it does not check a `forall` statement without a body.
+#[test]
+fn bug_a_001_a_missing_body_changes_the_loop_frame() {
+    let src = r#"class C { var x: int }
+function G(i: int): int { i }
+function F(c: C): int reads c { c.x }
+method M1() ensures false { for i := 0 to 10 }
+method M2() { var i := 0; while i < 3 assert i == 3; }
+method M3() { var i := 0; while i < 3 invariant i <= 3 assert i == 3; }
+method M4() { var i := 0; while i < 3 invariant i == 1 }
+method M5(c: C) modifies c { c.x := 1; var i := 0; while i < F(c) assert c.x == 1; }
+method M6(c: C) modifies c { c.x := 1; var i := 0; while G(i) < 3 assert c.x == 1; }
+method M7(c: C) modifies c { c.x := 1; var i := 0; while i < 3 modifies c assert c.x == 1; }
+method M8() returns (r: int) { r := 1; var n, k := 3, 4; while r < n assert k == 4; assert r == 1; }
+method M9(p: int) { for i := 0 to 9 { while i < p } }
+method M10(o: seq<int>) { if k :| k in o { while k < 3 } }
+method M11() { ghost var g := 3; var i := 0; while i < g }
+method M12() decreases * { for i := 0 to * assert false; }
+method M13() { forall x: int ensures G(x) == 7 assert G(1) == 7; }
+method M14() { forall x: int ensures 1 / x == 1 / x }
+method M15() { var i := 0; while i < 3 decreases i - 10 }
+method M16() { var i := 0; while old(G(i)) < 3 invariant forall j :: j < i ==> j < i }
+"#;
+    assert_error_lines(src, &[4, 5, 7, 8, 10, 11, 17]);
+    let (_, out) = verify_src(src);
+    let frames: Vec<&str> = out
+        .lines()
+        .filter_map(|l| Some(l.split_once("Warning: this loop has no body")?.1))
+        .collect();
+    let heap = " (loop frame: i, $Heap)";
+    let i = " (loop frame: i)";
+    let expected = [
+        i,
+        i,
+        i,
+        i,
+        heap,
+        i,
+        heap,
+        " (loop frame: r, n)",
+        "",
+        "",
+        " (loop frame: i, g)",
+        i,
+        i,
+        i,
+    ];
+    assert_eq!(frames, expected, "{out}");
+    let forall = "Warning: this forall statement has no body";
+    assert_eq!(out.matches(forall).count(), 2, "{out}");
+
+    let (exit, out) = verify_src("method M() { var i := 0; while i < 3 }\n");
+    assert_eq!(exit, ExitValue::DafnyError, "{out}");
+    assert!(out.contains("0 errors"), "{out}");
+}

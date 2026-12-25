@@ -749,6 +749,14 @@ pub struct TypedMatchCaseStmt {
     pub span: Span,
 }
 
+/// What an iteration of a loop without a body can change: the variables and the heap that its guard
+/// and its specification read.
+#[derive(Debug, Default, Clone)]
+pub struct LoopFrame {
+    pub locals: Vec<LocalId>,
+    pub heap: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedProgram {
     pub datatypes: Vec<DatatypeHir>,
@@ -766,6 +774,10 @@ pub struct ResolvedProgram {
     pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
     pub synonym_tys: std::collections::HashMap<DefId, Ty>,
     pub included_files: std::collections::HashSet<FileId>,
+    /// The ghost variables, also those that are ghost only because of the code around them.
+    pub ghost_locals: std::collections::HashSet<LocalId>,
+    /// The loops without a body, by the position of the loop.
+    pub bodyless_loops: std::collections::HashMap<Span, LoopFrame>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,
