@@ -519,6 +519,11 @@ impl<'a> InProcVc<'a> {
         match query {
             Query::Whole => self.load(true, false, limits)?,
             Query::WholeIncremental => self.load(true, true, limits)?,
+            Query::WholeAfterLoad => {
+                self.load(false, true, limits)?;
+                self.solver.push();
+                self.solver.assert(make_flag_or_expr(flag_names));
+            }
             Query::Single(idx) => {
                 self.load(false, false, limits)?;
                 self.solver

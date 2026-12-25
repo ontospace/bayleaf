@@ -307,6 +307,11 @@ impl PipeVc<'_> {
                 }
                 .to_owned()
             }
+            Query::WholeAfterLoad => {
+                self.base_loaded = false;
+                self.worker.load(base?)?;
+                format!("(push 1)\n{}", self.goal(0, self.flag_names.len()))
+            }
             Query::Single(idx) => {
                 self.base_loaded = false;
                 self.worker.load(base?)?;

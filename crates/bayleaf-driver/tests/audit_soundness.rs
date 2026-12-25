@@ -5,7 +5,12 @@ use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
 fn verify_src(src: &str) -> (ExitValue, String) {
-    let opts = parse_cli_args(vec!["verify", "--no-cache", "--stdin"]).expect("parse opts");
+    verify_src_with(src, &[])
+}
+
+fn verify_src_with(src: &str, flags: &[&str]) -> (ExitValue, String) {
+    let args = ["verify", "--no-cache", "--stdin"].iter().chain(flags);
+    let opts = parse_cli_args(args).expect("parse opts");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
     (exit, String::from_utf8_lossy(&out).into_owned())
@@ -505,4 +510,16 @@ method Jd() { var t: D := Mn(); assert false; }
 ",
         &[5, 6, 7, 8, 9, 10, 11, 13, 21],
     );
+}
+
+/// As in Boogie, the limit does not include the work before the search.
+#[test]
+fn resource_limit_covers_only_the_search() {
+    let src = r#"opaque function Pow(b: int, e: nat): int { if e == 0 then 1 else b * Pow(b, e - 1) }
+lemma LemmaPowAdds(b: int, e1: nat, e2: nat)
+  ensures Pow(b, e1 + e2) == Pow(b, e1) * Pow(b, e2)
+"#;
+    let (exit, out) = verify_src_with(src, &["--resource-limit", "1200", "--allow-axioms"]);
+    assert_eq!(exit, ExitValue::Success, "{out}");
+    assert!(out.contains("2 verified, 0 errors"), "{out}");
 }

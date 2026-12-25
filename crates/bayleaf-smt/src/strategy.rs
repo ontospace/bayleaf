@@ -43,6 +43,9 @@ pub enum Query {
     Whole,
     /// All assertions, on a fresh solver in incremental mode.
     WholeIncremental,
+    /// All assertions, after a fresh solver in incremental mode processed the rest of the VC. As in
+    /// Boogie, a resource limit then covers the search and not the work on the axioms.
+    WholeAfterLoad,
     /// Assertions `lo..hi`, on a loaded incremental solver.
     Range(usize, usize),
     /// One assertion, on a fresh solver that can use the tactics for a single check.
@@ -84,7 +87,7 @@ pub struct QueryLimits {
 pub trait Backend {
     /// Run `query` and return its answer and the resources that it used.
     fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64);
-    /// The assertions that fail in the model of the last `Whole` or `WholeIncremental` query.
+    /// The assertions that fail in the model of the last query over all assertions.
     fn model_flags(&mut self) -> Vec<usize>;
     /// `true` if `Query::OtherArith` can give a different answer for this VC.
     fn has_other_arith(&self) -> bool;
@@ -207,7 +210,13 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
     };
 
     let before = run.left;
-    let one_shot = run.check(Query::Whole, WHOLE_RLIMIT);
+    // Only the form that Boogie sends gives the limit of the user the meaning that it has there.
+    let (first, second) = if user.rlimit > 0 {
+        (Query::WholeAfterLoad, Query::Whole)
+    } else {
+        (Query::Whole, Query::WholeIncremental)
+    };
+    let one_shot = run.check(first, WHOLE_RLIMIT);
     if one_shot == Answer::Incomplete {
         run.range_rlimit = (before - run.left)
             .saturating_mul(4)
@@ -219,7 +228,7 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
         Answer::Failed(detail) => return Outcome::failed(detail),
         Answer::Incomplete | Answer::Cut => {}
     }
-    let incremental = run.check(Query::WholeIncremental, INCREMENTAL_RLIMIT);
+    let incremental = run.check(second, INCREMENTAL_RLIMIT);
     match incremental {
         Answer::Unsat => return Outcome::new(Z3Status::Unsat),
         Answer::Sat => return Outcome::whole_refuted(run.backend.model_flags()),
@@ -254,7 +263,7 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
 
     // The deciding attempt: the whole VC with everything that is left.
     let decided = if one_shot == Answer::Cut {
-        run.check(Query::Whole, u64::MAX)
+        run.check(first, u64::MAX)
     } else {
         one_shot
     };
@@ -659,6 +668,7 @@ mod tests {
         assert_eq!(outcome.status, Z3Status::OutOfResource);
         assert_eq!(fake.log.len(), 1);
         assert_eq!(fake.log[0].1.rlimit, 5_000);
+        assert_eq!(fake.log[0].0, Query::WholeAfterLoad);
     }
 
     #[test]
