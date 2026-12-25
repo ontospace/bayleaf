@@ -1036,6 +1036,10 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
             | Stmt::For { body: Some(b), .. }
             | Stmt::Forall { body: Some(b), .. }
             | Stmt::Opaque { body: b, .. } => collect_stmt_lambdas_with_reads(&b.stmts, out),
+            Stmt::ByProof { stmt, proof } => {
+                collect_stmt_lambdas_with_reads(std::slice::from_ref(stmt.as_ref()), out);
+                collect_stmt_lambdas_with_reads(&proof.stmts, out);
+            }
             Stmt::VarDecl {
                 init: Some(VarInit::Assign(rhs)),
                 ..

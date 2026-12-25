@@ -1,0 +1,7 @@
+exit 0
+Code at dead_then_before_print.dfy(10,11) is reachable.
+Code at dead_then_before_print.dfy(11,2) is reachable.
+Code at dead_then_before_print.dfy(4,2):initialstate is reachable.
+Code at dead_then_before_print.dfy(8,12) is reachable.
+Code at dead_then_before_print.dfy(6,12) is potentially unreachable.
+Out of 5 basic blocks, 4 are reachable.

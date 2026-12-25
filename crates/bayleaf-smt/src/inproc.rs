@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bayleaf_boogie::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
 use bayleaf_core::DafnyOptions;
-use bayleaf_vc::{PrunedDecls, VcPlan, plan_has_exists};
+use bayleaf_vc::{PrunedDecls, VcPlan, VerificationCondition, plan_has_exists};
 use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
@@ -368,6 +368,51 @@ fn map_unknown_reason(solver: &Solver, flag_count: usize, rlimit: u64) -> (Z3Sta
         (Z3Status::Sat, true)
     } else {
         (Z3Status::Unknown, false)
+    }
+}
+
+/// One solver that holds a condition without its goal, to ask about some of the checks at a time.
+pub(crate) struct ProbeSession<'a> {
+    session: VcSolver,
+    parsed: ParsedSmt2<'a>,
+    flags: &'a [String],
+}
+
+impl<'a> ProbeSession<'a> {
+    pub(crate) fn new(vc: &'a VerificationCondition) -> Option<Self> {
+        let mut probes = Self {
+            session: VcSolver {
+                solver: Solver::new(),
+            },
+            parsed: split_smt2_for_inproc(&vc.smt2),
+            flags: &vc.flag_names,
+        };
+        probes.load().then_some(probes)
+    }
+
+    fn load(&mut self) -> bool {
+        strip_trailing_goal_assert(&self.parsed.body)
+            .is_some_and(|base| self.session.load_base(base, &self.parsed.options))
+    }
+
+    /// Ask whether one of the checks `asked` can fail, and which of all checks fail in the model.
+    pub(crate) fn check(&mut self, asked: &[usize]) -> Option<(Z3Status, Vec<usize>)> {
+        let solver = &self.session.solver;
+        solver.push();
+        let asked: Vec<String> = asked.iter().map(|&i| self.flags[i].clone()).collect();
+        solver.assert(make_flag_or_expr(&asked));
+        // An incomplete answer has a model too, so take it as for one check.
+        let (status, _) = check_with_reason(solver, 1, self.parsed.rlimit);
+        let failing = match status {
+            Z3Status::Sat | Z3Status::Unknown => eval_model_failing_flags(solver, self.flags),
+            _ => Vec::new(),
+        };
+        let is_interrupted = matches!(status, Z3Status::TimedOut | Z3Status::OutOfResource);
+        let is_popped = solver.pop(1).is_ok();
+        if (is_interrupted || !is_popped) && !self.load() {
+            return None;
+        }
+        Some((status, failing))
     }
 }
 

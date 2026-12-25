@@ -1,0 +1,14 @@
+exit 0
+Code at lettuple.dfy(5,36) is reachable.
+Code at lettuple.dfy(2,2) is reachable.
+Code at lettuple.dfy(6,2) is reachable.
+Code at lettuple.dfy(2,2):initialstate is reachable.
+Code at lettuple.dfy(11,34) is reachable.
+Code at lettuple.dfy(12,4) is reachable.
+Code at lettuple.dfy(7,2) is reachable.
+Code at lettuple.dfy(10,17) is reachable.
+Code at lettuple.dfy(13,2) is reachable.
+Code at lettuple.dfy(7,2):initialstate is reachable.
+Code at lettuple.dfy(11,27)#thenBranch is reachable.
+Code at lettuple.dfy(11,34)#elseBranch is reachable.
+Out of 12 basic blocks, 12 are reachable.

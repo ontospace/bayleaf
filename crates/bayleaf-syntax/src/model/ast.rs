@@ -420,11 +420,20 @@ pub enum Stmt {
     },
     Assign {
         lhs: Vec<Expr>,
+        /// The `:=` or `:-`, where Dafny reports errors of the assignment.
+        op: Span,
         rhs: Vec<AssignRhs>,
         span: Span,
     },
+    /// An assignment or a declaration with a proof of its checks: `x := e by { ... }`.
+    ByProof {
+        stmt: Box<Self>,
+        proof: BlockStmt,
+    },
     AssignSuchThat {
         lhs: Vec<Expr>,
+        /// The `:|` token.
+        op: Span,
         attrs: Vec<Attribute>,
         has_assume: bool,
         predicate: Expr,
@@ -554,6 +563,7 @@ impl Stmt {
     #[must_use]
     pub const fn span(&self) -> Span {
         match self {
+            Self::ByProof { stmt, .. } => stmt.span(),
             Self::Block(b) => b.span,
             Self::VarDecl { span, .. }
             | Self::Assign { span, .. }
@@ -595,6 +605,8 @@ pub enum ForDir {
 pub enum VarInit {
     Assign(Vec<AssignRhs>),
     SuchThat {
+        /// The `:|` token.
+        op: Span,
         attrs: Vec<Attribute>,
         has_assume: bool,
         pred: Expr,
@@ -625,7 +637,6 @@ pub enum AssignRhs {
         kind: ExpectKind,
         expr: Expr,
         msg: Option<Expr>,
-        by_block: Option<BlockStmt>,
         span: Span,
     },
     BindOrReturn(Expr),
@@ -835,11 +846,15 @@ pub enum Expr {
         callee: Box<Self>,
         type_args: Vec<TypeExpr>,
         args: Vec<Self>,
+        /// The `(` before the arguments, where Dafny reports errors of the call.
+        open: Span,
         span: Span,
     },
     Apply {
         callee: Box<Self>,
         args: Vec<Self>,
+        /// The `(` before the arguments, where Dafny reports errors of the call.
+        open: Span,
         span: Span,
     },
     Index {
@@ -955,6 +970,8 @@ pub enum Expr {
         type_args: Vec<TypeExpr>,
         k: Box<Self>,
         args: Vec<Self>,
+        /// The `(` before the arguments, where Dafny reports errors of the call.
+        open: Span,
         span: Span,
     },
     New {

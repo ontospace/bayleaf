@@ -18,4 +18,5 @@ pub use loader::{
 pub use model::ast::*;
 pub use model::token::{Token, TokenKind};
 pub use model::{ast, token};
+pub use parser::expr::error_token;
 pub use parser::parse;

@@ -3,12 +3,15 @@ use std::hash::BuildHasher;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    ClassHir, DefId, FunctionHir, LocalId, MethodHir, SpecClauseHir, Ty, TypedAssignLhs,
-    TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, VarDeclHir,
+    ClassHir, DefId, FunctionHir, LocalId, MethodHir, NEXT_STMT_PROOF, SpecClauseHir, Ty,
+    TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
+    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
-use crate::ir::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
+use crate::ir::ast::{
+    AssertMeta, BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, CALL_PRECONDITION,
+    CapturedState, InlineSite,
+};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
@@ -2032,6 +2035,8 @@ struct ProcBuilder<'a, 'b> {
     ctor_defass_fields: BTreeMap<String, String>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
+    /// The proof for the checks of the next statement.
+    next_proof: Option<Vec<TypedStmt>>,
     refined_own_body_span: Option<Span>,
     yield_ensures: Option<(&'a ClassHir, &'a [SpecClauseHir])>,
 }
@@ -2091,10 +2096,7 @@ impl ProcBuilder<'_, '_> {
     fn declare_defass(&mut self, v: &VarDeclHir, out: &mut Vec<BoogieCmd>) {
         let dvar = format!("$defass_{}", v.id.0);
         self.locals.push((dvar.clone(), BoogieSort::Bool));
-        out.push(BoogieCmd::Assign(vec![(
-            dvar.clone(),
-            BoogieExpr::BoolLit(false),
-        )]));
+        start_unassigned(self.ctx, &dvar, out);
         self.tracked_defass.insert(v.id, (dvar, v.name.clone()));
     }
 
@@ -2113,6 +2115,20 @@ impl ProcBuilder<'_, '_> {
             match item {
                 WfItem::Assert(_, _, g) | WfItem::Assume(g) => out.push(BoogieCmd::Assume(g)),
             }
+        }
+    }
+
+    /// Capture a state for `find-dead-code`. Normal verification has no captured states.
+    fn capture(&self, span: Span, at_end: bool, suffix: &'static str, out: &mut Vec<BoogieCmd>) {
+        if self.ctx.reachability.is_some() {
+            out.push(BoogieCmd::Capture(CapturedState {
+                span,
+                at_end,
+                suffix,
+                starts_block: !at_end,
+                order: 0,
+                name: String::new(),
+            }));
         }
     }
 
@@ -2182,6 +2198,26 @@ impl ProcBuilder<'_, '_> {
     }
 }
 
+/// `dvar` tells if its variable has a value. Dafny leaves it open at the start, which is the same
+/// for a check. `find-dead-code` assumes the check, so there it makes a difference.
+fn start_unassigned(ctx: &LowerCtx<'_>, dvar: &str, out: &mut Vec<BoogieCmd>) {
+    if ctx.reachability.is_none() {
+        out.push(BoogieCmd::Assign(vec![(
+            dvar.to_owned(),
+            BoogieExpr::BoolLit(false),
+        )]));
+    }
+}
+
+/// An empty branch, which starts a new basic block.
+fn block_boundary() -> BoogieCmd {
+    BoogieCmd::If {
+        cond: None,
+        then_cmds: Vec::new(),
+        else_cmds: Vec::new(),
+    }
+}
+
 fn init_ctor_defass_fields(
     ctx: &LowerCtx<'_>,
     m: &MethodHir,
@@ -2202,10 +2238,7 @@ fn init_ctor_defass_fields(
         if !f.is_ghost && (ctx.opts.enforce_determinism || !ctx.is_auto_init_ty(&f.ty)) {
             let dvar = format!("$defass_fld_{}", f.name);
             locals.push((dvar.clone(), BoogieSort::Bool));
-            pre_cmds.push(BoogieCmd::Assign(vec![(
-                dvar.clone(),
-                BoogieExpr::BoolLit(false),
-            )]));
+            start_unassigned(ctx, &dvar, pre_cmds);
             out.insert(f.name.clone(), dvar);
         }
     }
@@ -3164,6 +3197,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         ctor_defass_fields: BTreeMap::new(),
         k_param_ref: None,
         loop_labels: Vec::new(),
+        next_proof: None,
         refined_own_body_span: None,
         yield_ensures: Some((cls, &cls.yield_ensures)),
     };
@@ -3530,10 +3564,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             if !r.is_ghost && !ctx.is_auto_init_ty(&r.ty) {
                 let dvar = format!("$defass_ret_{}", r.id.0);
                 locals.push((dvar.clone(), BoogieSort::Bool));
-                pre_cmds.push(BoogieCmd::Assign(vec![(
-                    dvar.clone(),
-                    BoogieExpr::BoolLit(false),
-                )]));
+                start_unassigned(ctx, &dvar, &mut pre_cmds);
                 tracked_defass.insert(r.id, (dvar, r.name.clone()));
             }
         }
@@ -3550,6 +3581,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         ctor_defass_fields,
         k_param_ref,
         loop_labels: Vec::new(),
+        next_proof: None,
         refined_own_body_span: m.refined_own_body_span,
         yield_ensures: None,
     };
@@ -3638,7 +3670,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
 
 pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
     match cmd {
-        BoogieCmd::Assert(..) => true,
+        BoogieCmd::Assert(..) | BoogieCmd::Capture(_) => true,
         BoogieCmd::Block(cs) => cs.iter().any(cmd_has_assert),
         BoogieCmd::If {
             then_cmds,
@@ -6118,7 +6150,6 @@ struct MethodCallSite<'a> {
     prefix_k: Option<&'a TypedExpr>,
     args: &'a [TypedExpr],
     outs: &'a [TypedAssignLhs],
-    by_block: Option<&'a [TypedStmt]>,
     span: Span,
 }
 
@@ -6445,12 +6476,17 @@ fn assert_call_requires(
             req.expr.clone()
         };
         let cond = lower_assert_expr(ctx, &eff_req, c_env, Some(default_fuel()));
-        let meta = ctx.alloc_assert(
+        let mut meta = ctx.alloc_assert(
             sp,
             Some(req.span),
             "a precondition for this call could not be proved",
             "precondition violation",
         );
+        if let Some(reach) = &ctx.reachability
+            && !reach.inline.contains(&callee.id)
+        {
+            meta.kind = CALL_PRECONDITION;
+        }
         out.push(BoogieCmd::Assert(meta, cond));
     }
 }
@@ -6502,43 +6538,7 @@ fn bind_method_call_inputs(
         let synth_k_id = LocalId(9_600_000 + callee.id.0);
         c_env.insert(synth_k_id, k_bv.clone());
     }
-    if let Some(blk) = site.by_block {
-        let saved_callee_this = pb.ctx.cur_this.take();
-        let saved_callee_this_sort = pb.ctx.cur_this_sort.take();
-        let saved_callee_tags = pb.ctx.active_type_param_tags.clone();
-        let saved_callee_tys = pb.ctx.active_type_param_tys.clone();
-        let saved_callee_focal = pb.ctx.focal_body_preds.take();
-        pb.ctx.cur_this.clone_from(&prev_this);
-        pb.ctx.cur_this_sort.clone_from(&prev_this_sort);
-        pb.ctx.active_type_param_tags.clone_from(&prev_tp_tags);
-        pb.ctx.active_type_param_tys.clone_from(&prev_tp_tys);
-        pb.ctx.focal_body_preds.clone_from(&prev_focal_preds);
-        let mut by_cmds = Vec::new();
-        for s in blk {
-            lower_stmt(pb, s, &mut by_cmds);
-        }
-        pb.ctx.cur_this = saved_callee_this;
-        pb.ctx.cur_this_sort = saved_callee_this_sort;
-        pb.ctx.active_type_param_tags = saved_callee_tags;
-        pb.ctx.active_type_param_tys = saved_callee_tys;
-        pb.ctx.focal_body_preds = saved_callee_focal;
-        assert_call_requires(
-            pb.ctx,
-            callee,
-            &c_env,
-            call_k_callee_expr,
-            site.span,
-            &mut by_cmds,
-        );
-        by_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
-        out.push(BoogieCmd::If {
-            cond: None,
-            then_cmds: by_cmds,
-            else_cmds: Vec::new(),
-        });
-    } else {
-        assert_call_requires(pb.ctx, callee, &c_env, call_k_callee_expr, site.span, out);
-    }
+    assert_call_requires(pb.ctx, callee, &c_env, call_k_callee_expr, site.span, out);
     let saved = SavedCallState {
         this: prev_this,
         this_sort: prev_this_sort,
@@ -6623,12 +6623,9 @@ fn assert_callee_modifies(
         };
         pb.ctx.cur_this = callee_this;
         pb.ctx.cur_this_sort = callee_this_sort;
-        let meta = pb.ctx.alloc_assert(
-            sp,
-            Some(me.span),
-            "call might modify an object not in the enclosing context's modifies clause",
-            "modifies violation",
-        );
+        let meta = pb
+            .ctx
+            .alloc_assert(sp, Some(me.span), CALL_FRAME_ERROR, "modifies violation");
         out.push(BoogieCmd::Assert(meta, cond));
     }
 }
@@ -6811,11 +6808,34 @@ fn lower_method_call_stmt(
     );
     let prepared_outs = prepare_parallel_lhs(pb, site.outs, Some(&fuel), out);
     let pre_h_opt = prepare_and_havoc_call_heap(pb, &callee, &c_env, &saved, site.span, out);
+    // The previous `old_heap` is in `pre_h_opt`; `old_heap` is now the heap before the call.
+    let call_pre_heap = pre_h_opt.as_ref().map(|_| pb.ctx.old_heap.clone());
     let prev_old_opt = pre_h_opt.or_else(|| {
         (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma)
             .then(|| std::mem::replace(&mut pb.ctx.old_heap, pb.ctx.cur_heap.clone()))
     });
     let heap_out_writes = bind_call_out_vars(pb, &callee, site, &prepared_outs, &mut c_env, out);
+    if let Some(reach) = &pb.ctx.reachability
+        && reach.inline.contains(&callee.id)
+    {
+        let bind = |v: &VarDeclHir| Some((format!("v_{}", v.id.0), c_env.get(&v.id)?.clone()));
+        let caller_heap = method_uses_heap(pb.ctx, pb.method.id);
+        let heap_after = caller_heap.then(|| pb.ctx.cur_heap.clone());
+        out.push(BoogieCmd::Inline(Box::new(InlineSite {
+            callee: format!("Impl$${}", callee.boogie_name),
+            params: callee
+                .this_param
+                .iter()
+                .chain(&callee.params)
+                .filter_map(bind)
+                .collect(),
+            results: callee.returns.iter().filter_map(bind).collect(),
+            heap_before: heap_after
+                .clone()
+                .map(|cur| call_pre_heap.clone().unwrap_or(cur)),
+            heap_after,
+        })));
+    }
     for ens in &callee.ensures {
         let eff_ens = if callee.kind == bayleaf_syntax::MethodKind::GreatestLemma
             && let Some((sk_expr, _)) = &call_k_callee_expr
@@ -6976,6 +6996,30 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
     let fuel = Some(default_fuel());
     let sp = stmt.span;
     match &stmt.kind {
+        TypedStmtKind::Assert {
+            label: Some(label),
+            expr,
+            by_block: Some(_),
+            ..
+        } => {
+            // The rewriter checked the condition in a branch. It is hidden until `reveal label`.
+            let assume = TypedStmt {
+                kind: TypedStmtKind::Assume {
+                    expr: expr.clone(),
+                    assume_wf: false,
+                },
+                span: sp,
+            };
+            lower_stmt_kind(pb, &assume, out);
+            if let Some(BoogieCmd::Assume(cond)) = out.pop() {
+                let revealed = format!("$reveal_lbl_{label}");
+                if !pb.locals.iter().any(|(n, _)| n == &revealed) {
+                    pb.locals.push((revealed.clone(), BoogieSort::Bool));
+                }
+                let revealed = BoogieExpr::var(revealed);
+                out.push(BoogieCmd::Assume(BoogieExpr::implies(revealed, cond)));
+            }
+        }
         TypedStmtKind::Assert {
             expr,
             by_block,
@@ -7323,6 +7367,7 @@ fn lower_stmt_jump_or_label(
                 if !pairs.is_empty() {
                     out.push(BoogieCmd::Assign(pairs));
                 }
+                pb.capture(sp, true, "", out);
             }
             pb.emit_postconditions(sp, out);
             out.push(BoogieCmd::Return);
@@ -8200,8 +8245,258 @@ fn lower_aggregate_assign_forall(
     }));
 }
 
-#[allow(clippy::too_many_lines, clippy::similar_names)]
+/// Lower `stmt`. For `find-dead-code`, also capture the state after it, as Dafny does. A label
+/// that starts with `#` does not come from the source; it names a special state.
 fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<BoogieCmd>) {
+    if let Some(proof) = pb.next_proof.take() {
+        lower_with_proof(pb, stmt, &proof, out);
+        return;
+    }
+    if let TypedStmtKind::Assert {
+        label: Some(label),
+        by_block: Some(proof),
+        ..
+    } = &stmt.kind
+        && label == NEXT_STMT_PROOF
+    {
+        pb.next_proof = Some(proof.clone());
+        return;
+    }
+    if let TypedStmtKind::MethodCall {
+        by_block: Some(proof),
+        ..
+    } = &stmt.kind
+    {
+        let mut call = stmt.clone();
+        if let TypedStmtKind::MethodCall { by_block, .. } = &mut call.kind {
+            *by_block = None;
+        }
+        lower_with_proof(pb, &call, proof, out);
+        return;
+    }
+    let Some(reach) = &mut pb.ctx.reachability else {
+        lower_stmt_kind(pb, stmt, out);
+        return;
+    };
+    if let TypedStmtKind::Label { label, stmt: inner } = &stmt.kind
+        && let Some(name) = label.strip_prefix('#')
+    {
+        let (kind, number) = name.split_once('@').unwrap_or((name, ""));
+        let suffix = match kind {
+            "then" => "#thenBranch",
+            "else" => "#elseBranch",
+            "end" | "case" => "",
+            _ => ": initial state",
+        };
+        lower_stmt_kind(pb, inner, out);
+        pb.capture(inner.span, true, suffix, out);
+        if kind == "case"
+            && let Some(BoogieCmd::Capture(state)) = out.last_mut()
+        {
+            state.order = number.parse().unwrap_or(0);
+        }
+        return;
+    }
+    // The desugared parts of a statement can have its span. They get no state of their own.
+    let inline = std::rc::Rc::clone(&reach.inline);
+    let is_captured =
+        !matches!(stmt.kind, TypedStmtKind::Return { .. }) && reach.captured.remove(&stmt.span);
+    inline_function_call(pb, stmt, &inline, out);
+    if let TypedStmtKind::Assert { expr, .. } | TypedStmtKind::Assume { expr, .. } = &stmt.kind
+        && has_checked_branch(expr)
+    {
+        // Dafny checks that the operands are well-formed in branches of their own. Bayleaf leaves
+        // out the checks that always succeed, but a branch also starts a new basic block.
+        out.push(block_boundary());
+    }
+    lower_stmt_kind(pb, stmt, out);
+    if is_captured {
+        pb.capture(stmt.span, true, "", out);
+        if let Some(reach) = &mut pb.ctx.reachability {
+            reach.captured.insert(stmt.span);
+        }
+    }
+}
+
+const CALL_FRAME_ERROR: &str =
+    "call might modify an object not in the enclosing context's modifies clause";
+
+/// Check `stmt` after its proof, in a branch of its own. After that, assume what shows that the
+/// values are well-formed, that the assignments are in the frame, and an assertion after `:-`. As in Dafny, the
+/// precondition, the termination and the frame of a call stay unknown, and the proof does not
+/// help the postconditions if a failure ends the method.
+fn lower_with_proof(
+    pb: &mut ProcBuilder<'_, '_>,
+    stmt: &TypedStmt,
+    proof: &[TypedStmt],
+    out: &mut Vec<BoogieCmd>,
+) {
+    let mut checked = Vec::new();
+    for s in proof {
+        lower_stmt(pb, s, &mut checked);
+    }
+    let mut cmds = Vec::new();
+    lower_stmt(pb, stmt, &mut cmds);
+    let mut own_checks = cmds.clone();
+    replace_checks(&mut own_checks, &|meta| match meta.kind {
+        "postcondition violation" => Check::Remove,
+        _ => Check::Keep,
+    });
+    let last_check = own_checks.iter().rposition(has_assert);
+    own_checks.truncate(last_check.map_or(0, |i| i + 1));
+    checked.extend(own_checks);
+    checked.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
+    out.push(BoogieCmd::If {
+        cond: None,
+        then_cmds: checked,
+        else_cmds: Vec::new(),
+    });
+    replace_checks(&mut cmds, &|meta| match meta.kind {
+        "postcondition violation" => Check::Keep,
+        "well-formedness" | "read" | "assertion violation" => Check::Assume,
+        "modifies violation" if meta.message != CALL_FRAME_ERROR => Check::Assume,
+        _ => Check::Remove,
+    });
+    out.extend(cmds);
+}
+
+enum Check {
+    Keep,
+    Assume,
+    Remove,
+}
+
+/// Unlike `cmd_has_assert`, this does not count the states for `find-dead-code`.
+fn has_assert(cmd: &BoogieCmd) -> bool {
+    match cmd {
+        BoogieCmd::Assert(..) => true,
+        BoogieCmd::If {
+            then_cmds,
+            else_cmds,
+            ..
+        } => then_cmds.iter().chain(else_cmds).any(has_assert),
+        BoogieCmd::Block(cmds) | BoogieCmd::LoopScope { body: cmds, .. } => {
+            cmds.iter().any(has_assert)
+        }
+        BoogieCmd::Label(_, inner) => has_assert(inner),
+        _ => false,
+    }
+}
+
+fn replace_checks(cmds: &mut Vec<BoogieCmd>, action: &impl Fn(&AssertMeta) -> Check) {
+    cmds.retain_mut(|cmd| replace_check(cmd, action));
+}
+
+/// Whether `cmd` stays.
+fn replace_check(cmd: &mut BoogieCmd, action: &impl Fn(&AssertMeta) -> Check) -> bool {
+    match cmd {
+        BoogieCmd::Assert(meta, cond) => match action(meta) {
+            Check::Keep => {}
+            Check::Assume => {
+                let cond = std::mem::replace(cond, BoogieExpr::BoolLit(true));
+                *cmd = BoogieCmd::Assume(cond);
+            }
+            Check::Remove => return false,
+        },
+        BoogieCmd::If {
+            then_cmds,
+            else_cmds,
+            ..
+        } => {
+            replace_checks(then_cmds, action);
+            replace_checks(else_cmds, action);
+        }
+        BoogieCmd::Block(cmds) | BoogieCmd::LoopScope { body: cmds, .. } => {
+            replace_checks(cmds, action);
+        }
+        BoogieCmd::Label(_, inner) => {
+            if !replace_check(inner, action) {
+                **inner = BoogieCmd::Block(Vec::new());
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn has_checked_branch(e: &TypedExpr) -> bool {
+    crate::lower::expr::expr_any(e, &mut |sub| {
+        matches!(
+            sub.kind,
+            TypedExprKind::If { .. }
+                | TypedExprKind::Quantifier { .. }
+                | TypedExprKind::Binary {
+                    op: bayleaf_syntax::BinOp::And
+                        | bayleaf_syntax::BinOp::Or
+                        | bayleaf_syntax::BinOp::Implies
+                        | bayleaf_syntax::BinOp::Explies,
+                    ..
+                }
+        )
+    })
+}
+
+/// Dafny calls the method of a function to inline if the call is the whole right-hand side.
+fn inline_function_call(
+    pb: &mut ProcBuilder<'_, '_>,
+    stmt: &TypedStmt,
+    inline: &HashSet<DefId>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let (TypedStmtKind::Assign { rhs, .. }
+    | TypedStmtKind::VarDecl {
+        init: Some(TypedVarInit::Assign(rhs)),
+        ..
+    }) = &stmt.kind
+    else {
+        return;
+    };
+    let [TypedAssignRhs::Expr(call)] = rhs.as_slice() else {
+        return;
+    };
+    let TypedExprKind::FunctionCall {
+        func,
+        receiver,
+        args,
+        ..
+    } = &call.kind
+    else {
+        return;
+    };
+    let Some(f) = pb.ctx.functions_by_id.get(func).copied() else {
+        return;
+    };
+    if !inline.contains(func) {
+        return;
+    }
+    let fuel = Some(default_fuel());
+    let mut params = Vec::new();
+    let actuals = f.this_param.iter().zip(receiver.as_deref());
+    for (param, arg) in actuals.chain(f.params.iter().zip(args)) {
+        let value = lower_expr(pb.ctx, arg, &pb.env, fuel.clone());
+        let value = pb.ctx.coerce_to_expected_sort(value, &arg.ty, &param.ty);
+        params.push((format!("v_{}", param.id.0), value));
+    }
+    let value = lower_expr(pb.ctx, call, &pb.env, fuel);
+    let results = f.return_var.iter().map(|r| {
+        let value = pb
+            .ctx
+            .coerce_to_expected_sort(value.clone(), &call.ty, &r.ty);
+        (format!("v_{}", r.id.0), value)
+    });
+    let results = results.collect();
+    let heap = method_uses_heap(pb.ctx, pb.method.id).then(|| pb.ctx.cur_heap.clone());
+    out.push(BoogieCmd::Inline(Box::new(InlineSite {
+        callee: format!("Impl$${}_by_method", f.boogie_name),
+        params,
+        results,
+        heap_before: heap.clone(),
+        heap_after: heap,
+    })));
+}
+
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
     let sp = stmt.span;
     match &stmt.kind {
@@ -8224,7 +8519,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             prefix_k,
             args,
             outs,
-            by_block,
+            ..
         } => {
             let site = MethodCallSite {
                 method: *method,
@@ -8233,7 +8528,6 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
                 prefix_k: prefix_k.as_deref(),
                 args,
                 outs,
-                by_block: by_block.as_deref(),
                 span: sp,
             };
             lower_method_call_stmt(pb, &site, out);
@@ -8678,11 +8972,130 @@ fn lower_while_iter_branch(
     iter_cmds
 }
 
+/// Dafny assumes the invariants only on one of two paths from the head. Thus the head is reachable
+/// even if the invariants are never true.
+fn capture_loop_head(pb: &ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec<BoogieCmd>) {
+    if pb.ctx.reachability.is_some() {
+        pb.capture(spec.span, false, ": after some loop iterations", out);
+        out.push(block_boundary());
+    }
+}
+
+/// Lower the first `visits` visits of the loop head, as Boogie's `/loopUnroll` does. An execution
+/// that visits the loop head more often is ignored.
+///
+/// The visits follow each other, so that their number does not limit the later recursive passes:
+/// a scope for the whole loop has one scope for each visit, which `continue` ends.
+fn lower_unrolled_while(
+    pb: &mut ProcBuilder<'_, '_>,
+    spec: &WhileSpec<'_>,
+    eff_label: &str,
+    visits: usize,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let exit_label = format!("{eff_label}$exit");
+    let mut all = Vec::new();
+    for _ in 0..visits {
+        lower_loop_visit(pb, spec, eff_label, &exit_label, &mut all);
+    }
+    all.push(block_boundary());
+    all.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
+    out.push(BoogieCmd::LoopScope {
+        label: Some(exit_label),
+        body: all,
+    });
+}
+
+fn lower_loop_visit(
+    pb: &mut ProcBuilder<'_, '_>,
+    spec: &WhileSpec<'_>,
+    eff_label: &str,
+    exit_label: &str,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let fuel = Some(default_fuel());
+    capture_loop_head(pb, spec, out);
+    for inv in spec.invariants {
+        let cond = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        out.push(BoogieCmd::Assume(cond));
+    }
+    if let Some(c) = spec.cond {
+        check_expr_defass(pb, c, &HashSet::new(), out);
+        pb.emit_wf(c, out);
+    }
+    let dec_src_exprs = collect_while_decreases(spec.cond, spec.decreases);
+    let mut then_cmds = lower_while_iter_branch(pb, spec, eff_label, &dec_src_exprs, &[]);
+    // The next visit replaces the final `assume false`.
+    then_cmds.pop();
+    leave_loop_by(&mut then_cmds, eff_label, exit_label, false);
+    let cond = spec
+        .cond
+        .map(|c| lower_expr(pb.ctx, c, &pb.env, fuel.clone()));
+    out.push(BoogieCmd::LoopScope {
+        label: Some(eff_label.to_owned()),
+        // The second command shows that the branch does not jump back to the head.
+        body: vec![
+            BoogieCmd::If {
+                cond,
+                then_cmds,
+                else_cmds: vec![BoogieCmd::Break(Some(exit_label.to_owned()))],
+            },
+            BoogieCmd::Block(Vec::new()),
+        ],
+    });
+}
+
+/// Let each `break` out of the loop `label` go to `exit_label`. In a scope in the body, a `break`
+/// without a label ends that scope.
+fn leave_loop_by(cmds: &mut [BoogieCmd], label: &str, exit_label: &str, is_nested: bool) {
+    for cmd in cmds {
+        match cmd {
+            BoogieCmd::Break(target) => {
+                if target.as_deref().map_or(!is_nested, |t| t == label) {
+                    *target = Some(exit_label.to_owned());
+                }
+            }
+            BoogieCmd::Block(cmds) => leave_loop_by(cmds, label, exit_label, is_nested),
+            BoogieCmd::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                leave_loop_by(then_cmds, label, exit_label, is_nested);
+                leave_loop_by(else_cmds, label, exit_label, is_nested);
+            }
+            BoogieCmd::LoopScope { body, .. } => leave_loop_by(body, label, exit_label, true),
+            BoogieCmd::Label(_, inner) => {
+                leave_loop_by(std::slice::from_mut(inner), label, exit_label, true);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec<BoogieCmd>) {
+    if let Some(visits) = pb.ctx.reachability.as_ref().and_then(|r| r.loop_unroll) {
+        let label = spec
+            .loop_label
+            .clone()
+            .unwrap_or_else(|| pb.ctx.fresh_var("$loop"));
+        if visits == 0 {
+            // The states in the loop are still a part of the output.
+            lower_unrolled_while(pb, spec, &label, 0, out);
+        }
+        lower_unrolled_while(pb, spec, &label, visits.max(1), out);
+        return;
+    }
     let fuel = Some(default_fuel());
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
-    for inv in spec.invariants {
+    // `find-dead-code` does not check invariants, and does not assume them before the loop.
+    let checked = if pb.ctx.reachability.is_some() {
+        &[]
+    } else {
+        spec.invariants
+    };
+    for inv in checked {
         pb.emit_wf(&inv.expr, out);
         let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         if is_inherited_span(pb.refined_own_body_span, inv.span) {
@@ -8714,10 +9127,15 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     let modified_ids = spec
         .body
         .map_or_else(BTreeSet::new, collect_loop_carried_modified);
-    let mono_info = spec.body.map_or_else(LoopMonotonicInfo::default, |stmts| {
-        collect_loop_monotonic_vars(stmts, &modified_ids, &pb.local_tys)
-    });
+    // Dafny does not know that a variable only grows, so its verdicts do not use this.
+    let mono_info = match spec.body {
+        Some(stmts) if pb.ctx.reachability.is_none() => {
+            collect_loop_monotonic_vars(stmts, &modified_ids, &pb.local_tys)
+        }
+        _ => LoopMonotonicInfo::default(),
+    };
     havoc_while_state(pb, spec, &modified_ids, mono_info, out);
+    capture_loop_head(pb, spec, out);
 
     let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
     for inv in spec.invariants {

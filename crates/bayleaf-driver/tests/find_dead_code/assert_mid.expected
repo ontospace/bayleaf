@@ -1,0 +1,11 @@
+exit 0
+Code at assert_mid.dfy(10,16) is potentially unreachable.
+Code at assert_mid.dfy(11,10) is potentially unreachable.
+Code at assert_mid.dfy(12,11) is potentially unreachable.
+Code at assert_mid.dfy(8,13) is potentially unreachable.
+Code at assert_mid.dfy(3,2):initialstate is reachable.
+Code at assert_mid.dfy(13,2) is reachable.
+Code at assert_mid.dfy(4,10) is reachable.
+Code at assert_mid.dfy(5,16) is reachable.
+Code at assert_mid.dfy(6,11) is reachable.
+Out of 9 basic blocks, 5 are reachable.

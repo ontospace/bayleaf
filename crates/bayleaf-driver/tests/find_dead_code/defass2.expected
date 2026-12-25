@@ -1,0 +1,8 @@
+exit 0
+Code at defass2.dfy(8,23) is reachable.
+Code at defass2.dfy(4,10) is reachable.
+Code at defass2.dfy(9,2) is reachable.
+Code at defass2.dfy(3,2):initialstate is reachable.
+Code at defass2.dfy(7,11) is reachable.
+Code at defass2.dfy(6,21) is reachable.
+Out of 6 basic blocks, 6 are reachable.

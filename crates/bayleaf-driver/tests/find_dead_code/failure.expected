@@ -1,0 +1,7 @@
+exit 0
+Code at failure.dfy(11,19) is reachable.
+Code at failure.dfy(12,11) is reachable.
+Code at failure.dfy(13,14) is reachable.
+Code at failure.dfy(14,2) is reachable.
+Code at failure.dfy(10,2):initialstate is reachable.
+Out of 5 basic blocks, 5 are reachable.

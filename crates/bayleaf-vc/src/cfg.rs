@@ -206,6 +206,7 @@ impl CfgBuilder {
                 }
                 Some(cur)
             }
+            BoogieCmd::Capture(_) | BoogieCmd::Inline(_) => Some(cur),
             BoogieCmd::Block(inner) => self.lower_seq(inner, Some(cur)),
             BoogieCmd::LoopScope { label, body } => {
                 let break_bb = self.new_block();

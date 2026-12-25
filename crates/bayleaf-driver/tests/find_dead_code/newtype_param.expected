@@ -1,0 +1,9 @@
+exit 2
+(0,-1): Warning: Test generation returned 5 warnings:
+newtype_param.dfy(6,31): Warning: Cannot find witness for type Small. Please consider adding a witness to the declaration
+newtype_param.dfy(5,28): Warning: Cannot find witness for type nat. Please consider adding a witness to the declaration
+newtype_param.dfy(6,55): Warning: Test Generation has not been properly tested with co-inductive datatypes.
+ Consider modelling values of type S with a datatype and passing them as input to {:testEntry} annotated method/function Main2
+newtype_param.dfy(4,33): Warning: Test Generation has not been properly tested with co-inductive datatypes.
+ Consider modelling values of type S with a datatype and passing them as input to {:testEntry} annotated method/function Main2
+newtype_param.dfy(6,65): Warning: Cannot find witness for type nat. Please consider adding a witness to the declaration

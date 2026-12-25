@@ -1,0 +1,14 @@
+exit 0
+Code at call_chain.dfy(16,11) is reachable.
+Code at call_chain.dfy(10,22) is reachable.
+Code at call_chain.dfy(17,2) is reachable.
+Code at call_chain.dfy(9,2):initialstate is reachable.
+Code at call_chain.dfy(12,15) is reachable.
+Code at call_chain.dfy(6,2):initialstate is reachable.
+Code at call_chain.dfy(6,24) is reachable.
+Code at call_chain.dfy(14,19) is reachable.
+Code at call_chain.dfy(6,36) is reachable.
+Code at call_chain.dfy(15,22) is potentially unreachable.
+Code at call_chain.dfy(13,21) is potentially unreachable.
+Code at call_chain.dfy(11,27) is potentially unreachable.
+Out of 12 basic blocks, 9 are reachable.

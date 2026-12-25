@@ -2616,7 +2616,8 @@ fn collect_ast_var_decl_names(stmts: &[bayleaf_syntax::Stmt], out: &mut HashSet<
                     collect_ast_var_decl_names(&c.body, out);
                 }
             }
-            bayleaf_syntax::Stmt::Label { stmt, .. } => {
+            bayleaf_syntax::Stmt::Label { stmt, .. }
+            | bayleaf_syntax::Stmt::ByProof { stmt, .. } => {
                 collect_ast_var_decl_names(std::slice::from_ref(stmt.as_ref()), out);
             }
             _ => {}
@@ -7171,6 +7172,7 @@ fn collect_stmt_calls(
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(m) = methods.as_deref_mut() {
@@ -7183,7 +7185,10 @@ fn collect_stmt_calls(
                 collect_expr_calls(k, funcs, methods.as_deref_mut());
             }
             collect_expr_slice_calls(args, funcs, methods.as_deref_mut());
-            collect_assign_lhs_calls(outs, funcs, methods);
+            collect_assign_lhs_calls(outs, funcs, methods.as_deref_mut());
+            if let Some(b) = by_block {
+                collect_stmt_slice_calls(b, funcs, methods);
+            }
         }
         TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }

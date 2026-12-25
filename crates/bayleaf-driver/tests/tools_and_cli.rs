@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -438,129 +437,9 @@ method Echo(s: string) returns (out: string) { out := s; }
 }
 
 #[test]
-fn experimental_find_dead_code_detects_unreachable_and_vacuous() {
-    let src = r"
-predicate AlwaysTrue(x: int) { true }
-
-method Unreachable(x: int) returns (y: int) {
-  y := x;
-  return;
-  y := x + 1;
-}
-
-method DeadBranch(x: int) {
-  if false {
-    print x;
-  }
-}
-
-method Vacuous(x: int)
-  requires AlwaysTrue(x) && x > 0 && x < 0
-{
-}
-";
-    let (exit, s) = run(&["find-dead-code", "--no-cache", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "out={s}");
-    assert!(s.contains("Unreachable statement"), "out={s}");
-    assert!(s.contains("Unreachable then-branch"), "out={s}");
-    assert!(
-        s.contains("Precondition of `Vacuous` is unsatisfiable"),
-        "out={s}"
-    );
-    assert!(
-        s.contains("Dead code analysis complete: 3 finding(s)."),
-        "out={s}"
-    );
-
-    // Missing input file propagates PreprocessingError (1), not DafnyError (2).
+fn doc_without_an_input_is_a_preprocessing_error() {
     let (exit, out) = run(&["doc"], None);
     assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
-}
-
-#[test]
-fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
-    let mut src = String::new();
-    let mut expected = Vec::new();
-    for i in 0..6 {
-        // Every other precondition is satisfiable, so a shifted verdict would be visible.
-        let contradiction = if i % 2 == 0 { "&& x < 0" } else { "" };
-        let _ = writeln!(
-            src,
-            "method M{i}(x: int) requires x > {i} {contradiction} {{ if false {{ print x; }} }}"
-        );
-        let _ = writeln!(
-            src,
-            "function F{i}(x: int): int requires x > {i} {contradiction} {{ x }}"
-        );
-        expected.push("Unreachable then-branch (`if false`)".to_owned());
-        if i % 2 == 0 {
-            expected.push(format!(
-                "Precondition of `M{i}` is unsatisfiable (vacuous dead code)"
-            ));
-        }
-    }
-    for i in (0..6).step_by(2) {
-        expected.push(format!(
-            "Precondition of `F{i}` is unsatisfiable (vacuous dead code)"
-        ));
-    }
-    for cores in ["1", "4"] {
-        let args = ["find-dead-code", "--no-cache", "--cores", cores, "--stdin"];
-        let (exit, out) = run(&args, Some(&src));
-        assert_eq!(exit, ExitValue::Success, "out={out}");
-        let found: Vec<&str> = out
-            .lines()
-            .filter_map(|l| l.split_once("[DeadCode] ").map(|(_, msg)| msg))
-            .collect();
-        assert_eq!(found, expected, "cores={cores}");
-    }
-}
-
-/// The probes share one program, but none may use the contradiction of another one.
-#[test]
-fn find_dead_code_keeps_the_probes_apart() {
-    let src = "
-predicate P(x: int) requires x < x { true }
-lemma Contradiction(x: int) requires x < x {}
-method Caller(x: int) requires (Contradiction(x); x > 0) {}
-method Uses(x: int) requires x < x && P(x) {}
-method Satisfiable(x: int) requires x > 0 { if x > 1 { Contradiction(x); } }
-";
-    let args = ["find-dead-code", "--no-cache", "--stdin"];
-    let (exit, out) = run(&args, Some(src));
-    assert_eq!(exit, ExitValue::Success, "out={out}");
-    let vacuous: Vec<&str> = out
-        .lines()
-        .filter_map(|l| l.split_once("Precondition of `"))
-        .filter_map(|(_, rest)| rest.split('`').next())
-        .collect();
-    assert_eq!(vacuous, ["Contradiction", "Uses", "P"], "out={out}");
-}
-
-/// At this depth the probes need more than the 2 MiB default stack of a test thread.
-#[test]
-fn find_dead_code_handles_deep_preconditions() {
-    // Unoptimized stack frames are several times larger.
-    let depth = if cfg!(debug_assertions) { 100 } else { 2000 };
-    let sum = format!("x{}", " + 1".repeat(depth));
-    let src = format!(
-        "method A(x: int) requires {sum} > 0 && x < -{} {{}}\nmethod B(x: int) requires {sum} > 0 {{}}\n",
-        depth + 5
-    );
-    let args = ["find-dead-code", "--no-cache", "--cores", "4", "--stdin"];
-    // The front end recurses too, and a test thread has less stack than the main thread.
-    let (exit, out) = std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || run(&args, Some(&src)))
-        .expect("spawn")
-        .join()
-        .expect("analysis");
-    assert_eq!(exit, ExitValue::Success, "out={out}");
-    assert!(
-        out.contains("Precondition of `A` is unsatisfiable")
-            && out.contains("Dead code analysis complete: 1 finding(s)."),
-        "out={out}"
-    );
 }
 
 #[test]
@@ -622,4 +501,41 @@ fn verify_propagates_bprint_and_log_write_errors() {
     assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The positions are those of Dafny 4.11.0. Statements in lemmas and ghost methods are allowed, but
+/// ghost statements in a compiled method are not.
+#[test]
+fn enforce_determinism_rejects_all_nondeterministic_statements() {
+    let src = "method M(n: int) returns (r: int) {
+  ghost var g: int := *;
+  var x: int :| x > n;
+  if case n > 0 => r := 1; case n <= 0 => r := 2;
+  if * { r := *; }
+  while * decreases 0 { ghost var u :| u > n; }
+  while case r > 0 => r := r - 1;
+  assert true by { var q :| q > n; }
+}
+lemma L(n: int) { var x :| x > n; if * { } var y := *; }
+ghost method G(n: int) { var x :| x > n; if case n > 0 => case n <= 0 => }
+";
+    let args = ["resolve", "--enforce-determinism", "--show-snippets:false"];
+    let (exit, out) = run(&[&args[..], &["--stdin"]].concat(), Some(src));
+    assert_eq!(exit, ExitValue::DafnyError, "{out}");
+    let found: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("<stdin>")?.split(" forbidden").next())
+        .collect();
+    let expected = [
+        "(2,22): Error: nondeterministic assignment",
+        "(3,13): Error: assign-such-that statement",
+        "(4,2): Error: case-based if statement",
+        "(5,2): Error: nondeterministic if statement",
+        "(5,14): Error: nondeterministic assignment",
+        "(6,2): Error: nondeterministic loop",
+        "(6,36): Error: assign-such-that statement",
+        "(7,2): Error: case-based loop",
+        "(8,25): Error: assign-such-that statement",
+    ];
+    assert_eq!(found, expected, "{out}");
 }

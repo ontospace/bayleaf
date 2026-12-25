@@ -321,6 +321,7 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(r) = receiver {
@@ -334,6 +335,9 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             }
             for o in outs {
                 visitor.visit_assign_lhs(o);
+            }
+            for s in by_block.iter().flatten() {
+                visitor.visit_stmt(s);
             }
         }
         TypedStmtKind::ExprStmt(e)

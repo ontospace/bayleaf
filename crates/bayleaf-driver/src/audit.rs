@@ -414,6 +414,10 @@ fn audit_exprs<'a>(
 fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
     match stmt {
         Stmt::Block(b) => audit_block(b, sym, out),
+        Stmt::ByProof { stmt, proof } => {
+            audit_stmt(stmt, sym, out);
+            audit_block(proof, sym, out);
+        }
         Stmt::VarDecl { attrs, init, .. } => {
             check_attrs(attrs, sym, out);
             if let Some(var_init) = init {
@@ -427,6 +431,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
                         attrs,
                         has_assume,
                         pred,
+                        ..
                     } => {
                         check_attrs(attrs, sym, out);
                         if *has_assume {
@@ -456,6 +461,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
             has_assume,
             predicate,
             span,
+            ..
         } => {
             check_attrs(attrs, sym, out);
             if *has_assume {
@@ -635,7 +641,6 @@ fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
             kind,
             expr,
             msg,
-            by_block,
             span,
         } => {
             check_attrs(attrs, sym, out);
@@ -651,9 +656,6 @@ fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
             }
             audit_expr(expr, sym, out);
             audit_exprs(msg, sym, out);
-            if let Some(b) = by_block {
-                audit_block(b, sym, out);
-            }
         }
         AssignRhs::Havoc(_) => {}
     }

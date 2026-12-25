@@ -219,6 +219,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(k) = prefix_k {
@@ -232,6 +233,9 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
             }
             for o in outs {
                 rewrite_assign_lhs(o, ctx);
+            }
+            if let Some(blk) = by_block {
+                rewrite_stmt_list(blk, ctx);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -1691,6 +1695,7 @@ fn collect_free_locals_stmt(
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(k) = prefix_k {
@@ -1704,6 +1709,9 @@ fn collect_free_locals_stmt(
             }
             for o in outs {
                 collect_free_locals_assign_lhs(o, target, out);
+            }
+            if let Some(blk) = by_block {
+                collect_free_locals_scope(blk, target, out);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -2975,6 +2983,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             let _ = write!(out, "mcall({}[", method.0);
@@ -2998,6 +3007,11 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 write_assign_lhs_key(out, o, binders);
             }
             out.push(')');
+            if let Some(blk) = by_block {
+                out.push_str("by{");
+                write_scoped_stmts_key(out, blk, binders);
+                out.push('}');
+            }
         }
         TypedStmtKind::ExprStmt(e) => {
             out.push_str("expr(");

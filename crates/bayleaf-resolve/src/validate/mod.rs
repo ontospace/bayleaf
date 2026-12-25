@@ -4,6 +4,7 @@ mod decls;
 mod exprs;
 mod frames;
 mod ghost;
+mod locality;
 mod meta;
 mod stmts;
 mod traits;
@@ -18,6 +19,7 @@ use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
 pub use types::validate_pre_finalize;
+pub use visitor::{HirVisitor, walk_expr, walk_stmt};
 
 /// Post-resolution semantic validation pass over non-included user declarations.
 pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
@@ -52,6 +54,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     diags.extend(bounds_errors);
     let mut ghost_errors = Vec::new();
     ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
+    let proof_errors = locality::validate_locality(ctx, pending, &meta);
+    ghost_errors.retain(|(span, msg)| !proof_errors.replaces(*span, msg));
+    ghost_errors.extend(proof_errors.diags);
     let mut statement_errors = Vec::new();
     stmts::validate_statements(ctx, pending, &meta, opts, &mut statement_errors);
     let mut initial_value_errors = decls::check_initial_values(ctx, pending, &meta);

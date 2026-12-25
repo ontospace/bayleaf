@@ -5,6 +5,7 @@ pub mod cleanup;
 pub mod inproc;
 pub mod pool;
 pub mod prepared;
+pub mod reachability;
 pub mod solver;
 pub mod z3;
 
@@ -18,6 +19,7 @@ pub use pool::{
     solve_vcs_detailed_ast, store_structural_vc_unsat,
 };
 pub use prepared::{PreparedSolveStats, solve_prepared_vcs};
+pub use reachability::failing_checks;
 pub use solver::SmtSolver;
 pub use z3::Z3Status;
 
