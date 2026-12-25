@@ -50,6 +50,10 @@ pub fn resolve_units(
         );
     }
 
+    let errors = passes::module_dependencies::check_module_dependencies(&ctx, units);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     resolve_refinements(&mut ctx, &mut pending, false);
     resolve_all_imports_and_exports(&mut ctx, &mut pending);
     resolve_refinements(&mut ctx, &mut pending, true);

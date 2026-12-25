@@ -1,0 +1,198 @@
+==== modules e_1
+abstract module A { method M() { } class C { } }
+module B refines A { class C { } }
+module D { import X : A }
+----
+<stdin>(3,18): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+1 resolution/type errors detected in <stdin>
+==== modules e_2
+abstract module A { method M() { } class C { } }
+module B refines A { class C { } }
+module D { import X = Nope }
+----
+<stdin>(3,22): Error: module Nope does not exist
+1 resolution/type errors detected in <stdin>
+==== modules e_3
+abstract module A { method M() { } class C { } }
+module B refines A { class C { } }
+module D { import A }
+----
+<stdin>(2,27): Error: to redeclare and refine declaration 'C' from module 'A', you must use the refining (`...`) notation
+<stdin>(3,18): Error: a compiled module (D) is not allowed to import an abstract module (A)
+2 resolution/type errors detected in <stdin>
+==== modules e_4
+abstract module A { method M() { } class C { } }
+module B refines A { class C { } import X : A }
+----
+<stdin>(2,40): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+1 resolution/type errors detected in <stdin>
+==== modules e_6
+module D { import X : A }
+module E { method M() { var x: int := true; } }
+abstract module A { method M() { } class C { } }
+----
+<stdin>(1,18): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+1 resolution/type errors detected in <stdin>
+==== modules e_8
+abstract module A { method M() { } class C { } }
+module D { import X : A method M() { var x: int := true; } }
+module B refines Nope { }
+----
+<stdin>(2,18): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+<stdin>(3,17): Error: module Nope named as refinement base does not exist
+2 resolution/type errors detected in <stdin>
+==== modules e_9
+abstract module A { class C { } }
+module B refines A { class C { } }
+module D { import opened X : A import Y : A }
+abstract module E { import Z : A }
+----
+<stdin>(3,25): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+<stdin>(3,38): Error: The abstract import named Y (using :) may only be used in an abstract or replaceable module declaration
+2 resolution/type errors detected in <stdin>
+==== modules e_a
+module P { abstract module A { } module Q { import P.A } module R { import A } module S { import opened Y = A } }
+module T { import P.A module U { import P.A } }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module P -> module Q -> import A -> module P
+1 resolution/type errors detected in <stdin>
+==== modules e_b
+replaceable module A { }
+abstract module B { }
+replaceable module R { import X : B }
+module R2 { import X : A }
+module R3 { import A }
+----
+<stdin>(4,19): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+1 resolution/type errors detected in <stdin>
+==== modules e_c
+module D { import Nope.X }
+module E { import Nope }
+module F { import opened Z = Nope.A.B }
+module G refines Nope.A { }
+module H { import Q : Nope }
+----
+<stdin>(1,23): Error: module Nope does not exist (position 0 in path Nope.X)
+<stdin>(2,18): Error: module Nope does not exist
+<stdin>(3,36): Error: module Nope does not exist (position 0 in path Nope.A.B)
+<stdin>(4,17): Error: module Nope.A named as refinement base does not exist
+<stdin>(5,18): Error: module Nope does not exist
+5 resolution/type errors detected in <stdin>
+==== modules e_d
+module A refines B { import X : C }
+module B refines A { }
+abstract module C { }
+----
+<stdin>(1,28): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> module B -> module A
+2 resolution/type errors detected in <stdin>
+==== modules e_e
+module A { import B method M() { var x: int := true; } }
+module B { import A }
+module C { import Nope }
+----
+<stdin>(3,18): Error: module Nope does not exist
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import B -> module B -> import A -> module A
+2 resolution/type errors detected in <stdin>
+==== modules k_1
+module A refines A { }
+----
+<stdin>(1,17): Error: module cannot refine itself: A
+1 resolution/type errors detected in <stdin>
+==== modules k_10
+module A { export provides B import B }
+module B { import A`X }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import B -> module B -> import A -> module A
+1 resolution/type errors detected in <stdin>
+==== modules k_11
+module A { module I { } }
+module B refines A { import J = I }
+----
+<stdin>(2,32): Error: module I does not exist
+1 resolution/type errors detected in <stdin>
+==== modules k_12
+module A { import B }
+module B { module C { import A } }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import B -> module B -> module C -> import A -> module A
+1 resolution/type errors detected in <stdin>
+==== modules k_13
+module A { import opened B method M() { F(); } }
+module B refines C { method F() { } }
+module C { import A }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import B -> module B -> module C -> import A -> module A
+1 resolution/type errors detected in <stdin>
+==== modules k_2
+module A { import A }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import A -> module A
+1 resolution/type errors detected in <stdin>
+==== modules k_3
+module A { module B { import A } }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> module B -> import A -> module A
+1 resolution/type errors detected in <stdin>
+==== modules k_4
+module A { module B { } module C { import B } }
+module D { import A.C import X = A.B }
+----
+Dafny program verifier finished with 0 verified, 0 errors
+==== modules k_5
+module A { import B }
+module B { import C }
+module C { import A }
+module D { import A method M() { var x: int := true; } }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import B -> module B -> import C -> module C -> import A -> module A
+1 resolution/type errors detected in <stdin>
+==== modules k_6
+abstract module P { module Q { abstract module A { } } }
+module R { import Y = P.Q.A import P.Q.A }
+----
+<stdin>(2,22): Error: a compiled module (R) is not allowed to import an abstract module (P.Q.A)
+<stdin>(2,35): Error: a compiled module (R) is not allowed to import an abstract module (P.Q.A)
+2 resolution/type errors detected in <stdin>
+==== modules k_7
+module A { import X = Y import Y = Z import Z = X }
+----
+<stdin>(1,18): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): import X -> import Y -> import Z -> import X
+1 resolution/type errors detected in <stdin>
+==== modules k_8
+module A { import B import C }
+module B { import A }
+module C { import D }
+module D { import C }
+module E { import Q = Nope }
+----
+<stdin>(5,22): Error: module Nope does not exist
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> import B -> module B -> import A -> module A
+<stdin>(3,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module C -> import D -> module D -> import C -> module C
+3 resolution/type errors detected in <stdin>
+==== modules k_9
+module A.B { import C = A }
+module A { }
+----
+<stdin>(2,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> module B -> import C -> module A
+1 resolution/type errors detected in <stdin>
+==== modules m_2
+module C { import I = D module K { import I } }
+module D { module Z { } }
+module E { import C.I.Z }
+----
+<stdin>(1,42): Error: module I does not exist
+1 resolution/type errors detected in <stdin>
+==== modules m_4
+module B { import X : A type T type T }
+module A { }
+----
+<stdin>(1,18): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
+1 resolution/type errors detected in <stdin>
+==== modules m_6
+module A.B { }
+module D { import A.B }
+module E { import A.C }
+----
+<stdin>(3,20): Error: module C does not exist (position 1 in path A.C)
+1 resolution/type errors detected in <stdin>

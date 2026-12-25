@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 
 use bayleaf_core::{DafnyOptions, FileId, Span};
@@ -18,6 +18,7 @@ use crate::model::hir::{
 use crate::model::scc::tarjan_scc;
 use crate::model::scope::{LocalBinding, LocalScope, ModuleScope, ResolverCtx, TypeDef, ValueDef};
 use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::module_dependencies::missing_module;
 use crate::passes::pretype::type_param_mapping;
 
 /// Pending body/spec items paired with their AST sources for Pass 2 & Pass 3 resolution.
@@ -2854,7 +2855,6 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
         }
     }
 
-    check_import_cycles(ctx, &imports);
     validate_all_exports(ctx, pending);
 }
 
@@ -2968,17 +2968,9 @@ fn report_unresolved_imports(
         if !resolved_flags[idx] {
             let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
             let missing_pos = find_first_missing_segment(ctx, *lookup_mod, &target_segs);
-            let seg = target_segs
-                .get(missing_pos.saturating_sub(1))
-                .cloned()
-                .unwrap_or_default();
-            ctx.error(
-                imp.span,
-                format!(
-                    "module {seg} does not exist (position {missing_pos} in path {})",
-                    target_segs.join(".")
-                ),
-            );
+            let position = missing_pos.saturating_sub(1);
+            let at = imp.target.get(position).map_or(imp.span, |part| part.span);
+            ctx.error(at, missing_module(&imp.target, position));
         }
     }
 }
@@ -3025,45 +3017,6 @@ fn find_first_missing_segment(ctx: &ResolverCtx, mod_idx: usize, segs: &[String]
         }
     }
     segs.len().max(1)
-}
-
-fn check_import_cycles(ctx: &mut ResolverCtx, imports: &[(usize, usize, ImportDecl)]) {
-    let mut adj: BTreeMap<usize, Vec<(usize, Span)>> = BTreeMap::new();
-    for (dest_mod, lookup_mod, imp) in imports {
-        let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
-        if let Some(target_idx) = ctx.lookup_module_path(*lookup_mod, &target_segs) {
-            adj.entry(*dest_mod)
-                .or_default()
-                .push((target_idx, imp.span));
-        }
-    }
-    let mut state: HashMap<usize, u8> = HashMap::new();
-    for &start in adj.keys() {
-        detect_import_cycle_dfs(ctx, start, &adj, &mut state);
-    }
-}
-
-fn detect_import_cycle_dfs(
-    ctx: &mut ResolverCtx,
-    node: usize,
-    adj: &BTreeMap<usize, Vec<(usize, Span)>>,
-    state: &mut HashMap<usize, u8>,
-) {
-    if state.get(&node).copied() == Some(2) {
-        return;
-    }
-    state.insert(node, 1);
-    if let Some(neighbors) = adj.get(&node) {
-        for &(next, sp) in neighbors {
-            if state.get(&next).copied() == Some(1) {
-                let name = ctx.modules[next].path.join(".");
-                ctx.error(sp, format!("module import cycle involving '{name}'"));
-            } else if !state.contains_key(&next) {
-                detect_import_cycle_dfs(ctx, next, adj, state);
-            }
-        }
-    }
-    state.insert(node, 2);
 }
 
 pub fn refresh_cached_export_views(ctx: &mut ResolverCtx) {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{Attribute, Expr, MethodKind, Param, TopDecl};
@@ -155,24 +155,12 @@ fn check_modules_and_duplicates(
         }
     }
 
-    // Abstract `:` import only allowed inside abstract/replaceable modules, and compiled modules cannot import non-replaceable abstract modules.
+    // Compiled modules cannot import non-replaceable abstract modules.
     for &(dest_mod, lookup_mod, ref imp) in &pending.imports {
         if is_inc(pending, imp.span) || pending.inherited_imports.contains(&(dest_mod, imp.span)) {
             continue;
         }
         let dest_abs = ctx.modules.get(dest_mod).is_some_and(|m| m.is_abstract);
-        if imp.is_abstract && !dest_abs {
-            let alias = imp.local_name.as_ref().map_or_else(
-                || imp.target.last().map_or("import", |i| i.name.as_str()),
-                |i| i.name.as_str(),
-            );
-            diags.push((
-                imp.span,
-                format!(
-                    "The abstract import named {alias} (using :) may only be used in an abstract or replaceable module"
-                ),
-            ));
-        }
         if !imp.is_abstract && !dest_abs {
             let path: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
             if let Some(target_mod) = ctx.lookup_module_path(lookup_mod, &path)
@@ -185,11 +173,10 @@ fn check_modules_and_duplicates(
                     .modules
                     .get(dest_mod)
                     .map_or("module", |m| m.path.last().map_or("module", String::as_str));
-                let tgt_name = ctx.modules.get(target_mod).map_or("abstract", |m| {
-                    m.path.last().map_or("abstract", String::as_str)
-                });
+                let names: Vec<&str> = imp.target.iter().map(|i| i.name.as_str()).collect();
+                let tgt_name = names.join(".");
                 diags.push((
-                    imp.span,
+                    imp.target.first().map_or(imp.span, |part| part.span),
                     format!(
                         "a compiled module ({dest_name}) is not allowed to import an abstract module ({tgt_name})"
                     ),
@@ -218,7 +205,6 @@ fn check_module_cycles_and_names(
     }
 
     let mut import_spans: HashMap<usize, HashMap<&str, Span>> = HashMap::new();
-    let mut import_edges: BTreeMap<usize, Vec<(usize, Span)>> = BTreeMap::new();
     for &(mod_idx, lookup_mod, ref imp) in &pending.imports {
         if is_inc(pending, imp.span) || mod_idx != lookup_mod {
             continue;
@@ -243,84 +229,7 @@ fn check_module_cycles_and_names(
                 diags.push((imp.span, format!("Duplicate name of import: {local_name}")));
             }
         }
-        let path: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
-        if let Some(target_mod) = ctx.lookup_module_path(lookup_mod, &path) {
-            import_edges
-                .entry(mod_idx)
-                .or_default()
-                .push((target_mod, imp.span));
-            let mut anc = ctx.modules[target_mod].parent;
-            while let Some(p) = anc {
-                if p == 0 {
-                    break;
-                }
-                if !is_mod_descendant(ctx, mod_idx, p) {
-                    import_edges.entry(mod_idx).or_default().push((p, imp.span));
-                }
-                anc = ctx.modules[p].parent;
-            }
-        }
     }
-
-    // 2. Module dependency cycle detection: parent -> child submodule, importer -> imported.
-    // Skip export views.
-    let mut state: HashMap<usize, u8> = HashMap::new(); // 1=visiting, 2=done
-    for (&mod_idx, edges) in &import_edges {
-        if ctx.modules[mod_idx].is_export_view {
-            continue;
-        }
-        if !edges.is_empty() {
-            dfs_mod_cycle(ctx, mod_idx, &import_edges, &mut state, diags);
-        }
-    }
-}
-
-fn is_mod_descendant(ctx: &ResolverCtx, node: usize, ancestor: usize) -> bool {
-    let mut cur = Some(node);
-    while let Some(c) = cur {
-        if c == ancestor {
-            return true;
-        }
-        cur = ctx.modules.get(c).and_then(|m| m.parent);
-    }
-    false
-}
-
-fn dfs_mod_cycle(
-    ctx: &ResolverCtx,
-    u: usize,
-    import_edges: &BTreeMap<usize, Vec<(usize, Span)>>,
-    state: &mut HashMap<usize, u8>,
-    diags: &mut Vec<(Span, String)>,
-) -> bool {
-    match state.get(&u).copied() {
-        Some(1) => return true,
-        Some(2) => return false,
-        _ => {}
-    }
-    state.insert(u, 1);
-    if let Some(edges) = import_edges.get(&u) {
-        for &(v, span) in edges {
-            if !ctx.modules[v].is_export_view && dfs_mod_cycle(ctx, v, import_edges, state, diags) {
-                diags.push((
-                    span,
-                    "module definition contains a cycle (note: parent modules implicitly depend on submodules)".to_owned(),
-                ));
-                state.insert(u, 2);
-                return false;
-            }
-        }
-    }
-    let mut subs: Vec<usize> = ctx.modules[u].submodules.values().copied().collect();
-    subs.sort_unstable();
-    for sub in subs {
-        if !ctx.modules[sub].is_export_view && dfs_mod_cycle(ctx, sub, import_edges, state, diags) {
-            state.insert(u, 2);
-            return true;
-        }
-    }
-    state.insert(u, 2);
-    false
 }
 
 fn check_decl_cycles(ctx: &ResolverCtx, pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
