@@ -1761,10 +1761,10 @@ fn stmt_uses_heap(
         }),
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
-        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => values
             .iter()
             .any(|v| expr_uses_heap(v, heap_funcs, heap_methods)),
+        TypedStmtKind::Modify { .. } => true,
         TypedStmtKind::Reveal { .. }
         | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }

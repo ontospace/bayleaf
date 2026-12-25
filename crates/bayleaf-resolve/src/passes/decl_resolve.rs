@@ -2540,6 +2540,15 @@ fn is_assume_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
     )
 }
 
+fn is_modify_skeleton(frames: &[bayleaf_syntax::FrameExpr]) -> bool {
+    matches!(
+        frames,
+        [bayleaf_syntax::FrameExpr::Expr(
+            bayleaf_syntax::Expr::Wildcard(_)
+        )]
+    )
+}
+
 fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
     if is_assert_skeleton(stmt) || is_assume_skeleton(stmt) {
         return true;
@@ -2562,6 +2571,9 @@ fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
             .any(|(_, _, body, _)| body.iter().any(stmt_has_skeleton)),
         bayleaf_syntax::Stmt::While { body, .. } | bayleaf_syntax::Stmt::For { body, .. } => {
             body.as_ref().is_some_and(block_has_skeleton)
+        }
+        bayleaf_syntax::Stmt::Modify { frames, body, .. } => {
+            is_modify_skeleton(frames) || body.as_ref().is_some_and(block_has_skeleton)
         }
         _ => false,
     }
@@ -2624,6 +2636,27 @@ fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax
                 cb.clone_from(pb);
             }
         }
+        (
+            bayleaf_syntax::Stmt::Modify {
+                frames: cf,
+                body: cb,
+                ..
+            },
+            bayleaf_syntax::Stmt::Modify {
+                frames: pf,
+                body: pb,
+                ..
+            },
+        ) => {
+            if is_modify_skeleton(cf) {
+                cf.clone_from(pf);
+            }
+            if let (Some(cb), Some(pb)) = (cb.as_mut(), pb.as_ref()) {
+                merge_skeleton_block(cb, pb);
+            } else if cb.is_none() {
+                cb.clone_from(pb);
+            }
+        }
         _ => {}
     }
 }
@@ -2643,6 +2676,9 @@ fn is_control_match(a: &bayleaf_syntax::Stmt, b: &bayleaf_syntax::Stmt) -> bool 
         ) | (
             bayleaf_syntax::Stmt::For { .. },
             bayleaf_syntax::Stmt::For { .. }
+        ) | (
+            bayleaf_syntax::Stmt::Modify { .. },
+            bayleaf_syntax::Stmt::Modify { .. }
         )
     )
 }

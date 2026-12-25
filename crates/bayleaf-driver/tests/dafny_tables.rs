@@ -2431,6 +2431,91 @@ fn ghost_methods_cannot_change_compiled_state() {
     );
 }
 
+/// The locals of the block of a `modify` statement stay visible, and `modify ...` has the frame of the refined statement.
+#[test]
+fn the_block_of_a_modify_statement_has_no_scope() {
+    same_as_dafny(
+        r#"class C { var x: int }"#,
+        &[
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { modify c { var d := 3; } assert d == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { modify c { var d := 3; } assert d == 4; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { modify c { var d := new C; c.x := 1; } assert fresh(d) && c.x == 1; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C, d: int) modifies c { modify c { var d := 3; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C, b: bool) modifies c { if b { modify c { var d := 3; } } assert d == 3; }"#,
+            ),
+            (2, 0, r#"method M(c: C) modifies assume true; {} { }"#),
+            (4, 1, r#"method M(c: C) modifies assert c.x == 1; {} { }"#),
+            (
+                0,
+                0,
+                r#"method M(x: int) modifies match x { case 0 => {} case _ => {} } { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) modifies if x == 0 then {} else {} { }"#,
+            ),
+            (0, 0, r#"method M(x: int) modifies var y := x; {} { }"#),
+            (0, 0, r#"method M(x: int) modifies {} { }"#),
+            (2, NOT_VERIFIED, r#"method M(x: int) modifies {1} { }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(x: int) modifies assume true; {1} { }"#,
+            ),
+            (2, 0, r#"method M(x: int) modifies assume true; [] { }"#),
+            (0, 0, r#"method M(x: int) modifies [] { }"#),
+            (0, 0, r#"method M(x: int) modifies iset{} { }"#),
+            (
+                2,
+                0,
+                r#"method M(x: int) modifies assume true; multiset{} { }"#,
+            ),
+            (0, 0, r#"method M(x: int) { modify {}; }"#),
+            (2, 0, r#"method M(x: int) { modify assume true; {}; }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { modify if c.x == 0 then {} else {c}; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"module A { class D { var x: int } method M(c: D) modifies c { modify c { c.x := 4; } } } module B refines A { method M... { modify ... { ...; assert c.x == 4; } } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"module A { class D { var x: int } method M(c: D) modifies c { modify c { c.x := 4; } } } module B refines A { method M... { modify ... { ...; assert c.x == 5; } } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"module A { class D { var x: int } method M(c: D) modifies c { modify c; assert true; } } module B refines A { method M... { modify ...; ...; } }"#,
+            ),
+        ],
+    );
+}
+
 /// The well-formedness of `ensures` is checked in the heap after the body.
 #[test]
 fn postconditions_are_well_formed_in_the_final_state() {

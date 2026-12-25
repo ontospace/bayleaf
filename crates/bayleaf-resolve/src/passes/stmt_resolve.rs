@@ -2040,7 +2040,36 @@ pub(super) fn resolve_modified_frame(
             &field_of_this
         }
     };
-    Some(resolve_expr(ctx, scope, expr, None))
+    let expected = type_of_empty_display(expr);
+    Some(resolve_expr(ctx, scope, expr, expected.as_ref()))
+}
+
+/// The type of a frame whose value is an empty display, which does not give the type of the
+/// elements.
+fn type_of_empty_display(e: &Expr) -> Option<Ty> {
+    let objects = || Box::new(Ty::Object { nullable: true });
+    match e {
+        Expr::SetDisplay { elems, is_iset, .. } if elems.is_empty() => Some(if *is_iset {
+            Ty::ISet(objects())
+        } else {
+            Ty::Set(objects())
+        }),
+        Expr::MultisetDisplay { elems, .. } if elems.is_empty() => Some(Ty::MultiSet(objects())),
+        Expr::SeqDisplay(elems, _) if elems.is_empty() => Some(Ty::Seq(objects())),
+        Expr::Paren(e, _) | Expr::StmtExpr { expr: e, .. } | Expr::Let { body: e, .. } => {
+            type_of_empty_display(e)
+        }
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => type_of_empty_display(then_branch).and(type_of_empty_display(else_branch)),
+        Expr::Match { cases, .. } => {
+            let mut types = cases.iter().map(|c| type_of_empty_display(&c.body));
+            types.try_fold(None, |_, ty| ty.map(Some)).flatten()
+        }
+        _ => None,
+    }
 }
 
 pub fn resolve_modifies_clauses(
@@ -4038,7 +4067,8 @@ fn resolve_modify_stmt(
         return modify;
     };
     let mut stmts = vec![modify];
-    stmts.extend(resolve_block(ctx, scope, body));
+    // Dafny does not open a scope: the locals of the body stay visible.
+    stmts.extend(resolve_stmts(ctx, scope, &body.stmts));
     TypedStmt {
         kind: TypedStmtKind::Block(stmts),
         span,
