@@ -1391,7 +1391,7 @@ fn assign_lhs_uses_heap(
 }
 
 #[allow(clippy::too_many_lines)]
-fn expr_uses_heap(
+pub(super) fn expr_uses_heap(
     expr: &TypedExpr,
     heap_funcs: &HashSet<DefId>,
     heap_methods: &HashSet<DefId>,
@@ -5801,6 +5801,13 @@ fn expr_calls_any_recursive(expr: &TypedExpr, ctx: &LowerCtx<'_>) -> bool {
 
 fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let prog = ctx.prog;
+    for dt in &prog.program.datatypes {
+        if reachable.datatypes.contains(&dt.id) && !dt.span.is_copy() {
+            for ctor in &dt.ctors {
+                super::stmt::emit_ctor_defaults_wf(ctx, dt, ctor);
+            }
+        }
+    }
     for m in &prog.program.methods {
         if reachable.methods.contains(&m.id)
             && (!m.is_included || ctx.opts.verify_included_files)

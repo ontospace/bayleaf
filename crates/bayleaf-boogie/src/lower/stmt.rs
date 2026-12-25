@@ -1531,7 +1531,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         let proc_hidden = HashSet::new();
         emit_hide_entry_assumptions(ctx, &proc_hidden, false, &mut body);
     }
-    check_default_values(ctx, &f.params, &env, None, &mut body);
+    check_default_values(ctx, default_values(&f.params), &env, None, &mut body);
     check_trait_override_function_requires(ctx, f, &env, &mut body);
     for req in &f.requires {
         let mut req_obs = Vec::new();
@@ -3229,7 +3229,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     // specification. The procedure of the body assumes only the `requires` clauses.
     let mut wf_cmds = m.body.is_some().then(|| pre_cmds.clone());
     let spec_cmds = wf_cmds.as_mut().unwrap_or(&mut pre_cmds);
-    check_default_values(ctx, &m.params, &env, fuel.as_ref(), spec_cmds);
+    check_default_values(ctx, default_values(&m.params), &env, fuel.as_ref(), spec_cmds);
     check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     let mut seen_reveal_lbls = HashSet::new();
     for req in &m.requires {
@@ -6547,24 +6547,91 @@ pub(crate) fn has_own_decreases(
     })
 }
 
-/// Checks the default values of the parameters. As in Dafny, a call that uses a default value
-/// does not check it again.
-fn check_default_values(
+/// Checks the default values of the fields of a constructor.
+pub fn emit_ctor_defaults_wf(
     ctx: &mut LowerCtx<'_>,
-    params: &[VarDeclHir],
+    dt: &bayleaf_resolve::DatatypeHir,
+    ctor: &bayleaf_resolve::DatatypeCtorHir,
+) {
+    let has_default = ctor.params.iter().any(|p| p.default.is_some());
+    let is_included = (ctx.prog.program.included_files).contains(&dt.span.file.source());
+    if !has_default || (is_included && !ctx.opts.verify_included_files) {
+        return;
+    }
+    ctx.has_call = false;
+    let saved_tags = ctx.active_type_param_tags.clone();
+    let saved_heap_in_scope = ctx.heap_in_scope;
+    let mut params = Vec::new();
+    let mut body = Vec::new();
+    for (i, tp) in dt.type_params.iter().enumerate() {
+        let tag = format!("$ty_{i}");
+        ctx.active_type_param_tags
+            .insert(tp.id, BoogieExpr::var(&tag));
+        params.push((tag, BoogieSort::Int));
+    }
+    ctx.heap_in_scope = (ctor.params.iter().filter_map(|p| p.default.as_deref()))
+        .any(|e| super::decls::expr_uses_heap(e, &ctx.heap_funcs, &ctx.heap_methods));
+    if ctx.heap_in_scope {
+        params.push(("$Heap".to_owned(), BoogieSort::Heap));
+        body.push(assume_heap_pred("$IsGoodHeap", &BoogieExpr::var("$Heap")));
+    }
+    let mut env = HashMap::new();
+    for field in &ctor.params {
+        let name = format!("v_{}", field.id.0);
+        params.push((name.clone(), ctx.sort_of_ty(&field.ty)));
+        assume_var_constraints(ctx, &BoogieExpr::var(&name), &field.ty, &mut body);
+        env.insert(field.id, BoogieExpr::var(name));
+    }
+    let scc_id = ctx.prog.program.datatype_sccs.get(&dt.id).copied();
+    ctx.caller = CallerMeasure::new(ctx, (dt.id, scc_id), (&[], true), None, None, &[], &env)
+        .map(std::rc::Rc::new);
+    let reads_frames = ctx.cur_reads_frames.replace(Vec::new());
+    let values = (ctor.params.iter()).filter_map(|p| Some((p.default.as_deref()?, &p.ty)));
+    check_default_values(ctx, values, &env, None, &mut body);
+    ctx.cur_reads_frames = reads_frames;
+    ctx.caller = None;
+    ctx.active_type_param_tags = saved_tags;
+    ctx.heap_in_scope = saved_heap_in_scope;
+    if ctx.has_call || body.iter().any(cmd_has_assert) {
+        let name = format!("{}.{}", dt.name, ctor.name);
+        ctx.push_proc(BoogieProc {
+            name: format!("CheckWellformed$${}.{}", dt.boogie_name, ctor.name),
+            verbose_name: format!("{name} (well-formedness)"),
+            member_name: name,
+            kind: "well-formedness",
+            file_id: dt.span.file,
+            is_included,
+            resource_limit: None,
+            time_limit: None,
+            span: ctor.span,
+            params,
+            locals: Vec::new(),
+            body,
+            has_call: ctx.has_call,
+        });
+    }
+    ctx.has_call = false;
+}
+
+/// The default values of the parameters, with the types of the parameters.
+fn default_values(params: &[VarDeclHir]) -> impl Iterator<Item = (&TypedExpr, &Ty)> {
+    (params.iter()).filter_map(|p| Some((p.default.as_deref()?, &p.ty)))
+}
+
+/// Checks default values. As in Dafny, a call that uses a default value does not check it again.
+fn check_default_values<'e>(
+    ctx: &mut LowerCtx<'_>,
+    values: impl Iterator<Item = (&'e TypedExpr, &'e Ty)>,
     env: &HashMap<LocalId, BoogieExpr>,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
     ctx.set_caller_part(CallerPart::DefaultValue);
-    for p in params {
-        let Some(value) = &p.default else {
-            continue;
-        };
+    for (value, ty) in values {
         let mut checks = Vec::new();
         wf_expr(ctx, value, env, fuel, &mut checks);
         let lowered = lower_expr(ctx, value, env, fuel.cloned());
-        crate::lower::expr::wf_default_value_type(ctx, value, &lowered, &p.ty, &mut checks);
+        crate::lower::expr::wf_default_value_type(ctx, value, &lowered, ty, &mut checks);
         emit_wf_cmds(ctx, checks, out);
     }
     ctx.set_caller_part(CallerPart::Other);

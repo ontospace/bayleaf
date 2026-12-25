@@ -197,6 +197,9 @@ impl CallGraph {
             m.scc_id = number(declaration(m.id));
             m.is_recursive = m.scc_id.is_some();
         }
+        program.datatype_sccs = (program.datatypes.iter())
+            .filter_map(|d| Some((d.id, number(declaration(d.id))?)))
+            .collect();
         let functions: HashSet<DefId> = program.functions.iter().map(|f| f.id).collect();
         program.mutual_scc_count = self.cycles.len();
         program.mixed_sccs = (self.cycles.iter().enumerate())

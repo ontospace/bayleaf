@@ -8807,15 +8807,21 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                 .is_some_and(|d| d.is_codatatype);
             let prev = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = prev || is_co_ctor;
-            for x in xs {
-                wf_argument(ctx, expr.span, x, env, current_fn, fuel, out);
+            let ctor = (ctx.datatypes_by_id.get(datatype))
+                .and_then(|&dt| Some((dt, dt.ctors.get(*ctor_idx)?)));
+            let fields = ctor.map_or(&[][..], |(_, ctor)| &ctor.params);
+            for (i, x) in xs.iter().enumerate() {
+                if !(fields.get(i)).is_some_and(|f| f.is_default_argument(x)) {
+                    wf_argument(ctx, expr.span, x, env, current_fn, fuel, out);
+                }
             }
             ctx.in_codatatype_ctor = prev;
-            if let Some(&dt) = ctx.datatypes_by_id.get(datatype)
-                && let Some(ctor) = dt.ctors.get(*ctor_idx)
-            {
+            if let Some((dt, _)) = ctor {
                 let mapping = type_param_mapping(&dt.type_params, type_args);
-                for (field, x) in ctor.params.iter().zip(xs) {
+                for (field, x) in fields.iter().zip(xs) {
+                    if field.is_default_argument(x) {
+                        continue;
+                    }
                     let lx = lower_expr(ctx, x, env, None);
                     wf_argument_type(ctx, x, &lx, &field.ty, &mapping, VALUE_TYPE, out);
                 }

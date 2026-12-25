@@ -27,6 +27,14 @@ pub struct VarDeclHir {
     pub span: Span,
 }
 
+impl DatatypeFieldHir {
+    /// Whether the argument `arg` of the constructor is the default value of this field.
+    #[must_use]
+    pub fn is_default_argument(&self, arg: &TypedExpr) -> bool {
+        self.default.as_ref().is_some_and(|d| d.span == arg.span)
+    }
+}
+
 impl VarDeclHir {
     /// Whether the argument `arg` of a call is the default value of this parameter.
     #[must_use]
@@ -884,6 +892,8 @@ pub struct ResolvedProgram {
     pub mutual_scc_count: usize,
     /// The components with a node that is not a function. A call in them is not co-recursive.
     pub mixed_sccs: std::collections::HashSet<usize>,
+    /// The components of the datatypes that are in a cycle.
+    pub datatype_sccs: std::collections::HashMap<DefId, usize>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,
