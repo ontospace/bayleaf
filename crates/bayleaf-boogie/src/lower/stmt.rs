@@ -9,7 +9,7 @@ use bayleaf_resolve::{
 };
 use bayleaf_syntax::BinOp;
 
-use crate::ir::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
+use crate::ir::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, TRACKER_PREFIX};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
@@ -2330,7 +2330,7 @@ impl ProcBuilder<'_, '_> {
     /// Starts definite-assignment tracking for `v`. As in Dafny, the tracker has no known value
     /// at the start, so `!assigned(v)` cannot be proved.
     fn declare_defass(&mut self, v: &VarDeclHir, out: &mut Vec<BoogieCmd>) {
-        let dvar = format!("$defass_{}", v.id.0);
+        let dvar = format!("{TRACKER_PREFIX}{}", v.id.0);
         self.locals.push((dvar.clone(), BoogieSort::Bool));
         out.push(BoogieCmd::Havoc(vec![dvar.clone()]));
         self.env.insert(v.id.tracker(), BoogieExpr::var(&dvar));
@@ -2511,7 +2511,7 @@ fn init_ctor_defass_fields(
     for (name, ty, is_ghost_field) in fields.chain(consts) {
         let is_ghost = is_ghost_field || m.is_ghost;
         if (ctx.opts.enforce_determinism && !is_ghost) || ctx.lacks_default(is_ghost, &ty) {
-            let dvar = format!("$defass_fld_{name}");
+            let dvar = format!("{TRACKER_PREFIX}fld_{name}");
             locals.push((dvar.clone(), BoogieSort::Bool));
             out.insert(name.clone(), dvar);
         }
@@ -3211,7 +3211,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         if !ctx.has_defass_tracker(ctx.is_ghost_var(r), &r.ty) {
             continue;
         }
-        let dvar = format!("$defass_ret_{}", r.id.0);
+        let dvar = format!("{TRACKER_PREFIX}ret_{}", r.id.0);
         locals.push((dvar.clone(), BoogieSort::Bool));
         env.insert(r.id.tracker(), BoogieExpr::var(&dvar));
         if let Some(BoogieExpr::Var(rname)) = env.get(&r.id).cloned() {
@@ -3339,7 +3339,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.in_ghost_wf = prev_in_ghost_wf;
 }
 
-pub fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
+pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
     match cmd {
         BoogieCmd::Assert(..) => true,
         BoogieCmd::Block(cs) => cs.iter().any(cmd_has_assert),

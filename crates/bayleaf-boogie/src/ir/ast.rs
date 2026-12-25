@@ -265,6 +265,37 @@ pub struct BoogieProc {
     pub has_call: bool,
 }
 
+/// The start of the name of each variable that says if a Dafny variable has a value.
+pub const TRACKER_PREFIX: &str = "$defass_";
+
+impl BoogieProc {
+    /// The procedure asserts that a variable has a value.
+    #[must_use]
+    pub fn asserts_an_assignment(&self) -> bool {
+        fn is_tracker(e: &BoogieExpr) -> bool {
+            match e {
+                BoogieExpr::Var(name) => name.starts_with(TRACKER_PREFIX),
+                BoogieExpr::Binary(BBinOp::Implies, _, e) => is_tracker(e),
+                _ => false,
+            }
+        }
+        fn in_cmds(cmds: &[BoogieCmd]) -> bool {
+            cmds.iter().any(|cmd| match cmd {
+                BoogieCmd::Assert(_, e) => is_tracker(e),
+                BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => in_cmds(body),
+                BoogieCmd::If {
+                    then_cmds,
+                    else_cmds,
+                    ..
+                } => in_cmds(then_cmds) || in_cmds(else_cmds),
+                BoogieCmd::Label(_, inner) => in_cmds(std::slice::from_ref(inner)),
+                _ => false,
+            })
+        }
+        in_cmds(&self.body)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct BoogieProgram {
     pub prelude_text: String,

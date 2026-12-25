@@ -15,7 +15,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use bayleaf_boogie::lower::stmt::cmd_has_assert;
 use bayleaf_boogie::{
     AssertMeta, BoogieCmd, BoogieProc, BoogieProgram, format_boogie_program, translate_to_boogie,
 };
@@ -498,7 +497,8 @@ fn verify_collecting_logs(
         }
         let Some(vc_idxs) = dirty_by_proc.remove(proc_decl.name.as_str()) else {
             // Boogie also counts a procedure that has a call or an assertion, but nothing to prove.
-            if (proc_decl.has_call || proc_decl.body.iter().any(cmd_has_assert))
+            // Dafny does not write each assertion of ours, so only the known case is here.
+            if (proc_decl.has_call || proc_decl.asserts_an_assignment())
                 && proc_matches_filters(proc_decl, opts, sources)
             {
                 verified_count += 1;
