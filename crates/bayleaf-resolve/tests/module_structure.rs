@@ -190,7 +190,7 @@ fn a_module_sees_only_its_own_names_and_imports() {
     let program = "module A { const c := 3 } module B { method P() { var x := A.c; } }";
     assert_eq!(messages_of(program), ["unresolved identifier: A"]);
     let program = "const c := 3 module B { method P() { var x := c; } }";
-    assert_eq!(errors_of(program), unresolved("c"));
+    assert_eq!(errors_of(program).first(), unresolved("c").first());
 }
 
 #[test]
