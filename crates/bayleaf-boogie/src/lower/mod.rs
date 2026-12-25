@@ -191,6 +191,16 @@ pub(super) fn heap_monotonic_axiom(
     }
 }
 
+/// What a call must know about the type of one argument.
+pub(super) struct ArgumentConstraint {
+    /// The type of the parameter for this call.
+    pub(super) ty: Ty,
+    pub(super) constraint: BoogieExpr,
+    /// All values of the static type of the argument satisfy the constraint. As in Dafny, there is
+    /// then no obligation; the constraint is only a fact for the proofs after the call.
+    pub(super) is_known: bool,
+}
+
 const fn is_partial_arrow(ty: &Ty) -> bool {
     matches!(ty, Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Pure))
 }
@@ -1323,6 +1333,12 @@ impl<'a> LowerCtx<'a> {
         self.ty_has_refinement_rec(ty, false, &mut HashSet::new())
     }
 
+    /// Each value of static type `ty` satisfies the constraint of `ty`. A type parameter does not
+    /// change that: its values satisfy the same unknown constraint.
+    fn has_only_trivial_constraint(&self, ty: &Ty) -> bool {
+        !self.ty_has_refinement_rec(ty, true, &mut HashSet::new())
+    }
+
     /// `in_field` is true for the type of a datatype field. The type arguments of an instance are
     /// examined first, so a type parameter in a field adds nothing, and the fields of each
     /// declaration need one visit for all instances.
@@ -1405,7 +1421,10 @@ impl<'a> LowerCtx<'a> {
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        if is_partial_arrow(dst_ty) && same_value_type(&e.ty, dst_ty) && has_checked_type(e) {
+        if same_value_type(&e.ty, dst_ty)
+            && has_checked_type(e)
+            && (is_partial_arrow(dst_ty) || self.has_only_trivial_constraint(dst_ty))
+        {
             return None;
         }
         self.assert_type_constraint(value, &e.ty, dst_ty)
@@ -1420,7 +1439,7 @@ impl<'a> LowerCtx<'a> {
         arg: &TypedExpr,
         param_ty: &Ty,
         type_args: &[(u32, Ty)],
-    ) -> Option<(Ty, BoogieExpr)> {
+    ) -> Option<ArgumentConstraint> {
         let ty = param_ty.substitute_params(type_args);
         if same_value_type(&arg.ty, &ty) && has_checked_type(arg) {
             if is_partial_arrow(&ty) {
@@ -1430,15 +1449,27 @@ impl<'a> LowerCtx<'a> {
             // the proofs after the call use it as a fact.
             let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, param_ty);
             let constraint = self.assert_type_constraint(&value, &arg.ty, param_ty)?;
-            return Some((ty, constraint));
+            return Some(ArgumentConstraint {
+                is_known: self.has_only_trivial_constraint(&ty),
+                ty,
+                constraint,
+            });
         }
         if let Some(fields) = self.constructor_constraint(value, arg, &ty) {
             let constraint = fields.into_iter().reduce(BoogieExpr::and)?;
-            return Some((ty, constraint));
+            return Some(ArgumentConstraint {
+                ty,
+                constraint,
+                is_known: false,
+            });
         }
         let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, &ty);
         let constraint = self.assert_type_constraint(&value, &arg.ty, &ty)?;
-        Some((ty, constraint))
+        Some(ArgumentConstraint {
+            ty,
+            constraint,
+            is_known: false,
+        })
     }
 
     /// For a constructor call: the obligations that each argument has the type that its field has in
@@ -1474,9 +1505,11 @@ impl<'a> LowerCtx<'a> {
             let field_value =
                 BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![value.clone()]);
             let field_value = self.coerce_to_expected_sort(field_value, &field.ty, &a.ty);
-            if let Some((_, c)) = self.argument_constraint(&field_value, a, &field.ty, &mapping) {
-                constraints.push(c);
-            }
+            constraints.extend(
+                self.argument_constraint(&field_value, a, &field.ty, &mapping)
+                    .filter(|c| !c.is_known)
+                    .map(|c| c.constraint),
+            );
         }
         Some(constraints)
     }

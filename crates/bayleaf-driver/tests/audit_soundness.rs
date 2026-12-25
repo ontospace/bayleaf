@@ -582,6 +582,23 @@ method M6(t: Tr<int>) { assert t.K() == H<int>.E([]); }
     );
 }
 
+/// A value that already has the type of the parameter needs no proof, so `Main` is not counted.
+#[test]
+fn argument_of_the_same_unconstrained_type_has_no_obligation() {
+    let out = assert_errors(
+        r#"datatype AAA<X> = CtorA
+datatype BBB<Y> = CtorB
+type AaaBbb<R> = AAA<BBB<R>>
+datatype MyType<W> = MyType(n: AaaBbb<W>)
+method Main() { var m: MyType<char> := MyType(CtorA); print m; }
+method P<U>(a: AAA<U>) { var m := MyType2(a); }
+datatype MyType2<W> = MyType2(n: AAA<W>)
+"#,
+        &[],
+    );
+    assert!(out.contains("0 verified, 0 errors"), "{out}");
+}
+
 /// As in Boogie, the limit does not include the work before the search.
 #[test]
 fn resource_limit_covers_only_the_search() {

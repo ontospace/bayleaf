@@ -2287,7 +2287,33 @@ impl ProcBuilder<'_, '_> {
         }
     }
 
-    /// Starts definite-assignment tracking for `v`.
+    /// Checks that the lowered argument `value` has the type of the parameter `p`.
+    fn check_argument_type(
+        &mut self,
+        value: &BoogieExpr,
+        arg: &TypedExpr,
+        p: &VarDeclHir,
+        type_args: &[(u32, Ty)],
+        out: &mut Vec<BoogieCmd>,
+    ) {
+        let Some(c) = self.ctx.argument_constraint(value, arg, &p.ty, type_args) else {
+            return;
+        };
+        if c.is_known {
+            out.push(BoogieCmd::Assume(c.constraint));
+            return;
+        }
+        let meta = self.ctx.alloc_assert(
+            arg.span,
+            Some(p.span),
+            format!("argument might not satisfy parameter type '{}'", c.ty),
+            "well-formedness",
+        );
+        out.push(BoogieCmd::Assert(meta, c.constraint));
+    }
+
+    /// Starts definite-assignment tracking for `v`. As in Dafny, the tracker has no known value
+    /// at the start, so `!assigned(v)` cannot be proved.
     fn declare_defass(&mut self, v: &VarDeclHir, out: &mut Vec<BoogieCmd>) {
         let dvar = format!("$defass_{}", v.id.0);
         self.locals.push((dvar.clone(), BoogieSort::Bool));
@@ -4141,15 +4167,7 @@ fn lower_rhs_with_alloc(
                     .call_type_args(callee.enclosing_datatype, type_args, &[], &[]);
                 for (p, a) in callee.params.iter().zip(args.iter()) {
                     let la = lower_expr(pb.ctx, a, &pb.env, fuel.clone());
-                    if let Some((ty, tc)) = pb.ctx.argument_constraint(&la, a, &p.ty, &mapping) {
-                        let meta = pb.ctx.alloc_assert(
-                            a.span,
-                            Some(p.span),
-                            format!("argument might not satisfy parameter type '{ty}'"),
-                            "well-formedness",
-                        );
-                        out.push(BoogieCmd::Assert(meta, tc));
-                    }
+                    pb.check_argument_type(&la, a, p, &mapping, out);
                     let coerced = pb.ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
                     let in_tmp = pb.ctx.fresh_var("ctor_arg");
                     pb.locals.push((in_tmp.clone(), pb.ctx.sort_of_ty(&p.ty)));
@@ -6702,15 +6720,7 @@ fn bind_method_call_arg(
             );
             out.push(BoogieCmd::Assert(meta, old_alloc));
         }
-        if let Some((ty, tc)) = pb.ctx.argument_constraint(&la, a, &p.ty, type_args) {
-            let meta = pb.ctx.alloc_assert(
-                a.span,
-                Some(p.span),
-                format!("argument might not satisfy parameter type '{ty}'"),
-                "well-formedness",
-            );
-            out.push(BoogieCmd::Assert(meta, tc));
-        }
+        pb.check_argument_type(&la, a, p, type_args, out);
         let coerced = pb.ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
         let in_tmp = pb.ctx.fresh_var("call_arg");
         pb.locals.push((in_tmp.clone(), pb.ctx.sort_of_ty(&p.ty)));

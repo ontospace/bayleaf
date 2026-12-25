@@ -7925,12 +7925,12 @@ fn wf_argument_type(
     message: &str,
     out: &mut Vec<WfItem>,
 ) {
-    if let Some((ty, constraint)) = ctx.argument_constraint(value, a, param_ty, type_args) {
-        out.push(WfItem::Assert(
-            a.span,
-            format!("{message} '{ty}'"),
-            constraint,
-        ));
+    if let Some(c) = ctx.argument_constraint(value, a, param_ty, type_args) {
+        out.push(if c.is_known {
+            WfItem::Assume(c.constraint)
+        } else {
+            WfItem::Assert(a.span, format!("{message} '{}'", c.ty), c.constraint)
+        });
     }
 }
 
