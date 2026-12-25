@@ -31,7 +31,7 @@ impl MemberDepHashes {
     #[must_use]
     pub fn compute(prog: &ResolvedProgram, opts: &DafnyOptions) -> Self {
         let def_names = build_def_name_map(prog);
-        let ambient_hash = compute_ambient_hash(prog, opts, &def_names);
+        let ambient = compute_ambient(prog, opts, &def_names);
 
         let reference_type_ids: BTreeSet<DefId> = prog
             .classes
@@ -60,7 +60,8 @@ impl MemberDepHashes {
             .collect();
 
         let graph = DepGraph {
-            ambient_hash,
+            ambient,
+            overrides: Overrides::new(prog),
             all_bodies_digest: compute_all_bodies_digest(prog, &functions, &consts),
             functions,
             methods,
@@ -71,13 +72,13 @@ impl MemberDepHashes {
         let mut by_boogie_name = HashMap::with_capacity(prog.functions.len() + prog.methods.len());
         for f in &prog.functions {
             if let Some((_, summary)) = graph.functions.get(&f.id) {
-                let digest = graph.transitive_digest(summary, f.scc_id);
+                let digest = graph.transitive_digest(f.id, summary, f.scc_id);
                 by_boogie_name.insert(f.boogie_name.clone(), digest);
             }
         }
         for m in &prog.methods {
             if let Some(summary) = graph.methods.get(&m.id) {
-                let digest = graph.transitive_digest(summary, m.scc_id);
+                let digest = graph.transitive_digest(m.id, summary, m.scc_id);
                 by_boogie_name.insert(m.boogie_name.clone(), digest);
             }
         }
@@ -89,13 +90,23 @@ impl MemberDepHashes {
 struct MemberSummary {
     interface_hash: [u8; 32],
     body_hash: [u8; 32],
+    /// What the signature and the contract mention.
+    interface_deps: BTreeSet<DefId>,
     direct_deps: BTreeSet<DefId>,
     direct_reveals: BTreeSet<DefId>,
     conservative_all_bodies: bool,
 }
 
+/// What the axioms about all types mention, for example the constraints of subset types.
+struct Ambient {
+    hash: [u8; 32],
+    deps: BTreeSet<DefId>,
+    reveals: BTreeSet<DefId>,
+}
+
 struct DepGraph<'a> {
-    ambient_hash: [u8; 32],
+    ambient: Ambient,
+    overrides: Overrides,
     all_bodies_digest: [u8; 32],
     functions: HashMap<DefId, (&'a FunctionHir, MemberSummary)>,
     methods: HashMap<DefId, MemberSummary>,
@@ -431,6 +442,8 @@ impl<'a> HashCtx<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn hash_expr(&mut self, expr: &TypedExpr) {
+        // A refining member assumes the inherited parts and proves its own.
+        self.h.update_bool(expr.span.is_copy());
         self.hash_ty(&expr.ty);
         match &expr.kind {
             TypedExprKind::BoolLit(b) => {
@@ -882,6 +895,7 @@ impl<'a> HashCtx<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn hash_stmt(&mut self, stmt: &TypedStmt) {
+        self.h.update_bool(stmt.span.is_copy());
         match &stmt.kind {
             TypedStmtKind::Block(xs) => {
                 self.h.update_u8(1);
@@ -1204,11 +1218,11 @@ fn build_def_name_map(prog: &ResolvedProgram) -> HashMap<DefId, String> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn compute_ambient_hash(
+fn compute_ambient(
     prog: &ResolvedProgram,
     opts: &DafnyOptions,
     def_names: &HashMap<DefId, String>,
-) -> [u8; 32] {
+) -> Ambient {
     let mut ctx = HashCtx::new(def_names);
     ctx.h.update_str("bayleaf-ambient-v1");
 
@@ -1363,7 +1377,11 @@ fn compute_ambient_hash(
         }
     }
 
-    ctx.h.finish()
+    Ambient {
+        hash: ctx.h.finish(),
+        deps: ctx.deps,
+        reveals: ctx.reveals,
+    }
 }
 
 fn hash_const_interface(ctx: &mut HashCtx<'_>, c: &ConstHir) {
@@ -1462,6 +1480,7 @@ fn summarize(
     let mut body = HashCtx::new(def_names);
     hash_body(&mut body);
 
+    let interface_deps = iface.deps.clone();
     let mut direct_deps = iface.deps;
     direct_deps.extend(body.deps);
     let mut direct_reveals = iface.reveals;
@@ -1470,6 +1489,7 @@ fn summarize(
     MemberSummary {
         interface_hash: iface.h.finish(),
         body_hash: body.h.finish(),
+        interface_deps,
         direct_deps,
         direct_reveals,
         conservative_all_bodies: iface.conservative_all_bodies || body.conservative_all_bodies,
@@ -1561,77 +1581,67 @@ fn compute_all_bodies_digest(
 }
 
 impl DepGraph<'_> {
-    fn transitive_digest(&self, self_summary: &MemberSummary, self_scc: Option<usize>) -> String {
+    fn transitive_digest(
+        &self,
+        id: DefId,
+        self_summary: &MemberSummary,
+        self_scc: Option<usize>,
+    ) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-dep-v1");
-        h.update(&self.ambient_hash);
+        h.update_str("bayleaf-member-dep-v2");
+        h.update(&self.ambient.hash);
         h.update(&self_summary.interface_hash);
         h.update(&self_summary.body_hash);
 
-        if self_summary.conservative_all_bodies {
-            h.update_u8(1);
-            h.update(&self.all_bodies_digest);
-            return h.finish_hex();
-        }
-        h.update_u8(0);
-
-        let mut revealed: BTreeSet<DefId> = self_summary.direct_reveals.clone();
+        let mut all_bodies = self_summary.conservative_all_bodies;
+        let mut revealed = self_summary.direct_reveals.clone();
+        revealed.extend(&self.ambient.reveals);
         let mut seen_iface: BTreeSet<DefId> = BTreeSet::new();
         let mut expanded_body: BTreeSet<DefId> = BTreeSet::new();
         let mut queue: VecDeque<DefId> = self_summary.direct_deps.iter().copied().collect();
-        queue.extend(self_summary.direct_reveals.iter().copied());
+        queue.extend(&self.ambient.deps);
+        queue.extend(&revealed);
+        // An override is checked against the contracts of all traits that declare the member.
+        queue.extend(self.overrides.parents(id));
         let mut dep_records: Vec<(&str, u8, [u8; 32])> = Vec::new();
 
         while let Some(dep_id) = queue.pop_front() {
-            let name = def_name(self.def_names, dep_id);
-            if let Some(info) = self.methods.get(&dep_id) {
-                if seen_iface.insert(dep_id) {
-                    dep_records.push((name, 1, info.interface_hash));
-                }
-                continue;
-            }
-            if let Some((f, info)) = self.functions.get(&dep_id) {
-                if seen_iface.insert(dep_id) {
-                    dep_records.push((name, 2, info.interface_hash));
-                }
+            let (info, has_body, tag) = if let Some(info) = self.methods.get(&dep_id) {
+                (info, false, 1)
+            } else if let Some((f, info)) = self.functions.get(&dep_id) {
                 let same_scc = self_scc.is_some() && self_scc == f.scc_id;
-                let include_body = !f.is_opaque || revealed.contains(&dep_id) || same_scc;
-                if include_body && expanded_body.insert(dep_id) {
-                    if info.conservative_all_bodies {
-                        h.update_u8(9);
-                        h.update(&self.all_bodies_digest);
-                        return h.finish_hex();
-                    }
-                    dep_records.push((name, 3, info.body_hash));
-                    for &r in &info.direct_reveals {
-                        if revealed.insert(r) {
-                            queue.push_back(r);
-                        }
-                    }
-                    for &next_dep in &info.direct_deps {
-                        if !seen_iface.contains(&next_dep) || !expanded_body.contains(&next_dep) {
-                            queue.push_back(next_dep);
-                        }
-                    }
-                }
+                (info, !f.is_opaque || same_scc, 2)
+            } else if let Some((c, info)) = self.consts.get(&dep_id) {
+                (info, !c.is_opaque, 4)
+            } else {
                 continue;
-            }
-            if let Some((c, info)) = self.consts.get(&dep_id) {
-                if seen_iface.insert(dep_id) {
-                    dep_records.push((name, 4, info.interface_hash));
+            };
+            let name = def_name(self.def_names, dep_id);
+            if seen_iface.insert(dep_id) {
+                dep_records.push((name, tag, info.interface_hash));
+                queue.extend(&info.interface_deps);
+                // The value of a call depends on the overrides for the dynamic type.
+                if tag == 2 {
+                    queue.extend(self.overrides.children(dep_id));
                 }
-                let include_body = !c.is_opaque || revealed.contains(&dep_id);
-                if include_body && expanded_body.insert(dep_id) {
-                    dep_records.push((name, 5, info.body_hash));
-                    for &next_dep in &info.direct_deps {
-                        if !seen_iface.contains(&next_dep) || !expanded_body.contains(&next_dep) {
-                            queue.push_back(next_dep);
-                        }
+            }
+            let include_body = has_body || (tag != 1 && revealed.contains(&dep_id));
+            if include_body && expanded_body.insert(dep_id) {
+                all_bodies |= info.conservative_all_bodies;
+                dep_records.push((name, tag + 1, info.body_hash));
+                for &next in &info.direct_reveals {
+                    if revealed.insert(next) {
+                        queue.push_back(next);
                     }
                 }
+                queue.extend(&info.direct_deps);
             }
         }
 
+        h.update_bool(all_bodies);
+        if all_bodies {
+            h.update(&self.all_bodies_digest);
+        }
         dep_records.sort_unstable();
         h.update_usize(dep_records.len());
         for (name, tag, digest) in dep_records {
@@ -1642,4 +1652,75 @@ impl DepGraph<'_> {
 
         h.finish_hex()
     }
+}
+
+/// Which member of a trait each member overrides.
+struct Overrides {
+    parents: HashMap<DefId, Vec<DefId>>,
+    children: HashMap<DefId, Vec<DefId>>,
+}
+
+impl Overrides {
+    fn new(prog: &ResolvedProgram) -> Self {
+        let functions = (prog.functions.iter()).map(|f| (f.id, f.enclosing_datatype, &f.name));
+        let methods = (prog.methods.iter()).map(|m| (m.id, m.enclosing_datatype, &m.name));
+        let members: Vec<_> = functions
+            .chain(methods)
+            .filter_map(|(id, owner, name)| Some((id, owner?, name.as_str())))
+            .collect();
+        let traits: BTreeSet<DefId> = prog.traits.iter().map(|t| t.id).collect();
+        let of_traits: HashMap<(DefId, &str), DefId> = members
+            .iter()
+            .filter(|(_, owner, _)| traits.contains(owner))
+            .map(|&(id, owner, name)| ((owner, name), id))
+            .collect();
+        let extends: HashMap<DefId, &[Ty]> = (prog.classes.iter().map(|c| (c.id, &c.extends[..])))
+            .chain(prog.traits.iter().map(|t| (t.id, &t.extends[..])))
+            .chain(prog.datatypes.iter().map(|d| (d.id, &d.extends[..])))
+            .chain(prog.newtypes.iter().map(|n| (n.id, &n.extends[..])))
+            .chain(prog.opaques.iter().map(|o| (o.id, &o.extends[..])))
+            .collect();
+        let mut ancestors: HashMap<DefId, Vec<DefId>> = HashMap::new();
+        let mut overrides = Self {
+            parents: HashMap::new(),
+            children: HashMap::new(),
+        };
+        for (id, owner, name) in members {
+            let ancestors = ancestors
+                .entry(owner)
+                .or_insert_with(|| all_parent_traits(owner, &extends));
+            for &parent in ancestors.iter() {
+                if let Some(&declared) = of_traits.get(&(parent, name)) {
+                    overrides.parents.entry(id).or_default().push(declared);
+                    overrides.children.entry(declared).or_default().push(id);
+                }
+            }
+        }
+        overrides
+    }
+
+    fn parents(&self, id: DefId) -> &[DefId] {
+        self.parents.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    fn children(&self, id: DefId) -> &[DefId] {
+        self.children.get(&id).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The traits that `owner` extends, directly or through other traits.
+fn all_parent_traits(owner: DefId, extends: &HashMap<DefId, &[Ty]>) -> Vec<DefId> {
+    let mut found = Vec::new();
+    let mut queue = vec![owner];
+    while let Some(ty) = queue.pop() {
+        for parent in extends.get(&ty).copied().unwrap_or_default() {
+            if let Ty::Trait { id, .. } = parent
+                && !found.contains(id)
+            {
+                found.push(*id);
+                queue.push(*id);
+            }
+        }
+    }
+    found
 }
