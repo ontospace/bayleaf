@@ -8742,7 +8742,12 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             }
             let lr = lower_expr(ctx, receiver, env, None);
             let lr = ctx.coerce_to_ref(lr, &receiver.ty);
-            wf_non_null_assert(receiver.span, lr.clone(), out);
+            if matches!(receiver.kind, TypedExprKind::This) {
+                let is_object = BoogieExpr::neq(lr.clone(), BoogieExpr::var("null"));
+                out.push(WfItem::Assume(is_object));
+            } else {
+                wf_non_null_assert(receiver.span, lr.clone(), out);
+            }
             if ctx.in_old_wf {
                 wf_ref_allocated_assert(
                     ctx,
@@ -9100,14 +9105,6 @@ fn wf_const_ref<S: BuildHasher + Clone>(
                 );
             }
             typed_receiver = Some(BoogieExpr::neq(obj, BoogieExpr::var("null")));
-        }
-        // `is` and `as` do not test the dynamic type, so the object can have another type. If the
-        // type of the const is empty, the fact below would then be a contradiction.
-        if matches!(r.ty, Ty::Class { .. } | Ty::Trait { .. })
-            && !matches!(r.kind, TypedExprKind::This)
-            && !ctx.is_known_nonempty_ty(&expr.ty)
-        {
-            return;
         }
     } else if !ty_contains_type_param(&c.ty) {
         return;

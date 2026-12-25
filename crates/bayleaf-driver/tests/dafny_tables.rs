@@ -3147,3 +3147,199 @@ fn inherited_consts_use_the_values_of_a_refinement() {
         ],
     );
 }
+
+/// A const has the type that the type arguments of its object give, also if this type can be empty.
+#[test]
+fn consts_have_the_type_argument_of_their_object() {
+    same_as_dafny(
+        "type W = x: int | x > 5 witness * type O(0) class C<T> { const k: T constructor (w: T) { k := w; } } trait Tr<T> extends object { const k: T } class Gs<T> { const k: T const s: seq<T> constructor (w: T) { k := w; s := [w]; } } class CW { const k: W constructor (w: W) { k := w; } }",
+        &[
+            (0, 0, "method A(c: C<W>) { assert c.k > 5; }"),
+            (4, 1, "method A(c: C<W>) { assert c.k > 6; }"),
+            (
+                0,
+                0,
+                "method A(c: C?<W>) requires c != null { assert c.k > 5; }",
+            ),
+            (0, 0, "method A(c: C?<W>) { assert c != null ==> c.k > 5; }"),
+            (0, 0, "method A(c: Tr<W>) { assert c.k > 5; }"),
+            (4, 1, "method A(c: Tr<W>) { assert false; }"),
+            (
+                4,
+                1,
+                "method A() { var c := new C<W>(9); assert c.k > 5; assert c.k != 9; }",
+            ),
+            (0, 0, "method A() { var c := new C<W>(9); assert c.k > 5; }"),
+            (
+                0,
+                0,
+                "method A(c: Gs<W>) { assert |c.s| > 0 ==> c.s[0] > 5; }",
+            ),
+            (
+                0,
+                0,
+                "method A(c: Gs<W>) { assert forall x | x in c.s :: x > 5; }",
+            ),
+            (0, 0, "method A(c: Gs<int -> W>) { assert c.k(3) > 5; }"),
+            (0, 0, "method A(c: Gs<(W, O)>) { assert c.k.0 > 5; }"),
+            (0, 0, "method A(c: CW) { assert c.k > 5; }"),
+            (
+                4,
+                1,
+                "method A<T>(c: C<T>, d: C<W>) { var x: T := c.k; var y: W := d.k; assert false; }",
+            ),
+            (0, 0, "method A(c: C<C<W>>) { assert c.k.k > 5; }"),
+            (0, 0, "function F(c: C<W>): int ensures F(c) > 5 { c.k }"),
+            (
+                0,
+                0,
+                "class G { const c: C<W> constructor (d: C<W>) { c := d; } method A() { assert c.k > 5; } }",
+            ),
+            (
+                0,
+                0,
+                "class G<U> { const c: C<U> constructor (d: C<U>) { c := d; } } method A(g: G<W>) { assert g.c.k > 5; }",
+            ),
+            (
+                4,
+                1,
+                "method A(c: C<W>) { assert c.k > 5; var d := c; assert d.k == c.k; assert false; }",
+            ),
+        ],
+    );
+}
+
+/// The value of a const has no `reads` clause.
+#[test]
+fn consts_do_not_read_the_heap() {
+    same_as_dafny(
+        "class K { var z: int const n: int constructor () { } function F(): int reads this { z } function G(): int { 3 } }",
+        &[
+            (
+                4,
+                1,
+                "class Q { const k: K const s: int := k.z constructor () { k := new K(); } }",
+            ),
+            (
+                0,
+                0,
+                "class Q { const k: K const s: int := k.n constructor () { k := new K(); } }",
+            ),
+            (
+                4,
+                1,
+                "class Q { const k: K const s: int := k.F() constructor () { k := new K(); } }",
+            ),
+            (
+                0,
+                0,
+                "class Q { const k: K const s: int := k.G() constructor () { k := new K(); } }",
+            ),
+            (
+                0,
+                0,
+                "class Q { const a: array<int> const s: int := a.Length constructor () { a := new int[3]; } }",
+            ),
+            (
+                4,
+                1,
+                "class Q { const a: array<int> const s: seq<int> := a[..] constructor () { a := new int[3]; } }",
+            ),
+            (4, 1, "datatype Dt = Dt(c: K) { const v: int := c.z }"),
+            (0, 0, "datatype Dt = Dt(c: K) { const v: int := c.n }"),
+            (
+                4,
+                1,
+                "class Q { const k: K const s: int -> int := (x: int) => k.z constructor () { k := new K(); } }",
+            ),
+            (
+                0,
+                0,
+                "class Q { const k: K const s: int ~> int := (x: int) reads k => k.z constructor () { k := new K(); } }",
+            ),
+            (
+                4,
+                1,
+                "class Q { var z: int const s: int := z constructor () { } }",
+            ),
+            (
+                0,
+                0,
+                "class Q { const k: K const s: bool := k == k constructor () { k := new K(); } }",
+            ),
+            (
+                4,
+                1,
+                "trait Q extends object { const k: K const s: int := k.z }",
+            ),
+            (
+                4,
+                1,
+                "class Q { const k: K ghost const s: int := k.z constructor () { k := new K(); } }",
+            ),
+        ],
+    );
+}
+
+/// The object `this` of a trait is not null, and an opaque block does not change the frame of a loop without a body.
+#[test]
+fn this_of_a_trait_is_an_object() {
+    same_as_dafny(
+        "class C { var x: int }",
+        &[
+            (
+                0,
+                0,
+                "trait S { var id: int method D() ensures id >= 0 || id < 0 { } }",
+            ),
+            (0, 0, "trait S { var id: nat method D() ensures id >= 0 }"),
+            (0, 0, "trait S { var id: nat method D() requires id > 3 }"),
+            (
+                0,
+                0,
+                "trait S { var id: nat predicate P() reads this { id > 3 } }",
+            ),
+            (
+                0,
+                0,
+                "trait S { var id: nat } class E extends S { } method D(s: E) modifies s { s.id := 4; var t: S := s; assert t.id == 4; }",
+            ),
+            (
+                0,
+                0,
+                "trait S { const id: nat method D() ensures id >= 0 { } }",
+            ),
+            (0, 0, "trait S { method D() ensures this == this { } }"),
+            (
+                2,
+                0,
+                "method B() { var i := 0; opaque ensures true { while i < 5 } assert i == 0; }",
+            ),
+            (
+                4,
+                1,
+                "method B() { var i := 0; opaque ensures true { i := 1; while i < 5 } assert i == 0; }",
+            ),
+            (
+                4,
+                1,
+                "method B() { var i := 0; opaque ensures i == 0 { while i < 5 } assert i == 0; }",
+            ),
+            (
+                4,
+                1,
+                "method B(c: C) modifies c { c.x := 1; opaque ensures true { while c.x < 5 modifies c } assert c.x == 1; }",
+            ),
+            (
+                4,
+                1,
+                "method B() { var i := 0; while i < 1 { opaque ensures true { while i < 5 } i := i + 1; } assert i == 0; }",
+            ),
+            (
+                0,
+                0,
+                "method M(m: map<int, int>) requires 3 in m { var y :| y in m.Keys; }",
+            ),
+        ],
+    );
+}

@@ -7036,8 +7036,10 @@ fn lower_opaque_stmt(
 
     let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let mut mod_locals = BTreeSet::new();
+    // Dafny leaves out the frames of the loops without a body.
+    let no_loops = HashMap::new();
     for s in body {
-        collect_modified_locals(pb.ctx.bodyless_loops, s, &mut mod_locals);
+        collect_modified_locals(&no_loops, s, &mut mod_locals);
     }
     let mut havoc_vars = Vec::new();
     let mut assume_vars = Vec::new();

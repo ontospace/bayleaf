@@ -3662,7 +3662,10 @@ fn emit_const_wf_proc(
         }
     }
     let mut wf_guards = Vec::new();
+    // A const has no `reads` clause, so its value cannot depend on the heap.
+    let reads_frames = ctx.cur_reads_frames.replace(Vec::new());
     wf_expr(ctx, init, &env, None, &mut wf_guards);
+    ctx.cur_reads_frames = reads_frames;
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
     emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
     if ctx.has_call || cmds.iter().any(super::stmt::cmd_has_assert) {
