@@ -2863,8 +2863,9 @@ fn java_call_and_heap_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<Stri
                     "Offset" => Ok(format!("({rs})")),
                     _ => Err(format!("unknown ORDINAL member `{field}` in Java codegen")),
                 },
+                // A constant with a value, for example of a trait, has only the method.
                 Ty::Class { id, .. } => Ok(format!(
-                    "(({}) DafnyForce({rs})).{}",
+                    "(({}) DafnyForce({rs}))._get_{}()",
                     g.ctx.ty_name(*id),
                     java_ident(field)
                 )),

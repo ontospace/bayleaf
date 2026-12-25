@@ -3031,10 +3031,11 @@ fn go_call_and_heap_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, 
                     "Offset" => Ok(format!("({rs})")),
                     _ => Err(format!("unknown ORDINAL member `{field}` in Go codegen")),
                 },
+                // A constant with a value, for example of a trait, has only the method.
                 Ty::Class { id, .. } => Ok(format!(
-                    "DafnyForce({rs}).(*{}).{}",
+                    "DafnyForce({rs}).(*{})._get_{}()",
                     g.ctx.ty_name(*id),
-                    go_field_ident(field)
+                    go_ident(field)
                 )),
                 Ty::Trait { id, .. } => Ok(format!(
                     "DafnyForce({rs}).(I_{})._get_{}()",
