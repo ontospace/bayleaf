@@ -58,11 +58,11 @@ fn refusals_are_those_of_dafny() {
             "--allow-warnings",
             "--use-basename-for-filename",
         ]);
-        args.extend([
-            "--type-system-refresh",
-            "--general-traits=datatype",
-            "--general-newtypes=true",
-        ]);
+        args.extend(["--type-system-refresh", "--general-traits=datatype"]);
+        // These programs have newtypes that are not numeric.
+        if ["tz7", "tz8"].contains(&case.name) {
+            args.push("--general-newtypes=true");
+        }
         args.extend(required_flags(case.target));
         let (exit, output) = cli(&args, None);
         let is_correct = if case.messages.is_empty() {
