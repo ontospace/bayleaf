@@ -2336,7 +2336,7 @@ impl ProcBuilder<'_, '_> {
             v.id,
             DefassTracker {
                 dvar,
-                lacks_default: self.ctx.lacks_default(v.is_ghost, &v.ty),
+                lacks_default: self.ctx.lacks_default(self.ctx.is_ghost_var(v), &v.ty),
             },
         );
     }
@@ -2506,7 +2506,8 @@ fn init_ctor_defass_fields(
         .iter()
         .map(|f| (&f.name, f.ty.clone(), f.is_ghost))
         .chain(inherited);
-    for (name, ty, is_ghost) in fields.chain(consts) {
+    for (name, ty, is_ghost_field) in fields.chain(consts) {
+        let is_ghost = is_ghost_field || m.is_ghost;
         if (ctx.opts.enforce_determinism && !is_ghost) || ctx.lacks_default(is_ghost, &ty) {
             let dvar = format!("$defass_fld_{name}");
             locals.push((dvar.clone(), BoogieSort::Bool));
@@ -3203,7 +3204,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
     }
     for r in &m.returns {
-        if !ctx.has_defass_tracker(r.is_ghost, &r.ty) {
+        if !ctx.has_defass_tracker(ctx.is_ghost_var(r), &r.ty) {
             continue;
         }
         let dvar = format!("$defass_ret_{}", r.id.0);
@@ -3220,7 +3221,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
         let tracker = DefassTracker {
             dvar,
-            lacks_default: ctx.lacks_default(r.is_ghost, &r.ty),
+            lacks_default: ctx.lacks_default(ctx.is_ghost_var(r), &r.ty),
         };
         tracked_defass.insert(r.id, tracker);
     }
@@ -4355,10 +4356,12 @@ fn lower_var_decl_havoc(
 ) {
     let var_hir = var_hir.filter(|v| !v.is_assumption && !v.name.starts_with('$'));
     let stays_unassigned = var_hir.is_some_and(|v| {
-        (pb.ctx.opts.enforce_determinism && !v.is_ghost) || pb.ctx.lacks_default(v.is_ghost, vty)
+        let is_ghost = pb.ctx.is_ghost_var(v);
+        (pb.ctx.opts.enforce_determinism && !is_ghost) || pb.ctx.lacks_default(is_ghost, vty)
     });
     if let Some(v) = var_hir
-        && (stays_unassigned || (is_single && pb.ctx.has_defass_tracker(v.is_ghost, vty)))
+        && (stays_unassigned
+            || (is_single && pb.ctx.has_defass_tracker(pb.ctx.is_ghost_var(v), vty)))
     {
         pb.declare_defass(v, out);
         havoc_assigned(pb, vname, vty, Some(v.id), out);
@@ -4605,7 +4608,7 @@ fn lower_var_decl_stmt(
                     );
                     if !v.is_assumption
                         && !v.name.starts_with('$')
-                        && pb.ctx.has_defass_tracker(v.is_ghost, vty)
+                        && pb.ctx.has_defass_tracker(pb.ctx.is_ghost_var(v), vty)
                     {
                         pb.declare_defass(v, out);
                     }

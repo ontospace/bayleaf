@@ -886,3 +886,54 @@ fn bug_a_001_a_for_loop_without_an_end_needs_a_measure() {
         assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
     }
 }
+
+/// A module that sees only the name of a type knows its declared type characteristics.
+#[test]
+fn an_exported_type_name_has_its_type_characteristics() {
+    let (exit, out) = verify_src_with(
+        r"module A { export Spec provides T, U, V, W type T(00) = bool type U(0) = bool type V = bool type W(!new) = bool }
+module C { import A = A`Spec
+ ghost method M(){ var a: A.T; assert a == a; }
+ ghost method N(){ var a: A.U; assert a == a; }
+ ghost method O(){ var a: A.V; assert a == a; }
+ ghost method P(){ var a: A.W; assert a == a; }
+ method Q(){ var a: A.U; print a; }
+ method R(){ var a: A.V; print a; }
+ method S(){ ghost var a: A.T; assert a == a; }
+ method T(){ ghost var a: A.V; assert a == a; }
+}
+",
+        &["--relax-definite-assignment"],
+    );
+    assert_eq!(
+        positions(&out, "): Error"),
+        [(5, 38), (6, 38), (8, 31), (10, 38)],
+        "{out}"
+    );
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+}
+
+/// Each variable in ghost code is ghost, so `(00)` is sufficient for its type.
+#[test]
+fn a_variable_in_ghost_code_needs_only_a_nonempty_type() {
+    let flag = "--relax-definite-assignment";
+    for body in [
+        "ghost method M() { var a: T; assert a == a; }",
+        "lemma M() { var a: T; assert a == a; }",
+        "method M() { if * { ghost var x := 1; if x == 1 { var a: T; assert a == a; } } }",
+        "method M() { assert true by { var a: T; assert a == a; } }",
+        "ghost method M() returns (a: T) { }",
+        "class C { var t: T ghost constructor () { } }",
+    ] {
+        let (exit, out) = verify_src_with(&format!("type T(00)\n{body}"), &[flag]);
+        assert_eq!(exit, ExitValue::Success, "{body}\n{out}");
+    }
+    for body in [
+        "method M() { var a: T; assert a == a; }",
+        "method M() returns (a: T) { }",
+        "class C { var t: T constructor () { } }",
+    ] {
+        let (exit, out) = verify_src_with(&format!("type T(00)\n{body}"), &[flag]);
+        assert_eq!(exit, ExitValue::VerificationError, "{body}\n{out}");
+    }
+}

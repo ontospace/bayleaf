@@ -436,14 +436,26 @@ impl<'a> LowerCtx<'a> {
         let classes_by_id = prog.program.classes.iter().map(|c| (c.id, c)).collect();
         let traits_by_id = prog.program.traits.iter().map(|t| (t.id, t)).collect();
         let (no_ref_type_params, type_param_defaults) = collect_type_param_flags(&prog.program);
+        let characteristics = &prog.program.type_characteristics;
         let no_ref_opaques = prog.program.opaques.iter();
         let no_ref_opaques = no_ref_opaques
             .filter(|o| o.is_no_ref)
             .map(|o| o.id)
+            .chain(
+                characteristics
+                    .iter()
+                    .filter(|(_, c)| c.is_no_ref)
+                    .map(|(id, _)| *id),
+            )
             .collect();
         let opaques = prog.program.opaques.iter();
         let opaque_defaults = opaques
             .map(|o| (o.id, declared_default(o.is_auto_init, o.is_nonempty)))
+            .chain(
+                characteristics
+                    .iter()
+                    .map(|(id, c)| (*id, declared_default(c.is_auto_init, c.is_nonempty))),
+            )
             .collect();
 
         let has_extreme_predicates = prog.program.functions.iter().any(|f| {
@@ -1083,6 +1095,10 @@ impl<'a> LowerCtx<'a> {
             Some(TypedWitness::Expr(_)) => true,
             Some(TypedWitness::Default) | None => self.is_known_nonempty_ty_rec(base, visited),
         }
+    }
+
+    pub(super) fn is_ghost_var(&self, v: &bayleaf_resolve::VarDeclHir) -> bool {
+        v.is_ghost || self.prog.program.ghost_locals.contains(&v.id)
     }
 
     /// A variable or a field of this type has no value until the program assigns one.

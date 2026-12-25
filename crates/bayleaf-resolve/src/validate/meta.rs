@@ -384,10 +384,13 @@ impl ValidationMeta {
         }
 
         let mut opaque_chars = HashMap::new();
-        for po in &pending.opaques {
-            let cs = &po.decl.characteristics;
+        let synonyms = pending.types.iter().map(|t| (t.id, &t.decl));
+        let subsets = pending.subsets.iter().map(|t| (t.id, &t.decl));
+        let opaques = pending.opaques.iter().map(|t| (t.id, &t.decl));
+        for (id, decl) in synonyms.chain(subsets).chain(opaques) {
+            let cs = &decl.characteristics;
             opaque_chars.insert(
-                po.id,
+                id,
                 TypeCharReq {
                     eq: cs.contains(&TypeCharacteristic::Equality),
                     auto_init: cs.contains(&TypeCharacteristic::AutoInit),
@@ -395,6 +398,8 @@ impl ValidationMeta {
                     no_ref: cs.contains(&TypeCharacteristic::NoReference),
                 },
             );
+        }
+        for po in &pending.opaques {
             type_param_reqs.insert(po.id, extract_tp_reqs(&po.decl.type_params));
         }
 

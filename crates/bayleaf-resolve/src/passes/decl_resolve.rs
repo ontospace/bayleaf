@@ -4025,6 +4025,22 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
     }
 
     resolve_datatype_ctors_and_extends(ctx, pending);
+
+    let synonyms = pending.types.iter().map(|t| (t.id, &t.decl));
+    let subsets = pending.subsets.iter().map(|t| (t.id, &t.decl));
+    for (id, decl) in synonyms.chain(subsets) {
+        let has = |c| decl.characteristics.contains(&c);
+        if !decl.characteristics.is_empty() {
+            ctx.program.type_characteristics.insert(
+                id,
+                crate::TypeCharacteristics {
+                    is_no_ref: has(TypeCharacteristic::NoReference),
+                    is_auto_init: has(TypeCharacteristic::AutoInit),
+                    is_nonempty: has(TypeCharacteristic::NonEmpty),
+                },
+            );
+        }
+    }
 }
 
 fn init_synonym_type_params(ctx: &mut ResolverCtx, pending: &PendingUnits) -> SynonymTypeParamMap {

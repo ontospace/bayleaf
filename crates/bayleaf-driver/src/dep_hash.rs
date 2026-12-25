@@ -1356,6 +1356,18 @@ fn compute_ambient_hash(
 
     ctx.hash_named_tys(&prog.refined_opaque_tys);
     ctx.hash_named_tys(&prog.synonym_tys);
+    let mut characteristics: Vec<_> = prog
+        .type_characteristics
+        .iter()
+        .map(|(id, c)| (def_name(ctx.def_names, *id), c))
+        .collect();
+    characteristics.sort_unstable_by_key(|(name, _)| *name);
+    ctx.seq(&characteristics, |ctx, (name, c)| {
+        ctx.h.update_str(name);
+        ctx.h.update_bool(c.is_no_ref);
+        ctx.h.update_bool(c.is_auto_init);
+        ctx.h.update_bool(c.is_nonempty);
+    });
 
     // Ambient axiom functions/methods and consts.
     let axiom_funcs = sorted_by_name(prog.functions.iter().filter(|f| f.is_axiom), |x| {

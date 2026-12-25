@@ -146,6 +146,14 @@ pub struct SubsetTypeHir {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeCharacteristics {
+    pub is_no_ref: bool,
+    pub is_auto_init: bool,
+    /// Declared with `(00)`.
+    pub is_nonempty: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaqueTypeHir {
     pub id: DefId,
@@ -794,6 +802,9 @@ pub struct ResolvedProgram {
     pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
     pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
     pub synonym_tys: std::collections::HashMap<DefId, Ty>,
+    /// The synonyms and subset types that declare a type characteristic. A module that sees such a
+    /// type only by its name uses the characteristics.
+    pub type_characteristics: std::collections::HashMap<DefId, TypeCharacteristics>,
     pub included_files: std::collections::HashSet<FileId>,
     /// The ghost variables, also those that are ghost only because of the code around them.
     pub ghost_locals: std::collections::HashSet<LocalId>,
