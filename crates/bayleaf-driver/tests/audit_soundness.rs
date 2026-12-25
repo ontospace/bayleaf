@@ -1138,3 +1138,119 @@ fn a_value_of_a_subset_type_is_a_value_of_its_base_types() {
         assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
     }
 }
+
+/// The members that a refining module inherits use the consts and the functions that it defines.
+#[test]
+fn inherited_members_use_the_definitions_of_the_refinement() {
+    let base = "abstract module A { const k: int method M() ensures k == k { } function F(): int { k } lemma L() ensures F() == k { } method P() returns (r: int) ensures r == k { r := k; } }";
+    for (src, exit_value, count) in [
+        (
+            "module B refines A { const k := 5 method T() { L(); assert F() == 5; } }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k := 5 method T() { var r := P(); assert r == 5; } }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k := 5 method T() { var r := P(); assert r == k; } }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k: int := 5 method T() { var r := P(); assert r == 5; } }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k := 5 } method T() { var r := B.P(); assert r == 5; }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { } method T() { var r := B.P(); assert r == B.k; }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "abstract module D refines A { method Z() { assert F() == k; } } module E refines D { const k := 7 method T() { assert F() == 7; } }",
+            ExitValue::Success,
+            "5 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k := 5 method T() { assert F() == 6; } }",
+            ExitValue::VerificationError,
+            "3 verified, 1 error",
+        ),
+        (
+            "abstract module D refines A { method Z() { assert F() == k; } } module E refines D { const k := 7 method T() { assert F() == 8; } }",
+            ExitValue::VerificationError,
+            "4 verified, 1 error",
+        ),
+    ] {
+        let (exit, out) = verify_src(&format!("{base}\n{src}"));
+        assert_eq!(exit, exit_value, "{src}\n{out}");
+        assert!(out.contains(count), "{src}\n{out}");
+    }
+    let base = "module I { function V(): int { 1 } } module I2 { function V(): int { 1 } } abstract module A { import J = I function G(): int function F(): int { G() + 1 } method M() returns (r: int) ensures r == F() { r := F(); } lemma L() ensures F() == G() + 1 { assert G() == G(); } function Y(): int { J.V() } method YY() { assert Y() == J.V(); } }";
+    for (src, exit_value, count) in [
+        (
+            "module B refines A { function G(): int { 4 } method T() { assert F() == 5; } }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { function G(): int { 4 } method T() { var r := M(); assert r == 5; } }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { function G(): int ensures G() > 3 { 4 } method T() { L(); assert F() == 5; } }",
+            ExitValue::Success,
+            "5 verified, 0 errors",
+        ),
+        (
+            "module B refines A { function G(): int { 4 } } method T() { assert B.F() == 5; }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { function G(): int { 4 } } module C refines B { } method T() { assert C.F() == 5; }",
+            ExitValue::Success,
+            "4 verified, 0 errors",
+        ),
+        (
+            "module B refines A { function G(): int { 4 } method T() { L(); assert F() == 6; } }",
+            ExitValue::VerificationError,
+            "3 verified, 1 error",
+        ),
+    ] {
+        let (exit, out) = verify_src(&format!("{base}\n{src}"));
+        assert_eq!(exit, exit_value, "{src}\n{out}");
+        assert!(out.contains(count), "{src}\n{out}");
+    }
+    let base = "module I { function V(): int { 1 } } module I2 { function V(): int { 1 } } abstract module A { import J = I const k: int method M() returns (r: int) ensures r == k { r := k; assert r == k; } function F(n: nat): int decreases n { if n == 0 then k else F(n - 1) } lemma L(n: nat) ensures F(n) == k { if n > 0 { L(n - 1); } } method H(x: int) requires x > 0 { } method K() { H(3); } class C { method Q() { H(4); } method R() ensures 1 < 2 { assert F(0) == k; } } }";
+    for (src, exit_value, count) in [
+        (
+            "module B refines A { const k := 5 method T() { assert F(0) == 5; } }",
+            ExitValue::Success,
+            "7 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k := 5 method T() { L(3); assert F(3) == 5; } }",
+            ExitValue::Success,
+            "7 verified, 0 errors",
+        ),
+        (
+            "module B refines A { const k := 5 method T() { L(3); assert F(3) == 6; } }",
+            ExitValue::VerificationError,
+            "6 verified, 1 error",
+        ),
+    ] {
+        let (exit, out) = verify_src(&format!("{base}\n{src}"));
+        assert_eq!(exit, exit_value, "{src}\n{out}");
+        assert!(out.contains(count), "{src}\n{out}");
+    }
+}

@@ -1235,7 +1235,10 @@ fn apply_refinement(
         &owner_names,
     );
     check_refinement_redeclarations(pending, item.mod_idx, &ancestor_mods);
-    if overrides_parent_import {
+    if overrides_parent_import
+        || (defines_inherited_member(pending, item.mod_idx, &ancestor_mods)
+            && !replaces_type(ctx, item.mod_idx, parent_mod))
+    {
         clone_inherited_module_members(ctx, pending, item.mod_idx, &ancestor_mods);
     }
     refine_classes(ctx, pending, item.mod_idx, &ancestor_mods);
@@ -2262,6 +2265,40 @@ fn refine_opaque_implementations(
     }
 }
 
+/// The module has its own declaration of a type of the module that it refines. The other types of
+/// that module still use the old declaration, so a copy of a member would mix the two.
+fn replaces_type(ctx: &ResolverCtx, child_mod: usize, parent_mod: usize) -> bool {
+    let child = &ctx.modules[child_mod].types;
+    ctx.modules[parent_mod]
+        .types
+        .iter()
+        .any(|(name, def)| child.get(name).is_some_and(|own| own != def))
+}
+
+/// The module gives a value to a const, or a body to a function, of a module that it refines. The
+/// members that it inherits must then use this definition, so they need their own copy.
+fn defines_inherited_member(
+    pending: &PendingUnits,
+    child_mod: usize,
+    ancestor_mods: &[usize],
+) -> bool {
+    let module_members = |of: &dyn Fn(usize) -> bool| -> HashSet<&str> {
+        let consts = pending
+            .consts
+            .iter()
+            .filter(|c| c.enclosing_type.is_none() && of(c.mod_idx))
+            .map(|c| c.decl.name.name.as_str());
+        let functions = pending
+            .functions
+            .iter()
+            .filter(|f| f.enclosing_datatype.is_none() && of(f.mod_idx))
+            .map(|f| f.decl.name.name.as_str());
+        consts.chain(functions).collect()
+    };
+    let inherited = module_members(&|m| ancestor_mods.contains(&m));
+    !module_members(&|m| m == child_mod).is_disjoint(&inherited)
+}
+
 fn clone_inherited_module_members(
     ctx: &mut ResolverCtx,
     pending: &mut PendingUnits,
@@ -2313,6 +2350,8 @@ fn clone_inherited_module_functions(
             boogie_name,
             enclosing_datatype: None,
             type_params: tp_hirs,
+            // As in Dafny, the proof in the refined module is sufficient.
+            verify_disabled: true,
             ..unresolved_function_copy(orig_f_hir)
         });
         pending.functions.push(PendingFunction {
@@ -2385,6 +2424,7 @@ fn clone_inherited_module_methods(
             has_explicit_decreases: false,
             body: None,
             refined_own_body_span: None,
+            verify_disabled: true,
             ..orig_m_hir
         });
         pending.methods.push(PendingMethod {

@@ -10,7 +10,7 @@ use crate::model::hir::{
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::TypeUnifier;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypeDef {
     Datatype(DefId),
     Subset(DefId),
