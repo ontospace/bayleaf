@@ -4653,3 +4653,52 @@ fn inherited_declarations_have_the_checks_of_dafny() {
         ],
     );
 }
+
+#[test]
+fn objects_of_a_trait_have_the_same_rank() {
+    same_as_dafny(
+        "trait T { } class C extends T { } class D { }",
+        &[
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) { if n > 0 { M(u, n - 1, t); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) decreases t, n { if n > 0 { M(u, n - 1, t); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) { var i, x := n, t; while i > 0 decreases x, i { i := i - 1; x := u; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, u: T) { assert n > 3 ==> (t, n decreases to u, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(t: T, n: nat, u: T) { assert (t decreases to u); }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, d: D) decreases t, n { if n > 0 { N(d, n - 1, t); } } method N(d: D, n: nat, t: T) decreases d, n { if n > 0 { M(t, n - 1, d); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, d: D?) decreases t, n { if n > 0 { N(null, n, t); } } method N(d: D?, n: nat, t: T) decreases d, n { }",
+            ),
+            (
+                0,
+                0,
+                "method M(t: T, n: nat, d: D?) decreases t, n { } method N(d: D?, n: nat, t: T) decreases d, n { if n > 0 { M(t, n - 1, d); } }",
+            ),
+        ],
+    );
+}

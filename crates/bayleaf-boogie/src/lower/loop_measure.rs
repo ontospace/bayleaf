@@ -416,18 +416,36 @@ impl MeasureStep {
             Ty::IMap(_, _) => {
                 incomparable(BoogieExpr::app("Set#Equal", vec![domain(new), domain(old)]))
             }
-            _ if ctx.is_ref_ty(ty) => {
-                let null = BoogieExpr::var("null");
-                let (n, o) = (bin(BBinOp::Neq, new, &null), bin(BBinOp::Neq, old, &null));
-                Self {
-                    less: BoogieExpr::and(BoogieExpr::not(n.clone()), o.clone()),
-                    at_most: BoogieExpr::implies(n.clone(), o.clone()),
-                    eq: bin(BBinOp::Equiv, &n, &o),
-                    bound: None,
-                }
-            }
-            _ => incomparable(bin(BBinOp::Eq, new, old)),
+            _ => Self::of_references(ctx, (new, ty), (old, ty))
+                .unwrap_or_else(|| incomparable(bin(BBinOp::Eq, new, old))),
         }
+    }
+
+    /// `null` is below all objects, which have the same rank. `None` if a type has no references.
+    fn of_references(
+        ctx: &LowerCtx<'_>,
+        (new, new_ty): (&BoogieExpr, &Ty),
+        (old, old_ty): (&BoogieExpr, &Ty),
+    ) -> Option<Self> {
+        let is_object = |e: &BoogieExpr, ty: &Ty| match ty {
+            _ if ctx.is_ref_ty(ty) => Some(BoogieExpr::bin(
+                BBinOp::Neq,
+                e.clone(),
+                BoogieExpr::var("null"),
+            )),
+            // A trait without `extends object`, whose values are references for Dafny.
+            Ty::Trait { id, .. } if ctx.datatype_rules.is_reference_trait(*id) => {
+                Some(BoogieExpr::BoolLit(true))
+            }
+            _ => None,
+        };
+        let (n, o) = (is_object(new, new_ty)?, is_object(old, old_ty)?);
+        Some(Self {
+            less: BoogieExpr::and(BoogieExpr::not(n.clone()), o.clone()),
+            at_most: BoogieExpr::implies(n.clone(), o.clone()),
+            eq: BoogieExpr::bin(BBinOp::Equiv, n, o),
+            bound: None,
+        })
     }
 
     /// `larger decreases to smaller`, or `None` if Dafny cannot compare the two types.
@@ -458,6 +476,10 @@ impl MeasureStep {
                 bound: None,
             });
         }
+        let references = Self::of_references(ctx, (smaller, smaller_ty), (larger, larger_ty));
+        if references.is_some() {
+            return references;
+        }
         let comparable = match (larger_ty, smaller_ty) {
             (Ty::Int | Ty::Nat, Ty::Int | Ty::Nat)
             | (Ty::Set(_), Ty::Set(_))
@@ -465,7 +487,6 @@ impl MeasureStep {
             | (Ty::MultiSet(_), Ty::MultiSet(_))
             | (Ty::Map(_, _), Ty::Map(_, _))
             | (Ty::IMap(_, _), Ty::IMap(_, _)) => true,
-            (l, r) if ctx.is_ref_ty(l) && ctx.is_ref_ty(r) => true,
             // Dafny has no order for the values of these types, not even for the same type.
             (Ty::TypeParam { .. } | Ty::Opaque { .. }, _) => false,
             (l, r) => l == r,

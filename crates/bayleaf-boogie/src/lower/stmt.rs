@@ -1129,8 +1129,8 @@ fn is_default_decreases_ty(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
         | Ty::Tuple(_)
         | Ty::Object { .. }
         | Ty::Class { .. }
-        | Ty::Trait { .. }
         | Ty::Array { .. } => true,
+        Ty::Trait { id, .. } => ctx.datatype_rules.is_reference_trait(*id),
         Ty::Datatype { id, .. } => !ctx.datatypes_by_id.get(id).is_some_and(|d| d.is_codatatype),
         _ => false,
     }
