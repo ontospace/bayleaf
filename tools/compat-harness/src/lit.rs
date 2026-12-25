@@ -522,8 +522,22 @@ const RS_NOT_DETERMINISTIC: &[&str] = &[
     "elseWithHavocStatement.dfy",
 ];
 
+/// The `comp` tests that Dafny's C# and Java backends do not support, with Dafny's first error. The
+/// exit code is 3.
+const CS_JAVA_NOT_SUPPORTED: &[(&str, &str)] = &[
+    (
+        "BuiltIns_Unsupported.dfy",
+        "(5,15): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments",
+    ),
+    (
+        "TupleMaximumSize.dfy",
+        "(4,11): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments",
+    ),
+];
+
 /// The `comp` tests that Dafny's Rust backend does not support, with Dafny's first error. The exit
-/// code is 3.
+/// code is 3. For the tests with `--relax-definite-assignment`, the error is that of Dafny without
+/// this option, because Dafny does not permit it together with `--enforce-determinism`.
 const RS_NOT_SUPPORTED: &[(&str, &str)] = &[
     (
         "AsIs-Compile.dfy",
@@ -585,15 +599,20 @@ const RS_NOT_SUPPORTED: &[(&str, &str)] = &[
 /// `target`. The error is empty if only the exit code counts.
 fn dafny_refusal(path: &Path, target: &str) -> Option<(i32, &'static str)> {
     let name = path.file_name().and_then(|n| n.to_str())?;
-    if target != "rs" {
-        // Dafny's Java backend has no iterators.
-        return (target == "java" && name == "Iterators.dfy").then_some((3, ""));
+    // Dafny's Java backend has no iterators.
+    if target == "java" && name == "Iterators.dfy" {
+        return Some((3, ""));
     }
-    if RS_NOT_DETERMINISTIC.contains(&name) {
+    if target == "rs" && RS_NOT_DETERMINISTIC.contains(&name) {
         return Some((2, ""));
     }
-    let mut refused = RS_NOT_SUPPORTED.iter();
+    let refused = match target {
+        "rs" => RS_NOT_SUPPORTED,
+        "cs" | "java" => CS_JAVA_NOT_SUPPORTED,
+        _ => return None,
+    };
     refused
+        .iter()
         .find(|(test, _)| *test == name)
         .map(|(_, error)| (3, *error))
 }
