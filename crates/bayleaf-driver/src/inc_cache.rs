@@ -18,6 +18,7 @@ const MEMBER_CACHE_MAGIC: &[u8] = b"BLMEMB01";
 #[must_use]
 pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) -> bool {
     opts.command == Command::Verify
+        && opts.log_format_error.is_none()
         && !opts.no_verify
         && !opts.no_cache
         && !opts.strict_fresh_solver
@@ -516,6 +517,7 @@ fn read_member(r: &mut Reader<'_>) -> Option<LogMemberResult> {
         _ => return None,
     };
     Some(LogMemberResult {
+        random_seed: 0,
         name,
         kind,
         outcome,
@@ -606,6 +608,7 @@ mod tests {
             diag_stdout: b"warn\n".to_vec(),
             summary_stdout: b"summary\n".to_vec(),
             log_members: vec![LogMemberResult {
+                random_seed: 0,
                 name: "M".to_owned(),
                 kind: "correctness".to_owned(),
                 outcome: LogMemberOutcome::Correct,

@@ -973,6 +973,7 @@ pub fn finalize_report(compiled_file: &str, verdicts_tsv: &str) -> String {
         let counterexample = (outcome == LogMemberOutcome::Errors && !ce_raw.trim().is_empty())
             .then(|| LogCounterexample::from_raw(ce_raw));
         members.push(LogMemberResult {
+            random_seed: 0,
             name,
             kind,
             outcome,

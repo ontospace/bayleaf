@@ -131,7 +131,7 @@ fn bug_c_037_038_iterators_in_rust() {
         "t.dfy",
         "iterator Gen() yields (x: int) { yield 1; }\nmethod Main() { }\n",
     )];
-    let expected = "t.dfy(1,9): Error: Feature not supported for this compilation target: Iterators. To continue despite this issue, you can compile with the option --emit-uncompilable-code\n  |\n1 | iterator Gen() yields (x: int) { yield 1; }\n  |          ^^^\n\n";
+    let expected = "t.dfy(1,9): Error: since yield parameters are initialized arbitrarily, iterators are forbidden by the --enforce-determinism option\n  |\n1 | iterator Gen() yields (x: int) { yield 1; }\n  |          ^^^\n\n1 resolution/type errors detected in t.dfy\n";
     check_files(
         "run",
         &["rs"],
@@ -139,6 +139,6 @@ fn bug_c_037_038_iterators_in_rust() {
         files,
         &[],
         expected,
-        ExitValue::CompileError,
+        ExitValue::DafnyError,
     );
 }

@@ -961,12 +961,20 @@ ghost function StepFlatten(m: CoList<CoList<int>>): CoList<int> {
   case CoNil => CoNil
   case CoCons(s, n) =>
     match s
-    case CoNil => StepFlatten(n)
+    case CoNil => CoNil
     case CoCons(x, xs) => CoCons(x, StepFlatten(n))
 }
 ";
     let (exit, out) = verify_src(src, &[]);
     assert_eq!(exit, ExitValue::Success, "out={out}");
+
+    // Dafny cannot prove that the call without a guard terminates.
+    let src = src.replace(
+        "CoNil => CoNil\n    case",
+        "CoNil => StepFlatten(n)\n    case",
+    );
+    let (exit, out) = verify_src(&src, &[]);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
 }
 
 #[test]

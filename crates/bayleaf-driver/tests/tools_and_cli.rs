@@ -111,151 +111,9 @@ fn assert_free_clause_is_rejected(src: &str, position: &str) {
 }
 
 #[test]
-#[allow(clippy::literal_string_with_formatting_args)]
-fn audit_reports_assumptions_axioms_and_excludes_trait_stubs() {
-    let src = r"
-trait Printable {
-  method Render() returns (s: string)
-    ensures |s| >= 0
-}
-
-method {:axiom} TrustedAxiom(x: int)
-  ensures x == x
-
-method {:extern} ExternalCall(x: int)
-  ensures x > 0
-
-method {:verify false} UncheckedMethod() {
-  assume false;
-}
-
-datatype Status = Ok | Fail {
-  predicate IsFailure() { Fail? }
-  function PropagateFailure(): Status { this }
-}
-
-method DivergingLoop(n: int)
-  decreases *
-{
-  var x: int :| assume x > 0;
-  x :| assume x > 1;
-  :- assume Ok;
-  while true
-    decreases *
-  {
-    break;
-  }
-}
-
-lemma BodylessLemma(x: int)
-  ensures x == x
-
-method PlainEnsure(x: int) returns (y: int)
-  ensures y == x
-{
-  y := x;
-}
-";
-    let (exit, txt) = run(&["audit", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "txt={txt}");
-    assert!(txt.contains("[Axiom] TrustedAxiom"), "txt={txt}");
-    assert!(txt.contains("[Extern] ExternalCall"), "txt={txt}");
-    assert!(txt.contains("[Unverified] UncheckedMethod"), "txt={txt}");
-    assert!(
-        txt.contains("[AssumeStatement] UncheckedMethod"),
-        "txt={txt}"
-    );
-    assert!(txt.contains("[NonTermination] DivergingLoop"), "txt={txt}");
-    assert_eq!(
-        txt.matches("[AssumeStatement] DivergingLoop").count(),
-        3,
-        "expected VarInit::SuchThat, AssignSuchThat, and ExpectKind::Assume findings: {txt}"
-    );
-    assert!(
-        txt.contains("[BodylessWithPostcondition] BodylessLemma"),
-        "txt={txt}"
-    );
-    assert!(!txt.contains("PlainEnsure"), "txt={txt}");
-    assert_free_clause_is_rejected(src, "(39,2)");
-    assert!(
-        !txt.contains("Printable.Render"),
-        "trait abstract stub must not be flagged: {txt}"
-    );
-}
-
-#[test]
-#[allow(clippy::literal_string_with_formatting_args)]
-fn audit_respects_allow_flags_and_formats_reports() {
-    let src = r"
-method {:axiom} TrustedAxiom(x: int)
-  ensures x == x
-
-method {:extern} ExternalCall(x: int)
-  ensures x > 0
-
-method BadAssume() {
-  assume false;
-}
-
-lemma BodylessLemma(x: int)
-  ensures x == x
-
-method PlainEnsure(x: int) returns (y: int)
-  ensures y == x
-{
-  y := x;
-}
-
-method Diverge()
-  decreases *
-{
-}
-";
-    let (exit, allow_txt) = run(
-        &[
-            "audit",
-            "--allow-axioms",
-            "--allow-external-contracts",
-            "--stdin",
-        ],
-        Some(src),
-    );
-    assert_eq!(exit, ExitValue::Success, "{allow_txt}");
-    assert!(!allow_txt.contains("[Axiom]"), "{allow_txt}");
-    assert!(!allow_txt.contains("[AssumeStatement]"), "{allow_txt}");
-    assert!(
-        !allow_txt.contains("[BodylessWithPostcondition]"),
-        "{allow_txt}"
-    );
-    assert!(!allow_txt.contains("[Extern]"), "{allow_txt}");
-    // Neither flag is about termination.
-    assert!(
-        allow_txt.contains("[NonTermination] Diverge"),
-        "{allow_txt}"
-    );
-    assert_free_clause_is_rejected(src, "(16,2)");
-
-    let (exit, md) = run(&["audit", "--report-format:markdown", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "{md}");
-    assert!(md.contains("# Dafny Audit Report"));
-    assert!(md.contains("| Location | Symbol | Issue | Description | Mitigation |"));
-
-    let html_file = std::env::temp_dir().join(format!("bayleaf_audit_{}.html", std::process::id()));
-    let html_arg = html_file.to_string_lossy().into_owned();
-    let (exit, out) = run(
-        &[
-            "audit",
-            "/reportFormat:html",
-            &format!("/reportFile:{html_arg}"),
-            "--stdin",
-        ],
-        Some(src),
-    );
-    assert_eq!(exit, ExitValue::Success, "{out}");
-    let html = fs::read_to_string(&html_file).expect("read html audit");
-    assert!(html.contains("<table>"));
-    assert!(html.contains("TrustedAxiom"));
-    let _ = fs::remove_file(&html_file);
+fn audit_stops_at_a_syntax_error() {
+    let src = "method M(x: int) returns (y: int)\n  ensures y == x\n";
+    assert_free_clause_is_rejected(src, "(2,2)");
 }
 
 #[test]
@@ -270,8 +128,14 @@ lemma Simple(x: int)
         Some(valid),
     );
     assert_eq!(exit, ExitValue::Success, "{report}");
-    assert!(report.contains("Complexity report (3 iterations):"));
-    assert!(report.contains("passed 3/3"));
+    assert!(
+        report.contains("Starting verification of mutation 3/3 with seed "),
+        "{report}"
+    );
+    assert!(
+        report.contains("\nThe total consumed resources are "),
+        "{report}"
+    );
 
     let (exit, out) = run(
         &[
@@ -407,11 +271,9 @@ function Inc(x: int): int
     assert!(md.contains("**Pair**"), "md={md}");
     assert!(md.contains("`Inc`(x: int) -> `int`"), "md={md}");
 
-    let (exit, html) = run(&["doc", "--report-format:html", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "html={html}");
-    assert!(html.contains("<!DOCTYPE html>"), "html={html}");
-    assert!(html.contains("<title>&lt;stdin&gt;</title>"), "html={html}");
-    assert!(html.contains("Inc"), "html={html}");
+    // Dafny does not have this option.
+    let (exit, out) = run(&["doc", "--report-format:html", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 }
 
 #[test]

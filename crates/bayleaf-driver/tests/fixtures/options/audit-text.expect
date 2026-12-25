@@ -1,0 +1,20 @@
+audit auditor/reports.dfy --report-format txt
+reports.dfy(1,125): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+reports.dfy(4,18): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+reports.dfy(2,38):E: Declaration with `{:extern}` has a requires clause. Possible mitigation: Test any external callers (maybe with `/testContracts`).
+reports.dfy(1,28):C: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(1,48):M: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(1,67):k: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(1,95):g: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(1,102):_ctor: Compiled declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+reports.dfy(4,6):L: Ghost declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+reports.dfy(3,18):It: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(3,18):_ctor: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(3,18):Valid: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(3,18):MoveNext: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+reports.dfy(5,27):T: Trait method calls may not terminate (uses `{:termination false}`). Possible mitigation: Remove if possible.
+reports.dfy(5,47):P: Ghost declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+reports.dfy(6,18):D: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+Dafny auditor completed with 14 findings
+Dafny program verifier did not attempt verification
+[exit 0]

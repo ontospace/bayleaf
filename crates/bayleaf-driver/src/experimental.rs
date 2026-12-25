@@ -43,7 +43,7 @@ pub fn run_doc(
         Err(exit) => return exit,
     };
 
-    let is_html = opts.audit_report_format == AuditReportFormat::Html;
+    let is_html = opts.audit_report_format == Some(AuditReportFormat::Html);
     let rendered = if is_html {
         render_doc_html(&program.primary_basename, &resolved, &program.sources)
     } else {

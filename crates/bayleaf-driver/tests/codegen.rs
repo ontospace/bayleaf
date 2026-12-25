@@ -111,7 +111,7 @@ method Main() {
   print "Arr=", arr[0], ",", arr[1], ",", arr.Length, "\n";
 }
 "#;
-    let expected = "Hello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
+    let expected = "\nDafny program verifier did not attempt verification\nHello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
 
     for target in ["rs", "js", "py", "java", "cs", "go"] {
         let (exit, out_s) = run(
@@ -235,8 +235,8 @@ method {:test} FailingTest() {
                 "--no-verify",
                 "-t",
                 target,
-                "--filter-symbol",
-                "Passing",
+                "--methods-to-test",
+                "^Pass.*Test$",
                 "--stdin",
             ],
             Some(test_src),
@@ -277,7 +277,7 @@ fn codegen_run_cs_executes_with_dotnet_or_reports_hint() {
     );
     if has_dotnet {
         assert_eq!(exit, ExitValue::Success, "msg={msg}");
-        assert_eq!(msg, "hi\n", "msg={msg}");
+        assert!(msg.ends_with("verification\nhi\n"), "msg={msg}");
     } else {
         assert_eq!(exit, ExitValue::CompileError, "msg={msg}");
         assert!(msg.contains("build cs"), "msg={msg}");

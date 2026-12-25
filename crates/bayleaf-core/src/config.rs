@@ -55,11 +55,11 @@ pub enum LogFormatKind {
     Json,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditReportFormat {
-    #[default]
     Text,
-    Markdown,
+    MarkdownTable,
+    MarkdownIetf,
     Html,
 }
 
@@ -89,9 +89,13 @@ pub struct DafnyOptions {
     pub cores: Option<String>,
     pub verify_included_files: bool,
     pub filter_symbol: Vec<String>,
+    /// The regular expression that selects the methods of `test`.
+    pub methods_to_test: Option<String>,
     pub filter_position: Vec<String>,
     pub isolate_assertions: bool,
     pub log_format: Vec<LogFormatSpec>,
+    /// The message of Dafny for the first wrong value of `--log-format`.
+    pub log_format_error: Option<String>,
     pub solver_path: Option<PathBuf>,
     pub solver_log: Option<PathBuf>,
     pub solver_options: Vec<String>,
@@ -133,9 +137,14 @@ pub struct DafnyOptions {
     pub no_verify: bool,
     pub format_check: bool,
     pub format_print: bool,
-    pub audit_report_format: AuditReportFormat,
+    pub audit_report_format: Option<AuditReportFormat>,
     pub audit_report_file: Option<PathBuf>,
+    /// Compare the report with the report file and do not write it.
+    pub audit_compare_report: bool,
+    /// The number of seeds of `measure-complexity`.
     pub iterations: usize,
+    /// The number of results that `measure-complexity` shows.
+    pub worst_amount: usize,
     pub random_seed: Option<u64>,
     pub max_resource_count: Option<u64>,
     pub inputs: Vec<PathBuf>,
@@ -169,9 +178,11 @@ impl Default for DafnyOptions {
             cores: None,
             verify_included_files: false,
             filter_symbol: Vec::new(),
+            methods_to_test: None,
             filter_position: Vec::new(),
             isolate_assertions: false,
             log_format: Vec::new(),
+            log_format_error: None,
             solver_path: None,
             solver_log: None,
             solver_options: Vec::new(),
@@ -209,9 +220,11 @@ impl Default for DafnyOptions {
             no_verify: false,
             format_check: false,
             format_print: false,
-            audit_report_format: AuditReportFormat::Text,
+            audit_report_format: None,
             audit_report_file: None,
-            iterations: 10,
+            audit_compare_report: false,
+            iterations: 1,
+            worst_amount: 10,
             random_seed: None,
             max_resource_count: None,
             inputs: Vec::new(),
@@ -334,8 +347,19 @@ impl DafnyOptions {
                 opts.cores = Some(cores);
             }
             "filter-symbol" => opts.filter_symbol.push(flag.value()?),
+            "methods-to-test" => {
+                let pattern = flag.value()?;
+                crate::regex::Regex::new(&pattern)
+                    .map_err(|message| dafny_error(format!("{message}\n")))?;
+                opts.methods_to_test = Some(pattern);
+            }
             "filter-position" => opts.filter_position.push(flag.value()?),
-            "log-format" => opts.log_format.push(parse_log_format(&flag.value()?)?),
+            "log-format" => match parse_log_format(&flag.value()?) {
+                Ok(spec) => opts.log_format.push(spec),
+                Err(message) => {
+                    opts.log_format_error.get_or_insert(message);
+                }
+            },
             "solver-path" => opts.solver_path = Some(flag.path()?),
             "solver-log" => opts.solver_log = Some(flag.path()?),
             "solver-option" => {
@@ -373,16 +397,32 @@ impl DafnyOptions {
             "check" => opts.format_check = flag.boolean()?,
             "report-format" => {
                 let v = flag.value()?;
-                opts.audit_report_format = match v.to_ascii_lowercase().as_str() {
-                    "text" => AuditReportFormat::Text,
-                    "markdown" | "md" => AuditReportFormat::Markdown,
+                opts.audit_report_format = Some(match v.as_str() {
+                    "txt" => AuditReportFormat::Text,
+                    "md" | "markdown" | "md-table" | "markdown-table" => {
+                        AuditReportFormat::MarkdownTable
+                    }
+                    "md-ietf" | "markdown-ietf" => AuditReportFormat::MarkdownIetf,
                     "html" => AuditReportFormat::Html,
                     _ => {
-                        return Err(dafny_error(format!("Unsupported --report-format '{v}'\n")));
+                        let values = [
+                            "html",
+                            "md",
+                            "markdown",
+                            "md-table",
+                            "markdown-table",
+                            "md-ietf",
+                            "markdown-ietf",
+                            "txt",
+                        ];
+                        return Err(usage_error(not_one_of(&v, &values)));
                     }
-                };
+                });
             }
+            "compare-report" => opts.audit_compare_report = flag.boolean()?,
             "report-file" => opts.audit_report_file = Some(flag.path()?),
+            "mutations" => opts.iterations = flag.int()?,
+            "worst-amount" => opts.worst_amount = flag.int()?,
             "iterations" => {
                 opts.iterations = flag.int()?;
                 if opts.iterations == 0 {
@@ -552,6 +592,15 @@ where
                 }
                 continue;
             }
+            if !arg.contains(['.', '/']) {
+                let message = format!(
+                    "*** Error: '{arg}': The first input must be a command or a legacy option or file with supported extension\n"
+                );
+                return Err(CliError {
+                    is_usage: false,
+                    ..usage_error(message)
+                });
+            }
             // Legacy CLI invocation without subcommand (`dafny file.dfy`) defaults to Verify.
             seen_command = true;
         }
@@ -625,6 +674,11 @@ where
         return Err(usage_error(
             "Required command was not provided.\n".to_owned(),
         ));
+    }
+
+    // Dafny shows the source text only for commands that have the option for it.
+    if option_kind(opts.command, "show-snippets").is_none() {
+        opts.show_snippets = false;
     }
 
     if opts.unicode_char_explicit_false
@@ -735,15 +789,13 @@ pub fn normalize_flag_name(raw: &str) -> &str {
         "warnContradictoryAssumptions" => "warn-contradictory-assumptions",
         "warnRedundantAssumptions" => "warn-redundant-assumptions",
         "vcsCores" => "cores",
-        "t" => "target",
-        "o" => "output",
         "proverOpt" => "prover-opt",
         "noVerify" => "no-verify",
         "dafnyVerify" => "dafny-verify",
         "randomSeed" => "random-seed",
         "boogieOpt" => "boogie",
-        "out" => "output",
-        "compileTarget" => "target",
+        "o" | "out" => "output",
+        "t" | "compileTarget" => "target",
         "reportFormat" => "report-format",
         "reportFile" => "report-file",
         "maxResourceCount" => "max-resource-count",
@@ -953,26 +1005,29 @@ fn check_cores(text: &str) -> Result<(), CliError> {
     Err(usage_error(message))
 }
 
-fn parse_log_format(val: &str) -> Result<LogFormatSpec, CliError> {
-    let mut parts = val.split(';');
-    let kind_str = parts.next().unwrap_or("");
-    let kind = match kind_str.to_ascii_lowercase().as_str() {
+/// Reads `<logger>;<name>=<value>,…`. The error is the message of Dafny.
+fn parse_log_format(config: &str) -> Result<LogFormatSpec, String> {
+    let (logger, parameters) = config.split_once(';').unwrap_or((config, ""));
+    let mut log_file_name = None;
+    if config.contains(';') {
+        for parameter in parameters.split(',') {
+            let Some((name, value)) = parameter.split_once('=') else {
+                return Err(format!(
+                    "unknown parameter to `/verificationLogger:csv`: {parameter}"
+                ));
+            };
+            if name == "LogFileName" {
+                log_file_name = Some(PathBuf::from(value));
+            }
+        }
+    }
+    let kind = match logger {
         "text" => LogFormatKind::Text,
         "csv" => LogFormatKind::Csv,
         "trx" => LogFormatKind::Trx,
         "json" => LogFormatKind::Json,
-        _ => {
-            return Err(dafny_error(format!("Unsupported --log-format '{val}'\n")));
-        }
+        _ => return Err(format!("unsupported verification logger config: {config}")),
     };
-    let mut log_file_name = None;
-    for param in parts {
-        if let Some((k, v)) = param.trim().split_once('=')
-            && k.eq_ignore_ascii_case("LogFileName")
-        {
-            log_file_name = Some(PathBuf::from(v.trim()));
-        }
-    }
     Ok(LogFormatSpec {
         kind,
         log_file_name,
@@ -994,7 +1049,7 @@ mod tests {
 
         let res_opts = parse_cli_args(["resolve", "--unicode-char:false", "foo.dfy"])
             .expect("resolve parse must succeed");
-        assert!(res_opts.cli_warnings.is_empty());
+        assert_eq!(res_opts.cli_warnings, [""; 0]);
     }
 
     #[test]
@@ -1006,7 +1061,7 @@ mod tests {
             "foo.dfy",
         ])
         .expect("parse must succeed");
-        assert!(opts.cli_warnings.is_empty());
+        assert_eq!(opts.cli_warnings, [""; 0]);
     }
 
     #[test]
@@ -1050,7 +1105,10 @@ mod tests {
         assert_eq!(opts.random_seed, Some(42));
         assert_eq!(opts.output_path, Some(PathBuf::from("/tmp/out.rs")));
         assert_eq!(opts.filter_symbol, vec!["*Foo*"]);
-        assert_eq!(opts.audit_report_format, AuditReportFormat::Markdown);
+        assert_eq!(
+            opts.audit_report_format,
+            Some(AuditReportFormat::MarkdownTable)
+        );
         assert_eq!(opts.iterations, 5);
         assert_eq!(opts.max_resource_count, Some(100_000));
         assert_eq!(opts.inputs, vec![PathBuf::from("/Users/example/test.dfy")]);
@@ -1149,6 +1207,8 @@ mod tests {
         let opts = parse_cli_args(["build", "a.dfy", "--", "b.dfy"]).expect("parse");
         assert_eq!(opts.inputs.len(), 2);
         assert_eq!(opts.program_args, Vec::<String>::new());
-        assert!(parse_cli_args(["build", "a.dfy", "--foo"]).is_err());
+        // Dafny reports an unknown option as a file that it does not know.
+        let opts = parse_cli_args(["build", "a.dfy", "--foo"]).expect("parse");
+        assert_eq!(opts.inputs.last(), Some(&PathBuf::from("--foo")));
     }
 }

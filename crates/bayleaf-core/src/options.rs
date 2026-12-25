@@ -52,10 +52,10 @@ impl ValueKind {
             Self::Bool => is_bool(text),
             Self::UInt => text.trim().parse::<u32>().is_ok(),
             Self::Int => text.trim().parse::<i32>().is_ok(),
-            Self::Cores => match text.strip_suffix('%') {
-                Some(percentage) => percentage.trim().parse::<f64>().is_ok(),
-                None => text.trim().parse::<u32>().is_ok_and(|cores| cores > 0),
-            },
+            Self::Cores => text.strip_suffix('%').map_or_else(
+                || text.trim().parse::<u32>().is_ok_and(|cores| cores > 0),
+                |percentage| percentage.trim().parse::<f64>().is_ok(),
+            ),
             Self::Resource => crate::config::parse_resource_limit(text)
                 .is_some_and(|limit| u32::try_from(limit).is_ok()),
             Self::Text | Self::File | Self::TextList | Self::FileList => true,
@@ -297,6 +297,7 @@ const CONSOLE: &[Block] = &[
 const FRONT_END: &[Block] = &[RESOLVER, PARSER];
 
 /// The blocks of a command, in the order in which Dafny reads its options.
+#[allow(clippy::too_many_lines)]
 const fn command_blocks(command: Command) -> &'static [&'static [Block]] {
     match command {
         Command::Version | Command::Help => &[],

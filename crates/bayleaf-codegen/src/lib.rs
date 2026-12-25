@@ -81,6 +81,7 @@ pub struct CodegenOptions {
     pub target: Target,
     pub stem: String,
     pub test_mode: bool,
+    /// The regular expressions that select the test methods by their full names.
     pub test_filters: Vec<String>,
     pub optimize_erasable_datatype_wrappers: bool,
     pub unicode_char: bool,

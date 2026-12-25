@@ -64,6 +64,7 @@ method Good(x: int)
 #[test]
 fn formats_timed_out_outcome_in_json_log() {
     let members = vec![LogMemberResult {
+        random_seed: 0,
         name: "SlowMethod".to_owned(),
         kind: "correctness".to_owned(),
         outcome: LogMemberOutcome::TimedOut,

@@ -88,6 +88,54 @@ fn bug_d_039_format_reads_folders_and_gives_the_report_of_dafny() {
     check("format");
 }
 
+#[test]
+fn bug_d_004_005_audit() {
+    check("audit");
+}
+
+#[test]
+fn bug_d_005_audit_report_files() {
+    let folder = std::env::temp_dir().join(format!("bayleaf_wp41_{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("a.dfy");
+    fs::write(&source, "lemma {:axiom} L()\n").unwrap();
+    let source = source.to_string_lossy().into_owned();
+    let audit = |report: &str, extra: &[&str]| {
+        let report = folder.join(report);
+        let file = report.to_string_lossy().into_owned();
+        let args = ["audit", &source, "--report-file", &file];
+        let opts = parse_cli_args(args.iter().chain(extra)).unwrap();
+        let mut out = Vec::new();
+        let code = run_with_options(&opts, None, &mut out).code();
+        let out = String::from_utf8(out).unwrap().replace(&file, "FILE");
+        (code, out, fs::read_to_string(&report).ok())
+    };
+    let row = "| L | False | True | False | Declaration has explicit `{:axiom}` attribute. | Provide a proof or test. |\n";
+    let summary = "Dafny auditor completed with 1 findings\n\nDafny program verifier did not attempt verification\n";
+    let failure = "Returning exit code DAFNY_ERROR because errors were found\n";
+
+    let (code, out, report) = audit("r.md", &[]);
+    assert_eq!((code, out.as_str()), (0, summary));
+    assert!(report.unwrap().ends_with(row));
+    assert_eq!(audit("r.md", &["--compare-report"]).0, 0);
+
+    fs::write(folder.join("old.md"), "old").unwrap();
+    let (code, out, report) = audit("old.md", &["--compare-report"]);
+    let error = "(0,-1): Error: Given report file (FILE) does not match text generated (and saved in FILE.expect).\n";
+    assert_eq!((code, out), (2, format!("{error}{summary}{failure}")));
+    assert_eq!(report.as_deref(), Some("old"));
+    let expected = fs::read_to_string(folder.join("old.md.expect")).unwrap();
+    assert!(expected.ends_with(row));
+
+    let (code, out, _) = audit("no.txt", &["--compare-report"]);
+    let error = "(0,-1): Error: I/O exception trying to read FILE (Could not find file 'FILE'.).\n";
+    assert_eq!((code, out), (2, format!("{error}{summary}{failure}")));
+
+    let (code, _, report) = audit("r.unknown", &[]);
+    assert_eq!((code, report), (2, None));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The file names are those that Dafny 4.11.0 writes.
 #[test]
 fn bug_d_008_translate_writes_the_file_names_of_dafny() {

@@ -1,73 +1,15 @@
+//! `measure-complexity`: verifies the program with a number of random seeds.
+
 use std::io;
 
-use bayleaf_boogie::translate_to_boogie;
-use bayleaf_core::{DafnyOptions, ExitValue, LogMemberOutcome, LogMemberResult};
+use bayleaf_core::{DafnyOptions, ExitValue, LogMemberResult, LogSpan, SourceMap};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{Z3Status, solve_vcs_detailed};
-use bayleaf_vc::{VerificationCondition, generate_vcs};
 
-use crate::WARNINGS_FAILED_MSG;
 use crate::pipeline::{load_and_parse, resolve_loaded, write_log_formats};
+use crate::task_names::name_offset;
+use crate::{WARNINGS_FAILED_MSG, verify_collecting_logs};
 
-#[derive(Debug, Clone)]
-struct VcAggregate {
-    name: String,
-    kind: &'static str,
-    assertions: Vec<String>,
-    pass_count: usize,
-    fail_count: usize,
-    min_micros: u64,
-    max_micros: u64,
-    total_micros: u64,
-    min_rlimit: u64,
-    max_rlimit: u64,
-    total_rlimit: u64,
-    worst_outcome: LogMemberOutcome,
-}
-
-impl VcAggregate {
-    fn new(name: String, kind: &'static str, assertions: Vec<String>) -> Self {
-        Self {
-            name,
-            kind,
-            assertions,
-            pass_count: 0,
-            fail_count: 0,
-            min_micros: u64::MAX,
-            max_micros: 0,
-            total_micros: 0,
-            min_rlimit: u64::MAX,
-            max_rlimit: 0,
-            total_rlimit: 0,
-            worst_outcome: LogMemberOutcome::Correct,
-        }
-    }
-
-    fn record(&mut self, status: Z3Status, micros: u64, rlimit: u64) {
-        self.min_micros = self.min_micros.min(micros);
-        self.max_micros = self.max_micros.max(micros);
-        self.total_micros = self.total_micros.saturating_add(micros);
-        self.min_rlimit = self.min_rlimit.min(rlimit);
-        self.max_rlimit = self.max_rlimit.max(rlimit);
-        self.total_rlimit = self.total_rlimit.saturating_add(rlimit);
-
-        let outcome = match status {
-            Z3Status::Unsat => LogMemberOutcome::Correct,
-            Z3Status::Sat => LogMemberOutcome::Errors,
-            Z3Status::TimedOut => LogMemberOutcome::TimedOut,
-            Z3Status::OutOfResource => LogMemberOutcome::OutOfResource,
-            Z3Status::Unknown => LogMemberOutcome::Inconclusive,
-        };
-        if outcome == LogMemberOutcome::Correct {
-            self.pass_count += 1;
-        } else {
-            self.fail_count += 1;
-            self.worst_outcome = outcome;
-        }
-    }
-}
-
-/// Run `bayleaf measure-complexity` across multiple solver seeds/iterations.
+/// Run `bayleaf measure-complexity` across multiple solver seeds.
 pub fn run_measure_complexity(
     opts: &DafnyOptions,
     stdin_override: Option<String>,
@@ -77,129 +19,188 @@ pub fn run_measure_complexity(
         Ok(p) => p,
         Err(exit) => return exit,
     };
-
-    let resolved = match resolve_loaded(&program, opts, stdout) {
+    let resolved = resolve_loaded(&program, opts, stdout);
+    if let Some(message) = &opts.log_format_error {
+        let _ = writeln!(stdout, "CLI: Error: {message}");
+    }
+    let resolved = match resolved {
         Ok(r) => r,
+        Err(_) if opts.log_format_error.is_some() => return ExitValue::VerificationError,
         Err(exit) => return exit,
     };
-
     let rewritten = rewrite_program(&resolved, opts);
-    let boogie = translate_to_boogie(&rewritten, opts);
 
-    let mut base_vc_opts = opts.clone();
-    base_vc_opts.no_cache = true;
-    base_vc_opts.random_seed = None;
-    let base_vcs = generate_vcs(&boogie, &base_vc_opts, &program.sources);
-
-    let mut stats: Vec<VcAggregate> = base_vcs
-        .iter()
-        .map(|vc| {
-            let assertions = vc.assertions.iter().map(|a| a.message.clone()).collect();
-            VcAggregate::new(vc.member_name.clone(), vc.kind, assertions)
-        })
-        .collect();
-
-    let iterations = opts.iterations.max(1);
-    let base_seed = opts.random_seed.unwrap_or(0);
-
-    for iter_idx in 0..iterations {
-        let seed = base_seed.wrapping_add(iter_idx as u64);
-        let mut iter_opts = base_vc_opts.clone();
-        iter_opts.random_seed = Some(seed);
-
-        let iter_vcs: Vec<VerificationCondition> =
-            base_vcs.iter().map(|vc| with_seed(vc, seed)).collect();
-        let report = solve_vcs_detailed(&iter_vcs, &iter_opts);
-        for (entry, res) in stats.iter_mut().zip(&report.results) {
-            entry.record(res.status, res.duration_micros, res.resource_count);
+    let mut opts = opts.clone();
+    opts.no_cache = true;
+    let mut seed = opts.random_seed.unwrap_or(0);
+    let mut seeds = SeededRandom::new(seed);
+    let mut members: Vec<LogMemberResult> = Vec::new();
+    let mut exit = if opts.log_format_error.is_some() {
+        ExitValue::VerificationError
+    } else {
+        ExitValue::Success
+    };
+    for mutation in 1..=opts.iterations {
+        let _ = writeln!(
+            stdout,
+            "Starting verification of mutation {mutation}/{} with seed {seed}",
+            opts.iterations
+        );
+        opts.random_seed = (seed != 0).then_some(seed);
+        let (result, _, logs) =
+            verify_collecting_logs(&rewritten, &program.sources, &opts, stdout, None);
+        // Dafny has no task for a member without assertions.
+        members.extend(logs.into_iter().filter(|m| !m.assertions.is_empty()));
+        if exit == ExitValue::Success {
+            exit = result;
         }
+        seed = seeds.next();
     }
 
-    let exit = report_and_finish(&stats, iterations, &program.primary_basename, opts, stdout);
-    if exit == ExitValue::Success && !resolved.warnings.is_empty() && !opts.allow_warnings {
+    report_resources(&members, &program.sources, &opts, stdout);
+    if let Err(log_exit) = write_log_formats(&opts, &members, stdout) {
+        return log_exit;
+    }
+    if let Some(limit) = opts.max_resource_count {
+        for m in members.iter().filter(|m| m.resource_count > limit) {
+            let _ = writeln!(
+                stdout,
+                "Error: {} exceeded --max-resource-count ({} > {limit})",
+                m.name, m.resource_count
+            );
+            exit = ExitValue::VerificationError;
+        }
+    }
+    let has_warnings =
+        opts.has_project_warning || !opts.cli_warnings.is_empty() || !resolved.warnings.is_empty();
+    if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
         let _ = stdout.write_all(WARNINGS_FAILED_MSG);
         return ExitValue::DafnyError;
     }
     exit
 }
 
-fn with_seed(vc: &VerificationCondition, seed: u64) -> VerificationCondition {
-    const PRINT_SUCCESS_FALSE: &str = "(set-option :print-success false)\n";
-    let seed_line = format!("(set-option :smt.random_seed {seed})\n");
-    let smt2 = if vc.smt2.starts_with(PRINT_SUCCESS_FALSE) {
-        vc.smt2.replacen(
-            PRINT_SUCCESS_FALSE,
-            &format!("{PRINT_SUCCESS_FALSE}{seed_line}"),
-            1,
-        )
-    } else {
-        format!("{seed_line}{}", vc.smt2)
-    };
-    VerificationCondition { smt2, ..vc.clone() }
-}
-
-fn report_and_finish(
-    stats: &[VcAggregate],
-    iterations: usize,
-    primary_basename: &str,
+fn report_resources(
+    members: &[LogMemberResult],
+    sources: &SourceMap,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
-) -> ExitValue {
-    let _ = writeln!(stdout, "Complexity report ({iterations} iterations):");
-
-    let mut failed = false;
-    let mut log_members = Vec::with_capacity(stats.len());
-
-    for entry in stats {
-        let samples = entry.pass_count + entry.fail_count;
-        let denom = u64::try_from(samples).unwrap_or(1).max(1);
-        let (min_ms, min_rl) = if samples == 0 {
-            (0, 0)
-        } else {
-            (entry.min_micros / 1000, entry.min_rlimit)
+) {
+    let total: u64 = members.iter().map(|m| m.resource_count).sum();
+    let _ = writeln!(stdout, "The total consumed resources are {total}");
+    let amount = opts.worst_amount;
+    let _ = writeln!(
+        stdout,
+        "The most demanding {amount} verification tasks consumed these resources:"
+    );
+    let mut worst: Vec<(&LogMemberResult, bool)> = members
+        .chunk_by(LogMemberResult::is_same_scope)
+        .flat_map(|scope| {
+            scope
+                .iter()
+                .map(|m| (m, scope.len() > 1 || opts.isolate_assertions))
+        })
+        .collect();
+    worst.sort_by_key(|(m, _)| std::cmp::Reverse(m.resource_count));
+    for (m, is_batch) in worst.into_iter().take(amount) {
+        // The position of a batch with one assertion is that of the assertion.
+        let (file, line, column) = match (m.assertion_details.as_slice(), &m.span) {
+            ([a], _) if is_batch => (a.file.as_str(), a.line, a.column),
+            (_, Some(span)) => {
+                let (line, column) = name_position(m, span, sources, opts);
+                (span.file.as_str(), line, column)
+            }
+            _ => continue,
         };
-        let max_ms = entry.max_micros / 1000;
-        let mean_ms = (entry.total_micros / denom) / 1000;
-        let mean_rl = entry.total_rlimit / denom;
-        let _ = writeln!(
-            stdout,
-            "  {} ({}): passed {}/{iterations}, time min={min_ms}ms mean={mean_ms}ms max={max_ms}ms, rlimit min={min_rl} mean={mean_rl} max={}",
-            entry.name, entry.kind, entry.pass_count, entry.max_rlimit,
-        );
-        if entry.fail_count > 0 {
-            failed = true;
-        }
-        if let Some(limit) = opts.max_resource_count
-            && entry.max_rlimit > limit
-        {
-            failed = true;
-            let _ = writeln!(
-                stdout,
-                "Error: {} exceeded --max-resource-count ({} > {limit})",
-                entry.name, entry.max_rlimit
-            );
-        }
+        // Here Dafny counts columns from 0, as in its messages.
+        let column = column.saturating_sub(1);
+        let _ = writeln!(stdout, "{file}({line},{column}): {}", m.resource_count);
+    }
+}
 
-        log_members.push(LogMemberResult {
-            name: entry.name.clone(),
-            kind: entry.kind.to_owned(),
-            outcome: entry.worst_outcome,
-            duration_micros: entry.max_micros,
-            resource_count: entry.max_rlimit,
-            assertions: entry.assertions.clone(),
-            span: None,
-            assertion_details: Vec::new(),
-            counterexample: None,
+/// The line and the column of the name of a member. `span` is its declaration.
+fn name_position(
+    m: &LogMemberResult,
+    span: &LogSpan,
+    sources: &SourceMap,
+    opts: &DafnyOptions,
+) -> (usize, usize) {
+    let use_basename = opts.use_basename_for_filename;
+    let file = (sources.files().iter()).find(|f| f.display_path(use_basename) == span.file);
+    file.map_or((span.line, span.column), |file| {
+        let mut starts = (0..).take(file.text.len());
+        let start = starts.find(|at| {
+            let position = file.line_col(*at);
+            (position.line as usize, position.col_one_based as usize) == (span.line, span.column)
         });
+        let position = file.line_col(name_offset(file, start.unwrap_or(0), &m.name));
+        (position.line as usize, position.col_one_based as usize)
+    })
+}
+
+/// `System.Random` of .NET with a seed, which gives the seeds after the first one.
+struct SeededRandom {
+    values: [i32; 56],
+    next: usize,
+    next_partner: usize,
+}
+
+impl SeededRandom {
+    fn new(seed: u64) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let seed = seed as u32 as i32;
+        let positive = |value: i32| {
+            if value < 0 {
+                value.wrapping_add(i32::MAX)
+            } else {
+                value
+            }
+        };
+        let mut values = [0_i32; 56];
+        let mut last = 161_803_398_i32.wrapping_sub(seed.checked_abs().unwrap_or(i32::MAX));
+        values[55] = last;
+        let mut value = 1_i32;
+        for i in 1..55 {
+            let at = 21 * i % 55;
+            values[at] = value;
+            value = positive(last.wrapping_sub(value));
+            last = values[at];
+        }
+        for _ in 0..4 {
+            for i in 1..56 {
+                let partner = 1 + (i + 30) % 55;
+                values[i] = positive(values[i].wrapping_sub(values[partner]));
+            }
+        }
+        Self {
+            values,
+            next: 0,
+            next_partner: 21,
+        }
     }
 
-    if let Err(exit) = write_log_formats(opts, primary_basename, &log_members, stdout) {
-        return exit;
+    fn next(&mut self) -> u64 {
+        self.next = self.next % 55 + 1;
+        self.next_partner = self.next_partner % 55 + 1;
+        let mut value = self.values[self.next].wrapping_sub(self.values[self.next_partner]);
+        if value == i32::MAX {
+            value -= 1;
+        }
+        if value < 0 {
+            value = value.wrapping_add(i32::MAX);
+        }
+        self.values[self.next] = value;
+        u64::try_from(value).unwrap_or(0)
     }
+}
 
-    if failed {
-        ExitValue::VerificationError
-    } else {
-        ExitValue::Success
+#[cfg(test)]
+mod tests {
+    use super::SeededRandom;
+
+    /// BUG-D-014: `dafny measure-complexity --mutations` shows these seeds.
+    #[test]
+    fn bug_d_014_seeds_are_those_of_dafny() {
+        assert_eq!(SeededRandom::new(0).next(), 1_559_595_546);
     }
 }

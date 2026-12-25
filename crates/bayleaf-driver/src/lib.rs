@@ -1,4 +1,5 @@
 mod audit;
+mod audit_nodes;
 mod codegen;
 mod complexity;
 mod dep_hash;
@@ -7,6 +8,7 @@ mod format;
 mod inc_cache;
 mod inputs;
 mod pipeline;
+mod task_names;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -196,12 +198,17 @@ fn run_resolve_or_verify(
         && let Some(entry) = cache.lookup(key)
     {
         let _ = stdout.write_all(&entry.diag_stdout);
-        if let Err(exit) =
-            write_log_formats(opts, &entry.primary_basename, &entry.log_members, stdout)
-        {
+        // The logs come between the summary and the message about warnings.
+        let summary = &entry.summary_stdout;
+        let (summary, has_message) = (summary.strip_suffix(WARNINGS_FAILED_MSG))
+            .map_or((summary.as_slice(), false), |summary| (summary, true));
+        let _ = stdout.write_all(summary);
+        if let Err(exit) = write_log_formats(opts, &entry.log_members, stdout) {
             return exit;
         }
-        let _ = stdout.write_all(&entry.summary_stdout);
+        if has_message {
+            let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+        }
         if prof {
             let total_us = t_total.elapsed().as_micros();
             eprintln!(
@@ -225,10 +232,19 @@ fn run_resolve_or_verify(
         load_and_parse(opts, stdin_override, &mut sink, "<input>").and_then(|program| {
             let load_parse_us = elapsed_us(t_total);
             let t_resolve = Instant::now();
-            let resolved = resolve_loaded(&program, opts, &mut sink)?;
-            for warning in &opts.cli_warnings {
-                let _ = writeln!(sink, "{warning}");
+            let resolved = resolve_loaded(&program, opts, &mut sink);
+            if resolved.is_ok() {
+                for warning in &opts.cli_warnings {
+                    let _ = writeln!(sink, "{warning}");
+                }
             }
+            let resolved = match &opts.log_format_error {
+                Some(message) => {
+                    let _ = writeln!(sink, "CLI: Error: {message}");
+                    resolved.map_err(|_| ExitValue::VerificationError)?
+                }
+                None => resolved?,
+            };
             Ok((program, resolved, load_parse_us, elapsed_us(t_resolve)))
         })
     };
@@ -271,13 +287,17 @@ fn run_resolve_or_verify(
         &mut verify_diag_buf,
         prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
     );
+    let exit = if opts.log_format_error.is_some() {
+        ExitValue::VerificationError
+    } else {
+        exit
+    };
     let _ = stdout.write_all(&verify_diag_buf);
-    if let Err(log_exit) = write_log_formats(opts, &program.primary_basename, &log_members, stdout)
-    {
-        return log_exit;
-    }
     let mut summary_stdout = summary.into_bytes();
     let _ = stdout.write_all(&summary_stdout);
+    if let Err(log_exit) = write_log_formats(opts, &log_members, stdout) {
+        return log_exit;
+    }
     let final_exit = if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
         let _ = stdout.write_all(WARNINGS_FAILED_MSG);
         summary_stdout.extend_from_slice(WARNINGS_FAILED_MSG);
@@ -344,16 +364,15 @@ fn build_program_manifest(
 pub(crate) fn verify_rewritten_program(
     rewritten: &bayleaf_rewrite::RewrittenProgram,
     sources: &SourceMap,
-    primary_basename: &str,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
     let (exit, summary, log_members) =
         verify_collecting_logs(rewritten, sources, opts, stdout, None);
-    if let Err(log_exit) = write_log_formats(opts, primary_basename, &log_members, stdout) {
+    let _ = stdout.write_all(summary.as_bytes());
+    if let Err(log_exit) = write_log_formats(opts, &log_members, stdout) {
         return log_exit;
     }
-    let _ = stdout.write_all(summary.as_bytes());
     exit
 }
 
@@ -505,10 +524,12 @@ fn verify_collecting_logs(
     }
 
     for proc_decl in &boogie.procs {
+        let member_name = task_names::dafny_member_name(&rewritten.program, &proc_decl.name);
         if let Some(&cached_rlim) = tier2_hits.get(&proc_decl.name) {
             verified_count += 1;
             log_members.push(build_cached_log_member(
                 proc_decl,
+                member_name,
                 cached_rlim,
                 sources,
                 &to_log_span,
@@ -610,7 +631,8 @@ fn verify_collecting_logs(
             };
 
             log_members.push(LogMemberResult {
-                name: vc.member_name.clone(),
+                random_seed: opts.random_seed.unwrap_or(0),
+                name: member_name.clone(),
                 kind: vc.kind.to_owned(),
                 outcome,
                 duration_micros: res.duration_micros,
@@ -705,6 +727,7 @@ fn log_assertion_detail(
 
 fn build_cached_log_member(
     proc_decl: &BoogieProc,
+    name: String,
     cached_rlim: u64,
     sources: &SourceMap,
     to_log_span: &impl Fn(Span) -> Option<LogSpan>,
@@ -720,7 +743,8 @@ fn build_cached_log_member(
         .map(|a| log_assertion_detail(a, false, to_log_span))
         .collect();
     LogMemberResult {
-        name: proc_decl.member_name.clone(),
+        random_seed: 0,
+        name,
         kind: proc_decl.kind.to_owned(),
         outcome: LogMemberOutcome::Correct,
         duration_micros: 0,

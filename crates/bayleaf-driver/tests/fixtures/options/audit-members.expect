@@ -1,0 +1,80 @@
+audit auditor/members.dfy
+members.dfy(6,0): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+members.dfy(9,37): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+members.dfy(10,33): Warning: when a method is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
+members.dfy(10,33): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless method together with the {:axiom} attribute instead
+members.dfy(13,20): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+members.dfy(14,33): Warning: This ensures clause is part of a bodyless function. Add the {:axiom} attribute to it or the enclosing function to suppress this warning
+members.dfy(15,77): Warning: assume statement has no {:axiom} annotation
+members.dfy(15,59): Warning: assume statement has no {:axiom} annotation
+members.dfy(15,116): Warning: assume statement has no {:axiom} annotation
+members.dfy(15,142): Warning: assume statement has no {:axiom} annotation
+members.dfy(15,165): Warning: assume statement has no {:axiom} annotation
+members.dfy(15,189): Warning: assume statement has no {:axiom} annotation
+members.dfy(16,49): Warning: assume statement has no {:axiom} annotation
+members.dfy(17,48): Warning: assume statement has no {:axiom} annotation
+members.dfy(18,39): Warning: assume statement has no {:axiom} annotation
+members.dfy(18,69): Warning: assume statement has no {:axiom} annotation
+members.dfy(19,43): Warning: assume statement has no {:axiom} annotation
+members.dfy(20,43): Warning: assume statement has no {:axiom} annotation
+members.dfy(21,13): Warning: assume statement has no {:axiom} annotation
+members.dfy(21,44): Warning: assume statement has no {:axiom} annotation
+members.dfy(24,35): Warning: assume statement has no {:axiom} annotation
+members.dfy(25,45): Warning: assume statement has no {:axiom} annotation
+members.dfy(26,79): Warning: assume statement has no {:axiom} annotation
+members.dfy(26,54): Warning: assume statement has no {:axiom} annotation
+members.dfy(3,122): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+members.dfy(6,0): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+members.dfy(13,20): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+members.dfy(2,90): Warning: I: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(2,111): Warning: Z1: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(2,36): Warning: C1: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(8,49): Warning: TA: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(5,13): Warning: At: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(6,19): Warning: AtOnly: Member has explicit temporary `@VerifyOnly` attribute. Possible mitigation: Remove the `@VerifyOnly` attribute.
+members.dfy(9,22): Warning: V1: Compiled declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+members.dfy(10,33): Warning: V2: Declaration has `{:verify false}` attribute. Possible mitigation: Remove `{:verify false}` attribute and prove if possible.
+members.dfy(10,33): Warning: V2: Declaration with `{:extern}` has a ensures clause. Possible mitigation: Test external callee (maybe with `/testContracts`).
+members.dfy(10,33): Warning: V2: Declaration with `{:extern}` has a requires clause. Possible mitigation: Test any external callers (maybe with `/testContracts`).
+members.dfy(11,19): Warning: V3: Function with `{:extern}` attribute. Possible mitigation: Turn into a `method` with `modifies {}` and test thoroughly for lack of side effects.
+members.dfy(12,28): Warning: V4: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(13,26): Warning: V5: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(13,26): Warning: V5: Member has explicit temporary `@VerifyOnly` attribute. Possible mitigation: Remove the `@VerifyOnly` attribute.
+members.dfy(14,15): Warning: V6: Ghost declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+members.dfy(15,77): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(15,77): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(15,59): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(15,116): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(15,165): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(15,189): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(15,142): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(16,49): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(16,49): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(17,48): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(17,48): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(18,39): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(18,69): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(18,39): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(18,69): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(18,39): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(18,69): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(19,43): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(20,43): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(21,13): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(21,44): Warning: C: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(23,7): Warning: Star: Method may not terminate (uses `decreases *`). Possible mitigation: Provide a valid `decreases` clause.
+members.dfy(24,35): Warning: Op: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(25,45): Warning: UseCall: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(26,79): Warning: Two: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(26,54): Warning: Two: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+members.dfy(1,14): Warning: First: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(3,15): Warning: Second: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(3,37): Warning: f: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(3,57): Warning: g: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(3,65): Warning: h: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(3,87): Warning: k: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+members.dfy(3,106): Warning: Named: Compiled declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+members.dfy(7,36): Warning: ACM: Trait method calls may not terminate (uses `@AssumeCrossModuleTermination`). Possible mitigation: Remove if possible.
+Dafny auditor completed with 49 findings
+Dafny program verifier did not attempt verification
+[exit 0]

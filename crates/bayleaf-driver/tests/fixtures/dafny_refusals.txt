@@ -6,6 +6,7 @@ type X
 method P(x: X) { print 1; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 abs.dfy(1,5): Error: Abstract type ('_module.X') cannot be compiled; perhaps make it a type synonym or use :extern.
   |
 1 | type X
@@ -20,6 +21,7 @@ method Main() { var x: bv0 := 0; print x, "\n"; }
 ==== rs bv200
 method Main() { var x: bv200 := 5; print x, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 bv200.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for bv200 (Microsoft.Dafny.BitvectorType)</i>
   |
 1 | method Main() { var x: bv200 := 5; print x, "\n"; }
@@ -40,6 +42,7 @@ method Main() { var s := U(0); print s.t.h, "\n"; }
 datatype D<-A> = D(f: A --> int)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 contra1.dfy(1,12): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | datatype D<-A> = D(f: A --> int)
@@ -56,6 +59,7 @@ method Main() { print 1, "\n"; }
 codatatype D<-A> = D(f: A --> int)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 contra4.dfy(1,14): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | codatatype D<-A> = D(f: A --> int)
@@ -64,6 +68,7 @@ contra4.dfy(1,14): Error: Unsupported Invalid Operation: Contravariance
 type S<-A(!new)> = f: A -> int | true witness *
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 contra6.dfy(1,8): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | type S<-A(!new)> = f: A -> int | true witness *
@@ -71,11 +76,13 @@ contra6.dfy(1,8): Error: Unsupported Invalid Operation: Contravariance
 ==== rs cv1
 method Main() { var c := 'a'; print c as real, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs cv10
 newtype N = r: int | 0 <= r < 100
 method Main() { var r: N := 5; print r as real, " ", 5.0 as N, " ", r as char, " ", r as bv8, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from u8 to ::dafny_runtime::BigRational
 ==== rs cv11
 newtype N = r: int | true
@@ -84,14 +91,17 @@ method Main() { var r: N := 5; print r as real, " ", 5.0 as N, "\n"; }
 ==== rs cv2
 method Main() { var r := 5.0; print r as bv8, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from ::dafny_runtime::BigRational to u8
 ==== rs cv3
 method Main() { var r := 65.0; print r as char, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to ::dafny_runtime::DafnyChar</i> not yet implemented
 ==== rs cv4
 method Main() { var b: bv8 := 5; print b as real, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from u8 to ::dafny_runtime::BigRational
 ==== rs cv5
 method Main() { var b: bv8 := 65; print b as char, b as int, b as bv16, "\n"; }
@@ -99,6 +109,7 @@ method Main() { var b: bv8 := 65; print b as char, b as int, b as bv16, "\n"; }
 ==== rs cv6
 method Main() { var b: ORDINAL := 5; print b as int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 cv6.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | method Main() { var b: ORDINAL := 5; print b as int, "\n"; }
@@ -106,6 +117,7 @@ cv6.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (M
 ==== rs cv7
 method Main() { var b: bv8 := 5; print b.RotateLeft(1), "\n"; }
 ----
+Dafny program verifier did not attempt verification
 cv7.dfy(1,39): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var b: bv8 := 5; print b.RotateLeft(1), "\n"; }
@@ -113,6 +125,7 @@ cv7.dfy(1,39): Error: Feature not supported for this compilation target: Bitvect
 ==== rs dim1
 method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Unsupported: Creation of arrays of more than 16 dimensions
 ==== rs dim2
 method P(a: array17<int>) { }
@@ -122,6 +135,7 @@ method Main() { print 1, "\n"; }
 method P(a: array17<int>) returns (r: int) requires a.Length0 > 0 { if a.Length1 > 0 { r := a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Array length of something not an array but <i>Array of dimensions greater than 16</i>
 ==== rs dim4
 method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
@@ -134,6 +148,7 @@ method Main() { print 1, "\n"; }
 module {:extern "a", "b"} A { method P() { print 1; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Externs on modules can only have 1 string argument
 ==== rs ext3
 class {:extern "a", "b", "c"} A { constructor () {} }
@@ -151,22 +166,31 @@ method Main() { print 1, "\n"; }
 ==== rs fa1
 method Main() { var a := new int[5](i => i); forall i | 0 <= i < 4 { a[i] := a[i + 1]; } print a[..], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa10
 method Main() { var a := new int[2](i => i); forall i: int | i == 0 { a[i] := |a[..]|; } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa11
 method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 && a[0] == 0 { a[1 - i] := 4; } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa12
 method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 { a[i] := if a[0] == 0 then 4 else 5; } forall i: int | 0 <= i < 2 { a[i] := var k := a[i]; k; } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa13
 method Main() { var a := new int[2](i => i); forall i: int, j: int | 0 <= i < 1 && 0 <= j < 1 { a[i + j] := a[i + j]; } print a[0], "\n"; }
 ----
+fa13.dfy(1,45): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { var a := new int[2](i => i); forall i: int, j: int | 0 <= i < 1 && 0 <= j < 1 { a[i + j] := a[i + j]; } print a[0], "\n"; }
+  |                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa14
 method Main() { var a := new int[2](i => i); var m := new int[2, 2]((i, j) => i); forall i: int | 0 <= i < 2 { m[i, 0] := a[i]; } forall i: int | 0 <= i < 2 { a[i] := m[i, 0]; } forall i: int | 0 <= i < 2 { m[a[i], 0] := 7; } print a[0], "\n"; }
@@ -174,6 +198,7 @@ method Main() { var a := new int[2](i => i); var m := new int[2, 2]((i, j) => i)
 ==== rs fa16
 method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 && forall k | 0 <= k < 1 :: a[k] == 0 { a[i] := 3; } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa17
 function F(a: array<int>): int reads a requires a.Length > 0 { a[0] }
@@ -189,10 +214,12 @@ method Main() { var a := new int[5](i => i); var s := a[..]; forall i | 0 <= i <
 class C { var x: int var n: C? constructor () { x := 1; n := null; } }
 method Main() { var c := new C(); var d := new C(); var s: set<C> := {c, d}; forall o | o in s { o.x := o.x + 1; } forall o | o in s { o.x := c.x; } print c.x, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa5
 method Main() { var a := new int[2,2]((i,j) => i + j); forall i, j | 0 <= i < 2 && 0 <= j < 2 { a[i,j] := a[j,i]; } print a[0,1], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa6
 function F(x: int): int { x } 
@@ -201,15 +228,22 @@ method Main() { var a := new int[2]; var f := (x: int) => x; forall i | 0 <= i <
 ==== rs fa7
 method Main() { var a := new int[2](i => i); var f: int ~> int := x reads a => if a.Length > 0 then a[0] else x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa8
 method Main() { var a := new int[2](i => i); forall i | 0 <= i < 2 { } forall i: int | i == 0 { a[i] := |a[..]|; } print a[0], "\n"; }
 ----
+fa8.dfy(1,45): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { var a := new int[2](i => i); forall i | 0 <= i < 2 { } forall i: int | i == 0 { a[i] := |a[..]|; } print a[0], "\n"; }
+  |                                              ^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fa9
 class C { var x: int constructor () { x := 1; } }
 method Main() { var c := new C(); var s: set<C> := {c}; forall o <- s { o.x := o.x + 1; } forall o: C | o in s { o.x := c.x; } print c.x, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs fl
 method Main() { for i := 0 to 3 { print i; } for i := 3 downto 0 { print i; } print "\n"; }
@@ -266,12 +300,14 @@ trait T {}
 class C extends T { constructor () {} }
 method Main() { var d: T := new C(); print d is C, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Source and/or target types of type test is/are not Object, Ptr, General trait or Datatype
 ==== rs gt4
 trait T {}
 class C extends T { constructor () {} }
 method Main() { var d: T := new C(); var c := d as C; print c is T, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::std::boxed::Box<dyn crate::_module::T> to ::dafny_runtime::Object<crate::_module::C></i> not yet implemented
 ==== rs is1
 class C {}
@@ -285,6 +321,7 @@ method Main() { var x: int := 5; print x is int, " ", x is real, " ", 'a' is int
 ==== rs is2
 method Main() { var x := 5.0; print x is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 is2.dfy(1,36): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var x := 5.0; print x is int, "\n"; }
@@ -293,6 +330,7 @@ is2.dfy(1,36): Error: Feature not supported for this compilation target: Type te
 newtype N = x: int | 0 <= x < 10
 method Main() { var x := 5; print x is N, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 is3.dfy(2,34): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { var x := 5; print x is N, "\n"; }
@@ -307,6 +345,7 @@ method Main() { var x := 5; print x is E, "\n"; }
 ==== rs is6
 method Main() { var x := 5; print x is char, " ", x is bv8, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 is6.dfy(1,34): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var x := 5; print x is char, " ", x is bv8, "\n"; }
@@ -330,6 +369,7 @@ method Main() { var m := map[1 := 2]; print m.Items, m.Keys, m.Values, "\n"; }
 ==== rs ms1
 method Main() { var m := multiset{1, 2}; print m[1 := 5], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 ms1.dfy(1,47): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
   |
 1 | method Main() { var m := multiset{1, 2}; print m[1 := 5], "\n"; }
@@ -345,6 +385,7 @@ method A() { var c := 'a'; print c as real, "\n"; }
 class C { method Q() { var x := 5.0; print x is int; } constructor () {} }
 method Main() { print 5.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 nst.dfy(3,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 3 | method Main() { print 5.0 is int, "\n"; }
@@ -353,6 +394,7 @@ nst.dfy(3,22): Error: Feature not supported for this compilation target: Type te
 datatype D<-A> = D(f: A --> int)
 method Main() { print 5.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 nst2.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { print 5.0 is int, "\n"; }
@@ -361,6 +403,7 @@ nst2.dfy(2,22): Error: Feature not supported for this compilation target: Type t
 trait T extends object { var x: int }
 method Main() { print 5.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 nst3.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { print 5.0 is int, "\n"; }
@@ -368,6 +411,7 @@ nst3.dfy(2,22): Error: Feature not supported for this compilation target: Type t
 ==== rs nst4
 method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, 5.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 nst4.dfy(1,86): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, 5.0 is int, "\n"; }
@@ -376,6 +420,7 @@ nst4.dfy(1,86): Error: Feature not supported for this compilation target: Type t
 method A() { var c := 'a'; print c as real, "\n"; }
 method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; A(); print a.Length0, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs oldref
 class C { constructor () {} }
@@ -384,6 +429,7 @@ method Main() { var c := new C(); var d: C? := c; print c == d, " ", d == null, 
 ==== rs ord
 method Main() { var o: ORDINAL := 5; print o, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 ord.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | method Main() { var o: ORDINAL := 5; print o, "\n"; }
@@ -392,6 +438,7 @@ ord.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (M
 method P(o: ORDINAL) { print 2, "\n"; }
 method Main() { P(5); }
 ----
+Dafny program verifier did not attempt verification
 ord2.dfy(1,12): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | method P(o: ORDINAL) { print 2, "\n"; }
@@ -400,6 +447,7 @@ ord2.dfy(1,12): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (
 newtype N<-A> = x: int | true
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_co2.dfy(1,11): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | newtype N<-A> = x: int | true
@@ -412,6 +460,7 @@ method Main() { print 1, "\n"; }
 datatype D<A, +B, -C, -E> = D(b: B, f: C --> int, g: E --> int)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_co4.dfy(1,19): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | datatype D<A, +B, -C, -E> = D(b: B, f: C --> int, g: E --> int)
@@ -421,6 +470,7 @@ module B { datatype D<-C> = D(f: C --> int) }
 module A { datatype E<-C> = D(f: C --> int) }
 method Main() { print 1.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_co5.dfy(3,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 3 | method Main() { print 1.0 is int, "\n"; }
@@ -429,6 +479,7 @@ q_co5.dfy(3,22): Error: Feature not supported for this compilation target: Type 
 type S<-C> = x: int | true
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_co7.dfy(1,8): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | type S<-C> = x: int | true
@@ -441,6 +492,7 @@ method Main() { print 1, "\n"; }
 method P(a: array17<int>) modifies a requires a.Length0 > 0 { a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] := 1; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_dm1.dfy(1,63): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
   |
 1 | method P(a: array17<int>) modifies a requires a.Length0 > 0 { a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] := 1; }
@@ -449,6 +501,7 @@ q_dm1.dfy(1,63): Error: Feature not supported for this compilation target: Array
 method P(a: array17<int>) returns (r: int) { r := a.Length5; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Array length of something not an array but <i>Array of dimensions greater than 16</i>
 ==== rs q_dm3
 method P(a: array17<int>) returns (r: int) requires a.Length0 > 0 && a.Length1 > 0 { r := a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; }
@@ -458,6 +511,11 @@ method Main() { print 1, "\n"; }
 method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
 method Main() { print 1, "\n"; }
 ----
+q_fl7.dfy(1,38): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
+  |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 q_fl7.dfy(1,80): Error: compiler currently does not support assignments to more-than-6-dimensional arrays in forall statements
   |
 1 | method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
@@ -481,6 +539,7 @@ method Main() { var t: T := new C(); var o: object? := null; print o is C, " ", 
 ==== rs q_io1
 method Main() { var a := 1.0; var b := 2.0; print (a + b) is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io1.dfy(1,50): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var a := 1.0; var b := 2.0; print (a + b) is int, "\n"; }
@@ -497,6 +556,7 @@ type P = x: int | 0 < x witness 1
 newtype N = x: P | x < 10 witness 1
 method Main() { var x := 5; print x is N, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io12.dfy(3,34): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 3 | method Main() { var x := 5; print x is N, "\n"; }
@@ -505,6 +565,7 @@ q_io12.dfy(3,34): Error: Feature not supported for this compilation target: Type
 type P = c: char | c > 'a' witness 'b'
 method Main() { var x := 5; print 'c' is P, x is P, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io13.dfy(2,44): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { var x := 5; print 'c' is P, x is P, "\n"; }
@@ -517,6 +578,7 @@ method Main() { var x := 5.0; ghost var b := x is int; P(x is int); assert x is 
 function F(x: real): real { x }
 method Main() { print F(1.0) is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io2.dfy(2,23): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { print F(1.0) is int, "\n"; }
@@ -525,6 +587,7 @@ q_io2.dfy(2,23): Error: Feature not supported for this compilation target: Type 
 datatype D = D(f: real)
 method Main() { var o := D(1.0); print o.f is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io3.dfy(2,41): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { var o := D(1.0); print o.f is int, "\n"; }
@@ -532,6 +595,7 @@ q_io3.dfy(2,41): Error: Feature not supported for this compilation target: Type 
 ==== rs q_io4
 method Main() { var o := [1.0]; print o[0] is int, (1.0) is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io4.dfy(1,39): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var o := [1.0]; print o[0] is int, (1.0) is int, "\n"; }
@@ -541,6 +605,7 @@ newtype N = x: int | 0 <= x < 10
 newtype M = x: int | 0 <= x < 300
 method Main() { var x: N := 5; print x is M, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io6.dfy(3,37): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 3 | method Main() { var x: N := 5; print x is M, "\n"; }
@@ -553,6 +618,7 @@ method Main() { var x: N := 5; print x is M, "\n"; }
 ==== rs q_io8
 method Main() { var x: bv8 := 5; print x is bv16, " ", x is int, " ", x is bv8, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io8.dfy(1,39): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var x: bv8 := 5; print x is bv16, " ", x is int, " ", x is bv8, "\n"; }
@@ -560,6 +626,7 @@ q_io8.dfy(1,39): Error: Feature not supported for this compilation target: Type 
 ==== rs q_io9
 method Main() { var x: bv8 := 5; print x is bv4, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_io9.dfy(1,39): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var x: bv8 := 5; print x is bv4, "\n"; }
@@ -573,6 +640,7 @@ method Main() { var x: N := 5; print x is int, " ", (x as int) is M, "\n"; }
 datatype D<-C> = D(f: C --> int)
 method Main(x: int) { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx1.dfy(2,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).
   |
 2 | method Main(x: int) { print 1, "\n"; }
@@ -585,6 +653,7 @@ q_mx1.dfy(1,12): Error: Unsupported Invalid Operation: Contravariance
 class C { const q: bool := 3.0 is int function F(): bool { 1.0 is int } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx10.dfy(1,59): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | class C { const q: bool := 3.0 is int function F(): bool { 1.0 is int } }
@@ -595,6 +664,7 @@ type T
 method Q()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx2.dfy(3,7): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 3 | method Q()
@@ -609,6 +679,7 @@ method A() { print 1.0 is int; }
 method Q()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx3.dfy(2,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method A() { print 1.0 is int; }
@@ -618,6 +689,7 @@ method A() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; }
 method Q()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx4.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 2 | method Q()
@@ -628,6 +700,7 @@ method A() { print multiset{1}[1 := 2]; }
 method B() { print 1.0 is int; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx5.dfy(1,19): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
   |
 1 | method A() { print multiset{1}[1 := 2]; }
@@ -637,6 +710,7 @@ method A() { print 1.0 is int; }
 method B() { print multiset{1}[1 := 2]; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx6.dfy(1,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method A() { print 1.0 is int; }
@@ -647,6 +721,7 @@ trait T extends object { var x: int }
 class E { method Y() { print 1.0 is int; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx7.dfy(1,29): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | class C { method Z() { print 1.0 is int; } constructor () { print 2.0 is int; } const q: bool := 3.0 is int }
@@ -656,6 +731,7 @@ trait T extends object { var x: int method Z() { print 1.0 is int; } }
 const q: bool := 3.0 is int
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx8.dfy(2,17): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | const q: bool := 3.0 is int
@@ -665,6 +741,7 @@ const q: bool := 3.0 is int
 function F(): bool { 1.0 is int }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_mx9.dfy(2,21): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | function F(): bool { 1.0 is int }
@@ -674,6 +751,7 @@ lemma L(o: ORDINAL) {}
 method P(ghost p: ORDINAL, o: ORDINAL) { }
 method Main() { P(1, 1); }
 ----
+Dafny program verifier did not attempt verification
 q_or1.dfy(2,30): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 2 | method P(ghost p: ORDINAL, o: ORDINAL) { }
@@ -682,6 +760,7 @@ q_or1.dfy(2,30): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL 
 datatype D = D(o: ORDINAL)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_or3.dfy(1,18): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | datatype D = D(o: ORDINAL)
@@ -689,6 +768,7 @@ q_or3.dfy(1,18): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL 
 ==== rs q_or4
 method Main() { var s := 1 as ORDINAL; print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_or4.dfy(1,30): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | method Main() { var s := 1 as ORDINAL; print 1, "\n"; }
@@ -696,6 +776,7 @@ q_or4.dfy(1,30): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL 
 ==== rs q_or5
 method Main() { print 1 as ORDINAL, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_or5.dfy(1,27): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | method Main() { print 1 as ORDINAL, "\n"; }
@@ -704,6 +785,7 @@ q_or5.dfy(1,27): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL 
 function F(): ORDINAL { 1 }
 method Main() { print F(), "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_or6.dfy(1,14): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | function F(): ORDINAL { 1 }
@@ -717,6 +799,7 @@ method Main() { print 1, "\n"; }
 class C { var o: ORDINAL constructor () { o := 1; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_or8.dfy(1,17): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | class C { var o: ORDINAL constructor () { o := 1; } }
@@ -726,6 +809,7 @@ type O = ORDINAL
 method P(o: O) {}
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_or9.dfy(2,12): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.UserDefinedType)</i>
   |
 2 | method P(o: O) {}
@@ -733,6 +817,11 @@ q_or9.dfy(2,12): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL 
 ==== rs q_wh1
 method Main() { var i := 0; while i < 1 invariant i == 0 print 1, "\n"; }
 ----
+q_wh1.dfy(1,28): Warning: this loop has no body (loop frame: i)
+  |
+1 | method Main() { var i := 0; while i < 1 invariant i == 0 print 1, "\n"; }
+  |                             ^^^^^
+Dafny program verifier did not attempt verification
 q_wh1.dfy(1,28): Error: a loop without a body cannot be compiled
   |
 1 | method Main() { var i := 0; while i < 1 invariant i == 0 print 1, "\n"; }
@@ -742,6 +831,7 @@ Translation was aborted because errors were found
 module {:extern "a", "b"} A { method P() { print 1; } }
 method Main() { print 1.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 q_xt1.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { print 1.0 is int, "\n"; }
@@ -755,11 +845,13 @@ method Main() { print 1, "\n"; }
 module {:extern "a", "b"} A { const x := 1 }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Externs on modules can only have 1 string argument
 ==== rs q_xt4
 module {:extern "a", "b"} A { datatype D = D }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Externs on modules can only have 1 string argument
 ==== rs q_xt5
 class {:extern "a", "b"} A { method {:extern "c", "d"} P() }
@@ -779,6 +871,7 @@ method Main() { print exists x: D :: x == B, " ", |set x: D | x != A|, "\n"; }
 ==== rs qn3
 method Main() { print |set s | s <= {1, 2}|, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 qn3.dfy(1,36): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
   |
 1 | method Main() { print |set s | s <= {1, 2}|, "\n"; }
@@ -793,6 +886,7 @@ method Main() { print exists x: N :: x == 3, "\n"; }
 ==== rs sa1
 class B { method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs sa2
 class B { static method Main() { print 1; } }
@@ -800,6 +894,7 @@ class B { static method Main() { print 1; } }
 ==== rs sa3
 module A { class B { method Main() { print 1; } } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs sa4
 datatype B = B { static method Main() { print 1; } }
@@ -807,10 +902,12 @@ datatype B = B { static method Main() { print 1; } }
 ==== rs sa5
 class B<T> { static method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs sa6
 datatype B = B | C { method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs sa7
 module A { method Main() { print 1; } }
@@ -828,6 +925,7 @@ datatype G = G(v:nat)
 function q():G { var v:nat :| true; G(v) }
 method Main() { print q(); }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>EmitNull</i>
 ==== rs sb3
 datatype D = D(ghost v:nat)
@@ -842,12 +940,14 @@ method Main() { print p(); }
 newtype pos = n: nat | n > 0 witness 1
 method Main() { var p: pos := 3; print p; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
 ==== rs sc2
 type P = n: nat | n > 0 witness 1
 newtype pos = n: P | n > 2 witness 3
 method Main() { var p: pos := 3; print p; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to crate::_module::P</i> not yet implemented
 ==== rs sc3
 newtype a = n: int | n > 0 witness 1
@@ -858,6 +958,7 @@ method Main() { var p: pos := 3; print p; }
 newtype b6 = x | 0 <= x < 'c' as real as int
 method Main() { var p: b6 := 3; print p; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs sd2
 type b6 = x | 0 <= x < 'c' as real as int
@@ -871,6 +972,7 @@ method Main() { var p: b6 := 3; print p; }
 function Bar(x: int): int requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 se1.dfy(1,43): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | function Bar(x: int): int requires false { match x { } }
@@ -924,6 +1026,11 @@ method Main() { print C.x, "\n"; }
 method {:synthesize} M() returns (r: int) ensures r == 1
 method Main() { print 1, "\n"; }
 ----
+syn.dfy(1,52): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+1 | method {:synthesize} M() returns (r: int) ensures r == 1
+  |                                                     ^^
+Dafny program verifier did not attempt verification
 syn.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method {:synthesize} M() returns (r: int) ensures r == 1
@@ -932,17 +1039,20 @@ syn.dfy(1,21): Error: Feature not supported for this compilation target: Method 
 newtype pos = nat
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::_System::nat to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs ta2
 newtype pos = n: nat | true witness 1
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
 ==== rs ta3
 type R = r: real | r > 0.5 witness 1.0
 newtype pos = n: R | n > 2.0 witness 3.0
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to crate::_module::R</i> not yet implemented
 ==== rs ta4
 type P = n: nat | n < 100
@@ -959,6 +1069,7 @@ type P = n: nat | n < 100
 newtype pos = P
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs ta9
 type P = n: nat | n < 100
@@ -988,10 +1099,12 @@ method Main() { print 1; }
 class A { method Main() { print 1; var x: real := 'c' as real; } }
 class Z { method P() { var x: real := 'c' as real; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs tb6
 class A<T> { static method Main() { print 1; var x: ORDINAL := 1; } }
 ----
+Dafny program verifier did not attempt verification
 tb6.dfy(1,52): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 1 | class A<T> { static method Main() { print 1; var x: ORDINAL := 1; } }
@@ -1001,11 +1114,13 @@ function q(): int { var v: int :| v < 0; v }
 function r(): int { var v: int :| v > 0; v }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>EmitNull</i>
 ==== rs tb8
 function r(): int { var v: int :| true; v }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>EmitWiggleWaggleBoundedPool</i>
 ==== rs tb9
 function r(): int { var v: int :| 0 <= v < 10 && v % 3 == 2 && v % 4 == 1; v }
@@ -1017,6 +1132,7 @@ type Q = n: P | n < 90
 newtype pos = Q
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::Q to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs tc3
 type P = n: nat | n < 100
@@ -1024,6 +1140,7 @@ type Q = P
 newtype pos = Q
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs tc4
 newtype b = x: int | 0 <= x < 256
@@ -1037,6 +1154,7 @@ type P = n: b | n < 100
 newtype pos = n: P | n < 9
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from crate::_module::P to u8
 ==== rs tc6
 newtype b = x: int | 0 <= x
@@ -1044,22 +1162,26 @@ type P = n: b | n < 100
 newtype pos = n: P | n > 9 witness 11
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to crate::_module::P</i> not yet implemented
 ==== rs tc7
 type R = r: real | r > 0.5 witness 1.0
 newtype pos = R witness 1.0
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to crate::_module::R</i> not yet implemented
 ==== rs tc8
 newtype pos = n: nat | n > 0 && (forall y: nat :: y > 0 ==> n > 0) witness 1
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
 ==== rs tc9
 newtype pos = n: nat | n > 0 ghost witness 1
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::_System::nat to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs tcon
 trait T extends object { const x: int := 3 const y: int }
@@ -1075,12 +1197,14 @@ method Main() { var c := D; print c.x, "\n"; }
 newtype pos = n: nat | n > 0 && n < 'c' as real as int witness 1
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs td2
 newtype pos = n: int | n > 0 && n < 'c' as real as int witness 1
 newtype pos2 = n: nat | n > 0 witness 1
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs td3
 type P = n: nat | n < 100
@@ -1094,12 +1218,14 @@ type P = n: int | -5 < n
 newtype pos = n: P | n > 2 witness 3
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to crate::_module::P</i> not yet implemented
 ==== rs td5
 newtype pos = n: nat | n > 0 witness 1 { method M() { var x: real := 'c' as real; } }
 class C { constructor () {} method M() { var x: ORDINAL := 1; } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 td5.dfy(2,48): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
   |
 2 | class C { constructor () {} method M() { var x: ORDINAL := 1; } }
@@ -1109,17 +1235,20 @@ class A { method M() { var x: real := 'c' as real; } }
 newtype pos = n: nat | n > 0 witness 1
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs td7
 type P = n: nat | n < 100
 newtype pos = n: P | n < 'c' as real as int
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs td8
 function r(): (int,int) { var v: int, w: nat, u: nat :| v == 3 && w < v && u > w; (v, w) }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `for` loops. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs te1
 newtype b = x: int | 0 <= x < 256
@@ -1127,6 +1256,7 @@ type P = n: b | n < 100
 newtype pos = n: P | n < 9 witness 2
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from u8 to crate::_module::P
 ==== rs te2
 newtype b = x: int | 0 <= x
@@ -1134,6 +1264,7 @@ type P = n: b | n < 100
 newtype pos = P
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs te3
 newtype b = x: int | 0 <= x
@@ -1141,6 +1272,7 @@ type P = n: b | n < 100
 newtype pos = n: P | n % 2 == 0
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs te4
 newtype pos = n: nat | n < 100
@@ -1152,25 +1284,30 @@ newtype pos = n: nat | G(n) ghost witness 9
 newtype pos2 = n: nat | G(n) witness 9
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
 ==== rs te7
 class A { static method Main() { print 1; } var x: int constructor () { x := 1; } method Q() { var r: real := 'a' as real; } }
 class B<T> { method {:main} Foo() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs te8
 function f(): int { var v: nat :| v > 3; v }
 class B<T> { static method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>EmitNull</i>
 ==== rs te9
 class B<T> { static method Main() { print 1; } method Q() { var r: ORDINAL := 1; } }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
 ==== rs tf1
 module M { function f(s: seq<int>): int requires |s| > 0 { var v: int, w: int :| v in s && w > v; w } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `for` loops. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs tf2
 function f(): int { var v: int, u: int :| 0 < v < 9 && u == v; u }
@@ -1178,6 +1315,7 @@ function g(): bool { var b: bool, c: char :| b || c == 'a'; b }
 function h(): int { var v: int :| 0 < v < 9 && v % 5 == 4; v }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>EmitCharBoundedPool</i>
 ==== rs tf3
 function f(s: set<int>): set<int> { var v: set<int> :| v <= s && |v| == |s|; v }
@@ -1185,6 +1323,7 @@ datatype E = X | Y
 function g(): E { var e: E :| e.Y?; e }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tf3.dfy(1,60): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
   |
 1 | function f(s: set<int>): set<int> { var v: set<int> :| v <= s && |v| == |s|; v }
@@ -1193,6 +1332,7 @@ tf3.dfy(1,60): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i
 function Bar(x: int): bool requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg1.dfy(1,44): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | function Bar(x: int): bool requires false { match x { } }
@@ -1202,6 +1342,7 @@ Translation was aborted because errors were found
 function Bar(x: int): string requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg4.dfy(1,46): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | function Bar(x: int): string requires false { match x { } }
@@ -1211,6 +1352,7 @@ Translation was aborted because errors were found
 method M(y: int) returns (r: int) requires false { r := match y + 1 { }; }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg5.dfy(1,56): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | method M(y: int) returns (r: int) requires false { r := match y + 1 { }; }
@@ -1221,6 +1363,7 @@ datatype E = X | Y
 function Bar(x: int): E requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg6.dfy(2,41): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 2 | function Bar(x: int): E requires false { match x { } }
@@ -1231,6 +1374,7 @@ datatype E = X | Y(e: E)
 function Bar(x: real): E requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg7.dfy(2,42): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 2 | function Bar(x: real): E requires false { match x { } }
@@ -1240,6 +1384,7 @@ Translation was aborted because errors were found
 function Bar<T>(x: int): T requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg8.dfy(1,44): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | function Bar<T>(x: int): T requires false { match x { } }
@@ -1249,6 +1394,7 @@ Translation was aborted because errors were found
 function Bar(x: int): nat requires false { match x { } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 tg9.dfy(1,43): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | function Bar(x: int): nat requires false { match x { } }
@@ -1264,6 +1410,7 @@ trait T extends object { var x: int }
 class C extends T { constructor () {} }
 method Main() { var c := new C(); c.x := 1; print c.x, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 tget.dfy(1,29): Error: Unsupported Invalid Operation: <i>Create Getter Setter</i>
   |
 1 | trait T extends object { var x: int }
@@ -1285,12 +1432,14 @@ type P = b: bool | b witness true
 newtype pos = n: P | !n == false witness true
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from bool to crate::_module::P</i> not yet implemented
 ==== rs tz8
 type P = b: seq<int> | |b| < 3
 newtype pos = n: P | |n| > 0 witness [1]
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::Sequence<::dafny_runtime::DafnyInt> to crate::_module::P</i> not yet implemented
 ==== rs ua1
 ghost predicate G(x: int) { x > 3 }
@@ -1305,6 +1454,7 @@ method Main() { print 1; }
 newtype pos = n: nat | n >= 0 && (forall y: int | 0 < y < n :: y * y != n) witness *
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::_System::nat to ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs ua5
 ghost predicate G(x: int) { x > 3 }
@@ -1323,6 +1473,7 @@ method Main() { var c := new C(); var s: set<C> := {c}; print forall u | u in s 
 class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
 method Main() { var c := new C(); var s: seq<C?> := [c]; print forall u: C | u in s :: u == c; }
 ----
+Dafny program verifier did not attempt verification
 uc3.dfy(2,63): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 2 | method Main() { var c := new C(); var s: seq<C?> := [c]; print forall u: C | u in s :: u == c; }
@@ -1331,6 +1482,7 @@ uc3.dfy(2,63): Error: Unsupported Invalid Operation: <i>TypeName</i>
 class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
 method Main() { var c := new D(); var s: set<T> := {c}; print |set u: D | u in s|; }
 ----
+Dafny program verifier did not attempt verification
 uc4.dfy(2,63): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 2 | method Main() { var c := new D(); var s: set<T> := {c}; print |set u: D | u in s|; }
@@ -1355,6 +1507,7 @@ method Main() { var c := new C(); var s: set<C> := {c}; print |set u: C | u in s
 class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
 method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3) + w.RotateLeft(1); }
 ----
+Dafny program verifier did not attempt verification
 ud1.dfy(2,52): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3) + w.RotateLeft(1); }
@@ -1372,6 +1525,7 @@ method Main() { }
 ==== rs ud3
 method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3); }
 ----
+Dafny program verifier did not attempt verification
 ud3.dfy(1,52): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3); }
@@ -1379,6 +1533,7 @@ ud3.dfy(1,52): Error: Feature not supported for this compilation target: Bitvect
 ==== rs ud4
 method Main() { var w: bv12 := 5; var u := w.RotateLeft(2).RotateRight(3); }
 ----
+Dafny program verifier did not attempt verification
 ud4.dfy(1,55): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var w: bv12 := 5; var u := w.RotateLeft(2).RotateRight(3); }
@@ -1386,6 +1541,7 @@ ud4.dfy(1,55): Error: Feature not supported for this compilation target: Bitvect
 ==== rs ud5
 method Main() { var w: bv12 := 5; print 1 as bv12 + w.RotateLeft(2); }
 ----
+Dafny program verifier did not attempt verification
 ud5.dfy(1,52): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var w: bv12 := 5; print 1 as bv12 + w.RotateLeft(2); }
@@ -1393,6 +1549,7 @@ ud5.dfy(1,52): Error: Feature not supported for this compilation target: Bitvect
 ==== rs ud6
 method M(w: bv12) { } method Main() { var w: bv12 := 5; M(w.RotateLeft(1).RotateLeft(2)); print (w + w).RotateLeft(2).RotateLeft(2); }
 ----
+Dafny program verifier did not attempt verification
 ud6.dfy(1,70): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method M(w: bv12) { } method Main() { var w: bv12 := 5; M(w.RotateLeft(1).RotateLeft(2)); print (w + w).RotateLeft(2).RotateLeft(2); }
@@ -1400,6 +1557,7 @@ ud6.dfy(1,70): Error: Feature not supported for this compilation target: Bitvect
 ==== rs ud7
 method Main() { var w: bv12 := 5; print (w + w).RotateLeft(2).RotateLeft(2); }
 ----
+Dafny program verifier did not attempt verification
 ud7.dfy(1,58): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | method Main() { var w: bv12 := 5; print (w + w).RotateLeft(2).RotateLeft(2); }
@@ -1408,6 +1566,7 @@ ud7.dfy(1,58): Error: Feature not supported for this compilation target: Bitvect
 class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
 method Main() modifies {} { var c := new D(); var s: set<T> := {c}; forall u: D | u in s { u.x := 3; } print c.x; }
 ----
+Dafny program verifier did not attempt verification
 ue1.dfy(2,7): Error: This method 'Main' is not permitted as a main method (the method has modifies clauses).
   |
 2 | method Main() modifies {} { var c := new D(); var s: set<T> := {c}; forall u: D | u in s { u.x := 3; } print c.x; }
@@ -1420,6 +1579,7 @@ ue1.dfy(2,84): Error: Unsupported Invalid Operation: <i>TypeName</i>
 class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
 method Main() { var c := new D(); var s: set<T> := {c}; print |map u: D | u in s :: u|; }
 ----
+Dafny program verifier did not attempt verification
 ue2.dfy(2,67): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 2 | method Main() { var c := new D(); var s: set<T> := {c}; print |map u: D | u in s :: u|; }
@@ -1428,6 +1588,7 @@ ue2.dfy(2,67): Error: Unsupported Invalid Operation: <i>TypeName</i>
 class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
 method Main() { var c := new D(); var s: set<T> := {c}; var z := (var u: D :| u in s; u); print z.x; }
 ----
+Dafny program verifier did not attempt verification
 ue3.dfy(2,70): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 2 | method Main() { var c := new D(); var s: set<T> := {c}; var z := (var u: D :| u in s; u); print z.x; }
@@ -1436,6 +1597,7 @@ ue3.dfy(2,70): Error: Unsupported Invalid Operation: <i>TypeName</i>
 class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
 method Main() { var c := new D(); var s: set<object> := {c}; print exists u: T, v: D :: u in s && v in s && u == v; }
 ----
+Dafny program verifier did not attempt verification
 ue4.dfy(2,67): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 2 | method Main() { var c := new D(); var s: set<object> := {c}; print exists u: T, v: D :: u in s && v in s && u == v; }
@@ -1444,6 +1606,11 @@ ue4.dfy(2,67): Error: Unsupported Invalid Operation: <i>TypeName</i>
 class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
 method Main() { var c := new D(); var s: set<object> := {c}; print 3 + |set k | k in {1} && (exists u: T | u in s :: u.x == 3)|; }
 ----
+ue5.dfy(2,72): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+2 | method Main() { var c := new D(); var s: set<object> := {c}; print 3 + |set k | k in {1} && (exists u: T | u in s :: u.x == 3)|; }
+  |                                                                         ^^^
+Dafny program verifier did not attempt verification
 ue5.dfy(2,93): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 2 | method Main() { var c := new D(); var s: set<object> := {c}; print 3 + |set k | k in {1} && (exists u: T | u in s :: u.x == 3)|; }
@@ -1453,6 +1620,7 @@ class C { var x: int constructor () { x := 0; } } trait T extends object { var x
 function f<X>(x: X): X { x }
 method Main() { var c := new D(); var s: set<object> := {c}; var t := f(set x: D | x in s); print |t|; }
 ----
+Dafny program verifier did not attempt verification
 ue6.dfy(3,72): Error: Unsupported Invalid Operation: <i>TypeName</i>
   |
 3 | method Main() { var c := new D(); var s: set<object> := {c}; var t := f(set x: D | x in s); print |t|; }
@@ -1472,12 +1640,14 @@ trait T extends object {}
 class C extends T { constructor () {} }
 method Main() { var c := new C(); var f: (int, int) -> C := (x, y) => c; var g: (int, int) -> T := f; print g(1, 2) == c, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<crate::_module::C> to dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<dyn crate::_module::T></i> not yet implemented
 ==== rs up4
 trait T extends object {}
 class C extends T { constructor () {} }
 method Main() { var c := new C(); var f: T -> int := x => 1; var g: C -> int := f; print g(c), "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::Object<dyn crate::_module::T>) -> ::dafny_runtime::DafnyInt to dyn ::std::ops::Fn(&::dafny_runtime::Object<crate::_module::C>) -> ::dafny_runtime::DafnyInt</i> not yet implemented
 ==== rs up5
 trait T extends object {}
@@ -1491,6 +1661,7 @@ class C extends T { constructor () {} }
 datatype D<+A> = D(a: int -> A, b: (A, int))
 method Main() { var c := new C(); var f: D<C> := D(_ => c, (c, 1)); var g: D<T> := f; print g.b.1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 1 of D
 ==== rs up7
 trait T extends object {}
@@ -1498,6 +1669,7 @@ class C extends T { constructor () {} }
 datatype D<+A> = D(a: (int, int) -> A)
 method Main() { var c := new C(); var f: D<C> := D((_, _) => c); var g: D<T> := f; print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
 ==== rs up8
 trait T extends object {}
@@ -1513,6 +1685,7 @@ method Main() { var c := new C(); var f: multiset<C> := multiset{c}; var g: mult
 method P()
 method Main() { }
 ----
+Dafny program verifier did not attempt verification
 v_r7.dfy(1,7): Error: Method _module._default.P has no body so it cannot be compiled
   |
 1 | method P()
@@ -1527,6 +1700,7 @@ trait GG<A> {}
 datatype D<+A> = D(b: (A, int))
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
 ==== rs x_a11
 trait T extends object {}
@@ -1537,6 +1711,7 @@ trait GG<A> {}
 codatatype D<+A> = D(b: (A, int))
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
 ==== rs x_a13
 trait T extends object {}
@@ -1548,6 +1723,7 @@ datatype O<+A> = N | S(a: A)
 datatype D<+A> = D(b: O<A>, c: O<(A, int)>)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 1 of D
 ==== rs x_a16
 trait T extends object {}
@@ -1558,6 +1734,7 @@ trait GG<A> {}
 
 method Main() { var c := new C(); var g: (int, int) -> T := (x: int, y: int) => c; print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<crate::_module::C> to dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<dyn crate::_module::T></i> not yet implemented
 ==== rs x_a18
 trait T extends object {}
@@ -1570,6 +1747,7 @@ method P(g: (int, int) -> T) { }
 method Q(c: C) { P((x, y) => c); }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 x_a18.dfy(6,9): Error: Function _module._default.F has no body so it cannot be compiled
   |
 6 | function F(x: int, y: int): C
@@ -1615,6 +1793,7 @@ method P(n: N, m: M, b: B, w: bv60) { print m as real; }
 method Q(n: N, m: M, b: B, w: bv60) { print 1.0 as N, 1.0 as B, w as real; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from i8 to ::dafny_runtime::BigRational
 ==== rs x_a22
 trait T extends object {}
@@ -1626,6 +1805,7 @@ newtype M = x: int | -5 <= x < 10
 method Q(m: M, w: bv60) { print 1.0 as M; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from ::dafny_runtime::BigRational to i8
 ==== rs x_a23
 trait T extends object {}
@@ -1636,6 +1816,7 @@ trait GG<A> {}
 method Q(w: bv60) { print w as real; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from u64 to ::dafny_runtime::BigRational
 ==== rs x_a24
 trait T extends object {}
@@ -1647,6 +1828,7 @@ newtype B = x: int | 0 <= x < 0x1_0000_0000_0000_0000_0000
 method Q(m: B, w: bv60) { print m as real; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: No conversion available from u128 to ::dafny_runtime::BigRational
 ==== rs x_a25
 trait T extends object {}
@@ -1658,6 +1840,7 @@ newtype R = x: real | x >= 0.0
 method Q(m: R, c: char) { print m as int; print 3 as R; print m as char; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to ::dafny_runtime::DafnyChar</i> not yet implemented
 ==== rs x_a26
 trait T extends object {}
@@ -1669,6 +1852,7 @@ newtype R = x: real | x >= 0.0
 method Q(m: R, c: char) { print c as R; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
 ==== rs x_a27
 trait T extends object {}
@@ -1690,6 +1874,7 @@ method Q(g: G) requires g is Z { print g is Z; print 1 as nat; }
 class Z extends G { constructor () {} }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Source and/or target types of type test is/are not Object, Ptr, General trait or Datatype
 ==== rs x_a29
 trait T extends object {}
@@ -1701,6 +1886,7 @@ method Q(g: G) returns (z: Z) requires g is Z { z := g as Z; }
 class Z extends G { constructor () {} }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::std::boxed::Box<dyn crate::_module::G> to ::dafny_runtime::Object<crate::_module::Z></i> not yet implemented
 ==== rs x_a30
 trait T extends object {}
@@ -1740,6 +1926,7 @@ trait GG<A> {}
 datatype D<+A> = D(b: seq<(A, A)>)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
 ==== rs x_a6
 trait T extends object {}
@@ -1750,6 +1937,7 @@ trait GG<A> {}
 datatype D<+A> = D(b: () -> A)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
 ==== rs x_a7
 trait T extends object {}
@@ -1772,6 +1960,7 @@ method Main() { print 1, "\n"; }
 ==== rs y2
 method R(m: multiset<int>, s: set<int>) { print (m + m)[1 := 2]; }
 ----
+Dafny program verifier did not attempt verification
 y2.dfy(1,48): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
   |
 1 | method R(m: multiset<int>, s: set<int>) { print (m + m)[1 := 2]; }
@@ -1779,6 +1968,7 @@ y2.dfy(1,48): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate
 ==== rs y3
 method R(m: multiset<int>, s: set<int>) { print m[1 := 2]; }
 ----
+Dafny program verifier did not attempt verification
 y3.dfy(1,48): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
   |
 1 | method R(m: multiset<int>, s: set<int>) { print m[1 := 2]; }
@@ -1786,6 +1976,7 @@ y3.dfy(1,48): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate
 ==== rs y4
 method R(m: seq<int>, s: set<int>) { print multiset(m)[1 := 2]; }
 ----
+Dafny program verifier did not attempt verification
 y4.dfy(1,51): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
   |
 1 | method R(m: seq<int>, s: set<int>) { print multiset(m)[1 := 2]; }
@@ -1793,6 +1984,7 @@ y4.dfy(1,51): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate
 ==== rs y5
 method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s + s; }
 ----
+Dafny program verifier did not attempt verification
 y5.dfy(1,68): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
   |
 1 | method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s + s; }
@@ -1800,6 +1992,7 @@ y5.dfy(1,68): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
 ==== rs y6
 method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s; }
 ----
+Dafny program verifier did not attempt verification
 y6.dfy(1,66): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
   |
 1 | method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s; }
@@ -1808,6 +2001,7 @@ y6.dfy(1,66): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
 module A { method P() { print 1.0 is int; } }
 method Main() { print 1.0 is int, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 y7.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method Main() { print 1.0 is int, "\n"; }
@@ -1816,6 +2010,7 @@ y7.dfy(2,22): Error: Feature not supported for this compilation target: Type tes
 module A { datatype E<-C> = D(f: C --> int) }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 y8.dfy(1,23): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | module A { datatype E<-C> = D(f: C --> int) }
@@ -1824,6 +2019,7 @@ y8.dfy(1,23): Error: Unsupported Invalid Operation: Contravariance
 module A { datatype E<-C> = D(f: C --> int) method P() { print 1.0 is int; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 y9.dfy(1,63): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | module A { datatype E<-C> = D(f: C --> int) method P() { print 1.0 is int; } }
@@ -1834,6 +2030,7 @@ module B { method P() { print 1.0 is int; } }
 module C { import A method P() { print 1.0 is int; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 ya.dfy(1,30): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 1 | module A { method P() { print 1.0 is int; } }
@@ -1843,6 +2040,7 @@ module A { method P() { print 1.0 is int; } }
 datatype E<-C> = D(f: C --> int)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 yb.dfy(2,12): Error: Unsupported Invalid Operation: Contravariance
   |
 2 | datatype E<-C> = D(f: C --> int)
@@ -1852,6 +2050,7 @@ method Main() { print 1, "\n"; }
 module A { datatype E<-C> = D(f: C --> int) }
 module B { method P() { print 1.0 is int; } }
 ----
+Dafny program verifier did not attempt verification
 yc.dfy(2,23): Error: Unsupported Invalid Operation: Contravariance
   |
 2 | module A { datatype E<-C> = D(f: C --> int) }
@@ -1862,6 +2061,7 @@ method Q()
 method R() { print 1.0 is int; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 yd.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 2 | method Q()
@@ -1875,6 +2075,7 @@ module A { method P2() { print 1.0 is int; } }
 method R() { print 1.0 is int; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 ye.dfy(2,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 2 | method R() { print 1.0 is int; }
@@ -1886,6 +2087,7 @@ module D { import B.C method P2() { print 1.0 is int; } }
 class E { method R() { print 1.0 is int; } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 yg.dfy(4,29): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
   |
 4 | class E { method R() { print 1.0 is int; } }
@@ -1897,6 +2099,7 @@ method R()
 module C { method P2() module D { method P2() } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 yh.dfy(3,7): Error: Method _module._default.R has no body so it cannot be compiled
   |
 3 | method R()
@@ -1921,6 +2124,7 @@ Translation was aborted because errors were found
 ==== rs yi
 method Main() { var a := new int[2]; var f: int ~> int := (x: int) => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs yj
 method Main() { var a := new int[2]; var f := (x: int) requires x < 9 => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
@@ -1928,6 +2132,7 @@ method Main() { var a := new int[2]; var f := (x: int) requires x < 9 => x; fora
 ==== rs yk
 method Main() { var a := new int[2]; var f := (x: int) reads a => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== js arrow17
 method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
@@ -1942,6 +2147,7 @@ method Main() { print 1, "\n"; }
 ==== js m_p1
 method Main(x: int) { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p1.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).
   |
 1 | method Main(x: int) { print 1; }
@@ -1950,6 +2156,7 @@ Translation was aborted because errors were found
 ==== js m_p10
 module A { method Main() { print 1; } } module B { method Main() { print 2; } }
 ----
+Dafny program verifier did not attempt verification
 m_p10.dfy(1,58): Error: More than one method is declared as 'Main'. First declaration appeared at m_p10.dfy(1,18).
   |
 1 | module A { method Main() { print 1; } } module B { method Main() { print 2; } }
@@ -1961,6 +2168,7 @@ method {:main} Foo() { print 1; } method Main() { print 2; }
 ==== js m_p12
 method {:main} Foo() { print 1; } method {:main} Bar() { print 2; }
 ----
+Dafny program verifier did not attempt verification
 m_p12.dfy(1,49): Error: More than one method is marked {:main}. First declaration appeared at m_p12.dfy(1,15).
   |
 1 | method {:main} Foo() { print 1; } method {:main} Bar() { print 2; }
@@ -1969,6 +2177,7 @@ Translation was aborted because errors were found
 ==== js m_p13
 method {:main} Foo(x: int) { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p13.dfy(1,15): Error: This method marked {:main} is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).
   |
 1 | method {:main} Foo(x: int) { print 1; }
@@ -1995,6 +2204,7 @@ type S = seq<string> method Main(a: S) { print |a|; }
 ==== js m_p2
 method Main(a: seq<string>, b: int) { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p2.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has two or more non-ghost parameters).
   |
 1 | method Main(a: seq<string>, b: int) { print 1; }
@@ -2009,6 +2219,7 @@ method Main() returns (ghost r: int) { print 1; }
 ==== js m_p22
 module A { method Main(x: int) { print 1; } } method Main() { print 2; }
 ----
+Dafny program verifier did not attempt verification
 m_p22.dfy(1,53): Error: More than one method is declared as 'Main'. First declaration appeared at m_p22.dfy(1,18).
   |
 1 | module A { method Main(x: int) { print 1; } } method Main() { print 2; }
@@ -2020,6 +2231,7 @@ type S = x: seq<string> | |x| >= 0 method Main(a: S) { print |a|; }
 ==== js m_p24
 method Main(a: array<string>) { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p24.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got array<string>).
   |
 1 | method Main(a: array<string>) { print 1; }
@@ -2028,6 +2240,7 @@ Translation was aborted because errors were found
 ==== js m_p25
 method Main(x: nat) { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p25.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got nat).
   |
 1 | method Main(x: nat) { print 1; }
@@ -2045,6 +2258,7 @@ method {:main} Foo() requires true { print 1; }
 ==== js m_p3
 ghost method Main() { }
 ----
+Dafny program verifier did not attempt verification
 m_p3.dfy(1,13): Error: This method 'Main' is not permitted as a main method (the method is ghost).
   |
 1 | ghost method Main() { }
@@ -2053,6 +2267,7 @@ Translation was aborted because errors were found
 ==== js m_p30
 type T { static method Main() }
 ----
+Dafny program verifier did not attempt verification
 m_p30.dfy(1,23): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
   |
 1 | type T { static method Main() }
@@ -2065,6 +2280,7 @@ Translation was aborted because errors were found
 ==== js m_p31
 method Main()
 ----
+Dafny program verifier did not attempt verification
 m_p31.dfy(1,7): Error: Method _module._default.Main has no body so it cannot be compiled
   |
 1 | method Main()
@@ -2076,6 +2292,7 @@ class C<T> { method Main() { print 1; } }
 ==== js m_p33
 method Main() modifies {} { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p33.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has modifies clauses).
   |
 1 | method Main() modifies {} { print 1; }
@@ -2084,6 +2301,7 @@ Translation was aborted because errors were found
 ==== js m_p4
 method Main<T>() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p4.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has type parameters).
   |
 1 | method Main<T>() { print 1; }
@@ -2092,6 +2310,7 @@ Translation was aborted because errors were found
 ==== js m_p5
 class C { constructor () {} method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 m_p5.dfy(1,35): Error: This method 'Main' is not permitted as a main method (the method is not static and the enclosing class has constructors).
   |
 1 | class C { constructor () {} method Main() { print 1; } }
@@ -2100,6 +2319,7 @@ Translation was aborted because errors were found
 ==== js m_p6
 trait T { method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 m_p6.dfy(1,17): Error: This method 'Main' is not permitted as a main method (the method is not static and the enclosing type does not support auto-initialization).
   |
 1 | trait T { method Main() { print 1; } }
@@ -2108,6 +2328,7 @@ Translation was aborted because errors were found
 ==== js m_p7
 method Main() returns (r: int) { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p7.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has non-ghost out parameters).
   |
 1 | method Main() returns (r: int) { print 1; }
@@ -2116,6 +2337,7 @@ Translation was aborted because errors were found
 ==== js m_p8
 method Main() requires true { print 1; }
 ----
+Dafny program verifier did not attempt verification
 m_p8.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has requires clauses).
   |
 1 | method Main() requires true { print 1; }
@@ -2124,6 +2346,7 @@ Translation was aborted because errors were found
 ==== js m_p9
 class C { static method Main() modifies {} { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 m_p9.dfy(1,24): Error: This method 'Main' is not permitted as a main method (the method has modifies clauses).
   |
 1 | class C { static method Main() modifies {} { print 1; } }
@@ -2132,6 +2355,7 @@ Translation was aborted because errors were found
 ==== js o7
 method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
@@ -2140,6 +2364,7 @@ Translation was aborted because errors were found
 ==== js o8
 method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
@@ -2148,6 +2373,7 @@ Translation was aborted because errors were found
 ==== js o9
 method Main() { var b: bv8 :| b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
@@ -2156,6 +2382,7 @@ Translation was aborted because errors were found
 ==== js oa
 method Main() { var b: bv8 :| 3 < b < 9; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 oa.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| 3 < b < 9; print b, "\n"; }
@@ -2164,6 +2391,7 @@ Translation was aborted because errors were found
 ==== js of
 method Main() { var x: bv8, y: int :| x < 9 && y == x as int; print y, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 of.dfy(1,35): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 1 | method Main() { var x: bv8, y: int :| x < 9 && y == x as int; print y, "\n"; }
@@ -2172,6 +2400,7 @@ Translation was aborted because errors were found
 ==== js oi
 method Main() { var b := var c: bv8 :| c > 3; c; print b, "\n"; var c: bool :| c; print c, "\n"; var d: char :| d > 'x'; print d, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 oi.dfy(1,25): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'c'
   |
 1 | method Main() { var b := var c: bv8 :| c > 3; c; print b, "\n"; var c: bool :| c; print c, "\n"; var d: char :| d > 'x'; print d, "\n"; }
@@ -2181,6 +2410,7 @@ Translation was aborted because errors were found
 function F(): int
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b1.dfy(1,9): Error: Function _module._default.F has no body so it cannot be compiled
   |
 1 | function F(): int
@@ -2191,6 +2421,7 @@ iterator I() yields (x: int) { yield 1; }
 method Q()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b10.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 2 | method Q()
@@ -2201,6 +2432,11 @@ method {:synthesize} S() returns (r: int) ensures r == 1
 method {:synthesize} U() { }
 method Main() { print 1, "\n"; }
 ----
+s_b11.dfy(1,52): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                                                     ^^
+Dafny program verifier did not attempt verification
 s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis
   |
 1 | method {:synthesize} S() returns (r: int) ensures r == 1
@@ -2209,6 +2445,7 @@ s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Metho
 method {:synthesize} U() { }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b12.dfy(1,21): Error: Method _module._default.U is annotated with :synthesize but is not static, has a body, or does not return anything
   |
 1 | method {:synthesize} U() { }
@@ -2221,6 +2458,7 @@ type Z(==, 0)
 module M { type W }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b13.dfy(4,16): Error: Abstract type ('M.W') cannot be compiled; perhaps make it a type synonym or use :extern.
   |
 4 | module M { type W }
@@ -2247,6 +2485,7 @@ method Main() { var x: int :| P(x); print x, "\n"; }
 predicate P(x: seq<int>) { x == [] }
 method Main() { var x: seq<int> :| P(x); var y := var z: seq<int> :| P(z); z; print x, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b17.dfy(2,32): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
   |
 2 | method Main() { var x: seq<int> :| P(x); var y := var z: seq<int> :| P(z); z; print x, "\n"; }
@@ -2261,6 +2500,7 @@ function {:test} F(): int { 1 }
 ghost function {:test} G(): int { 1 }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b18.dfy(2,23): Error: Function _module._default.G must be compiled to use the {:test} attribute
   |
 2 | ghost function {:test} G(): int { 1 }
@@ -2274,6 +2514,7 @@ datatype D = D { method R() function H(): int }
 newtype N = x: int | true { method R() }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b19.dfy(1,9): Error: Function _module._default.F has no body so it cannot be compiled
   |
 1 | function F(): int
@@ -2310,6 +2551,7 @@ class C { static method Q() }
 type X { method R() static method V() }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b20.dfy(1,24): Error: Method _module.C.Q has no body so it cannot be compiled
   |
 1 | class C { static method Q() }
@@ -2328,6 +2570,11 @@ method Main() { print 1, "\n"; }
 method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
 method Main() { print 1, "\n"; }
 ----
+s_b22.dfy(1,38): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
+  |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 s_b22.dfy(1,80): Error: compiler currently does not support assignments to more-than-6-dimensional arrays in forall statements
   |
 1 | method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
@@ -2338,6 +2585,7 @@ module A { type X method P(x: X) }
 module B refines A { type X = int method P(x: X) { } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b23.dfy(1,25): Error: Method A._default.P has no body so it cannot be compiled
   |
 1 | module A { type X method P(x: X) }
@@ -2352,6 +2600,7 @@ module A { type X method P(x: X) }
 module B refines A { type X = int }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b24.dfy(1,25): Error: Method A._default.P has no body so it cannot be compiled
   |
 1 | module A { type X method P(x: X) }
@@ -2374,6 +2623,7 @@ method {:axiom} Q()
 function {:axiom} F(): int
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b25.dfy(1,16): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 1 | method {:axiom} Q()
@@ -2387,6 +2637,7 @@ Translation was aborted because errors were found
 module A { class C { } type S = seq<string> method Main(c: C) { } }
 method P() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b26.dfy(1,51): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got C).
   |
 1 | module A { class C { } type S = seq<string> method Main(c: C) { } }
@@ -2396,6 +2647,7 @@ Translation was aborted because errors were found
 module A { class C<T> { } method Main(c: C<int>) { } }
 method P() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b27.dfy(1,33): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got C<int>).
   |
 1 | module A { class C<T> { } method Main(c: C<int>) { } }
@@ -2404,6 +2656,7 @@ Translation was aborted because errors were found
 ==== js s_b28
 method Main(f: int -> int) { }
 ----
+Dafny program verifier did not attempt verification
 s_b28.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int -> int).
   |
 1 | method Main(f: int -> int) { }
@@ -2417,6 +2670,7 @@ method Main(f: S) { print |f|; }
 trait T { method P() function F(): int static method Q() }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b3.dfy(1,53): Error: Method _module.T.Q has no body so it cannot be compiled
   |
 1 | trait T { method P() function F(): int static method Q() }
@@ -2427,6 +2681,7 @@ type S = x: int | x > 3 witness 4
 type U = S
 method Main(f: U) { print f; }
 ----
+Dafny program verifier did not attempt verification
 s_b30.dfy(3,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got S).
   |
 3 | method Main(f: U) { print f; }
@@ -2438,6 +2693,7 @@ module A { module B { method Main() { print 1; } } }
 ==== js s_b32
 newtype N = x: int | x > 5 witness * { method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 s_b32.dfy(1,46): Error: This method 'Main' is not permitted as a main method (the method is not static and the enclosing type does not support auto-initialization).
   |
 1 | newtype N = x: int | x > 5 witness * { method Main() { print 1; } }
@@ -2450,6 +2706,7 @@ datatype D<T> = A(t: T) { method Main() { print 1; } }
 class C { ghost method Main() {} }
 method P() {}
 ----
+Dafny program verifier did not attempt verification
 s_b34.dfy(1,23): Error: This method 'Main' is not permitted as a main method (the method is ghost).
   |
 1 | class C { ghost method Main() {} }
@@ -2459,6 +2716,7 @@ Translation was aborted because errors were found
 method {:main} P(ghost x: int) requires true { print 1; }
 method {:main false} Q() { print 2; }
 ----
+Dafny program verifier did not attempt verification
 s_b35.dfy(2,21): Error: More than one method is marked {:main}. First declaration appeared at s_b35.dfy(1,15).
   |
 2 | method {:main false} Q() { print 2; }
@@ -2479,6 +2737,7 @@ method P() {}
 ==== js s_b39
 lemma Main() { }
 ----
+Dafny program verifier did not attempt verification
 s_b39.dfy(1,6): Error: This method 'Main' is not permitted as a main method (the method is ghost).
   |
 1 | lemma Main() { }
@@ -2488,6 +2747,7 @@ Translation was aborted because errors were found
 class C { method P() function F(): int constructor () static method Q() }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b4.dfy(1,17): Error: Method _module.C.P has no body so it cannot be compiled
   |
 1 | class C { method P() function F(): int constructor () static method Q() }
@@ -2511,6 +2771,7 @@ class {:compile false} C { method Q() }
 type {:compile false} X
 method Main() { print 3; }
 ----
+Dafny program verifier did not attempt verification
 s_b40.dfy(1,24): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 1 | method {:compile false} Q()
@@ -2523,6 +2784,7 @@ module C { method P() }
 method P()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b5.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
   |
 1 | module A { method P() type X }
@@ -2544,6 +2806,11 @@ Translation was aborted because errors were found
 method Main() { var i := 0; while i < 1 invariant i == 0
  print 1, "\n"; }
 ----
+s_b6.dfy(1,28): Warning: this loop has no body (loop frame: i)
+  |
+1 | method Main() { var i := 0; while i < 1 invariant i == 0
+  |                             ^^^^^
+Dafny program verifier did not attempt verification
 s_b6.dfy(1,28): Error: a loop without a body cannot be compiled
   |
 1 | method Main() { var i := 0; while i < 1 invariant i == 0
@@ -2554,6 +2821,19 @@ method Main() { forall i: int | 0 <= i < 1 ensures i == i
  for i := 0 to 3
  print 1, "\n"; }
 ----
+s_b7.dfy(1,16): Warning: this forall statement has no body
+  |
+1 | method Main() { forall i: int | 0 <= i < 1 ensures i == i
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+s_b7.dfy(2,1): Warning: this loop has no body (loop frame: i)
+  |
+2 |  for i := 0 to 3
+  |  ^^^^^^^^^^^^^^^
+s_b7.dfy(1,16): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { forall i: int | 0 <= i < 1 ensures i == i
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 s_b7.dfy(1,16): Error: a forall statement without a body cannot be compiled
   |
 1 | method Main() { forall i: int | 0 <= i < 1 ensures i == i
@@ -2567,6 +2847,7 @@ Translation was aborted because errors were found
 iterator I() yields (x: int)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b9.dfy(1,9): Error: iterator _module.I has no body
   |
 1 | iterator I() yields (x: int)
@@ -2687,6 +2968,7 @@ trait T { method P() { } }
 class C extends T { method Q() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 u_g11.dfy(2,27): Error: Method _module.C.Q has no body so it cannot be compiled
   |
 2 | class C extends T { method Q() }
@@ -2697,6 +2979,15 @@ method Main() { var i := 0; while i < 1 invariant i == 0 decreases 1 - i
  if i == 1 { while true
  } print 1; }
 ----
+u_g12.dfy(1,28): Warning: this loop has no body (loop frame: i)
+  |
+1 | method Main() { var i := 0; while i < 1 invariant i == 0 decreases 1 - i
+  |                             ^^^^^
+u_g12.dfy(2,13): Warning: this loop has no body
+  |
+2 |  if i == 1 { while true
+  |              ^^^^^
+Dafny program verifier did not attempt verification
 u_g12.dfy(1,28): Error: a loop without a body cannot be compiled
   |
 1 | method Main() { var i := 0; while i < 1 invariant i == 0 decreases 1 - i
@@ -2711,6 +3002,23 @@ method Main() { calc { 1; { forall x: int ensures x == x
  } 1; } assert true by { forall x: int ensures x == x
  } print 1; }
 ----
+u_g14.dfy(1,28): Warning: this forall statement has no body
+  |
+1 | method Main() { calc { 1; { forall x: int ensures x == x
+  |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+u_g14.dfy(2,25): Warning: this forall statement has no body
+  |
+2 |  } 1; } assert true by { forall x: int ensures x == x
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+u_g14.dfy(1,28): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { calc { 1; { forall x: int ensures x == x
+  |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+u_g14.dfy(2,25): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+2 |  } 1; } assert true by { forall x: int ensures x == x
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 u_g14.dfy(1,28): Error: a forall statement without a body cannot be compiled
   |
 1 | method Main() { calc { 1; { forall x: int ensures x == x
@@ -2727,6 +3035,15 @@ iterator J() { while true
 method Main() { while * 
  print 1; }
 ----
+u_g15.dfy(4,16): Warning: this loop has no body
+  |
+4 | method Main() { while * 
+  |                 ^^^^^
+u_g15.dfy(2,15): Warning: this loop has no body
+  |
+2 | iterator J() { while true
+  |                ^^^^^
+Dafny program verifier did not attempt verification
 u_g15.dfy(4,16): Error: a loop without a body cannot be compiled
   |
 4 | method Main() { while * 
@@ -2741,6 +3058,15 @@ function F(): int { forall x: int ensures x == x
  1 }
 method Main() { print 1; }
 ----
+u_g16.dfy(1,20): Warning: this forall statement has no body
+  |
+1 | function F(): int { forall x: int ensures x == x
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+u_g16.dfy(1,20): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | function F(): int { forall x: int ensures x == x
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 u_g16.dfy(1,20): Error: a forall statement without a body cannot be compiled
   |
 1 | function F(): int { forall x: int ensures x == x
@@ -2751,6 +3077,11 @@ function F(): int { 1 } by method { while *
  return 1; }
 method Main() { print 1; }
 ----
+u_g17.dfy(1,36): Warning: this loop has no body
+  |
+1 | function F(): int { 1 } by method { while * 
+  |                                     ^^^^^
+Dafny program verifier did not attempt verification
 u_g17.dfy(1,36): Error: a loop without a body cannot be compiled
   |
 1 | function F(): int { 1 } by method { while * 
@@ -2760,6 +3091,7 @@ Translation was aborted because errors were found
 method Main() { var s: seq<int> :| s == s && |s| > 1; print 1; }
 method P() { var x, y: seq<int>, z: seq<int> :| x == 1 && y == y; print 1; }
 ----
+Dafny program verifier did not attempt verification
 u_g18.dfy(1,32): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 's'
   |
 1 | method Main() { var s: seq<int> :| s == s && |s| > 1; print 1; }
@@ -2778,6 +3110,7 @@ type S = (int, int)
 datatype D = D(x: int, ghost y: int) { const c: int := 1 static function F(): int }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 u_g2.dfy(2,73): Error: Function _module.D.F has no body so it cannot be compiled
   |
 2 | datatype D = D(x: int, ghost y: int) { const c: int := 1 static function F(): int }
@@ -2789,6 +3122,7 @@ method {:extern "a"} Main()
 ==== js u_g21
 type X { static method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 u_g21.dfy(1,23): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
   |
 1 | type X { static method Main() { print 1; } }
@@ -2801,6 +3135,7 @@ Translation was aborted because errors were found
 ==== js u_g22
 type {:extern} X { static method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 u_g22.dfy(1,33): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
   |
 1 | type {:extern} X { static method Main() { print 1; } }
@@ -2812,6 +3147,7 @@ class C { constructor () {} static method Main() { print 1; } }
 ==== js u_g24
 module A { type X { static method Main() { print 1; } } }
 ----
+Dafny program verifier did not attempt verification
 u_g24.dfy(1,34): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
   |
 1 | module A { type X { static method Main() { print 1; } } }
@@ -2834,6 +3170,7 @@ trait T { static function H(): int }
 module M { class B { method P() } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 u_g3.dfy(4,28): Error: Method M.B.P has no body so it cannot be compiled
   |
 4 | module M { class B { method P() } }
@@ -2856,6 +3193,7 @@ module A { module B { type X } type Y module C { type Z } }
 module D { import A type W }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 u_g5.dfy(1,27): Error: Abstract type ('A.B.X') cannot be compiled; perhaps make it a type synonym or use :extern.
   |
 1 | module A { module B { type X } type Y module C { type Z } }
@@ -2877,6 +3215,7 @@ Translation was aborted because errors were found
 trait T { method Main() }
 class C extends T { method Main() { print 1; } }
 ----
+Dafny program verifier did not attempt verification
 u_g6.dfy(2,27): Error: More than one method is declared as 'Main'. First declaration appeared at u_g6.dfy(1,17).
   |
 2 | class C extends T { method Main() { print 1; } }
@@ -2889,6 +3228,7 @@ trait T { static method Main() { print 1; } }
 module A { method Main() { print 1; } }
 module B refines A { }
 ----
+Dafny program verifier did not attempt verification
 u_g8.dfy(1,18): Error: More than one method is declared as 'Main'. First declaration appeared at u_g8.dfy(1,18).
   |
 1 | module A { method Main() { print 1; } }
@@ -2902,6 +3242,7 @@ Translation was aborted because errors were found
 method Q()
 method {:test} T() { print 2; }
 ----
+Dafny program verifier did not attempt verification
 u_t2.dfy(1,7): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 1 | method Q()
@@ -2921,6 +3262,7 @@ method Main() { print 1; }
 datatype D = D { function {:extern Foo} Foo(): bool }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 ub6.dfy(1,40): Error: Function _module.D.Foo has no body so it cannot be compiled
   |
 1 | datatype D = D { function {:extern Foo} Foo(): bool }
@@ -2931,6 +3273,11 @@ module A { method P() method Q() function F(): int type T1 { } type T2 }
 module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
 method Main() { }
 ----
+v_r1.dfy(2,51): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |                                                    ^^^^
+Dafny program verifier did not attempt verification
 v_r1.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
   |
 1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
@@ -3007,6 +3354,27 @@ module B refines A { class C ... { method Q() } }
 module E refines B { }
 method Main() { }
 ----
+v_r2.dfy(1,24): Warning: this loop has no body
+  |
+1 | module A { method L() { while true
+  |                         ^^^^^
+v_r2.dfy(1,24): Warning: this loop has no body
+  |
+1 | module A { method L() { while true
+  |                         ^^^^^
+v_r2.dfy(3,7): Related location: refining module
+  |
+3 | module B refines A { class C ... { method Q() } }
+  |        ^
+v_r2.dfy(1,24): Warning: this loop has no body
+  |
+1 | module A { method L() { while true
+  |                         ^^^^^
+v_r2.dfy(4,7): Related location: refining module
+  |
+4 | module E refines B { }
+  |        ^
+Dafny program verifier did not attempt verification
 v_r2.dfy(1,24): Error: a loop without a body cannot be compiled
   |
 1 | module A { method L() { while true
@@ -3064,6 +3432,7 @@ Translation was aborted because errors were found
 module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
 method Main() { }
 ----
+Dafny program verifier did not attempt verification
 v_r3.dfy(1,61): Error: Method A.D.Q has no body so it cannot be compiled
   |
 1 | module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
@@ -3087,6 +3456,7 @@ module B refines A { type X = int }
 module C refines A { type X = int method P() { } }
 method Main() { }
 ----
+Dafny program verifier did not attempt verification
 v_r4.dfy(1,27): Error: Method B._default.P has no body so it cannot be compiled
   |
 1 | abstract module A { method P() type X }
@@ -3102,6 +3472,7 @@ import I = A
 module Z { import A method P() }
 method Main() { }
 ----
+Dafny program verifier did not attempt verification
 v_r5.dfy(1,51): Error: Method A._default.Q has no body so it cannot be compiled
   |
 1 | module A { export provides P method P() { } method Q() }
@@ -3115,6 +3486,7 @@ Translation was aborted because errors were found
 class C { constructor I() constructor J() { } lemma L() ghost constructor K() }
 method Main() { }
 ----
+Dafny program verifier did not attempt verification
 v_r6.dfy(1,22): Error: Method _module.C.I has no body so it cannot be compiled
   |
 1 | class C { constructor I() constructor J() { } lemma L() ghost constructor K() }
@@ -3124,6 +3496,7 @@ Translation was aborted because errors were found
 method P()
 method Main() { }
 ----
+Dafny program verifier did not attempt verification
 v_r7.dfy(1,7): Error: Method _module._default.P has no body so it cannot be compiled
   |
 1 | method P()
@@ -3145,6 +3518,19 @@ method Q(m: multiset<int>, s: set<int>) { var i := 0; print multiset([1])[2 := 3
 }
 method R(m: multiset<int>, s: set<int>) { print m[1 := 2]; }
 ----
+y1.dfy(2,16): Warning: this loop has no body (loop frame: i)
+  |
+2 | method Main() { for i := 0 to 3
+  |                 ^^^^^^^^^^^^^^^
+y1.dfy(11,2): Warning: this loop has no body (loop frame: i)
+   |
+11 |   while i < 3 decreases 3 - i
+   |   ^^^^^
+y1.dfy(4,2): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+4 |   forall i | 0 <= i < 3 ensures i < 3
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Dafny program verifier did not attempt verification
 y1.dfy(2,16): Error: a loop without a body cannot be compiled
   |
 2 | method Main() { for i := 0 to 3
@@ -3160,6 +3546,7 @@ method Q()
 method R() { print 1.0 is int; }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 yd.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
   |
 1 | module A { method P() method P2() { print 1.0 is int; } }
@@ -3176,6 +3563,7 @@ method R()
 module C { method P2() module D { method P2() } }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 yh.dfy(1,18): Error: Method B._default.P has no body so it cannot be compiled
   |
 1 | module B { method P() }
@@ -3200,11 +3588,13 @@ Translation was aborted because errors were found
 ==== java arrow17
 method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
 Translation was aborted because errors were found
 ==== java dim1
 method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
 (0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
 Translation was aborted because errors were found
@@ -3212,12 +3602,14 @@ Translation was aborted because errors were found
 method P(a: array17<int>) { }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
 (0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
 Translation was aborted because errors were found
 ==== java o7
 method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
@@ -3226,6 +3618,7 @@ Translation was aborted because errors were found
 ==== java o8
 method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
@@ -3234,6 +3627,7 @@ Translation was aborted because errors were found
 ==== java o9
 method Main() { var b: bv8 :| b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
@@ -3244,6 +3638,7 @@ iterator I() yields (x: int) { yield 1; }
 method Q()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b10.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
   |
 2 | method Q()
@@ -3257,6 +3652,11 @@ method {:synthesize} S() returns (r: int) ensures r == 1
 method {:synthesize} U() { }
 method Main() { print 1, "\n"; }
 ----
+s_b11.dfy(1,52): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                                                     ^^
+Dafny program verifier did not attempt verification
 s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis
   |
 1 | method {:synthesize} S() returns (r: int) ensures r == 1
@@ -3268,6 +3668,7 @@ module C { method P() }
 method P()
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b5.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
   |
 1 | module A { method P() type X }
@@ -3289,6 +3690,7 @@ Translation was aborted because errors were found
 iterator I() yields (x: int)
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b9.dfy(1,9): Error: Feature not supported for this compilation target: Iterators
   |
 1 | iterator I() yields (x: int)
@@ -3296,6 +3698,7 @@ s_b9.dfy(1,9): Error: Feature not supported for this compilation target: Iterato
 ==== java tup21
 method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 tup21.dfy(1,25): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments
   |
 1 | method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
@@ -3304,11 +3707,13 @@ Translation was aborted because errors were found
 ==== cs arrow17
 method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
 Translation was aborted because errors were found
 ==== cs dim1
 method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
 (0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
 Translation was aborted because errors were found
@@ -3316,12 +3721,14 @@ Translation was aborted because errors were found
 method P(a: array17<int>) { }
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
 (0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
 Translation was aborted because errors were found
 ==== cs o7
 method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
@@ -3330,6 +3737,7 @@ Translation was aborted because errors were found
 ==== cs o8
 method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
@@ -3338,6 +3746,7 @@ Translation was aborted because errors were found
 ==== cs o9
 method Main() { var b: bv8 :| b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
@@ -3347,6 +3756,7 @@ Translation was aborted because errors were found
 function F(): int
 method Main() { print 1, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 s_b1.dfy(1,9): Error: Function _module._default.F has no body so it cannot be compiled
   |
 1 | function F(): int
@@ -3355,6 +3765,7 @@ Translation was aborted because errors were found
 ==== cs tup21
 method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 tup21.dfy(1,25): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments
   |
 1 | method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
@@ -3373,6 +3784,7 @@ method Main() { print 1, "\n"; }
 ==== go o7
 method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
@@ -3381,6 +3793,7 @@ Translation was aborted because errors were found
 ==== go o8
 method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
@@ -3389,6 +3802,7 @@ Translation was aborted because errors were found
 ==== go o9
 method Main() { var b: bv8 :| b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
@@ -3399,6 +3813,11 @@ method {:synthesize} S() returns (r: int) ensures r == 1
 method {:synthesize} U() { }
 method Main() { print 1, "\n"; }
 ----
+s_b11.dfy(1,52): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                                                     ^^
+Dafny program verifier did not attempt verification
 s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis
   |
 1 | method {:synthesize} S() returns (r: int) ensures r == 1
@@ -3410,6 +3829,7 @@ method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21)
 module {:extern "_"} A { method P() { print 1; } }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Cannot have a package name with only underscores: _
 ==== py arrow17
 method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
@@ -3424,6 +3844,7 @@ method Main() { print 1, "\n"; }
 ==== py o7
 method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
@@ -3432,6 +3853,7 @@ Translation was aborted because errors were found
 ==== py o8
 method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
@@ -3440,6 +3862,7 @@ Translation was aborted because errors were found
 ==== py o9
 method Main() { var b: bv8 :| b != 0; print b, "\n"; }
 ----
+Dafny program verifier did not attempt verification
 o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
   |
 1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
@@ -3450,6 +3873,11 @@ method {:synthesize} S() returns (r: int) ensures r == 1
 method {:synthesize} U() { }
 method Main() { print 1, "\n"; }
 ----
+s_b11.dfy(1,52): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                                                     ^^
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: Method synthesis
 ==== py tup21
 method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
@@ -3459,6 +3887,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
 method Main() { var y := B.P(); print y, B.F(); }
 ----
+Dafny program verifier did not attempt verification
 refine_r01.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
   |
 1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
@@ -3478,6 +3907,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 refine_r03.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
   |
 1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
@@ -3492,6 +3922,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { method N() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 refine_r04.dfy(2,28): Error: Method B._default.N has no body so it cannot be compiled
   |
 2 | module B refines A { method N() }
@@ -3513,6 +3944,15 @@ abstract module A { method {:extern} P() class {:extern} C { method M() } }
 module B refines A { method P() ensures true class C ... { method M() ensures true } }
 method Main() { print 1; }
 ----
+refine_r08.dfy(2,28): Warning: when a method is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                             ^
+refine_r08.dfy(2,78): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                                                                               ^^^^
+Dafny program verifier did not attempt verification
 refine_r08.dfy(2,66): Error: Method B.C.M has no body so it cannot be compiled
   |
 2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
@@ -3523,6 +3963,19 @@ abstract module A { method P() { while true } }
 module B refines A { method P() ensures true }
 method Main() { print 1; }
 ----
+refine_r09.dfy(1,33): Warning: this loop has no body
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(1,33): Warning: this loop has no body
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() ensures true }
+  |        ^
+Dafny program verifier did not attempt verification
 refine_r09.dfy(1,33): Error: a loop without a body cannot be compiled
   |
 1 | abstract module A { method P() { while true } }
@@ -3563,6 +4016,7 @@ trait T { method m() }
 class C extends T { constructor () {} method m() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r11.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
   |
 2 | class C extends T { constructor () {} method m() }
@@ -3573,6 +4027,7 @@ trait {:extern} T { method m() }
 class C extends T { constructor () {} method m() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r12.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
   |
 2 | class C extends T { constructor () {} method m() }
@@ -3588,6 +4043,7 @@ method Main() { print 1; }
 class {:extern} C { constructor () method m() static function f(): int }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r20.dfy(1,20): Error: Method _module.C._ctor has no body so it cannot be compiled
   |
 1 | class {:extern} C { constructor () method m() static function f(): int }
@@ -3655,6 +4111,11 @@ method Main() { var x := match 1 case _ => ghost var y := (var r: real :| r > 1.
 ==== rs ghost_g21
 method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
 ----
+ghost_g21.dfy(1,22): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+  |                       ^^^^^^
+Dafny program verifier did not attempt verification
 ghost_g21.dfy(1,53): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
@@ -3669,6 +4130,7 @@ class {:compile false} C { method P() { print (var r: real :| r > 1.0; r); } } m
 ==== rs ghost_g24
 abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 ghost_g24.dfy(1,40): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
@@ -3736,18 +4198,33 @@ abstract module A { trait T {} class C extends T { constructor () {} } method P(
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Unsupported Invalid Operation: Source and/or target types of type test is/are not Object, Ptr, General trait or Datatype
 ==== rs module_mc2
 abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 (0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
 ==== rs module_mc4
 abstract module A { method Q() function G(): int method L() { while true } }
 module B refines A { }
 method Main() { print 1; }
 ----
+module_mc4.dfy(1,62): Warning: this loop has no body
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(1,62): Warning: this loop has no body
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Dafny program verifier did not attempt verification
 module_mc4.dfy(1,27): Error: Method B._default.Q has no body so it cannot be compiled
   |
 1 | abstract module A { method Q() function G(): int method L() { while true } }
@@ -3778,6 +4255,7 @@ abstract module A { datatype D<-X> = D(f: X -> int) }
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 module_mc5.dfy(1,32): Error: Unsupported Invalid Operation: Contravariance
   |
 1 | abstract module A { datatype D<-X> = D(f: X -> int) }
@@ -3791,6 +4269,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
 method Main() { var y := B.P(); print y, B.F(); }
 ----
+Dafny program verifier did not attempt verification
 refine_r01.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
   |
 1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
@@ -3810,6 +4289,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 refine_r03.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
   |
 1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
@@ -3824,6 +4304,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { method N() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 refine_r04.dfy(2,28): Error: Method B._default.N has no body so it cannot be compiled
   |
 2 | module B refines A { method N() }
@@ -3845,6 +4326,15 @@ abstract module A { method {:extern} P() class {:extern} C { method M() } }
 module B refines A { method P() ensures true class C ... { method M() ensures true } }
 method Main() { print 1; }
 ----
+refine_r08.dfy(2,28): Warning: when a method is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                             ^
+refine_r08.dfy(2,78): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                                                                               ^^^^
+Dafny program verifier did not attempt verification
 refine_r08.dfy(2,66): Error: Method B.C.M has no body so it cannot be compiled
   |
 2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
@@ -3855,6 +4345,19 @@ abstract module A { method P() { while true } }
 module B refines A { method P() ensures true }
 method Main() { print 1; }
 ----
+refine_r09.dfy(1,33): Warning: this loop has no body
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(1,33): Warning: this loop has no body
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() ensures true }
+  |        ^
+Dafny program verifier did not attempt verification
 refine_r09.dfy(1,33): Error: a loop without a body cannot be compiled
   |
 1 | abstract module A { method P() { while true } }
@@ -3905,6 +4408,7 @@ trait T { method m() }
 class C extends T { constructor () {} method m() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r11.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
   |
 2 | class C extends T { constructor () {} method m() }
@@ -3915,6 +4419,7 @@ trait {:extern} T { method m() }
 class C extends T { constructor () {} method m() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r12.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
   |
 2 | class C extends T { constructor () {} method m() }
@@ -3930,6 +4435,7 @@ method Main() { print 1; }
 class {:extern} C { constructor () method m() static function f(): int }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r20.dfy(1,20): Error: Method _module.C._ctor has no body so it cannot be compiled
   |
 1 | class {:extern} C { constructor () method m() static function f(): int }
@@ -3988,6 +4494,7 @@ function F(ghost r: real, x: int := 3): int { x } method Main() { var g := F((va
 ==== js ghost_g11
 function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 ghost_g11.dfy(1,54): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
@@ -4008,6 +4515,11 @@ method Main() { var x := match 1 case _ => ghost var y := (var r: real :| r > 1.
 ==== js ghost_g21
 method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
 ----
+ghost_g21.dfy(1,22): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+  |                       ^^^^^^
+Dafny program verifier did not attempt verification
 ghost_g21.dfy(1,53): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
@@ -4022,6 +4534,7 @@ class {:compile false} C { method P() { print (var r: real :| r > 1.0; r); } } m
 ==== js ghost_g24
 abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 ghost_g24.dfy(1,40): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
@@ -4107,6 +4620,7 @@ abstract module A { method P() { var r: real :| r > 1.0; print r; } function F()
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 module_mc3.dfy(1,45): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
@@ -4129,6 +4643,19 @@ abstract module A { method Q() function G(): int method L() { while true } }
 module B refines A { }
 method Main() { print 1; }
 ----
+module_mc4.dfy(1,62): Warning: this loop has no body
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(1,62): Warning: this loop has no body
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Dafny program verifier did not attempt verification
 module_mc4.dfy(1,27): Error: Method B._default.Q has no body so it cannot be compiled
   |
 1 | abstract module A { method Q() function G(): int method L() { while true } }
@@ -4164,6 +4691,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
 method Main() { var y := B.P(); print y, B.F(); }
 ----
+Dafny program verifier did not attempt verification
 refine_r01.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
   |
 1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
@@ -4183,6 +4711,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 refine_r03.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
   |
 1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
@@ -4197,6 +4726,7 @@ abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 
 module B refines A { method N() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 refine_r04.dfy(2,28): Error: Method B._default.N has no body so it cannot be compiled
   |
 2 | module B refines A { method N() }
@@ -4218,6 +4748,15 @@ abstract module A { method {:extern} P() class {:extern} C { method M() } }
 module B refines A { method P() ensures true class C ... { method M() ensures true } }
 method Main() { print 1; }
 ----
+refine_r08.dfy(2,28): Warning: when a method is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                             ^
+refine_r08.dfy(2,78): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                                                                               ^^^^
+Dafny program verifier did not attempt verification
 refine_r08.dfy(2,66): Error: Method B.C.M has no body so it cannot be compiled
   |
 2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
@@ -4228,6 +4767,19 @@ abstract module A { method P() { while true } }
 module B refines A { method P() ensures true }
 method Main() { print 1; }
 ----
+refine_r09.dfy(1,33): Warning: this loop has no body
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(1,33): Warning: this loop has no body
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() ensures true }
+  |        ^
+Dafny program verifier did not attempt verification
 refine_r09.dfy(1,33): Error: a loop without a body cannot be compiled
   |
 1 | abstract module A { method P() { while true } }
@@ -4278,6 +4830,7 @@ trait T { method m() }
 class C extends T { constructor () {} method m() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r11.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
   |
 2 | class C extends T { constructor () {} method m() }
@@ -4288,6 +4841,7 @@ trait {:extern} T { method m() }
 class C extends T { constructor () {} method m() }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r12.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
   |
 2 | class C extends T { constructor () {} method m() }
@@ -4303,6 +4857,7 @@ method Main() { print 1; }
 class {:extern} C { constructor () method m() static function f(): int }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 extern_r20.dfy(1,20): Error: Method _module.C._ctor has no body so it cannot be compiled
   |
 1 | class {:extern} C { constructor () method m() static function f(): int }
@@ -4361,6 +4916,7 @@ function F(ghost r: real, x: int := 3): int { x } method Main() { var g := F((va
 ==== cs ghost_g11
 function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 ghost_g11.dfy(1,54): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
@@ -4381,6 +4937,11 @@ method Main() { var x := match 1 case _ => ghost var y := (var r: real :| r > 1.
 ==== cs ghost_g21
 method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
 ----
+ghost_g21.dfy(1,22): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+  |
+1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+  |                       ^^^^^^
+Dafny program verifier did not attempt verification
 ghost_g21.dfy(1,53): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
@@ -4395,6 +4956,7 @@ class {:compile false} C { method P() { print (var r: real :| r > 1.0; r); } } m
 ==== cs ghost_g24
 abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 ghost_g24.dfy(1,40): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
@@ -4480,6 +5042,7 @@ abstract module A { method P() { var r: real :| r > 1.0; print r; } function F()
 module B refines A { }
 method Main() { print 1; }
 ----
+Dafny program verifier did not attempt verification
 module_mc3.dfy(1,45): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
   |
 1 | abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
@@ -4502,6 +5065,19 @@ abstract module A { method Q() function G(): int method L() { while true } }
 module B refines A { }
 method Main() { print 1; }
 ----
+module_mc4.dfy(1,62): Warning: this loop has no body
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(1,62): Warning: this loop has no body
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Dafny program verifier did not attempt verification
 module_mc4.dfy(1,27): Error: Method B._default.Q has no body so it cannot be compiled
   |
 1 | abstract module A { method Q() function G(): int method L() { while true } }

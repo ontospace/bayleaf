@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bayleaf_codegen::dast::SourceNames;
 use bayleaf_codegen::outline::{Outline, Unit};
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
-use bayleaf_core::{Command, DafnyOptions, ExitValue};
+use bayleaf_core::{Command, DafnyOptions, ExitValue, format_resolve_success_summary};
 use bayleaf_rewrite::rewrite_program;
 
 use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
@@ -46,15 +46,11 @@ pub fn run_codegen(
         Err(exit) => return exit,
     };
 
-    if !opts.no_verify {
+    if opts.no_verify {
+        let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
+    } else {
         let rewritten = rewrite_program(&resolved, opts);
-        let verify_exit = verify_rewritten_program(
-            &rewritten,
-            &program.sources,
-            &program.primary_basename,
-            opts,
-            stdout,
-        );
+        let verify_exit = verify_rewritten_program(&rewritten, &program.sources, opts, stdout);
         if verify_exit != ExitValue::Success {
             return verify_exit;
         }
@@ -82,7 +78,7 @@ pub fn run_codegen(
         target,
         stem,
         test_mode: opts.command == Command::Test,
-        test_filters: opts.filter_symbol.clone(),
+        test_filters: opts.methods_to_test.iter().cloned().collect(),
         optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,

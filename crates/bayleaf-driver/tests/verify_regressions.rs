@@ -11,7 +11,8 @@ fn resolve_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
 }
 
 fn verify_src(extra_args: &[&str], src: &str) -> (ExitValue, String) {
-    let mut args = vec!["verify", "--no-cache"];
+    // These tests are about verdicts. Without the option, a warning gives an exit code too.
+    let mut args = vec!["verify", "--no-cache", "--allow-warnings"];
     args.extend_from_slice(extra_args);
     args.push("--stdin");
     let opts = parse_cli_args(args).expect("parse verify args");
