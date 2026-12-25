@@ -7,7 +7,7 @@
 - **Golden Oracle:** Dafny `4.11.0` + Boogie `3.5.5` + pinned Z3 (`4.12.1` in CI oracle, `5.5.0` local Homebrew parity).
 - **Tier 1 (Hard Gate):** CLI flags, all 6 `ExitValue` codes (`0..5`), `--allow-warnings:false` default, UTF-16 `(line,col)` coordinates (0-based diagnostics, 1-based `--log-format`/`--bprint`), summary lines, `--log-format text|csv|trx`, and identical verification verdicts.
 - **Tier 2 (Strict Byte-for-Byte Surface):** Machine-parsed logs, caret snippets, primary parse/resolve/verify diagnostics (excluding cascading post-error recovery noise and Z3 timing/rlimit counts).
-- **Tier 3 (Accelerated Mode):** Warm Z3 worker pool, LPT scheduling, and sound SHA-256 `unsat`-only VC cache. `--fast-smt` is accepted but has no effect.
+- **Tier 3 (Accelerated Mode):** Warm Z3 worker pool, LPT scheduling, and sound SHA-256 VC cache (`unsat` and deterministic `sat` results). `--fast-smt` is accepted but has no effect.
 
 ## Workspace Layout
 
@@ -18,10 +18,12 @@
 - `crates/bayleaf-boogie`: Boogie `3.5.5` AST, `DafnyPrelude.bpl`, Dafny->Boogie lowering (including lambda lifting).
 - `crates/bayleaf-vc`: CFG, DSA/WP VCGen, `uses {}` pruning, `VCExpr` type erasure, SMT-LIB2 emission, model localization.
 - `crates/bayleaf-prover`: Pure-Rust proof utilities and fast-path prover helpers (no external solver process I/O).
-- `crates/bayleaf-smt`: In-process Z3 workers (native AST or SMT-LIB2) by default, external Z3 pipe orchestration as an override, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 `unsat` cache.
+- `crates/bayleaf-smt`: In-process Z3 workers (native AST or SMT-LIB2) by default, external Z3 pipe orchestration as an override, `(reset)`/assertion-batch pool, LPT scheduler, sound SHA-256 VC cache.
 - `crates/bayleaf-codegen`: Target-neutral DAST lowering and multi-target codegen (`rs`, `js`, `py`, `go`, `cs`, `java`).
 - `crates/bayleaf-lsp`: Zero-dependency JSON-RPC stdio LSP server and gutter status provider.
-- `crates/bayleaf-wasm`: `wasm32-unknown-unknown` bindings for in-memory parsing, resolution, VC compilation, and report formatting (isolated from `smt`/`driver`/`lsp`/`codegen`).
+- `crates/bayleaf-wasm`: `wasm32-unknown-unknown` bindings for in-memory parsing, resolution, formatting, project analysis, Boogie and VC compilation, and report formatting (isolated from `smt`/`driver`/`lsp`/`codegen`).
+- `crates/bayleaf-codegen-wasm`: Separate, lazy-loaded WebAssembly bindings for multi-target codegen, so that `bayleaf-wasm` stays small (isolated from `smt`/`driver`/`lsp`).
+- `playground`: Browser playground on both WebAssembly crates, deployed to GitHub Pages by `.github/workflows/pages.yml` (`just playground-wasm`, `just playground-dev`, `just playground-build`, `just playground-test`).
 - `crates/bayleaf-driver` & `crates/bayleaf-cli`: End-to-end command dispatch (drop-in compatible when invoked as `dafny` via symlink / `argv[0] == "dafny"`).
 - `tools/compat-harness`: Differential oracle against `dafny` and the upstream Dafny `4.11.0` `LitTest` suite (`.dafny-version`, `just setup-dafny-tests`, `just test-dafny`).
 - `layer-rules.json` & `docs/architecture/package-graph.md`: Declared package layer rules and auto-generated Mermaid dependency graph (`just graph` / `just graph-check`).
