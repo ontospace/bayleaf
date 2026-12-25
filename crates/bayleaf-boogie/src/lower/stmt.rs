@@ -3537,16 +3537,14 @@ pub(super) fn frame_field(
     else {
         return None;
     };
-    Some(match receiver {
-        None => ctx.resolve_field_boogie_name(owner, &Ty::Int, field),
-        Some(r) => {
-            let ty = match r.ty.unwrap_subset_base() {
-                Ty::Set(e) | Ty::ISet(e) | Ty::Seq(e) | Ty::MultiSet(e) => e,
-                ty => ty,
-            };
-            ctx.resolve_field_boogie_name(None, ty, field)
-        }
-    })
+    let Some(receiver) = receiver else {
+        return Some(ctx.resolve_field_boogie_name(owner, &Ty::Int, field));
+    };
+    let ty = match receiver.ty.unwrap_subset_base() {
+        Ty::Set(e) | Ty::ISet(e) | Ty::Seq(e) | Ty::MultiSet(e) => e,
+        ty => ty,
+    };
+    Some(ctx.resolve_field_boogie_name(None, ty, field))
 }
 
 /// The frame expressions of `m` that include `target`.

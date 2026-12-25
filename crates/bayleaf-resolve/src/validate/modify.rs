@@ -155,7 +155,9 @@ impl Checker<'_> {
 
     fn visit_proof(&mut self, proof: &'static str, stmts: &[TypedStmt]) {
         let outer = self.proof.replace(proof);
-        stmts.iter().for_each(|s| self.visit_stmt(s));
+        for s in stmts {
+            self.visit_stmt(s);
+        }
         self.proof = outer;
     }
 }

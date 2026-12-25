@@ -2063,7 +2063,7 @@ fn type_of_empty_display(e: &Expr) -> Option<Ty> {
             then_branch,
             else_branch,
             ..
-        } => type_of_empty_display(then_branch).and(type_of_empty_display(else_branch)),
+        } => type_of_empty_display(then_branch).and_then(|_| type_of_empty_display(else_branch)),
         Expr::Match { cases, .. } => {
             let mut types = cases.iter().map(|c| type_of_empty_display(&c.body));
             types.try_fold(None, |_, ty| ty.map(Some)).flatten()
