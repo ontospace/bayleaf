@@ -424,7 +424,11 @@ impl DefaultValues for LowerCtx<'_> {
     }
 
     fn declared(&self, ty: &Ty) -> DefaultValue {
+        let ghost_witnesses = &self.prog.program.ghost_witnesses;
         let witness = match ty {
+            Ty::Newtype { id, .. } | Ty::Subset { id, .. } if ghost_witnesses.contains(id) => {
+                return DefaultValue::Ghost;
+            }
             Ty::TypeParam { id, .. } => {
                 let default = self.type_param_defaults.get(id).copied();
                 return default.unwrap_or(DefaultValue::None);

@@ -808,6 +808,8 @@ pub struct ResolvedProgram {
     pub included_files: std::collections::HashSet<FileId>,
     /// The ghost variables, also those that are ghost only because of the code around them.
     pub ghost_locals: std::collections::HashSet<LocalId>,
+    /// The subset types and newtypes with `ghost witness`: compiled code has no default for them.
+    pub ghost_witnesses: std::collections::HashSet<DefId>,
     /// The positions of the patterns with a constructor. The fields that they read have the same
     /// position.
     pub ctor_patterns: std::collections::HashSet<Span>,

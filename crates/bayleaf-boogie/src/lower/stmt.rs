@@ -2334,8 +2334,17 @@ impl ProcBuilder<'_, '_> {
         name
     }
 
-    /// Assumes the facts about the type of the variable `name`. As in Dafny, they hold for a type
-    /// that can be empty only while the definite-assignment tracker of the variable is set.
+    /// The definite-assignment tracker of the Boogie variable `name`.
+    fn tracker_of(&self, name: &str) -> Option<&DefassTracker> {
+        self.tracked_defass.iter().find_map(|(id, t)| {
+            let is_same = matches!(self.env.get(id), Some(BoogieExpr::Var(v)) if v == name);
+            is_same.then_some(t)
+        })
+    }
+
+    /// Assumes the facts about the type of the variable `name`. As in Dafny, the facts about a
+    /// variable with a definite-assignment tracker hold only while the tracker is set: the type
+    /// can be empty.
     fn assume_type_if_assigned(&self, name: &str, ty: &Ty, out: &mut Vec<BoogieCmd>) {
         let mut facts = Vec::new();
         assume_var_and_alloc_constraints(
@@ -2346,10 +2355,7 @@ impl ProcBuilder<'_, '_> {
             &self.ctx.cur_heap,
             &mut facts,
         );
-        let tracker = self.tracked_defass.iter().find_map(|(id, t)| {
-            let is_same = matches!(self.env.get(id), Some(BoogieExpr::Var(v)) if v == name);
-            (is_same && t.lacks_default).then_some(&t.dvar)
-        });
+        let tracker = self.tracker_of(name).map(|t| &t.dvar);
         out.extend(facts.into_iter().map(|cmd| match (cmd, tracker) {
             (BoogieCmd::Assume(fact), Some(t)) => {
                 BoogieCmd::Assume(BoogieExpr::implies(BoogieExpr::var(t), fact))
@@ -4400,7 +4406,7 @@ fn lower_parallel_assign(
     if !pairs.is_empty() {
         out.push(BoogieCmd::Assign(pairs));
     }
-    havoc_lhs_locals(pb, havocs, out);
+    havoc_lhs_locals(pb, lhs.len() == 1, havocs, out);
     mark_lhs_defass(pb, lhs, rhs, out);
 }
 
@@ -4480,9 +4486,18 @@ fn havoc_assigned(pb: &ProcBuilder<'_, '_>, name: &str, ty: &Ty, out: &mut Vec<B
 }
 
 /// The variables that get `*` in an assignment.
-fn havoc_lhs_locals(pb: &ProcBuilder<'_, '_>, havocs: Vec<(String, Ty)>, out: &mut Vec<BoogieCmd>) {
+fn havoc_lhs_locals(
+    pb: &ProcBuilder<'_, '_>,
+    is_single: bool,
+    havocs: Vec<(String, Ty)>,
+    out: &mut Vec<BoogieCmd>,
+) {
     for (name, ty) in havocs {
-        havoc_assigned(pb, &name, &ty, out);
+        if is_single || pb.tracker_of(&name).is_some_and(|t| t.lacks_default) {
+            havoc_assigned(pb, &name, &ty, out);
+        } else {
+            pb.havoc_locals(vec![(name, ty)], out);
+        }
     }
 }
 
@@ -5297,7 +5312,7 @@ fn lower_assign_target_loop(
     if !pairs.is_empty() {
         out.push(BoogieCmd::Assign(pairs));
     }
-    havoc_lhs_locals(pb, havocs, out);
+    havoc_lhs_locals(pb, lhs.len() == 1, havocs, out);
 }
 
 fn lower_assign_stmt(

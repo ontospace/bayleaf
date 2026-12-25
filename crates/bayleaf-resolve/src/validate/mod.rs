@@ -27,6 +27,7 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     exprs::validate_expressions(ctx, pending, &meta, &mut diags);
     stmts::validate_statements(ctx, pending, &meta, opts, &mut diags);
     ctx.program.ghost_locals = ghost_locals;
+    ctx.program.ghost_witnesses = meta.ghost_witnesses();
     bodyless::find_missing_bodies(ctx);
 
     for (span, msg) in diags {

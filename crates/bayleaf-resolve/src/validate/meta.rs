@@ -175,6 +175,14 @@ fn populate_tp_meta(
 }
 
 impl ValidationMeta {
+    pub(super) fn ghost_witnesses(&self) -> HashSet<DefId> {
+        let witnesses = self.subset_witness.iter().chain(&self.newtype_witness);
+        witnesses
+            .filter(|(_, kind)| matches!(kind, WitnessKind::Ghost))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     #[must_use]
     pub(super) fn has_tp_char(&self, tp_id: u32, pred: impl Fn(&TypeCharReq) -> bool) -> bool {
         self.tp_chars.get(&tp_id).is_some_and(pred)
