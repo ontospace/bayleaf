@@ -2516,6 +2516,262 @@ fn the_block_of_a_modify_statement_has_no_scope() {
     );
 }
 
+/// The `modifies` and `decreases` clauses are checked in the heap at the entry.
+#[test]
+fn modifies_and_decreases_are_well_formed() {
+    same_as_dafny(
+        r#"class C { var x: int const k: int var n: C? }"#,
+        &[
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies if 10 / c.x == 1 then {c} else {} { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies if 10 / c.x == 1 then {c} else {} { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies if 10 / c.x == 1 then {c} else {}"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies if 10 / c.x == 1 then {c} else {} ensures c.x == 0"#,
+            ),
+            (4, 1, r#"method M(c: C) modifies c.n.n { }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.n != null modifies c.n.n { }"#,
+            ),
+            (4, 1, r#"method M(c: C?) modifies c`x { }"#),
+            (0, 0, r#"method M(c: C?) modifies c { }"#),
+            (4, 1, r#"method M(c: C) decreases 10 / c.x { }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 decreases 10 / c.x { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c decreases 10 / c.x { c.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c requires c.x != 0 decreases 10 / c.x { c.x := 0; }"#,
+            ),
+            (4, 1, r#"lemma M(c: C) decreases 10 / c.x { }"#),
+            (4, 1, r#"lemma M(x: int) decreases 10 / x { }"#),
+            (
+                0,
+                0,
+                r#"lemma M(x: int) requires x > 0 decreases 10 / x { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"lemma M(x: int) decreases x, 10 / x { if x > 0 { M(x - 1); } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var x: int constructor (y: int) decreases 10 / y { } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"trait T extends object { var x: int method M() modifies if 10 / x == 1 then {this} else {} }"#,
+            ),
+            (4, 1, r#"method M(s: seq<C>) modifies s[0] { }"#),
+            (
+                0,
+                0,
+                r#"method M(s: seq<C>) requires |s| > 0 modifies s[0] { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<C>, i: int) modifies set j | 0 <= j < i :: s[j] { }"#,
+            ),
+            (4, 1, r#"method M(a: array<C>) modifies a[0] { }"#),
+            (
+                0,
+                0,
+                r#"method M(a: array<C>) requires a.Length > 1 modifies a, a[0], a[1] { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<C>) requires a.Length > 1 modifies a[..] { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) returns (r: int) modifies if c.n != null then c.n else c decreases if c.n != null then c.n.x else 0 { r := 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(c: C): int reads c requires c.x > 0 { c.x } method M(c: C) modifies if F(c) == 1 then {c} else {} { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(c: C): int reads c requires c.x > 0 { c.x } method M(c: C) decreases F(c) { }"#,
+            ),
+            (0, 0, r#"method M(c: C) decreases * { }"#),
+            (4, 1, r#"method M(c: C) modifies assert c.x == 1; {} { }"#),
+            (0, 0, r#"method M(x: int) { modify {}; }"#),
+            (
+                4,
+                1,
+                r#"method M(x: int) returns (r: int) { modify {}; r := 10 / x; }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method M(x: int) returns (r: int) { while r < x modifies {} { r := r + 1; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(x: int) returns (r: int) ensures r == 1 modifies {} { modify {} { r := 1; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method M(x: int) returns (r: int) { modify {}; r := 10 / x; }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int const k: int var n: C? }"#,
+        &[
+            (
+                4,
+                1,
+                r#"function F(c: C): int reads c, if 10 / c.x == 1 then {c} else {} { 1 }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(c: C): int reads c decreases 10 / c.x { 1 }"#,
+            ),
+            (
+                0,
+                0,
+                r#"function F(c: C): int requires c.x == 1 reads c decreases 10 / c.x { 1 }"#,
+            ),
+            (4, 1, r#"function F(x: int): int decreases 10 / x { 1 }"#),
+            (
+                0,
+                0,
+                r#"function F(x: int): int requires x > 0 decreases 10 / x { 1 }"#,
+            ),
+            (4, 1, r#"predicate P(s: seq<C>) reads s[0] { true }"#),
+            (
+                4,
+                2,
+                r#"method M(x: int) { var i := 0; while i < 3 decreases 10 / x { i := i + 1; } }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method M(x: int) { var i := 0; while i < 3 invariant 10 / x == 1 { i := i + 1; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, x: int) modifies c { var i := 0; while i < 3 modifies if 10 / x == 1 then {c} else {} { i := i + 1; } }"#,
+            ),
+            (2, NOT_VERIFIED, r#"method M(c: C) reads c { }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) reads c.n.n { }"#),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int const k: int var n: C? }"#,
+        &[
+            (0, 0, r#"function F(c: C): int decreases c.x { 1 }"#),
+            (4, 1, r#"function F(c: C): int decreases 10 / c.x { 1 }"#),
+            (
+                4,
+                1,
+                r#"function F(c: C): int requires c.x > 0 decreases 10 / c.x { 1 }"#,
+            ),
+            (
+                0,
+                0,
+                r#"function F(c: C): int reads c requires c.x > 0 decreases 10 / c.x { 1 }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(s: seq<int>, i: int): int decreases s[i] { 1 }"#,
+            ),
+            (
+                0,
+                0,
+                r#"function F(s: seq<int>, i: int): int requires 0 <= i < |s| decreases s[i] { 1 }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(x: nat): nat decreases x, 10 / x { if x > 0 then F(x - 1) else 0 }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(x: nat): nat decreases 10 / (x + 1), x { if x > 0 then F(x - 1) else 0 }"#,
+            ),
+            (4, 1, r#"function F(x: nat): nat decreases 10 / x"#),
+            (
+                4,
+                2,
+                r#"trait T { function F(x: nat): nat decreases 10 / x } class D extends T { function F(x: nat): nat decreases 10 / x { 1 } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"opaque function F(x: nat): nat decreases 10 / x { 1 }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost predicate F(x: nat) decreases 10 / x { true }"#,
+            ),
+            (
+                4,
+                1,
+                r#"twostate function F(c: C): int reads c decreases 10 / old(c.x) { 1 }"#,
+            ),
+            (0, 0, r#"least predicate F(x: nat) { x == 0 || F(x - 1) }"#),
+            (4, 1, r#"greatest lemma L(x: int) decreases 10 / x { }"#),
+            (
+                4,
+                1,
+                r#"twostate lemma L(c: C) decreases 10 / old(c.x) { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(c: C): int reads c ensures F(c) > 0 decreases 10 / c.x { 1 }"#,
+            ),
+            (0, 0, r#"function F(c: C): int reads * decreases c.x { 1 }"#),
+            (
+                4,
+                1,
+                r#"const z: int := 0 function F(c: C): int decreases 10 / z { 1 }"#,
+            ),
+        ],
+    );
+}
+
 /// The well-formedness of `ensures` is checked in the heap after the body.
 #[test]
 fn postconditions_are_well_formed_in_the_final_state() {

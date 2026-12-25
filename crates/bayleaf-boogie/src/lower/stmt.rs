@@ -1513,6 +1513,16 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     check_trait_override_reads(ctx, f, &env, &mut body);
     check_concurrent_fn(ctx, f, &env, &mut body);
+    // Dafny does not check the `reads` clause for the `decreases` clause.
+    let reads_frames = ctx.cur_reads_frames.take();
+    for d in &f.decreases {
+        if let TypedDecreases::Expr(e) = d {
+            let mut dec_obs = Vec::new();
+            wf_expr(ctx, e, &env, None, &mut dec_obs);
+            emit_wf_cmds(ctx, dec_obs, &mut body);
+        }
+    }
+    ctx.cur_reads_frames = reads_frames;
 
     // Determine effective decreases tuple for recursive calls
     let (dec_exprs, dec_tys): (Vec<BoogieExpr>, Vec<Ty>) = if f.decreases.is_empty() {
@@ -3161,6 +3171,15 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         } else {
             pre_cmds.push(BoogieCmd::Assume(req_expr));
         }
+    }
+    let measures = m.decreases.iter().filter_map(|d| match d {
+        TypedDecreases::Expr(e) => Some(e),
+        TypedDecreases::Star(_) => None,
+    });
+    for spec in m.modifies.iter().chain(measures) {
+        let mut spec_obs = Vec::new();
+        wf_expr(ctx, spec, &env, fuel.as_ref(), &mut spec_obs);
+        emit_wf_cmds(ctx, spec_obs, &mut pre_cmds);
     }
     if uses_heap
         && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
