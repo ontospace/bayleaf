@@ -181,7 +181,7 @@ cargo build --release --workspace
 
 ## Architecture
 
-`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 `unsat` cache.
+`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 cache of proof results.
 
 ```mermaid
 flowchart LR
