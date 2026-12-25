@@ -16,14 +16,15 @@ use crate::common::{
     exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    BinderDomain, CompiledProgram, PrintForm, arrow_depth, binder_type_constraints,
-    binders_type_constraints, choose_grounding_ctor, collect_class_traits, collect_conjuncts,
-    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
-    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
-    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
-    extract_binder_domain, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    owner_type_params, print_form, quantifier_domain_parts, sanitize_ident, split_binder_guards,
+    BinderDomain, CompiledProgram, PrintForm, SearchLimit, SearchSyntax, arrow_depth,
+    binder_type_constraints, binders_type_constraints, choose_grounding_ctor, collect_class_traits,
+    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
+    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
+    empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
+    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, print_form, quantifier_domain_parts,
+    sanitize_ident, search_needs_limit, split_binder_guards, split_type_guards,
     stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
@@ -262,7 +263,8 @@ const _dafny = {
   // Shows a string as its characters, because its static type is not a string.
   printValue(v) {
     v = _dafny.unwrap(v);
-    return typeof v === "string" ? _dafny.toString(v) : _dafny.toRawString(v);
+    // Without Unicode characters a string is a host string in Dafny too, and prints as one.
+    return typeof v === "string" && _dafny._unicodeChar ? _dafny.toString(v) : _dafny.toRawString(v);
   },
   print(...args) {
     process.stdout.write(args.map(_dafny.toRawString).join(""));
@@ -3793,6 +3795,12 @@ fn emit_js_coll_domain_step(
     Ok(Some(base + guard_depth))
 }
 
+const JS_SEARCH: SearchSyntax = SearchSyntax {
+    start: "for (let $l = 5; ; $l *= 2) {",
+    count: "let $c = $l;",
+    check: "if ($c === 0) break; $c--;",
+};
+
 type JsDomainBodyFn<'a> = dyn FnMut(&mut JsGen<'_>, &[String]) -> Result<String, String> + 'a;
 
 fn emit_js_domain_loops(
@@ -3806,7 +3814,9 @@ fn emit_js_domain_loops(
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
-    let mut closes: usize = 0;
+    let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
+        .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &JS_SEARCH, &mut opens));
+    let mut closes = usize::from(limit.is_some());
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
@@ -3822,6 +3832,7 @@ fn emit_js_domain_loops(
         } else {
             bname.clone()
         };
+        let loop_start = opens.len();
         let Some(added) = emit_js_domain_step(g, &dom, &cand_var, bty, &mut opens)? else {
             return Ok(None);
         };
@@ -3829,7 +3840,15 @@ fn emit_js_domain_loops(
         if assign_existing {
             opens.push(format!("{bname} = {cand_var};"));
         }
-        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if let Some(limit) = &limit {
+            let (types, others) = split_type_guards(early, &extra);
+            for e in types {
+                opens.push(format!("if (!({})) continue;", js_expr(g, e)?));
+            }
+            limit.count(&g.ctx.fresh_tmp("_count"), loop_start, &mut opens);
+            early = others;
+        }
         if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if (!({})) continue;", js_expr(g, e)?));

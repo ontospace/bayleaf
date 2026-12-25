@@ -849,6 +849,7 @@ pub const JAVA_PRELUDE: &str = r#"
         v = _dafnyUnwrap(v);
         if (v instanceof String st) return st;
         if (!_unicodeChar && v instanceof DafnyChar c) return c.val();
+        if (!_unicodeChar && v instanceof DafnyStr s) return s.rawString();
         return DafnyToString(v);
     }
 

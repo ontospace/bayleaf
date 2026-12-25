@@ -838,6 +838,7 @@ pub const CS_PRELUDE: &str = r#"
         v = _dafnyUnwrap(v);
         if (v is string st) return st;
         if (!_unicodeChar && v is DafnyChar c) return c.Val;
+        if (!_unicodeChar && v is DafnyStr s) return s.RawString();
         return DafnyToString(v);
     }
 

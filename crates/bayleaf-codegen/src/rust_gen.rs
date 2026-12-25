@@ -18,15 +18,16 @@ use crate::common::{
     is_ghost_stmt_in, is_stable_expr,
 };
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, binders_type_constraints, choose_grounding_ctor,
-    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
-    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
-    empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, expr_uses_this, extract_binder_domain, func_is_callable,
-    infer_enclosing_type_args, is_compiled_noop, is_ghost_lhs, is_instance_ref_const,
-    order_emitted_top_consts, owner_type_params, quantifier_domain_parts, sanitize_ident,
-    split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
-    unwrap_single_assign,
+    BinderDomain, CompiledProgram, SearchLimit, SearchSyntax, arrow_depth,
+    binders_type_constraints, choose_grounding_ctor, collect_conjuncts, collect_free_locals,
+    collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
+    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
+    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
+    expr_uses_this, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
+    is_compiled_noop, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
+    owner_type_params, quantifier_domain_parts, sanitize_ident, search_needs_limit,
+    split_binder_guards, split_type_guards, stmts_have_tail_self_call, tail_call_rewrite_args,
+    tail_fn_assign_call, unwrap_single_assign,
 };
 use crate::target_limits::{
     MAX_RUST_BV_WIDTH, object_without_constructor, unsupported_feature, unsupported_operation,
@@ -544,23 +545,40 @@ impl Ord for DafnyBigInt {
 }
 
 // An integer of any size. `S` holds each value that fits in an `i64`, `M` each other value that
-// fits in an `i128`, and `B` only the values that do not fit in an `i128`.
-#[derive(Clone, Debug)]
+// fits in an `i128`, and `B` only the values that do not fit in an `i128`. The enum must stay
+// small, because most values are in `S`.
+#[derive(Debug)]
 enum DafnyInt {
     S(i64),
-    M([u64; 2]),
+    M(Box<i128>),
     B(Rc<DafnyBigInt>),
 }
+impl Clone for DafnyInt {
+    #[inline(always)]
+    fn clone(&self) -> Self { if let Self::S(v) = self { Self::S(*v) } else { self.clone_slow() } }
+}
 impl DafnyInt {
+    #[cold]
+    #[inline(never)]
+    fn clone_slow(&self) -> Self {
+        match self {
+            Self::S(v) => Self::S(*v),
+            Self::M(v) => Self::M(v.clone()),
+            Self::B(v) => Self::B(v.clone()),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn medium(v: i128) -> Self { Self::M(Box::new(v)) }
     #[inline(always)]
     fn from_i128(v: i128) -> Self {
-        if v as i64 as i128 == v { Self::S(v as i64) } else { Self::M([v as u64, (v >> 64) as u64]) }
+        if v as i64 as i128 == v { Self::S(v as i64) } else { Self::medium(v) }
     }
     #[inline(always)]
     fn wide(&self) -> std::option::Option<i128> {
         match self {
             Self::S(v) => std::option::Option::Some(*v as i128),
-            Self::M([low, high]) => std::option::Option::Some(((*high as i64 as i128) << 64) | *low as i128),
+            Self::M(v) => std::option::Option::Some(**v),
             Self::B(_) => std::option::Option::None,
         }
     }
@@ -587,7 +605,7 @@ impl DafnyInt {
     fn is_neg(&self) -> bool {
         match self {
             Self::S(v) => *v < 0,
-            Self::M([_, high]) => (*high as i64) < 0,
+            Self::M(v) => **v < 0,
             Self::B(b) => b.neg,
         }
     }
@@ -6089,6 +6107,12 @@ fn emit_rust_domain_step(
     }
 }
 
+const RUST_SEARCH: SearchSyntax = SearchSyntax {
+    start: "for $l in (0..).map(|n| 5_u64 << n) {",
+    count: "let mut $c = $l;",
+    check: "if $c == 0 { break; } $c -= 1;",
+};
+
 type RustDomainBodyFn<'a> = dyn FnMut(&mut RustGen<'_>, &[String]) -> Result<String, String> + 'a;
 
 fn emit_rust_domain_loops(
@@ -6102,7 +6126,9 @@ fn emit_rust_domain_loops(
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
-    let mut closes: usize = 0;
+    let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
+        .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &RUST_SEARCH, &mut opens));
+    let mut closes = usize::from(limit.is_some());
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
@@ -6118,6 +6144,7 @@ fn emit_rust_domain_loops(
         } else {
             bname.clone()
         };
+        let loop_start = opens.len();
         let Some(added) = emit_rust_domain_step(g, &dom, &cand_var, bty, &mut opens)? else {
             return Ok(None);
         };
@@ -6125,7 +6152,15 @@ fn emit_rust_domain_loops(
         if assign_existing {
             opens.push(format!("{bname} = {cand_var}.clone();"));
         }
-        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if let Some(limit) = &limit {
+            let (types, others) = split_type_guards(early, &extra);
+            for e in types {
+                opens.push(format!("if !({}) {{ continue; }}", rust_expr(g, e)?));
+            }
+            limit.count(&g.ctx.fresh_tmp("_count"), loop_start, &mut opens);
+            early = others;
+        }
         if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if !({}) {{ continue; }}", rust_expr(g, e)?));

@@ -1367,6 +1367,9 @@ func DafnyStrRaw(v any) string {
 		if c, ok := v.(DafnyChar); ok {
 			return c.Val()
 		}
+		if s, ok := v.(DafnyStr); ok {
+			return s.RawString()
+		}
 	}
 	return DafnyToString(v)
 }

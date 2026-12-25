@@ -55,6 +55,7 @@ pub fn py_string_lit(s: &str, raw_units: Option<&[u16]>) -> String {
 
 pub const PY_PRELUDE: &str = r#"import math
 import sys
+from itertools import islice as _dafny_islice
 
 _dafny_optimize_wrappers = True
 _dafny_unicode_char = True
@@ -632,7 +633,8 @@ def _dafny_print_str(v):
 # Shows a string as its characters, because its static type is not a string.
 def _dafny_print_value(v):
     v = _dafny_unwrap(v)
-    return _dafny_str(v) if isinstance(v, str) else _dafny_str_raw(v)
+    # Without Unicode characters a string prints as one, whatever its static type is.
+    return _dafny_str(v) if isinstance(v, str) and _dafny_unicode_char else _dafny_str_raw(v)
 
 # Joins the two parts of each surrogate pair, and replaces a part that has no partner.
 def _dafny_join_surrogates(s):
@@ -697,6 +699,12 @@ def _dafny_run_main(main):
     except _DafnyHalt as e:
         _dafny_print("[Program halted] " + str(e) + "\n")
         sys.exit(1)
+
+def _dafny_search_limits():
+    limit = 5
+    while True:
+        yield limit
+        limit *= 2
 
 def _dafny_next_or_err(it, msg="let-such-that found no witness"):
     try:

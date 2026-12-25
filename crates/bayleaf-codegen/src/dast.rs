@@ -923,6 +923,74 @@ pub fn split_binder_guards<'a, S: std::hash::BuildHasher>(
     (now, deferred)
 }
 
+/// The target's code for a search with a limit. `$l` is the limit and `$c` counts down one loop.
+pub struct SearchSyntax {
+    pub start: &'static str,
+    pub count: &'static str,
+    pub check: &'static str,
+}
+
+/// Adds Dafny's limit to the loops of a `:|` search.
+///
+/// An endless inner loop would never give the outer loops their next value. For that reason each
+/// loop tries only 5 values at first, and the search starts again with twice as many.
+pub struct SearchLimit {
+    var: String,
+    syntax: &'static SearchSyntax,
+}
+
+impl SearchLimit {
+    pub fn start(var: String, syntax: &'static SearchSyntax, opens: &mut Vec<String>) -> Self {
+        opens.push(syntax.start.replace("$l", &var));
+        Self { var, syntax }
+    }
+
+    /// `loop_start` is the index in `opens` of the loop to limit, and `opens` ends in its body.
+    pub fn count(&self, counter: &str, loop_start: usize, opens: &mut Vec<String>) {
+        let text = |template: &str| template.replace("$l", &self.var).replace("$c", counter);
+        opens.insert(loop_start, text(self.syntax.count));
+        opens.push(text(self.syntax.check));
+    }
+}
+
+/// Whether Dafny limits the loops of a search: it has more than one variable, and one is unbounded.
+#[must_use]
+pub fn search_needs_limit(
+    cp: &CompiledProgram<'_>,
+    binders: &[(LocalId, String, Ty)],
+    conjuncts: &[&TypedExpr],
+    type_constraints: &[TypedExpr],
+) -> bool {
+    let mut rem = conjuncts.to_vec();
+    let mut unbounded = false;
+    for (idx, (id, _, ty)) in binders.iter().enumerate() {
+        let unbound: HashSet<LocalId> = binders[idx..].iter().map(|b| b.0).collect();
+        let later: HashSet<LocalId> = binders[idx + 1..].iter().map(|b| b.0).collect();
+        let Some((domain, next)) = extract_binder_domain(&rem, *id, ty, &unbound, cp, true) else {
+            return false;
+        };
+        unbounded |= matches!(
+            domain,
+            BinderDomain::IntFrom { .. }
+                | BinderDomain::IntUpTo { .. }
+                | BinderDomain::IntUnbounded
+        );
+        rem = split_binder_guards(next, type_constraints, &later).1;
+    }
+    unbounded && binders.len() > 1
+}
+
+/// Splits `guards` into type constraints, which Dafny tests before it counts a value, and others.
+#[must_use]
+pub fn split_type_guards<'a>(
+    guards: Vec<&'a TypedExpr>,
+    type_constraints: &[TypedExpr],
+) -> (Vec<&'a TypedExpr>, Vec<&'a TypedExpr>) {
+    guards
+        .into_iter()
+        .partition(|c| type_constraints.iter().any(|t| std::ptr::eq(t, *c)))
+}
+
 fn find_bound<'a, S: std::hash::BuildHasher>(
     edges: &[(&'a TypedExpr, bool, &'a TypedExpr)],
     var_id: LocalId,

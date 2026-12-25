@@ -9,8 +9,9 @@ use crate::common::CodeWriter;
 use crate::cs_gen::{CsGen, cs_default, cs_expr, cs_is_type_expr, emit_stmt};
 use crate::cs_runtime::{cs_ident, cs_member_ident};
 use crate::dast::{
-    BinderDomain, binders_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
+    BinderDomain, SearchLimit, SearchSyntax, binders_type_constraints, collect_conjuncts,
+    empty_collection_quantifier, extract_binder_domain, quantifier_domain_parts,
+    search_needs_limit, split_binder_guards, split_type_guards, unwrap_single_assign,
 };
 
 fn emit_cs_int_domain_step(
@@ -155,6 +156,12 @@ fn emit_cs_domain_step(
     Ok(())
 }
 
+const CS_SEARCH: SearchSyntax = SearchSyntax {
+    start: "for (long $l = 5; ; $l *= 2) {",
+    count: "long $c = $l;",
+    check: "if ($c == 0) break; $c--;",
+};
+
 type CsDomainBodyFn<'a> = dyn FnMut(&mut CsGen<'_>, &[String]) -> Result<String, String> + 'a;
 
 fn emit_cs_domain_loops(
@@ -168,6 +175,8 @@ fn emit_cs_domain_loops(
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
+    let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
+        .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &CS_SEARCH, &mut opens));
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
@@ -179,10 +188,19 @@ fn emit_cs_domain_loops(
         let later_unbound: HashSet<LocalId> =
             binders[idx + 1..].iter().map(|(id, _, _)| *id).collect();
         let cand_var = g.ctx.fresh_tmp("_cand");
+        let loop_start = opens.len();
         emit_cs_domain_step(g, &dom, &cand_var, bty, &mut opens)?;
         let decl = if assign_existing { "" } else { "object? " };
         opens.push(format!("{decl}{bname} = {cand_var};"));
-        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if let Some(limit) = &limit {
+            let (types, others) = split_type_guards(early, &extra);
+            for e in types {
+                opens.push(format!("if (!DafnyBool({})) continue;", cs_expr(g, e)?));
+            }
+            limit.count(&g.ctx.fresh_tmp("_count"), loop_start, &mut opens);
+            early = others;
+        }
         if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if (!DafnyBool({})) continue;", cs_expr(g, e)?));
@@ -198,7 +216,7 @@ fn emit_cs_domain_loops(
         .map(|e| Ok(format!("DafnyBool({})", cs_expr(g, e)?)))
         .collect::<Result<_, String>>()?;
     let inner = inner_body(g, &guard_parts)?;
-    let close_str = "} ".repeat(binders.len());
+    let close_str = "} ".repeat(binders.len() + usize::from(limit.is_some()));
     Ok(Some(format!("{} {inner} {close_str}", opens.join(" "))))
 }
 

@@ -6,7 +6,8 @@ use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
     BinderDomain, binders_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    extract_binder_domain, quantifier_domain_parts, split_binder_guards, unwrap_single_assign,
+    extract_binder_domain, quantifier_domain_parts, search_needs_limit, split_binder_guards,
+    split_type_guards, unwrap_single_assign,
 };
 use crate::py_gen::{
     PyGen, emit_py_block_body, emit_py_except, py_bool, py_default, py_expr, py_exprs,
@@ -125,23 +126,46 @@ fn py_domain_iter(
     }
 }
 
+/// What the loops do with the values that they find.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PySearch {
+    /// Use each value.
+    All,
+    /// Stop at the first value of a `:|` expression.
+    Expression,
+    /// Assign the variables of a `:|` statement and stop.
+    Statement,
+}
+
 type PyDomainSteps = (Vec<DomainStep>, Vec<String>);
 
 fn build_py_domain_steps(
     g: &mut PyGen<'_>,
     binders: &[(LocalId, String, Ty)],
     init_conjuncts: Vec<&TypedExpr>,
-    assign_existing: bool,
+    kind: PySearch,
 ) -> Result<Option<PyDomainSteps>, String> {
     let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
-    let mut steps = Vec::with_capacity(binders.len());
+    let assign_existing = kind == PySearch::Statement;
+    let is_search = kind != PySearch::All;
+    let mut steps = Vec::with_capacity(binders.len() + 1);
+    let limit = (is_search && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
+        .then(|| g.ctx.fresh_tmp("_limit"));
+    if let Some(limit) = &limit {
+        steps.push(DomainStep {
+            var: limit.clone(),
+            iter_expr: "_dafny_search_limits()".to_owned(),
+            filters: Vec::new(),
+            assign_to: None,
+        });
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
         let Some((dom, next_rem)) =
-            extract_binder_domain(&rem, *bid, bty, &unbound, g.ctx.cp, assign_existing)
+            extract_binder_domain(&rem, *bid, bty, &unbound, g.ctx.cp, is_search)
         else {
             return Ok(None);
         };
@@ -152,8 +176,20 @@ fn build_py_domain_steps(
         } else {
             bname.clone()
         };
-        let (iter_expr, mut filters) = py_domain_iter(g, &dom, bty, &cand_var)?;
-        let (early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        let (mut iter_expr, mut filters) = py_domain_iter(g, &dom, bty, &cand_var)?;
+        let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if let Some(limit) = &limit {
+            let (types, others) = split_type_guards(early, &extra);
+            for f in filters.drain(..) {
+                iter_expr = format!("{cand_var} for {cand_var} in ({iter_expr}) if ({f})");
+            }
+            for e in types {
+                let f = py_expr(g, e)?;
+                iter_expr = format!("{bname} for {bname} in ({iter_expr}) if ({f})");
+            }
+            iter_expr = format!("_dafny_islice(({iter_expr}), {limit})");
+            early = others;
+        }
         if idx + 1 < binders.len() {
             for e in early {
                 filters.push(py_expr(g, e)?);
@@ -213,7 +249,8 @@ pub fn py_quantifier(
         return Ok(format!("(_dafny_len({}) == 0)", py_expr(g, coll)?));
     }
     let (conjs, check_expr) = quantifier_domain_parts(kind, range, body);
-    let Some((steps, mut rem)) = build_py_domain_steps(g, &exec_binders, conjs, false)? else {
+    let Some((steps, mut rem)) = build_py_domain_steps(g, &exec_binders, conjs, PySearch::All)?
+    else {
         return Err(
             "unbounded quantifier expression is not supported in Python codegen".to_owned(),
         );
@@ -259,7 +296,7 @@ pub fn py_comprehension(
     if let Some(r) = range {
         collect_conjuncts(r, &mut conjs);
     }
-    let Some((steps, rem)) = build_py_domain_steps(g, &exec_binders, conjs, false)? else {
+    let Some((steps, rem)) = build_py_domain_steps(g, &exec_binders, conjs, PySearch::All)? else {
         return Err(
             "unbounded set/map comprehension is not supported in Python codegen".to_owned(),
         );
@@ -307,7 +344,8 @@ pub fn py_let_such_that(
     }
     let mut conjs = Vec::new();
     collect_conjuncts(pred, &mut conjs);
-    let Some((steps, rem)) = build_py_domain_steps(g, &exec_vars, conjs, false)? else {
+    let Some((steps, rem)) = build_py_domain_steps(g, &exec_vars, conjs, PySearch::Expression)?
+    else {
         return Err(
             "executable let-such-that (`:|`) with unbounded domain is not supported in Python codegen"
                 .to_owned(),
@@ -371,7 +409,7 @@ pub fn emit_py_such_that_stmt(
 ) -> Result<(), String> {
     let mut conjs = Vec::new();
     collect_conjuncts(pred, &mut conjs);
-    let Some((steps, rem)) = build_py_domain_steps(g, vars, conjs, true)? else {
+    let Some((steps, rem)) = build_py_domain_steps(g, vars, conjs, PySearch::Statement)? else {
         return Err(
             "executable assign-such-that (`:|`) with unbounded domain is not supported in Python codegen"
                 .to_owned(),
@@ -407,7 +445,7 @@ pub fn emit_py_forall(
         ) => Some((target, value, g.ctx.fresh_tmp("_fa"))),
         _ => None,
     });
-    let Some((steps, rem)) = build_py_domain_steps(g, &binder_info, conjs, false)? else {
+    let Some((steps, rem)) = build_py_domain_steps(g, &binder_info, conjs, PySearch::All)? else {
         return Err("unbounded `forall` statement is not supported in Python codegen".to_owned());
     };
     if let Some((target, value, fa)) = bulk {
