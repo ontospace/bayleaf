@@ -1495,6 +1495,58 @@ fn numbers_and_nulls() {
 }
 
 #[test]
+fn underspecified_types() {
+    check(&[
+        (
+            "method M() { var y := None; } datatype W<X> = None",
+            &[(17, "the type of this variable is underspecified")],
+            &[(17, "the type ('W<?0>') of this variable is underspecified")],
+        ),
+        (
+            "method M() { var y := N; assert y == y; }",
+            &[(17, "the type of this variable is underspecified")],
+            &[(17, "the type ('O<?0>') of this variable is underspecified")],
+        ),
+        (
+            "method M() { var y := N; assert y == N; }",
+            &[(17, "the type of this variable is underspecified")],
+            &[(17, "the type ('O<?0>') of this variable is underspecified")],
+        ),
+        (
+            "method M() { var y := N; print y; }",
+            &[(17, "the type of this variable is underspecified")],
+            &[(17, "the type ('O<?0>') of this variable is underspecified")],
+        ),
+        (
+            "method M() { var y := []; assert |y| == 0; }",
+            &[(17, "the type of this variable is underspecified")],
+            &[(
+                17,
+                "the type ('seq<?0>') of this variable is underspecified",
+            )],
+        ),
+        (
+            "method M() { var y := map[]; }",
+            &[(17, "the type of this variable is underspecified")],
+            &[(
+                17,
+                "the type ('map<?0, ?1>') of this variable is underspecified",
+            )],
+        ),
+        (
+            "method M() { ghost var y; }",
+            &[(23, "the type of this local variable is underspecified")],
+            &[(23, "the type of this local variable is underspecified")],
+        ),
+        (
+            "method M() { var y := *; }",
+            &[(17, "the type of this variable is underspecified")],
+            &[(17, "the type of this variable is underspecified")],
+        ),
+    ]);
+}
+
+#[test]
 fn ordinal_is_not_an_integer_type() {
     check(&[
         (

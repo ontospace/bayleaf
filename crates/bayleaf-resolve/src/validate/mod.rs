@@ -8,6 +8,7 @@ mod meta;
 mod stmts;
 mod traits;
 mod types;
+mod underspecified;
 pub(crate) mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
@@ -18,6 +19,7 @@ use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
 pub use types::validate_pre_finalize;
+pub use underspecified::underspecified_types;
 
 /// Post-resolution semantic validation pass over non-included user declarations.
 pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {

@@ -70,8 +70,14 @@ pub fn resolve_units(
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
+    let underspecified = crate::validate::underspecified_types(&ctx, &pending);
     finalize_program_types(&mut ctx);
     crate::validate::validate_program(&mut ctx, &pending, opts);
+    if ctx.diagnostics.is_empty() {
+        for (span, message) in underspecified {
+            ctx.error(span, message);
+        }
+    }
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
     ctx.program.warnings = ctx.warnings;
