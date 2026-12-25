@@ -695,14 +695,21 @@ impl Parser<'_> {
             return desugar_while_cases(specs, cases, start.merge(self.prev_span()));
         }
         let cond = if self.eat_ellipsis() {
-            None
+            Some(Expr::Wildcard(self.prev_span()))
         } else {
             self.parse_guard("WhileStmt")
         };
         let specs = self.parse_spec_clauses(SpecContext::Loop);
-        let body = self.parse_optional_block();
-        if body.is_none() && !self.eat_ellipsis() {
-            self.check_omitted_body("WhileStmt");
+        let mut body = self.parse_optional_block();
+        if body.is_none() {
+            if self.eat_ellipsis() {
+                body = Some(BlockStmt {
+                    stmts: vec![Stmt::Skeleton(start)],
+                    span: self.prev_span(),
+                });
+            } else {
+                self.check_omitted_body("WhileStmt");
+            }
         }
         Stmt::While {
             cond,

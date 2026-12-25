@@ -9,7 +9,7 @@ use crate::model::hir::{
 };
 use crate::model::scope::{RefinedMethodInfo, ResolverCtx};
 use crate::model::types::{DefId, LocalId, Ty};
-use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::decl_resolve::{PendingUnits, while_template};
 
 use super::meta::{ValidationMeta, attr_is_true_flag, has_attr, is_inc};
 use super::visitor::{HirVisitor, walk_stmt};
@@ -1438,6 +1438,13 @@ fn validate_skeleton_and_loop_decreases(
 
 fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
     for s in stmts {
+        if let Some(at) = while_template(s) {
+            diags.push((
+                at,
+                "skeleton statements are allowed only in refining methods".to_owned(),
+            ));
+            continue;
+        }
         match s {
             Stmt::Skeleton(sp) => {
                 diags.push((

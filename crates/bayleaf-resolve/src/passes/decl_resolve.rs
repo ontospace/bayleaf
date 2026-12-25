@@ -1232,7 +1232,8 @@ fn apply_refinement(
         &ancestor_mods,
         &owner_names,
     );
-    check_refinement_redeclarations(pending, item.mod_idx, &ancestor_mods);
+    let parent_name = item.parent_path.join(".");
+    check_refinement_redeclarations(pending, item.mod_idx, &ancestor_mods, &parent_name);
     if overrides_parent_import {
         clone_inherited_module_members(ctx, pending, item.mod_idx, &ancestor_mods);
     }
@@ -1507,7 +1508,6 @@ fn refine_functions(
                 == orig.return_name.as_ref().map(|i| &i.name);
         let params_compatible = pf.decl.is_refining
             || (!is_replaces
-                && pf.enclosing_datatype.is_none()
                 && return_name_compatible
                 && (pf.decl.params.is_empty()
                     || (pf.decl.params.len() == orig.params.len()
@@ -1537,6 +1537,11 @@ fn refine_functions(
     }
 }
 
+/// The name of a method. Dafny gives the name `_ctor` to a constructor without a name.
+fn method_decl_name(decl: &MethodDecl) -> &str {
+    decl.name.as_ref().map_or("_ctor", |n| n.name.as_str())
+}
+
 fn refine_methods(
     ctx: &mut ResolverCtx,
     pending: &mut PendingUnits,
@@ -1550,7 +1555,7 @@ fn refine_methods(
         ancestor_mods,
         |m| m.mod_idx,
         |m| {
-            let name = m.decl.name.as_ref()?.name.clone();
+            let name = method_decl_name(&m.decl).to_owned();
             let oname = m
                 .enclosing_datatype
                 .and_then(|id| owner_names.get(&id).cloned());
@@ -1562,23 +1567,15 @@ fn refine_methods(
         if pm.mod_idx != child_mod {
             continue;
         }
-        let Some(name) = pm.decl.name.as_ref().map(|n| n.name.clone()) else {
-            continue;
-        };
+        let name = method_decl_name(&pm.decl).to_owned();
         let key = (
             pm.enclosing_datatype
                 .and_then(|id| owner_names.get(&id).cloned()),
-            name.clone(),
+            name,
         );
         let Some(orig) = parent_methods.get(&key) else {
             continue;
         };
-        if orig.body.is_some() && pm.decl.body.is_some() && !pm.decl.is_refining {
-            pending.pre_validation_diags.push((
-                pm.decl.span,
-                format!("member '{name}' already has a body in the refined module"),
-            ));
-        }
         if pm.decl.specs.iter().any(|s| {
             matches!(
                 s,
@@ -1602,12 +1599,7 @@ fn refine_methods(
                 && pm.decl.returns.iter().zip(&orig.returns).all(|(a, b)| {
                     a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
                 }));
-        if !(pm.decl.is_refining
-            || (!is_replaces
-                && (pm.enclosing_datatype.is_none() || orig.body.is_none())
-                && params_match
-                && returns_match))
-        {
+        if !(pm.decl.is_refining || (!is_replaces && params_match && returns_match)) {
             continue;
         }
         if orig.body.is_some()
@@ -1626,7 +1618,10 @@ fn refine_methods(
                 ),
             ));
         }
-        merge_refined_method_decl(&mut pm.decl, orig);
+        let mut errors = Vec::new();
+        merge_refined_method_decl(&mut pm.decl, orig, &mut errors);
+        let errors = errors.into_iter().map(|(at, text)| (at, text.to_owned()));
+        pending.pre_validation_diags.extend(errors);
     }
     for (mid, info) in method_infos {
         if info.is_body_skeleton
@@ -1687,7 +1682,11 @@ fn build_refined_method_info(
     }
 }
 
-fn merge_refined_method_decl(child: &mut MethodDecl, orig: &MethodDecl) {
+fn merge_refined_method_decl(
+    child: &mut MethodDecl,
+    orig: &MethodDecl,
+    errors: &mut Vec<(Span, &'static str)>,
+) {
     if child.params.is_empty() {
         child.params.clone_from(&orig.params);
     }
@@ -1699,10 +1698,9 @@ fn merge_refined_method_decl(child: &mut MethodDecl, orig: &MethodDecl) {
     }
     if child.body.is_none() {
         child.body.clone_from(&orig.body);
-    } else if let (Some(child_blk), Some(orig_blk)) = (&mut child.body, &orig.body)
-        && block_has_skeleton(child_blk)
-    {
-        merge_skeleton_block(child_blk, orig_blk);
+    } else if let (Some(child_blk), Some(orig_blk)) = (&mut child.body, &orig.body) {
+        // Dafny puts an implicit `...;` at the end of each refining body.
+        merge_skeleton_block(child_blk, orig_blk, errors);
     }
     child.specs = merge_refined_specs(&orig.specs, &child.specs);
 }
@@ -1711,6 +1709,7 @@ fn check_refinement_redeclarations(
     pending: &mut PendingUnits,
     child_mod: usize,
     ancestor_mods: &[usize],
+    parent: &str,
 ) {
     let parent_synonyms: HashSet<String> = pending
         .types
@@ -1735,26 +1734,30 @@ fn check_refinement_redeclarations(
             ));
         }
     }
-    let parent_newtype_names: HashSet<String> = pending
-        .newtypes
-        .iter()
-        .filter(|pn| ancestor_mods.contains(&pn.mod_idx))
-        .map(|pn| pn.decl.name.name.clone())
+    let classes = (pending.classes.iter()).map(|p| (p.mod_idx, &p.decl.name, p.decl.is_refining));
+    let traits = (pending.traits.iter()).map(|p| (p.mod_idx, &p.decl.name, p.decl.is_refining));
+    let datatypes =
+        (pending.datatypes.iter()).map(|p| (p.mod_idx, &p.decl.name, p.decl.is_refining));
+    let newtypes = (pending.newtypes.iter()).map(|p| (p.mod_idx, &p.decl.name, p.decl.is_refining));
+    let types: Vec<_> = (classes.chain(traits).chain(datatypes).chain(newtypes)).collect();
+    let parents: HashSet<&str> = (types.iter())
+        .filter(|(module, ..)| ancestor_mods.contains(module))
+        .map(|(_, name, _)| name.name.as_str())
         .collect();
-    for pn in &pending.newtypes {
-        if pn.mod_idx == child_mod
-            && !pn.decl.is_refining
-            && parent_newtype_names.contains(&pn.decl.name.name)
-        {
-            pending.pre_validation_diags.push((
-                pn.decl.span,
-                format!(
-                    "to redeclare and refine declaration '{}' from parent module, you must use refining notation",
-                    pn.decl.name.name
-                ),
-            ));
-        }
-    }
+    let mut errors: Vec<(Span, String)> = (types.iter())
+        .filter(|(module, name, is_refining)| {
+            *module == child_mod && !is_refining && parents.contains(name.name.as_str())
+        })
+        .map(|(_, name, _)| {
+            let name_text = &name.name;
+            let message = format!(
+                "to redeclare and refine declaration '{name_text}' from module '{parent}', you must use the refining (`...`) notation"
+            );
+            (name.span, message)
+        })
+        .collect();
+    errors.sort_by_key(|(at, _)| at.start);
+    pending.pre_validation_diags.extend(errors);
 }
 
 fn extend_unique_ids(dst: &mut Vec<DefId>, src: &[DefId]) {
@@ -1860,27 +1863,36 @@ fn inherit_refined_class_members(
             decl: cloned_decl,
         });
     }
-    let existing_child_fn_names: HashSet<String> =
-        ctx.class_decl(pc.id).map_or_else(HashSet::new, |c| {
-            c.functions
+    inherit_members_by_name(ctx, pc.id, orig.id);
+}
+
+/// Adds the members of the refined type that the refining type does not declare again.
+fn inherit_members_by_name(ctx: &mut ResolverCtx, child: DefId, parent: DefId) {
+    let new_ids =
+        |parent_ids: &[DefId], child_ids: &[DefId], name: &dyn Fn(DefId) -> Option<String>| {
+            let declared: HashSet<String> = child_ids.iter().filter_map(|&id| name(id)).collect();
+            let is_new = |id: &DefId| name(*id).is_none_or(|n| !declared.contains(&n));
+            parent_ids
                 .iter()
-                .filter_map(|fid| ctx.function(*fid).map(|f| f.name.clone()))
-                .collect()
-        });
-    if let Some(orig_hir) = ctx.class_decl(orig.id).cloned() {
-        let extra_fids: Vec<DefId> = orig_hir
-            .functions
-            .into_iter()
-            .filter(|&fid| {
-                ctx.function(fid)
-                    .is_none_or(|f| !existing_child_fn_names.contains(&f.name))
-            })
-            .collect();
-        if let Some(child_hir) = ctx.program.classes.iter_mut().find(|c| c.id == pc.id) {
-            extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-            extend_unique_ids(&mut child_hir.functions, &extra_fids);
-            extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-        }
+                .copied()
+                .filter(is_new)
+                .collect::<Vec<_>>()
+        };
+    let (parent_consts, parent_functions, parent_methods) = owner_member_slices(ctx, parent);
+    let (child_consts, child_functions, child_methods) = owner_member_slices(ctx, child);
+    let consts = new_ids(parent_consts, child_consts, &|id| {
+        ctx.const_decl(id).map(|c| c.name.clone())
+    });
+    let functions = new_ids(parent_functions, child_functions, &|id| {
+        ctx.function(id).map(|f| f.name.clone())
+    });
+    let methods = new_ids(parent_methods, child_methods, &|id| {
+        ctx.method(id).map(|m| m.name.clone())
+    });
+    if let Some((child_consts, child_functions, child_methods)) = owner_members_mut(ctx, child) {
+        extend_unique_ids(child_consts, &consts);
+        extend_unique_ids(child_functions, &functions);
+        extend_unique_ids(child_methods, &methods);
     }
 }
 
@@ -1968,14 +1980,7 @@ fn refine_datatypes(
             if pd.decl.extends.is_empty() {
                 pd.decl.extends = orig.decl.extends.clone();
             }
-            if let (Some(orig_hir), Some(child_hir)) = (
-                ctx.datatype(orig.id).cloned(),
-                ctx.program.datatypes.iter_mut().find(|d| d.id == pd.id),
-            ) {
-                extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-                extend_unique_ids(&mut child_hir.functions, &orig_hir.functions);
-                extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-            }
+            inherit_members_by_name(ctx, pd.id, orig.id);
         }
     }
 }
@@ -2011,7 +2016,6 @@ fn refine_newtypes(
             if pn.decl.witness.is_none() {
                 pn.decl.witness = orig.decl.witness.clone();
             }
-            let orig_hir = ctx.newtype(orig.id).cloned();
             let allocated_binder = if let Some(b) = pn.decl.constraint_binder.clone()
                 && let Some(child_base) = ctx
                     .newtype(pn.id)
@@ -2032,17 +2036,12 @@ fn refine_newtypes(
             } else {
                 None
             };
-            if let (Some(orig_hir), Some(child_hir)) = (
-                orig_hir,
-                ctx.program.newtypes.iter_mut().find(|n| n.id == pn.id),
-            ) {
-                if child_hir.binder.is_none() {
-                    child_hir.binder = allocated_binder;
-                }
-                extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-                extend_unique_ids(&mut child_hir.functions, &orig_hir.functions);
-                extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
+            if let Some(child_hir) = ctx.program.newtypes.iter_mut().find(|n| n.id == pn.id)
+                && child_hir.binder.is_none()
+            {
+                child_hir.binder = allocated_binder;
             }
+            inherit_members_by_name(ctx, pn.id, orig.id);
         }
     }
 }
@@ -2078,14 +2077,7 @@ fn refine_traits(
             if pt.decl.extends.is_empty() {
                 pt.decl.extends = orig.decl.extends.clone();
             }
-            if let (Some(orig_hir), Some(child_hir)) = (
-                ctx.trait_decl(orig.id).cloned(),
-                ctx.program.traits.iter_mut().find(|t| t.id == pt.id),
-            ) {
-                extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-                extend_unique_ids(&mut child_hir.functions, &orig_hir.functions);
-                extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-            }
+            inherit_members_by_name(ctx, pt.id, orig.id);
         }
     }
 }
@@ -2447,7 +2439,12 @@ fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
         return true;
     }
     match stmt {
-        bayleaf_syntax::Stmt::Skeleton(_) | bayleaf_syntax::Stmt::New(_) => true,
+        bayleaf_syntax::Stmt::Skeleton(_)
+        | bayleaf_syntax::Stmt::New(_)
+        | bayleaf_syntax::Stmt::While {
+            cond: Some(bayleaf_syntax::Expr::Wildcard(_)),
+            ..
+        } => true,
         bayleaf_syntax::Stmt::Block(b) => block_has_skeleton(b),
         bayleaf_syntax::Stmt::If {
             cond,
@@ -2469,14 +2466,34 @@ fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
     }
 }
 
+/// The span of a loop that leaves out its guard or its body with `...`.
+#[must_use]
+pub fn while_template(stmt: &bayleaf_syntax::Stmt) -> Option<Span> {
+    let bayleaf_syntax::Stmt::While {
+        cond, body, span, ..
+    } = stmt
+    else {
+        return None;
+    };
+    // The parser puts the location of the loop into a body `...`.
+    let is_dots = |s: &bayleaf_syntax::Stmt| matches!(s, bayleaf_syntax::Stmt::Skeleton(at) if at.start == span.start);
+    (matches!(cond, Some(bayleaf_syntax::Expr::Wildcard(_)))
+        || (body.as_ref()).is_some_and(|b| b.stmts.iter().any(is_dots)))
+    .then_some(*span)
+}
+
 fn block_has_skeleton(blk: &bayleaf_syntax::BlockStmt) -> bool {
     blk.stmts.iter().any(stmt_has_skeleton)
 }
 
-fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax::Stmt) {
+fn merge_skeleton_stmt(
+    child: &mut bayleaf_syntax::Stmt,
+    parent: &bayleaf_syntax::Stmt,
+    errors: &mut Vec<(Span, &'static str)>,
+) {
     match (child, parent) {
         (bayleaf_syntax::Stmt::Block(cb), bayleaf_syntax::Stmt::Block(pb)) => {
-            merge_skeleton_block(cb, pb);
+            merge_skeleton_block(cb, pb, errors);
         }
         (
             bayleaf_syntax::Stmt::If {
@@ -2495,9 +2512,9 @@ fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax
             if cc.is_none() || matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
                 cc.clone_from(pc);
             }
-            merge_skeleton_block(ct, pt);
+            merge_skeleton_block(ct, pt, errors);
             if let (Some(ce_s), Some(pe_s)) = (ce.as_deref_mut(), pe.as_deref()) {
-                merge_skeleton_stmt(ce_s, pe_s);
+                merge_skeleton_stmt(ce_s, pe_s, errors);
             } else if ce.is_none() {
                 ce.clone_from(pe);
             }
@@ -2507,7 +2524,7 @@ fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax
                 cond: cc,
                 specs: cs,
                 body: cb,
-                ..
+                span,
             },
             bayleaf_syntax::Stmt::While {
                 cond: pc,
@@ -2516,14 +2533,24 @@ fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax
                 ..
             },
         ) => {
-            if cc.is_none() || matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
+            if matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
                 cc.clone_from(pc);
             }
             *cs = merge_refined_specs(ps, cs);
-            if let (Some(cb_blk), Some(pb_blk)) = (cb.as_mut(), pb.as_ref()) {
-                merge_skeleton_block(cb_blk, pb_blk);
-            } else if cb.is_none() {
-                cb.clone_from(pb);
+            match (cb.as_mut(), pb.as_ref()) {
+                (Some(cb), Some(pb)) => merge_skeleton_block(cb, pb, errors),
+                (Some(cb), None) => {
+                    let empty = bayleaf_syntax::BlockStmt {
+                        stmts: Vec::new(),
+                        span: cb.span,
+                    };
+                    merge_skeleton_block(cb, &empty, errors);
+                }
+                (None, Some(_)) => errors.push((
+                    *span,
+                    "while template must have a body if the inherited while statement does",
+                )),
+                (None, None) => {}
             }
         }
         _ => {}
@@ -2592,7 +2619,11 @@ fn collect_ast_var_decl_names(stmts: &[bayleaf_syntax::Stmt], out: &mut HashSet<
     }
 }
 
-fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_syntax::BlockStmt) {
+fn merge_skeleton_block(
+    child: &mut bayleaf_syntax::BlockStmt,
+    parent: &bayleaf_syntax::BlockStmt,
+    errors: &mut Vec<(Span, &'static str)>,
+) {
     if let Some(c_new) = child
         .stmts
         .iter()
@@ -2608,20 +2639,20 @@ fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_
         let c_post = &child.stmts[c_new + 1..];
         let new_stmt = child.stmts[c_new].clone();
         let merged_pre = if c_pre.iter().any(stmt_has_skeleton) {
-            merge_skeleton_stmts(c_pre, p_pre)
+            merge_skeleton_stmts(c_pre, p_pre, errors)
         } else {
             let mut v = p_pre.to_vec();
             v.extend(c_pre.iter().cloned());
             v
         };
-        let merged_post = merge_skeleton_stmts(c_post, p_post);
+        let merged_post = merge_skeleton_stmts(c_post, p_post, errors);
         let mut out = merged_pre;
         out.push(new_stmt);
         out.extend(merged_post);
         child.stmts = out;
         return;
     }
-    child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts);
+    child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts, errors);
 }
 
 fn copy_parent_stmts_until(
@@ -2639,9 +2670,33 @@ fn copy_parent_stmts_until(
     }
 }
 
+/// The first inherited statement from `from` on that the statement after a `...;` can replace.
+fn inherited_match(
+    next: &bayleaf_syntax::Stmt,
+    parent_stmts: &[bayleaf_syntax::Stmt],
+    from: usize,
+) -> Option<usize> {
+    let p_len = parent_stmts.len();
+    if is_assert_skeleton(next) {
+        (from..p_len).find(|&j| {
+            matches!(
+                parent_stmts[j],
+                bayleaf_syntax::Stmt::Assume { .. } | bayleaf_syntax::Stmt::Assert { .. }
+            )
+        })
+    } else if is_assume_skeleton(next) {
+        (from..p_len).find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
+    } else if stmt_has_skeleton(next) {
+        (from..p_len).find(|&j| is_control_match(next, &parent_stmts[j]))
+    } else {
+        None
+    }
+}
+
 fn merge_skeleton_stmts(
     child_stmts: &[bayleaf_syntax::Stmt],
     parent_stmts: &[bayleaf_syntax::Stmt],
+    errors: &mut Vec<(Span, &'static str)>,
 ) -> Vec<bayleaf_syntax::Stmt> {
     let mut out = Vec::with_capacity(child_stmts.len() + parent_stmts.len());
     let mut p_idx = 0_usize;
@@ -2652,24 +2707,7 @@ fn merge_skeleton_stmts(
                 rest.iter()
                     .find(|s| !matches!(s, bayleaf_syntax::Stmt::Skeleton(_)))
             });
-            let stop_at = next_non_skel.and_then(|next| {
-                if is_assert_skeleton(next) {
-                    (p_idx..p_len).find(|&j| {
-                        matches!(
-                            parent_stmts[j],
-                            bayleaf_syntax::Stmt::Assume { .. }
-                                | bayleaf_syntax::Stmt::Assert { .. }
-                        )
-                    })
-                } else if is_assume_skeleton(next) {
-                    (p_idx..p_len)
-                        .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
-                } else if stmt_has_skeleton(next) {
-                    (p_idx..p_len).find(|&j| is_control_match(next, &parent_stmts[j]))
-                } else {
-                    None
-                }
-            });
+            let stop_at = next_non_skel.and_then(|next| inherited_match(next, parent_stmts, p_idx));
             copy_parent_stmts_until(parent_stmts, &mut p_idx, stop_at.unwrap_or(p_len), &mut out);
             continue;
         }
@@ -2734,8 +2772,13 @@ fn merge_skeleton_stmts(
         if stmt_has_skeleton(&stmt)
             && let Some(pos) = (p_idx..p_len).find(|&j| is_control_match(&stmt, &parent_stmts[j]))
         {
-            merge_skeleton_stmt(&mut stmt, &parent_stmts[pos]);
+            merge_skeleton_stmt(&mut stmt, &parent_stmts[pos], errors);
             p_idx = pos + 1;
+        } else if let Some(at) = while_template(&stmt) {
+            errors.push((
+                at,
+                "while-statement template does not match inherited statement",
+            ));
         }
         out.push(stmt);
     }
