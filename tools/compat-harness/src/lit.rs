@@ -289,8 +289,10 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             {
                 extra_flags.push("--allow-warnings".to_owned());
             }
-            if expects_verify_err && !has_flag(&extra_flags, "--verification-time-limit") {
-                extra_flags.push("--verification-time-limit:5".to_owned());
+            if !has_flag(&extra_flags, "--verification-time-limit") {
+                // lit.site.cfg gives each proof 300 s. An expected failure needs no long search.
+                let limit = if expects_verify_err { 5 } else { 300 };
+                extra_flags.push(format!("--verification-time-limit:{limit}"));
             }
             items.push(LitVerifyItem {
                 suite,
