@@ -938,7 +938,7 @@ impl<'a> ReachBuilder<'a> {
                     let s = &self.prog.subsets[idx];
                     self.visit_ty(&s.base);
                     self.visit_expr(&s.constraint);
-                    if let bayleaf_resolve::TypedWitness::Expr(w) = &s.witness {
+                    if let Some(w) = s.witness.expr() {
                         self.visit_expr(w);
                     }
                 }
@@ -957,7 +957,7 @@ impl<'a> ReachBuilder<'a> {
                     if let Some(c) = &n.constraint {
                         self.visit_expr(c);
                     }
-                    if let bayleaf_resolve::TypedWitness::Expr(w) = &n.witness {
+                    if let Some(w) = n.witness.expr() {
                         self.visit_expr(w);
                     }
                 }
@@ -3317,7 +3317,8 @@ fn emit_witness_wf_proc(
     let mut cmds = Vec::new();
     match witness {
         bayleaf_resolve::TypedWitness::Star => return,
-        bayleaf_resolve::TypedWitness::Expr(w_expr) => {
+        bayleaf_resolve::TypedWitness::Expr(w_expr)
+        | bayleaf_resolve::TypedWitness::Ghost(w_expr) => {
             let env = HashMap::new();
             let mut wf_guards = Vec::new();
             wf_expr(ctx, w_expr, &env, None, &mut wf_guards);

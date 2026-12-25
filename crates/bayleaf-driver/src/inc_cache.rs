@@ -233,6 +233,7 @@ fn hash_verification_options(h: &mut Sha256, opts: &DafnyOptions) {
         QuantifierSyntax::Version4 => 1,
     });
     h.update_bool(opts.type_system_refresh);
+    h.update_bool(opts.general_newtypes);
     h.update_u8(match opts.general_traits {
         GeneralTraits::Legacy => 0,
         GeneralTraits::Datatype => 1,

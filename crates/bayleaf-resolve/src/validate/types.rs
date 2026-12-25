@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{BinOp, Expr, UnOp};
@@ -6,10 +6,12 @@ use bayleaf_syntax::{BinOp, Expr, UnOp};
 use crate::model::datatypes::{
     DatatypeRules, DefaultValue, DefaultValues, EqualitySupport, has_default,
 };
+use crate::model::hir::TypeParamHir;
 use crate::model::hir::{
     DatatypeHir, NewtypeHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
+    TypedWitness,
 };
-use crate::model::scope::ResolverCtx;
+use crate::model::scope::{ResolverCtx, TypeDef};
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::TypeUnifier;
 use crate::passes::decl_resolve::PendingUnits;
@@ -62,6 +64,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
         collect_ty_proxies(&ctx.unifier, &f.return_ty, &mut param_proxies);
         let mut checker = PreFinalizeChecker {
             unifier: &ctx.unifier,
+            type_system_refresh: ctx.type_system_refresh,
             param_proxies: &param_proxies,
             diags: &mut diags,
         };
@@ -94,6 +97,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
         }
         let mut checker = PreFinalizeChecker {
             unifier: &ctx.unifier,
+            type_system_refresh: ctx.type_system_refresh,
             param_proxies: &param_proxies,
             diags: &mut diags,
         };
@@ -108,6 +112,48 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
     }
 
     let empty = HashSet::new();
+    let mut checker = PreFinalizeChecker {
+        unifier: &ctx.unifier,
+        type_system_refresh: ctx.type_system_refresh,
+        param_proxies: &empty,
+        diags: &mut diags,
+    };
+    let subsets = ctx.program.subsets.iter();
+    let newtypes = ctx.program.newtypes.iter();
+    let constraints = subsets
+        .map(|s| (s.span, Some(&s.constraint), &s.witness))
+        .chain(newtypes.map(|n| (n.span, n.constraint.as_ref(), &n.witness)));
+    for (span, constraint, witness) in constraints {
+        if is_inc(pending, span) {
+            continue;
+        }
+        let witness = match witness {
+            TypedWitness::Expr(e) | TypedWitness::Ghost(e) => Some(e),
+            TypedWitness::Default | TypedWitness::Star => None,
+        };
+        for e in constraint.into_iter().chain(witness) {
+            checker.visit_expr(e);
+        }
+    }
+    for d in &ctx.program.datatypes {
+        if is_inc(pending, d.span) {
+            continue;
+        }
+        for default in (d.ctors.iter())
+            .flat_map(|c| &c.params)
+            .filter_map(|p| p.default.as_ref())
+        {
+            checker.visit_expr(default);
+        }
+    }
+    for c in &ctx.program.classes {
+        if !is_inc(pending, c.span) {
+            for s in c.iterator_body.iter().flatten() {
+                checker.visit_stmt(s);
+            }
+        }
+    }
+
     for c in &ctx.program.consts {
         if c.is_included || is_inc(pending, c.span) {
             continue;
@@ -115,6 +161,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
         if let Some(init) = &c.init {
             let mut checker = PreFinalizeChecker {
                 unifier: &ctx.unifier,
+                type_system_refresh: ctx.type_system_refresh,
                 param_proxies: &empty,
                 diags: &mut diags,
             };
@@ -129,6 +176,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
 
 struct PreFinalizeChecker<'a> {
     unifier: &'a TypeUnifier,
+    type_system_refresh: bool,
     param_proxies: &'a HashSet<u32>,
     diags: &'a mut Vec<(Span, String)>,
 }
@@ -144,6 +192,44 @@ impl PreFinalizeChecker<'_> {
                 format!("the type ('{resolved}') of this variable or expression is underspecified"),
             ));
         }
+    }
+
+    /// Checks that the type `to` in `e as to` or `e is to` has all its type arguments.
+    fn check_cast(&mut self, from: &Ty, to: &Ty, is_test: bool, span: Span) {
+        let to = self.unifier.resolve(to);
+        if !has_non_numeric_proxy_excluding(self.unifier, &to, self.param_proxies)
+            || has_error_ty(&to)
+        {
+            return;
+        }
+        // Another error tells that this type is not allowed.
+        let is_reference = matches!(
+            to.unwrap_subset_base(),
+            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. }
+        );
+        if !is_reference && !is_test {
+            return;
+        }
+        let mut name = String::new();
+        for c in to.to_string().chars() {
+            if !(c.is_ascii_digit() && name.ends_with('?')) {
+                name.push(c);
+            }
+        }
+        let from = self.unifier.resolve(from);
+        let message = match (self.type_system_refresh, is_test) {
+            (true, true) => "the type of this is-expression is underspecified".to_owned(),
+            (true, false) => {
+                format!("the type ('{name}') of this variable or expression is underspecified")
+            }
+            (false, true) => format!(
+                "type test for type '{name}' must be from an expression assignable to it (got '{from}')"
+            ),
+            (false, false) => format!(
+                "type cast to reference type '{name}' must be from an expression assignable to it (got '{from}')"
+            ),
+        };
+        self.diags.push((span, message));
     }
 
     fn check_subset_args(&mut self, ty: &Ty, span: Span) {
@@ -225,6 +311,12 @@ impl HirVisitor for PreFinalizeChecker<'_> {
                 for b in binders {
                     self.check_ty(&b.ty, b.span);
                 }
+            }
+            TypedExprKind::Cast { expr: from, to } => {
+                self.check_cast(&from.ty, to, false, expr.span);
+            }
+            TypedExprKind::IsType { expr: from, target } => {
+                self.check_cast(&from.ty, target, true, expr.span);
             }
             TypedExprKind::ConstRef(..) => {
                 if matches!(
@@ -409,11 +501,63 @@ fn has_subset_arg_proxy(unifier: &TypeUnifier, ty: &Ty, param_proxies: &HashSet<
 pub(super) fn validate_types(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
+    meta: &ValidationMeta,
     diags: &mut Vec<(Span, String)>,
 ) {
+    check_declared_types(ctx, pending, meta, diags);
     check_datatype_positivity(ctx, pending, diags);
     check_datatype_shared_destructors(ctx, pending, diags);
     validate_newtype_native_types(ctx, pending, diags);
+}
+
+/// Checks the types that a type declaration uses. The check of the bodies does the other types.
+fn check_declared_types(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    diags: &mut Vec<(Span, String)>,
+) {
+    let program = &ctx.program;
+    let mut check = |ty: &Ty, is_ghost: bool, span: Span| {
+        if !is_inc(pending, span) {
+            check_ty_args_constraints(ctx, meta, ty, is_ghost, span, diags);
+        }
+    };
+    for datatype in &program.datatypes {
+        for field in datatype.ctors.iter().flat_map(|c| &c.params) {
+            check(&field.ty, field.is_ghost, field.span);
+        }
+        for parent in &datatype.extends {
+            check(parent, false, datatype.span);
+        }
+    }
+    let classes = program
+        .classes
+        .iter()
+        .map(|c| (&c.fields, &c.extends, c.span));
+    let traits = program
+        .traits
+        .iter()
+        .map(|t| (&t.fields, &t.extends, t.span));
+    for (fields, extends, span) in classes.chain(traits) {
+        for field in fields {
+            check(&field.ty, field.is_ghost, field.span);
+        }
+        for parent in extends {
+            check(parent, false, span);
+        }
+    }
+    for synonym in &pending.types {
+        let types = &ctx.modules[synonym.mod_idx].types;
+        if let Some(TypeDef::Synonym { rhs, .. }) = types.get(&synonym.decl.name.name) {
+            check(rhs, false, synonym.decl.name.span);
+        }
+    }
+    for subset in &pending.subsets {
+        if let Some(decl) = ctx.subset(subset.id) {
+            check(&decl.base, false, subset.decl.name.span);
+        }
+    }
 }
 
 fn check_datatype_positivity(
@@ -554,6 +698,21 @@ fn validate_newtype_native_types(
         let Some(nh) = ctx.newtype(pn.id) else {
             continue;
         };
+        if !ctx.general_newtypes && !is_numeric(&nh.base) {
+            let name = &pn.decl.name;
+            let subject = if ctx.type_system_refresh {
+                format!("a newtype ('{}')", name.name)
+            } else {
+                "newtypes".to_owned()
+            };
+            diags.push((
+                name.span,
+                format!(
+                    "{subject} must be based on some numeric type (got {})",
+                    nh.base
+                ),
+            ));
+        }
         for attr in &pn.decl.attrs {
             if attr.name != "nativeType" {
                 continue;
@@ -792,49 +951,8 @@ fn collect_var_bounds(
     }
 }
 
-pub(super) fn ty_mentions_def_id(ty: &Ty, target: DefId) -> bool {
-    match ty {
-        Ty::Datatype { id, args, .. }
-        | Ty::Class { id, args, .. }
-        | Ty::Trait { id, args, .. }
-        | Ty::Opaque { id, args, .. } => {
-            *id == target || args.iter().any(|a| ty_mentions_def_id(a, target))
-        }
-        Ty::Subset { id, base, args, .. } => {
-            *id == target
-                || ty_mentions_def_id(base, target)
-                || args.iter().any(|a| ty_mentions_def_id(a, target))
-        }
-        Ty::Newtype { id, base, .. } => *id == target || ty_mentions_def_id(base, target),
-        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Array { elem: t, .. } => {
-            ty_mentions_def_id(t, target)
-        }
-        Ty::Map(k, v) | Ty::IMap(k, v) => {
-            ty_mentions_def_id(k, target) || ty_mentions_def_id(v, target)
-        }
-        Ty::Tuple(es) => es.iter().any(|e| ty_mentions_def_id(e, target)),
-        Ty::Arrow { params, ret, .. } => {
-            params.iter().any(|p| ty_mentions_def_id(p, target)) || ty_mentions_def_id(ret, target)
-        }
-        _ => false,
-    }
-}
-
-fn type_param_mapping(dt: &DatatypeHir, args: &[Ty]) -> Vec<(u32, Ty)> {
-    dt.type_params
-        .iter()
-        .map(|tp| tp.id)
-        .zip(args.iter().cloned())
-        .collect()
-}
-
-fn supports_equality_with(
-    meta: &ValidationMeta,
-    ty: &Ty,
-    allow_unbounded_tp: bool,
-    allow_iset_imap: bool,
-) -> bool {
-    let supports = |t| supports_equality_with(meta, t, allow_unbounded_tp, allow_iset_imap);
+pub(super) fn supports_equality(meta: &ValidationMeta, ty: &Ty) -> bool {
+    let supports = |t| supports_equality(meta, t);
     match ty {
         Ty::Bool
         | Ty::Int
@@ -851,15 +969,13 @@ fn supports_equality_with(
         | Ty::Proxy(_)
         | Ty::Error => true,
         Ty::Arrow { .. } | Ty::Ghost(_) => false,
-        Ty::ISet(_) | Ty::IMap(_, _) => allow_iset_imap,
-        Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => supports(t),
-        Ty::Map(k, v) => supports(k) && supports(v),
+        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => supports(t),
+        Ty::Map(k, v) | Ty::IMap(k, v) => supports(k) && supports(v),
         Ty::Tuple(es) => es.iter().all(supports),
         Ty::Newtype { base, .. } | Ty::Subset { base, .. } => supports(base),
         Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.eq),
         Ty::TypeParam { id, name } => {
-            allow_unbounded_tp
-                || !meta.explicit_tp_ids.contains(id)
+            !meta.explicit_tp_ids.contains(id)
                 || name.starts_with("_T")
                 || meta.inferred_eq_tps.contains(id)
                 || meta.has_tp_char(*id, |c| c.eq)
@@ -881,7 +997,7 @@ pub(super) fn supports_equality_operator(
     meta: &ValidationMeta,
     ty: &Ty,
 ) -> bool {
-    if supports_equality_tp_arg(meta, ty) {
+    if supports_equality(meta, ty) {
         return true;
     }
     let Ty::Datatype { id, .. } = ty.unwrap_subset_base() else {
@@ -895,19 +1011,7 @@ pub(super) fn supports_equality_operator(
     compiled_ctors.peek().is_some()
         && compiled_ctors
             .flat_map(|c| &c.params)
-            .all(|p| !p.is_ghost && supports_equality_tp_arg(meta, &p.ty))
-}
-
-pub(super) fn supports_equality(meta: &ValidationMeta, ty: &Ty) -> bool {
-    supports_equality_with(meta, ty, false, false)
-}
-
-pub(super) fn supports_equality_tp_arg(meta: &ValidationMeta, ty: &Ty) -> bool {
-    supports_equality_with(meta, ty, false, true)
-}
-
-pub(super) fn supports_equality_concrete(meta: &ValidationMeta, ty: &Ty) -> bool {
-    supports_equality_with(meta, ty, true, false)
+            .all(|p| !p.is_ghost && supports_equality(meta, &p.ty))
 }
 
 pub(super) fn supports_auto_init(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
@@ -1006,12 +1110,7 @@ fn contains_no_refs_rec(
 ) -> bool {
     match ty {
         Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => false,
-        Ty::Opaque { id, args, .. } => {
-            meta.opaque_chars.get(id).is_some_and(|c| c.no_ref)
-                && args
-                    .iter()
-                    .all(|a| contains_no_refs_rec(ctx, meta, a, in_field, visited))
-        }
+        Ty::Opaque { id, .. } => meta.opaque_chars.get(id).is_some_and(|c| c.no_ref),
         Ty::TypeParam { id, .. } => in_field || meta.has_tp_char(*id, |c| c.no_ref),
         Ty::Seq(t)
         | Ty::Set(t)
@@ -1047,61 +1146,27 @@ fn contains_no_refs_rec(
     }
 }
 
-/// Datatype instances of a finiteness query. Each instance is expanded once.
-#[derive(Default)]
-struct FiniteWalk {
-    on_path: HashSet<DefId>,
-    done: HashMap<DefId, HashSet<Vec<Ty>>>,
-}
-
-/// Whether `ty` is finite. A datatype id that repeats on a path makes the type infinite, also if
-/// the arguments differ.
-pub(super) fn is_finite_ty(ctx: &ResolverCtx, ty: &Ty) -> bool {
-    let mut walk = FiniteWalk::default();
-    if !is_finite_ty_rec(ctx, ty, &mut walk) {
-        return false;
-    }
-    // All reachable instances were expanded, and none is on a cycle. A path can still go from one
-    // instance of an id to another through an instance that was not expanded again. A walk that
-    // starts at the first of the two keeps the id on the path, so it finds the repeat.
-    walk.done
-        .into_iter()
-        .filter(|(_, arg_lists)| arg_lists.len() > 1)
-        .flat_map(|(id, arg_lists)| arg_lists.into_iter().map(move |args| (id, args)))
-        .all(|(id, args)| {
-            let name = String::new();
-            let instance = Ty::Datatype { id, name, args };
-            is_finite_ty_rec(ctx, &instance, &mut FiniteWalk::default())
-        })
-}
-
-fn is_finite_ty_rec(ctx: &ResolverCtx, ty: &Ty, walk: &mut FiniteWalk) -> bool {
-    let ty = ty.unwrap_subset_base();
-    match ty {
-        Ty::Bool | Ty::Char | Ty::BitVec(_) => true,
-        Ty::Newtype { base, .. } if matches!(base.as_ref(), Ty::BitVec(_)) => true,
-        Ty::Datatype { id, args, .. } => {
-            let Some(dt) = ctx.datatype(*id) else {
-                return false;
-            };
-            if dt.is_codatatype || walk.on_path.contains(id) {
-                return false;
-            }
-            if !walk.done.entry(*id).or_default().insert(args.clone()) {
-                return true;
-            }
-            walk.on_path.insert(*id);
-            let mapping = type_param_mapping(dt, args);
-            let ok = dt.ctors.iter().all(|c| {
-                c.params.iter().all(|p| {
-                    let pt = p.ty.substitute_params(&mapping);
-                    !ty_mentions_def_id(&pt, *id) && is_finite_ty_rec(ctx, &pt, walk)
-                })
-            });
-            walk.on_path.remove(id);
-            ok
-        }
+/// Whether compiled code can go through all values of `ty` without a constraint.
+pub(super) fn is_enumerable_ty(ctx: &ResolverCtx, ty: &Ty) -> bool {
+    match ty.unwrap_subset_base() {
+        Ty::Bool | Ty::Char => true,
+        Ty::Newtype { base, .. } => is_enumerable_ty(ctx, base),
+        Ty::Tuple(es) => es.is_empty(),
+        Ty::Datatype { id, .. } => ctx.datatype(*id).is_some_and(|dt| {
+            dt.type_params.is_empty() && dt.ctors.iter().all(|c| c.params.is_empty())
+        }),
         _ => false,
+    }
+}
+
+/// Whether a set of `ty` is finite, also without a constraint on its elements. The heap has
+/// finitely many allocated objects.
+pub(super) fn is_finite_ty(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
+    match ty.unwrap_subset_base() {
+        Ty::Class { .. } | Ty::Array { .. } | Ty::Object { .. } => true,
+        Ty::Trait { id, .. } => meta.datatype_rules.is_reference_trait(*id),
+        Ty::Set(t) | Ty::ISet(t) | Ty::Map(t, _) | Ty::IMap(t, _) => is_finite_ty(ctx, meta, t),
+        _ => is_enumerable_ty(ctx, ty),
     }
 }
 
@@ -1178,26 +1243,35 @@ pub(super) fn check_ty_args_constraints(
                 check_ty_args_constraints(ctx, meta, a, in_ghost, span, diags);
             }
         }
-        Ty::Seq(t) | Ty::ISet(t) | Ty::Array { elem: t, .. } | Ty::Newtype { base: t, .. } => {
+        Ty::Seq(t) | Ty::Array { elem: t, .. } | Ty::Newtype { base: t, .. } => {
             check_ty_args_constraints(ctx, meta, t, in_ghost, span, diags);
         }
-        Ty::Set(t) | Ty::MultiSet(t) => {
-            if !in_ghost && !supports_equality_concrete(meta, t) {
+        Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => {
+            if !in_ghost && !supports_equality(meta, t) {
+                let kind = match ty {
+                    Ty::Set(_) => "set",
+                    Ty::ISet(_) => "iset",
+                    _ => "multiset",
+                };
                 diags.push((
                     span,
-                    format!("set element type '{t}' must support equality"),
+                    format!("{kind} argument type must support equality (got {t})"),
                 ));
             }
             check_ty_args_constraints(ctx, meta, t, in_ghost, span, diags);
         }
-        Ty::Map(k, v) => {
-            if !in_ghost && !supports_equality_concrete(meta, k) {
-                diags.push((span, format!("map key type '{k}' must support equality")));
+        Ty::Map(k, v) | Ty::IMap(k, v) => {
+            if !in_ghost && !supports_equality(meta, k) {
+                let kind = if matches!(ty, Ty::Map(..)) {
+                    "map"
+                } else {
+                    "imap"
+                };
+                diags.push((
+                    span,
+                    format!("{kind} domain type must support equality (got {k})"),
+                ));
             }
-            check_ty_args_constraints(ctx, meta, k, in_ghost, span, diags);
-            check_ty_args_constraints(ctx, meta, v, in_ghost, span, diags);
-        }
-        Ty::IMap(k, v) => {
             check_ty_args_constraints(ctx, meta, k, in_ghost, span, diags);
             check_ty_args_constraints(ctx, meta, v, in_ghost, span, diags);
         }
@@ -1213,6 +1287,54 @@ pub(super) fn check_ty_args_constraints(
             check_ty_args_constraints(ctx, meta, ret, in_ghost, span, diags);
         }
         _ => {}
+    }
+}
+
+fn is_numeric(ty: &Ty) -> bool {
+    matches!(
+        ty.unwrap_newtype_and_subset_base(),
+        Ty::Int | Ty::Nat | Ty::Real | Ty::Proxy(_) | Ty::Error
+    )
+}
+
+fn mentions_ordinal(ty: &Ty) -> bool {
+    let ty = ty.unwrap_subset_base();
+    let mut found = *ty == Ty::Ordinal;
+    ty.for_each_child(&mut |child| found |= mentions_ordinal(child));
+    found
+}
+
+/// `ORDINAL` cannot be a type argument in the type of a local variable.
+pub(super) fn check_no_ordinal_args(ty: &Ty, span: Span, diags: &mut Vec<(Span, String)>) {
+    ty.unwrap_subset_base().for_each_child(&mut |arg| {
+        if *arg.unwrap_subset_base() == Ty::Ordinal {
+            diags.push((
+                span,
+                "an ORDINAL type is not allowed to be used as a type argument".to_owned(),
+            ));
+        }
+        check_no_ordinal_args(arg, span, diags);
+    });
+}
+
+/// `ORDINAL` cannot be, or be a part of, a type argument of a call. `callee` names what is called.
+pub(super) fn check_no_ordinal_in_call(
+    params: &[TypeParamHir],
+    type_args: &[Ty],
+    callee: &str,
+    span: Span,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for (param, arg) in params.iter().zip(type_args) {
+        if mentions_ordinal(arg) {
+            diags.push((
+                span,
+                format!(
+                    "type parameter '{}' (passed in as '{arg}') to {callee} is not allowed to use ORDINAL",
+                    param.name
+                ),
+            ));
+        }
     }
 }
 
@@ -1234,7 +1356,7 @@ pub(super) fn check_def_type_args(
         if matches!(arg, Ty::Proxy(_) | Ty::Error) {
             continue;
         }
-        if req.eq && !in_ghost && !supports_equality_tp_arg(meta, arg) {
+        if req.eq && !in_ghost && !supports_equality(meta, arg) {
             diags.push((
                 span,
                 format!(
@@ -1296,87 +1418,6 @@ pub(super) fn is_static_subset_of(got: &Ty, target: &Ty) -> bool {
         }
     }
     false
-}
-
-pub(super) fn is_cast_or_is_compatible(ctx: &ResolverCtx, src: &Ty, dst: &Ty) -> bool {
-    let s = src.unwrap_newtype_and_subset_base();
-    let d = dst.unwrap_newtype_and_subset_base();
-    if matches!(s, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. })
-        || matches!(d, Ty::Proxy(_) | Ty::Error | Ty::TypeParam { .. })
-    {
-        return true;
-    }
-    if s == d {
-        return true;
-    }
-    match (s, d) {
-        (
-            Ty::Class {
-                id: i1, args: a1, ..
-            },
-            Ty::Class {
-                id: i2, args: a2, ..
-            },
-        ) if i1 == i2 => {
-            a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| same_class_type_args_compatible(ctx, x, y))
-        }
-        (
-            Ty::Int | Ty::Nat | Ty::Real | Ty::Char | Ty::Ordinal | Ty::BitVec(_),
-            Ty::Int | Ty::Nat | Ty::Real | Ty::Char | Ty::Ordinal | Ty::BitVec(_),
-        )
-        | (
-            Ty::Class { .. } | Ty::Trait { .. } | Ty::Object { .. } | Ty::Array { .. },
-            Ty::Class { .. } | Ty::Trait { .. } | Ty::Object { .. } | Ty::Array { .. },
-        )
-        | (Ty::Trait { .. } | Ty::Object { .. }, _)
-        | (_, Ty::Trait { .. } | Ty::Object { .. }) => true,
-        (
-            Ty::Datatype {
-                id: i1, args: a1, ..
-            },
-            Ty::Datatype {
-                id: i2, args: a2, ..
-            },
-        ) if i1 == i2 => {
-            a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| is_cast_or_is_compatible(ctx, x, y))
-        }
-        _ => false,
-    }
-}
-
-fn same_class_type_args_compatible(ctx: &ResolverCtx, a: &Ty, b: &Ty) -> bool {
-    if a == b || matches!(a, Ty::Proxy(_) | Ty::Error) || matches!(b, Ty::Proxy(_) | Ty::Error) {
-        return true;
-    }
-    if matches!(a, Ty::TypeParam { .. }) || matches!(b, Ty::TypeParam { .. }) {
-        return false;
-    }
-    if !ctx.type_system_refresh
-        && let (
-            Ty::Subset {
-                id: s1, args: sa1, ..
-            },
-            Ty::Subset {
-                id: s2, args: sa2, ..
-            },
-        ) = (a, b)
-        && s1 == s2
-    {
-        return sa1.len() == sa2.len()
-            && sa1
-                .iter()
-                .zip(sa2)
-                .all(|(x, y)| same_class_type_args_compatible(ctx, x, y));
-    }
-    is_cast_or_is_compatible(ctx, a, b)
 }
 
 #[cfg(test)]
@@ -1480,26 +1521,21 @@ mod tests {
 
     #[test]
     fn queries_end_on_layered_and_dense_types() {
-        for (leaf, eq, default, no_refs, finite) in [
-            ("bool", true, true, true, true),
-            ("int", true, true, true, false),
-            ("int -> int", false, true, true, false),
-            ("object", true, false, false, false),
+        for (leaf, eq, default, no_refs) in [
+            ("bool", true, true, true),
+            ("int", true, true, true),
+            ("int -> int", false, true, true),
+            ("object", true, false, false),
         ] {
             for wrap in ["", "Box"] {
                 with_types(&layered(40, wrap, leaf), |ctx, meta| {
                     let ty = datatype_ty(ctx, "L0", Vec::new());
                     assert_eq!(supports_equality(meta, &ty), eq);
-                    assert_eq!(supports_equality_tp_arg(meta, &ty), eq);
-                    assert_eq!(supports_equality_concrete(meta, &ty), eq);
                     // `Box` has a constructor without fields.
                     let has_default = default || !wrap.is_empty();
                     assert_eq!(supports_auto_init(ctx, meta, &ty), has_default);
                     assert_eq!(contains_no_references(ctx, meta, &ty), no_refs);
                     assert_eq!(supports_nonempty(ctx, meta, &ty), has_default);
-                    if wrap.is_empty() {
-                        assert_eq!(is_finite_ty(ctx, &ty), finite);
-                    }
                 });
             }
             with_types(&dense(40, leaf), |ctx, meta| {
@@ -1507,17 +1543,8 @@ mod tests {
                 assert_eq!(supports_equality(meta, &ty), eq);
                 assert_eq!(supports_auto_init(ctx, meta, &ty), default);
                 assert_eq!(contains_no_references(ctx, meta, &ty), no_refs);
-                assert!(!is_finite_ty(ctx, &ty));
             });
         }
-        // `Box` has two instances, so the finite walk also starts at each of them.
-        let src = format!(
-            "{}datatype Top = Top(a: Box<bool>, b: Box<char>, c: L0)\n",
-            layered(40, "", "bool")
-        );
-        with_types(&src, |ctx, _| {
-            assert!(is_finite_ty(ctx, &datatype_ty(ctx, "Top", Vec::new())));
-        });
     }
 
     #[test]
@@ -1749,99 +1776,38 @@ datatype Function = Function(object -> int)
     }
 
     #[test]
-    fn finite_walk_finds_a_repeated_generic_id() {
+    fn finite_types_agree_with_dafny() {
         let src = "
-datatype Box<T> = Box(t: T)
-datatype N = N(b: Box<bool>)
-datatype Twice = Twice(n1: N, n2: N, b: Box<bool>, c: Box<char>)
-datatype Late = Late(n: N, b: Box<N>)
-datatype Early = Early(b: Box<N>, n: N)
+datatype E = A | B
+datatype P = P(b: bool)
+datatype E1<T> = X | Y
+codatatype CE = CA | CB
+type SE = e: E | e == A witness A
+class C {}
+type Op
 ";
-        with_types(src, |ctx, _| {
-            let is_finite = |name: &str| is_finite_ty(ctx, &datatype_ty(ctx, name, vec![]));
-            assert!(is_finite("Twice"));
-            // `N` is finite alone, but below `Box<N>` it repeats the id of `Box`.
-            assert!(!is_finite("Late"));
-            assert!(!is_finite("Early"));
-        });
-    }
-
-    /// The finiteness walk over every path.
-    fn plain_is_finite(ctx: &ResolverCtx, ty: &Ty, path: &mut Vec<DefId>) -> bool {
-        let Ty::Datatype { id, args, .. } = ty else {
-            return matches!(ty, Ty::Bool);
-        };
-        let dt = ctx.datatype(*id).expect("datatype must exist");
-        if dt.is_codatatype || path.contains(id) {
-            return false;
-        }
-        path.push(*id);
-        let mapping = type_param_mapping(dt, args);
-        let ok = dt.ctors.iter().flat_map(|c| &c.params).all(|p| {
-            let pt = p.ty.substitute_params(&mapping);
-            !ty_mentions_def_id(&pt, *id) && plain_is_finite(ctx, &pt, path)
-        });
-        path.pop();
-        ok
-    }
-
-    #[test]
-    fn finite_walk_agrees_with_the_walk_over_every_path() {
-        const LEAVES: [&str; 7] = [
-            "bool",
-            "bool",
-            "bool",
-            "bool",
-            "bool",
-            "object",
-            "int -> int",
-        ];
-        let mut seed = 11_u32;
-        let mut next = |n: u32| {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (seed >> 16) % n
-        };
-        let mut verdicts = [0_usize; 2];
-        for round in 0..300 {
-            let n = 7_u32;
-            let mut src = "datatype Box<T> = Box(t: T)\n\
-                           datatype Two<T> = Two(t: Box<T>, u: T)\n"
-                .to_owned();
-            for d in 0..n {
-                let mut fields = Vec::new();
-                for i in 0..=next(3) {
-                    // Mostly forward edges, and sometimes a back edge.
-                    let to = if next(12) == 0 {
-                        next(n)
-                    } else {
-                        d + 1 + next(3)
-                    };
-                    let ty = if to < n {
-                        match next(4) {
-                            0 => format!("Box<T{to}>"),
-                            1 => format!("Two<T{to}>"),
-                            _ => format!("T{to}"),
-                        }
-                    } else {
-                        LEAVES[next(7) as usize].to_owned()
-                    };
-                    fields.push(format!("f{d}_{i}: {ty}"));
-                }
-                let _ = writeln!(src, "datatype T{d} = K{d}({})", fields.join(", "));
+        with_types(src, |ctx, meta| {
+            let named = |name: &str, args| datatype_ty(ctx, name, args);
+            let enumeration = || named("E", vec![]);
+            for (ty, expected) in [
+                (Ty::Bool, true),
+                (Ty::Char, true),
+                (Ty::Int, false),
+                (Ty::BitVec(3), false),
+                (enumeration(), true),
+                (named("CE", vec![]), true),
+                (named("P", vec![]), false),
+                (named("E1", vec![Ty::Bool]), false),
+                (Ty::Tuple(vec![]), true),
+                (Ty::Tuple(vec![Ty::Bool, Ty::Bool]), false),
+                (Ty::Set(Box::new(enumeration())), true),
+                (Ty::Set(Box::new(Ty::Int)), false),
+                (Ty::Seq(Box::new(Ty::Bool)), false),
+                (Ty::Map(Box::new(Ty::Bool), Box::new(Ty::Int)), true),
+                (Ty::Map(Box::new(Ty::Int), Box::new(Ty::Bool)), false),
+            ] {
+                assert_eq!(is_finite_ty(ctx, meta, &ty), expected, "{ty}");
             }
-            with_types(&src, |ctx, _| {
-                for d in 0..n {
-                    let ty = datatype_ty(ctx, &format!("T{d}"), Vec::new());
-                    let expected = plain_is_finite(ctx, &ty, &mut Vec::new());
-                    assert_eq!(
-                        is_finite_ty(ctx, &ty),
-                        expected,
-                        "round {round}, T{d}:\n{src}"
-                    );
-                    verdicts[usize::from(expected)] += 1;
-                }
-            });
-        }
-        assert!(verdicts.iter().all(|&count| count > 0));
+        });
     }
 }

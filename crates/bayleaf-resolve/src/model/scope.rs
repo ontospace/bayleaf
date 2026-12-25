@@ -115,6 +115,14 @@ pub type SynonymAstEntry = (
     bayleaf_syntax::TypeExpr,
 );
 
+/// The types in `e as target` or `e is target`.
+#[derive(Debug, Clone)]
+pub struct CastTypes {
+    pub operand: Ty,
+    pub target: Ty,
+    pub is_test: bool,
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -132,10 +140,20 @@ pub struct ResolverCtx {
     pub synonym_ast: HashMap<DefId, SynonymAstEntry>,
     pub datatype_owner_mod: HashMap<DefId, usize>,
     pub type_system_refresh: bool,
+    pub general_newtypes: bool,
     pub referrers: bool,
     pub allow_axioms: bool,
     pub included_files: HashSet<FileId>,
     pub report_unresolved_types: bool,
+    /// The operand and the type of each `as` and `is`.
+    pub casts: Vec<CastTypes>,
+    /// Tests of variables that got the type `real` from their first value. In the old resolver of
+    /// Dafny the test can give such a variable another type, so the test is not an error.
+    pub inferred_real_tests: HashSet<Span>,
+    /// Errors that do not stop the later stages of Dafny.
+    pub late_error_spans: HashSet<Span>,
+    /// How many of `diagnostics` come from declarations. The others come from bodies.
+    pub declaration_error_count: usize,
     pub assume_such_that_spans: HashSet<Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
     datatype_idx: HashMap<DefId, usize>,
@@ -177,10 +195,15 @@ impl ResolverCtx {
             synonym_ast: HashMap::new(),
             datatype_owner_mod: HashMap::new(),
             type_system_refresh: false,
+            general_newtypes: false,
             referrers: false,
             allow_axioms: false,
             included_files: HashSet::new(),
             report_unresolved_types: false,
+            casts: Vec::new(),
+            inferred_real_tests: HashSet::new(),
+            late_error_spans: HashSet::new(),
+            declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
             bind_or_return_info: HashMap::new(),
             datatype_idx: HashMap::new(),
@@ -284,6 +307,12 @@ impl ResolverCtx {
 
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(span, msg));
+    }
+
+    /// Reports an error that does not stop the later stages of Dafny.
+    pub fn late_error(&mut self, span: Span, msg: impl Into<String>) {
+        self.late_error_spans.insert(span);
+        self.error(span, msg);
     }
 
     pub fn warning(&mut self, span: Span, msg: impl Into<String>) {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 
 use bayleaf_syntax::ArrowKind;
@@ -126,6 +127,44 @@ impl Ty {
             self.unwrap_newtype_and_subset_base(),
             Self::Int | Self::Nat | Self::BitVec(_) | Self::Ordinal
         )
+    }
+
+    /// Adds the ids of all types in `self` that are not known yet.
+    pub(crate) fn collect_proxy_ids(&self, out: &mut HashSet<u32>) {
+        if let Self::Proxy(id) = self {
+            out.insert(*id);
+        }
+        self.for_each_child(&mut |child| child.collect_proxy_ids(out));
+    }
+
+    pub fn for_each_child(&self, f: &mut dyn FnMut(&Self)) {
+        match self {
+            Self::Seq(t)
+            | Self::Set(t)
+            | Self::ISet(t)
+            | Self::MultiSet(t)
+            | Self::Ghost(t)
+            | Self::Newtype { base: t, .. }
+            | Self::Array { elem: t, .. } => f(t),
+            Self::Map(k, v) | Self::IMap(k, v) => {
+                f(k);
+                f(v);
+            }
+            Self::Arrow { params, ret, .. } => {
+                params.iter().for_each(&mut *f);
+                f(ret);
+            }
+            Self::Subset { base, args, .. } => {
+                f(base);
+                args.iter().for_each(f);
+            }
+            Self::Tuple(args)
+            | Self::Datatype { args, .. }
+            | Self::Opaque { args, .. }
+            | Self::Class { args, .. }
+            | Self::Trait { args, .. } => args.iter().for_each(f),
+            _ => {}
+        }
     }
 
     #[must_use]
@@ -290,17 +329,17 @@ impl fmt::Display for Ty {
                     ArrowKind::Partial => "-->",
                     ArrowKind::Total => "~>",
                 };
+                // One parameter needs parentheses only if it is an arrow or a tuple itself.
                 match params.as_slice() {
-                    [param] if !matches!(param, Self::Arrow { .. } | Self::Tuple(_)) => {
-                        write!(f, "{param}")?;
+                    [p] if !matches!(p.unwrap_ghost(), Self::Arrow { .. } | Self::Tuple(_)) => {
+                        write!(f, "{p} {sym} {ret}")
                     }
                     _ => {
                         f.write_str("(")?;
                         write_comma_separated(f, params)?;
-                        f.write_str(")")?;
+                        write!(f, ") {sym} {ret}")
                     }
                 }
-                write!(f, " {sym} {ret}")
             }
             Self::Datatype { name, args, .. }
             | Self::Subset { name, args, .. }

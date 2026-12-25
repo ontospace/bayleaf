@@ -1,22 +1,20 @@
 use std::collections::{HashMap, HashSet};
 
-use bayleaf_core::{DafnyOptions, Span};
+use bayleaf_core::Span;
 use bayleaf_syntax::{Attribute, Expr, MethodKind, Param, TopDecl};
 
-use crate::model::hir::{TypedExpr, TypedExprKind};
+use crate::model::hir::{FieldHir, TypedExpr, TypedExprKind};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, is_inc};
-use super::types::{supports_auto_init_in_mod, supports_nonempty};
+use super::types::{supports_auto_init, supports_auto_init_in_mod, supports_nonempty};
 use super::visitor::{HirVisitor, walk_expr};
 
 pub(super) fn validate_declarations(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
-    meta: &ValidationMeta,
-    opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
     check_modules_and_duplicates(ctx, pending, diags);
@@ -24,7 +22,6 @@ pub(super) fn validate_declarations(
     check_decl_cycles(ctx, pending, diags);
     check_duplicate_members(pending, diags);
     check_default_param_order(pending, diags);
-    check_uninit_consts(ctx, pending, meta, opts, diags);
     validate_at_attributes(pending, diags);
 }
 
@@ -508,11 +505,22 @@ fn check_default_param_order(pending: &PendingUnits, diags: &mut Vec<(Span, Stri
     }
 }
 
+/// Constants and fields that have no value and no known value to start with.
+pub(super) fn check_initial_values(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+) -> Vec<(Span, String)> {
+    let mut diags = Vec::new();
+    check_uninit_consts(ctx, pending, meta, &mut diags);
+    check_classes_without_constructor(ctx, pending, meta, &mut diags);
+    diags
+}
+
 fn check_uninit_consts(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
     meta: &ValidationMeta,
-    opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
     let const_in_abstract_mod: HashSet<DefId> = pending
@@ -526,6 +534,9 @@ fn check_uninit_consts(
         .iter()
         .map(|pc| (pc.id, pc.mod_idx))
         .collect();
+    let name_spans: HashMap<DefId, Span> = (pending.consts.iter())
+        .map(|pc| (pc.id, pc.decl.name.span))
+        .collect();
     for c in &ctx.program.consts {
         if c.is_included
             || is_inc(pending, c.span)
@@ -538,37 +549,159 @@ fn check_uninit_consts(
         let is_ghost = meta.ghost_consts.contains(&c.id);
         let needs_check = c.is_static
             || c.enclosing_type.is_none_or(|owner| {
-                if ctx.trait_decl(owner).is_some() {
-                    false
-                } else if ctx.class_decl(owner).is_some() {
-                    !opts.relax_definite_assignment && !meta.class_has_ctor.contains(&owner)
-                } else {
-                    true
-                }
+                ctx.trait_decl(owner).is_none() && ctx.class_decl(owner).is_none()
             });
         if !needs_check {
             continue;
         }
-        if is_ghost {
-            if !supports_nonempty(ctx, meta, &c.ty) {
-                diags.push((
-                    c.span,
-                    format!(
-                        "ghost const field '{}' of type '{}' (which may be empty) must be initialized",
-                        c.name, c.ty
-                    ),
-                ));
-            }
-        } else if !supports_auto_init_in_mod(ctx, meta, const_mod.get(&c.id).copied(), &c.ty) {
+        let (kind, reason, has_value) = if is_ghost {
+            let has_value = supports_nonempty(ctx, meta, &c.ty);
+            ("ghost", "which may be empty", has_value)
+        } else {
+            let module = const_mod.get(&c.id).copied();
+            let has_value = supports_auto_init_in_mod(ctx, meta, module, &c.ty);
+            (
+                "non-ghost",
+                "which does not have a default compiled value",
+                has_value,
+            )
+        };
+        if !has_value {
+            let scope = if c.is_static || c.enclosing_type.is_none() {
+                "static "
+            } else {
+                ""
+            };
             diags.push((
-                c.span,
+                name_spans.get(&c.id).copied().unwrap_or(c.span),
                 format!(
-                    "static non-ghost const field '{}' of type '{}' (which does not have a default compiled value) must be initialized",
+                    "{scope}{kind} const field '{}' of type '{}' ({reason}) must give a defining value",
                     c.name, c.ty
                 ),
             ));
         }
     }
+}
+
+/// A class needs a constructor if one of its fields has no value that the compiler can choose.
+fn check_classes_without_constructor(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    diags: &mut Vec<(Span, String)>,
+) {
+    let name_spans: HashMap<DefId, Span> = (pending.classes.iter())
+        .map(|class| (class.id, class.decl.name.span))
+        .collect();
+    for class in &ctx.program.classes {
+        if class.is_iterator
+            || is_inc(pending, class.span)
+            || meta.class_has_ctor.contains(&class.id)
+        {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let field =
+            field_without_initializer(ctx, meta, &class.fields, &class.consts, &[], &mut seen)
+                .or_else(|| {
+                    inherited_field_without_initializer(
+                        ctx,
+                        meta,
+                        &class.extends,
+                        &[],
+                        &mut seen,
+                        &mut HashSet::new(),
+                    )
+                });
+        if let Some((name, ty)) = field {
+            diags.push((
+                name_spans.get(&class.id).copied().unwrap_or(class.span),
+                format!(
+                    "class '{}' with fields without known initializers, like '{name}' of type '{ty}', must declare a constructor",
+                    class.name
+                ),
+            ));
+        }
+    }
+}
+
+/// The first field in the order of declaration that has no known initial value. Names in `seen` are
+/// declared again closer to the class.
+fn field_without_initializer(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    fields: &[FieldHir],
+    consts: &[DefId],
+    type_args: &[(u32, Ty)],
+    seen: &mut HashSet<String>,
+) -> Option<(String, Ty)> {
+    let mut members: Vec<(Span, &str, &Ty, bool, bool)> = fields
+        .iter()
+        .map(|f| (f.span, f.name.as_str(), &f.ty, f.is_ghost, false))
+        .collect();
+    members.extend(
+        consts
+            .iter()
+            .filter_map(|&id| ctx.const_decl(id))
+            .filter(|c| !c.is_static)
+            .map(|c| {
+                let is_ghost = c.is_ghost || meta.ghost_consts.contains(&c.id);
+                (c.span, c.name.as_str(), &c.ty, is_ghost, c.init.is_some())
+            }),
+    );
+    members.sort_by_key(|(span, ..)| (span.file, span.start));
+    for (_, name, ty, is_ghost, has_value) in members {
+        if !seen.insert(name.to_owned()) || has_value {
+            continue;
+        }
+        let ty = ty.substitute_params(type_args);
+        let is_known = if is_ghost {
+            supports_nonempty(ctx, meta, &ty)
+        } else {
+            supports_auto_init(ctx, meta, &ty)
+        };
+        if !is_known {
+            return Some((name.to_owned(), ty));
+        }
+    }
+    None
+}
+
+fn inherited_field_without_initializer(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    extends: &[Ty],
+    type_args: &[(u32, Ty)],
+    seen: &mut HashSet<String>,
+    visited: &mut HashSet<DefId>,
+) -> Option<(String, Ty)> {
+    extends.iter().find_map(|parent| {
+        let Ty::Trait { id, args, .. } = parent.unwrap_subset_base() else {
+            return None;
+        };
+        if !visited.insert(*id) {
+            return None;
+        }
+        let decl = ctx.trait_decl(*id)?;
+        let mapping: Vec<(u32, Ty)> = decl
+            .type_params
+            .iter()
+            .map(|tp| tp.id)
+            .zip(args.iter().map(|arg| arg.substitute_params(type_args)))
+            .collect();
+        field_without_initializer(ctx, meta, &decl.fields, &decl.consts, &mapping, seen).or_else(
+            || {
+                inherited_field_without_initializer(
+                    ctx,
+                    meta,
+                    &decl.extends,
+                    &mapping,
+                    seen,
+                    visited,
+                )
+            },
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

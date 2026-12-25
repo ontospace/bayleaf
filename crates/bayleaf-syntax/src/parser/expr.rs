@@ -479,6 +479,7 @@ impl Parser<'_> {
                 break;
             }
             self.advance();
+            let op_span = self.prev_span();
             let ty = self.parse_cast_type();
             let span = expr_span(&expr).merge(self.prev_span());
             let expr_box = Box::new(expr);
@@ -486,12 +487,14 @@ impl Parser<'_> {
                 Expr::As {
                     expr: expr_box,
                     ty,
+                    op_span,
                     span,
                 }
             } else {
                 Expr::Is {
                     expr: expr_box,
                     ty,
+                    op_span,
                     span,
                 }
             };

@@ -699,14 +699,26 @@ impl Respan for Expr {
                 ops.respan(copy);
                 span.respan(copy);
             }
-            Self::As { expr, ty, span } => {
+            Self::As {
+                expr,
+                ty,
+                op_span,
+                span,
+            } => {
                 expr.respan(copy);
                 ty.respan(copy);
+                op_span.respan(copy);
                 span.respan(copy);
             }
-            Self::Is { expr, ty, span } => {
+            Self::Is {
+                expr,
+                ty,
+                op_span,
+                span,
+            } => {
                 expr.respan(copy);
                 ty.respan(copy);
+                op_span.respan(copy);
                 span.respan(copy);
             }
             Self::Member {

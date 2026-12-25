@@ -61,6 +61,7 @@ pub fn apply_project_options(opts: &mut DafnyOptions, project: &BTreeMap<String,
         let flag = match k.as_str() {
             "unicode-char" | "unicodeChar" => &mut opts.unicode_char,
             "type-system-refresh" | "typeSystemRefresh" => &mut opts.type_system_refresh,
+            "general-newtypes" | "generalNewtypes" => &mut opts.general_newtypes,
             "reads-clauses-on-methods" | "readsClausesOnMethods" => {
                 &mut opts.reads_clauses_on_methods
             }

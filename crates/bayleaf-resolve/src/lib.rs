@@ -36,6 +36,7 @@ pub fn resolve_units(
     }
     let mut ctx = ResolverCtx::new();
     ctx.type_system_refresh = opts.type_system_refresh;
+    ctx.general_newtypes = opts.general_newtypes;
     ctx.referrers = opts.referrers;
     ctx.allow_axioms = opts.allow_axioms;
     let mut pending = PendingUnits::new();
@@ -74,6 +75,7 @@ pub fn resolve_units(
     compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
+    passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
@@ -110,7 +112,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.ty(&mut s.base);
         fin.ty(&mut s.binder.ty);
         fin.expr(&mut s.constraint);
-        if let TypedWitness::Expr(w) = &mut s.witness {
+        if let Some(w) = s.witness.expr_mut() {
             fin.expr(w);
         }
     }
@@ -119,7 +121,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.tys(&mut n.extends);
         fin.vars(&mut n.binder);
         fin.exprs(&mut n.constraint);
-        if let TypedWitness::Expr(w) = &mut n.witness {
+        if let Some(w) = n.witness.expr_mut() {
             fin.expr(w);
         }
     }
@@ -127,6 +129,8 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.tys(&mut c.extends);
         fin.tys(c.fields.iter_mut().map(|f| &mut f.ty));
         fin.stmts(c.iterator_body.iter_mut().flatten());
+        fin.exprs(c.yield_ensures.iter_mut().map(|s| &mut s.expr));
+        fin.exprs(c.iterator_reads.iter_mut().chain(&mut c.iterator_decreases));
     }
     for t in &mut ctx.program.traits {
         fin.tys(&mut t.extends);
@@ -178,20 +182,6 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
     }
 }
 
-fn collect_proxy_ids(ty: &Ty, out: &mut HashSet<u32>) {
-    match ty {
-        Ty::Proxy(id) => {
-            out.insert(*id);
-        }
-        _ => {
-            let _ = ty.map_children(&mut |c| {
-                collect_proxy_ids(c, out);
-                c.clone()
-            });
-        }
-    }
-}
-
 fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
     match ty {
         Ty::Proxy(id) if !keep.contains(id) => Ty::Int,
@@ -213,7 +203,7 @@ impl<'u> Finalizer<'u> {
     ) -> Self {
         let mut keep = HashSet::new();
         for p in params {
-            collect_proxy_ids(&unifier.resolve(&p.ty), &mut keep);
+            unifier.resolve(&p.ty).collect_proxy_ids(&mut keep);
         }
         Self { unifier, keep }
     }

@@ -529,15 +529,6 @@ impl Parser<'_> {
     }
 }
 
-pub(crate) fn type_span(ty: &TypeExpr) -> Span {
-    match ty {
-        TypeExpr::Primitive(_, sp) | TypeExpr::Infer(sp) => *sp,
-        TypeExpr::Named { span, .. }
-        | TypeExpr::Tuple { span, .. }
-        | TypeExpr::Arrow { span, .. } => *span,
-    }
-}
-
 /// The type as Dafny writes it in messages.
 #[must_use]
 pub fn type_to_string(ty: &TypeExpr) -> String {

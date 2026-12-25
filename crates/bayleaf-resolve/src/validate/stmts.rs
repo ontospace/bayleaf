@@ -14,6 +14,21 @@ use crate::passes::decl_resolve::{PendingUnits, while_template};
 use super::meta::{ValidationMeta, attr_is_true_flag, has_attr, is_inc};
 use super::visitor::{HirVisitor, walk_stmt};
 
+/// Whether Dafny finds this error before it checks which fields and constants need a value.
+pub(super) fn precedes_initial_values(message: &str) -> bool {
+    [
+        "break label is undefined",
+        "continue label ",
+        "label shadows a dominating label",
+        "a non-labeled 'break'",
+        "a non-labeled 'continue'",
+        "a 'break' statement is allowed only",
+        "a 'continue' statement is allowed only",
+    ]
+    .iter()
+    .any(|start| message.starts_with(start))
+}
+
 pub(super) fn validate_statements(
     ctx: &ResolverCtx,
     pending: &PendingUnits,

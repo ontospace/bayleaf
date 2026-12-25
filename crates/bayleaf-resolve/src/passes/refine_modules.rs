@@ -255,6 +255,7 @@ fn merge_item(
 
     ctx.program.refining_modules.push(name.span);
     pending.refining.push(item.decl.span);
+    pending.module_spans.add_copy(child, target);
     let path = ctx.modules[child].path.clone();
     ctx.program.refining_module_paths.push(path);
     let copy = u32::try_from(ctx.program.refining_modules.len()).unwrap_or(u32::MAX);

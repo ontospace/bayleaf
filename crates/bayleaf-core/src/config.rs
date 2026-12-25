@@ -80,6 +80,8 @@ pub struct DafnyOptions {
     pub function_syntax: FunctionSyntax,
     pub quantifier_syntax: QuantifierSyntax,
     pub type_system_refresh: bool,
+    /// Lets a newtype have any base type.
+    pub general_newtypes: bool,
     pub general_traits: GeneralTraits,
     pub verification_time_limit: Option<u64>,
     pub resource_limit: Option<u64>,
@@ -147,6 +149,7 @@ impl Default for DafnyOptions {
             function_syntax: FunctionSyntax::V4,
             quantifier_syntax: QuantifierSyntax::Version4,
             type_system_refresh: false,
+            general_newtypes: false,
             general_traits: GeneralTraits::Legacy,
             verification_time_limit: None,
             resource_limit: None,
@@ -323,8 +326,8 @@ where
                 "allow-deprecation" => opts.allow_deprecation = flag.boolean()?,
                 "standard-libraries" => opts.standard_libraries = flag.boolean()?,
                 "type-system-refresh" => opts.type_system_refresh = flag.boolean()?,
-                "general-newtypes"
-                | "dont-verify-dependencies"
+                "general-newtypes" => opts.general_newtypes = flag.boolean()?,
+                "dont-verify-dependencies"
                 | "fast-smt"
                 | "warn-shadowing"
                 | "warn-missing-constructor-parentheses"

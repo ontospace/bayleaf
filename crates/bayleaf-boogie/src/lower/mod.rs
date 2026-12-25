@@ -264,6 +264,7 @@ impl DefaultValues for LowerCtx<'_> {
         };
         match witness {
             Some(bayleaf_resolve::TypedWitness::Star) => DefaultValue::None,
+            Some(bayleaf_resolve::TypedWitness::Ghost(_)) => DefaultValue::Ghost,
             _ => DefaultValue::Compiled,
         }
     }
@@ -278,7 +279,7 @@ impl<'a> LowerCtx<'a> {
         let datatype_rules = DatatypeRules::new(&prog.program, opts.general_traits, |id| {
             subsets_by_id
                 .get(&id)
-                .is_some_and(|s| matches!(s.witness, bayleaf_resolve::TypedWitness::Expr(_)))
+                .is_some_and(|s| s.witness.expr().is_some())
         });
         let newtypes_by_id = prog.program.newtypes.iter().map(|n| (n.id, n)).collect();
         let functions_by_id = prog.program.functions.iter().map(|f| (f.id, f)).collect();
