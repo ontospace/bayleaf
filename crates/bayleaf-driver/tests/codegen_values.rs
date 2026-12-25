@@ -239,6 +239,74 @@ method Main() {
     );
 }
 
+/// In C# and Java, the hash code of a real depends on its denominator, so a set can have equal
+/// elements.
+#[test]
+fn equal_reals_in_collections() {
+    let src = r#"method Main() { print |{1.0, 2.0 / 2.0, 0.5, 5.0 / 10.0}|, "\n"; print {1.0, 2.0 / 2.0}, "\n"; print 1.0 == 2.0 / 2.0, " ", 2.0 / 2.0 in {1.0}, "\n"; print |map[1.0 := 1, 2.0 / 2.0 := 2]|, "\n"; print multiset{1.0, 2.0 / 2.0}, "\n"; print {1.0} == {2.0 / 2.0}, " ", {0.5} <= {5.0 / 10.0}, "\n"; print {0.5 + 0.5}, 1.50, 0.5 + 0.5 in {1.0}, "\n"; var s := {1.0, 1.00}; print |s|, "\n"; print (1.0, 2) == (2.0 / 2.0, 2), |{(1.0, 2), (2.0 / 2.0, 2)}|, "\n"; }
+"#;
+    let expected = "3
+{1.0, 1.0}
+true false
+2
+multiset{1.0, 1.0}
+false true
+{1.0}1.5false
+1
+true2
+";
+    check(&["cs", "java"], src, expected);
+}
+
+/// Java's native types have a sign. Dafny prints the correct value only if it knows the type.
+#[test]
+fn native_values_in_java_collections() {
+    let src = r#"newtype U8 = x: int | 0 <= x < 256
+newtype U16 = x: int | 0 <= x < 65536
+newtype U32 = x: int | 0 <= x < 0x1_0000_0000
+newtype U64 = x: int | 0 <= x < 0x1_0000_0000_0000_0000
+datatype D = D(b: bv8, u: U8)
+method P<T>(t: T) { print t, " ", [t], "\n"; }
+method Main() { var bs := [1 as bv8, 255]; print bs, {bs[1]}, bs[1], "\n"; P(bs[1]); print D(200, 200), (200 as bv8, 2), "\n"; print [200 as U8], 200 as U8, " ", {250 as U8}, "\n"; P(200 as U8);
+ print [0xffff as bv16], 0xffff as bv16, " ", [0xffff_ffff as bv32], 0xffff_ffff as bv32, " ", [0xffff_ffff_ffff_ffff as bv64], 0xffff_ffff_ffff_ffff as bv64, "\n";
+ print [0xffff as U16], 0xffff as U16, " ", [0xffff_ffff as U32], 0xffff_ffff as U32, " ", [0xffff_ffff_ffff_ffff as U64], 0xffff_ffff_ffff_ffff as U64, "\n"; var m := map[200 as bv8 := 201 as bv8]; print m, multiset{200 as bv8}, "\n"; var a := new bv8[1](_ => 200); print a[0], "\n"; P(0xffff as bv16); P(0xffff_ffff as bv32); P(0xffff_ffff_ffff_ffff as bv64); P(0xfff as bv12); P(0x7f_ffff as bv23); P(128 as bv7 - 1);}
+"#;
+    let expected = "[1, -1]{-1}255
+-1 [-1]
+D.D(-56, -56)(-56, 2)
+[-56]200 {-6}
+-56 [-56]
+[-1]65535 [-1]4294967295 [-1]18446744073709551615
+[-1]65535 [-1]4294967295 [-1]18446744073709551615
+map[-56 := -55]multiset{-56}
+200
+-1 [-1]
+-1 [-1]
+-1 [-1]
+4095 [4095]
+8388607 [8388607]
+127 [127]
+";
+    check(&["java"], src, expected);
+    let without_sign = "[1, 255]{255}255
+255 [255]
+D.D(200, 200)(200, 2)
+[200]200 {250}
+200 [200]
+[65535]65535 [4294967295]4294967295 [18446744073709551615]18446744073709551615
+[65535]65535 [4294967295]4294967295 [18446744073709551615]18446744073709551615
+map[200 := 201]multiset{200}
+200
+65535 [65535]
+4294967295 [4294967295]
+18446744073709551615 [18446744073709551615]
+4095 [4095]
+8388607 [8388607]
+127 [127]
+";
+    check(&["js", "go", "cs", "py"], src, without_sign);
+}
+
 /// `{:main}` wins against the name `Main`.
 #[test]
 fn the_attribute_main_wins() {

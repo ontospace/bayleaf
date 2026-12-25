@@ -394,7 +394,7 @@ pub const CS_PRELUDE: &str = r#"
         public static DafnySet FromItems(params object?[] items) => new DafnySet(items);
         public int Count => Elems.Count;
         public bool Contains(object? x) {
-            foreach (var e in Elems) if (DafnyEq(e, x)) return true;
+            foreach (var e in Elems) if (DafnyKeyEq(e, x)) return true;
             return false;
         }
         public DafnySet Union(DafnySet other) {
@@ -447,7 +447,7 @@ pub const CS_PRELUDE: &str = r#"
         }
         private static void Add(List<(object? Key, BigInteger Count)> pairs, object? k, BigInteger c) {
             for (int i = 0; i < pairs.Count; i++) {
-                if (DafnyEq(pairs[i].Key, k)) {
+                if (DafnyKeyEq(pairs[i].Key, k)) {
                     pairs[i] = (pairs[i].Key, pairs[i].Count + c);
                     return;
                 }
@@ -464,7 +464,7 @@ pub const CS_PRELUDE: &str = r#"
             return new DafnyMultiSet(ps);
         }
         public BigInteger CountOf(object? k) {
-            foreach (var (ek, ec) in Pairs) if (DafnyEq(ek, k)) return ec;
+            foreach (var (ek, ec) in Pairs) if (DafnyKeyEq(ek, k)) return ec;
             return BigInteger.Zero;
         }
         public BigInteger TotalCount {
@@ -476,7 +476,7 @@ pub const CS_PRELUDE: &str = r#"
         }
         public DafnyMultiSet Update(object? k, BigInteger n) {
             var ps = new List<(object?, BigInteger)>();
-            foreach (var (ek, ec) in Pairs) if (!DafnyEq(ek, k)) ps.Add((ek, ec));
+            foreach (var (ek, ec) in Pairs) if (!DafnyKeyEq(ek, k)) ps.Add((ek, ec));
             if (n > 0) ps.Add((k, n));
             return OfUnique(ps);
         }
@@ -523,7 +523,7 @@ pub const CS_PRELUDE: &str = r#"
         // A later equal key replaces both the key and the value, in place.
         private static void Put(List<(object? Key, object? Val)> entries, object? k, object? v) {
             for (int i = 0; i < entries.Count; i++) {
-                if (DafnyEq(entries[i].Key, k)) {
+                if (DafnyKeyEq(entries[i].Key, k)) {
                     entries[i] = (k, v);
                     return;
                 }
@@ -535,11 +535,11 @@ pub const CS_PRELUDE: &str = r#"
         private static DafnyMap OfUnique(List<(object? Key, object? Val)> unique) => new DafnyMap(unique, true);
         public int Count => Entries.Count;
         public bool Contains(object? k) {
-            foreach (var (ek, _) in Entries) if (DafnyEq(ek, k)) return true;
+            foreach (var (ek, _) in Entries) if (DafnyKeyEq(ek, k)) return true;
             return false;
         }
         public object? Get(object? k) {
-            foreach (var (ek, ev) in Entries) if (DafnyEq(ek, k)) return ev;
+            foreach (var (ek, ev) in Entries) if (DafnyKeyEq(ek, k)) return ev;
             throw new KeyNotFoundException();
         }
         public DafnyMap Update(object? k, object? v) {
@@ -646,6 +646,27 @@ pub const CS_PRELUDE: &str = r#"
         if (v is DafnySeq q) return DafnyStr.FromSeq(q.Elems);
         if (v is string st) return DafnyStr.FromString(st);
         throw new InvalidCastException("Expected DafnyStr");
+    }
+
+    // Dafny's sets and maps use the hash code first, and equal reals can have different ones: 1.0 is
+    // not 2.0 / 2.0 there.
+    static bool DafnyKeyEq(object? a, object? b) => DafnyEq(a, b) && DafnySameReals(a, b);
+    private static bool DafnySameReals(object? a, object? b) {
+        a = DafnyForce(a);
+        b = DafnyForce(b);
+        if (ReferenceEquals(a, b)) return true;
+        if (a is DafnyReal ra && b is DafnyReal rb) return ra.Num == rb.Num && ra.Den == rb.Den;
+        if (a is DafnySeq qa && b is DafnySeq qb) {
+            for (int i = 0; i < qa.Elems.Count; i++) if (!DafnySameReals(qa.Elems[i], qb.Elems[i])) return false;
+        }
+        if (a is DafnyMap ma && b is DafnyMap mb) {
+            foreach (var (k, v) in ma.Entries) if (!DafnySameReals(v, mb.Get(k))) return false;
+        }
+        object?[] va = [], vb = [];
+        if (a is DafnyTuple ta && b is DafnyTuple tb) { va = ta.Elems; vb = tb.Elems; }
+        if (a is DafnyDt da && b is DafnyDt db) { va = da._fieldValues(); vb = db._fieldValues(); }
+        for (int i = 0; i < va.Length; i++) if (!DafnySameReals(va[i], vb[i])) return false;
+        return true;
     }
 
     public static bool DafnyEq(object? a, object? b) {

@@ -30,6 +30,7 @@ use crate::java_domain::{
     java_quantifier,
 };
 use crate::java_runtime::{JAVA_PRELUDE, clean_java_int_lit, java_ident, java_string_lit};
+use crate::native_ints::native_type;
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const JAVA_CFG: NamingConfig = NamingConfig {
@@ -1739,6 +1740,9 @@ fn print_arg(g: &mut JavaGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String
     let s = java_expr(g, arg)?;
     if print_form(g.ctx.cp, &arg.ty, erase) == PrintForm::Text {
         Ok(format!("DafnyPrintStr({s})"))
+    } else if unsigned_native_width(g.ctx.cp, &arg.ty).is_some() {
+        // Only here does Dafny print the value without a sign.
+        Ok(format!("DafnyInt({s})"))
     } else {
         Ok(s)
     }
@@ -2412,7 +2416,33 @@ fn java_default_datatype(
     }
 }
 
+/// The bits of the native type of Java that Dafny uses for values without a sign.
+fn unsigned_native_width(cp: &CompiledProgram<'_>, ty: &Ty) -> Option<u32> {
+    match native_type(cp, ty)? {
+        "u8" => Some(8),
+        "u16" => Some(16),
+        "u32" => Some(32),
+        "u64" => Some(64),
+        _ => None,
+    }
+}
+
 pub(crate) fn java_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
+    let value = java_expr_value(g, expr)?;
+    let is_new = matches!(
+        expr.kind,
+        TypedExprKind::IntLit(_)
+            | TypedExprKind::Binary { .. }
+            | TypedExprKind::Unary { .. }
+            | TypedExprKind::Cast { .. }
+    );
+    match unsigned_native_width(g.ctx.cp, &expr.ty) {
+        Some(width) if is_new => Ok(format!("DafnyUnsigned.of({value}, {width})")),
+        _ => Ok(value),
+    }
+}
+
+fn java_expr_value(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::BoolLit(b) => {
             Ok(if *b { "Boolean.TRUE" } else { "Boolean.FALSE" }.to_owned())
@@ -2704,6 +2734,7 @@ fn java_cast_expr(g: &mut JavaGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<Str
             "new DafnyChar(((DafnyReal) DafnyForce({s})).floor().intValueExact())"
         )),
         (_, Ty::BitVec(w)) => Ok(format!("DafnyBvMask(DafnyInt({s}), {w})")),
+        _ if unsigned_native_width(g.ctx.cp, &inner.ty).is_some() => Ok(format!("DafnyInt({s})")),
         _ => Ok(s),
     }
 }

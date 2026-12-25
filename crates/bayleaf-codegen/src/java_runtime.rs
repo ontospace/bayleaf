@@ -184,6 +184,31 @@ pub const JAVA_PRELUDE: &str = r#"
         @Override public String toString() { return rawString(); }
     }
 
+    // A value of a native type. Java's types have a sign, and Dafny prints the value with that
+    // sign if it does not know the type, for example in a collection.
+    public static final class DafnyUnsigned {
+        public final BigInteger value;
+        private final long bits;
+        private final int width;
+        private DafnyUnsigned(BigInteger value, int width) {
+            this.value = value;
+            this.width = width;
+            this.bits = switch (width) {
+                case 8 -> value.byteValue();
+                case 16 -> value.shortValue();
+                case 32 -> value.intValue();
+                default -> value.longValue();
+            };
+        }
+        public static Object of(Object v, int width) {
+            v = DafnyForce(v);
+            return v instanceof DafnyUnsigned u && u.width == width ? u : new DafnyUnsigned(DafnyInt(v), width);
+        }
+        @Override public boolean equals(Object obj) { return DafnyEq(this, obj); }
+        @Override public int hashCode() { return width == 64 ? Long.hashCode(bits) : (int) bits; }
+        @Override public String toString() { return Long.toString(bits); }
+    }
+
     public static final class DafnyReal {
         public final BigInteger num;
         public final BigInteger den;
@@ -350,7 +375,7 @@ pub const JAVA_PRELUDE: &str = r#"
         public static DafnySet fromItems(Object... items) { return new DafnySet(Arrays.asList(items)); }
         public int count() { return elems.size(); }
         public boolean contains(Object x) {
-            for (Object e : elems) if (DafnyEq(e, x)) return true;
+            for (Object e : elems) if (DafnyKeyEq(e, x)) return true;
             return false;
         }
         public DafnySet union(DafnySet other) {
@@ -414,7 +439,7 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         private static void add(List<DafnyPair> pairs, Object k, BigInteger c) {
             for (int i = 0; i < pairs.size(); i++) {
-                if (DafnyEq(pairs.get(i).key, k)) {
+                if (DafnyKeyEq(pairs.get(i).key, k)) {
                     BigInteger nc = ((BigInteger) pairs.get(i).val).add(c);
                     pairs.set(i, new DafnyPair(pairs.get(i).key, nc));
                     return;
@@ -432,7 +457,7 @@ pub const JAVA_PRELUDE: &str = r#"
             return new DafnyMultiSet(ps);
         }
         public BigInteger countOf(Object k) {
-            for (DafnyPair p : pairs) if (DafnyEq(p.key, k)) return (BigInteger) p.val;
+            for (DafnyPair p : pairs) if (DafnyKeyEq(p.key, k)) return (BigInteger) p.val;
             return BigInteger.ZERO;
         }
         public BigInteger totalCount() {
@@ -442,7 +467,7 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         public DafnyMultiSet update(Object k, BigInteger n) {
             ArrayList<DafnyPair> ps = new ArrayList<>();
-            for (DafnyPair p : pairs) if (!DafnyEq(p.key, k)) ps.add(p);
+            for (DafnyPair p : pairs) if (!DafnyKeyEq(p.key, k)) ps.add(p);
             if (n.signum() > 0) ps.add(new DafnyPair(k, n));
             return ofUnique(ps);
         }
@@ -492,7 +517,7 @@ pub const JAVA_PRELUDE: &str = r#"
         // A later equal key replaces both the key and the value, in place.
         private static void put(List<DafnyPair> entries, Object k, Object v) {
             for (int i = 0; i < entries.size(); i++) {
-                if (DafnyEq(entries.get(i).key, k)) {
+                if (DafnyKeyEq(entries.get(i).key, k)) {
                     entries.set(i, new DafnyPair(k, v));
                     return;
                 }
@@ -505,11 +530,11 @@ pub const JAVA_PRELUDE: &str = r#"
         public static DafnyMap fromPairs(DafnyPair... pairs) { return new DafnyMap(Arrays.asList(pairs)); }
         public int count() { return entries.size(); }
         public boolean contains(Object k) {
-            for (DafnyPair p : entries) if (DafnyEq(p.key, k)) return true;
+            for (DafnyPair p : entries) if (DafnyKeyEq(p.key, k)) return true;
             return false;
         }
         public Object get(Object k) {
-            for (DafnyPair p : entries) if (DafnyEq(p.key, k)) return p.val;
+            for (DafnyPair p : entries) if (DafnyKeyEq(p.key, k)) return p.val;
             throw new RuntimeException("key not found in map");
         }
         public DafnyMap update(Object k, Object v) {
@@ -593,6 +618,7 @@ pub const JAVA_PRELUDE: &str = r#"
     public static BigInteger DafnyInt(Object v) {
         v = DafnyForce(v);
         if (v instanceof BigInteger bi) return bi;
+        if (v instanceof DafnyUnsigned u) return u.value;
         if (v instanceof java.lang.Integer i) return BigInteger.valueOf(i);
         if (v instanceof Long l) return BigInteger.valueOf(l);
         if (v instanceof DafnyChar c) return BigInteger.valueOf(c.code);
@@ -617,12 +643,41 @@ pub const JAVA_PRELUDE: &str = r#"
         throw new ClassCastException("Expected DafnyStr");
     }
 
+    // Dafny's sets and maps use the hash code first, and equal reals can have different ones: 1.0 is
+    // not 2.0 / 2.0 there.
+    static boolean DafnyKeyEq(Object a, Object b) { return DafnyEq(a, b) && DafnySameReals(a, b); }
+    private static boolean DafnySameReals(Object a, Object b) {
+        a = DafnyForce(a);
+        b = DafnyForce(b);
+        if (a == b) return true;
+        if (a instanceof DafnyReal ra && b instanceof DafnyReal rb) {
+            return ra.num.equals(rb.num) && ra.den.equals(rb.den);
+        }
+        if (a instanceof DafnySeq qa && b instanceof DafnySeq qb) {
+            for (int i = 0; i < qa.elems.size(); i++) if (!DafnySameReals(qa.elems.get(i), qb.elems.get(i))) return false;
+        }
+        if (a instanceof DafnyMap ma && b instanceof DafnyMap mb) {
+            for (DafnyPair p : ma.entries) if (!DafnySameReals(p.val, mb.get(p.key))) return false;
+        }
+        if (a instanceof DafnyTuple ta && b instanceof DafnyTuple tb) return DafnySameReals(ta.elems, tb.elems);
+        if (a instanceof DafnyDt da && b instanceof DafnyDt db) {
+            return DafnySameReals(da._fieldValues(), db._fieldValues());
+        }
+        return true;
+    }
+    private static boolean DafnySameReals(Object[] a, Object[] b) {
+        for (int i = 0; i < a.length; i++) if (!DafnySameReals(a[i], b[i])) return false;
+        return true;
+    }
+
     public static boolean DafnyEq(Object a, Object b) {
         if (a == b) return true;
         if (a instanceof BigInteger bia && b instanceof BigInteger bib) return bia.equals(bib);
         if (a instanceof Boolean baa && b instanceof Boolean bbb) return baa.booleanValue() == bbb.booleanValue();
         a = DafnyForce(a);
         b = DafnyForce(b);
+        if (a instanceof DafnyUnsigned ua) a = ua.value;
+        if (b instanceof DafnyUnsigned ub) b = ub.value;
         if (a == b) return true;
         if (a == null || b == null) return false;
         if (a instanceof DafnyArray || b instanceof DafnyArray) return false;
@@ -677,6 +732,8 @@ pub const JAVA_PRELUDE: &str = r#"
         if (a instanceof Boolean baa && b instanceof Boolean bbb) return Boolean.compare(baa, bbb);
         a = DafnyForce(a);
         b = DafnyForce(b);
+        if (a instanceof DafnyUnsigned ua) a = ua.value;
+        if (b instanceof DafnyUnsigned ub) b = ub.value;
         if (a instanceof Boolean ba && b instanceof Boolean bb) return Boolean.compare(ba, bb);
         if ((a instanceof BigInteger || a instanceof java.lang.Integer || a instanceof Long)
             && (b instanceof BigInteger || b instanceof java.lang.Integer || b instanceof Long)) {
@@ -765,6 +822,7 @@ pub const JAVA_PRELUDE: &str = r#"
         if (v == null) return "null";
         if (v instanceof Boolean b) return b ? "true" : "false";
         if (v instanceof BigInteger bi) return bi.toString();
+        if (v instanceof DafnyUnsigned u) return u.toString();
         if (v instanceof java.lang.Integer i) return i.toString();
         if (v instanceof Long l) return l.toString();
         if (v instanceof DafnyReal r) return r.toString();
