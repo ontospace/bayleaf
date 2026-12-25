@@ -2359,6 +2359,7 @@ fn ty_has_datatype(ty: &Ty) -> bool {
 fn decreases_rank_family(ty: &Ty) -> u8 {
     match ty.unwrap_newtype_and_subset_base() {
         Ty::Datatype { .. } => 1,
+        Ty::Tuple(parts) if parts.len() != 1 => 1,
         Ty::Seq(elem) if ty_has_datatype(elem) => 2,
         Ty::Seq(_) => 3,
         Ty::Set(_) | Ty::ISet(_) => 4,
@@ -2371,6 +2372,7 @@ fn decreases_rank_family(ty: &Ty) -> u8 {
 fn decreases_rank_expr(e: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
     match ty.unwrap_newtype_and_subset_base() {
         Ty::Datatype { .. } => Some(BoogieExpr::app("DtRank", vec![e.clone()])),
+        Ty::Tuple(parts) if parts.len() != 1 => Some(BoogieExpr::app("DtRank", vec![e.clone()])),
         Ty::Seq(elem) if ty_has_datatype(elem) => {
             Some(BoogieExpr::app("Seq#Rank", vec![e.clone()]))
         }
@@ -2410,7 +2412,26 @@ pub fn lower_decreases_pair_typed(
     if ctx.sort_of_ty(smaller_ty) != ctx.sort_of_ty(larger_ty) {
         return BoogieExpr::BoolLit(false);
     }
-    lower_decreases_pair(smaller, larger, larger_ty)
+    let is_co = |ty: &Ty| {
+        matches!(
+            ty.unwrap_newtype_and_subset_base(),
+            Ty::Datatype { id, .. } if ctx.datatypes_by_id.get(id).is_some_and(|d| d.is_codatatype)
+        )
+    };
+    if is_co(smaller_ty) || is_co(larger_ty) {
+        return BoogieExpr::BoolLit(false);
+    }
+    match ctx.sort_of_ty(larger_ty) {
+        // `null` is below all objects.
+        BoogieSort::Ref => {
+            let null = BoogieExpr::var("null");
+            BoogieExpr::and(
+                BoogieExpr::eq(smaller.clone(), null.clone()),
+                BoogieExpr::neq(larger.clone(), null),
+            )
+        }
+        _ => lower_decreases_pair(smaller, larger, larger_ty),
+    }
 }
 
 #[must_use]
@@ -2419,6 +2440,22 @@ pub fn lower_decreases_pair(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) 
         Ty::Int | Ty::Nat | Ty::Ordinal => BoogieExpr::and(
             BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), larger.clone()),
             BoogieExpr::bin(BBinOp::Lt, smaller.clone(), larger.clone()),
+        ),
+        Ty::Real => BoogieExpr::and(
+            BoogieExpr::bin(
+                BBinOp::Le,
+                BoogieExpr::RealLit("0.0".to_owned()),
+                larger.clone(),
+            ),
+            BoogieExpr::bin(
+                BBinOp::Le,
+                smaller.clone(),
+                BoogieExpr::bin(
+                    BBinOp::Sub,
+                    larger.clone(),
+                    BoogieExpr::RealLit("1.0".to_owned()),
+                ),
+            ),
         ),
         Ty::Char => BoogieExpr::bin(
             BBinOp::Lt,
@@ -2438,7 +2475,7 @@ pub fn lower_decreases_pair(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) 
             decreases_rank_expr(larger, ty),
         ) {
             (Some(r_small), Some(r_large)) => BoogieExpr::bin(BBinOp::Lt, r_small, r_large),
-            _ => BoogieExpr::bin(BBinOp::Lt, smaller.clone(), larger.clone()),
+            _ => BoogieExpr::BoolLit(false),
         },
     }
 }
@@ -8012,7 +8049,7 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
         let cond =
             crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, old_decs, dec_tys);
         let is_forced = ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-            crate::lower::stmt::has_own_decreases(&f.decreases, &f.reads, &f.params)
+            crate::lower::stmt::has_own_decreases(ctx, &f.decreases, &f.reads, &f.params)
         });
         let message = "decreases expression might not decrease".to_owned();
         out.push(if is_forced {
