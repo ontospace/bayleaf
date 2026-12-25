@@ -321,12 +321,14 @@ impl Respan for Stmt {
                 lhs,
                 attrs,
                 predicate,
+                op_span,
                 span,
                 ..
             } => {
                 lhs.respan(copy);
                 attrs.respan(copy);
                 predicate.respan(copy);
+                op_span.respan(copy);
                 span.respan(copy);
             }
             Self::CallOrExpr {
@@ -510,9 +512,15 @@ impl Respan for VarInit {
             Self::Assign(x0) => {
                 x0.respan(copy);
             }
-            Self::SuchThat { attrs, pred, .. } => {
+            Self::SuchThat {
+                attrs,
+                pred,
+                op_span,
+                ..
+            } => {
                 attrs.respan(copy);
                 pred.respan(copy);
+                op_span.respan(copy);
             }
         }
     }
@@ -547,6 +555,7 @@ impl Respan for AssignRhs {
                 expr,
                 msg,
                 by_block,
+                op_span,
                 span,
                 ..
             } => {
@@ -554,10 +563,12 @@ impl Respan for AssignRhs {
                 expr.respan(copy);
                 msg.respan(copy);
                 by_block.respan(copy);
+                op_span.respan(copy);
                 span.respan(copy);
             }
-            Self::BindOrReturn(x0) => {
+            Self::BindOrReturn(x0, op_span) => {
                 x0.respan(copy);
+                op_span.respan(copy);
             }
         }
     }

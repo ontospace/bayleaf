@@ -972,7 +972,7 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
             | Stmt::Assign { rhs, .. } => {
                 for r in rhs {
                     match r {
-                        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e) => {
+                        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e, _) => {
                             collect_ast_lambdas_with_reads(e, out);
                         }
                         AssignRhs::Expect { expr, msg, .. } => {

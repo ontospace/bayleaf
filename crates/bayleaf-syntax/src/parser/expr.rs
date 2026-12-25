@@ -1230,7 +1230,7 @@ impl Parser<'_> {
         let end = self.expect(&TokenKind::Semi);
         let stmt = Stmt::Assign {
             lhs: Vec::new(),
-            rhs: vec![AssignRhs::BindOrReturn(rhs)],
+            rhs: vec![AssignRhs::BindOrReturn(rhs, start)],
             span: start.merge(end),
         };
         Box::new(move |_, expr| stmt_expr(stmt, expr, start))

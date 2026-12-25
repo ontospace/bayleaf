@@ -143,6 +143,10 @@ pub struct ResolverCtx {
     pub general_newtypes: bool,
     pub referrers: bool,
     pub allow_axioms: bool,
+    pub warn_shadowing: bool,
+    pub enforce_determinism: bool,
+    /// With `--warn-missing-constructor-parentheses`, the patterns that need parentheses, as text.
+    pub bare_patterns: Option<HashMap<Span, String>>,
     pub included_files: HashSet<FileId>,
     pub report_unresolved_types: bool,
     /// The operand and the type of each `as` and `is`.
@@ -198,6 +202,9 @@ impl ResolverCtx {
             general_newtypes: false,
             referrers: false,
             allow_axioms: false,
+            warn_shadowing: false,
+            enforce_determinism: false,
+            bare_patterns: None,
             included_files: HashSet::new(),
             report_unresolved_types: false,
             casts: Vec::new(),
@@ -711,6 +718,10 @@ pub struct LocalScope {
     pub file_id: FileId,
     pub is_included: bool,
     pub in_ghost_or_spec: bool,
+    /// Is the enclosing function or method a ghost?
+    pub in_ghost_code: bool,
+    /// The last `while { case .. }`.
+    pub case_loop: Option<Span>,
     pub in_method: bool,
     pub in_requires: bool,
     pub in_call_args: bool,
@@ -733,6 +744,8 @@ impl LocalScope {
             file_id,
             is_included,
             in_ghost_or_spec: false,
+            in_ghost_code: false,
+            case_loop: None,
             in_method: false,
             in_requires: false,
             in_call_args: false,
@@ -746,6 +759,11 @@ impl LocalScope {
             enclosing_datatype: None,
             this_binding: None,
         }
+    }
+
+    /// Takes all names out of the scope.
+    pub fn pop_names(&mut self) {
+        self.frames = vec![HashMap::new()];
     }
 
     pub fn push_frame(&mut self) {

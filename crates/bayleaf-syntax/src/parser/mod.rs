@@ -370,9 +370,14 @@ impl<'a> Parser<'a> {
         self.parse_module_decls(&mut decls, true);
         self.sync("Dafny", |_| false);
         let end = self.current().span;
+        let wildcards = (self.tokens.iter())
+            .filter(|token| matches!(&token.kind, TokenKind::Ident(name) if name == "_"))
+            .map(|token| token.span.start)
+            .collect();
         Program {
             includes,
             decls,
+            wildcards,
             span: start.merge(end),
         }
     }

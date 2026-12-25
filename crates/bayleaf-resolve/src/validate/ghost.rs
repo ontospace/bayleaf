@@ -1509,6 +1509,15 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::ExprStmt(e) => check_expr_sem(ctx, meta, sc, ghosts, e, diags),
+        TypedStmtKind::Expect { .. } | TypedStmtKind::Print { .. }
+            if sc.in_ghost || sc.in_ghost_block =>
+        {
+            let name = match stmt.kind {
+                TypedStmtKind::Print { .. } => "print",
+                _ => "expect",
+            };
+            diags.push((stmt.span, format!("{name} statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)")));
+        }
         TypedStmtKind::Expect { expr, msg } => {
             check_expr_sem(ctx, meta, sc, ghosts, expr, diags);
             if let Some(m) = msg {

@@ -22,7 +22,8 @@ pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
 /// Resolve parsed Dafny compilation units into a typed HIR [`ResolvedProgram`].
 ///
 /// # Errors
-/// Returns resolution or type-checking [`Diagnostic`]s when semantic checking fails.
+/// Returns resolution or type-checking [`Diagnostic`]s when semantic checking fails. The warnings of
+/// the program come before the errors.
 pub fn resolve_units(
     units: &[LoadedUnit],
     opts: &DafnyOptions,
@@ -39,6 +40,11 @@ pub fn resolve_units(
     ctx.general_newtypes = opts.general_newtypes;
     ctx.referrers = opts.referrers;
     ctx.allow_axioms = opts.allow_axioms;
+    ctx.warn_shadowing = opts.warn_shadowing;
+    ctx.enforce_determinism = opts.enforce_determinism;
+    ctx.bare_patterns = opts
+        .warn_missing_constructor_parentheses
+        .then(std::collections::HashMap::new);
     let mut pending = PendingUnits::new();
 
     for unit in units {
@@ -85,6 +91,12 @@ pub fn resolve_units(
     }
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
+    let bare_patterns = if ctx.diagnostics.is_empty() {
+        passes::bare_patterns::find_bare_patterns(&ctx, units)
+    } else {
+        Vec::new()
+    };
+    passes::shadow::finish_warnings(&mut ctx, units, bare_patterns);
     let modules = &ctx.program.refining_modules;
     let locate = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
         (diagnostics.into_iter())
@@ -92,11 +104,10 @@ pub fn resolve_units(
             .collect()
     };
     let (warnings, errors) = (locate(ctx.warnings), locate(ctx.diagnostics));
-    ctx.program.warnings = warnings;
-
     if !errors.is_empty() {
-        return Err(errors);
+        return Err([warnings, errors].concat());
     }
+    ctx.program.warnings = warnings;
 
     Ok(ctx.program)
 }

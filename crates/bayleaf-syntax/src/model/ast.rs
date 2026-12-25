@@ -24,6 +24,8 @@ pub struct Include {
 pub struct Program {
     pub includes: Vec<Include>,
     pub decls: Vec<TopDecl>,
+    /// The locations of all `_` in the text. Dafny numbers them in this order.
+    pub wildcards: Vec<u32>,
     pub span: Span,
 }
 
@@ -426,8 +428,11 @@ pub enum Stmt {
     AssignSuchThat {
         lhs: Vec<Expr>,
         attrs: Vec<Attribute>,
-        has_assume: bool,
+        /// The location of `assume` after `:|`.
+        assume: Option<Span>,
         predicate: Expr,
+        /// The statement from `:|` to its end.
+        op_span: Span,
         span: Span,
     },
     CallOrExpr {
@@ -596,8 +601,11 @@ pub enum VarInit {
     Assign(Vec<AssignRhs>),
     SuchThat {
         attrs: Vec<Attribute>,
-        has_assume: bool,
+        /// The location of `assume` after `:|`.
+        assume: Option<Span>,
         pred: Expr,
+        /// The statement from `:|` to its end.
+        op_span: Span,
     },
 }
 
@@ -626,9 +634,12 @@ pub enum AssignRhs {
         expr: Expr,
         msg: Option<Expr>,
         by_block: Option<BlockStmt>,
+        /// The statement from `:-` to its end.
+        op_span: Span,
         span: Span,
     },
-    BindOrReturn(Expr),
+    /// The value after `:-`, and the statement from `:-` to its end.
+    BindOrReturn(Expr, Span),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

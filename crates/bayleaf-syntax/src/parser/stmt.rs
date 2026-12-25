@@ -176,7 +176,7 @@ impl Parser<'_> {
                 },
                 AssignRhs::Havoc(sp) => Expr::Wildcard(sp),
                 AssignRhs::Expr(expr)
-                | AssignRhs::BindOrReturn(expr)
+                | AssignRhs::BindOrReturn(expr, _)
                 | AssignRhs::Expect { expr, .. } => expr,
             });
             if !self.eat(&TokenKind::Comma) {
@@ -323,7 +323,9 @@ impl Parser<'_> {
     }
 
     /// The right-hand sides after `:-`.
+    /// The values after `:-`, which is the previous token.
     fn parse_elephant_rhs_list(&mut self) -> Vec<AssignRhs> {
+        let op_span = self.prev_span();
         let start = self.la_span();
         let kind = match self.peek_kind(0) {
             TokenKind::KwAssert => Some(ExpectKind::Assert),
@@ -341,16 +343,17 @@ impl Parser<'_> {
                 expr,
                 msg: None,
                 by_block: None,
+                op_span,
                 span: start.merge(self.prev_span()),
             }
         } else {
-            AssignRhs::BindOrReturn(self.parse_expr_with(false, false))
+            AssignRhs::BindOrReturn(self.parse_expr_with(false, false), op_span)
         };
         self.parse_attributes();
         let mut rhs = vec![first];
         while self.eat(&TokenKind::Comma) {
             rhs.push(match self.parse_rhs() {
-                AssignRhs::Expr(expr) => AssignRhs::BindOrReturn(expr),
+                AssignRhs::Expr(expr) => AssignRhs::BindOrReturn(expr, op_span),
                 other => other,
             });
         }
@@ -369,14 +372,14 @@ impl Parser<'_> {
     }
 
     /// `[ "assume" { attribute } ] Expression`, after `:|`.
-    fn parse_such_that(&mut self) -> (bool, Vec<crate::model::ast::Attribute>, Expr) {
-        let has_assume = self.eat(&TokenKind::KwAssume);
-        let attrs = if has_assume {
+    fn parse_such_that(&mut self) -> (Option<Span>, Vec<crate::model::ast::Attribute>, Expr) {
+        let assume = self.eat(&TokenKind::KwAssume).then(|| self.prev_span());
+        let attrs = if assume.is_some() {
             self.parse_attributes()
         } else {
             Vec::new()
         };
-        (has_assume, attrs, self.parse_expr_with(false, true))
+        (assume, attrs, self.parse_expr_with(false, true))
     }
 
     fn parse_var_decl_stmt(&mut self) -> Stmt {
@@ -413,11 +416,13 @@ impl Parser<'_> {
             TokenKind::ColonBar | TokenKind::LBraceColon => {
                 attrs.extend(self.parse_attributes());
                 self.expect(&TokenKind::ColonBar);
-                let (has_assume, attrs, pred) = self.parse_such_that();
+                let op_span = self.prev_span();
+                let (assume, attrs, pred) = self.parse_such_that();
                 Some(VarInit::SuchThat {
                     attrs,
-                    has_assume,
+                    assume,
                     pred,
+                    op_span,
                 })
             }
             TokenKind::ColonMinus => {
@@ -432,6 +437,10 @@ impl Parser<'_> {
         let proof = self.parse_by_or_semi("VarDeclStatement");
         if let Some(VarInit::Assign(rhs)) = &mut init {
             attach_proof(rhs, proof);
+            extend_op_span(rhs, self.prev_span());
+        }
+        if let Some(VarInit::SuchThat { op_span, .. }) = &mut init {
+            *op_span = op_span.merge(self.prev_span());
         }
         Stmt::VarDecl {
             attrs,
@@ -508,13 +517,15 @@ impl Parser<'_> {
             lhs.push(self.parse_lhs());
         }
         if self.eat(&TokenKind::ColonBar) {
-            let (has_assume, attrs, predicate) = self.parse_such_that();
+            let op_span = self.prev_span();
+            let (assume, attrs, predicate) = self.parse_such_that();
             self.parse_by_or_semi(PRODUCTION);
             return Stmt::AssignSuchThat {
                 lhs,
                 attrs,
-                has_assume,
+                assume,
                 predicate,
+                op_span: op_span.merge(self.prev_span()),
                 span: start.merge(self.prev_span()),
             };
         }
@@ -528,6 +539,7 @@ impl Parser<'_> {
         };
         let proof = self.parse_by_or_semi(PRODUCTION);
         attach_proof(&mut rhs, proof);
+        extend_op_span(&mut rhs, self.prev_span());
         Stmt::Assign {
             lhs,
             rhs,
@@ -1316,6 +1328,15 @@ fn subsumes(a: BinOp, b: BinOp) -> bool {
                 | (BinOp::Lt, BinOp::Le)
                 | (BinOp::Gt, BinOp::Ge)
         )
+}
+
+/// Dafny underlines a statement from its operator to its end.
+fn extend_op_span(rhs: &mut [AssignRhs], end: Span) {
+    if let Some(AssignRhs::BindOrReturn(_, op_span) | AssignRhs::Expect { op_span, .. }) =
+        rhs.first_mut()
+    {
+        *op_span = op_span.merge(end);
+    }
 }
 
 fn desugar_while_cases(specs: Vec<SpecClause>, cases: Vec<CaseBranch>, span: Span) -> Stmt {

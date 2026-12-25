@@ -425,11 +425,12 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
                     }
                     VarInit::SuchThat {
                         attrs,
-                        has_assume,
+                        assume,
                         pred,
+                        ..
                     } => {
                         check_attrs(attrs, sym, out);
-                        if *has_assume {
+                        if assume.is_some() {
                             report(
                                 out,
                                 stmt.span(),
@@ -453,12 +454,13 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
         Stmt::AssignSuchThat {
             lhs,
             attrs,
-            has_assume,
+            assume,
             predicate,
             span,
+            ..
         } => {
             check_attrs(attrs, sym, out);
-            if *has_assume {
+            if assume.is_some() {
                 report(
                     out,
                     *span,
@@ -622,7 +624,7 @@ fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
 
 fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
     match rhs {
-        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e) => audit_expr(e, sym, out),
+        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e, _) => audit_expr(e, sym, out),
         AssignRhs::New {
             attrs, dims, init, ..
         } => {
@@ -637,6 +639,7 @@ fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
             msg,
             by_block,
             span,
+            ..
         } => {
             check_attrs(attrs, sym, out);
             if *kind == ExpectKind::Assume {

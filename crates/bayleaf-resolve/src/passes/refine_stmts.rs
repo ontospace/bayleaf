@@ -27,7 +27,7 @@ fn template_mismatch(own: &Stmt) -> &'static str {
 }
 
 /// Calls `f` on the statements directly inside `stmt`.
-fn for_each_part(stmt: &Stmt, f: &mut dyn FnMut(&Stmt)) {
+pub fn for_each_part(stmt: &Stmt, f: &mut dyn FnMut(&Stmt)) {
     let mut all = |stmts: &[Stmt]| stmts.iter().for_each(&mut *f);
     match stmt {
         Stmt::Block(b)
