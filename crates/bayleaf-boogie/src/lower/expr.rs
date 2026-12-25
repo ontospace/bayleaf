@@ -7713,7 +7713,9 @@ fn wf_destructor_expr<S: BuildHasher + Clone>(
                 BoogieExpr::app(format!("is#{}.{}", dt.boogie_name, cn), vec![lr.clone()]),
             );
         }
-        out.push(WfItem::Assert(
+        // A pattern reads the field only after the test of the constructor.
+        if !ctx.prog.program.ctor_patterns.contains(&expr.span) {
+            out.push(WfItem::Assert(
             expr.span,
             format!(
                 "destructor '{field_name}' can only be applied to datatype values constructed by {}",
@@ -7721,6 +7723,7 @@ fn wf_destructor_expr<S: BuildHasher + Clone>(
             ),
             cond.clone(),
         ));
+        }
         Some(cond)
     } else {
         None
@@ -8393,6 +8396,17 @@ fn wf_map_comp_injectivity<S: BuildHasher + Clone>(
     let v1 = lower_expr(ctx, mv, q_env, fuel.cloned());
     let v2 = lower_expr(ctx, mv, &q_env2, fuel.cloned());
     let mut lhs = ctx.eq_expr(k1, k2, &term.ty);
+    // The types of the arguments in both keys are asserted before, so a wrong one gives no second
+    // error here.
+    for key_env in [q_env, &q_env2] {
+        let mut obs = Vec::new();
+        wf_expr_inner(ctx, term, key_env, None, fuel, &mut obs);
+        for item in obs {
+            if let WfItem::AssertType(_, _, g) = item {
+                lhs = BoogieExpr::and(g, lhs);
+            }
+        }
+    }
     for c in [cond1, cond2].into_iter().flatten() {
         lhs = BoogieExpr::and(c, lhs);
     }
@@ -8895,6 +8909,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                 wf_expr_inner(ctx, r, env, current_fn, fuel, out);
             }
             wf_const_ref(ctx, *id, receiver.as_deref(), expr, env, fuel, out);
+            ctx.has_call |= ctx.has_literal_check(expr);
         }
         TypedExprKind::Unreachable => {
             out.push(WfItem::Assert(
@@ -8903,9 +8918,10 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                 BoogieExpr::BoolLit(false),
             ));
         }
+        TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_) => {
+            ctx.has_call |= ctx.has_literal_check(expr);
+        }
         TypedExprKind::BoolLit(_)
-        | TypedExprKind::IntLit(_)
-        | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::This

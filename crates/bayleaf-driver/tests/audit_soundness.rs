@@ -1026,6 +1026,7 @@ fn par_95_an_element_with_a_wrong_argument_is_one_error() {
         "method M() { var s := seq(3, i => C<Pos>.F(i)); }",
         "method M() { var s := map x: int | 0 <= x < 3 :: C<Pos>.F(x); }",
         "method M() { var s := map x: int | 0 <= x < 3 :: C<Pos>.F(x) := 1; }",
+        "method M() { var s := map x: int | 0 <= x < 5 :: C<Pos>.F(x) := x; }",
         "method M() returns (s: set<Pos>) { s := set x: int | 0 <= x < 3; }",
         "method M() returns (s: set<Pos>) { s := set x: int | 0 <= x < 3 :: x; }",
         "method M() returns (s: seq<Pos>) { s := seq(3, i => i); }",
@@ -1250,6 +1251,188 @@ fn inherited_members_use_the_definitions_of_the_refinement() {
             "module B refines A { const k := 5 method T() { L(3); assert F(3) == 6; } }",
             ExitValue::VerificationError,
             "6 verified, 1 error",
+        ),
+    ] {
+        let (exit, out) = verify_src(&format!("{base}\n{src}"));
+        assert_eq!(exit, exit_value, "{src}\n{out}");
+        assert!(out.contains(count), "{src}\n{out}");
+    }
+}
+
+/// The count of verified procedures: Boogie counts the check of a literal of a type with a
+/// constraint, and Dafny makes no check for a field that a pattern reads or for a value that
+/// already has a base type.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn the_count_includes_the_checks_that_dafny_makes() {
+    let base = "newtype u8 = x: int | 0 <= x < 256 newtype I = int newtype R = x: real | x > 1.0 witness 2.0 newtype RR = real type E = x: int | x > 3 witness 4 datatype O = N | S(n: int) type OO = o: O | o.S? witness S(1)";
+    for (src, exit_value, count) in [
+        (
+            "method M(n: I) { if n == 0 { } }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(n: R) { if n == 2.0 { } }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M(n: RR) { if n == 2.0 { } }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(n: E) { if n == 5 { } }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(n: E) { match n case 5 => case _ => }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M(n: E) { var x := match n case 5 => 1 case _ => 2; }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "function F(n: nat): int { match n case 5 => 1 case _ => 2 }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "function F(n: u8): int { match n case 5 => 1 case _ => 2 }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "function F(p: O): int { match p case N => 1 case S(k) => k }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "function F(p: O): int { if p.S? then p.n else 3 }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M(p: O) { var x := match p case N => 1 case S(k) => k; }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(p: O) { if p.S? { var x := p.n; } }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M(p: seq<O>) { if |p| > 0 { match p[0] case N => case S(k) => print k; } }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M(p: (O, O)) { match p case (S(1), S(k)) => print k; case _ => }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(n: u8) { var b := n < 5 || n == 7; }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M() { var a := 5 as u8; }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "method M(n: bv8) { match n case 5 => case _ => }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(n: u8) requires n == 1 { }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "function F(n: u8): bool { n == 1 }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "function F(n: u8): bool requires n != 1 { true }",
+            ExitValue::Success,
+            "with 5 verified, 0 errors",
+        ),
+        (
+            "const K: nat := 3 method M(n: nat) { match n case K => case _ => }",
+            ExitValue::Success,
+            "with 6 verified, 0 errors",
+        ),
+        (
+            "const K: u8 := 3 method M(n: u8) { match n case K => case _ => }",
+            ExitValue::Success,
+            "with 6 verified, 0 errors",
+        ),
+        (
+            "const K := 3 method M(n: int) { match n case K => case _ => }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(p: O) { var S(k) := p; }",
+            ExitValue::VerificationError,
+            "with 4 verified, 1 error",
+        ),
+        (
+            "method M(p: O) { var x := match p case S(k) => k; }",
+            ExitValue::VerificationError,
+            "with 4 verified, 1 error",
+        ),
+        (
+            "method M(p: O) { match p case N => print p.n; case S(k) => print k; }",
+            ExitValue::VerificationError,
+            "with 4 verified, 1 error",
+        ),
+    ] {
+        let (exit, out) = verify_src(&format!("{base}\n{src}"));
+        assert_eq!(exit, exit_value, "{src}\n{out}");
+        assert!(out.contains(count), "{src}\n{out}");
+    }
+    let base = "type A = x: int | 0 <= x witness 1 type B = y: A | y < 100 witness 2 type C = z: B | z % 2 == 0 witness 4 type N = n: nat | n < 9 type Em = x: int | false witness * type Em2 = x: Em | true witness * type G<T> = s: seq<T> | |s| > 0 witness * type H = g: G<A> | |g| < 9 witness * predicate PA(a: A) { true } predicate PB(a: B) { true } predicate PN(n: nat) { true } predicate PE(e: Em) { true } predicate PG(g: G<A>) { true } predicate PGI(g: G<int>) { true } predicate PSA(s: seq<A>) { true } predicate PSB(s: seq<B>) { true }";
+    for (src, exit_value, count) in [
+        (
+            "method M(b: B) { var a: A := b; var r := PA(b); }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(c: C) { var a: A := c; var b: B := c; var r := PA(c) && PB(c); }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(n: N) { var a: nat := n; var r := PN(n); }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(a: A) { var b: B := a; }",
+            ExitValue::VerificationError,
+            "with 4 verified, 1 error",
+        ),
+        (
+            "method M(e: Em2) { var x: Em := e; }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
+        ),
+        (
+            "method M(s: seq<C>) { var r := PSA(s) && PSB(s); }",
+            ExitValue::Success,
+            "with 4 verified, 0 errors",
         ),
     ] {
         let (exit, out) = verify_src(&format!("{base}\n{src}"));

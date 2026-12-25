@@ -2460,7 +2460,9 @@ impl ProcBuilder<'_, '_> {
             out.push(BoogieCmd::Assert(meta, cond));
         }
         for (rname, rty) in &self.return_vars {
-            if !self.return_trackers.contains_key(rname)
+            // Without a statement, the value is the one that the start of the body assumes.
+            if self.method.body.as_ref().is_some_and(|b| !b.is_empty())
+                && !self.return_trackers.contains_key(rname)
                 && self.ctx.ty_has_refinement_constraint(rty)
                 && let Some(tc) = self.ctx.type_constraint(&BoogieExpr::var(rname), rty)
             {

@@ -92,7 +92,7 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
-    /// The procedure in progress calls a method.
+    /// See [`BoogieProc::has_call`].
     pub has_call: bool,
     /// The definite-assignment trackers of the fields, in the first division of a constructor.
     pub(super) ctor_defass_fields: BTreeMap<String, String>,
@@ -1419,6 +1419,28 @@ impl<'a> LowerCtx<'a> {
                 self.assumption_only_type_guard(expr, base)
             }
             _ => None,
+        }
+    }
+
+    /// Dafny checks the literal or the const `e`. The check is always true, so it is not in our
+    /// text, but Boogie counts it.
+    pub(super) fn has_literal_check(&self, e: &TypedExpr) -> bool {
+        fn is_constrained(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
+            let Ty::Newtype { id, base, .. } = ty else {
+                return matches!(ty, Ty::Nat | Ty::Subset { .. });
+            };
+            ctx.newtypes_by_id
+                .get(id)
+                .is_some_and(|n| n.constraint.is_some())
+                || is_constrained(ctx, base)
+        }
+        let is_literal = matches!(e.kind, TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_));
+        let patterns = &self.prog.program.constrained_literal_patterns;
+        let in_pattern = patterns.contains(&e.span);
+        if matches!(e.ty, Ty::Newtype { .. }) {
+            (is_literal || in_pattern) && is_constrained(self, &e.ty)
+        } else {
+            in_pattern
         }
     }
 

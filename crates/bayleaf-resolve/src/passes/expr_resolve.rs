@@ -7063,7 +7063,7 @@ pub fn resolve_pattern(
     let raw_exp = ctx.unifier.resolve(expected_ty);
     let pat_is_ghost = matches!(raw_exp, Ty::Ghost(_));
     let exp = raw_exp.unwrap_ghost().clone();
-    match pat {
+    let resolved = match pat {
         Pattern::Wildcard(sp) => TypedPattern::Wildcard(exp, *sp),
         Pattern::Lit(e) => {
             let re = resolve_expr(ctx, scope, e, Some(&exp));
@@ -7090,7 +7090,22 @@ pub fn resolve_pattern(
         Pattern::Ctor {
             path, args, span, ..
         } => resolve_ctor_pattern(ctx, scope, path, args, &exp, pat_is_ghost, *span),
+    };
+    match &resolved {
+        TypedPattern::Ctor { span, .. } => {
+            ctx.program.ctor_patterns.insert(*span);
+        }
+        TypedPattern::Lit(lit)
+            if matches!(
+                raw_exp.unwrap_ghost(),
+                Ty::Nat | Ty::Subset { .. } | Ty::Newtype { .. }
+            ) =>
+        {
+            ctx.program.constrained_literal_patterns.insert(lit.span);
+        }
+        _ => {}
     }
+    resolved
 }
 
 /// Checks a literal or constant pattern of type `got` against the matched type.

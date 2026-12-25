@@ -273,8 +273,9 @@ pub struct BoogieProc {
     pub params: Vec<(String, BoogieSort)>,
     pub locals: Vec<(String, BoogieSort)>,
     pub body: Vec<BoogieCmd>,
-    /// The Dafny source calls a method. Boogie counts such a procedure as verified also if it has
-    /// no assertion.
+    /// The Dafny source calls a method, or has an assertion that is always true and is not here, as
+    /// for a literal of type `nat`. Boogie counts such a procedure as verified also if it has no
+    /// other assertion.
     pub has_call: bool,
 }
 

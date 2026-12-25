@@ -808,6 +808,12 @@ pub struct ResolvedProgram {
     pub included_files: std::collections::HashSet<FileId>,
     /// The ghost variables, also those that are ghost only because of the code around them.
     pub ghost_locals: std::collections::HashSet<LocalId>,
+    /// The positions of the patterns with a constructor. The fields that they read have the same
+    /// position.
+    pub ctor_patterns: std::collections::HashSet<Span>,
+    /// The positions of the patterns with a literal or a const, for a value of a subset type or a
+    /// newtype.
+    pub constrained_literal_patterns: std::collections::HashSet<Span>,
     /// The loops without a body, by the position of the loop.
     pub bodyless_loops: std::collections::HashMap<Span, LoopFrame>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
