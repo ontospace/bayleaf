@@ -3,9 +3,12 @@ set -euo pipefail
 
 # Sparse-checkout Dafny's official upstream LitTest integration suite at the
 # tag pinned in .dafny-version into .dafny-tests/ (gitignored).
+#
+# Usage: scripts/setup_dafny_tests.sh [tag]
+#   A tag overrides .dafny-version, so that a sync can fetch the suite before it bumps the pin.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-version="$(tr -d '[:space:]' < "$repo_root/.dafny-version")"
+version="${1:-$(tr -d '[:space:]' < "$repo_root/.dafny-version")}"
 if [ -z "$version" ]; then
     echo "Error: .dafny-version is empty." >&2
     exit 1

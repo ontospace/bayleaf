@@ -1,33 +1,31 @@
 pub mod decl;
 pub mod expr;
+pub mod options;
+pub mod recover;
+pub mod spec;
 pub mod stmt;
 pub mod ty;
 
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
-use crate::model::ast::{Attribute, Ident, Include, Program, TopDecl};
+use crate::model::ast::{Attribute, Expr, Ident, Include, Program};
 use crate::model::token::{Token, TokenKind};
+use crate::parser::recover::{keyword_text, token_name, token_text};
 
 const MAX_PARSER_DEPTH: usize = 256;
+
+/// Limit for operators and prefixes that the parser handles in a loop, such as `==>`, `!` and
+/// `var x := e;`. They need no stack here, but the passes after the parser recurse on them.
+const MAX_CHAIN_LENGTH: usize = 2048;
 
 static EOF_TOKEN: Token = Token {
     kind: TokenKind::Eof,
     span: Span::dummy(),
+    after_newline: false,
 };
 
-#[derive(Debug, Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
-pub(crate) struct SavedState {
-    pos: usize,
-    diag_len: usize,
-    allow_pipe_binop: bool,
-    pending_gt: bool,
-    allow_stmt_expr_semi: bool,
-    allow_unparen_lambda: bool,
-    allow_top_level_new: bool,
-}
-
-/// Parse a token stream into a [`Program`] and any syntax diagnostics.
+/// Parse a token stream into a [`Program`] and the parser's errors and warnings, in
+/// report order.
 #[must_use]
 pub fn parse(tokens: &[Token], opts: &DafnyOptions) -> (Program, Vec<Diagnostic>) {
     let mut parser = Parser::new(tokens, opts.clone());
@@ -40,13 +38,16 @@ pub(crate) struct Parser<'a> {
     pub(crate) tokens: &'a [Token],
     pub(crate) pos: usize,
     pub(crate) depth: usize,
+    /// The number of enclosing operators and prefixes that a loop parsed.
+    pub(crate) chain: usize,
     pub(crate) opts: DafnyOptions,
     pub(crate) allow_pipe_binop: bool,
     pub(crate) pending_gt: bool,
     pub(crate) allow_stmt_expr_semi: bool,
     pub(crate) allow_unparen_lambda: bool,
-    pub(crate) allow_top_level_new: bool,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Position of the last syntax error, reported or not (Coco's `errDist`).
+    pub(crate) last_syn_err: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -55,53 +56,46 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             depth: 0,
+            chain: 0,
             opts,
             allow_pipe_binop: true,
             pending_gt: false,
             allow_stmt_expr_semi: false,
             allow_unparen_lambda: true,
-            allow_top_level_new: false,
             diagnostics: Vec::new(),
+            last_syn_err: None,
         }
     }
 
     pub(crate) fn enter_depth(&mut self) -> bool {
         if self.depth >= MAX_PARSER_DEPTH {
-            let sp = self.current().span;
-            self.error(
-                sp,
-                "expression/statement nesting exceeds parser depth limit",
-            );
+            self.stop_at_depth_limit();
             return false;
         }
         self.depth += 1;
         true
     }
 
+    /// Count one more link of a chain. The caller restores [`Self::chain`] after the chain.
+    pub(crate) fn enter_chain(&mut self) -> bool {
+        if self.chain >= MAX_CHAIN_LENGTH {
+            self.stop_at_depth_limit();
+            return false;
+        }
+        self.chain += 1;
+        true
+    }
+
+    /// Report the limit and skip the rest of the file, which cannot be parsed in a useful way.
+    fn stop_at_depth_limit(&mut self) {
+        self.syn_err("expression/statement nesting exceeds parser depth limit");
+        self.pending_gt = false;
+        self.pos = self.tokens.len().saturating_sub(1);
+        self.last_syn_err = Some(self.pos);
+    }
+
     pub(crate) fn leave_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
-    }
-
-    pub(crate) fn save(&self) -> SavedState {
-        SavedState {
-            pos: self.pos,
-            diag_len: self.diagnostics.len(),
-            allow_pipe_binop: self.allow_pipe_binop,
-            pending_gt: self.pending_gt,
-            allow_stmt_expr_semi: self.allow_stmt_expr_semi,
-            allow_unparen_lambda: self.allow_unparen_lambda,
-            allow_top_level_new: self.allow_top_level_new,
-        }
-    }
-
-    pub(crate) fn restore(&mut self, state: SavedState) {
-        self.pos = state.pos;
-        self.diagnostics.truncate(state.diag_len);
-        self.allow_pipe_binop = state.allow_pipe_binop;
-        self.pending_gt = state.pending_gt;
-        self.allow_stmt_expr_semi = state.allow_stmt_expr_semi;
-        self.allow_unparen_lambda = state.allow_unparen_lambda;
-        self.allow_top_level_new = state.allow_top_level_new;
     }
 
     pub(crate) fn current(&self) -> &Token {
@@ -139,10 +133,10 @@ impl<'a> Parser<'a> {
         self.pending_gt || self.at(&TokenKind::Gt) || self.at(&TokenKind::ShiftRight)
     }
 
-    pub(crate) fn expect_gt(&mut self, msg: &str) -> Span {
+    pub(crate) fn expect_gt(&mut self) -> Span {
         if self.pending_gt {
             self.pending_gt = false;
-            return self.current().span;
+            return self.prev_span();
         }
         if self.at(&TokenKind::Gt) {
             return self.advance().span;
@@ -152,9 +146,8 @@ impl<'a> Parser<'a> {
             self.pending_gt = true;
             return sp;
         }
-        let sp = self.current().span;
-        self.error(sp, msg);
-        sp
+        self.syn_err("closeAngleBracket expected");
+        self.la_span()
     }
 
     pub(crate) fn at_eof(&self) -> bool {
@@ -167,6 +160,7 @@ impl<'a> Parser<'a> {
             return Token {
                 kind: TokenKind::Gt,
                 span: self.current().span,
+                after_newline: false,
             };
         }
         let tok = self.current().clone();
@@ -185,62 +179,95 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn expect(&mut self, kind: &TokenKind, msg: &str) -> Span {
+    pub(crate) fn expect(&mut self, kind: &TokenKind) -> Span {
         if self.at(kind) {
             self.advance().span
         } else {
-            let sp = self.current().span;
-            self.error(sp, msg);
-            sp
+            self.syn_err(format!("{} expected", token_name(kind)));
+            self.la_span()
         }
-    }
-
-    pub(crate) fn error(&mut self, span: Span, msg: impl Into<String>) {
-        // Avoid spamming cascading diagnostics at the exact same token offset.
-        if let Some(last) = self.diagnostics.last()
-            && last.span.start == span.start
-        {
-            return;
-        }
-        self.diagnostics.push(Diagnostic::error(span, msg));
     }
 
     pub(crate) fn check_declared_ident(&mut self, ident: &Ident, allow_wildcard: bool) {
         if ident.name.starts_with('_') && !(allow_wildcard && ident.name == "_") {
-            self.error(
+            self.sem_err(
                 ident.span,
                 "cannot declare identifier beginning with underscore",
             );
         }
     }
 
-    pub(crate) fn parse_ident(&mut self, expected_msg: &str) -> Ident {
+    fn try_parse_ident(&mut self) -> Option<Ident> {
         let tok = self.current().clone();
-        if let Some(name) = ident_name(&tok.kind) {
-            self.advance();
-            return Ident {
-                name,
-                span: tok.span,
-            };
+        let name = match &tok.kind {
+            TokenKind::KwReveal => "reveal".to_owned(),
+            kind => ident_name(kind)?,
+        };
+        self.advance();
+        if tok.kind == TokenKind::KwOpaque {
+            self.deprecated(
+                tok.span,
+                "opaque is deprecated as an identifier. It will soon become a reserved word. Use a different name.",
+            );
         }
-        self.error(tok.span, expected_msg);
+        Some(Ident {
+            name,
+            span: tok.span,
+        })
+    }
+
+    fn missing_ident(&mut self, production: &str) -> Ident {
+        self.invalid(production);
         Ident {
             name: "<error>".to_owned(),
-            span: tok.span,
+            span: self.la_span(),
         }
     }
 
-    pub(crate) fn parse_ident_or_int(&mut self, expected_msg: &str) -> Ident {
-        if let TokenKind::IntLit(s) = self.peek_kind(0).clone() {
-            let sp = self.advance().span;
-            return Ident { name: s, span: sp };
+    pub(crate) fn parse_ident(&mut self) -> Ident {
+        self.try_parse_ident()
+            .unwrap_or_else(|| self.missing_ident("Ident"))
+    }
+
+    /// Dafny's `NoUSIdent`: an identifier that may not start with an underscore.
+    pub(crate) fn parse_declared_ident(&mut self) -> Ident {
+        let ident = self.parse_ident();
+        self.check_declared_ident(&ident, false);
+        ident
+    }
+
+    fn try_parse_digits(&mut self) -> Option<Ident> {
+        let TokenKind::IntLit(name) = self.peek_kind(0).clone() else {
+            return None;
+        };
+        if !is_digits(self.peek_kind(0)) {
+            return None;
         }
-        self.parse_ident(expected_msg)
+        let span = self.advance().span;
+        Some(Ident { name, span })
+    }
+
+    pub(crate) fn parse_ident_or_int(&mut self) -> Ident {
+        self.try_parse_digits()
+            .or_else(|| self.try_parse_ident())
+            .unwrap_or_else(|| self.missing_ident("IdentOrDigits"))
+    }
+
+    /// Dafny's `NoUSIdentOrDigits`.
+    pub(crate) fn parse_declared_ident_or_int(&mut self) -> Ident {
+        if let Some(digits) = self.try_parse_digits() {
+            return digits;
+        }
+        if let Some(ident) = self.try_parse_ident() {
+            self.check_declared_ident(&ident, false);
+            return ident;
+        }
+        self.missing_ident("NoUSIdentOrDigits")
     }
 
     pub(crate) fn try_parse_colon_label(&mut self) -> Option<Ident> {
         if is_ident_or_int(self.peek_kind(0)) && matches!(self.peek_kind(1), TokenKind::Colon) {
-            let label = self.parse_ident_or_int("label expected");
+            let label = self.parse_declared_ident_or_int();
             self.advance();
             Some(label)
         } else {
@@ -248,146 +275,74 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn parse_qualified_ident(&mut self, expected_msg: &str) -> Vec<Ident> {
-        let mut parts = vec![self.parse_ident(expected_msg)];
-        self.parse_dotted_tail(&mut parts, expected_msg);
-        parts
-    }
-
-    pub(crate) fn parse_dotted_tail(&mut self, parts: &mut Vec<Ident>, expected_msg: &str) {
-        while self.at(&TokenKind::Dot) && is_ident_or_int(self.peek_kind(1)) {
-            self.advance();
-            parts.push(self.parse_ident_or_int(expected_msg));
-        }
-    }
-
+    /// Dafny's `AttributeName`: a declared identifier or any keyword.
     fn parse_attribute_name(&mut self) -> String {
-        let tok = self.current().clone();
-        if let Some(name) = ident_name(&tok.kind) {
+        if let Some(keyword) = keyword_text(self.peek_kind(0)) {
             self.advance();
-            return name;
+            return keyword;
         }
-        let kw = match &tok.kind {
-            TokenKind::KwPrint => Some("print"),
-            TokenKind::KwAssert => Some("assert"),
-            TokenKind::KwAssume => Some("assume"),
-            TokenKind::KwExpect => Some("expect"),
-            TokenKind::KwReveal => Some("reveal"),
-            TokenKind::KwFunction => Some("function"),
-            TokenKind::KwMethod => Some("method"),
-            TokenKind::KwLemma => Some("lemma"),
-            TokenKind::KwGhost => Some("ghost"),
-            TokenKind::KwRequires => Some("requires"),
-            TokenKind::KwEnsures => Some("ensures"),
-            TokenKind::KwReads => Some("reads"),
-            TokenKind::KwModifies => Some("modifies"),
-            TokenKind::KwDecreases => Some("decreases"),
-            _ => None,
-        };
-        if let Some(name) = kw {
-            self.advance();
-            return name.to_owned();
-        }
-        self.parse_ident("attribute name expected").name
+        self.parse_declared_ident().name
     }
 
+    /// `{ "{:" name args "}" }`
     pub(crate) fn parse_attributes(&mut self) -> Vec<Attribute> {
         let mut attrs = Vec::new();
-        loop {
-            if self.at(&TokenKind::LBraceColon) {
-                let start = self.advance().span;
-                let name = self.parse_attribute_name();
-                let args = self.parse_expr_list_until(&TokenKind::RBrace);
-                let end = self.expect(&TokenKind::RBrace, "'}' expected to close attribute");
-                attrs.push(Attribute {
-                    name,
-                    is_at_attr: false,
-                    args,
-                    span: start.merge(end),
-                });
-            } else if self.at(&TokenKind::At) {
-                let start = self.advance().span;
-                let name = self.parse_ident("attribute name expected").name;
-                let mut args = Vec::new();
-                let end = if self.eat(&TokenKind::LParen) {
-                    while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                        if is_ident_like(self.peek_kind(0))
-                            && matches!(self.peek_kind(1), TokenKind::ColonEq)
-                        {
-                            args.push(self.parse_named_arg());
-                        } else {
-                            args.push(self.parse_expr());
-                        }
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(&TokenKind::RParen, "')' expected after @attribute args")
-                } else {
-                    start
-                };
-                attrs.push(Attribute {
+        while self.at(&TokenKind::LBraceColon) {
+            let start = self.advance().span;
+            let name = self.parse_attribute_name();
+            let args = self.parse_optional_exprs();
+            let end = self.expect(&TokenKind::RBrace);
+            attrs.push(Attribute {
+                name,
+                is_at_attr: false,
+                args,
+                span: start.merge(end),
+            });
+        }
+        attrs
+    }
+
+    /// `{ "@" Expression }`, where the expression must be a name or a call of a name; only
+    /// declarations take these.
+    pub(crate) fn parse_at_attributes(&mut self) -> Vec<Attribute> {
+        let mut attrs = Vec::new();
+        while self.at(&TokenKind::At) {
+            let start = self.advance().span;
+            let first_pos = self.pos;
+            let is_parenthesized = self.at(&TokenKind::LParen);
+            let last_syn_err = self.last_syn_err;
+            let expr = self.parse_at_attribute_expr();
+            let span = start.merge(self.prev_span());
+            match split_attribute_call(expr) {
+                Some((name, args)) if !is_parenthesized => attrs.push(Attribute {
                     name,
                     is_at_attr: true,
                     args,
-                    span: start.merge(end),
-                });
-            } else {
-                break;
+                    span,
+                }),
+                _ if self.last_syn_err == last_syn_err => {
+                    let text = self.text_from(first_pos);
+                    self.sem_err(span, format!("Attribute not recognized: @{text}"));
+                }
+                _ => {}
             }
         }
         attrs
     }
 
-    pub(crate) fn synchronize_decl(&mut self) {
-        while !self.at_eof() {
-            match self.peek_kind(0) {
-                TokenKind::KwInclude
-                | TokenKind::KwModule
-                | TokenKind::KwAbstract
-                | TokenKind::KwImport
-                | TokenKind::KwExport
-                | TokenKind::KwDatatype
-                | TokenKind::KwCodatatype
-                | TokenKind::KwClass
-                | TokenKind::KwTrait
-                | TokenKind::KwType
-                | TokenKind::KwOpaque
-                | TokenKind::KwNewtype
-                | TokenKind::KwConst
-                | TokenKind::KwFunction
-                | TokenKind::KwPredicate
-                | TokenKind::KwMethod
-                | TokenKind::KwLemma
-                | TokenKind::KwConstructor
-                | TokenKind::KwTwostate
-                | TokenKind::KwLeast
-                | TokenKind::KwGreatest
-                | TokenKind::KwIterator
-                | TokenKind::RBrace => break,
-                _ => {
-                    self.advance();
-                }
+    /// The text of the tokens from `first_pos` to the current one, with one space for each gap.
+    fn text_from(&self, first_pos: usize) -> String {
+        let tokens = self.tokens.get(first_pos..self.pos).unwrap_or_default();
+        let mut text = String::new();
+        let mut prev_end = None;
+        for token in tokens {
+            if prev_end.is_some_and(|end| end != token.span.start) {
+                text.push(' ');
             }
+            text.push_str(&token_text(&token.kind));
+            prev_end = Some(token.span.end);
         }
-    }
-
-    /// Parse one declaration of a declaration list, recovering if nothing was consumed.
-    pub(crate) fn parse_decl_into(
-        &mut self,
-        decls: &mut Vec<TopDecl>,
-        in_class_like: bool,
-        unexpected_msg: &str,
-    ) {
-        let prev_pos = self.pos;
-        if let Some(d) = self.parse_top_decl(in_class_like) {
-            decls.push(d);
-        } else if self.pos == prev_pos {
-            let sp = self.current().span;
-            self.error(sp, unexpected_msg);
-            self.advance();
-            self.synchronize_decl();
-        }
+        text
     }
 
     fn parse_program(&mut self) -> Program {
@@ -404,19 +359,13 @@ impl<'a> Parser<'a> {
                         span: inc_start.merge(end),
                     });
                 }
-                _ => {
-                    self.error(
-                        self.current().span,
-                        "string literal expected after 'include'",
-                    );
-                }
+                _ => self.syn_err("stringToken expected"),
             }
         }
 
         let mut decls = Vec::new();
-        while !self.at_eof() {
-            self.parse_decl_into(&mut decls, false, "unexpected token at top level");
-        }
+        self.parse_module_decls(&mut decls, true);
+        self.sync("Dafny", |_| false);
         let end = self.current().span;
         Program {
             includes,
@@ -426,50 +375,61 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(crate) fn is_reserved_type_ident(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix("bv") {
-        return rest == "0"
-            || (!rest.is_empty()
-                && !rest.starts_with('0')
-                && rest.chars().all(|c| c.is_ascii_digit()));
+/// The name and the arguments of an `@`-attribute.
+fn split_attribute_call(expr: Expr) -> Option<(String, Vec<Expr>)> {
+    match expr {
+        Expr::Ident(ident) | Expr::TypeAppliedIdent { ident, .. } => Some((ident.name, Vec::new())),
+        Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => match *callee {
+            Expr::Ident(ident) | Expr::TypeAppliedIdent { ident, .. } => Some((ident.name, args)),
+            _ => None,
+        },
+        _ => None,
     }
-    if let Some(rest) = name.strip_prefix("array") {
-        return !rest.is_empty()
-            && !rest.starts_with('0')
-            && rest != "1"
-            && rest.chars().all(|c| c.is_ascii_digit());
-    }
-    false
 }
 
+/// Is `name` a bitvector type, an array type or `object?`? Dafny gives these names their own
+/// tokens.
+pub(crate) fn is_reserved_type_ident(name: &str) -> bool {
+    let is_number = |s: &str| !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit());
+    if let Some(width) = name.strip_prefix("bv") {
+        return width == "0" || (!width.is_empty() && is_number(width));
+    }
+    if let Some(dims) = name.strip_prefix("array") {
+        let dims = dims.strip_suffix('?').unwrap_or(dims);
+        return dims != "1" && is_number(dims);
+    }
+    name == "object?"
+}
+
+/// Can `kind` name a variable? (`reveal` can be a name too, but it usually starts a statement;
+/// see [`recover::starts_ident`].)
 pub(crate) fn is_ident_like(kind: &TokenKind) -> bool {
-    ident_name(kind).is_some()
+    match kind {
+        TokenKind::Ident(name) => {
+            name != "nonincreases" && name != "replaceable" && !is_reserved_type_ident(name)
+        }
+        TokenKind::KwTo | TokenKind::KwOpaque | TokenKind::KwLeast | TokenKind::KwGreatest => true,
+        _ => false,
+    }
 }
 
 pub(crate) fn is_ident_or_int(kind: &TokenKind) -> bool {
-    is_ident_like(kind) || matches!(kind, TokenKind::IntLit(_))
+    is_ident_like(kind) || is_digits(kind)
 }
 
-pub(crate) fn ident_name(kind: &TokenKind) -> Option<String> {
-    match kind {
-        TokenKind::Ident(s) => Some(s.clone()),
-        TokenKind::KwTo => Some("to".to_owned()),
-        TokenKind::KwBy => Some("by".to_owned()),
-        TokenKind::KwOpened => Some("opened".to_owned()),
-        TokenKind::KwProvides => Some("provides".to_owned()),
-        TokenKind::KwReveals => Some("reveals".to_owned()),
-        TokenKind::KwWitness => Some("witness".to_owned()),
-        TokenKind::KwLabel => Some("label".to_owned()),
-        TokenKind::KwOpaque => Some("opaque".to_owned()),
-        TokenKind::KwStatic => Some("static".to_owned()),
-        TokenKind::KwAbstract => Some("abstract".to_owned()),
-        TokenKind::KwExtends => Some("extends".to_owned()),
-        TokenKind::KwRefines => Some("refines".to_owned()),
-        TokenKind::KwConstructor => Some("constructor".to_owned()),
-        TokenKind::KwIterator => Some("iterator".to_owned()),
-        TokenKind::KwLeast => Some("least".to_owned()),
-        TokenKind::KwGreatest => Some("greatest".to_owned()),
-        TokenKind::KwOrdinal => Some("ORDINAL".to_owned()),
-        _ => None,
-    }
+/// Is `kind` a decimal number? Only these can be names; a hexadecimal number cannot.
+pub(crate) fn is_digits(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::IntLit(digits) if !digits.starts_with("0x"))
+}
+
+fn ident_name(kind: &TokenKind) -> Option<String> {
+    let name = match kind {
+        TokenKind::Ident(name) if is_ident_like(kind) => name,
+        TokenKind::KwTo => "to",
+        TokenKind::KwOpaque => "opaque",
+        TokenKind::KwLeast => "least",
+        TokenKind::KwGreatest => "greatest",
+        _ => return None,
+    };
+    Some(name.to_owned())
 }

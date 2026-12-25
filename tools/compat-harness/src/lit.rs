@@ -77,6 +77,10 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
         if !expects_err && !has_flag(&extra_flags, "--allow-axioms") {
             extra_flags.push("--allow-axioms".to_owned());
         }
+        // This suite checks acceptance. `resolve` fails on warnings, also in Dafny.
+        if !expects_err && !has_flag(&extra_flags, "--allow-warnings") {
+            extra_flags.push("--allow-warnings".to_owned());
+        }
         let out = Command::new(bayleaf)
             .arg("resolve")
             .args(&extra_flags)
@@ -822,6 +826,17 @@ pub fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Ve
     if uses_standard_cli && !uses_foreach_resolver && !has_explicit_refresh {
         flags.push("--type-system-refresh:true".to_owned());
     }
+    // `standardArguments` of Dafny's lit.site.cfg.
+    if uses_standard_cli && !uses_foreach_resolver {
+        for (name, value) in [
+            ("--general-traits", "datatype"),
+            ("--general-newtypes", "true"),
+        ] {
+            if !has_flag(&flags, name) {
+                flags.push(format!("{name}:{value}"));
+            }
+        }
+    }
     if uses_legacy_dafny && !uses_standard_cli && !uses_foreach_resolver && !has_explicit_defass {
         flags.push("--relax-definite-assignment".to_owned());
     }
@@ -843,6 +858,7 @@ fn push_legacy_run_flags(trimmed: &str, flags: &mut Vec<String>) {
         ("/referrers:1", "--referrers"),
         ("/autoTriggers:0", "--manual-triggers"),
         ("/autoTriggers:1", "--manual-triggers:false"),
+        ("/deprecation:0", "--allow-deprecation"),
         ("/definiteAssignment:1", "--relax-definite-assignment"),
         ("/definiteAssignment:2", "--relax-definite-assignment"),
         ("/definiteAssignment:3", "--relax-definite-assignment:false"),

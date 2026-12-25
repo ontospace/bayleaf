@@ -2,16 +2,18 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use bayleaf_boogie::translate_to_boogie;
-use bayleaf_core::{DafnyOptions, Diagnostic, SourceMap};
+use bayleaf_core::{DafnyOptions, Diagnostic, Severity, SourceMap};
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
     CancelToken, Z3Status, can_use_ast_path, solve_prepared_vcs, solve_vcs_detailed,
 };
-use bayleaf_syntax::{LoadedUnit, lex, load_program_with_includes, parse};
+use bayleaf_syntax::{
+    LoadedUnit, has_errors, lex, load_program_with_includes, parse, read_source_text,
+};
 use bayleaf_vc::{generate_vcs, prepare_vcs_for_ast_subset};
 
 use crate::{LspDiag, SymbolEntry, collect_symbols, diag_to_lsp, uri_to_path};
@@ -29,7 +31,7 @@ pub struct Findings {
 
 /// What an analysis read, which decides whether a save can reuse its result.
 pub enum AnalysisInputs {
-    /// Only the document text, because it did not parse.
+    /// Only the document text, because it did not parse and includes no file.
     TextOnly,
     /// The text and the files in the stored [`IncludeSet`].
     Includes,
@@ -40,7 +42,8 @@ pub enum AnalysisInputs {
 pub enum FrontEndOutcome {
     /// The text has errors, and these are all of its diagnostics.
     Rejected(Vec<LspDiag>),
-    /// The text resolves and must be verified.
+    /// The text resolves and must be verified. The program's warnings start with those of the
+    /// parser.
     Resolved(Box<ResolvedProgram>, SourceMap),
 }
 
@@ -66,6 +69,8 @@ pub struct IncludeSet {
     checkable: bool,
     files: Vec<IncludedFile>,
     units: Vec<LoadedUnit>,
+    /// The parser's warnings about the files.
+    warnings: Vec<Diagnostic>,
     /// What [`Self::include_targets`] gave when the files were loaded.
     targets: Vec<PathBuf>,
 }
@@ -114,6 +119,7 @@ impl IncludeSet {
             requested,
             files,
             units,
+            warnings: loaded.warnings,
             targets: Vec::new(),
         };
         set.targets = set.include_targets();
@@ -156,7 +162,7 @@ impl IncludeSet {
                 .files
                 .iter()
                 .filter(|f| f.on_disk)
-                .all(|f| fs::read_to_string(&f.path).is_ok_and(|text| text == f.text))
+                .all(|f| read_source_text(&f.path).is_ok_and(|text| text == f.text))
     }
 }
 
@@ -175,19 +181,16 @@ pub fn run_front_end(
         uri_to_path(uri).map_or_else(|| (PathBuf::from(uri), true), |p| (p, false));
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(&doc_path, is_stdin, text.to_owned());
-    let to_lsp = |diags: &[Diagnostic], sources: &SourceMap| {
-        diags.iter().map(|d| diag_to_lsp(d, sources)).collect()
-    };
-
     let (tokens, mut diags) = lex(file_id, text, opts.unicode_char);
     let (program, parse_diags) = parse(&tokens, opts);
     diags.extend(parse_diags);
-    if !diags.is_empty() {
+    let is_rejected = has_errors(&diags);
+    if is_rejected && program.includes.is_empty() {
         return FrontEnd {
             symbols: Vec::new(),
             inputs: AnalysisInputs::TextOnly,
             includes: previous,
-            outcome: FrontEndOutcome::Rejected(to_lsp(&diags, &sources)),
+            outcome: FrontEndOutcome::Rejected(document_diagnostics(&diags, &sources)),
         };
     }
 
@@ -207,16 +210,26 @@ pub fn run_front_end(
     } else {
         match IncludeSet::load(&mut sources, requested, &doc_path, opts) {
             Ok(set) => set,
-            Err(diags) => {
+            Err(include_diags) => {
+                diags.extend(include_diags);
                 return FrontEnd {
                     symbols: Vec::new(),
                     inputs: AnalysisInputs::Unknown,
                     includes: None,
-                    outcome: FrontEndOutcome::Rejected(to_lsp(&diags, &sources)),
+                    outcome: FrontEndOutcome::Rejected(document_diagnostics(&diags, &sources)),
                 };
             }
         }
     };
+
+    if is_rejected {
+        return FrontEnd {
+            symbols: Vec::new(),
+            inputs: AnalysisInputs::Includes,
+            includes: Some(includes),
+            outcome: FrontEndOutcome::Rejected(document_diagnostics(&diags, &sources)),
+        };
+    }
 
     // The resolver needs one slice with the document first.
     let root = LoadedUnit {
@@ -231,9 +244,14 @@ pub fn run_front_end(
     includes.units.remove(0);
 
     let mut symbols = Vec::new();
+    diags.extend(includes.warnings.iter().cloned());
     let outcome = match resolved {
-        Err(diags) => FrontEndOutcome::Rejected(to_lsp(&diags, &sources)),
-        Ok(resolved) => {
+        Err(resolver_diags) => {
+            diags.extend(resolver_diags);
+            FrontEndOutcome::Rejected(document_diagnostics(&diags, &sources))
+        }
+        Ok(mut resolved) => {
+            resolved.warnings.splice(0..0, diags);
             collect_symbols(&resolved, file_id, &sources, &mut symbols);
             FrontEndOutcome::Resolved(Box::new(resolved), sources)
         }
@@ -244,6 +262,54 @@ pub fn run_front_end(
         includes: Some(includes),
         outcome,
     }
+}
+
+/// What the client sees at the document, which is the first file in `sources`.
+///
+/// Like Dafny, the server does not publish at the URI of an included file, because that file can
+/// have its own analysis. Its errors become one error at the start of the document, and its
+/// warnings are dropped.
+fn document_diagnostics(diags: &[Diagnostic], sources: &SourceMap) -> Vec<LspDiag> {
+    let mut files = sources.files().iter();
+    let document = files.next().map(|f| f.id);
+    let mut out: Vec<LspDiag> = diags
+        .iter()
+        .filter(|d| Some(d.span.file) == document)
+        .map(|d| diag_to_lsp(d, sources))
+        .collect();
+    out.extend(files.filter_map(|file| {
+        let first = diags
+            .iter()
+            .find(|d| d.span.file == file.id && d.severity == Severity::Error)?;
+        Some(LspDiag {
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: 1,
+            severity: 1,
+            message: format!(
+                "the file {} contains error(s) when used by this project, but is part of a different project. The first error is:\n{}",
+                without_dot_segments(&file.path).display(),
+                first.message
+            ),
+        })
+    }));
+    out
+}
+
+/// Remove `.` and `..` from an absolute path, without a look at the file system.
+fn without_dot_segments(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(part),
+        }
+    }
+    out
 }
 
 /// `opts` with the server's time limit, unless the user set a limit of any kind.
@@ -292,27 +358,28 @@ pub fn verify_resolved(
     };
     live()?;
 
-    let mut findings = Findings::default();
+    let mut diags = resolved.warnings.clone();
+    let mut failed_members = BTreeSet::new();
     for (vc, res) in vcs.iter().zip(&report.results) {
         if res.status == Z3Status::Unsat {
             continue;
         }
-        findings.failed_members.insert(vc.member_name.clone());
+        failed_members.insert(vc.member_name.clone());
         if res.failing_assertions.is_empty() {
-            let d = Diagnostic::error(vc.span, "verification failed");
-            findings.diags.push(diag_to_lsp(&d, sources));
+            diags.push(Diagnostic::error(vc.span, "verification failed"));
         } else {
-            for meta in res
-                .failing_assertions
-                .iter()
-                .filter_map(|&idx| vc.assertions.get(idx))
-            {
-                let d = Diagnostic::error(meta.span, meta.message.clone());
-                findings.diags.push(diag_to_lsp(&d, sources));
-            }
+            diags.extend(
+                res.failing_assertions
+                    .iter()
+                    .filter_map(|&idx| vc.assertions.get(idx))
+                    .map(|meta| Diagnostic::error(meta.span, meta.message.clone())),
+            );
         }
     }
-    Some(findings)
+    Some(Findings {
+        diags: document_diagnostics(&diags, sources),
+        failed_members,
+    })
 }
 
 #[cfg(test)]
@@ -395,7 +462,7 @@ mod tests {
         assert!(set.as_ref().is_some_and(IncludeSet::is_current));
         // A syntax error in between must not lose the parsed includes.
         let broken = run_front_end(&opts, &uri, "include \"mid.dfy\"\nmethod {", set);
-        assert!(matches!(broken.inputs, AnalysisInputs::TextOnly));
+        assert!(matches!(broken.inputs, AnalysisInputs::Includes));
         let warm = run_front_end(&opts, &uri, edited, broken.includes);
         let cold = run_front_end(&opts, &uri, edited, None);
         let (warm_program, warm_sources) = resolved(&warm);

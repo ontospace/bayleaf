@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use bayleaf_core::{DafnyOptions, ExitValue, SourceMap};
-use bayleaf_syntax::{format_dafny_source, lex, parse};
+use bayleaf_syntax::{format_dafny_source, has_errors, lex, parse, read_source_text};
 
 use crate::pipeline::{read_stdin_if_requested, validate_options, write_diagnostic};
 
@@ -30,16 +30,18 @@ pub fn run_format(
 
     let mut needs_formatting = false;
     for path in &opts.inputs {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(text) = read_source_text(path) else {
             let _ = writeln!(stdout, "Error reading file '{}'", path.display());
             return ExitValue::PreprocessingError;
         };
 
-        if !validate_parses(path, false, &raw, opts, stdout) {
+        // Dafny writes a changed file without its byte order mark.
+        let raw = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+        if !validate_parses(path, false, raw, opts, stdout) {
             return ExitValue::DafnyError;
         }
 
-        let formatted = format_dafny_source(&raw);
+        let formatted = format_dafny_source(raw);
         if opts.format_print {
             let _ = stdout.write_all(formatted.as_bytes());
         } else if opts.format_check {
@@ -99,5 +101,5 @@ fn validate_parses(
     for diag in &diags {
         write_diagnostic(diag, &sources, opts, stdout);
     }
-    diags.is_empty()
+    !has_errors(&diags)
 }

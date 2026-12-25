@@ -17,7 +17,8 @@ use bayleaf_prover::{ProofCert, Refutation, RefutationEnd};
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::{
-    FunctionKind, LoadedUnit, MethodKind, format_dafny_source, lex, load_program_in_memory, parse,
+    FunctionKind, LoadedUnit, MethodKind, format_dafny_source, has_errors, lex,
+    load_program_in_memory, parse,
 };
 use bayleaf_vc::{
     VcBatch, VerificationCondition, generate_vcs, prepare_vcs_batched, prepare_vcs_batched_filtered,
@@ -98,7 +99,7 @@ fn parse_and_resolve(
     let (program, parse_diags) = parse(&tokens, opts);
     let mut diags = lex_diags;
     diags.extend(parse_diags);
-    if !diags.is_empty() {
+    if has_errors(&diags) {
         return Err(parse_error_json(&sources, &diags, include_batches));
     }
     let unit = LoadedUnit {
@@ -109,7 +110,10 @@ fn parse_and_resolve(
         program,
     };
     match resolve_units(&[unit], opts) {
-        Ok(resolved) => Ok((sources, resolved)),
+        Ok(mut resolved) => {
+            resolved.warnings.splice(0..0, diags);
+            Ok((sources, resolved))
+        }
         Err(res_diags) => Err(parse_error_json(&sources, &res_diags, include_batches)),
     }
 }
@@ -709,7 +713,10 @@ fn load_and_resolve_project(
         .map(|u| u.file_id)
         .collect();
     match resolve_units(&loaded.units, opts) {
-        Ok(resolved) => Ok((sources, resolved, user_files)),
+        Ok(mut resolved) => {
+            resolved.warnings.splice(0..0, loaded.warnings);
+            Ok((sources, resolved, user_files))
+        }
         Err(res_diags) => Err(format!(
             "{{\"ok\":false,\"diagnostics\":{}}}",
             diagnostics_to_rich_json(&sources, &res_diags)
@@ -787,7 +794,7 @@ pub fn format_dafny(source: &str) -> String {
     let (tokens, mut diags) = lex(file_id, source, opts.unicode_char);
     let (_, parse_diags) = parse(&tokens, &opts);
     diags.extend(parse_diags);
-    if !diags.is_empty() {
+    if has_errors(&diags) {
         return format!(
             "{{\"ok\":false,\"formatted\":{},\"diagnostics\":{}}}",
             json_string(source),

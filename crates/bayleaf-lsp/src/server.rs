@@ -518,7 +518,7 @@ mod tests {
                 .filter_map(|d| d.get("message")?.as_str().map(str::to_owned))
                 .collect();
             let status = self.recv();
-            assert_eq!(method_of(&status), "dafny/verification/symbolStatus");
+            assert_eq!(method_of(&status), "dafny/textDocument/symbolStatus");
             let version = status
                 .get("params")
                 .and_then(|p| p.get("version"))

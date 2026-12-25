@@ -9,8 +9,8 @@ set -euo pipefail
 #   --diff [target] [--out <path>]
 #       Generate a crate-mapped Markdown report of upstream changes since .dafny-version.
 #   --apply <version|latest> [--skip-doo] [--run-parity]
-#       Bump .dafny-version, refresh .dafny-tests/, DafnyPrelude.bpl, stdlib .doo archives,
-#       and version constants, then optionally run bayleaf's compatibility suites.
+#       Refresh .dafny-tests/, DafnyPrelude.bpl, stdlib .doo archives, version constants and,
+#       last, .dafny-version, then optionally run bayleaf's compatibility suites.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version_file="$repo_root/.dafny-version"
@@ -56,7 +56,7 @@ fetch_latest_tag() {
     fi
 
     local json tag=""
-    if json="$(curl -fsSL "${auth_header[@]}" -H "Accept: application/vnd.github+json" "$latest_api" 2>/dev/null)"; then
+    if json="$(curl -fsSL ${auth_header[@]+"${auth_header[@]}"} -H "Accept: application/vnd.github+json" "$latest_api" 2>/dev/null)"; then
         tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' <<<"$json" 2>/dev/null || true)"
     fi
     if [ -z "$tag" ]; then
@@ -256,6 +256,13 @@ PY
     fi
 }
 
+require_non_empty() {
+    if [ ! -s "$1" ]; then
+        echo "Error: the download of ${1##*/} is empty." >&2
+        exit 1
+    fi
+}
+
 cmd_apply() {
     local requested="" skip_doo=0 run_parity=0
     while [ "$#" -gt 0 ]; do
@@ -292,18 +299,21 @@ cmd_apply() {
     fi
 
     echo "Applying upstream Dafny $tag..."
-    printf '%s\n' "$tag" > "$version_file"
 
-    "$repo_root/scripts/setup_dafny_tests.sh"
+    # Every step that can fail works in the staging directory or in the gitignored .dafny-tests/,
+    # so a failure leaves the tracked files, and first of all .dafny-version, as they were.
+    apply_staging="$(mktemp -d "${TMPDIR:-/tmp}/bayleaf-upstream-sync.XXXXXX")"
+    trap 'rm -rf "$apply_staging"' EXIT
 
     local prelude_url="https://raw.githubusercontent.com/dafny-lang/dafny/$tag/Source/DafnyCore/DafnyPrelude.bpl"
     echo "Fetching $prelude_url..."
-    curl -fsSL "$prelude_url" -o "$repo_root/crates/bayleaf-boogie/assets/DafnyPrelude.bpl"
+    curl -fsSL "$prelude_url" -o "$apply_staging/DafnyPrelude.bpl"
+    require_non_empty "$apply_staging/DafnyPrelude.bpl"
 
+    local archive doo_archives=()
     if [ "$skip_doo" -eq 0 ]; then
-        local staging rel_api asset_url zip_path
-        staging="$(mktemp -d "${TMPDIR:-/tmp}/bayleaf-upstream-doo.XXXXXX")"
-        trap 'rm -rf "$staging"' RETURN
+        doo_archives=(DafnyStandardLibraries.doo DafnyStandardLibraries-notarget.doo)
+        local rel_api asset_url
         rel_api="https://api.github.com/repos/dafny-lang/dafny/releases/tags/$tag"
         echo "Querying release assets at $rel_api..."
         local rel_json
@@ -323,27 +333,39 @@ PY
             echo "Error: no release zip found matching dafny-$bare-*.zip for $tag" >&2
             exit 1
         fi
-        zip_path="$staging/dafny.zip"
         echo "Downloading $asset_url..."
-        curl -fsSL "$asset_url" -o "$zip_path"
-        unzip -oqj "$zip_path" "*/DafnyStandardLibraries.doo" -d "$repo_root/crates/bayleaf-syntax/assets"
-        unzip -oqj "$zip_path" "*/DafnyStandardLibraries-notarget.doo" -d "$repo_root/crates/bayleaf-syntax/assets"
+        curl -fsSL "$asset_url" -o "$apply_staging/dafny.zip"
+        for archive in "${doo_archives[@]}"; do
+            unzip -oqj "$apply_staging/dafny.zip" "*/$archive" -d "$apply_staging"
+            require_non_empty "$apply_staging/$archive"
+        done
     fi
 
-    python3 - "$bare" "$repo_root/crates/bayleaf-driver/src/lib.rs" "$repo_root/crates/bayleaf-syntax/src/doo.rs" <<'PY'
+    local driver_src="$repo_root/crates/bayleaf-driver/src/lib.rs"
+    local doo_src="$repo_root/crates/bayleaf-syntax/src/doo.rs"
+    python3 - "$bare" "$driver_src" "$doo_src" "$apply_staging" <<'PY'
 import pathlib, re, sys
-bare, driver_p, doo_p = sys.argv[1:4]
+bare, driver_p, doo_p, staging = sys.argv[1:5]
 
-def bump(source_p, decl, value):
-    path = pathlib.Path(source_p)
-    source, count = re.subn(rf'({decl}: &str = ")[^"]+(";)', rf'\g<1>{value}\g<2>', path.read_text())
+def bump(source_p, decl, value, staged_name):
+    source, count = re.subn(rf'({decl}: &str = ")[^"]+(";)', rf'\g<1>{value}\g<2>', pathlib.Path(source_p).read_text())
     if count != 1:
         raise SystemExit(f"failed to update {decl.split()[-1]}")
-    path.write_text(source)
+    (pathlib.Path(staging) / staged_name).write_text(source)
 
-bump(driver_p, "const DAFNY_COMPAT_VERSION", bare)
-bump(doo_p, "pub const BUNDLED_DAFNY_VERSION", f"{bare}.0")
+bump(driver_p, "const DAFNY_COMPAT_VERSION", bare, "driver_lib.rs")
+bump(doo_p, "pub const BUNDLED_DAFNY_VERSION", f"{bare}.0", "doo.rs")
 PY
+
+    "$repo_root/scripts/setup_dafny_tests.sh" "$tag"
+
+    cat "$apply_staging/DafnyPrelude.bpl" > "$repo_root/crates/bayleaf-boogie/assets/DafnyPrelude.bpl"
+    for archive in ${doo_archives[@]+"${doo_archives[@]}"}; do
+        cat "$apply_staging/$archive" > "$repo_root/crates/bayleaf-syntax/assets/$archive"
+    done
+    cat "$apply_staging/driver_lib.rs" > "$driver_src"
+    cat "$apply_staging/doo.rs" > "$doo_src"
+    printf '%s\n' "$tag" > "$version_file"
 
     echo "Updated workspace assets and version constants to $tag."
     git -C "$repo_root" status --short

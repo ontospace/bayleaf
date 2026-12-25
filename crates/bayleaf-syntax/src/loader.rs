@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bayleaf_core::{
     DafnyOptions, Diagnostic, ExitValue, FileId, FunctionSyntax, GeneralTraits, QuantifierSyntax,
-    SourceMap, Span,
+    Severity, SourceMap, Span,
 };
 
 use crate::doo::{
@@ -27,8 +27,18 @@ pub struct LoadedUnit {
 #[derive(Debug)]
 pub struct LoadResult {
     pub units: Vec<LoadedUnit>,
+    /// Not empty only if there is an error. Then it also has the parser's warnings, in
+    /// report order.
     pub diagnostics: Vec<Diagnostic>,
+    /// The parser's warnings, if there is no error.
+    pub warnings: Vec<Diagnostic>,
     pub exit_override: Option<ExitValue>,
+}
+
+/// Is there an error among `diagnostics`? Warnings alone do not stop a command.
+#[must_use]
+pub fn has_errors(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
 
 struct Loader<'a> {
@@ -101,6 +111,20 @@ impl<'a> Loader<'a> {
             if let Some(b) = parse_toml_bool(v) {
                 *flag = b;
             }
+        }
+    }
+
+    fn finish(self) -> LoadResult {
+        let (diagnostics, warnings) = if has_errors(&self.diagnostics) {
+            (self.diagnostics, Vec::new())
+        } else {
+            (Vec::new(), self.diagnostics)
+        };
+        LoadResult {
+            units: self.units,
+            diagnostics,
+            warnings,
+            exit_override: self.exit_override,
         }
     }
 
@@ -262,7 +286,7 @@ pub fn load_program_with_includes(
         if !loader.visited.insert(path.clone()) {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(text) = read_source_text(&path) else {
             let span = include_span.unwrap_or_else(Span::dummy);
             let msg = if is_root {
                 format!("File '{}' not found", path.display())
@@ -287,10 +311,31 @@ pub fn load_program_with_includes(
         });
     }
 
-    LoadResult {
-        units: loader.units,
-        diagnostics: loader.diagnostics,
-        exit_override: loader.exit_override,
+    loader.finish()
+}
+
+/// Read a source file like Dafny: a byte order mark selects UTF-16, and each malformed sequence
+/// becomes U+FFFD.
+///
+/// # Errors
+/// Returns an error if the file cannot be read.
+pub fn read_source_text(path: &Path) -> std::io::Result<String> {
+    fs::read(path).map(decode_source_text)
+}
+
+/// The text of the bytes of a source file. See [`read_source_text`].
+#[must_use]
+pub fn decode_source_text(bytes: Vec<u8>) -> String {
+    let decode_utf16 = |units: &[u8], to_unit: fn([u8; 2]) -> u16| {
+        let (pairs, _) = units.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|pair| to_unit(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, units @ ..] => decode_utf16(units, u16::from_le_bytes),
+        [0xFE, 0xFF, units @ ..] => decode_utf16(units, u16::from_be_bytes),
+        _ => String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
     }
 }
 
@@ -392,11 +437,7 @@ pub fn load_program_in_memory(
         });
     }
 
-    LoadResult {
-        units: loader.units,
-        diagnostics: loader.diagnostics,
-        exit_override: loader.exit_override,
-    }
+    loader.finish()
 }
 
 #[cfg(test)]

@@ -141,6 +141,50 @@ fn tier1_warm_hit_is_byte_identical_for_pass_and_fail_and_no_cache_bypasses() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn tier1_replays_parser_and_resolver_warnings_with_the_exit_code() {
+    let case = TempCase::new("warnings");
+    // Each program has a warning of the parser; the others are of the resolver.
+    let semicolon = "Warning: deprecated style: a semi-colon is not needed here";
+    let assume = "Warning: assume statement has no {:axiom} annotation";
+    case.write("lib.dfy", "method L(x: int)\n  requires x == 1;\n{ }\n");
+    let main = case.write(
+        "main.dfy",
+        "include \"lib.dfy\"\nmethod M()\n  ensures true;\n{\n  assume false;\n}\n",
+    );
+    let failing = case.write(
+        "failing.dfy",
+        "method F(x: int)\n  requires x == 1;\n{\n  assume x > 0;\n  assert x == 2;\n}\n",
+    );
+    for (file, flags, exit, semicolons) in [
+        (&main, &[][..], 2, 2),
+        (&main, &["--allow-warnings"][..], 0, 2),
+        (&main, &["--allow-deprecation"][..], 2, 0),
+        (
+            &main,
+            &["--allow-deprecation", "--allow-warnings"][..],
+            0,
+            0,
+        ),
+        (&failing, &[][..], 4, 1),
+    ] {
+        let (code1, out1, err1) = verify_file(&case, file, flags);
+        assert_eq!(code1, exit, "{flags:?} out={out1}");
+        assert_eq!(
+            out1.matches(semicolon).count(),
+            semicolons,
+            "{flags:?} out={out1}"
+        );
+        assert_eq!(out1.matches(assume).count(), 1, "{flags:?} out={out1}");
+        assert_ne!(parse_profile_str(&err1, "cache_tier"), Some("program"));
+
+        let (code2, out2, err2) = verify_file(&case, file, flags);
+        assert_eq!(parse_profile_str(&err2, "cache_tier"), Some("program"));
+        assert_eq!((code2, out2), (code1, out1), "{flags:?}");
+    }
+}
+
+#[test]
 fn editing_included_file_invalidates_tier1() {
     let case = TempCase::new("include");
     let lib = case.write("lib.dfy", "function Inc(x: int): int { x + 1 }\n");

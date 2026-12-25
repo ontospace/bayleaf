@@ -1690,7 +1690,8 @@ module M1 refines M0 {
 #[test]
 fn method_call_this_wrapper_fuel_ctor_refinement_and_widening() {
     assert_verify_ok(
-        &["--allow-axioms"],
+        // Dafny warns about `...;`.
+        &["--allow-axioms", "--allow-warnings"],
         r"
 class Receiver {
   var last: int
@@ -1704,7 +1705,7 @@ class Receiver {
 
 class Caller {
   var val: int
-  var other: Receiver
+  var other: Receiver?
   method Forward()
     requires other != null
     modifies other
@@ -1969,7 +1970,7 @@ datatype ExprTree = Leaf(int) | Node(seq<ExprTree>)
 ghost function SubstExpr(e: ExprTree, v: int): ExprTree decreases e {
   match e case Leaf(_) => Leaf(v) case Node(cs) => Node(SubstSeq(e, cs, v))
 }
-ghost function SubstSeq(ghost p: ExprTree, q: seq<ExprTree>, v: int): seq<ExprTree>
+ghost function SubstSeq(p: ExprTree, q: seq<ExprTree>, v: int): seq<ExprTree>
   requires forall a :: a in q ==> a < p
   decreases p, q
 {
@@ -2253,7 +2254,8 @@ method WalkSet(S: set<Node>, root: Node)
 #[test]
 fn multistage_skeleton_refinement() {
     assert_verify_ok(
-        &["--allow-axioms"],
+        // Dafny warns about `...;`.
+        &["--allow-axioms", "--allow-warnings"],
         r"
 abstract module M0 {
   method CountDown(n: int) returns (r: int)

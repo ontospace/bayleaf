@@ -4,6 +4,8 @@ use bayleaf_core::Span;
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    /// Whether the token is on a later line than the end of the token before it.
+    pub after_newline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,12 +160,13 @@ pub enum TokenKind {
     Caret,        // `^`
     ShiftLeft,    // `<<`
     ShiftRight,   // `>>`
-    Tilde,        // `~`
     At,           // `@`
     Hash,         // `#`
     Ellipsis,     // `...`
     Backtick,     // `` ` ``
 
+    /// Text that is not a token, for example `$` or a string literal without an end.
+    Invalid,
     Eof,
 }
 
@@ -268,4 +271,65 @@ impl TokenKind {
             _ => None,
         }
     }
+}
+
+/// Operators and punctuation; longer spellings precede their prefixes (longest match wins).
+pub(crate) const OPERATORS: &[(&str, TokenKind)] = &[
+    ("<==>", TokenKind::Equiv),
+    ("==>", TokenKind::Implies),
+    ("<==", TokenKind::Explies),
+    ("-->", TokenKind::PartialArrow),
+    ("...", TokenKind::Ellipsis),
+    ("!in", TokenKind::BangIn),
+    ("&&", TokenKind::AndAnd),
+    ("||", TokenKind::OrOr),
+    ("==", TokenKind::EqEq),
+    ("!=", TokenKind::Neq),
+    ("<=", TokenKind::Le),
+    (">=", TokenKind::Ge),
+    (":=", TokenKind::ColonEq),
+    (":|", TokenKind::ColonBar),
+    (":-", TokenKind::ColonMinus),
+    ("::", TokenKind::ColonColon),
+    ("..", TokenKind::DotDot),
+    ("->", TokenKind::Arrow),
+    ("~>", TokenKind::TotalArrow),
+    ("=>", TokenKind::FatArrow),
+    ("!!", TokenKind::BangBang),
+    ("<<", TokenKind::ShiftLeft),
+    (">>", TokenKind::ShiftRight),
+    ("{:", TokenKind::LBraceColon),
+    ("(", TokenKind::LParen),
+    (")", TokenKind::RParen),
+    ("{", TokenKind::LBrace),
+    ("}", TokenKind::RBrace),
+    ("[", TokenKind::LBracket),
+    ("]", TokenKind::RBracket),
+    (",", TokenKind::Comma),
+    (":", TokenKind::Colon),
+    (";", TokenKind::Semi),
+    (".", TokenKind::Dot),
+    ("=", TokenKind::Eq),
+    ("<", TokenKind::Lt),
+    (">", TokenKind::Gt),
+    ("!", TokenKind::Bang),
+    ("+", TokenKind::Plus),
+    ("-", TokenKind::Minus),
+    ("*", TokenKind::Star),
+    ("/", TokenKind::Slash),
+    ("%", TokenKind::Percent),
+    ("&", TokenKind::Amp),
+    ("|", TokenKind::Pipe),
+    ("^", TokenKind::Caret),
+    ("@", TokenKind::At),
+    ("#", TokenKind::Hash),
+    ("`", TokenKind::Backtick),
+];
+
+/// The spelling of an operator or punctuation token.
+pub(crate) fn operator_text(kind: &TokenKind) -> Option<&'static str> {
+    OPERATORS
+        .iter()
+        .find(|(_, op)| op == kind)
+        .map(|(text, _)| *text)
 }

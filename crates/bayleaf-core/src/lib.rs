@@ -8,7 +8,8 @@ pub mod span;
 
 pub use config::{
     AuditReportFormat, Command, DafnyOptions, FunctionSyntax, GeneralTraits, LogFormatKind,
-    LogFormatSpec, QuantifierSyntax, parse_cli_args,
+    LogFormatSpec, QuantifierSyntax, parse_cli_args, parse_function_syntax,
+    parse_quantifier_syntax,
 };
 pub use diagnostic::{
     Diagnostic, RelatedLocation, Severity, format_parse_error_summary,

@@ -96,9 +96,10 @@ method W(x: int) {
   y :| assume y > 0;
   hide *;
 }
-{:options "/functionSyntax:3"}
-function OldFn(x: int): int { x }
-function NewDefault(x: int): int by method { return x; }
+module {:options "/functionSyntax:3"} Old {
+  function method OldFn(x: int): int { x }
+}
+function NewDefault(x: int): int { x } by method { return x; }
 "#;
     let id = sm.add_file("case.dfy", false, src.to_owned());
     let opts = DafnyOptions::default();
@@ -122,6 +123,19 @@ function NewDefault(x: int): int by method { return x; }
                     Some(bayleaf_syntax::Stmt::Hide { .. })
                 )
     ));
+
+    // The options apply only to the module that has them.
+    let outside = format!("{src}function method Outside(x: int): int {{ x }}\n");
+    let id = sm.add_file("outside.dfy", false, outside.clone());
+    let (toks, _) = lex(id, &outside, opts.unicode_char);
+    let (_, parse_diags) = parse(&toks, &opts);
+    let [diag] = parse_diags.as_slice() else {
+        panic!("one error expected: {parse_diags:?}");
+    };
+    assert_eq!(
+        diag.message,
+        "the phrase 'function method' is not allowed when using --function-syntax:4; to declare a compiled function, use just 'function'"
+    );
 }
 
 #[test]
@@ -141,6 +155,13 @@ fn rejects_mixed_logical_ops_and_handles_utf8_escape_and_shift_right() {
 
     let bad_esc = r#"const s := "\😀";"#;
     let id2 = sm.add_file("esc.dfy", false, bad_esc.to_owned());
-    let (_, lex_diags) = lex(id2, bad_esc, true);
-    assert_eq!(lex_diags.len(), 1, "lex_diags={lex_diags:?}");
+    // Dafny's scanner has no message for this; the parser reports the unknown token.
+    let (toks, lex_diags) = lex(id2, bad_esc, true);
+    assert!(lex_diags.is_empty(), "lex_diags={lex_diags:?}");
+    let (_, parse_diags) = parse(&toks, &opts);
+    let [diag] = parse_diags.as_slice() else {
+        panic!("one error expected: {parse_diags:?}");
+    };
+    assert_eq!(diag.message, "invalid UnaryExpression");
+    assert_eq!(diag.span.start, 11);
 }

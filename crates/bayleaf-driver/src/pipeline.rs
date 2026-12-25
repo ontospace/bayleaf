@@ -3,13 +3,13 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use bayleaf_core::{
-    DafnyOptions, Diagnostic, ExitValue, LogFormatKind, LogMemberResult, SourceFile, SourceMap,
-    Span, format_json_log, format_parse_error_summary, format_resolve_error_summary, write_csv_log,
-    write_json_log, write_text_log, write_trx_log,
+    DafnyOptions, Diagnostic, ExitValue, LogFormatKind, LogMemberResult, Severity, SourceFile,
+    SourceMap, Span, format_json_log, format_parse_error_summary, format_resolve_error_summary,
+    write_csv_log, write_json_log, write_text_log, write_trx_log,
 };
 use bayleaf_resolve::types::Ty;
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
-use bayleaf_syntax::{LoadResult, load_program_with_includes};
+use bayleaf_syntax::{LoadResult, decode_source_text, load_program_with_includes};
 
 pub struct LoadedProgram {
     pub sources: SourceMap,
@@ -34,12 +34,12 @@ pub fn read_stdin_if_requested(
     if stdin_override.is_some() || !opts.stdin {
         return Ok(stdin_override);
     }
-    let mut buf = String::new();
-    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+    let mut buf = Vec::new();
+    if let Err(err) = io::stdin().read_to_end(&mut buf) {
         let _ = writeln!(stdout, "Error reading stdin: {err}");
         return Err(ExitValue::PreprocessingError);
     }
-    Ok(Some(buf))
+    Ok(Some(decode_source_text(buf)))
 }
 
 pub fn write_diagnostic(
@@ -81,9 +81,12 @@ pub fn load_and_parse(
         if let Some(exit) = loaded.exit_override {
             return Err(exit);
         }
-        let _ = stdout.write_all(
-            format_parse_error_summary(loaded.diagnostics.len(), &primary_basename).as_bytes(),
-        );
+        let errors = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let _ = stdout.write_all(format_parse_error_summary(errors, &primary_basename).as_bytes());
         return Err(ExitValue::DafnyError);
     }
 
@@ -94,16 +97,22 @@ pub fn load_and_parse(
     })
 }
 
+/// Resolve `program`. The result's warnings start with those of the parser.
 pub fn resolve_loaded(
     program: &LoadedProgram,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
 ) -> Result<ResolvedProgram, ExitValue> {
+    for diag in &program.loaded.warnings {
+        write_diagnostic(diag, &program.sources, opts, stdout);
+    }
     match resolve_units(&program.loaded.units, opts) {
-        Ok(r) => {
+        Ok(mut r) => {
             for diag in &r.warnings {
                 write_diagnostic(diag, &program.sources, opts, stdout);
             }
+            r.warnings
+                .splice(0..0, program.loaded.warnings.iter().cloned());
             Ok(r)
         }
         Err(diags) => {
