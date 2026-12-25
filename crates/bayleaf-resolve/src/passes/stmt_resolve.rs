@@ -2757,9 +2757,11 @@ fn resolve_assign_such_that_stmt(
     }
 }
 
-fn expect_info(rhs: &AssignRhs) -> (Option<ExpectKind>, Option<&Expr>) {
+fn expect_info(rhs: &AssignRhs) -> (Option<(ExpectKind, Span)>, Option<&Expr>) {
     match rhs {
-        AssignRhs::Expect { kind, msg, .. } => (Some(*kind), msg.as_ref()),
+        AssignRhs::Expect {
+            kind, msg, span, ..
+        } => (Some((*kind, *span)), msg.as_ref()),
         _ => (None, None),
     }
 }
@@ -4394,34 +4396,44 @@ fn append_bind_check_stmts(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     tmp: BindTmp<'_>,
-    expect_kind: Option<bayleaf_syntax::ExpectKind>,
+    expect_kind: Option<(ExpectKind, Span)>,
     expect_msg: Option<&Expr>,
     stmts: &mut Vec<TypedStmt>,
 ) {
     let fail_expr = resolve_is_failure_expr(ctx, scope, tmp, stmts);
-    if let Some(kind) = expect_kind {
+    if let Some((kind, span)) = expect_kind {
+        let mut span_of_check = tmp.span;
         let rm = expect_msg.map(|m| resolve_expr(ctx, scope, m, Some(&Ty::string())));
         let ok_expr = make_not(fail_expr, tmp.span);
         let stmt_kind = match kind {
-            bayleaf_syntax::ExpectKind::Expect => TypedStmtKind::Expect {
-                expr: ok_expr,
-                msg: rm,
-            },
-            bayleaf_syntax::ExpectKind::Assert => TypedStmtKind::Assert {
+            ExpectKind::Expect => {
+                // The program halts at the word `expect`, with the failure value as the message.
+                span_of_check = span;
+                let failure = (scope.lookup(tmp.name)).map(|binding| TypedExpr {
+                    kind: TypedExprKind::Local(binding.id, tmp.name.to_owned()),
+                    ty: tmp.ty.clone(),
+                    span,
+                });
+                TypedStmtKind::Expect {
+                    expr: ok_expr,
+                    msg: rm.or(failure),
+                }
+            }
+            ExpectKind::Assert => TypedStmtKind::Assert {
                 label: None,
                 expr: ok_expr,
                 by_block: None,
                 is_split_here: false,
                 is_focus: false,
             },
-            bayleaf_syntax::ExpectKind::Assume => TypedStmtKind::Assume {
+            ExpectKind::Assume => TypedStmtKind::Assume {
                 expr: ok_expr,
                 assume_wf: false,
             },
         };
         stmts.push(TypedStmt {
             kind: stmt_kind,
-            span: tmp.span,
+            span: span_of_check,
         });
         return;
     }
@@ -4564,7 +4576,7 @@ fn hoist_bind_lhs(
 #[derive(Clone, Copy)]
 struct BindCheckSpec<'a> {
     is_ghost: bool,
-    expect_kind: Option<ExpectKind>,
+    expect_kind: Option<(ExpectKind, Span)>,
     expect_msg: Option<&'a Expr>,
     span: Span,
 }
