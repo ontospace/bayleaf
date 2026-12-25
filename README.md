@@ -151,7 +151,7 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 - Verified against the pinned upstream Dafny `4.11.0` LitTest suite:
   - Parse and resolve: `1769/1769` (`100.0%`, `355` negative cases matched)
   - Verify: `721/721` (`100.0%`, `0` SMT-LIB errors)
-  - Compile and execute: `45/45` on `js`, `go`, `cs`, and `java`; `44/44` on `py`; `36/44` on `rs`. A test that Dafny refuses for a target passes if `bayleaf` refuses it with the same exit code. The `8` open Rust cases are programs that Dafny refuses: `7` run in `bayleaf`, and `1` gives another exit code
+  - Compile and execute: `45/45` on `js`, `go`, `cs`, and `java`; `44/44` on `py`; `42/44` on `rs`. A test that Dafny refuses for a target passes if `bayleaf` refuses it with the same exit code; for Rust features that Dafny does not support, the first error must also be the same. The `2` open Rust cases (`ForLoops-Compilation` and `StaticMembersOfGenericTypes`) are programs that Dafny refuses because of `--enforce-determinism`
   - Mutation soundness: `12/12` broken proofs rejected with exit code `4`, `0` false accepts
 
 ## Benchmarks

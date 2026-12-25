@@ -522,35 +522,80 @@ const RS_NOT_DETERMINISTIC: &[&str] = &[
     "elseWithHavocStatement.dfy",
 ];
 
-/// The `comp` tests that Dafny's Rust backend does not support. The exit code is 3.
-const RS_NOT_SUPPORTED: &[&str] = &[
-    "AsIs-Compile.dfy",
-    "AsIs-Compile-Expanded.dfy",
-    "BuiltIns_Unsupported.dfy",
-    "CompileWithArgumentsFail.dfy",
-    "CompileWithArgumentsFail2.dfy",
-    "DowncastClone.dfy",
-    "ExternCopyFromTrait.dfy",
-    "Forall.dfy",
-    "ForallNewSyntax.dfy",
-    "MoreAutoInit.dfy",
-    "Numbers.dfy",
-    "TypeDescriptors.dfy",
-    "UnicodeStrings.dfy",
-    "Variance.dfy",
+/// The `comp` tests that Dafny's Rust backend does not support, with Dafny's first error. The exit
+/// code is 3.
+const RS_NOT_SUPPORTED: &[(&str, &str)] = &[
+    (
+        "AsIs-Compile.dfy",
+        "(4,38): Error: Unsupported Invalid Operation: Creation of object of type M requires a constructor",
+    ),
+    (
+        "AsIs-Compile-Expanded.dfy",
+        "(18,10): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code",
+    ),
+    (
+        "BuiltIns_Unsupported.dfy",
+        "(0,-1): Error: Unsupported Invalid Operation: Unsupported: Creation of arrays of more than 16 dimensions",
+    ),
+    (
+        "CompileWithArgumentsFail.dfy",
+        "(5,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).",
+    ),
+    (
+        "CompileWithArgumentsFail2.dfy",
+        "(5,7): Error: This method 'Main' is not permitted as a main method (the method has two or more non-ghost parameters).",
+    ),
+    (
+        "DowncastClone.dfy",
+        "(5,17): Error: Unsupported Invalid Operation: Contravariance",
+    ),
+    (
+        "ExternCopyFromTrait.dfy",
+        "(80,22): Error: Unsupported Invalid Operation: Creation of object of type AC0 requires a constructor",
+    ),
+    (
+        "Forall.dfy",
+        "(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code",
+    ),
+    (
+        "ForallNewSyntax.dfy",
+        "(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code",
+    ),
+    (
+        "MoreAutoInit.dfy",
+        "(254,8): Error: Unsupported Invalid Operation: <i>Create Getter Setter</i>",
+    ),
+    (
+        "TypeDescriptors.dfy",
+        "(34,11): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>",
+    ),
+    (
+        "UnicodeStrings.dfy",
+        "(0,-1): Error: Unsupported Invalid Operation: <i>EmitCharBoundedPool</i>",
+    ),
+    (
+        "Variance.dfy",
+        "(33,15): Error: Unsupported Invalid Operation: Contravariance",
+    ),
+    // Dafny's first error is `(227,29)`, for `.Floor`. `bayleaf` accepts that and has a later error.
+    ("Numbers.dfy", ""),
 ];
 
-/// The exit code of Dafny if it refuses `path` for `target`.
-fn dafny_refusal(path: &Path, target: &str) -> Option<i32> {
+/// The exit code and the first error of Dafny, if it refuses the `comp` test at `path` for
+/// `target`. The error is empty if only the exit code counts.
+fn dafny_refusal(path: &Path, target: &str) -> Option<(i32, &'static str)> {
     let name = path.file_name().and_then(|n| n.to_str())?;
     if target != "rs" {
         // Dafny's Java backend has no iterators.
-        (target == "java" && name == "Iterators.dfy").then_some(3)
-    } else if RS_NOT_DETERMINISTIC.contains(&name) {
-        Some(2)
-    } else {
-        RS_NOT_SUPPORTED.contains(&name).then_some(3)
+        return (target == "java" && name == "Iterators.dfy").then_some((3, ""));
     }
+    if RS_NOT_DETERMINISTIC.contains(&name) {
+        return Some((2, ""));
+    }
+    let mut refused = RS_NOT_SUPPORTED.iter();
+    refused
+        .find(|(test, _)| *test == name)
+        .map(|(_, error)| (3, *error))
 }
 
 fn comp_case_matches(
@@ -575,8 +620,10 @@ fn comp_case_matches(
     else {
         return false;
     };
-    if let Some(code) = dafny_refusal(path, target) {
-        return out.status.code() == Some(code);
+    if let Some((code, error)) = dafny_refusal(path, target) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first = stdout.lines().find(|l| l.contains("): Error: "));
+        return out.status.code() == Some(code) && first.is_some_and(|l| l.ends_with(error));
     }
     if !out.status.success() {
         return false;
