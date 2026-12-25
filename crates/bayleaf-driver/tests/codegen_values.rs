@@ -199,3 +199,42 @@ method Main() {
         "2 Tree.Leaf(1) Tree.Leaf(1) Tree.Leaf(3) Tree.Leaf(2)\n",
     );
 }
+
+/// Rust keeps integers in three forms, and they change at 64 and at 128 bits.
+#[test]
+fn integers_at_the_borders_of_64_and_128_bits() {
+    let expected = "315076643
+9223372036854775808 0 -4611686018427387905 1 85070591730234615865843651857942052864 -170141183460469231731687303715884105728 9223372036854775808 -9223372036854775809
+170141183460469231731687303715884105728 2 56713727820156410577229101238628035243 1 2 true -170141183460469231731687303715884105729
+true 1 -41-3141
+";
+    check(
+        ALL,
+        r#"function Pow(n: nat): int { if n == 0 then 1 else 2 * Pow(n - 1) }
+method Main() {
+  var p := Pow(63);
+  var q := Pow(127);
+  var xs := [0, 1, -1, 7, -7, p - 1, p, p + 1, -p + 1, -p, -p - 1, 2 * p, -2 * p, q - 1, q, q + 1, -q + 1, -q, -q - 1, 2 * q];
+  var sum := 0;
+  for i := 0 to |xs| {
+    for j := 0 to |xs| {
+      var a, b := xs[i], xs[j];
+      sum := (sum * 31 + (a + b) + 3 * (a - b) + 5 * (a * b)) % 1_000_000_007;
+      if b != 0 {
+        assert b != 0;
+        var d, m := a / b, a % b;
+        expect 0 <= m && a == b * d + m && (m < b || m < -b);
+        sum := (sum * 31 + d + 7 * m) % 1_000_000_007;
+      }
+      sum := sum * 2 + (if a < b then 1 else 0) + (if a == b then 5 else 0);
+    }
+  }
+  print sum, "\n";
+  print -p / -1, " ", -p % -1, " ", (-p - 1) / 2, " ", (-p - 1) % 2, " ", p * p, " ", -p * p * 2, " ", p - 1 + 1, " ", -p - 1, "\n";
+  print -q / -1, " ", -q % 10, " ", (-q - 1) / -3, " ", (q + 1) - q, " ", (2 * q) / q, " ", q * q / q == q, " ", -q - 1, "\n";
+  print {p, p + 0, q - q + p} == {p}, " ", map[q := 1][q + 1 - 1], " ", -7 / 2, -7 % 2, 7 / -2, 7 % -2, -7 / -2, -7 % -2, "\n";
+}
+"#,
+        expected,
+    );
+}
