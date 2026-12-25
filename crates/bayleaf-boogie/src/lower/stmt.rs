@@ -1842,6 +1842,7 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         return;
     };
     let synthetic = MethodHir {
+        body_start: None,
         id: f.id,
         module_path: f.module_path.clone(),
         name: f.name.clone(),
@@ -3607,7 +3608,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             }
         }
         if !m.ensures.is_empty() || !m.returns.is_empty() || !pb.ctor_defass_fields.is_empty() {
-            pb.emit_postconditions(m.span, true, &mut pre_cmds);
+            pb.emit_postconditions(m.body_start.unwrap_or(m.span), true, &mut pre_cmds);
         }
         pb.ctx.push_proc(BoogieProc {
             name: format!("Impl$${}", m.boogie_name),

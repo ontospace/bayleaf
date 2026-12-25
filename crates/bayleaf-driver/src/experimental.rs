@@ -700,6 +700,7 @@ fn method_probe(m: &MethodHir) -> MethodHir {
 
 fn function_probe(f: &FunctionHir) -> MethodHir {
     MethodHir {
+        body_start: None,
         id: f.id,
         module_path: f.module_path.clone(),
         name: f.name.clone(),

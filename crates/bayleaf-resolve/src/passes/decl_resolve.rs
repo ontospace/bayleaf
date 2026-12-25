@@ -887,6 +887,7 @@ fn build_iterator_ctor_method(
         has_explicit_decreases: false,
         body: None,
         file_id,
+        body_start: None,
         is_included: true,
         span,
     }
@@ -950,6 +951,7 @@ fn build_iterator_move_next_method(
         has_explicit_decreases: false,
         body: None,
         file_id,
+        body_start: None,
         is_included: true,
         span,
     }
@@ -3023,6 +3025,10 @@ fn register_method(
         has_explicit_decreases: false,
         body: None,
         file_id,
+        body_start: m
+            .body
+            .as_ref()
+            .map(|b| Span::new(b.span.file, b.span.start, b.span.start + 1)),
         is_included,
         span: m.span,
     });

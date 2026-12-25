@@ -279,6 +279,8 @@ pub struct MethodHir {
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<Vec<TypedStmt>>,
+    /// The opening brace of the body. Dafny reports there what is wrong at the end of the body.
+    pub body_start: Option<Span>,
     pub file_id: FileId,
     pub is_included: bool,
     pub span: Span,

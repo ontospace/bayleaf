@@ -240,3 +240,30 @@ fn time_is_linear_in_the_number_of_inherited_declarations() {
         "{few:?}, and {many:?} for 16 times as many"
     );
 }
+
+/// Dafny reports the end of a body at its opening brace.
+#[test]
+fn postconditions_fail_at_the_opening_brace_of_the_body() {
+    let src = "abstract module A {
+  method P(x: int) returns (y: int)
+  {
+    y := x;
+  }
+}
+module B refines A {
+  method P(x: int) returns (y: int)
+    ensures y > 0
+}
+method Q(x: int) returns (y: int)
+  ensures y > 0
+{
+  y := x;
+}
+";
+    let (exit, out) = cli(&["verify", "--no-cache", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    let message = "Error: a postcondition could not be proved on this return path";
+    for place in ["<stdin>(3,2)", "<stdin>(13,0)"] {
+        assert!(out.contains(&format!("{place}: {message}")), "{out}");
+    }
+}

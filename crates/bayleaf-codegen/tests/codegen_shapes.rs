@@ -119,6 +119,7 @@ fn make_one_tuple_program() -> ResolvedProgram {
         span,
     };
     prog.methods.push(MethodHir {
+        body_start: None,
         id: DefId(1),
         module_path: Vec::new(),
         name: "Main".to_owned(),
@@ -739,6 +740,7 @@ fn common_naming_and_method_compiled_edge_cases() {
 
     let span = Span::dummy();
     let bodyless_with_req = MethodHir {
+        body_start: None,
         id: DefId(10),
         module_path: Vec::new(),
         name: "NoBody".to_owned(),
