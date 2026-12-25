@@ -1,5 +1,6 @@
 //! Programs with refining modules, with the output of Dafny for `verify`.
 
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 mod audit_support;
@@ -59,12 +60,13 @@ fn compare(topic: &str) {
         let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
         let expected: Vec<&str> = case.expected.lines().collect();
         if lines != expected {
-            failures.push_str(&format!(
+            let _ = write!(
+                failures,
                 "==== {}\n{}\n---- Dafny\n{}\n",
                 case.name,
                 lines.join("\n"),
                 expected.join("\n")
-            ));
+            );
         }
     }
     assert!(failures.is_empty(), "{failures}");
@@ -124,10 +126,10 @@ method Main() { B.M(); D.W(); print B.z, D.G(); }
 
 #[test]
 fn run_copies_of_traits() {
-    let src = r#"abstract module A { trait T { function N(): int method Show() { print N(); } } method Use(t: T) { t.Show(); } }
+    let src = r"abstract module A { trait T { function N(): int method Show() { print N(); } } method Use(t: T) { t.Show(); } }
 module B refines A { class K extends T { constructor () {} function N(): int { 6 } } method Go() { var k := new K(); Use(k); } }
 method Main() { B.Go(); }
-"#;
+";
     check(ALL, src, "6");
 }
 
@@ -181,28 +183,28 @@ method Main() {
 
 #[test]
 fn run_copies_of_generic_types() {
-    let src = r#"abstract module A { type V(0) datatype Opt<T> = None | Some(v: T) { function Get(d: T): T { match this case None => d case Some(v) => v } } class Box<T(0)> { var o: Opt<T> constructor () { o := None; } method Put(t: T) modifies this { o := Some(t); } method Get(d: T) returns (r: T) { r := o.Get(d); } } method Go(v: V) returns (r: V) { var b := new Box<V>(); b.Put(v); r := b.Get(v); } }
+    let src = r"abstract module A { type V(0) datatype Opt<T> = None | Some(v: T) { function Get(d: T): T { match this case None => d case Some(v) => v } } class Box<T(0)> { var o: Opt<T> constructor () { o := None; } method Put(t: T) modifies this { o := Some(t); } method Get(d: T) returns (r: T) { r := o.Get(d); } } method Go(v: V) returns (r: V) { var b := new Box<V>(); b.Put(v); r := b.Get(v); } }
 module B refines A { type V = seq<int> }
 method Main() { var r := B.Go([1,2]); print r; var b := new B.Box<int>(); var g := b.Get(5); print g; }
-"#;
+";
     check(ALL, src, "[1, 2]5");
 }
 
 #[test]
 fn run_nested_modules_are_shared() {
-    let src = r#"abstract module A { function F(): int module I { datatype D = X | Y function G(): int { 3 } method W() { print G(), X; } } function H(): int { I.G() + F() } }
+    let src = r"abstract module A { function F(): int module I { datatype D = X | Y function G(): int { 3 } method W() { print G(), X; } } function H(): int { I.G() + F() } }
 module B refines A { function F(): int { 1 } }
 method Main() { B.I.W(); print B.H(); }
-"#;
+";
     check(ALL, src, "3I.D.X4");
 }
 
 #[test]
 fn run_copies_of_lambdas() {
-    let src = r#"abstract module A { function F(x: int): int function Map(s: seq<int>): seq<int> { seq(|s|, i requires 0 <= i < |s| => F(s[i])) } method All(s: seq<int>) { print Map(s), set x | x in s :: F(x); var f := (x: int) => F(x) + 1; print f(3); } function {:tailrecursion} Sum(n: nat, a: int): int { if n == 0 then a else Sum(n - 1, a + F(n)) } }
+    let src = r"abstract module A { function F(x: int): int function Map(s: seq<int>): seq<int> { seq(|s|, i requires 0 <= i < |s| => F(s[i])) } method All(s: seq<int>) { print Map(s), set x | x in s :: F(x); var f := (x: int) => F(x) + 1; print f(3); } function {:tailrecursion} Sum(n: nat, a: int): int { if n == 0 then a else Sum(n - 1, a + F(n)) } }
 module B refines A { function F(x: int): int { x * 2 } }
 method Main() { B.All([1,2,3]); print B.Sum(5, 0); }
-"#;
+";
     check(ALL, src, "[2, 4, 6]{2, 4, 6}730");
 }
 
@@ -239,11 +241,11 @@ method Main() { B.Run(3); C.Run(C.T.X); var d := B.C(3, 4); d.Show(); var e := C
 
 #[test]
 fn run_replaced_modules() {
-    let src = r#"replaceable module A { method M() returns (r: int) function F(): int }
+    let src = r"replaceable module A { method M() returns (r: int) function F(): int }
 module C replaces A { method M() returns (r: int) { r := 3; } function F(): int { 5 } }
 module U { import A method T() { var x := A.M(); print x, A.F(); } }
 method Main() { U.T(); }
-"#;
+";
     check(ALL, src, "35");
 }
 

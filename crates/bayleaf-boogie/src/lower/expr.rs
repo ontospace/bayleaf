@@ -6505,7 +6505,7 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
     for item in obs {
         match item {
             WfItem::Assert(_, _, g) | WfItem::Forced(_, _, g) | WfItem::Assume(g) => {
-                out.push(WfItem::Assume(g))
+                out.push(WfItem::Assume(g));
             }
         }
     }

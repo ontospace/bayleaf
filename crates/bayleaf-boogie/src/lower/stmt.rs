@@ -2110,7 +2110,7 @@ impl ProcBuilder<'_, '_> {
         for item in obs {
             match item {
                 WfItem::Assert(_, _, g) | WfItem::Forced(_, _, g) | WfItem::Assume(g) => {
-                    out.push(BoogieCmd::Assume(g))
+                    out.push(BoogieCmd::Assume(g));
                 }
             }
         }

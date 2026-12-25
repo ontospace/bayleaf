@@ -32,6 +32,7 @@ pub struct Outline {
 pub struct Place(pub usize, pub usize, pub usize);
 
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ModuleOutline {
     pub path: Vec<String>,
     /// The name in the module declaration.
