@@ -74,6 +74,7 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
                 && expect_text.contains("Compilation failed because warnings were found"))
             || lit_meta.single_exit2_resolve_run;
         let mut extra_flags = extract_upstream_flags_for_lines(file, &lit_meta.flag_lines);
+        extra_flags.retain(|flag| !is_verifier_flag(flag));
         if !expects_err && !has_flag(&extra_flags, "--allow-axioms") {
             extra_flags.push("--allow-axioms".to_owned());
         }
@@ -634,6 +635,7 @@ fn comp_case_matches(
         full_flags.push("--enforce-determinism".to_owned());
     }
     full_flags.extend_from_slice(flags);
+    drop_conflicting_flags(&mut full_flags);
     let Ok(out) =
         run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(60))
     else {
@@ -1008,7 +1010,30 @@ pub fn extract_upstream_flags_for_lines(path: &Path, run_lines: &[String]) -> Ve
         flags.push("--unicode-char:false".to_owned());
         flags.push("--allow-deprecation".to_owned());
     }
+    drop_conflicting_flags(&mut flags);
     flags
+}
+
+/// Dafny refuses `--relax-definite-assignment` next to `--enforce-determinism`.
+fn drop_conflicting_flags(flags: &mut Vec<String>) {
+    if has_flag(flags, "--enforce-determinism") {
+        flags.retain(|flag| !flag.starts_with("--relax-definite-assignment"));
+    }
+}
+
+/// `resolve` does not have these options. It reads them as the names of files.
+fn is_verifier_flag(flag: &str) -> bool {
+    [
+        "--relax-definite-assignment",
+        "--isolate-assertions",
+        "--optimize-erasable-datatype-wrapper",
+        "--manual-triggers",
+        "--resource-limit",
+        "--default-function-opacity",
+        "--solver-option",
+    ]
+    .iter()
+    .any(|name| flag.starts_with(name))
 }
 
 fn push_legacy_run_flags(trimmed: &str, flags: &mut Vec<String>) {
