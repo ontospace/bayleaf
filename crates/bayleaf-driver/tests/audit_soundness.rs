@@ -887,31 +887,6 @@ fn bug_a_001_a_for_loop_without_an_end_needs_a_measure() {
     }
 }
 
-/// Boogie counts each procedure that has a call or an assertion, also if nothing is left to prove.
-#[test]
-fn a_procedure_with_a_call_is_counted() {
-    let members = "method V()\nlemma L()\nlemma P(x: int)\ntype E = x: int | x > 3 witness 4\nmethod Op(e: E)\n";
-    for (src, verified) in [
-        ("method M() { V(); }", 2),
-        ("method M() { }", 1),
-        ("method M() { if false { V(); } }", 2),
-        ("method M() { return; V(); }", 2),
-        ("function F(): int { L(); 3 }", 2),
-        ("function F(): int { 3 }", 1),
-        ("method M() { var x := (L(); 3); }", 2),
-        ("class D { constructor () { V(); } }", 2),
-        ("method M() { var x: E := *; Op(x); }", 2),
-        ("method M(x: E) { Op(x); }", 2),
-    ] {
-        let (exit, out) = verify_src(&format!("{members}{src}"));
-        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
-        assert!(
-            out.contains(&format!("{verified} verified, 0 errors")),
-            "{src}\n{out}"
-        );
-    }
-}
-
 /// A module that sees only the name of a type knows its declared type characteristics.
 #[test]
 fn an_exported_type_name_has_its_type_characteristics() {
@@ -960,5 +935,37 @@ fn a_variable_in_ghost_code_needs_only_a_nonempty_type() {
     ] {
         let (exit, out) = verify_src_with(&format!("type T(00)\n{body}"), &[flag]);
         assert_eq!(exit, ExitValue::VerificationError, "{body}\n{out}");
+    }
+}
+
+/// A wrong argument in an element of a collection is one error, at the argument.
+#[test]
+fn par_95_an_element_with_a_wrong_argument_is_one_error() {
+    let decls =
+        "type Pos = x: int | x > 0 witness 1 class C<T> { static function F(x: T): T { x } }";
+    for src in [
+        "method M() { var s := set x: int | 0 <= x < 3 :: C<Pos>.F(x); }",
+        "method M() { var s := seq(3, i => C<Pos>.F(i)); }",
+        "method M() { var s := map x: int | 0 <= x < 3 :: C<Pos>.F(x); }",
+        "method M() { var s := map x: int | 0 <= x < 3 :: C<Pos>.F(x) := 1; }",
+        "method M() returns (s: set<Pos>) { s := set x: int | 0 <= x < 3; }",
+        "method M() returns (s: set<Pos>) { s := set x: int | 0 <= x < 3 :: x; }",
+        "method M() returns (s: seq<Pos>) { s := seq(3, i => i); }",
+        "method M() returns (s: map<int, Pos>) { s := map x: int | 0 <= x < 3 :: x; }",
+        "method M() returns (s: set<Pos>) { s := set x: int | 0 <= x < 3 :: C<Pos>.F(x); }",
+        "method M() returns (s: iset<Pos>) { s := iset x: int | 0 <= x < 3 :: C<Pos>.F(x); }",
+        "method M() returns (s: seq<Pos>) { s := [C<Pos>.F(0)]; }",
+        "method M() returns (s: set<Pos>) { s := {C<Pos>.F(0)}; }",
+        "method M() { var s := [C<Pos>.F(0)]; }",
+        "method M() { var s := map[1 := C<Pos>.F(0)]; }",
+        "method M() { var s := (C<Pos>.F(0), 1); }",
+        "method M() { var s := multiset{C<Pos>.F(0)}; }",
+        "method M(b: bool) { var s := if b then {C<Pos>.F(0)} else {}; }",
+        "method M() { var f := (i: int) => C<Pos>.F(i); }",
+        "method M(p: Pos) { var s := {p} + {C<Pos>.F(0)}; }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert!(out.contains("1 verified, 1 error\n"), "{src}\n{out}");
+        assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
     }
 }

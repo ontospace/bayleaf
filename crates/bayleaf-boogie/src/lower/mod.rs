@@ -231,9 +231,13 @@ fn same_value_type(a: &Ty, b: &Ty) -> bool {
 }
 
 /// The value of `e` has type `e.ty` because of checks at other places: where a variable or a field
-/// gets its value, at the result of a function, or at the arguments of a call. The types of
-/// displays and of arithmetic come from the context, so those expressions are not in this list.
+/// gets its value, at the result of a function, or at the arguments of a call. The type of
+/// arithmetic comes from the context, so it is not in this list.
 fn has_checked_type(e: &TypedExpr) -> bool {
+    // Each value of a basic type has that type.
+    if matches!(e.ty, Ty::Bool | Ty::Int | Ty::Real | Ty::Char) {
+        return true;
+    }
     match &e.kind {
         TypedExprKind::Local(..)
         | TypedExprKind::This
@@ -272,7 +276,53 @@ fn has_checked_type(e: &TypedExpr) -> bool {
             }
             _ => false,
         },
+        // A collection has its type because of its elements.
+        TypedExprKind::SetDisplay { elems, .. }
+        | TypedExprKind::MultiSetDisplay(elems)
+        | TypedExprKind::SeqDisplay(elems) => element_type(&e.ty)
+            .is_some_and(|ty| elems.iter().all(|x| x.ty == *ty && has_checked_type(x))),
+        TypedExprKind::MapDisplay { entries, .. } => match &e.ty {
+            Ty::Map(key, value) | Ty::IMap(key, value) => entries.iter().all(|(k, v)| {
+                k.ty == **key && has_checked_type(k) && v.ty == **value && has_checked_type(v)
+            }),
+            _ => false,
+        },
+        TypedExprKind::SeqComprehension { init, .. } => match (&init.kind, element_type(&e.ty)) {
+            (TypedExprKind::Lambda { body, .. }, Some(ty)) => {
+                body.ty == *ty && has_checked_type(body)
+            }
+            _ => false,
+        },
+        TypedExprKind::SetComprehension {
+            binders,
+            term,
+            map_val,
+            ..
+        } => {
+            let (first, value) = match &e.ty {
+                Ty::Set(elem) | Ty::ISet(elem) => (elem, None),
+                Ty::Map(key, value) | Ty::IMap(key, value) => (key, Some(value)),
+                _ => return false,
+            };
+            let first_fits = term.as_ref().map_or_else(
+                || matches!(binders.as_slice(), [b] if b.ty == **first),
+                |t| t.ty == **first && has_checked_type(t),
+            );
+            let value_fits = value.is_none_or(|ty| {
+                map_val
+                    .as_ref()
+                    .is_some_and(|v| v.ty == **ty && has_checked_type(v))
+            });
+            first_fits && value_fits
+        }
         _ => false,
+    }
+}
+
+fn element_type(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => Some(elem),
+        _ => None,
     }
 }
 
