@@ -2888,7 +2888,7 @@ method IssueTitle(markdown: string) returns (res: Option<string>)
 ";
     let (exit, out_s) = verify_src(&["--unicode-char:false", "--allow-deprecation"], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("1 verified, 0 errors"), "out={out_s}");
+    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
 }
 
 #[test]
@@ -2910,7 +2910,7 @@ lemma ScaleAtEnsures(eye: real, depth: real)
 ";
     let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+    assert!(out_s.contains("3 verified, 0 errors"), "out={out_s}");
 }
 
 #[test]
@@ -2934,7 +2934,7 @@ lemma ChromaEnsures(colour: seq<real>)
 ";
     let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+    assert!(out_s.contains("3 verified, 0 errors"), "out={out_s}");
 }
 
 #[test]

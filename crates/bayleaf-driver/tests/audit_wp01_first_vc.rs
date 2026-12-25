@@ -108,6 +108,6 @@ fn ext_16_first_vc_of_a_process_has_a_new_z3_context() {
         let exit = run_with_options(&opts, Some(RING_BUFFER.to_owned()), &mut out);
         let out = String::from_utf8_lossy(&out);
         assert_eq!(exit, ExitValue::Success, "{method}: {out}");
-        assert!(out.contains("1 verified, 0 errors"), "{method}: {out}");
+        assert!(out.contains("2 verified, 0 errors"), "{method}: {out}");
     }
 }

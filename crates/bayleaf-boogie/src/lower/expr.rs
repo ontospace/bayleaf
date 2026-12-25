@@ -9106,6 +9106,15 @@ fn wf_const_ref<S: BuildHasher + Clone>(
             }
             typed_receiver = Some(BoogieExpr::neq(obj, BoogieExpr::var("null")));
         }
+        // `is` and `as` do not test the dynamic type (BUG-A-035), so the object can have another
+        // type. If the const has an empty type, the fact below would then be a contradiction.
+        if matches!(r.ty, Ty::Class { .. } | Ty::Trait { .. })
+            && !matches!(r.kind, TypedExprKind::This)
+            && !ty_contains_type_param(&c.ty)
+            && !ctx.is_known_nonempty_ty(&c.ty)
+        {
+            return;
+        }
     } else if !ty_contains_type_param(&c.ty) {
         return;
     }

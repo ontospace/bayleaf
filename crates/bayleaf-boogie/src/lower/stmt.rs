@@ -805,17 +805,17 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
                 .ensures
                 .iter()
                 .map(|ens| {
+                    let res_e = f
+                        .return_var
+                        .as_ref()
+                        .and_then(|fr| env.get(&fr.id).cloned())
+                        .unwrap_or_else(|| BoogieExpr::var(format!("res_{}", f.id.0)));
+                    let res_e =
+                        ctx.coerce_to_expected_sort(res_e, &f.return_ty, &parent_f.return_ty);
+                    let (clause, result_id) = ensures_of_result(&parent_f, &ens.expr);
                     let mut e_env = parent_env.clone();
-                    if let Some(rv) = &parent_f.return_var {
-                        let f_res = f
-                            .return_var
-                            .as_ref()
-                            .and_then(|fr| env.get(&fr.id).cloned());
-                        let res_e =
-                            f_res.unwrap_or_else(|| BoogieExpr::var(format!("res_{}", f.id.0)));
-                        e_env.insert(rv.id, res_e);
-                    }
-                    lower_expr(ctx, &ens.expr, &e_env, None)
+                    e_env.insert(result_id, res_e);
+                    lower_expr(ctx, &clause, &e_env, None)
                 })
                 .collect();
             (req, ens)
@@ -833,11 +833,10 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
             .ensures
             .iter()
             .map(|ens| {
+                let (clause, result_id) = ensures_of_result(f, &ens.expr);
                 let mut e_env = env.clone();
-                if let Some(fr) = &f.return_var {
-                    e_env.insert(fr.id, child_res.clone());
-                }
-                lower_expr(ctx, &ens.expr, &e_env, None)
+                e_env.insert(result_id, child_res.clone());
+                lower_expr(ctx, &clause, &e_env, None)
             })
             .reduce(BoogieExpr::and);
         if let Some(pr) = &parent_req_conj {
@@ -856,7 +855,8 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
             check_cmds.push(BoogieCmd::Assert(meta, cond));
         }
         if !check_cmds.is_empty() {
-            if f.body.is_some() {
+            // Dafny looks only at the specification, but it reads the body of a predicate.
+            if f.body.is_some() && f.return_ty == Ty::Bool {
                 if let Some(tp) = &f.this_param
                     && ctx.is_ref_ty(&tp.ty)
                     && let Some(owner) = f.enclosing_datatype
@@ -903,9 +903,7 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
                         }
                     }
                 }
-                if f.return_var.is_some()
-                    && let Some(tc) = ctx.type_constraint(&child_res, &f.return_ty)
-                {
+                if let Some(tc) = ctx.type_constraint(&child_res, &f.return_ty) {
                     branch.push(BoogieCmd::Assume(tc));
                 }
                 branch.extend(check_cmds);
@@ -1303,6 +1301,44 @@ pub fn build_lex_decreases(
 }
 
 #[allow(clippy::too_many_lines)]
+/// An `ensures` clause of `f` in which a local variable, also returned, stands for the result.
+fn ensures_of_result(f: &FunctionHir, clause: &TypedExpr) -> (TypedExpr, LocalId) {
+    let result_id = f
+        .return_var
+        .as_ref()
+        .map_or(LocalId(9_000_000 + f.id.0), |r| r.id);
+    let params: Vec<LocalId> = f.this_param.iter().chain(&f.params).map(|p| p.id).collect();
+    let mut clause = clause.clone();
+    let has_this = f.this_param.is_some();
+    replace_exact_self_calls(&mut clause, f.id, &params, has_this, result_id);
+    (clause, result_id)
+}
+
+/// The `ensures` clauses of a function without a body must be well-formed for each result.
+fn check_ensures_of_bodyless_function(
+    ctx: &mut LowerCtx<'_>,
+    f: &FunctionHir,
+    env: &HashMap<LocalId, BoogieExpr>,
+    (measure, types): (&[BoogieExpr], &[Ty]),
+    locals: &mut Vec<(String, BoogieSort)>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let result = format!("res_{}", f.id.0);
+    locals.push((result.clone(), ctx.sort_of_ty(&f.return_ty)));
+    let result = BoogieExpr::var(result);
+    assume_var_constraints(ctx, &result, &f.return_ty, out);
+    let mut env = env.clone();
+    for ens in &f.ensures {
+        let (clause, result_id) = ensures_of_result(f, &ens.expr);
+        env.insert(result_id, result.clone());
+        let mut obs = Vec::new();
+        let current = Some((f.id, measure, types));
+        wf_expr_with_callee_decreases(ctx, &clause, &env, current, None, &mut obs);
+        emit_wf_cmds(ctx, obs, out);
+        out.push(BoogieCmd::Assume(lower_expr(ctx, &clause, &env, None)));
+    }
+}
+
 pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.has_call = false;
     let uses_heap = ctx.heap_funcs.contains(&f.id);
@@ -1636,6 +1672,16 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             body.push(BoogieCmd::Assert(meta, e_assert));
             body.push(BoogieCmd::Assume(e_assume));
         }
+    }
+    if f.body.is_none() {
+        check_ensures_of_bodyless_function(
+            ctx,
+            f,
+            &env,
+            (&dec_exprs, &dec_tys),
+            &mut locals,
+            &mut body,
+        );
     }
     check_trait_override_function_contracts(ctx, f, &env, &mut body);
 
@@ -2463,13 +2509,7 @@ impl ProcBuilder<'_, '_> {
         let fuel = default_fuel();
         let mut obs = Vec::new();
         wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
-        for item in obs {
-            match item {
-                WfItem::Assert(_, _, g) | WfItem::AssertType(_, _, g) | WfItem::Assume(g) => {
-                    out.push(BoogieCmd::Assume(g));
-                }
-            }
-        }
+        out.extend(obs.iter().map(assume_wf_item));
     }
 
     /// `K(this) == local` for each const that a constructor sets.
@@ -3147,6 +3187,9 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
         emit_hide_entry_assumptions(ctx, &proc_hidden, proc_hide_all, &mut pre_cmds);
     }
+    // As in Dafny, a method with a body has a separate procedure for the checks of its
+    // specification. The procedure of the body assumes only the `requires` clauses.
+    let mut wf_cmds = m.body.is_some().then(|| pre_cmds.clone());
     check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     let mut seen_reveal_lbls = HashSet::new();
     for req in &m.requires {
@@ -3157,20 +3200,19 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         };
         let mut req_obs = Vec::new();
         wf_expr(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
-        emit_wf_cmds(ctx, req_obs, &mut pre_cmds);
-        let req_expr = lower_expr(ctx, &eff_req, &env, fuel.clone());
+        emit_wf_cmds(ctx, req_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
+        let mut req_expr = lower_expr(ctx, &eff_req, &env, fuel.clone());
+        // A label hides the clause only from the body.
+        let spec_cmds = wf_cmds.as_mut().unwrap_or(&mut pre_cmds);
+        spec_cmds.push(BoogieCmd::Assume(req_expr.clone()));
         if let Some(lbl) = &req.label {
             let rev_var = format!("$reveal_lbl_{lbl}");
             if seen_reveal_lbls.insert(lbl.clone()) {
                 locals.push((rev_var.clone(), BoogieSort::Bool));
             }
-            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::implies(
-                BoogieExpr::var(rev_var),
-                req_expr,
-            )));
-        } else {
-            pre_cmds.push(BoogieCmd::Assume(req_expr));
+            req_expr = BoogieExpr::implies(BoogieExpr::var(rev_var), req_expr);
         }
+        pre_cmds.push(BoogieCmd::Assume(req_expr));
     }
     let measures = m.decreases.iter().filter_map(|d| match d {
         TypedDecreases::Expr(e) => Some(e),
@@ -3179,7 +3221,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     for spec in m.modifies.iter().chain(measures) {
         let mut spec_obs = Vec::new();
         wf_expr(ctx, spec, &env, fuel.as_ref(), &mut spec_obs);
-        emit_wf_cmds(ctx, spec_obs, &mut pre_cmds);
+        emit_wf_cmds(ctx, spec_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
     }
     if uses_heap
         && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
@@ -3187,7 +3229,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         && ctx.is_ref_ty(&tp.ty)
     {
         let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
-        pre_cmds.push(BoogieCmd::Assign(vec![(
+        let allocate = BoogieCmd::Assign(vec![(
             "$Heap".to_owned(),
             BoogieExpr::app(
                 "update",
@@ -3198,8 +3240,14 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                     BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
                 ],
             ),
-        )]));
-        pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
+        )]);
+        for cmds in [Some(&mut pre_cmds), wf_cmds.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            cmds.push(allocate.clone());
+            cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
+        }
     }
     check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     check_trait_override_method_contracts(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
@@ -3239,7 +3287,9 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 fuel.clone(),
             )));
         }
-        if !wf_branch.is_empty() {
+        if let Some(wf_cmds) = &mut wf_cmds {
+            wf_cmds.append(&mut wf_branch);
+        } else {
             wf_branch.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
             pre_cmds.push(BoogieCmd::If {
                 cond: None,
@@ -3281,6 +3331,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         HashSet::new()
     };
     let ctor_consts = ctor_consts(ctx, m);
+    let wf_locals = locals.clone();
     ctx.ctor_defass_fields = init_ctor_defass_fields(ctx, m, &ctor_consts, &mut locals);
     let mut tracked_defass = BTreeMap::new();
     let mut return_trackers = BTreeMap::new();
@@ -3292,7 +3343,19 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             ctx.ctor_this_procs.insert(proc);
         }
         let is_this = BoogieExpr::eq(BoogieExpr::var(crate::lower::CTOR_THIS), this);
-        pre_cmds.insert(0, BoogieCmd::Assume(is_this));
+        for cmds in [Some(&mut pre_cmds), wf_cmds.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            cmds.insert(0, BoogieCmd::Assume(is_this.clone()));
+        }
+    }
+    if let Some(wf_cmds) = wf_cmds {
+        if ctx.has_call || wf_cmds.iter().any(cmd_has_assert) {
+            let proc = method_wf_proc(m, &params, &wf_locals, wf_cmds, ctx.has_call);
+            ctx.procs.push(proc);
+        }
+        ctx.has_call = false;
     }
     for cc in &ctor_consts {
         let v = format!("v_{}", cc.local.0);
@@ -3431,26 +3494,45 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             has_call: pb.ctx.has_call,
         });
     } else if pre_cmds.iter().any(cmd_has_assert) {
-        pb.ctx.procs.push(BoogieProc {
-            name: format!("CheckWellformed$${}", m.boogie_name),
-            verbose_name: format!("{} (well-formedness)", m.full_name),
-            member_name: m.full_name.clone(),
-            kind: "well-formedness",
-            file_id: m.file_id,
-            is_included: m.is_included,
-            resource_limit: m.resource_limit,
-            time_limit: m.time_limit,
-            span: m.span,
-            params,
-            locals: pb.locals,
-            body: pre_cmds,
-            has_call: pb.ctx.has_call,
-        });
+        let has_call = pb.ctx.has_call;
+        let proc = method_wf_proc(m, &params, &pb.locals, pre_cmds, has_call);
+        pb.ctx.procs.push(proc);
     }
     ctx.cur_this = None;
     ctx.cur_this_sort = None;
     ctx.heap_in_scope = prev_heap_in_scope;
     ctx.in_ghost_wf = prev_in_ghost_wf;
+}
+
+/// The procedure that checks that the specification of `m` is well-formed.
+fn method_wf_proc(
+    m: &MethodHir,
+    params: &[(String, BoogieSort)],
+    locals: &[(String, BoogieSort)],
+    body: Vec<BoogieCmd>,
+    has_call: bool,
+) -> BoogieProc {
+    BoogieProc {
+        name: format!("CheckWellformed$${}", m.boogie_name),
+        verbose_name: format!("{} (well-formedness)", m.full_name),
+        member_name: m.full_name.clone(),
+        kind: "well-formedness",
+        file_id: m.file_id,
+        is_included: m.is_included,
+        resource_limit: m.resource_limit,
+        time_limit: m.time_limit,
+        span: m.span,
+        params: params.to_vec(),
+        locals: locals.to_vec(),
+        body,
+        has_call,
+    }
+}
+
+/// The fact of an item that another procedure checks.
+fn assume_wf_item(item: &WfItem) -> BoogieCmd {
+    let (WfItem::Assert(_, _, fact) | WfItem::AssertType(_, _, fact) | WfItem::Assume(fact)) = item;
+    BoogieCmd::Assume(fact.clone())
 }
 
 pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
@@ -9041,6 +9123,19 @@ fn lower_while_iter_branch(
     iter_cmds
 }
 
+/// A branch that makes the checks in `cmds` and then stops. `None` if there is no check.
+fn separate_check(mut cmds: Vec<BoogieCmd>) -> Option<BoogieCmd> {
+    if !cmds.iter().any(cmd_has_assert) {
+        return None;
+    }
+    cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
+    Some(BoogieCmd::If {
+        cond: None,
+        then_cmds: cmds,
+        else_cmds: Vec::new(),
+    })
+}
+
 /// Lowers a loop to one arbitrary iteration. `intervals` reads the first four commands of the
 /// `LoopScope`: the havoc of the changed variables, a block of assumptions about them, a block of
 /// facts that Boogie also gives to its interval analysis, and a block that checks the measure.
@@ -9063,7 +9158,6 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
     for inv in invariants {
-        pb.emit_wf(&inv.expr, out);
         emit_invariant_checks(
             pb,
             inv,
@@ -9089,6 +9183,26 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     );
     let mut head = Vec::new();
     let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
+
+    // Like Dafny, check that the invariants are well-formed in each iteration, in a branch that
+    // gives no fact to the rest of the proof.
+    let mut invariant_wf = Vec::new();
+    if let Some(b) = &bound {
+        invariant_wf.push(BoogieCmd::Assume(b.in_range.clone()));
+    }
+    pb.ctx.in_ghost_wf = true;
+    for inv in invariants {
+        pb.emit_wf(&inv.expr, &mut invariant_wf);
+        let holds = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        invariant_wf.push(BoogieCmd::Assume(holds));
+    }
+    pb.ctx.in_ghost_wf = prev_ghost;
+    // A loop without a body has no second iteration, so these checks see the state on entry.
+    if spec.body.is_none() {
+        out.extend(separate_check(invariant_wf));
+    } else {
+        head.extend(separate_check(invariant_wf));
+    }
 
     let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
     for inv in invariants {
@@ -9116,16 +9230,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
             pb.emit_wf(e, &mut measure_wf);
         }
         pb.ctx.in_ghost_wf = prev_ghost;
-        if measure_wf.iter().any(cmd_has_assert) {
-            measure_wf.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
-            measure_wf = vec![BoogieCmd::If {
-                cond: None,
-                then_cmds: measure_wf,
-                else_cmds: Vec::new(),
-            }];
-        } else {
-            measure_wf.clear();
-        }
+        measure_wf = separate_check(measure_wf).into_iter().collect();
     }
     let mut loop_body = vec![
         BoogieCmd::Havoc(havoc_vars.clone()),

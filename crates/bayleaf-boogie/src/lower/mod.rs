@@ -1122,6 +1122,55 @@ impl<'a> LowerCtx<'a> {
             })
     }
 
+    /// False if `ty` can be a type without values.
+    pub(super) fn is_known_nonempty_ty(&self, ty: &Ty) -> bool {
+        self.is_known_nonempty_ty_rec(ty, &mut HashSet::new())
+    }
+
+    fn is_known_nonempty_ty_rec(&self, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+        use bayleaf_resolve::TypedWitness;
+        if self.is_auto_init_ty(ty) {
+            return true;
+        }
+        let (witness, base) = match ty {
+            Ty::Class { .. }
+            | Ty::Trait { .. }
+            | Ty::Array { .. }
+            | Ty::Object { .. }
+            | Ty::TypeParam { .. }
+            | Ty::Opaque { .. } => return true,
+            Ty::Tuple(es) => {
+                return es.iter().all(|e| self.is_known_nonempty_ty_rec(e, visited));
+            }
+            Ty::Arrow { ret, .. } => return self.is_known_nonempty_ty_rec(ret, visited),
+            Ty::Datatype { id, args, .. } => {
+                let Some(dt) = self.datatypes_by_id.get(id) else {
+                    return false;
+                };
+                if !visited.insert(*id) {
+                    return dt.is_codatatype;
+                }
+                let mapping = type_param_mapping(&dt.type_params, args);
+                let found = dt.ctors.iter().any(|c| {
+                    c.params.iter().all(|p| {
+                        let pty = p.ty.substitute_params(&mapping);
+                        self.is_known_nonempty_ty_rec(&pty, visited)
+                    })
+                });
+                visited.remove(id);
+                return found;
+            }
+            Ty::Subset { id, base, .. } => (self.subsets_by_id.get(id).map(|s| &s.witness), base),
+            Ty::Newtype { id, base, .. } => (self.newtypes_by_id.get(id).map(|n| &n.witness), base),
+            _ => return false,
+        };
+        match witness {
+            Some(TypedWitness::Star) => false,
+            Some(TypedWitness::Expr(_)) => true,
+            Some(TypedWitness::Default) | None => self.is_known_nonempty_ty_rec(base, visited),
+        }
+    }
+
     pub(super) fn is_ghost_var(&self, v: &bayleaf_resolve::VarDeclHir) -> bool {
         v.is_ghost || self.prog.program.ghost_locals.contains(&v.id)
     }

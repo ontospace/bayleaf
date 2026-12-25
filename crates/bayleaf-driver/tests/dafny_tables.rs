@@ -3343,3 +3343,757 @@ fn this_of_a_trait_is_an_object() {
         ],
     );
 }
+
+#[test]
+fn specifications_are_checked_apart_from_the_body() {
+    same_as_dafny(
+        "class C { var x: int const k: int var n: C? } predicate P(x: int) { x > 0 } function F(x: int): int requires x > 0 { x }",
+        &[
+            (0, 0, "method M(x: int) { }"),
+            (0, 0, "method M(x: int) requires x > 0 { }"),
+            (0, 0, "method M(x: int) requires P(x) { }"),
+            (4, 1, "method M(x: int) requires F(x) == 1 { }"),
+            (0, 0, "method M(x: int) requires x > 0 && F(x) == 1 { }"),
+            (
+                0,
+                0,
+                "method M(x: int) requires x > 0 ensures F(x) == x { }",
+            ),
+            (0, 0, "method M(x: int) requires x > 0 { assert x > 0; }"),
+            (0, 0, "method M(x: int) requires P(x) ensures P(x) { }"),
+            (4, 1, "method M(x: int) requires 10 / x == 1 { }"),
+            (
+                0,
+                0,
+                "method M(x: int) requires x > 0 && 10 / x == 1 { assert x > 5; }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) requires x > 0 && 10 / x == 1 ensures 10 / x == 1 { }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) returns (r: int) ensures r == x { r := x; }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) returns (r: int) ensures r > 0 ==> 10 / r >= 0 { r := x; }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) returns (r: int) ensures 10 / r >= 0 { r := 3; }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) requires c.x == 1 modifies c ensures 10 / c.x == 10 { }",
+            ),
+            (
+                0,
+                0,
+                "method M(c: C) requires c.x == 1 modifies c ensures c.x == 0 { c.x := 0; }",
+            ),
+            (
+                0,
+                0,
+                "method M(c: C) requires c.n != null && c.n.x == 3 { assert c.n.x == 3; }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) requires |s| > 2 && s[1] == 3 ensures s[1] == 3 { }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) requires |s| > 2 && s[1] == 3 { var t := s[1]; }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<int>, i: int) requires s[i] == 3 ensures s[i] == 3 { }",
+            ),
+            (
+                0,
+                0,
+                "lemma L(x: int) requires x > 0 && 10 / x == 1 ensures 10 / x > 0 { }",
+            ),
+            (
+                0,
+                0,
+                "lemma L(x: nat) requires P(x) decreases x { if x > 1 { L(x - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "class D { var y: int constructor (z: int) requires 10 / z == 1 ensures y == 10 / z { y := 1; } }",
+            ),
+            (
+                0,
+                0,
+                "class D { const y: int constructor (z: int) requires z > 0 ensures y == 10 / z { y := 10 / z; } }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { method M(x: int) returns (r: int) requires x > 0 ensures 10 / x > r } class E extends T { method M(x: int) returns (r: int) requires x > 0 ensures 10 / x > r { r := -1; } }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { method M(x: int) returns (r: int) requires x > 0 ensures 10 / x > r } class E extends T { method M(x: int) returns (r: int) requires x > 1 ensures 10 / x > r { r := -1; } }",
+            ),
+            (
+                0,
+                0,
+                "twostate lemma L(c: C) requires old(c.x) > 0 && 10 / old(c.x) == 1 ensures 10 / old(c.x) == 1 { }",
+            ),
+            (
+                0,
+                0,
+                "least predicate Q(x: nat) { x == 0 || Q(x - 1) } least lemma L(x: nat) requires Q(x) && 10 / (x + 1) >= 0 ensures x >= 0 { }",
+            ),
+            (
+                0,
+                0,
+                "ghost method M(x: int) requires lab: x > 0 requires 10 / x == 1 { reveal lab; assert x > 0; }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) requires lab: x > 0 { assert x > 0; }",
+            ),
+            (
+                0,
+                0,
+                "method M(a: array<int>) requires a.Length > 0 modifies a ensures a[0] == 1 { a[0] := 1; }",
+            ),
+            (
+                4,
+                2,
+                "method M(a: array<int>) modifies a ensures a[0] == 1 { }",
+            ),
+            (
+                4,
+                1,
+                "method {:axiom} M(x: int) requires 10 / x == 1 ensures 10 / x == 1",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn axioms_with_a_body_are_verified() {
+    same_as_dafny(
+        "class C { var x: int }",
+        &[
+            (
+                4,
+                1,
+                "method {:axiom} M(x: int) requires 10 / x == 1 ensures 10 / x == 1",
+            ),
+            (
+                0,
+                0,
+                "method {:axiom} M(x: int) requires x > 0 ensures 10 / x == 1",
+            ),
+            (0, 0, "method {:axiom} M(x: int) requires x > 0"),
+            (4, 1, "method {:axiom} M(x: int) ensures false { }"),
+            (4, 1, "lemma {:axiom} M(x: int) ensures false { }"),
+            (4, 2, "lemma {:axiom} M(x: int) ensures 10 / x == 1 { }"),
+            (4, 1, "lemma {:axiom} M(x: int) ensures 10 / x == 1"),
+            (0, 0, "lemma {:axiom} M(x: int) ensures x == 1"),
+            (4, 1, "lemma {:axiom} M(s: seq<int>) ensures s[0] == 1"),
+            (
+                4,
+                1,
+                "function {:axiom} F(x: int): int requires 10 / x == 1",
+            ),
+            (
+                4,
+                1,
+                "function {:axiom} F(x: int): int requires x > 0 ensures 10 / F(x) == 1",
+            ),
+            (
+                4,
+                1,
+                "function {:axiom} F(x: int): int requires x > 0 { 10 / (x - 1) }",
+            ),
+            (
+                4,
+                1,
+                "trait T { method {:axiom} M(x: int) requires 10 / x == 1 }",
+            ),
+            (
+                4,
+                1,
+                "class D { constructor {:axiom} K(x: int) requires 10 / x == 1 }",
+            ),
+            (
+                0,
+                0,
+                "lemma {:axiom} M(x: int) ensures x == 1 method N(x: int) { M(x); assert x == 1; }",
+            ),
+            (4, 1, "least lemma {:axiom} L(x: int) ensures 10 / x == 1"),
+            (4, 1, "lemma M(x: int) ensures {:axiom} 10 / x == 1"),
+            (
+                4,
+                1,
+                "method {:axiom} M(c: C) requires c.x > 0 modifies c ensures 10 / c.x == 1",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) requires lab: x > 0 requires 10 / x == 1",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) requires lab: x > 0 ensures 10 / x >= 0 { }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) requires lab: x > 0 ensures 10 / x >= 0 { reveal lab; }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) requires lab: x > 0 { assert x > 0; }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) requires lab: x > 0 ensures x > 0 { }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) requires lab: x > 0 { var y := 10 / x; }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) requires lab: x > 0 modifies if 10 / x == 1 then {} else {} { }",
+            ),
+        ],
+    );
+    same_as_dafny(
+        "class C { var x: int }",
+        &[
+            (4, 1, "const {:axiom} c: int := 10 / 0"),
+            (4, 1, "const {:axiom} c: nat := -1"),
+            (
+                4,
+                1,
+                "function {:axiom} F(x: int): int ensures F(x) == 1 { 2 }",
+            ),
+            (0, 0, "function {:axiom} F(x: int): int ensures F(x) == 1"),
+            (4, 1, "function {:axiom} F(x: int): nat { -1 }"),
+            (
+                4,
+                1,
+                "function {:axiom} F(x: nat): nat { if x == 0 then 0 else F(x) }",
+            ),
+            (4, 1, "method {:axiom} M(c: C) { c.x := 1; }"),
+            (
+                4,
+                1,
+                "method {:axiom} M(x: int) returns (r: nat) { r := x; }",
+            ),
+            (4, 1, "method {:axiom} M(x: int) { M(x); }"),
+            (4, 1, "method {:axiom} M() { while true { } }"),
+            (
+                4,
+                1,
+                "class D { constructor {:axiom} K() ensures false { } }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { method M() ensures true } class D extends T { method {:axiom} M() ensures false }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { method M() ensures 1 == 2 } class D extends T { method {:axiom} M() ensures true }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { method M() requires false } class D extends T { method {:axiom} M() requires false { } }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(): int ensures F() == 2 } class D extends T { function {:axiom} F(): int }",
+            ),
+            (4, 1, "module {:axiom} X { method M() ensures false { } }"),
+            (4, 1, "class {:axiom} X { method M() ensures false { } }"),
+            (0, 0, "iterator {:axiom} It() ensures false { }"),
+            (4, 1, "predicate {:axiom} P(x: int) { 10 / x == 1 }"),
+            (4, 1, "ghost function {:axiom} F(x: int): int { 10 / x }"),
+            (
+                4,
+                1,
+                "function {:opaque} {:axiom} F(x: int): int { 10 / x }",
+            ),
+            (
+                0,
+                0,
+                "lemma {:axiom} L(n: nat) ensures n * 2 == n + n { if n > 0 { L(n - 1); } }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn postconditions_of_functions_without_a_body_are_well_formed() {
+    same_as_dafny(
+        "class C { var x: int }",
+        &[
+            (
+                4,
+                1,
+                "function {:axiom} F(x: int): int ensures 10 / F(x) == 1",
+            ),
+            (
+                0,
+                0,
+                "function {:axiom} F(x: int): int ensures F(x) > 0 ensures 10 / F(x) == 1",
+            ),
+            (
+                4,
+                1,
+                "function {:axiom} F(x: int): (r: int) ensures 10 / r == 1",
+            ),
+            (
+                0,
+                0,
+                "function {:axiom} F(x: int): (r: nat) ensures 10 / (r + 1) >= 0",
+            ),
+            (
+                4,
+                1,
+                "function {:axiom} F(s: seq<int>): (r: seq<int>) ensures |r| == |s| ensures r[0] == 1",
+            ),
+            (
+                0,
+                0,
+                "function {:axiom} F(s: seq<int>): (r: seq<int>) ensures |r| == |s| > 0 && r[0] == 1",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(x: int): int ensures 10 / F(x) == 1 }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { var y: int function F(x: int): int reads this ensures F(x) == y }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { var y: int function F(x: int): int ensures F(x) == y }",
+            ),
+            (
+                0,
+                0,
+                "function {:axiom} F(c: C): int reads c ensures F(c) == c.x",
+            ),
+            (
+                4,
+                1,
+                "function {:axiom} F(c: C?): int reads c ensures F(c) == c.x",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { function F(x: int): int ensures 10 / F(x) == 1 }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { predicate P(x: int) function F(x: int): int requires P(x) function G(x: int): int ensures F(G(x)) == 1 }",
+            ),
+            (0, 0, "function {:axiom} F<T>(x: T): T ensures F(x) == x"),
+            (0, 0, "least predicate {:axiom} P(x: int)"),
+            (
+                0,
+                0,
+                "twostate function {:axiom} F(c: C): int reads c ensures F(c) == old(c.x)",
+            ),
+            (0, 0, "function {:axiom} F(x: int): int"),
+        ],
+    );
+}
+
+#[test]
+fn invariants_are_well_formed_in_each_iteration() {
+    same_as_dafny(
+        "class C { var x: int var n: C? } predicate P(x: int) requires x != 0 { true } predicate Q(x: int) { true }",
+        &[
+            (
+                0,
+                0,
+                "method M() { var i := 1; while i > -3 invariant i != 0 ==> 10 / i <= 10 { i := i - 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M() { var i := 5; while i > 1 invariant i >= 1 invariant P(i) { i := i - 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M() { var i := 5; while i > 1 invariant P(i) invariant i >= 1 { i := i - 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) { var i := 0; while i < |s| invariant i < |s| ==> s[i] == s[i] { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) { var i := 0; while i < |s| invariant 0 <= i <= |s| invariant forall j :: 0 <= j < i ==> s[j] == s[j] { i := i + 1; } }",
+            ),
+            (
+                4,
+                2,
+                "method M(s: seq<int>) { var i := 0; while i < |s| invariant forall j :: 0 <= j < i ==> s[j] == s[j] invariant 0 <= i <= |s| { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) { for i := 0 to |s| invariant forall j :: 0 <= j < i ==> s[j] == s[j] { } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) { for i := 0 to |s| invariant i < |s| ==> s[i] == s[i] { } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) { for i := |s| downto 0 invariant i < |s| ==> s[i] == s[i] { } }",
+            ),
+            (
+                0,
+                0,
+                "method M(c: C) requires c.n != null { var i := 0; while i < 3 invariant c.n.x == c.n.x { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(a: array<int>) modifies a { var i := 0; while i < a.Length invariant 0 <= i <= a.Length invariant forall j :: 0 <= j < i ==> a[j] == 0 { a[i] := 0; i := i + 1; } }",
+            ),
+            (
+                4,
+                3,
+                "method M() { var i := 0; while i < 3 invariant 10 / i == 1 { i := i + 1; } }",
+            ),
+            (
+                4,
+                2,
+                "method M() { var i: int; while * invariant i == i { i := 1; } }",
+            ),
+            (
+                4,
+                1,
+                "method M() { var i := 1; while * invariant 10 / i == 10 / i { i := *; } }",
+            ),
+            (
+                0,
+                0,
+                "method M() { var i := 1; var k := 2; while i > -3 invariant 10 / k == 5 { i := i - 1; } }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method M() { var i := 1; while true invariant Q(10 / i) decreases * { i := i - 1; } }",
+            ),
+            (
+                4,
+                1,
+                "method M() decreases * { var i := 1; while true invariant Q(10 / i) decreases * { i := i - 1; } }",
+            ),
+            (
+                4,
+                2,
+                "method M() { var i := 9; while i > 0 invariant i >= 0 decreases 10 / i { i := i - 1; } }",
+            ),
+            (
+                4,
+                1,
+                "method M() { var i := 9; while i > 0 invariant i >= 0 invariant Q(10 / (i + 1)) decreases i { var j := 3; while j > 0 invariant Q(10 / j) { j := j - 1; } i := i - 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: nat) { var i, x := 0, 1; while i < n invariant 0 <= i <= n invariant x > 0 && 10 / x >= 0 { i, x := i + 1, x + 1; } assert 10 / x >= 0; }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant Q(10 / i) { i := i + 1; } assert i >= 0; }",
+            ),
+            (
+                2,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant Q(10 / i) }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method M(n: nat) { var i := 0; while case i < n => i := i + 1; case i > n => i := i - 1; invariant Q(10 / (n - i + 1)) }",
+            ),
+        ],
+    );
+    same_as_dafny(
+        "predicate Q(x: int) { true }",
+        &[
+            (
+                4,
+                1,
+                "method M(n: nat) { var i := 1; while i < n decreases 10 / i }",
+            ),
+            (
+                2,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant i > 0 decreases 10 / i }",
+            ),
+            (
+                4,
+                1,
+                "method M(n: nat) { var i := 0; while i < n invariant Q(10 / i) }",
+            ),
+            (
+                4,
+                1,
+                "method M(n: nat) { var i := 0; while i < n decreases 10 / i }",
+            ),
+            (
+                2,
+                0,
+                "method M(s: seq<int>) { var i := 0; while i < |s| invariant 0 <= i <= |s| invariant forall j :: 0 <= j < i ==> s[j] == s[j] }",
+            ),
+            (
+                2,
+                0,
+                "method M(s: seq<int>) { for i := 0 to |s| invariant i < |s| ==> s[i] == s[i] }",
+            ),
+            (
+                2,
+                0,
+                "method M(s: seq<int>) { for i := 0 to |s| invariant i == 0 || 10 / i >= 0 }",
+            ),
+            (
+                2,
+                0,
+                "method M(a: array<int>) modifies a { var i := 0; while i < a.Length invariant a.Length > 0 ==> a[0] == a[0] modifies a }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(): int ensures F() == 2 } class D extends T { function F(): int ensures F() == 3 }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(): int ensures F() == 2 } class D extends T { function {:axiom} F(): int ensures F() == 3 }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { function F(): int ensures F() == 2 } class D extends T { function {:axiom} F(): int ensures F() == 2 }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(): int ensures F() == 2 } class D extends T { function F(): int { 2 } }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(): int ensures F() == 2 } class D extends T { function F(): int { 3 } }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { function F(): int ensures F() >= 2 } class D extends T { function {:axiom} F(): int ensures F() == 2 }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(x: int): (r: int) ensures r >= x } class D extends T { function {:axiom} F(x: int): (r: int) }",
+            ),
+            (
+                0,
+                0,
+                "trait T extends object { function F(x: int): (r: int) ensures r >= x } class D extends T { function {:axiom} F(x: int): (r: int) ensures r == x + 1 }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { function F(x: int): (r: int) requires x > 1 } class D extends T { function {:axiom} F(x: int): (r: int) requires x > 2 }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn overrides_repeat_the_postcondition_of_the_trait() {
+    same_as_dafny(
+        "predicate Q(x: int) { x == 2 } predicate {:opaque} O(x: int) { x == 2 } trait T extends object { function F(): int ensures F() == 2 } trait U extends object { function F(x: int): (r: int) ensures r >= x } trait V extends object { function F(x: int): int requires x > 0 ensures F(x) >= x } trait W extends object { function F(n: nat): nat ensures F(n) >= n }",
+        &[
+            (4, 1, "class D extends T { function F(): int { 2 } }"),
+            (4, 1, "class D extends T { function F(): int { 3 } }"),
+            (
+                0,
+                0,
+                "class D extends T { function F(): int ensures F() == 2 { 2 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends T { function F(): (r: int) ensures r == 2 { 2 } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends T { function F(): int ensures F() > 1 { 2 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends T { function F(): int ensures Q(F()) { 2 } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends U { function F(x: int): (r: int) { x } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends U { function F(x: int): (r: int) { x - 1 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends U { function F(x: int): int ensures F(x) == x { x } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends U { function F(x: int): int ensures F(x) > 0 { 1 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends U { function F(x: int): (q: int) ensures q == x { x } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends V { function F(x: int): int ensures x > 1 ==> F(x) >= x { x } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends V { function F(x: int): int ensures F(x) >= x { x } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends V { function F(x: int): int ensures F(x) >= x requires x > 1 { x } }",
+            ),
+            (
+                4,
+                1,
+                "class D extends W { function F(n: nat): nat { if n == 0 then 0 else F(n - 1) + 1 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends W { function F(n: nat): nat ensures F(n) >= n { if n == 0 then 0 else F(n - 1) + 1 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends W { function F(n: nat): nat ensures F(n) == n { if n == 0 then 0 else F(n - 1) + 1 } }",
+            ),
+            (
+                4,
+                2,
+                "class D extends T { function F(): int { 3 } } method M(d: D) { assert d.F() == 2; }",
+            ),
+            (
+                0,
+                0,
+                "class D extends T { function {:opaque} F(): int ensures F() == 2 { 2 } }",
+            ),
+            (
+                4,
+                1,
+                "trait X extends T { } class D extends X { function F(): int { 3 } }",
+            ),
+            (
+                0,
+                0,
+                "trait X extends T { function F(): int ensures F() == 2 } class D extends X { function F(): int ensures F() == 2 { 2 } }",
+            ),
+            (
+                0,
+                0,
+                "class D extends U { function F(x: int): (r: int) ensures r >= x && r == x { x } }",
+            ),
+            (
+                0,
+                0,
+                "trait X<A> extends object { function F(a: A): A ensures F(a) == a } class D extends X<int> { function F(a: int): int ensures F(a) == a { a } }",
+            ),
+            (
+                4,
+                1,
+                "trait X<A> extends object { function F(a: A): A ensures F(a) == a } class D extends X<int> { function F(a: int): int { a } }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "trait X { function F(): int ensures F() == 2 } datatype D extends X = A | B { function F(): int ensures F() == 2 { 2 } }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "trait X { function F(): int ensures F() == 2 } datatype D extends X = A | B { function F(): int { 2 } }",
+            ),
+            (
+                0,
+                0,
+                "trait X { predicate F() ensures F() } class D extends X { predicate F() ensures F() { true } }",
+            ),
+            (
+                0,
+                0,
+                "trait X { predicate F() ensures F() } class D extends X { predicate F() { true } }",
+            ),
+            (
+                4,
+                1,
+                "trait X { predicate F() ensures F() } class D extends X { predicate F() { false } }",
+            ),
+            (
+                0,
+                0,
+                "trait X { function F(): int ensures F() == 2 function G(): int ensures G() == F() } class D extends X { function F(): int ensures F() == 2 { 2 } function G(): int ensures G() == 2 { 2 } }",
+            ),
+        ],
+    );
+}

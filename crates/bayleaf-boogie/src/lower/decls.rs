@@ -3903,7 +3903,7 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
                 uses,
             });
         }
-        if !c.is_axiom && (!c.is_included || ctx.opts.verify_included_files) {
+        if !c.is_included || ctx.opts.verify_included_files {
             emit_const_wf_proc(ctx, c, owner_ty.as_ref(), &params, init, &rhs);
         }
     }
@@ -4929,14 +4929,13 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         emit_trait_dispatch_bridge(ctx, f);
 
         // Well-formedness check procedure
-        if !f.verify_disabled && !f.is_axiom && (!f.is_included || ctx.opts.verify_included_files) {
+        if !f.verify_disabled && (!f.is_included || ctx.opts.verify_included_files) {
             emit_proc_wf(ctx, f);
         }
 
         // Optional `by method` implementation procedure
         if f.by_method.is_some()
             && !f.verify_disabled
-            && !f.is_axiom
             && (!f.is_included || ctx.opts.verify_included_files)
         {
             crate::lower::stmt::lower_function_by_method(ctx, f);
@@ -5772,7 +5771,6 @@ fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if reachable.methods.contains(&m.id)
             && (!m.is_included || ctx.opts.verify_included_files)
             && !m.verify_disabled
-            && !m.is_axiom
         {
             lower_method_impl(ctx, m);
         }
