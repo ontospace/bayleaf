@@ -13,6 +13,7 @@ use bayleaf_syntax::{
 
 use crate::model::scope::{LocalScope, ResolverCtx};
 use crate::passes::decl_resolve::attr_bool;
+use crate::passes::redundant_branches::RedundantBranches;
 use crate::passes::warnings::attr_name_span;
 
 impl ResolverCtx {
@@ -51,6 +52,8 @@ impl ResolverCtx {
 
 /// The warnings that Dafny gives after it resolved a whole module.
 pub struct LateWarnings {
+    /// About the cases that no value reaches.
+    pub matches: RedundantBranches,
     /// The number of errors that the first step for a module found.
     pub resolver_errors: usize,
     /// The locations of the datatypes without a value.
@@ -176,7 +179,8 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
     let in_phase = |phase: Phase, warnings: Vec<Diagnostic>| {
         warnings.into_iter().map(move |warning| (phase, warning))
     };
-    let rewriters = in_phase(Phase::Induction, late.induction)
+    let rewriters = in_phase(Phase::Matches, late.matches.warnings)
+        .chain(in_phase(Phase::Induction, late.induction))
         .chain(in_phase(Phase::Constructors, late.constructors))
         .chain(in_phase(Phase::Linter, late.linter));
     let mut ranked: Vec<_> = (resolver_warnings.into_iter())
@@ -210,7 +214,13 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
         _ => !failed.contains(module),
     });
     ranked.sort_by_key(|(key, _)| *key);
-    ctx.warnings = ranked.into_iter().map(|(_, warning)| warning).collect();
+    let warnings = ranked.into_iter().map(|(_, mut warning)| {
+        if late.matches.in_statements.contains(&warning.span) {
+            warning.span.file = warning.span.file.source();
+        }
+        warning
+    });
+    ctx.warnings = warnings.collect();
 }
 
 /// Finds all modules in `decls` by their names.
@@ -261,6 +271,7 @@ enum Phase {
     Datatypes,
     OnlyMembers,
     Linter,
+    Matches,
     Induction,
     Constructors,
 }

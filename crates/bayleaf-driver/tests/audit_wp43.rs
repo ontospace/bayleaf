@@ -64,6 +64,11 @@ fn ext_23_resolver_warnings() {
 }
 
 #[test]
+fn ext_23_redundant_branches() {
+    check("branches");
+}
+
+#[test]
 fn ext_1_warn_missing_constructor_parentheses() {
     check("parens");
 }
@@ -94,6 +99,7 @@ fn bug_d_004_005_audit() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn bug_d_005_audit_report_files() {
     let folder = std::env::temp_dir().join(format!("bayleaf_wp41_{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();

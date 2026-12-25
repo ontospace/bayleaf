@@ -4,6 +4,7 @@ pub mod determinism;
 pub mod expr_resolve;
 pub mod module_dependencies;
 pub mod pretype;
+pub mod redundant_branches;
 pub mod refine;
 pub mod refine_modules;
 pub mod refine_stmts;

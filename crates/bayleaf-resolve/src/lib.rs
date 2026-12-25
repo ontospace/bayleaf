@@ -96,7 +96,13 @@ pub fn resolve_units(
     } else {
         Vec::new()
     };
+    let matches = if ctx.diagnostics.is_empty() {
+        passes::redundant_branches::find_redundant_branches(&ctx)
+    } else {
+        passes::redundant_branches::RedundantBranches::default()
+    };
     let late = passes::shadow::LateWarnings {
+        matches,
         resolver_errors,
         inference: found.inference,
         limit: match opts.resource_limit {
