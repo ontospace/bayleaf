@@ -52,6 +52,8 @@ pub struct ClassHir {
     pub iterator_body: Option<Vec<TypedStmt>>,
     pub iterator_yields: Vec<String>,
     pub yield_ensures: Vec<SpecClauseHir>,
+    pub iterator_reads: Vec<TypedExpr>,
+    pub iterator_decreases: Vec<TypedExpr>,
     pub span: Span,
 }
 
@@ -76,6 +78,25 @@ pub enum TypedWitness {
     Default,
     Star,
     Expr(TypedExpr),
+    /// `ghost witness`: the type is not empty, but compiled code cannot use the value.
+    Ghost(TypedExpr),
+}
+
+impl TypedWitness {
+    #[must_use]
+    pub const fn expr(&self) -> Option<&TypedExpr> {
+        match self {
+            Self::Expr(e) | Self::Ghost(e) => Some(e),
+            Self::Default | Self::Star => None,
+        }
+    }
+
+    pub const fn expr_mut(&mut self) -> Option<&mut TypedExpr> {
+        match self {
+            Self::Expr(e) | Self::Ghost(e) => Some(e),
+            Self::Default | Self::Star => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +123,9 @@ pub struct DatatypeFieldHir {
     pub id: LocalId,
     pub name: String,
     pub ty: Ty,
+    /// Declared `ghost`, or a field of a ghost constructor.
     pub is_ghost: bool,
+    pub is_declared_ghost: bool,
     pub default: Option<Box<TypedExpr>>,
     pub span: Span,
 }

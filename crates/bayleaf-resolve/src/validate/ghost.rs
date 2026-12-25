@@ -2,19 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::slice::from_ref;
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_syntax::{BinOp, CompKind, Expr, FunctionKind, MethodKind, QuantKind, Stmt, UnOp};
+use bayleaf_syntax::{ArrowKind, BinOp, CompKind, Expr, FunctionKind, MethodKind, QuantKind, Stmt};
 
 use crate::model::hir::{
     MapMemberKind, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
+use super::bounds::{not_enumerable_in_expr, not_enumerable_in_range};
 use super::meta::{ValidationMeta, has_attr, is_inc};
 use super::types::{
-    check_def_type_args, check_ty_args_constraints, is_finite_ty, supports_equality,
+    check_def_type_args, check_no_ordinal_args, check_no_ordinal_in_call,
+    check_ty_args_constraints, is_static_subset_of, supports_equality, ty_satisfies_trait,
 };
 
 pub(super) fn validate_ghost_and_frames(
@@ -370,6 +372,8 @@ fn check_expr_sem(
                     expr.span,
                     diags,
                 );
+                let callee = format!("function call '{}'", f.name);
+                check_no_ordinal_in_call(&f.type_params, type_args, &callee, expr.span, diags);
                 let is_fn_value =
                     args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. });
                 let f_is_ghost = meta.is_fn_ghost(*func);
@@ -553,7 +557,7 @@ fn check_expr_sem(
             if !sc.in_ghost
                 && matches!(member, MapMemberKind::Values | MapMemberKind::Items)
                 && let Ty::Map(_, val_ty) = receiver.ty.unwrap_subset_base()
-                && !super::types::supports_equality_tp_arg(meta, val_ty)
+                && !super::types::supports_equality(meta, val_ty)
             {
                 diags.push((
                     expr.span,
@@ -573,48 +577,14 @@ fn check_expr_sem(
             triggers,
         } => {
             if !sc.in_ghost {
-                for b in binders {
-                    if !has_finite_compilable_bound(
-                        ctx,
-                        meta,
-                        b.id,
-                        &b.ty,
-                        b.span,
-                        range.as_deref(),
-                        None,
-                    ) || range
-                        .as_deref()
-                        .is_some_and(|r| expr_has_uncompilable_type_test_bound(b.id, &b.ty, r))
-                        || binder_has_ghost_subset_test(meta, b.id, &b.ty, range.as_deref())
-                    {
-                        let msg = if matches!(kind, CompKind::Iset | CompKind::Imap) {
-                            "the result of a set comprehension must be finite in non-ghost contexts"
-                        } else {
-                            "set comprehensions in non-ghost contexts must be compilable"
-                        };
-                        diags.push((b.span, msg.to_owned()));
-                    }
-                }
-            } else if matches!(kind, CompKind::Set | CompKind::Map)
-                && let Some(r) = range.as_deref()
-            {
-                for b in binders {
-                    if expr_uses_infinite_in(b.id, r)
-                        && !has_finite_compilable_bound(
-                            ctx,
-                            meta,
-                            b.id,
-                            &b.ty,
-                            b.span,
-                            Some(r),
-                            None,
-                        )
-                    {
-                        diags.push((
-                            b.span,
-                            "the result of a set comprehension must be finite".to_owned(),
-                        ));
-                    }
+                let what = match kind {
+                    CompKind::Set => "set comprehensions",
+                    CompKind::Iset => "iset comprehensions",
+                    CompKind::Map => "map comprehensions",
+                    CompKind::Imap => "imap comprehensions",
+                };
+                for b in uncompilable_vars(ctx, meta, expr) {
+                    report_uncompilable(diags, expr.span, what, &b.name);
                 }
             }
             for b in binders {
@@ -639,7 +609,6 @@ fn check_expr_sem(
             }
         }
         TypedExprKind::Quantifier {
-            kind,
             binders,
             range,
             body,
@@ -647,33 +616,8 @@ fn check_expr_sem(
             ..
         } => {
             if !sc.in_ghost {
-                for b in binders {
-                    let quant_guard = range.as_deref().or_else(|| match kind {
-                        QuantKind::Forall => match &body.kind {
-                            TypedExprKind::Binary {
-                                op: BinOp::Implies,
-                                left,
-                                ..
-                            } => Some(left.as_ref()),
-                            _ => Some(body.as_ref()),
-                        },
-                        QuantKind::Exists => Some(body.as_ref()),
-                    });
-                    if !has_finite_compilable_bound(
-                        ctx,
-                        meta,
-                        b.id,
-                        &b.ty,
-                        b.span,
-                        range.as_deref(),
-                        Some((*kind, body.as_ref())),
-                    ) || binder_has_ghost_subset_test(meta, b.id, &b.ty, quant_guard)
-                    {
-                        diags.push((
-                            b.span,
-                            "quantifiers in non-ghost contexts must be compilable".to_owned(),
-                        ));
-                    }
+                for b in uncompilable_vars(ctx, meta, expr) {
+                    report_uncompilable(diags, expr.span, "quantifiers", &b.name);
                 }
             }
             for b in binders {
@@ -716,6 +660,7 @@ fn check_expr_sem(
                 check_expr_sem(ctx, meta, rhs_sc, ghosts, r, diags);
             }
             for (idx, v) in vars.iter().enumerate() {
+                check_no_ordinal_args(&v.ty, v.span, diags);
                 let inferred = *is_ghost
                     || v.is_ghost
                     || (*is_such_that
@@ -765,9 +710,13 @@ fn check_expr_sem(
             }
             check_expr_sem(ctx, meta, sc, ghosts, receiver, diags);
         }
-        TypedExprKind::Tuple(es)
-        | TypedExprKind::SeqDisplay(es)
-        | TypedExprKind::MultiSetDisplay(es) => {
+        TypedExprKind::Tuple(es) => {
+            for (index, e) in es.iter().enumerate() {
+                let in_ghost = sc.in_ghost || is_ghost_component(&expr.ty, index);
+                check_expr_sem(ctx, meta, SemCtx { in_ghost, ..sc }, ghosts, e, diags);
+            }
+        }
+        TypedExprKind::SeqDisplay(es) | TypedExprKind::MultiSetDisplay(es) => {
             for e in es {
                 check_expr_sem(ctx, meta, sc, ghosts, e, diags);
             }
@@ -779,11 +728,22 @@ fn check_expr_sem(
         TypedExprKind::Cardinality(e)
         | TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cast { expr: e, .. }
-        | TypedExprKind::IsType { expr: e, .. }
         | TypedExprKind::TupleIndex { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
+            check_expr_sem(ctx, meta, sc, ghosts, e, diags);
+        }
+        TypedExprKind::IsType { expr: e, target } => {
+            if !sc.in_ghost && !type_test_is_compilable(ctx, meta, &e.ty, target) {
+                diags.push((
+                    expr.span,
+                    format!(
+                        "an expression of type '{}' is not run-time checkable to be a '{target}'",
+                        e.ty
+                    ),
+                ));
+            }
             check_expr_sem(ctx, meta, sc, ghosts, e, diags);
         }
         TypedExprKind::DatatypeUpdate {
@@ -951,6 +911,12 @@ fn check_expr_sem(
             }
         }
         TypedExprKind::Unchanged { exprs, .. } => {
+            if !sc.allow_old {
+                diags.push((
+                    expr.span,
+                    "unchanged expressions are not allowed in this context".to_owned(),
+                ));
+            }
             let u_sc = SemCtx {
                 allow_old: true,
                 ..sc
@@ -1019,6 +985,7 @@ fn check_stmt_sem(
                     v.span,
                     diags,
                 );
+                check_no_ordinal_args(&v.ty, v.span, diags);
                 if v.is_ghost || sc.in_ghost {
                     ghosts.insert(v.id);
                 }
@@ -1114,7 +1081,7 @@ fn check_stmt_sem(
         }
         TypedStmtKind::Assign { lhs, rhs } => {
             for (idx, l) in lhs.iter().enumerate() {
-                let mut lhs_ghost = assign_lhs_is_ghost(ctx, meta, ghosts, l);
+                let lhs_ghost = assign_lhs_is_ghost(ctx, meta, ghosts, l);
                 if (sc.in_ghost || sc.in_ghost_block) && !lhs_ghost && sc.in_non_ghost_method {
                     diags.push((
                         stmt.span,
@@ -1122,16 +1089,6 @@ fn check_stmt_sem(
                     ));
                 }
                 if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
-                    if !sc.in_ghost_block
-                        && !lhs_ghost
-                        && !sc.in_ghost
-                        && let TypedAssignLhs::Local(lid, _, _, _) = l
-                        && !ret_meta.ids.contains(lid)
-                        && expr_references_ghost(ctx, meta, ghosts, e)
-                    {
-                        ghosts.insert(*lid);
-                        lhs_ghost = true;
-                    }
                     let r_sc = if lhs_ghost {
                         SemCtx {
                             in_ghost: true,
@@ -1180,6 +1137,15 @@ fn check_stmt_sem(
                     stmt.span,
                     diags,
                 );
+                let callee = match m.kind {
+                    MethodKind::Lemma => format!("the lemma '{}'", m.name),
+                    MethodKind::LeastLemma => format!("the least lemma '{}'", m.name),
+                    MethodKind::GreatestLemma => format!("the greatest lemma '{}'", m.name),
+                    MethodKind::TwostateLemma => format!("the twostate lemma '{}'", m.name),
+                    MethodKind::Constructor => "the constructor '_ctor'".to_owned(),
+                    MethodKind::Method => format!("the method '{}'", m.name),
+                };
+                check_no_ordinal_in_call(&m.type_params, type_args, &callee, stmt.span, diags);
                 let m_ghost = meta.is_method_ghost(m);
                 if let Some(k) = prefix_k {
                     let k_sc = SemCtx {
@@ -1494,21 +1460,8 @@ fn check_stmt_sem(
                 }
             }
             if !sc.in_ghost && !is_proof_forall && body.is_some() {
-                for b in binders {
-                    if !has_finite_compilable_bound(
-                        ctx,
-                        meta,
-                        b.id,
-                        &b.ty,
-                        b.span,
-                        range.as_ref(),
-                        None,
-                    ) {
-                        diags.push((
-                            b.span,
-                            "non-compilable range in forall statement".to_owned(),
-                        ));
-                    }
+                for b in not_enumerable_in_range(ctx, meta, binders, range.as_ref()) {
+                    report_uncompilable(diags, stmt.span, "forall statements", &b.name);
                 }
             }
             let r_sc = if is_proof_forall {
@@ -2007,6 +1960,13 @@ fn is_field_ghost_on_ty_rec(
     }
 }
 
+fn is_ghost_component(tuple: &Ty, index: usize) -> bool {
+    matches!(
+        tuple.unwrap_subset_base(),
+        Ty::Tuple(es) if matches!(es.get(index), Some(Ty::Ghost(_)))
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn expr_references_ghost(
     ctx: &ResolverCtx,
@@ -2025,40 +1985,23 @@ fn expr_references_ghost(
         | TypedExprKind::Fresh { .. }
         | TypedExprKind::Allocated(_)
         | TypedExprKind::Unchanged { .. } => true,
-        TypedExprKind::Quantifier {
-            kind,
-            binders,
-            range,
-            body,
-            ..
-        } => {
-            !binders.iter().all(|b| {
-                has_finite_compilable_bound(
-                    ctx,
-                    meta,
-                    b.id,
-                    &b.ty,
-                    b.span,
-                    range.as_deref(),
-                    Some((*kind, body.as_ref())),
-                )
-            }) || range
-                .as_deref()
-                .is_some_and(|r| expr_references_ghost(ctx, meta, ghosts, r))
+        TypedExprKind::Quantifier { range, body, .. } => {
+            !uncompilable_vars(ctx, meta, expr).is_empty()
+                || range
+                    .as_deref()
+                    .is_some_and(|r| expr_references_ghost(ctx, meta, ghosts, r))
                 || expr_references_ghost(ctx, meta, ghosts, body)
         }
         TypedExprKind::SetComprehension {
-            binders,
             range,
             term,
             map_val,
             ..
         } => {
-            !binders.iter().all(|b| {
-                has_finite_compilable_bound(ctx, meta, b.id, &b.ty, b.span, range.as_deref(), None)
-            }) || range
-                .as_deref()
-                .is_some_and(|r| expr_references_ghost(ctx, meta, ghosts, r))
+            !uncompilable_vars(ctx, meta, expr).is_empty()
+                || range
+                    .as_deref()
+                    .is_some_and(|r| expr_references_ghost(ctx, meta, ghosts, r))
                 || term
                     .as_deref()
                     .is_some_and(|t| expr_references_ghost(ctx, meta, ghosts, t))
@@ -2161,9 +2104,14 @@ fn expr_references_ghost(
                     .iter()
                     .any(|a| expr_references_ghost(ctx, meta, ghosts, a))
         }
-        TypedExprKind::Tuple(es)
-        | TypedExprKind::SeqDisplay(es)
-        | TypedExprKind::MultiSetDisplay(es) => es
+        TypedExprKind::Tuple(es) => es.iter().enumerate().any(|(index, e)| {
+            !is_ghost_component(&expr.ty, index) && expr_references_ghost(ctx, meta, ghosts, e)
+        }),
+        TypedExprKind::IsType { expr: e, target } => {
+            !type_test_is_compilable(ctx, meta, &e.ty, target)
+                || expr_references_ghost(ctx, meta, ghosts, e)
+        }
+        TypedExprKind::SeqDisplay(es) | TypedExprKind::MultiSetDisplay(es) => es
             .iter()
             .any(|e| expr_references_ghost(ctx, meta, ghosts, e)),
         TypedExprKind::SetDisplay { elems, .. } => elems
@@ -2226,84 +2174,56 @@ fn expr_references_ghost(
     }
 }
 
-fn has_finite_compilable_bound(
+/// The variables of a quantifier or a comprehension that compiled code cannot enumerate or test.
+fn uncompilable_vars<'a>(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
-    binder_id: LocalId,
-    binder_ty: &Ty,
-    binder_span: Span,
-    range: Option<&TypedExpr>,
-    quant_body: Option<(QuantKind, &TypedExpr)>,
-) -> bool {
-    if meta.domain_bounded_spans.contains(&binder_span) || is_finite_ty(ctx, binder_ty) {
-        return true;
-    }
-
-    let mut clauses: Vec<&TypedExpr> = Vec::new();
-    if let Some(r) = range {
-        clauses.push(r);
-    }
-    if let Some((kind, body)) = quant_body {
-        match kind {
-            QuantKind::Forall => {
-                if let TypedExprKind::Binary {
-                    op: BinOp::Implies,
-                    left,
-                    ..
-                } = &body.kind
-                {
-                    clauses.push(left);
-                } else {
-                    clauses.push(body);
-                }
-            }
-            QuantKind::Exists => clauses.push(body),
+    expr: &'a TypedExpr,
+) -> Vec<&'a VarDeclHir> {
+    let (vars, guard) = match &expr.kind {
+        TypedExprKind::SetComprehension { binders, range, .. } => (binders, range.as_deref()),
+        TypedExprKind::Quantifier {
+            kind,
+            binders,
+            range,
+            body,
+            ..
+        } => {
+            let guard = range.as_deref().unwrap_or(match (&body.kind, kind) {
+                (
+                    TypedExprKind::Binary {
+                        op: BinOp::Implies,
+                        left,
+                        ..
+                    },
+                    QuantKind::Forall,
+                ) => left,
+                _ => body,
+            });
+            (binders, Some(guard))
         }
-    }
-    if clauses.is_empty() {
-        return false;
-    }
-    if clauses
-        .iter()
-        .any(|c| super::meta::expr_bounds_var(meta, binder_id, binder_ty, c))
-    {
-        return true;
-    }
-    matches!(quant_body, Some((QuantKind::Forall, _)))
-        && clauses
-            .iter()
-            .any(|c| expr_bounds_forall_not_in(binder_id, c))
+        _ => return Vec::new(),
+    };
+    let not_enumerable = not_enumerable_in_expr(ctx, meta, expr);
+    vars.iter()
+        .filter(|v| {
+            not_enumerable.iter().any(|n| n.id == v.id)
+                || guard.is_some_and(|g| {
+                    expr_has_uncompilable_type_test_bound(ctx, meta, v.id, &v.ty, g)
+                })
+                || binder_has_ghost_subset_test(meta, v.id, &v.ty, guard)
+        })
+        .collect()
 }
 
-fn expr_bounds_forall_not_in(var_id: LocalId, expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Binary {
-            op: BinOp::NotIn,
-            left,
-            right,
-        } => {
-            super::meta::is_local(left, var_id)
-                && !matches!(right.ty.unwrap_subset_base(), Ty::ISet(_) | Ty::IMap(_, _))
-        }
-        TypedExprKind::Unary {
-            op: UnOp::Not,
-            expr: inner,
-        } => matches!(
-            &inner.kind,
-            TypedExprKind::Binary {
-                op: BinOp::In,
-                left,
-                right,
-            } if super::meta::is_local(left, var_id)
-                && !matches!(right.ty.unwrap_subset_base(), Ty::ISet(_) | Ty::IMap(_, _))
+fn report_uncompilable(diags: &mut Vec<(Span, String)>, span: Span, what: &str, name: &str) {
+    diags.push((
+        span,
+        format!(
+            "{what} in non-ghost contexts must be compilable, but Dafny's heuristics can't \
+             figure out how to produce or compile a bounded set of values for '{name}'"
         ),
-        TypedExprKind::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } => expr_bounds_forall_not_in(var_id, left) || expr_bounds_forall_not_in(var_id, right),
-        _ => false,
-    }
+    ));
 }
 
 fn binder_has_ghost_subset_test(
@@ -2381,9 +2301,132 @@ fn ty_has_erased_subset_constraint(ty: &Ty) -> bool {
     }
 }
 
-fn ty_needs_uncompilable_runtime_type_test(var_ty: &Ty, elem_ty: &Ty) -> bool {
+/// Whether compiled code can test if a value of type `from` has type `to`. A class value does not
+/// have its type arguments at run time, so `from` must determine them.
+fn type_test_is_compilable(ctx: &ResolverCtx, meta: &ValidationMeta, from: &Ty, to: &Ty) -> bool {
+    if is_upcast(meta, from, to) {
+        return true;
+    }
+    if ty_uses_ghost_constraint(meta, to) {
+        return false;
+    }
+    let from = from.unwrap_newtype_and_subset_base();
+    let (args, params, extends) = match to.unwrap_subset_base() {
+        // The constraints of `->` and `-->` are ghost.
+        Ty::TypeParam { .. }
+        | Ty::Arrow {
+            kind: ArrowKind::Pure | ArrowKind::Partial,
+            ..
+        } => return false,
+        Ty::Array { .. } => return matches!(from, Ty::Array { .. }),
+        Ty::Class { id, args, .. } => match ctx.class_decl(*id) {
+            Some(c) => (args, &c.type_params, &c.extends),
+            None => return true,
+        },
+        Ty::Trait { id, args, .. } => match ctx.trait_decl(*id) {
+            Some(t) => (args, &t.type_params, &t.extends),
+            None => return true,
+        },
+        Ty::Datatype { id, args, .. } => match ctx.datatype(*id) {
+            Some(d) => (args, &d.type_params, &d.extends),
+            None => return true,
+        },
+        _ => return true,
+    };
+    match from {
+        _ if args.is_empty() => true,
+        Ty::Object { .. } => false,
+        Ty::Trait { id, .. } => parent_instance(ctx, extends, *id, &mut HashSet::new())
+            .is_none_or(|parent| params.iter().all(|p| ty_mentions_type_param(&parent, p.id))),
+        _ => true,
+    }
+}
+
+/// Whether each value of type `from` has type `to`.
+fn is_upcast(meta: &ValidationMeta, from: &Ty, to: &Ty) -> bool {
+    from == to
+        || is_static_subset_of(from, to)
+        || match to.unwrap_subset_base() {
+            Ty::Object { .. } => true,
+            Ty::Int => *from == Ty::Nat,
+            Ty::Trait { id, .. } => ty_satisfies_trait(meta, from, *id, true),
+            Ty::Arrow { .. } => is_arrow_upcast(meta, from, to.unwrap_subset_base()),
+            _ => false,
+        }
+}
+
+fn is_arrow_upcast(meta: &ValidationMeta, from: &Ty, to: &Ty) -> bool {
+    let (
+        Ty::Arrow {
+            kind: k1,
+            params: p1,
+            ret: r1,
+        },
+        Ty::Arrow {
+            kind: k2,
+            params: p2,
+            ret: r2,
+        },
+    ) = (from.unwrap_subset_base(), to)
+    else {
+        return false;
+    };
+    let is_stronger = matches!(
+        (k1, k2),
+        (ArrowKind::Pure, _) | (_, ArrowKind::Total) | (ArrowKind::Partial, ArrowKind::Partial)
+    );
+    let mut params = p2.iter().zip(p1);
+    is_stronger
+        && p1.len() == p2.len()
+        && params.all(|(x, y)| is_upcast(meta, x, y))
+        && is_upcast(meta, r1, r2)
+}
+
+/// The type `target<..>` that a declaration with the parents `extends` has.
+fn parent_instance(
+    ctx: &ResolverCtx,
+    extends: &[Ty],
+    target: DefId,
+    seen: &mut HashSet<DefId>,
+) -> Option<Ty> {
+    extends.iter().find_map(|parent| {
+        let Ty::Trait { id, args, .. } = parent.unwrap_subset_base() else {
+            return None;
+        };
+        if *id == target {
+            return Some(parent.clone());
+        }
+        if !seen.insert(*id) {
+            return None;
+        }
+        let decl = ctx.trait_decl(*id)?;
+        let mapping: Vec<_> = decl
+            .type_params
+            .iter()
+            .map(|p| p.id)
+            .zip(args.iter().cloned())
+            .collect();
+        parent_instance(ctx, &decl.extends, target, seen).map(|ty| ty.substitute_params(&mapping))
+    })
+}
+
+fn ty_mentions_type_param(ty: &Ty, target: u32) -> bool {
+    let mut found = matches!(ty, Ty::TypeParam { id, .. } if *id == target);
+    ty.for_each_child(&mut |child| found |= ty_mentions_type_param(child, target));
+    found
+}
+
+fn ty_needs_uncompilable_runtime_type_test(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    var_ty: &Ty,
+    elem_ty: &Ty,
+) -> bool {
     if var_ty == elem_ty {
         return false;
+    }
+    if !type_test_is_compilable(ctx, meta, elem_ty, var_ty) {
+        return true;
     }
     match var_ty.unwrap_subset_base() {
         Ty::Class { args, .. } | Ty::Trait { args, .. } | Ty::Datatype { args, .. } => {
@@ -2394,15 +2437,21 @@ fn ty_needs_uncompilable_runtime_type_test(var_ty: &Ty, elem_ty: &Ty) -> bool {
     }
 }
 
-fn expr_has_uncompilable_type_test_bound(var_id: LocalId, var_ty: &Ty, expr: &TypedExpr) -> bool {
+fn expr_has_uncompilable_type_test_bound(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    var_id: LocalId,
+    var_ty: &Ty,
+    expr: &TypedExpr,
+) -> bool {
     match &expr.kind {
         TypedExprKind::Binary {
             op: BinOp::And,
             left,
             right,
         } => {
-            expr_has_uncompilable_type_test_bound(var_id, var_ty, left)
-                || expr_has_uncompilable_type_test_bound(var_id, var_ty, right)
+            expr_has_uncompilable_type_test_bound(ctx, meta, var_id, var_ty, left)
+                || expr_has_uncompilable_type_test_bound(ctx, meta, var_id, var_ty, right)
         }
         TypedExprKind::Binary {
             op: BinOp::In,
@@ -2413,39 +2462,7 @@ fn expr_has_uncompilable_type_test_bound(var_id: LocalId, var_ty: &Ty, expr: &Ty
                 Ty::Set(e) | Ty::Seq(e) | Ty::MultiSet(e) | Ty::Map(e, _) => e.as_ref(),
                 _ => return false,
             };
-            ty_needs_uncompilable_runtime_type_test(var_ty, elem)
-        }
-        _ => false,
-    }
-}
-
-fn expr_uses_infinite_in(var_id: LocalId, expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Binary {
-            op: BinOp::And | BinOp::Or,
-            left,
-            right,
-        } => expr_uses_infinite_in(var_id, left) || expr_uses_infinite_in(var_id, right),
-        TypedExprKind::Binary {
-            op: BinOp::In | BinOp::NotIn,
-            left,
-            right,
-        } => {
-            super::meta::is_local(left, var_id)
-                && matches!(right.ty.unwrap_subset_base(), Ty::ISet(_) | Ty::IMap(_, _))
-        }
-        TypedExprKind::ChainedRel { first, ops } => {
-            let mut prev = first.as_ref();
-            for (op, next) in ops {
-                if *op == BinOp::In
-                    && super::meta::is_local(prev, var_id)
-                    && matches!(next.ty.unwrap_subset_base(), Ty::ISet(_) | Ty::IMap(_, _))
-                {
-                    return true;
-                }
-                prev = next;
-            }
-            false
+            ty_needs_uncompilable_runtime_type_test(ctx, meta, var_ty, elem)
         }
         _ => false,
     }
@@ -2743,12 +2760,6 @@ fn check_reads_clauses(ctx: &ResolverCtx, pending: &PendingUnits, diags: &mut Ve
                     "a reads-clause expression must denote an object, a single field location, or a collection of such".to_owned(),
                 ));
             }
-            if expr_binds_ref_comprehension(r) {
-                diags.push((
-                    r.span,
-                    "a set comprehension involved in a function definition is not allowed to depend on the set of allocated references".to_owned(),
-                ));
-            }
         }
     }
 }
@@ -2780,66 +2791,6 @@ fn is_valid_reads_ty(ty: &Ty, referrers: bool) -> bool {
             is_valid_reads_ty(elem, referrers)
         }
         Ty::Arrow { ret, .. } => is_valid_reads_ty(ret, referrers),
-        _ => false,
-    }
-}
-
-fn reads_expr_bounds_binder(id: LocalId, expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Binary {
-            op: BinOp::In | BinOp::Eq,
-            left,
-            right,
-        } => {
-            matches!(&left.kind, TypedExprKind::Local(lid, _) if *lid == id)
-                || matches!(&right.kind, TypedExprKind::Local(lid, _) if *lid == id)
-        }
-        TypedExprKind::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } => reads_expr_bounds_binder(id, left) || reads_expr_bounds_binder(id, right),
-        TypedExprKind::ChainedRel { first, ops } => ops.iter().enumerate().any(|(i, (op, rhs))| {
-            let prev = if i == 0 {
-                first.as_ref()
-            } else {
-                &ops[i - 1].1
-            };
-            matches!(op, BinOp::In | BinOp::Eq)
-                && (matches!(&prev.kind, TypedExprKind::Local(lid, _) if *lid == id)
-                    || matches!(&rhs.kind, TypedExprKind::Local(lid, _) if *lid == id))
-        }),
-        _ => false,
-    }
-}
-
-fn expr_binds_ref_comprehension(expr: &TypedExpr) -> bool {
-    if let TypedExprKind::SetComprehension { binders, range, .. } = &expr.kind {
-        for b in binders {
-            if matches!(
-                b.ty.unwrap_subset_base(),
-                Ty::Class { .. } | Ty::Trait { .. } | Ty::Object { .. } | Ty::Array { .. }
-            ) && !range
-                .as_ref()
-                .is_some_and(|r| reads_expr_bounds_binder(b.id, r))
-            {
-                return true;
-            }
-        }
-    }
-    match &expr.kind {
-        TypedExprKind::Binary { left, right, .. } => {
-            expr_binds_ref_comprehension(left) || expr_binds_ref_comprehension(right)
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_binds_ref_comprehension(cond)
-                || expr_binds_ref_comprehension(then_branch)
-                || expr_binds_ref_comprehension(else_branch)
-        }
         _ => false,
     }
 }

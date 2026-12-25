@@ -68,3 +68,44 @@ fn const_without_a_value_needs_a_default() {
     assert!(!is_accepted("const c: Ghostly"));
     assert!(is_accepted("const a: array<int>"));
 }
+
+#[test]
+fn a_hidden_type_has_only_its_declared_characteristics() {
+    let uses = "method NoRef<T(!new)>() {} method M() { NoRef<A.H>(); }";
+    for (decl, expected) in [
+        ("type H(!new) = int", true),
+        ("type H = int", false),
+        ("type H(!new) = x: int | x > 0 witness 1", true),
+        ("type H(!new)", true),
+        ("type H", false),
+    ] {
+        let modules =
+            format!("module A {{ export provides H {decl} }} module B {{ import A {uses} }}");
+        assert_eq!(is_accepted(&modules), expected, "{decl}");
+    }
+    // The default module cannot be imported, so no other code gives this type a reference.
+    assert!(is_accepted(
+        "type H method NoRef<T(!new)>() {} method M() { NoRef<H>(); }"
+    ));
+}
+
+#[test]
+fn elements_of_collections_support_equality_in_all_declarations() {
+    for (ty, expected) in [
+        ("set<int -> int>", false),
+        ("iset<int -> int>", false),
+        ("imap<int -> int, int>", false),
+        ("set<iset<int>>", true),
+        ("map<imap<int, bool>, int>", true),
+    ] {
+        for decl in [
+            format!("datatype D = D(x: {ty})"),
+            format!("class D {{ var x: {ty} }}"),
+            format!("type D = {ty}"),
+            format!("method D(x: {ty}) {{ }}"),
+        ] {
+            assert_eq!(is_accepted(&decl), expected, "{decl}");
+        }
+        assert!(is_accepted(&format!("class D {{ ghost var x: {ty} }}")));
+    }
+}

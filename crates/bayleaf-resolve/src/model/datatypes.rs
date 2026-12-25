@@ -110,6 +110,12 @@ impl DatatypeRules {
         dt.ctors.get(facts.grounding_ctor)
     }
 
+    /// Whether the values of the trait are references. With `--general-traits`, not all are.
+    #[must_use]
+    pub fn is_reference_trait(&self, id: DefId) -> bool {
+        self.reference_traits.contains(&id)
+    }
+
     #[must_use]
     pub fn equality(&self, id: DefId) -> Option<&EqualitySupport> {
         self.facts.get(&id)?.equality.as_ref()
@@ -203,7 +209,7 @@ impl DatatypeRules {
                 })
             }
             // Null is a value only of a reference type.
-            Ty::Trait { id, .. } => self.reference_traits.contains(id),
+            Ty::Trait { id, .. } => self.is_reference_trait(*id),
             _ => true,
         }
     }
@@ -445,7 +451,7 @@ impl<D: DefaultValues> DefaultWalk<'_, D> {
             .zip(args.iter().cloned())
             .collect();
         let ok = ctor.params.iter().all(|p| {
-            let needed = if p.is_ghost {
+            let needed = if p.is_declared_ghost {
                 needed.min(DefaultValue::Ghost)
             } else {
                 needed
