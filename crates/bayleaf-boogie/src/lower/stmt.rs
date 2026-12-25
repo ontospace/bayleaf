@@ -486,6 +486,15 @@ fn lower_decreases_exprs<S: BuildHasher + Clone>(
 }
 
 /// Lexicographic descent of `new` below `old`; `base` is the verdict when the common prefix is equal.
+/// Whether `ty` is a trait without `extends object` whose values are references for Dafny. None of
+/// them is `null`.
+fn is_boxed_reference(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
+    matches!(
+        ty.unwrap_newtype_and_subset_base(),
+        Ty::Trait { id, .. } if ctx.datatype_rules.is_reference_trait(*id) && !ctx.is_ref_ty(ty)
+    )
+}
+
 fn lex_decreases_below(
     ctx: &LowerCtx<'_>,
     base: bool,
@@ -506,6 +515,8 @@ fn lex_decreases_below(
             // All objects have the same rank, and `null` is below them.
             let is_null = |e: &BoogieExpr| BoogieExpr::eq(e.clone(), BoogieExpr::var("null"));
             BoogieExpr::eq(is_null(&new_decs[idx]), is_null(&old_decs[idx]))
+        } else if is_boxed_reference(ctx, n_ty) && is_boxed_reference(ctx, o_ty) {
+            BoogieExpr::BoolLit(true)
         } else {
             ctx.eq_expr(new_decs[idx].clone(), old_decs[idx].clone(), n_ty)
         };
@@ -1149,8 +1160,8 @@ fn is_default_decreases_ty(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
         | Ty::Tuple(_)
         | Ty::Object { .. }
         | Ty::Class { .. }
-        | Ty::Trait { .. }
         | Ty::Array { .. } => true,
+        Ty::Trait { id, .. } => ctx.datatype_rules.is_reference_trait(*id),
         Ty::Datatype { id, .. } => !ctx.datatypes_by_id.get(id).is_some_and(|d| d.is_codatatype),
         _ => false,
     }
