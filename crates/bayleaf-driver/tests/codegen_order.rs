@@ -5,7 +5,7 @@ mod audit_support;
 
 use std::time::{Duration, Instant};
 
-use audit_support::{ALL, MANAGED, check, cli};
+use audit_support::{ALL, MANAGED, check, cli, required_flags};
 use bayleaf_core::ExitValue;
 
 const TRACED: &str = r#"function A(n: int): int { n } by method { print "a", n, " "; return n; }
@@ -92,48 +92,59 @@ fn searches_use_direct_bounds_only() {
     );
 }
 
-fn translation_time(functions: usize, dir: &std::path::Path) -> Duration {
-    use std::fmt::Write as _;
-    let mut src = "method Main() { print F0(3); }\n".to_owned();
-    for i in 0..functions {
-        let call = format!("n + F{i}(n - 1)");
-        writeln!(
-            src,
-            "function F{i}(n: nat): int {{ if n == 0 then 0 else {call} }}"
-        )
-        .expect("write");
-    }
-    let file = dir.join("many.dfy");
-    std::fs::write(&file, src).expect("write source");
-    let (file, out) = (file.to_string_lossy(), dir.join("out"));
-    let args = [
-        "translate",
-        "js",
-        "--no-verify",
-        &file,
-        "-o",
-        &out.to_string_lossy(),
-    ];
-    (0..2)
-        .map(|_| {
+/// Checks that `translate` needs a time that is linear in the number of declarations: the best time
+/// of three runs for 4 times the declarations is below 10 times the best time for the first number.
+/// A quadratic cost gives a factor near 16. The runs alternate, so other work on the machine slows
+/// down both.
+fn assert_linear(name: &str, target: &str, count: usize, declaration: impl Fn(usize) -> String) {
+    let dir = std::env::temp_dir().join(format!("bayleaf_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create folder");
+    let files = [count, 4 * count].map(|count| {
+        let file = dir.join(format!("n{count}.dfy"));
+        let lines: Vec<String> = (0..count).map(&declaration).collect();
+        let src = format!("method Main() {{ print 3; }}\n{}\n", lines.join("\n"));
+        std::fs::write(&file, src).expect("write source");
+        file
+    });
+    let out = dir.join("out");
+    let mut best = [Duration::MAX; 2];
+    for _ in 0..3 {
+        for (file, best) in files.iter().zip(&mut best) {
+            let (file, out) = (file.to_string_lossy(), out.to_string_lossy());
+            let mut args = vec!["translate", target, "--no-verify", &file, "-o", &out];
+            args.extend(required_flags(target));
             let start = Instant::now();
             assert_eq!(cli(&args, None).0, ExitValue::Success);
-            start.elapsed()
-        })
-        .min()
-        .expect("two runs")
+            *best = start.elapsed().min(*best);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let [few, many] = best;
+    assert!(
+        many < few * 10,
+        "{target}: {few:?} for {count} declarations, {many:?} for 4 times as many"
+    );
 }
 
-/// With a cost that is quadratic in the number of functions, the factor is 13.
 #[test]
 fn the_time_for_accumulators_is_linear() {
-    let dir = std::env::temp_dir().join(format!("bayleaf_order_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create folder");
-    let few = translation_time(5000, &dir);
-    let many = translation_time(20000, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        many < few * 8,
-        "{few:?} for 5000 functions, {many:?} for 20000"
-    );
+    assert_linear("accumulators", "js", 5000, |i| {
+        format!("function F{i}(n: nat): int {{ if n == 0 then 0 else n + F{i}(n - 1) }}")
+    });
+}
+
+/// The search for refusals must not read the file from its start for each declaration.
+#[test]
+fn the_time_for_declarations_is_linear() {
+    for target in ALL {
+        assert_linear("declarations", target, 300, |i| {
+            let function = format!(
+                "function F{i}(n: nat, d: D{i}): int {{ if n == 0 then 0 else (match d case X(a, b) => a + |b| case Y => 3) + F{i}(n - 1, d) }}"
+            );
+            let class = format!(
+                "class C{i} {{ var x: int constructor (x: int) {{ this.x := x; }} method M(y: int) returns (r: int) modifies this {{ x := x + y; var a := new int[3](i => i); forall i | 0 <= i < 3 {{ a[i] := y; }} r := a[0] + (var z :| 0 <= z < 3; z); }} }}"
+            );
+            format!("datatype D{i} = X(a: int, b: seq<int>) | Y\n{function}\n{class}")
+        });
+    }
 }

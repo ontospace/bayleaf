@@ -103,10 +103,10 @@ pub fn first_token_offset(text: &str) -> u32 {
         .map_or(0, |(at, _)| at)
 }
 
-/// The identifiers outside comments, with their byte ranges.
-fn words(text: &str) -> impl Iterator<Item = (u32, u32, String)> + '_ {
+/// The identifiers outside comments from the token at `from`, with their byte ranges.
+fn words(text: &str, from: u32) -> impl Iterator<Item = (u32, u32, String)> + '_ {
     let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '?');
-    let mut chars = code_chars(text).peekable();
+    let mut chars = code_from(text, from).peekable();
     std::iter::from_fn(move || {
         while chars.next_if(|(_, c)| !is_ident(*c)).is_some() {}
         let start = chars.peek()?.0;
@@ -124,7 +124,7 @@ fn words(text: &str) -> impl Iterator<Item = (u32, u32, String)> + '_ {
 /// The flag is false if the declaration of a variable has another name at the place of the type,
 /// which must be a synonym then.
 pub fn type_word(text: &str, from: u32, name: &str) -> Option<(u32, u32, bool)> {
-    let mut code = code_chars(text).filter(|(at, _)| *at >= from).peekable();
+    let mut code = code_from(text, from).peekable();
     while code
         .next_if(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | ' '))
         .is_some()
@@ -133,13 +133,11 @@ pub fn type_word(text: &str, from: u32, name: &str) -> Option<(u32, u32, bool)> 
     let is_type = code
         .peek()
         .is_some_and(|(_, c)| !matches!(c, '=' | '|' | ':' | '-'));
-    let mut words = words(text).filter(|(start, _, _)| *start >= from);
+    let mut words = words(text, from);
     if let Some(colon) = colon.filter(|_| is_type)
         && let Some((start, end, word)) = words.by_ref().find(|(start, _, _)| *start > colon)
     {
-        let is_simple = code_chars(text)
-            .find(|(at, _)| *at >= end)
-            .is_none_or(|(_, c)| c != '<');
+        let is_simple = code_from(text, end).next().is_none_or(|(_, c)| c != '<');
         if word == name || is_simple {
             return Some((start, end, word == name));
         }
@@ -155,9 +153,7 @@ pub fn has_declared_type(cp: &CompiledProgram<'_>, span: Span) -> bool {
         return false;
     };
     let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | ' ');
-    let mut code = code_chars(&file.text)
-        .skip_while(|(at, _)| *at < span.start)
-        .skip_while(|(_, c)| is_name(*c));
+    let mut code = code_from(&file.text, span.start).skip_while(|(_, c)| is_name(*c));
     code.next().is_some_and(|(_, c)| c == ':')
         && code
             .next()
@@ -166,7 +162,7 @@ pub fn has_declared_type(cp: &CompiledProgram<'_>, span: Span) -> bool {
 
 /// Finds the first `symbol` at or after the offset `from`, outside comments.
 pub fn find_symbol(text: &str, from: u32, symbol: &str) -> Option<u32> {
-    let mut code = code_chars(text).filter(|(at, _)| *at >= from);
+    let mut code = code_from(text, from);
     code.find(|(at, _)| {
         let rest = usize::try_from(*at).ok().and_then(|at| text.get(at..));
         rest.is_some_and(|rest| rest.starts_with(symbol))
@@ -205,14 +201,14 @@ pub fn origin_of(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> Span {
 /// The origin of the expression at `start..end`. The operator of a binary expression is at or after
 /// `operator`.
 fn origin_in(text: &str, start: u32, end: u32, operator: Option<u32>) -> Option<(u32, u32)> {
-    let code: Vec<(u32, char)> = code_chars(text)
+    let code: Vec<(u32, char)> = code_from(text, start)
         .take_while(|(at, _)| *at <= end.saturating_add(256))
         .filter(|(_, c)| !c.is_whitespace())
         .collect();
-    let before = code.iter().rev().find(|(at, _)| *at < start);
+    let before = code_before(text, start);
     let next = code.iter().find(|(at, _)| *at >= end);
     if let (Some((at, '(')), Some((_, ')'))) = (before, next) {
-        return Some((*at, at + 1));
+        return Some((at, at + 1));
     }
     let inside = code.iter().filter(|(at, _)| (start..end).contains(at));
     if let Some(operator) = operator {
@@ -249,7 +245,7 @@ fn origin_in(text: &str, start: u32, end: u32, operator: Option<u32>) -> Option<
         return Some((open.0, open.0 + 1));
     }
     let word = |from: u32| {
-        let mut chars = code_chars(text).skip_while(move |(at, _)| *at < from);
+        let mut chars = code_from(text, from);
         chars
             .by_ref()
             .take_while(|(_, c)| is_ident(*c))
@@ -263,6 +259,68 @@ fn origin_in(text: &str, start: u32, end: u32, operator: Option<u32>) -> Option<
             word(*at)
         }
         _ => word(start).or(Some((start, start + 1))),
+    }
+}
+
+/// The characters outside comments from the token at `from`. This does not read the text before it:
+/// the callers look at each declaration, and that would take quadratic time.
+fn code_from(text: &str, from: u32) -> impl Iterator<Item = (u32, char)> + '_ {
+    let rest = usize::try_from(from).ok().and_then(|at| text.get(at..));
+    code_chars(rest.unwrap_or_default()).map(move |(at, c)| (from + at, c))
+}
+
+/// The last character before `end` that is not white space or in a comment.
+fn code_before(text: &str, end: u32) -> Option<(u32, char)> {
+    let mut rest = text.get(..usize::try_from(end).ok()?)?;
+    loop {
+        let trimmed = rest.trim_end();
+        let is_other_line = rest.get(trimmed.len()..)?.contains('\n');
+        let line = trimmed.rfind('\n').map_or(0, |at| at + 1);
+        if is_other_line && let Some(at) = line_comment(trimmed.get(line..)?) {
+            rest = trimmed.get(..line + at)?;
+        } else if trimmed.ends_with("*/") {
+            rest = trimmed.get(..block_comment_start(trimmed)?)?;
+        } else {
+            let (at, c) = trimmed.char_indices().next_back()?;
+            return Some((u32::try_from(at).ok()?, c));
+        }
+    }
+}
+
+/// The offset of the comment `//` in a line.
+fn line_comment(line: &str) -> Option<usize> {
+    let mut in_string = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => in_string = !in_string,
+            '/' if !in_string && chars.peek().is_some_and(|(_, n)| *n == '/') => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The start of the block comment that ends at the end of `text`.
+fn block_comment_start(text: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut rest = text;
+    loop {
+        let open = rest.rfind("/*");
+        let close = rest.rfind("*/");
+        let at = open.max(close)?;
+        rest = rest.get(..at)?;
+        if open == Some(at) {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(at);
+            }
+        } else {
+            depth += 1;
+        }
     }
 }
 
@@ -323,6 +381,8 @@ mod tests {
         assert_eq!(origin("x + f(1.0) is N", 4, None), Some((5, 6)));
         assert_eq!(origin("o.field is N", 0, None), Some((2, 7)));
         assert_eq!(origin("m[0][f(1)] is N", 0, None), Some((4, 5)));
+        let comments = "(/* a /* b */ */ // it's (\n x) is N";
+        assert_eq!(origin_in(comments, 28, 29, None), Some((0, 1)));
         assert_eq!(origin("1.5 is N", 0, None), Some((0, 3)));
         assert_eq!(origin("set{1} is N", 0, None), Some((0, 3)));
         assert_eq!(origin("{1, 2} is N", 0, None), Some((0, 1)));
