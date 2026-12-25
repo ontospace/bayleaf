@@ -307,6 +307,7 @@ impl<'u> Finalizer<'u> {
             | TypedExprKind::Old { expr: e, .. }
             | TypedExprKind::Fresh { expr: e, .. }
             | TypedExprKind::Allocated(e)
+            | TypedExprKind::Assigned(e)
             | TypedExprKind::FieldRead { receiver: e, .. }
             | TypedExprKind::ArrayLength { receiver: e, .. } => self.expr(e),
             TypedExprKind::ConstRef(_, _, receiver, owner_args) => {

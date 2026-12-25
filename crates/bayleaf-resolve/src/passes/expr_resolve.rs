@@ -4544,11 +4544,16 @@ fn resolve_call_expr(
                 && scope.lookup(&id.name).is_none()
                 && ctx.lookup_value_in_mod(scope.mod_idx, &id.name).is_none() =>
         {
-            for a in args {
-                let _ = resolve_expr(ctx, scope, a, None);
+            let Some(arg) = args.first() else {
+                return err_expr(span);
+            };
+            let mut operand = resolve_expr(ctx, scope, arg, None);
+            if let TypedExprKind::Local(id, _) = &mut operand.kind {
+                *id = id.tracker();
+                operand.ty = Ty::Bool;
             }
             TypedExpr {
-                kind: TypedExprKind::BoolLit(true),
+                kind: TypedExprKind::Assigned(Box::new(operand)),
                 ty: Ty::Bool,
                 span,
             }
@@ -5690,6 +5695,7 @@ fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
         | TypedExprKind::Allocated(inner)
+        | TypedExprKind::Assigned(inner)
         | TypedExprKind::FieldRead {
             receiver: inner, ..
         }
@@ -5888,6 +5894,7 @@ fn expr_mentions_any_local(e: &TypedExpr, ids: &HashSet<LocalId>) -> bool {
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
         | TypedExprKind::Allocated(inner)
+        | TypedExprKind::Assigned(inner)
         | TypedExprKind::FieldRead {
             receiver: inner, ..
         }

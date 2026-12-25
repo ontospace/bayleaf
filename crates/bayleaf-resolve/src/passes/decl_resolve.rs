@@ -6858,6 +6858,7 @@ fn collect_expr_calls_with_skip(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _) => {

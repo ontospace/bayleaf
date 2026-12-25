@@ -1475,6 +1475,7 @@ fn collect_free_locals_rec(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::ConstRef(_, _, Some(e), _) => collect_free_locals_rec(e, bound, seen, out),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {

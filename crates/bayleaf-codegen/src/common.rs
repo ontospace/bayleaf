@@ -1520,7 +1520,8 @@ fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
         | TypedExprKind::ArrayLength { receiver: x, .. }
         | TypedExprKind::Old { expr: x, .. }
         | TypedExprKind::Fresh { expr: x, .. }
-        | TypedExprKind::Allocated(x) => collect_expr_refs(x, out),
+        | TypedExprKind::Allocated(x)
+        | TypedExprKind::Assigned(x) => collect_expr_refs(x, out),
         TypedExprKind::SeqComprehension { len: a, init: b }
         | TypedExprKind::Binary {
             left: a, right: b, ..

@@ -1206,7 +1206,7 @@ ghost function BadFib(): Stream<int> {
 #[test]
 fn lambda_canon_ctor_fresh_and_rank_regressions() {
     assert_verify_ok(
-        &[],
+        &["--relax-definite-assignment"],
         r"
 datatype M<A> = Wrap(val: A)
 function ApplyFn<A, B>(m: M<A>, f: A -> M<B>): M<B> {
@@ -3645,6 +3645,7 @@ datatype Term = S | K | Apply(car: Term, cdr: Term)
 lemma PartialOut(t: Term) returns (r: Term, u: Term)
   ensures r == t
 {
+  if t == S { u := K; }
   r := t;
 }
 function Max(x: int, y: int): int { if x > y then x else y }
@@ -3657,7 +3658,7 @@ function MaxF<T(!new)>(f: T ~> int, ts: seq<T>, default: int): int
 }
 ";
     assert_verify_ok(
-        &["--no-cache"],
+        &["--no-cache", "--relax-definite-assignment"],
         src,
         "auto-init out-param on partial path and multi-binder set comprehension reads",
     );

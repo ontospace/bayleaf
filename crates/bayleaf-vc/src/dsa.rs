@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use bayleaf_boogie::{AssertMeta, BoogieExpr, BoogieSort};
+use bayleaf_boogie::{AssertMeta, BBinOp, BoogieExpr, BoogieSort};
 
 use crate::cfg::{BasicBlock, FlatCmd, Terminator};
 
@@ -80,6 +80,8 @@ pub fn passify_cfg(
     for (p, _) in preds.iter().flatten() {
         pending_uses[*p] += 1;
     }
+    // The incarnations that are the literal `true`.
+    let mut known_true: HashSet<String> = HashSet::new();
     let mut dsa_blocks: Vec<DsaBlock> = (0..n)
         .map(|id| DsaBlock {
             id,
@@ -152,9 +154,12 @@ pub fn passify_cfg(
                         .push(DsaCmd::Assume(subst_vars(e, &cur_map)));
                 }
                 FlatCmd::Assert(meta, e) => {
-                    dsa_blocks[bb_id]
-                        .cmds
-                        .push(DsaCmd::Assert(meta.clone(), subst_vars(e, &cur_map)));
+                    let check = subst_vars(e, &cur_map);
+                    if !follows_from_literals(&check, &known_true) {
+                        dsa_blocks[bb_id]
+                            .cmds
+                            .push(DsaCmd::Assert(meta.clone(), check));
+                    }
                 }
                 FlatCmd::Assign(pairs) => {
                     let evaluated: Vec<(String, BoogieExpr)> = pairs
@@ -169,6 +174,9 @@ pub fn passify_cfg(
                             .clone();
                         declared_vars.push((next_inc.clone(), sort));
                         Rc::make_mut(&mut cur_map).insert(lhs, next_inc.clone());
+                        if rhs_val == BoogieExpr::BoolLit(true) {
+                            known_true.insert(next_inc.clone());
+                        }
                         dsa_blocks[bb_id].cmds.push(DsaCmd::Assume(BoogieExpr::eq(
                             BoogieExpr::var(next_inc),
                             rhs_val,
@@ -197,6 +205,23 @@ pub fn passify_cfg(
         topo_order: topo,
         blocks: dsa_blocks,
         vars: declared_vars,
+    }
+}
+
+/// Boogie replaces a variable by the literal that was assigned to it, and makes no proof
+/// obligation of a check that is then `true`.
+fn follows_from_literals(check: &BoogieExpr, known_true: &HashSet<String>) -> bool {
+    match check {
+        BoogieExpr::Var(name) => known_true.contains(name),
+        BoogieExpr::Binary(BBinOp::Implies, _, conclusion) => {
+            follows_from_literals(conclusion, known_true)
+        }
+        BoogieExpr::Quant {
+            is_forall: true,
+            body,
+            ..
+        } => follows_from_literals(body, known_true),
+        _ => false,
     }
 }
 

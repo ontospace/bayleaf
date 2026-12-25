@@ -244,6 +244,7 @@ fn collect_expr_simple_children<S: BuildHasher>(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
@@ -914,7 +915,8 @@ impl CanonEncoder<'_> {
             TypedExprKind::Cardinality(e)
             | TypedExprKind::MultiSetFrom(e)
             | TypedExprKind::RealFloor(e)
-            | TypedExprKind::Allocated(e) => {
+            | TypedExprKind::Allocated(e)
+            | TypedExprKind::Assigned(e) => {
                 let tag = match &expr.kind {
                     TypedExprKind::Cardinality(_) => "card ",
                     TypedExprKind::MultiSetFrom(_) => "mfrom ",

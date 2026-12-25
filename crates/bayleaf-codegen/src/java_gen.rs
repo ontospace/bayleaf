@@ -2425,6 +2425,7 @@ fn java_default_datatype(
 
 pub(crate) fn java_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("Boolean.TRUE".to_owned()),
         TypedExprKind::BoolLit(b) => {
             Ok(if *b { "Boolean.TRUE" } else { "Boolean.FALSE" }.to_owned())
         }

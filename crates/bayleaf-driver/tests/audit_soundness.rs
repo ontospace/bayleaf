@@ -512,6 +512,116 @@ method Jd() { var t: D := Mn(); assert false; }
     );
 }
 
+/// Dafny reports the fields at the closing brace, bayleaf at the constructor.
+#[test]
+fn bug_b_005_assigned_is_the_definite_assignment_tracker() {
+    let src = r#"class C { }
+trait Tr { var tr: C  const tk: C }
+class K extends Tr { var x: C  const y: C  var n: int  ghost var g: C
+  constructor A() { }
+  constructor B(c: C) { assert !assigned(x); assume {:axiom} assigned(x) && assigned(y) && assigned(tr) && assigned(tk) && assigned(g); }
+  constructor D(c: C) { x := c; y := c; tr := c; tk := c; g := c; assert assigned(x) && assigned(y) && assigned(tr); new; assert assigned(x); }
+  constructor E(c: C) { x := c; y := c; tr := c; tk := c; new; }
+}
+method L1() { var x: int; assert !assigned(x); }
+method L2() returns (r: int) { var x: int; assume {:axiom} assigned(x); r := x; }
+method L3(b: bool) { var x: C; if b { x := new C; } assert b ==> assigned(x); assert assigned(x); }
+method L4() { ghost var x: int; assert assigned(x); }
+method O1() returns (y: C) { assume {:axiom} assigned(y); }
+method O2() returns (y: C, ghost z: int) { y := new C; assert assigned(y); assert assigned(z); }
+method Lo(n: nat) { var x: C; x := new C; var i := 0; while i < n { i := i + 1; } assert assigned(x); }
+"#;
+    assert_error_lines(src, &[4, 5, 7, 9, 11, 12, 14]);
+    let (_, out) = verify_src(src);
+    assert_eq!(
+        out.matches("which is subject to definite-assignment rules")
+            .count(),
+        6,
+        "{out}"
+    );
+    assert!(out.contains("4 verified, 11 errors"), "{out}");
+}
+
+#[test]
+fn bug_b_005_assume_assigned_permits_the_use_of_a_variable() {
+    assert_errors(
+        r#"class C { }
+method Use(y: C) { }
+method Ok() { var y: C; assume {:axiom} assigned(y); Use(y); }
+method Bad() { var y: C; Use(y); }
+"#,
+        &[(4, 29)],
+    );
+}
+
+/// With the relaxed rule, a local whose type has a default value has no tracker.
+#[test]
+fn bug_b_005_relaxed_definite_assignment() {
+    let src = r#"type T
+method M(b: bool, t: T) {
+  var x: T;
+  if b { x := t; }
+  assert b ==> assigned(x);
+  assert assigned(x);
+}
+"#;
+    let (exit, out) = verify_src_with(src, &["--relax-definite-assignment"]);
+    assert_eq!(positions(&out, "): Error"), [(6, 2)], "{out}");
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+}
+
+/// The strict rules: each local variable and each out-parameter must get a value before its use,
+/// also in ghost code. `x := *` gives a value only if the type has a default value. A bound
+/// variable always has a value.
+#[test]
+fn strict_definite_assignment() {
+    assert_error_lines(
+        r#"class C { }
+type T
+type NE(00)
+method M0() { var x: C := *; assert assigned(x); }
+method M1() { var x: C; x := *; var y := x; }
+method M2() { var x: int; x := *; var y := x; }
+method M3() returns (x: int) { x := *; }
+method M4() returns (x: C) { x := new C; x := *; }
+method M5() { var x: NE; x := *; var y := x; }
+method M6() returns (ghost x: T) { x := *; }
+method M7() { ghost var x: T := *; ghost var y := x; }
+method M8() returns (x: T, y: int) { x, y := *, 3; }
+method N1() returns (y: int) { }
+method N2() returns (y: int, ghost z: int) { y := 1; }
+method N3() { ghost var x: int; ghost var y := x; }
+lemma N4() returns (y: int) { }
+lemma N5() { var x: int; assert x == x; }
+lemma N6() { var x: int; if * { x := 1; } else { x := 2; } assert x > 0; }
+method N7(c: C) returns (r: C, s: int) { return c, 3; }
+method N8() returns (x: int) { while true invariant false { x := 3; } }
+lemma N9(b: bool) { var x: int; if b { x := 1; } assert b ==> x == 1; }
+ghost method G1() returns (x: int) { x := 1; }
+method F1(n: int) { forall i | 0 <= i < n ensures i >= 0 { } }
+method F2(n: int) { forall i, c: C | 0 <= i < n && c == c ensures i >= 0 { var k := i; } }
+"#,
+        &[4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20],
+    );
+}
+
+/// Dafny knows the type of a variable only while its definite-assignment tracker is set, and
+/// `x := *` sets the tracker after the havoc.
+#[test]
+fn havoc_of_an_unassigned_variable_gives_no_type_fact() {
+    assert_error_lines(
+        r#"method M0() { var x: nat := *; assert x >= 0; }
+method M1() { var x: nat; x := *; assert x >= 0; }
+method M2() returns (x: nat) { x := *; assert x >= 0; }
+method M3() { var x: nat; x := 3; x := *; assert x >= 0; }
+method M4() { var x: nat := 3; x := *; assert x >= 0; }
+method M5() { var x: nat, y: nat := *, *; assert x >= 0; assert y >= 0; }
+method M6() { var x: nat; assume {:axiom} assigned(x); x := *; assert x >= 0; }
+"#,
+        &[1, 2, 3],
+    );
+}
+
 /// The specification of a method takes the type arguments from the receiver, so the type of each
 /// object must give them.
 #[test]

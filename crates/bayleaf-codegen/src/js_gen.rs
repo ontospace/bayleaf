@@ -2130,6 +2130,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
 
 fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(format!("{}n", clean_js_int_lit(s))),
         TypedExprKind::RealLit(s) => Ok(format!(

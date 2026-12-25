@@ -1491,6 +1491,7 @@ fn lower_expr_misc<S: BuildHasher + Clone>(
             expr: inner,
         } => lower_fresh_expr(ctx, at_label.as_deref(), inner, env, fuel),
         TypedExprKind::Allocated(inner) => lower_allocated_expr(ctx, inner, env, fuel),
+        TypedExprKind::Assigned(inner) => lower_assigned_expr(ctx, inner, env, fuel),
         TypedExprKind::Unchanged { at_label, exprs } => {
             lower_unchanged_expr(ctx, at_label.as_deref(), exprs, env, fuel.as_ref())
         }
@@ -3097,6 +3098,38 @@ fn emit_fn_handle_member_axioms(
     );
 }
 
+/// `assigned(x)` is the definite-assignment tracker of `x`. A variable without a tracker always has
+/// a value: Dafny 4.11.0 stops with an internal error there, except for members.
+fn lower_assigned_expr<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    operand: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<BoogieExpr>,
+) -> BoogieExpr {
+    let (receiver, name) = match &operand.kind {
+        TypedExprKind::Local(tracker, _) => {
+            return env
+                .get(tracker)
+                .cloned()
+                .unwrap_or(BoogieExpr::BoolLit(true));
+        }
+        TypedExprKind::FieldRead {
+            receiver, field, ..
+        } => (receiver, field),
+        TypedExprKind::ConstRef(_, name, Some(receiver), _) => (receiver, name),
+        _ => return BoogieExpr::BoolLit(true),
+    };
+    let Some(dvar) = ctx.ctor_defass_fields.get(name).cloned() else {
+        return BoogieExpr::BoolLit(true);
+    };
+    let receiver = lower_expr(ctx, receiver, env, fuel);
+    if ctx.cur_this.as_ref() == Some(&receiver) {
+        BoogieExpr::var(dvar)
+    } else {
+        BoogieExpr::BoolLit(true)
+    }
+}
+
 fn lower_allocated_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     inner: &TypedExpr,
@@ -3437,6 +3470,7 @@ pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bo
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => expr_any(e, pred),
@@ -3752,6 +3786,7 @@ fn expr_mentions_heap(expr: &TypedExpr, heap_funcs: &HashSet<DefId>) -> bool {
         | TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
         | TypedExprKind::Allocated(_)
+        | TypedExprKind::Assigned(_)
         | TypedExprKind::Unchanged { .. }
         | TypedExprKind::NewObject { .. }
         | TypedExprKind::NewArray { .. } => true,
@@ -5620,6 +5655,7 @@ fn collect_free_env_refs<S1: BuildHasher + Clone, S2: BuildHasher>(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
@@ -8691,6 +8727,16 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
 ) {
     let sp = expr.span;
     match &expr.kind {
+        TypedExprKind::Local(id, name) => {
+            if let Some(tracker) = env.get(&id.tracker()) {
+                let message = format!(
+                    "variable '{name}', which is subject to definite-assignment rules, might be uninitialized here"
+                );
+                out.push(WfItem::Assert(sp, message, tracker.clone()));
+            }
+        }
+        // It says whether `x` has a value, so it does not use this value.
+        TypedExprKind::Assigned(_) => {}
         TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
             wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
@@ -8827,7 +8873,6 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
         | TypedExprKind::RealLit(_)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
-        | TypedExprKind::Local(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::MemLoc { receiver: None, .. }

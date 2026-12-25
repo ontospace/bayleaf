@@ -81,6 +81,7 @@ pub fn walk_expr<V: HirVisitor + ?Sized>(visitor: &mut V, expr: &TypedExpr) {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
             visitor.visit_expr(e);

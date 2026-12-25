@@ -1116,10 +1116,20 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             if body.is_some() || !effective_ensures.is_empty() {
                 let mut check_branch = Vec::new();
                 if !binders.is_empty() {
+                    // `var x :| assume true`: a bound variable always has a value, so it is not
+                    // subject to the definite-assignment rules.
+                    let predicate = TypedExpr {
+                        kind: TypedExprKind::BoolLit(true),
+                        ty: Ty::Bool,
+                        span: sp,
+                    };
                     check_branch.push(TypedStmt {
                         kind: TypedStmtKind::VarDecl {
                             vars: binders.clone(),
-                            init: None,
+                            init: Some(TypedVarInit::SuchThat {
+                                predicate,
+                                has_assume: true,
+                            }),
                         },
                         span: sp,
                     });
@@ -1601,6 +1611,7 @@ fn subst_expr_type_params(expr: &TypedExpr, mapping: &[(u32, Ty)]) -> TypedExpr 
             | TypedExprKind::Old { .. }
             | TypedExprKind::Fresh { .. }
             | TypedExprKind::Allocated(_)
+            | TypedExprKind::Assigned(_)
             | TypedExprKind::FieldRead { .. }
             | TypedExprKind::ConstRef(..)
             | TypedExprKind::ArrayLength { .. }

@@ -2013,6 +2013,7 @@ fn py_default_datatype(
 
 pub(crate) fn py_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "True" } else { "False" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_py_int_lit(s)),
         TypedExprKind::RealLit(s) => Ok(format!(

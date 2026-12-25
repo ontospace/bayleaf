@@ -324,7 +324,7 @@ fn check_expr_sem(
             };
             check_expr_sem(ctx, meta, inner_sc, ghosts, inner, diags);
         }
-        TypedExprKind::Allocated(inner) => {
+        TypedExprKind::Allocated(inner) | TypedExprKind::Assigned(inner) => {
             let inner_sc = SemCtx {
                 in_ghost: true,
                 ..sc
@@ -2028,6 +2028,7 @@ fn expr_references_ghost(
         TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
         | TypedExprKind::Allocated(_)
+        | TypedExprKind::Assigned(_)
         | TypedExprKind::Unchanged { .. } => true,
         TypedExprKind::Quantifier {
             kind,

@@ -90,6 +90,8 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
+    /// The definite-assignment trackers of the fields, in the first division of a constructor.
+    pub(super) ctor_defass_fields: BTreeMap<String, String>,
     pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: std::cell::RefCell<HashMap<String, i64>>,
@@ -507,6 +509,7 @@ impl<'a> LowerCtx<'a> {
             in_codatatype_ctor: false,
             heap_in_scope: false,
             in_ghost_wf: false,
+            ctor_defass_fields: BTreeMap::new(),
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: std::cell::RefCell::new(HashMap::new()),
@@ -1078,6 +1081,25 @@ impl<'a> LowerCtx<'a> {
             Some(TypedWitness::Expr(_)) => true,
             Some(TypedWitness::Default) | None => self.is_known_nonempty_ty_rec(base, visited),
         }
+    }
+
+    /// A variable or a field of this type has no value until the program assigns one.
+    pub(super) fn lacks_default(&self, is_ghost: bool, ty: &Ty) -> bool {
+        // The default value of a non-null array type is an array without elements.
+        let has_value = matches!(ty, Ty::Array { .. })
+            || if is_ghost {
+                has_default(self, ty, DefaultValue::Ghost)
+            } else {
+                self.is_auto_init_ty(ty)
+            };
+        !has_value
+    }
+
+    /// Dafny tracks whether this local or out-parameter has a value.
+    pub(super) fn has_defass_tracker(&self, is_ghost: bool, ty: &Ty) -> bool {
+        self.opts.enforce_determinism
+            || !self.opts.relax_definite_assignment
+            || self.lacks_default(is_ghost, ty)
     }
 
     #[must_use]

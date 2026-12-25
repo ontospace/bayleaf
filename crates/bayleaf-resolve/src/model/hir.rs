@@ -474,6 +474,9 @@ pub enum TypedExprKind {
         expr: Box<TypedExpr>,
     },
     Allocated(Box<TypedExpr>),
+    /// `assigned(x)`. For a local, the operand is the local [`LocalId::tracker`]; for a member it
+    /// is the member.
+    Assigned(Box<TypedExpr>),
     StmtExpr {
         stmt: Box<TypedStmt>,
         expr: Box<TypedExpr>,

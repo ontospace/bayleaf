@@ -467,6 +467,7 @@ fn scan_dead_expr(expr: &TypedExpr, out: &mut Vec<(Span, String)>) {
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
         | TypedExprKind::Allocated(inner)
+        | TypedExprKind::Assigned(inner)
         | TypedExprKind::TupleIndex {
             receiver: inner, ..
         }

@@ -771,6 +771,10 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(46);
                 self.hash_expr(e);
             }
+            TypedExprKind::Assigned(e) => {
+                self.h.update_u8(56);
+                self.hash_expr(e);
+            }
             TypedExprKind::StmtExpr { stmt, expr } => {
                 self.h.update_u8(47);
                 self.hash_stmt(stmt);

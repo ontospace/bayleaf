@@ -401,6 +401,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => rewrite_expr_quantifiers(e, ctx),
         TypedExprKind::Binary { left, right, .. }
@@ -1128,6 +1129,7 @@ fn subst_expr_by_key_in_place(expr: &mut TypedExpr, sub_map: &HashMap<String, Ty
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => {
@@ -1445,7 +1447,8 @@ fn collect_trigger_candidates(
         | TypedExprKind::MultiSetFrom(inner)
         | TypedExprKind::RealFloor(inner)
         | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::Allocated(inner) => {
+        | TypedExprKind::Allocated(inner)
+        | TypedExprKind::Assigned(inner) => {
             collect_trigger_candidates(inner, bound, out);
         }
         TypedExprKind::Old {
@@ -1900,6 +1903,7 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => collect_free_locals(e, target, out),
         TypedExprKind::Binary { left, right, .. }
@@ -2220,6 +2224,7 @@ fn for_each_subterm_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => f(e),
         TypedExprKind::Binary { left, right, .. }
@@ -2396,6 +2401,7 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. } => uses_arith_on_bound(e, bound),
         TypedExprKind::Binary { left, right, .. }
@@ -3703,6 +3709,11 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
         }
         TypedExprKind::Fresh { at_label, expr: e } => {
             let _ = write!(out, "fresh({at_label:?},");
+            write_expr_key(out, e, binders);
+            out.push(')');
+        }
+        TypedExprKind::Assigned(e) => {
+            out.push_str("assigned(");
             write_expr_key(out, e, binders);
             out.push(')');
         }

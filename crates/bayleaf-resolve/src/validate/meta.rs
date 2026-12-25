@@ -849,6 +849,7 @@ fn constraint_expr_uses_ghost(
                 TypedExprKind::Old { .. }
                 | TypedExprKind::Fresh { .. }
                 | TypedExprKind::Allocated(_)
+                | TypedExprKind::Assigned(_)
                 | TypedExprKind::Unchanged { .. } => {
                     self.found = true;
                 }

@@ -311,6 +311,7 @@ impl<'a> ReachBuilder<'a> {
             | TypedExprKind::Old { expr: e, .. }
             | TypedExprKind::Fresh { expr: e, .. }
             | TypedExprKind::Allocated(e)
+            | TypedExprKind::Assigned(e)
             | TypedExprKind::TupleIndex { receiver: e, .. } => self.visit_expr(e),
             TypedExprKind::MapMember {
                 receiver: e,
@@ -1372,6 +1373,7 @@ fn expr_uses_heap(
         | TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
         | TypedExprKind::Allocated(_)
+        | TypedExprKind::Assigned(_)
         | TypedExprKind::Unchanged { .. } => true,
         TypedExprKind::ArrayLength { receiver, .. }
         | TypedExprKind::ConstRef(_, _, Some(receiver), _) => {
@@ -5496,6 +5498,7 @@ fn expr_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
         | TypedExprKind::Allocated(inner)
+        | TypedExprKind::Assigned(inner)
         | TypedExprKind::MultiSetFrom(inner) => expr_uses_any_local(inner, set),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {

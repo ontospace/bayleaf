@@ -2182,6 +2182,7 @@ fn cs_default_datatype(
 
 pub(crate) fn cs_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("(object?)True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(format!("(object?){b}")),
         TypedExprKind::IntLit(s) => Ok(clean_cs_int_lit(s)),
         TypedExprKind::RealLit(s) => Ok(format!(

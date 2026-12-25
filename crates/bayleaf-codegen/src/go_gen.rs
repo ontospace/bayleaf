@@ -2527,6 +2527,7 @@ fn go_default_datatype(
 
 pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_go_int_lit(s)),
         TypedExprKind::RealLit(s) => Ok(format!(

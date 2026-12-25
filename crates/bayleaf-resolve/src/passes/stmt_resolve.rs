@@ -1448,7 +1448,8 @@ fn expr_contains_alloc(expr: &TypedExpr) -> bool {
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => expr_contains_alloc(e),
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e) => expr_contains_alloc(e),
         TypedExprKind::Binary { left, right, .. } => {
             expr_contains_alloc(left) || expr_contains_alloc(right)
         }
@@ -2099,7 +2100,8 @@ fn apply_widened_local_tys_expr(expr: &mut TypedExpr, widened: &HashMap<LocalId,
         | TypedExprKind::RealFloor(e)
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
-        | TypedExprKind::Allocated(e) => apply_widened_local_tys_expr(e, widened),
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e) => apply_widened_local_tys_expr(e, widened),
         TypedExprKind::Binary {
             left: a, right: b, ..
         }

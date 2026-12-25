@@ -10,6 +10,21 @@ pub struct DefId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalId(pub u32);
 
+impl LocalId {
+    const FIRST_TRACKER: u32 = 0x4000_0000;
+
+    /// The id of the definite-assignment tracker of this local.
+    #[must_use]
+    pub const fn tracker(self) -> Self {
+        Self(Self::FIRST_TRACKER | self.0)
+    }
+
+    #[must_use]
+    pub const fn is_tracker(self) -> bool {
+        self.0 >= Self::FIRST_TRACKER
+    }
+}
+
 /// Resolved Dafny type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {

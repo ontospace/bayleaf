@@ -867,6 +867,7 @@ procedure {:verboseName "Relations (well-formedness)"} CheckWellformed$$_module.
 procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, v_93: int, v_94: int)
 {
   var v_95: bool;
+  var $defass_ret_95: bool;
   assert {:msg "index out of range"} (((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92))));
   assert {:msg "possible division by zero"} (((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) ==> (v_93 != 0));
   assert {:msg "index out of range"} ((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> (forall wq_114: int :: (((LitInt(0) <= wq_114) && (wq_114 < Seq#Length(v_92))) ==> ((0 <= wq_114) && (wq_114 < Seq#Length(v_92))))));
@@ -891,10 +892,13 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
   assert {:msg "index out of range"} (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_43(v_93), Box_Int(LitInt(3)))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_92))));
   assert {:msg "possible division by zero"} (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_43(v_93), Box_Int(LitInt(3)))))) ==> (v_93 != 0));
   v_95 := (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_43(v_93), Box_Int(LitInt(3)))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(3))), v_93)));
+  $defass_ret_95 := true;
+  assert {:msg "variable 'r', which is subject to definite-assignment rules, might be uninitialized here"} $defass_ret_95;
   assert {:msg "index out of range"} (!(v_95) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92))));
   assert {:msg "possible division by zero"} (!(v_95) ==> (v_93 != 0));
   assert {:msg "index out of range"} (!((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92))));
   assert {:msg "function precondition could not be proved"} (!((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93)))) ==> _module.__default.P#requires(Unbox_Int(Seq#Index(v_92, LitInt(1)))));
   assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_50(v_93))));
+  assert {:msg "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point"} $defass_ret_95;
   assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))));
 }

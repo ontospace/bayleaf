@@ -225,6 +225,7 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _) => f(e),
@@ -386,6 +387,7 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _) => f(e),
