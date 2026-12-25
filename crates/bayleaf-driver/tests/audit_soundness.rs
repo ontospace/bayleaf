@@ -778,3 +778,30 @@ method M16() { var i := 0; while old(G(i)) < 3 invariant forall j :: j < i ==> j
     assert_eq!(exit, ExitValue::DafnyError, "{out}");
     assert!(out.contains("0 errors"), "{out}");
 }
+
+/// The `modifies` clause of a loop is the frame for all writes and calls in the loop, and it must
+/// be a part of the frame around the loop.
+#[test]
+fn bug_a_005_the_modifies_clause_of_a_loop_is_checked() {
+    assert_error_lines(
+        r#"class C { var f: int }
+method Set(c: C) modifies c { c.f := 2; }
+method L1(c: C) modifies c ensures false { while true modifies {} { c.f := 1; } }
+method L2(c: C) modifies c { var i := 0; while i < 3 modifies c { c.f := 1; i := i + 1; } }
+method L3(c: C, d: C) modifies c, d { var i := 0; while i < 3 modifies c { d.f := 1; i := i + 1; } }
+method L4(c: C) { var i := 0; while i < 3 modifies c { i := i + 1; } }
+method L5() { var c := new C; var i := 0; while i < 3 modifies {} { c.f := 1; i := i + 1; } }
+method L6() { var i := 0; while i < 3 modifies {} { var c := new C; c.f := 1; i := i + 1; } }
+method L7(c: C, d: C) modifies c, d { var x := c; var i := 0; while i < 3 modifies x { x.f := 1; x := d; i := i + 1; } }
+method L8(c: C, d: C) modifies c, d { var i := 0; while i < 3 modifies {c} { var j := 0; while j < 3 { d.f := 1; j := j + 1; } i := i + 1; } }
+method L9(c: C, d: C) modifies c, d { var i := 0; while i < 3 modifies c { var j := 0; while j < 3 modifies d { j := j + 1; } i := i + 1; } }
+method L10(c: C, d: C) modifies c, d { var i := 0; while i < 3 modifies c { Set(d); i := i + 1; } }
+method L11(c: C, d: C) modifies c, d { var i := 0; while i < 3 modifies {c, d} { Set(d); i := i + 1; } d.f := 1; }
+method L12(a: array<int>) modifies a { for i := 0 to a.Length modifies {} { a[i] := 1; } }
+method L13(a: array<int>) modifies a { for i := 0 to a.Length modifies a { a[i] := 1; } }
+method L14(c: C, d: C) modifies c, d requires c != d { d.f := 7; var i := 0; while i < 3 modifies c { c.f := 1; i := i + 1; } assert d.f == 7; }
+method L15(c: C, d: C) modifies c, d requires c != d { d.f := 7; var i := 0; while i < 3 { c.f := 1; i := i + 1; } assert d.f == 7; }
+"#,
+        &[3, 5, 6, 7, 9, 10, 11, 12, 14, 17],
+    );
+}

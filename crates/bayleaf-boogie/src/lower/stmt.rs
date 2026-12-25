@@ -2243,6 +2243,8 @@ struct ProcBuilder<'a, 'b> {
     ctor_consts: Vec<CtorConst>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
+    /// The frame of the innermost loop around this point that has a `modifies` clause.
+    loop_modifies: Option<LoopModifies>,
     refined_own_body_span: Option<Span>,
     yield_ensures: Option<(&'a ClassHir, &'a [SpecClauseHir])>,
 }
@@ -2801,6 +2803,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         ctor_consts: Vec::new(),
         k_param_ref: None,
         loop_labels: Vec::new(),
+        loop_modifies: None,
         refined_own_body_span: None,
         yield_ensures: Some((cls, &cls.yield_ensures)),
     };
@@ -3234,6 +3237,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         ctor_consts,
         k_param_ref,
         loop_labels: Vec::new(),
+        loop_modifies: None,
         refined_own_body_span: m.refined_own_body_span,
         yield_ensures: None,
     };
@@ -3365,23 +3369,26 @@ pub(crate) fn obj_in_frame_expr<S: BuildHasher + Clone>(
     crate::lower::expr::obj_in_lowered_frames(ctx, obj, &lowered)
 }
 
-fn obj_modifiable_in_method(
-    pb: &mut ProcBuilder<'_, '_>,
-    obj: &BoogieExpr,
-    fuel: Option<&BoogieExpr>,
-) -> BoogieExpr {
-    let old_heap = pb.ctx.old_heap.clone();
-    obj_fresh_or_modifiable(pb, obj, &old_heap, fuel)
+/// The `modifies` clause of a loop, with its values at the entry of the loop.
+struct LoopModifies {
+    entry_heap: BoogieExpr,
+    objects: Vec<(BoogieExpr, Ty)>,
 }
 
-/// `obj` is unallocated in the old heap, is the object under construction, or is in the method's
-/// modifies frame evaluated in `frame_heap`.
-fn obj_fresh_or_modifiable(
+/// The current frame permits a change of `obj`. The frame is the `modifies` clause of the
+/// innermost loop that has one, and otherwise that of the method. Objects that are newer than the
+/// frame are always in it.
+fn obj_modifiable(
     pb: &mut ProcBuilder<'_, '_>,
     obj: &BoogieExpr,
-    frame_heap: &BoogieExpr,
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
+    if let Some(frame) = &pb.loop_modifies {
+        return BoogieExpr::or(
+            BoogieExpr::not(is_allocated(&frame.entry_heap, obj)),
+            crate::lower::expr::obj_in_lowered_frames(pb.ctx, obj, &frame.objects),
+        );
+    }
     let mut cond = BoogieExpr::not(is_allocated(&pb.ctx.old_heap, obj));
     if matches!(pb.method.kind, bayleaf_syntax::MethodKind::Constructor)
         && let Some(this_e) = pb.ctx.cur_this.clone()
@@ -3394,7 +3401,7 @@ fn obj_fresh_or_modifiable(
             obj,
             &pb.method.modifies,
             &pb.env,
-            frame_heap.clone(),
+            pb.ctx.old_heap.clone(),
             fuel,
         );
         cond = BoogieExpr::or(cond, in_mod);
@@ -3865,7 +3872,7 @@ fn emit_array_write_checks(
             ),
         ));
     }
-    let mod_cond = obj_modifiable_in_method(pb, lr, fuel);
+    let mod_cond = obj_modifiable(pb, lr, fuel);
     let meta_mod = pb.ctx.alloc_assert(
         stmt_span,
         None,
@@ -3928,7 +3935,7 @@ fn emit_field_write_checks(
         meta_null,
         BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
     ));
-    let mod_cond = obj_modifiable_in_method(pb, lr, fuel);
+    let mod_cond = obj_modifiable(pb, lr, fuel);
     let meta_mod = pb.ctx.alloc_assert(
         stmt_span,
         None,
@@ -6265,6 +6272,62 @@ fn bind_method_call_inputs(
     (c_env, saved)
 }
 
+/// The current frame permits a change of each object in `item`, a part of a `modifies` clause.
+fn frame_item_modifiable(
+    pb: &mut ProcBuilder<'_, '_>,
+    item: BoogieExpr,
+    ty: &Ty,
+    fuel: Option<&BoogieExpr>,
+) -> BoogieExpr {
+    match ty.unwrap_subset_base() {
+        Ty::Set(_) | Ty::ISet(_) => {
+            let o = BoogieExpr::var("$o");
+            let mem = BoogieExpr::Select(
+                Box::new(item),
+                Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
+            );
+            let mod_o = obj_modifiable(pb, &o, fuel);
+            BoogieExpr::forall(
+                vec![("$o".to_owned(), BoogieSort::Ref)],
+                vec![vec![mem.clone()]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
+                    mod_o,
+                ),
+            )
+        }
+        Ty::Seq(_) => {
+            let i = BoogieExpr::var("$i");
+            let elem = BoogieExpr::app(
+                "Unbox_Ref",
+                vec![BoogieExpr::app("Seq#Index", vec![item.clone(), i.clone()])],
+            );
+            let bounds = BoogieExpr::and(
+                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), i.clone()),
+                BoogieExpr::bin(BBinOp::Lt, i, BoogieExpr::app("Seq#Length", vec![item])),
+            );
+            let mod_e = obj_modifiable(pb, &elem, fuel);
+            BoogieExpr::forall(
+                vec![("$i".to_owned(), BoogieSort::Int)],
+                vec![vec![elem.clone()]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::and(bounds, BoogieExpr::neq(elem, BoogieExpr::var("null"))),
+                    mod_e,
+                ),
+            )
+        }
+        _ => {
+            let lref = pb.ctx.coerce_to_ref(item, ty);
+            BoogieExpr::or(
+                BoogieExpr::eq(lref.clone(), BoogieExpr::var("null")),
+                obj_modifiable(pb, &lref, fuel),
+            )
+        }
+    }
+}
+
 fn assert_callee_modifies(
     pb: &mut ProcBuilder<'_, '_>,
     callee: &MethodHir,
@@ -6280,53 +6343,7 @@ fn assert_callee_modifies(
         let callee_this_sort = pb.ctx.cur_this_sort.clone();
         pb.ctx.cur_this.clone_from(&saved.this);
         pb.ctx.cur_this_sort.clone_from(&saved.this_sort);
-        let cond = match me.ty.unwrap_subset_base() {
-            Ty::Set(_) | Ty::ISet(_) => {
-                let o = BoogieExpr::var("$o");
-                let mem = BoogieExpr::Select(
-                    Box::new(lme),
-                    Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
-                );
-                let mod_o = obj_modifiable_in_method(pb, &o, fuel);
-                BoogieExpr::forall(
-                    vec![("$o".to_owned(), BoogieSort::Ref)],
-                    vec![vec![mem.clone()]],
-                    None,
-                    BoogieExpr::implies(
-                        BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
-                        mod_o,
-                    ),
-                )
-            }
-            Ty::Seq(_) => {
-                let i = BoogieExpr::var("$i");
-                let elem = BoogieExpr::app(
-                    "Unbox_Ref",
-                    vec![BoogieExpr::app("Seq#Index", vec![lme.clone(), i.clone()])],
-                );
-                let bounds = BoogieExpr::and(
-                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), i.clone()),
-                    BoogieExpr::bin(BBinOp::Lt, i, BoogieExpr::app("Seq#Length", vec![lme])),
-                );
-                let mod_e = obj_modifiable_in_method(pb, &elem, fuel);
-                BoogieExpr::forall(
-                    vec![("$i".to_owned(), BoogieSort::Int)],
-                    vec![vec![elem.clone()]],
-                    None,
-                    BoogieExpr::implies(
-                        BoogieExpr::and(bounds, BoogieExpr::neq(elem, BoogieExpr::var("null"))),
-                        mod_e,
-                    ),
-                )
-            }
-            _ => {
-                let lref = pb.ctx.coerce_to_ref(lme, &me.ty);
-                BoogieExpr::or(
-                    BoogieExpr::eq(lref.clone(), BoogieExpr::var("null")),
-                    obj_modifiable_in_method(pb, &lref, fuel),
-                )
-            }
-        };
+        let cond = frame_item_modifiable(pb, lme, &me.ty, fuel);
         pb.ctx.cur_this = callee_this;
         pb.ctx.cur_this_sort = callee_this_sort;
         let meta = pb.ctx.alloc_assert(
@@ -6680,7 +6697,7 @@ fn lower_opaque_stmt(
             BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
             BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
         )));
-        let skip = obj_fresh_or_modifiable(pb, &BoogieExpr::var("$o"), &pre_h_e, Some(&fuel));
+        let skip = obj_modifiable(pb, &BoogieExpr::var("$o"), Some(&fuel));
         let cur_h = pb.ctx.cur_heap.clone();
         emit_heap_frame_preservation(&pre_h_e, &cur_h, skip, out);
     }
@@ -8329,12 +8346,41 @@ fn for_step<'a>(spec: &WhileSpec<'a>) -> Option<&'a TypedStmt> {
     is_step(spec, last).then_some(last)
 }
 
-fn havoc_while_heap(
+/// Checks the `modifies` clause of a loop against the current frame, and returns the frame that it
+/// makes for the loop.
+fn loop_modifies(
     pb: &mut ProcBuilder<'_, '_>,
     spec: &WhileSpec<'_>,
-    loop_h0: &str,
     out: &mut Vec<BoogieCmd>,
-) {
+) -> LoopModifies {
+    let fuel = Some(default_fuel());
+    let heap = pb.ctx.cur_heap.clone();
+    let entry_heap = BoogieExpr::var(pb.bind_local("loop_frame_h", BoogieSort::Heap, heap, out));
+    let mut objects = Vec::with_capacity(spec.modifies.len());
+    for item in spec.modifies {
+        pb.emit_wf(item, out);
+        let value = lower_expr(pb.ctx, item, &pb.env, fuel.clone());
+        let ty = frame_lowered_ty(item);
+        let sort = pb.ctx.sort_of_ty(&ty);
+        let value = BoogieExpr::var(pb.bind_local("loop_frame", sort, value, out));
+        let check = frame_item_modifiable(pb, value.clone(), &ty, fuel.as_ref());
+        emit_loop_check(
+            pb,
+            spec.span,
+            "loop modifies clause might violate context's modifies clause",
+            "modifies violation",
+            check,
+            out,
+        );
+        objects.push((value, ty));
+    }
+    LoopModifies {
+        entry_heap,
+        objects,
+    }
+}
+
+fn havoc_while_heap(pb: &mut ProcBuilder<'_, '_>, loop_h0: &str, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
     let lh0_e = BoogieExpr::var(loop_h0);
     out.push(BoogieCmd::Assume(BoogieExpr::and(
@@ -8342,18 +8388,7 @@ fn havoc_while_heap(
         BoogieExpr::app("$HeapSucc", vec![lh0_e.clone(), pb.ctx.cur_heap.clone()]),
     )));
     out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
-    let skip = if spec.modifies.is_empty() {
-        obj_fresh_or_modifiable(pb, &BoogieExpr::var("$o"), &lh0_e, fuel.as_ref())
-    } else {
-        obj_in_frame_expr(
-            pb.ctx,
-            &BoogieExpr::var("$o"),
-            spec.modifies,
-            &pb.env,
-            lh0_e.clone(),
-            fuel.as_ref(),
-        )
-    };
+    let skip = obj_modifiable(pb, &BoogieExpr::var("$o"), fuel.as_ref());
     let cur_h = pb.ctx.cur_heap.clone();
     emit_heap_frame_preservation(&lh0_e, &cur_h, skip, out);
 }
@@ -8413,7 +8448,7 @@ fn havoc_while_state(
         let before = pb.ctx.cur_heap.clone();
         let lh0 = pb.bind_local("loop_h0", BoogieSort::Heap, before, out);
         havoc_vars.push("$Heap".to_owned());
-        havoc_while_heap(pb, spec, &lh0, head);
+        havoc_while_heap(pb, &lh0, head);
     }
     if let Some(BoogieExpr::Var(count)) = yield_count(pb) {
         havoc_vars.push(count);
@@ -8544,6 +8579,12 @@ fn lower_while_iter_branch(
 /// facts that Boogie also gives to its interval analysis, and a block that checks the measure.
 fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
+    let outer_frame = if spec.modifies.is_empty() || !method_uses_heap(pb.ctx, pb.method.id) {
+        None
+    } else {
+        let frame = loop_modifies(pb, spec, out);
+        Some(pb.loop_modifies.replace(frame))
+    };
     let bound = for_bound(pb, spec, out);
     // `bound` replaces the invariant that the rewriter makes for a `for` loop.
     let invariants = if bound.is_some() {
@@ -8658,6 +8699,9 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         label: Some(eff_label),
         body: loop_body,
     });
+    if let Some(outer) = outer_frame {
+        pb.loop_modifies = outer;
+    }
 }
 
 /// The variables whose change in one iteration a later iteration can see. `outer` has the labels
