@@ -2163,6 +2163,56 @@ fn ctor_consts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<CtorConst> {
         .collect()
 }
 
+/// The const `c` of the object that the constructor `m` makes.
+fn ctor_const_app(ctx: &LowerCtx<'_>, m: &MethodHir, c: &bayleaf_resolve::ConstHir) -> BoogieExpr {
+    let this = m.this_param.as_ref().and_then(|tp| {
+        let owner = ctx.owner_self_ty(c.enclosing_type?)?;
+        let this = ctx.cur_this.clone()?;
+        Some(ctx.coerce_to_expected_sort(this, &tp.ty, &owner))
+    });
+    ctx.const_app(c, &[], this)
+}
+
+/// The types of the fields and consts that the constructor `m` must assign. A type without a
+/// default value can be empty, so these facts hold only after the definite-assignment checks. The
+/// global axioms do not give them for [`crate::lower::CTOR_THIS`].
+fn ctor_type_facts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<BoogieExpr> {
+    let mut facts = Vec::new();
+    for cc in ctor_consts(ctx, m) {
+        if let Some(c) = ctx.consts_by_id.get(&cc.id).copied()
+            && ctx.lacks_default(c.is_ghost, &c.ty)
+        {
+            let app = ctor_const_app(ctx, m, c);
+            facts.extend(ctx.type_constraint(&app, &c.ty));
+            facts.extend(LowerCtx::quant_binder_type_guard(&app, &c.ty));
+            facts.extend(ctx.dtype_assumption(&app, &c.ty));
+        }
+    }
+    if matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
+        && let Some(this) = &ctx.cur_this
+        && let Some(cls) = m
+            .enclosing_datatype
+            .and_then(|owner| ctx.classes_by_id.get(&owner))
+    {
+        let traits = ctx.collect_trait_ancestors(&cls.extends);
+        let inherited = traits
+            .iter()
+            .filter_map(|tid| ctx.traits_by_id.get(tid))
+            .flat_map(|t| t.fields.iter().map(|f| (t.id, f)));
+        let own = cls.fields.iter().map(|f| (cls.id, f));
+        for (owner, f) in own.chain(inherited) {
+            if ctx.lacks_default(f.is_ghost, &f.ty) {
+                let name = ctx.resolve_field_boogie_name(Some(owner), &Ty::Int, &f.name);
+                facts.extend(ctx.field_type_axiom(&name, &f.ty, None, this));
+                let args = vec![ctx.cur_heap.clone(), this.clone(), BoogieExpr::var(name)];
+                let value = ctx.unbox_expr(BoogieExpr::app("read", args), &f.ty);
+                facts.extend(ctx.type_constraint(&value, &f.ty));
+            }
+        }
+    }
+    facts
+}
+
 /// Replaces each assignment to a const in a constructor body by one to the local of the const.
 fn bind_ctor_consts(stmts: &mut [TypedStmt]) {
     fn bind_lhs(lhs: &mut [TypedAssignLhs]) {
@@ -2284,6 +2334,30 @@ impl ProcBuilder<'_, '_> {
         name
     }
 
+    /// Assumes the facts about the type of the variable `name`. As in Dafny, they hold for a type
+    /// that can be empty only while the definite-assignment tracker of the variable is set.
+    fn assume_type_if_assigned(&self, name: &str, ty: &Ty, out: &mut Vec<BoogieCmd>) {
+        let mut facts = Vec::new();
+        assume_var_and_alloc_constraints(
+            self.ctx,
+            method_uses_heap(self.ctx, self.method.id),
+            &BoogieExpr::var(name),
+            ty,
+            &self.ctx.cur_heap,
+            &mut facts,
+        );
+        let tracker = self.tracked_defass.iter().find_map(|(id, t)| {
+            let is_same = matches!(self.env.get(id), Some(BoogieExpr::Var(v)) if v == name);
+            (is_same && t.lacks_default).then_some(&t.dvar)
+        });
+        out.extend(facts.into_iter().map(|cmd| match (cmd, tracker) {
+            (BoogieCmd::Assume(fact), Some(t)) => {
+                BoogieCmd::Assume(BoogieExpr::implies(BoogieExpr::var(t), fact))
+            }
+            (cmd, _) => cmd,
+        }));
+    }
+
     fn havoc_locals(&self, vars: Vec<(String, Ty)>, out: &mut Vec<BoogieCmd>) {
         if vars.is_empty() {
             return;
@@ -2346,6 +2420,7 @@ impl ProcBuilder<'_, '_> {
     }
 
     /// The check of Dafny at `new;` and at the end of a constructor: each field has a value.
+    /// The types of the fields hold from this point.
     fn assert_ctor_fields(&mut self, span: Span, out: &mut Vec<BoogieCmd>) {
         for (fname, dvar) in std::mem::take(&mut self.ctx.ctor_defass_fields) {
             let meta = self.ctx.alloc_assert(
@@ -2356,6 +2431,8 @@ impl ProcBuilder<'_, '_> {
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
         }
+        let facts = std::mem::take(&mut self.ctx.ctor_type_facts);
+        out.extend(facts.into_iter().map(BoogieCmd::Assume));
     }
 
     fn emit_wf(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
@@ -2387,12 +2464,7 @@ impl ProcBuilder<'_, '_> {
             let Some(local) = self.env.get(&cc.local).cloned() else {
                 continue;
             };
-            let this = self.method.this_param.as_ref().and_then(|tp| {
-                let owner = self.ctx.owner_self_ty(c.enclosing_type?)?;
-                let this = self.ctx.cur_this.clone()?;
-                Some(self.ctx.coerce_to_expected_sort(this, &tp.ty, &owner))
-            });
-            let app = self.ctx.const_app(c, &[], this);
+            let app = ctor_const_app(self.ctx, self.method, c);
             let value = self.ctx.coerce_to_expected_sort(local, &cc.ty, &c.ty);
             out.push(BoogieCmd::Assume(BoogieExpr::eq(app.clone(), value)));
             if self.ctx.heap_in_scope && !self.ctx.is_no_references_ty(&c.ty) {
@@ -2407,8 +2479,10 @@ impl ProcBuilder<'_, '_> {
     fn emit_postconditions(&mut self, return_span: Span, out: &mut Vec<BoogieCmd>) {
         // Each return point has this check, so the trackers stay.
         let fields = self.ctx.ctor_defass_fields.clone();
+        let facts = self.ctx.ctor_type_facts.clone();
         self.assert_ctor_fields(return_span, out);
         self.ctx.ctor_defass_fields = fields;
+        self.ctx.ctor_type_facts = facts;
         for (dvar, name) in self.return_trackers.values() {
             let meta = self.ctx.alloc_assert(
                 return_span,
@@ -3104,9 +3178,11 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     check_trait_override_method_contracts(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     check_concurrent_method(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
 
+    ctx.ctor_type_facts = ctor_type_facts(ctx, m);
     let mut ensures_list = Vec::with_capacity(m.ensures.len());
     if !m.ensures.is_empty() {
         let mut wf_branch = Vec::new();
+        wf_branch.extend(ctx.ctor_type_facts.iter().cloned().map(BoogieCmd::Assume));
         for r in &m.returns {
             assume_var_and_alloc_constraints(
                 ctx,
@@ -3178,11 +3254,13 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.ctor_defass_fields = init_ctor_defass_fields(ctx, m, &ctor_consts, &mut locals);
     let mut tracked_defass = BTreeMap::new();
     let mut return_trackers = BTreeMap::new();
-    if !ctor_consts.is_empty()
+    if (!ctor_consts.is_empty() || !ctx.ctor_type_facts.is_empty())
         && let Some(this) = ctx.cur_this.clone()
     {
-        ctx.ctor_this_procs
-            .insert(format!("Impl$${}", m.boogie_name));
+        for prefix in ["Impl", "CheckWellformed"] {
+            let proc = format!("{prefix}$${}", m.boogie_name);
+            ctx.ctor_this_procs.insert(proc);
+        }
         let is_this = BoogieExpr::eq(BoogieExpr::var(crate::lower::CTOR_THIS), this);
         pre_cmds.insert(0, BoogieCmd::Assume(is_this));
     }
@@ -4322,7 +4400,7 @@ fn lower_parallel_assign(
     if !pairs.is_empty() {
         out.push(BoogieCmd::Assign(pairs));
     }
-    havoc_lhs_locals(pb, lhs, havocs, out);
+    havoc_lhs_locals(pb, havocs, out);
     mark_lhs_defass(pb, lhs, rhs, out);
 }
 
@@ -4377,7 +4455,7 @@ fn lower_var_decl_havoc(
             || (is_single && pb.ctx.has_defass_tracker(pb.ctx.is_ghost_var(v), vty)))
     {
         pb.declare_defass(v, out);
-        havoc_assigned(pb, vname, vty, Some(v.id), out);
+        havoc_assigned(pb, vname, vty, out);
         if !stays_unassigned {
             pb.tracked_defass.remove(&v.id);
             pb.env.remove(&v.id.tracker());
@@ -4395,40 +4473,16 @@ fn lower_var_decl_havoc(
     );
 }
 
-/// `x := *`, where `x` is the only variable of the assignment. In Dafny, the facts about the type
-/// of a variable hold only while its definite-assignment tracker is set, and the tracker is set
-/// after the havoc.
-fn havoc_assigned(
-    pb: &ProcBuilder<'_, '_>,
-    name: &str,
-    ty: &Ty,
-    id: Option<LocalId>,
-    out: &mut Vec<BoogieCmd>,
-) {
-    let mut cmds = Vec::new();
-    pb.havoc_locals(vec![(name.to_owned(), ty.clone())], &mut cmds);
-    let tracker = id.and_then(|id| pb.env.get(&id.tracker()));
-    out.extend(cmds.into_iter().map(|cmd| match (cmd, tracker) {
-        (BoogieCmd::Assume(fact), Some(t)) => {
-            BoogieCmd::Assume(BoogieExpr::implies(t.clone(), fact))
-        }
-        (cmd, _) => cmd,
-    }));
+/// `x := *`. In Dafny, the tracker is set after the havoc, and only for a type with a default.
+fn havoc_assigned(pb: &ProcBuilder<'_, '_>, name: &str, ty: &Ty, out: &mut Vec<BoogieCmd>) {
+    out.push(BoogieCmd::Havoc(vec![name.to_owned()]));
+    pb.assume_type_if_assigned(name, ty, out);
 }
 
-/// The changed variables of an assignment to `lhs` get arbitrary values.
-fn havoc_lhs_locals(
-    pb: &ProcBuilder<'_, '_>,
-    lhs: &[TypedAssignLhs],
-    mut havocs: Vec<(String, Ty)>,
-    out: &mut Vec<BoogieCmd>,
-) {
-    if let [TypedAssignLhs::Local(id, ..)] = lhs
-        && let Some((name, ty)) = havocs.pop()
-    {
-        havoc_assigned(pb, &name, &ty, Some(*id), out);
-    } else {
-        pb.havoc_locals(havocs, out);
+/// The variables that get `*` in an assignment.
+fn havoc_lhs_locals(pb: &ProcBuilder<'_, '_>, havocs: Vec<(String, Ty)>, out: &mut Vec<BoogieCmd>) {
+    for (name, ty) in havocs {
+        havoc_assigned(pb, &name, &ty, out);
     }
 }
 
@@ -4611,7 +4665,6 @@ fn lower_var_decl_stmt(
             lower_var_decl_such_that(pb, vars, &lhs_names, pred, *has_assume, sp, out);
         }
         None => {
-            let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
             for ((vname, vty, _), v) in lhs_names.iter().zip(vars.iter()) {
                 if v.is_assumption && matches!(v.ty.unwrap_subset_base(), Ty::Bool) {
                     out.push(BoogieCmd::Assign(vec![(
@@ -4619,20 +4672,13 @@ fn lower_var_decl_stmt(
                         BoogieExpr::BoolLit(true),
                     )]));
                 } else {
-                    assume_var_and_alloc_constraints(
-                        pb.ctx,
-                        uses_heap,
-                        &BoogieExpr::var(vname),
-                        vty,
-                        &pb.ctx.cur_heap,
-                        out,
-                    );
                     if !v.is_assumption
                         && !v.name.starts_with('$')
                         && pb.ctx.has_defass_tracker(pb.ctx.is_ghost_var(v), vty)
                     {
                         pb.declare_defass(v, out);
                     }
+                    pb.assume_type_if_assigned(vname, vty, out);
                 }
             }
         }
@@ -5251,7 +5297,7 @@ fn lower_assign_target_loop(
     if !pairs.is_empty() {
         out.push(BoogieCmd::Assign(pairs));
     }
-    havoc_lhs_locals(pb, lhs, havocs, out);
+    havoc_lhs_locals(pb, havocs, out);
 }
 
 fn lower_assign_stmt(
@@ -6703,16 +6749,6 @@ fn lower_opaque_stmt(
     }
     if !havoc_vars.is_empty() {
         out.push(BoogieCmd::Havoc(havoc_vars));
-        for (vname, vty) in assume_vars {
-            assume_var_and_alloc_constraints(
-                pb.ctx,
-                uses_heap,
-                &BoogieExpr::var(vname),
-                &vty,
-                &pb.ctx.cur_heap,
-                out,
-            );
-        }
     }
     if uses_heap && stmts_mutate_heap(body) {
         let heap = pb.ctx.cur_heap.clone();
@@ -6725,6 +6761,9 @@ fn lower_opaque_stmt(
         let skip = obj_modifiable(pb, &BoogieExpr::var("$o"), Some(&fuel));
         let cur_h = pb.ctx.cur_heap.clone();
         emit_heap_frame_preservation(&pre_h_e, &cur_h, skip, out);
+    }
+    for (vname, vty) in assume_vars {
+        pb.assume_type_if_assigned(&vname, &vty, out);
     }
     for ens in ensures {
         out.push(BoogieCmd::Assume(lower_expr(
@@ -8479,14 +8518,7 @@ fn havoc_while_state(
         havoc_vars.push(count);
     }
     for (vname, ty) in mod_var_tys {
-        assume_var_and_alloc_constraints(
-            pb.ctx,
-            caller_uses_heap,
-            &BoogieExpr::var(vname),
-            &ty,
-            &pb.ctx.cur_heap,
-            head,
-        );
+        pb.assume_type_if_assigned(&vname, &ty, head);
     }
     for (pre, dvar) in defass_preserves {
         head.push(BoogieCmd::Assume(BoogieExpr::implies(

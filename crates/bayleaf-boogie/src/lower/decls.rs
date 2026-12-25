@@ -14,8 +14,7 @@ use crate::lower::expr::{
 };
 use crate::lower::stmt::{emit_proc_wf, lower_iterator_body_proc, lower_method_impl};
 use crate::lower::{
-    LowerCtx, conjoin, conjunction, heap_monotonic_axiom, read_alloc, ref_is_alloc_expr,
-    type_param_mapping,
+    LowerCtx, conjunction, heap_monotonic_axiom, read_alloc, ref_is_alloc_expr, type_param_mapping,
 };
 
 #[derive(Default)]
@@ -1134,16 +1133,17 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     emit_ctor_this(ctx);
 }
 
-/// Declares [`super::CTOR_THIS`] and assumes that it is null in each procedure that has a heap and
-/// is not a constructor with body-less consts.
+/// Declares [`super::CTOR_THIS`] and assumes that it is null in each procedure except the
+/// constructors that assign a const or a field.
 fn emit_ctor_this(ctx: &mut LowerCtx<'_>) {
-    let has_allocation_axiom = ctx
-        .prog
-        .program
-        .consts
-        .iter()
-        .any(|c| super::const_has_receiver(c) && !ctx.is_no_references_ty(&c.ty));
-    if !has_allocation_axiom && ctx.ctor_this_procs.is_empty() {
+    let is_in_axiom = |d: &BoogieDecl| match d {
+        BoogieDecl::Axiom { expr, .. } => {
+            super::expr::boogie_expr_mentions_var(expr, super::CTOR_THIS)
+        }
+        _ => false,
+    };
+    let is_in_axioms = ctx.decls.iter().any(is_in_axiom);
+    if !is_in_axioms && ctx.ctor_this_procs.is_empty() {
         return;
     }
     ctx.decls.push(BoogieDecl::Const {
@@ -1152,12 +1152,11 @@ fn emit_ctor_this(ctx: &mut LowerCtx<'_>) {
         unique: false,
         uses: Vec::new(),
     });
-    if !has_allocation_axiom {
+    if !is_in_axioms {
         return;
     }
     for p in &mut ctx.procs {
-        let has_heap = p.params.iter().chain(&p.locals).any(|(n, _)| n == "$Heap");
-        if has_heap && !ctx.ctor_this_procs.contains(&p.name) {
+        if !ctx.ctor_this_procs.contains(&p.name) {
             let is_null =
                 BoogieExpr::eq(BoogieExpr::var(super::CTOR_THIS), BoogieExpr::var("null"));
             p.body.insert(0, BoogieCmd::Assume(is_null));
@@ -1878,41 +1877,54 @@ fn emit_field_decls(
             continue;
         }
 
-        let h = BoogieExpr::var("h");
         let o = BoogieExpr::var("o");
-        let sel = BoogieExpr::app("read", vec![h.clone(), o.clone(), BoogieExpr::var(&fname)]);
-        let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
-        let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
-        let prev_this = ctx.cur_this.replace(o.clone());
-        if let Some(da) = ctx.dtype_assumption(&unboxed, &fld.ty) {
-            conjoin(&mut prop, da);
+        if let Some(expr) = ctx.field_type_axiom(&fname, &fld.ty, Some(fld.is_ghost), &o) {
+            ctx.decls.push(BoogieDecl::Axiom { expr, uses });
         }
-        ctx.cur_this = prev_this;
-        let o_alloc = read_alloc(h.clone(), o.clone());
-        if let Some(val_ac) = ctx.alloc_constraint(&unboxed, &fld.ty, &h) {
-            conjoin(&mut prop, BoogieExpr::implies(o_alloc.clone(), val_ac));
+    }
+}
+
+impl LowerCtx<'_> {
+    /// In each good heap, the field `name` of `obj` has its type. With `is_ghost`, `obj` is a
+    /// quantified variable, and the axiom leaves out the object of a constructor if the type can
+    /// be empty. Without it, `obj` is that object.
+    pub(super) fn field_type_axiom(
+        &self,
+        name: &str,
+        ty: &Ty,
+        is_ghost: Option<bool>,
+        obj: &BoogieExpr,
+    ) -> Option<BoogieExpr> {
+        let h = BoogieExpr::var("h");
+        let read = BoogieExpr::app("read", vec![h.clone(), obj.clone(), BoogieExpr::var(name)]);
+        let value = self.unbox_expr(read.clone(), ty);
+        let is_allocated = read_alloc(h.clone(), obj.clone());
+        let facts = [
+            self.type_constraint(&value, ty),
+            self.dtype_assumption(&value, ty),
+            self.alloc_constraint(&value, ty, &h)
+                .map(|a| BoogieExpr::implies(is_allocated.clone(), a)),
+        ];
+        let facts = facts.into_iter().flatten().reduce(BoogieExpr::and)?;
+        let mut guards = vec![
+            BoogieExpr::app("$IsGoodHeap", vec![h]),
+            BoogieExpr::neq(obj.clone(), BoogieExpr::var("null")),
+            is_allocated,
+        ];
+        let mut vars = vec![("h".to_owned(), BoogieSort::Heap)];
+        if let Some(is_ghost) = is_ghost {
+            vars.push(("o".to_owned(), BoogieSort::Ref));
+            if self.lacks_default(is_ghost, ty) {
+                let ctor_this = BoogieExpr::var(super::CTOR_THIS);
+                guards.push(BoogieExpr::neq(obj.clone(), ctor_this));
+            }
         }
-        if let Some(tc) = prop {
-            let guard = BoogieExpr::and(
-                BoogieExpr::and(
-                    BoogieExpr::app("$IsGoodHeap", vec![h]),
-                    BoogieExpr::neq(o, BoogieExpr::var("null")),
-                ),
-                o_alloc,
-            );
-            ctx.decls.push(BoogieDecl::Axiom {
-                expr: BoogieExpr::forall(
-                    vec![
-                        ("h".to_owned(), BoogieSort::Heap),
-                        ("o".to_owned(), BoogieSort::Ref),
-                    ],
-                    vec![vec![sel]],
-                    None,
-                    BoogieExpr::implies(guard, tc),
-                ),
-                uses,
-            });
-        }
+        Some(BoogieExpr::forall(
+            vars,
+            vec![vec![read]],
+            None,
+            BoogieExpr::implies(conjunction(guards), facts),
+        ))
     }
 }
 
@@ -3657,11 +3669,22 @@ fn emit_const_wf_proc(
 }
 
 /// The part of the type axiom of an instance const that says which values have the const.
-fn const_receiver_guard(ctx: &LowerCtx<'_>, owner_ty: &Ty, value_ty: &Ty) -> Option<BoogieExpr> {
+fn const_receiver_guard(
+    ctx: &LowerCtx<'_>,
+    owner_ty: &Ty,
+    c: &bayleaf_resolve::ConstHir,
+) -> Option<BoogieExpr> {
+    let value_ty = &c.ty;
     let this = BoogieExpr::var("this");
     let typed = ctx.type_constraint(&this, owner_ty);
     match owner_ty {
-        Ty::Class { .. } => conjoin_opt(typed, ctx.dtype_assumption(&this, owner_ty)),
+        Ty::Class { .. } => {
+            // A constructor assigns the const. Its type can be empty before the assignment.
+            let is_assigned = (c.init.is_none() && ctx.lacks_default(c.is_ghost, value_ty))
+                .then(|| is_not_ctor_this(ctx, &this, owner_ty));
+            let is_typed = conjoin_opt(typed, ctx.dtype_assumption(&this, owner_ty));
+            conjoin_opt(is_typed, is_assigned)
+        }
         // No predicate says that an object has a trait type. The guard is then too weak for a
         // value type that can be empty; `wf_const_ref` gives the fact at each use.
         Ty::Trait { .. } if !ctx.is_auto_init_ty(value_ty) => Some(BoogieExpr::BoolLit(false)),
@@ -3725,6 +3748,15 @@ fn declare_const_symbol(
     )
 }
 
+/// The object `this` of type `owner_ty` is not the one that a constructor makes.
+fn is_not_ctor_this(ctx: &LowerCtx<'_>, this: &BoogieExpr, owner_ty: &Ty) -> BoogieExpr {
+    let mut ctor_this = BoogieExpr::var(super::CTOR_THIS);
+    if ctx.sort_of_ty(owner_ty) == BoogieSort::Box {
+        ctor_this = BoogieExpr::app("Box_Ref", vec![ctor_this]);
+    }
+    BoogieExpr::neq(this.clone(), ctor_this)
+}
+
 /// In each good heap, the value of a const of an allocated `this` is allocated.
 fn const_allocation_axiom(
     ctx: &mut LowerCtx<'_>,
@@ -3738,13 +3770,10 @@ fn const_allocation_axiom(
     let good_heap = BoogieExpr::app("$IsGoodHeap", vec![h.clone()]);
     let mut guards = vec![good_heap.clone()];
     if matches!(owner_ty, Ty::Class { .. } | Ty::Trait { .. }) {
-        let mut ctor_this = BoogieExpr::var(super::CTOR_THIS);
-        if ctx.sort_of_ty(owner_ty) == BoogieSort::Box {
-            ctor_this = BoogieExpr::app("Box_Ref", vec![ctor_this]);
-        } else {
+        if ctx.sort_of_ty(owner_ty) != BoogieSort::Box {
             guards.push(BoogieExpr::neq(this.clone(), BoogieExpr::var("null")));
         }
-        guards.push(BoogieExpr::neq(this.clone(), ctor_this));
+        guards.push(is_not_ctor_this(ctx, &this, owner_ty));
     }
     guards.push(super::expr::lower_allocated_val(ctx, this, owner_ty, &h));
     let allocated = super::expr::lower_allocated_val(ctx, value.clone(), value_ty, &h);
@@ -3797,7 +3826,7 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
 
     let guard = owner_ty
         .as_ref()
-        .and_then(|oty| const_receiver_guard(ctx, oty, &c.ty));
+        .and_then(|oty| const_receiver_guard(ctx, oty, c));
     if guard != Some(BoogieExpr::BoolLit(false)) {
         for fact in [
             ctx.type_constraint(&c_app, &c.ty),

@@ -2612,6 +2612,44 @@ fn resolve_spec_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
     }
 }
 
+fn return_var_lhs(scope: &LocalScope, var: &LocalBinding, span: Span) -> TypedAssignLhs {
+    let mut bindings = scope.frames.iter().rev().flat_map(|f| f.iter());
+    let name = bindings
+        .find_map(|(n, b)| (b.id == var.id).then(|| n.clone()))
+        .unwrap_or_default();
+    TypedAssignLhs::Local(var.id, name, var.ty.clone(), span)
+}
+
+/// `return *, e;` is `x, y := *, e; return;`, where `x` and `y` are the out-parameters.
+fn resolve_return_havoc(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    values: &[Expr],
+    span: Span,
+) -> TypedStmt {
+    let vars = scope.return_vars.clone();
+    let lhs = vars
+        .iter()
+        .map(|v| return_var_lhs(scope, v, span))
+        .collect();
+    let rhs = vars
+        .iter()
+        .zip(values)
+        .map(|(var, value)| match value {
+            Expr::Wildcard(sp) => TypedAssignRhs::Havoc(*sp),
+            _ => TypedAssignRhs::Expr(resolve_expr(ctx, scope, value, Some(&var.ty))),
+        })
+        .collect();
+    let kinds = [
+        TypedStmtKind::Assign { lhs, rhs },
+        TypedStmtKind::Return { values: Vec::new() },
+    ];
+    TypedStmt {
+        kind: TypedStmtKind::Block(kinds.map(|kind| TypedStmt { kind, span }).into()),
+        span,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) -> TypedStmt {
     match stmt {
@@ -2643,6 +2681,12 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 kind: TypedStmtKind::Expect { expr: re, msg: rm },
                 span: *span,
             }
+        }
+        Stmt::Return { values, span }
+            if values.iter().any(|v| matches!(v, Expr::Wildcard(_)))
+                && values.len() == scope.return_vars.len() =>
+        {
+            resolve_return_havoc(ctx, scope, values, *span)
         }
         Stmt::Return { values, span } => {
             let ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
@@ -4449,14 +4493,7 @@ fn append_bind_check_stmts(
     if let Some(ret0) = scope.return_vars.first().cloned()
         && has_failure_member(ctx, tmp.ty, "PropagateFailure")
     {
-        let ret0_name = scope
-            .frames
-            .iter()
-            .rev()
-            .flat_map(|f| f.iter())
-            .find_map(|(n, b)| (b.id == ret0.id).then(|| n.clone()))
-            .unwrap_or_default();
-        let ret0_lhs = TypedAssignLhs::Local(ret0.id, ret0_name, ret0.ty.clone(), tmp.span);
+        let ret0_lhs = return_var_lhs(scope, &ret0, tmp.span);
         let member = resolve_tmp_member(
             ctx,
             scope,

@@ -1,0 +1,703 @@
+//! Tables of small programs with the exit code and the counts of `dafny verify` 4.11.0. The second
+//! review of the verifier found most of the wrong results in near variants of a fixed program, so
+//! each table covers one rule with many variants.
+
+use bayleaf_core::parse_cli_args;
+use bayleaf_driver::run_with_options;
+
+/// Each row has the exit code, the number of verified proofs, the number of errors, and a program.
+fn same_as_dafny(prelude: &str, rows: &[(i32, usize, usize, &str)]) {
+    let mut different = Vec::new();
+    for (exit, verified, errors, program) in rows {
+        let (got, out) = verify(&format!("{prelude}\n{program}"));
+        let noun = if *errors == 1 { "error" } else { "errors" };
+        let count = format!("with {verified} verified, {errors} {noun}");
+        if got != *exit || !out.contains(&count) {
+            different.push(format!(
+                "{program}\n  Dafny: exit {exit}, {count}\n  exit {got}: {out}"
+            ));
+        }
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
+}
+
+fn verify(src: &str) -> (i32, String) {
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse opts");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    (exit as i32, String::from_utf8_lossy(&out).into_owned())
+}
+/// S1: the type of a field or a const without a default holds only after the check at `new;`.
+#[test]
+fn fields_have_their_type_after_the_assignment_checks() {
+    same_as_dafny(
+        r#"type Empty = x: int | false witness * type E2 = x: int | x > 3 && x < 2 witness * type Ow = x: int | x > 3 witness * type EC = c: C | false witness * type ES = s: seq<int> | false witness * datatype DE = DE(e: Empty) datatype O = N | S(int) class C { var f: int constructor () { } } trait Tr { const tk: Empty }"#,
+        &[
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures z == 1 && z == 2 { z := 1; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures k == k && false { new; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures k > 3 { z := 1; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures z == 2 { z := 1; new; z := 1; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures z == 2 { new; assert z == 7; } }"#,
+            ),
+            (
+                4,
+                0,
+                2,
+                r#"class D { const k: Ow var z: int constructor K() ensures z == 2 { z := 1; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Ow var z: int constructor K() ensures k > 3 { z := 1; } }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"class D { const k: Ow var z: int constructor K() ensures k > 3 { k := 5; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Ow var z: int constructor K() ensures k > 7 { k := 5; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Ow constructor K(b: bool) ensures b ==> k == 5 { if b { k := 5; } } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: EC constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: ES constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: E2 constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: seq<Empty> constructor K() ensures false { } }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"class D { const k: seq<Empty> constructor K() ensures |k| == 0 { k := []; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { ghost const k: Empty constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty constructor K() ensures false { this.k := *; } }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"class D { const k: Empty constructor K(e: Empty) ensures false { k := e; } }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"class D { const k: Empty constructor K() } method B(d: D) ensures false { var y := d.k; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { var k: Empty constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { var k: Empty var z: int constructor K() ensures z == 2 { new; z := 1; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { var k: Empty var z: int constructor K() ensures z == 2 { z := 1; assert 1 == 2; new; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty var z: int constructor K() ensures z == 2 { z := 1; assert 1 == 2; new; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty const m: int constructor K() ensures m == 2 { m := 1; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty const m: int := 3 constructor K() ensures m == 2 { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty const j: Ow constructor K() ensures j == 9 { j := 8; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D extends Tr { constructor K() ensures false { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D extends Tr { constructor K() ensures tk == tk && 1 == 2 { new; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"class D { const k: Empty constructor K() ensures false { new; var q := k; } }"#,
+            ),
+            (
+                4,
+                0,
+                2,
+                r#"class D<T> { const k: T var z: int constructor K() ensures z == 2 { z := 1; } }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"class D<T> { const k: T constructor K(t: T) ensures k == t { k := t; } }"#,
+            ),
+        ],
+    );
+}
+
+/// S3: the type of a local or an out-parameter holds only while its tracker is set.
+#[test]
+fn locals_have_their_type_only_when_assigned() {
+    same_as_dafny(
+        r#"type Empty = x: int | false witness * type E2 = x: int | x > 3 && x < 2 witness * type Ow = x: int | x > 3 witness * type EC = c: C | false witness * datatype DE = DE(e: Empty) datatype O = N | S(int) class C { var f: int constructor () { } } type Op method Use(x: int) method Out() returns (r: Empty) method Two() returns (r: Empty, i: int)"#,
+        &[
+            (4, 0, 1, r#"method M() { var x: Empty; assert 1 == 2; }"#),
+            (4, 0, 1, r#"method M() ensures false { var x: Empty; }"#),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { ghost var x: Empty; assert 1 == 2; }"#,
+            ),
+            (4, 0, 1, r#"method M() { var x: E2; assert 1 == 2; }"#),
+            (4, 0, 1, r#"method M() { var x: EC; assert 1 == 2; }"#),
+            (4, 0, 1, r#"method M() { var x: DE; assert 1 == 2; }"#),
+            (4, 0, 1, r#"method M() { var x: Op; assert 1 == 2; }"#),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: seq<Empty>; assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty, y: int; y := 3; assert y == 4; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty := *; assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty; x := *; assert 1 == 2; }"#,
+            ),
+            (4, 0, 1, r#"method M() { var x: Empty; x := *; Use(x); }"#),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty; var y; x, y := *, 3; assert y == 4; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty, y: int := *, 3; assert y == 4; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() returns (r: Empty) { assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() returns (r: Empty) ensures false { }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() returns (r: Empty) ensures r == r { return *; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() returns (ghost r: Empty) { assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(b: bool) { var x: Empty; if b { x := *; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(n: nat) { var x: Empty; var i := 0; while i < n { x := *; i := i + 1; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(n: nat) { var x: Empty; for i := 0 to n { x := *; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(n: nat) { var x: Ow; var i := 0; while i < n { x := 4; i := i + 1; } assert x > 3; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(n: nat) { var x: Ow; var i := 0; while i < n invariant assigned(x) ==> x > 3 { x := 4; i := i + 1; } assert i < 0; }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"method M(n: nat) { var x: Ow := 5; var i := 0; while i < n { x := 4; i := i + 1; } assert x > 3; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(n: nat) returns (x: Empty) { var i := 0; while i < n { x := *; i := i + 1; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M(n: nat) { var i := 0; while i < n { var x: Empty; i := i + 1; assert 1 == 2; } }"#,
+            ),
+            (
+                4,
+                0,
+                2,
+                r#"method M(n: nat) { var i := 0; while i < n { var x: Empty; i := i + 1; } assert i == n; assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty; label L: { x := *; break L; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Ow; match x case y => Use(y); }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Ow; match x case 4 => case _ => }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Ow; var z := match x case y => 3; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: DE; match x case DE(_) => }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: DE; match x case DE(e) => }"#,
+            ),
+            (4, 0, 1, r#"method M() { var x: Ow; ghost var y := x; }"#),
+        ],
+    );
+    same_as_dafny(
+        r#"type Empty = x: int | false witness * type E2 = x: int | x > 3 && x < 2 witness * type Ow = x: int | x > 3 witness * type EC = c: C | false witness * datatype DE = DE(e: Empty) datatype O = N | S(int) class C { var f: int constructor () { } } type Op method Use(x: int) method Out() returns (r: Empty) method Two() returns (r: Empty, i: int)"#,
+        &[
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Ow; ghost var f := () => x; }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"method M() { var x: Ow; assert assigned(x) ==> x > 3; }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"method M() { var x: Ow; assume {:axiom} assigned(x); assert x > 3; }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"method M() { var x: Empty; assume {:axiom} assigned(x); assert false; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty; forall i: int ensures i == i { } assert 1 == 2; }"#,
+            ),
+            (4, 0, 1, r#"method M() { var x: Empty :| true; }"#),
+            (0, 1, 0, r#"method M() { var x := Out(); assert false; }"#),
+            (
+                0,
+                1,
+                0,
+                r#"method M() { var x: Empty; x := Out(); assert false; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty; var y := 1; if y == 2 { x := Out(); } assert 1 == 2; }"#,
+            ),
+            (
+                0,
+                1,
+                0,
+                r#"method M() { var x: Empty; var i: int; x, i := Two(); assert false; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var a: array<Empty>; assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var a := new Empty[0]; assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var a := new Empty[3]; assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: (Empty, int); assert 1 == 2; }"#,
+            ),
+            (4, 0, 1, r#"method M() { var x: C; assert 1 == 2; }"#),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty; assert true by { assert 1 == 2; } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { opaque ensures 1 == 1 { var x: Empty; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                0,
+                2,
+                r#"method M(n: nat) { var x: Empty; while n > 3 modifies {} decreases x { } }"#,
+            ),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: map<int, Empty>; assert 1 == 2; }"#,
+            ),
+            (4, 0, 1, r#"method M() { var x: C?; assert 1 == 2; }"#),
+            (4, 0, 1, r#"method M<T>() { var x: T; assert 1 == 2; }"#),
+            (
+                4,
+                0,
+                1,
+                r#"method M() { var x: Empty, y: Empty; y := *; assert 1 == 2; }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"type Empty = x: int | false witness * type Ow = x: int | x > 3 witness * type G = x: int | x > 3 ghost witness 5 type A = x: nat | x < 9 trait Tr extends object { var q: int } class C { var x: int }"#,
+        &[
+            (
+                4,
+                2,
+                1,
+                r#"method M() { var x: Ow; var y; x, y := *, 3; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: Ow; var y; x, y := *, 3; assert assigned(x) ==> x > 3; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() { var x: Ow; var y: Ow; x, y := *, *; assert assigned(x); }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: A; var y; x, y := *, 3; assert x < 9; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() { ghost var x: Ow; var y; x, y := *, 3; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { ghost var x: G; var y; x, y := *, 3; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: Ow := 7; var y; x, y := *, 3; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: Ow := 7; x := *; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: Ow; x :| x < 9; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: Ow :| x < 9; assert x > 3; }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"method M() { var x: Ow; x :| assume {:axiom} x < 9; assert x > 3; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() { var x: Ow; opaque ensures true { x := 4; } assert x > 3; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() { var x: Empty; opaque ensures true { x := *; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() { var c := new C; opaque ensures fresh(c) { c := new C; } assert 1 == 2; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() { var c := new C; opaque ensures true { c := new C; } assert 1 == 2; }"#,
+            ),
+            (4, 2, 1, r#"method M() returns (r: Empty) { return *; }"#),
+            (
+                4,
+                2,
+                1,
+                r#"method M() returns (r: Ow) ensures r > 3 { return *; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() returns (r: nat, s: int) ensures s == 4 { return *, 3; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() returns (r: int) ensures r == 0 { return *; }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"method M() returns (r: Empty) ensures false { r := *; }"#,
+            ),
+            (4, 2, 1, r#"method M(c: Tr) ensures false { }"#),
+            (
+                4,
+                2,
+                2,
+                r#"class D { const k: Tr constructor () ensures false { } }"#,
+            ),
+            (
+                4,
+                2,
+                1,
+                r#"class D { const k: Tr constructor (t: Tr) ensures false { k := t; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { var k: Ow var z: Ow constructor () ensures z > 3 { k := 5; z := k; new; assert k > 3 && z == 5; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { const k: Ow const z: Ow constructor () ensures z > 3 { k := 5; z := k; new; assert k > 3 && z == 5; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { const k: Ow constructor (j: Ow) ensures k > 3 { k := j; new; var i := 0; while i < 5 { i := i + 1; } assert k > 3; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { var k: Ow constructor (j: Ow) ensures k > 3 { k := j; new; var i := 0; while i < 5 modifies this { i := i + 1; } assert k > 3; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { var n: D constructor (j: D) ensures n == n { n := j; new; assert n is D; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { var n: D const m: D constructor (j: D) ensures allocated(n) && allocated(m) { n := j; m := n; new; } }"#,
+            ),
+            (
+                4,
+                3,
+                1,
+                r#"class D { const k: Ow constructor K() ensures k > 4 { k := 5; } } method U() { var d := new D.K(); assert d.k > 4; assert d.k > 5; }"#,
+            ),
+            (
+                0,
+                4,
+                0,
+                r#"class D { const k: Ow function F(): int ensures F() > 3 { k } constructor K() ensures F() > 3 { k := 5; } }"#,
+            ),
+            (
+                0,
+                3,
+                0,
+                r#"class D { var c: C const n: nat constructor K(x: C) { c := x; n := 1; new; c := new C; assert n == 1; c.x := 4; } }"#,
+            ),
+        ],
+    );
+}

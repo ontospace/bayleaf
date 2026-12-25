@@ -96,6 +96,8 @@ pub struct LowerCtx<'a> {
     pub has_call: bool,
     /// The definite-assignment trackers of the fields, in the first division of a constructor.
     pub(super) ctor_defass_fields: BTreeMap<String, String>,
+    /// The types of these fields, which hold after the checks of the trackers.
+    pub(super) ctor_type_facts: Vec<BoogieExpr>,
     pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: std::cell::RefCell<HashMap<String, i64>>,
@@ -583,6 +585,7 @@ impl<'a> LowerCtx<'a> {
             in_ghost_wf: false,
             has_call: false,
             ctor_defass_fields: BTreeMap::new(),
+            ctor_type_facts: Vec::new(),
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: std::cell::RefCell::new(HashMap::new()),
