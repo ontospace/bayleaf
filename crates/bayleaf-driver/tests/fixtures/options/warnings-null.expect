@@ -1,0 +1,78 @@
+resolve warn/null.dfy
+null.dfy(47,24): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(48,97): Warning: the type of the other operand is a set of non-null elements, so the inclusion test of 'null' will always return 'false'
+null.dfy(50,14): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 'o' to have the value 'null', declare its type to be 'object?')
+null.dfy(50,30): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 't' to have the value 'null', declare its type to be 'Tr?')
+null.dfy(50,40): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 'a' to have the value 'null', declare its type to be 'array2?<bool>')
+null.dfy(50,55): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true'
+null.dfy(50,142): Warning: the type of the other operand is a set of non-null elements, so the inclusion test of 'null' will always return 'false'
+null.dfy(50,153): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'l2' to have the value 'null', declare its type to be 'P?<int>')
+null.dfy(51,26): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(52,55): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'x' to have the value 'null', declare its type to be 'P?<int>')
+null.dfy(52,93): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(49,5): Warning: this loop has no body
+null.dfy(53,50): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'p' to have the value 'null', declare its type to be 'P?<int>')
+null.dfy(47,24): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(53,7): Related location: refining module
+null.dfy(48,97): Warning: the type of the other operand is a set of non-null elements, so the inclusion test of 'null' will always return 'false'
+null.dfy(53,7): Related location: refining module
+null.dfy(50,14): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 'o' to have the value 'null', declare its type to be 'object?')
+null.dfy(53,7): Related location: refining module
+null.dfy(50,30): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 't' to have the value 'null', declare its type to be 'Tr?')
+null.dfy(53,7): Related location: refining module
+null.dfy(50,40): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 'a' to have the value 'null', declare its type to be 'array2?<bool>')
+null.dfy(53,7): Related location: refining module
+null.dfy(50,55): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true'
+null.dfy(53,7): Related location: refining module
+null.dfy(50,142): Warning: the type of the other operand is a set of non-null elements, so the inclusion test of 'null' will always return 'false'
+null.dfy(53,7): Related location: refining module
+null.dfy(50,153): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'l2' to have the value 'null', declare its type to be 'P?<int>')
+null.dfy(53,7): Related location: refining module
+null.dfy(51,26): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(53,7): Related location: refining module
+null.dfy(52,55): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'x' to have the value 'null', declare its type to be 'P?<int>')
+null.dfy(53,7): Related location: refining module
+null.dfy(52,93): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(53,7): Related location: refining module
+null.dfy(49,5): Warning: this loop has no body
+null.dfy(53,7): Related location: refining module
+null.dfy(40,47): Warning: timeLimitMultiplier annotation overrides timeLimit annotation
+null.dfy(17,21): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+null.dfy(18,24): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+null.dfy(22,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(25,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(27,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(28,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(29,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(30,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(32,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(33,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(34,24): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(34,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(35,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(36,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(37,4): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+null.dfy(44,28): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'c' to have the value 'null', declare its type to be 'C?')
+null.dfy(2,120): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'true' (to make it possible for variable 'c' to have the value 'null', declare its type to be 'C?')
+null.dfy(3,17): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'c' to have the value 'null', declare its type to be 'C?')
+null.dfy(5,9): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'x' to have the value 'null', declare its type to be 'C?')
+null.dfy(5,46): Warning: the type of the other operand is a set of non-null elements, so the inclusion test of 'null' will always return 'false'
+null.dfy(5,63): Warning: the type of the other operand is a set of non-null elements, so the non-inclusion test of 'null' will always return 'true'
+null.dfy(5,81): Warning: the type of the other operand is a seq of non-null elements, so the inclusion test of 'null' will always return 'false'
+null.dfy(5,98): Warning: the type of the other operand is a multiset of non-null elements, so the non-inclusion test of 'null' will always return 'true'
+null.dfy(6,12): Warning: the type of the other operand is a map to a non-null type, so the inclusion test of 'null' will always return 'false'
+null.dfy(6,30): Warning: the type of the other operand is a map to a non-null type, so the inclusion test of 'null' will always return 'false'
+null.dfy(6,69): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for field 'n' to have the value 'null', declare its type to be 'C?')
+null.dfy(6,86): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for field 'n' to have the value 'null', declare its type to be 'C?')
+null.dfy(6,103): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for field 'a' to have the value 'null', declare its type to be 'array?<int>')
+null.dfy(7,49): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'c' to have the value 'null', declare its type to be 'C?')
+null.dfy(7,66): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for field 'k' to have the value 'null', declare its type to be 'C?')
+null.dfy(7,86): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false'
+null.dfy(7,106): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false'
+null.dfy(8,12): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false'
+null.dfy(10,11): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(45,19): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning
+null.dfy(9,4): Warning: this loop has no body
+null.dfy(14,11): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

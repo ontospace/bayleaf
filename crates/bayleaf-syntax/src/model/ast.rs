@@ -26,6 +26,8 @@ pub struct Program {
     pub decls: Vec<TopDecl>,
     /// The locations of all `_` in the text. Dafny numbers them in this order.
     pub wildcards: Vec<u32>,
+    /// The operators before and after each `null` that compare it with another value.
+    pub null_operators: Vec<Span>,
     pub span: Span,
 }
 
@@ -366,6 +368,8 @@ pub enum SpecClause {
         is_free: bool,
         is_yield: bool,
         expr: Expr,
+        /// The part of `expr` that has the position of the clause, such as its operator.
+        origin: Span,
         span: Span,
     },
     Reads {

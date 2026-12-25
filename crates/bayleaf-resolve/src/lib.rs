@@ -40,6 +40,7 @@ pub fn resolve_units(
     ctx.general_newtypes = opts.general_newtypes;
     ctx.referrers = opts.referrers;
     ctx.allow_axioms = opts.allow_axioms;
+    ctx.allow_external_contracts = opts.allow_external_contracts;
     ctx.warn_shadowing = opts.warn_shadowing;
     ctx.enforce_determinism = opts.enforce_determinism;
     ctx.bare_patterns = opts
@@ -82,6 +83,7 @@ pub fn resolve_units(
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
+    let resolver_errors = ctx.diagnostics.len();
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
@@ -91,12 +93,26 @@ pub fn resolve_units(
     }
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
-    let bare_patterns = if ctx.diagnostics.is_empty() {
+    let found = passes::warnings::find_body_warnings(&ctx, units);
+    let constructors = if ctx.diagnostics.is_empty() {
         passes::bare_patterns::find_bare_patterns(&ctx, units)
     } else {
         Vec::new()
     };
-    passes::shadow::finish_warnings(&mut ctx, units, bare_patterns);
+    let late = passes::shadow::LateWarnings {
+        resolver_errors,
+        inference: found.inference,
+        limit: match opts.resource_limit {
+            None | Some(0) => "timeLimit",
+            Some(_) => "rlimit",
+        },
+        empty_datatypes: passes::warnings::find_empty_datatypes(&ctx),
+        loops: found.loops,
+        induction: std::mem::take(&mut ctx.induction_warnings),
+        constructors,
+        linter: found.linter,
+    };
+    passes::shadow::finish_warnings(&mut ctx, units, late);
     let modules = &ctx.program.refining_modules;
     let locate = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
         (diagnostics.into_iter())

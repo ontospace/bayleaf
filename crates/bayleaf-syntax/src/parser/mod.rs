@@ -378,8 +378,34 @@ impl<'a> Parser<'a> {
             includes,
             decls,
             wildcards,
+            null_operators: self.null_operators(),
             span: start.merge(end),
         }
+    }
+}
+
+impl Parser<'_> {
+    fn null_operators(&self) -> Vec<Span> {
+        let mut operators = Vec::new();
+        for (at, token) in self.tokens.iter().enumerate() {
+            if token.kind != TokenKind::KwNull {
+                continue;
+            }
+            if let Some(operator) = at.checked_sub(1).and_then(|at| self.tokens.get(at))
+                && matches!(operator.kind, TokenKind::EqEq | TokenKind::Neq)
+            {
+                operators.push(operator.span);
+            }
+            if let Some(operator) = self.tokens.get(at + 1)
+                && matches!(
+                    operator.kind,
+                    TokenKind::EqEq | TokenKind::Neq | TokenKind::KwIn | TokenKind::BangIn
+                )
+            {
+                operators.push(operator.span);
+            }
+        }
+        operators
     }
 }
 

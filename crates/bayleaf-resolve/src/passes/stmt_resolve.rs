@@ -24,6 +24,7 @@ use crate::passes::expr_resolve::{
     resolve_bound_vars, resolve_bound_vars_with_domains, resolve_expr, resolve_failed_ty,
     resolve_frame, resolve_new_expr, resolve_pattern, try_extract_module_path,
 };
+use crate::passes::warnings::{warn_assert, warn_function, warn_method};
 
 pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
     ctx.declaration_error_count = ctx.diagnostics.len();
@@ -1259,10 +1260,10 @@ fn resolve_function_bodies(
         scope.in_ghost_or_spec = true;
         scope.in_ghost_code = f.is_ghost;
         let warn_shadowing = ctx.enter_shadow_attr(&pf.decl.attrs);
+        warn_function(ctx, pf.mod_idx, &pf.decl, &f);
         let (mut requires, ensures, mut decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pf.decl.specs, Some(&f.return_ty));
         let (mut reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
-        let first_warning = ctx.warnings.len();
         // The name of the result is only for the specification and the body of `by method`.
         let result = f.return_var.as_ref().map(|var| &var.name);
         let hidden = result.and_then(|name| scope.frames.first_mut()?.remove_entry(name));
@@ -1273,9 +1274,6 @@ fn resolve_function_bodies(
             .map(|b| resolve_expr(ctx, &mut scope, b, Some(&f.return_ty)));
         if let Some((name, binding)) = hidden {
             scope.insert(name, binding);
-        }
-        if crate::passes::shadow::has_prefix_copy(f.kind) {
-            ctx.warnings.extend_from_within(first_warning..);
         }
         apply_autocontracts_to_fn(
             ctx,
@@ -1444,6 +1442,7 @@ fn resolve_method_bodies(
         let m_k_param = matches!(m.kind, MethodKind::LeastLemma | MethodKind::GreatestLemma)
             .then(|| bind_k_param(ctx, &mut scope, pm.decl.k_type.as_ref()));
         let warn_shadowing = ctx.enter_shadow_attr(&pm.decl.attrs);
+        warn_method(ctx, pm.mod_idx, &pm.decl, &m);
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
         let has_explicit_reads = pm
@@ -2657,7 +2656,10 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
         } => {
             if !ctx.allow_axioms && !attrs.iter().any(|a| !a.is_at_attr && a.name == "axiom") {
                 #[allow(clippy::literal_string_with_formatting_args)]
-                ctx.warning(*span, "assume statement has no {:axiom} annotation");
+                ctx.warning(
+                    super::warnings::keyword(*span, "assume"),
+                    "assume statement has no {:axiom} annotation",
+                );
             }
             let prev_ghost = scope.in_ghost_or_spec;
             scope.in_ghost_or_spec = true;
@@ -3934,6 +3936,7 @@ fn resolve_assert_stmt(
 ) -> TypedStmt {
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
+    warn_assert(ctx, attrs, expr, span);
     if let Some(l) = label {
         scope.assert_labels.insert(l.name.clone());
     }
@@ -4073,8 +4076,16 @@ fn resolve_forall_stmt(
         .iter()
         .map(|(_, e)| resolve_expr(ctx, scope, e, Some(&Ty::Bool)))
         .collect();
+    let errors = ctx.diagnostics.len();
     let r_body = body.map(|b| resolve_block(ctx, scope, b));
     scope.pop_frame();
+    if let Some(body) = body
+        && ensures.is_empty()
+        && errors == ctx.diagnostics.len()
+        && !super::warnings::has_known_conclusion(body)
+    {
+        ctx.warning(span, "the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause");
+    }
     TypedStmt {
         kind: TypedStmtKind::Forall {
             binders: r_binders,

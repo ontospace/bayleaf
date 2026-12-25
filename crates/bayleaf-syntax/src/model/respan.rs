@@ -226,10 +226,15 @@ impl Respan for SpecClause {
                 span.respan(copy);
             }
             Self::Ensures {
-                attrs, expr, span, ..
+                attrs,
+                expr,
+                origin,
+                span,
+                ..
             } => {
                 attrs.respan(copy);
                 expr.respan(copy);
+                origin.respan(copy);
                 span.respan(copy);
             }
             Self::Reads {

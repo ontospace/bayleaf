@@ -7084,6 +7084,21 @@ fn resolve_quantifier(
     let r_body = resolve_expr(ctx, scope, spec.body, Some(&Ty::Bool));
     let r_triggers = resolve_attr_triggers(ctx, scope, spec.attrs);
     scope.pop_frame();
+    let names: Vec<&str> = (spec.binders.iter().map(|b| b.name.name.as_str())).collect();
+    super::warnings::warn_induction(ctx, spec.attrs, &names, None);
+    if spec.kind == QuantKind::Exists
+        && spec.range.is_none()
+        && (spec.binders.iter()).all(|b| b.domain.is_none() && b.range.is_none())
+        && matches!(
+            spec.body,
+            Expr::Binary {
+                op: BinOp::Implies,
+                ..
+            }
+        )
+    {
+        ctx.exists_implications.insert(spec.span);
+    }
 
     flush_deferred_in_bounds(ctx, in_start);
 

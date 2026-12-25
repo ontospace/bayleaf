@@ -3,16 +3,17 @@
 //! Dafny resolves the declarations of a module in source order, but this resolver visits all
 //! functions before all methods. So the warnings are sorted after resolution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::{
-    Attribute, FunctionKind, Ident, LoadedUnit, SpecClause, TopDecl, TypeParam, TypeSynonymRhs,
-    Witness, expr_span,
+    Attribute, Expr, FunctionKind, Ident, LoadedUnit, MethodDecl, MethodKind, SpecClause, TopDecl,
+    TypeExpr, TypeParam, TypeSynonymRhs, Witness, expr_span,
 };
 
 use crate::model::scope::{LocalScope, ResolverCtx};
 use crate::passes::decl_resolve::attr_bool;
+use crate::passes::warnings::attr_name_span;
 
 impl ResolverCtx {
     /// Reports a `name` that its scope has already, and with `--warn-shadowing` a `name` that hides
@@ -48,15 +49,29 @@ impl ResolverCtx {
     }
 }
 
+/// The warnings that Dafny gives after it resolved a whole module.
+pub struct LateWarnings {
+    /// The number of errors that the first step for a module found.
+    pub resolver_errors: usize,
+    /// The locations of the datatypes without a value.
+    pub empty_datatypes: HashSet<Span>,
+    /// The attribute that `{:timeLimitMultiplier}` replaces.
+    pub limit: &'static str,
+    pub inference: Vec<Diagnostic>,
+    pub loops: Vec<Diagnostic>,
+    pub induction: Vec<Diagnostic>,
+    pub constructors: Vec<Diagnostic>,
+    pub linter: Vec<Diagnostic>,
+}
+
 /// Reports the type parameters of members that hide a type parameter of the enclosing type, and
-/// puts all warnings in the order of Dafny. For each module, `rewriter_warnings` come last.
-pub fn finish_warnings(
-    ctx: &mut ResolverCtx,
-    units: &[LoadedUnit],
-    rewriter_warnings: Vec<Diagnostic>,
-) {
+/// puts all warnings in the order of Dafny.
+pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWarnings) {
     let mut order = Order {
         refresh: ctx.type_system_refresh,
+        empty_datatypes: late.empty_datatypes,
+        limit: late.limit,
+        warn_shadowing: ctx.warn_shadowing,
         ..Order::default()
     };
     // The default module comes after the modules that it contains.
@@ -72,40 +87,202 @@ pub fn finish_warnings(
             ctx.warning(span, format!("Shadowed type-parameter name: {name}"));
         }
     }
-    for regions in [&mut order.regions, &mut order.rewriter_regions] {
+    for regions in [
+        &mut order.regions,
+        &mut order.loop_regions,
+        &mut order.rewriter_regions,
+    ] {
         for places in regions.values_mut() {
             places.sort_unstable();
         }
     }
     let resolver_warnings = std::mem::take(&mut ctx.warnings);
-    let mut ranked: Vec<(usize, Diagnostic)> = resolver_warnings
-        .into_iter()
-        .map(|w| (order.rank_of(&w), w))
-        .chain((rewriter_warnings.into_iter()).map(|w| (rank_in(&order.rewriter_regions, &w), w)))
+    let module_warnings = std::mem::take(&mut order.module_warnings);
+    let clause_warnings = std::mem::take(&mut ctx.clause_warnings);
+    // For each copy of a module, the place of the refining module in the order.
+    let copies: Vec<usize> = (ctx.program.refining_modules.iter())
+        .map(|name| order.modules.get(name).copied().unwrap_or(0))
         .collect();
-    ranked.sort_by_key(|(rank, _)| *rank);
+    let key = |phase: Phase, at: Span, rank: usize| {
+        let copy = (at.file.copy() as usize).checked_sub(1);
+        let refining = copy.and_then(|copy| copies.get(copy)).copied();
+        let own = || order.module_starts.partition_point(|start| *start <= rank);
+        // The members of the refining module come before those of the refined module.
+        let is_copy = refining.is_some();
+        (
+            refining.unwrap_or_else(own),
+            phase,
+            is_copy,
+            rank,
+            Phase::Resolver,
+            0,
+        )
+    };
+    let prefix_copies = |phase: Phase, rank: usize, warning: &Diagnostic| {
+        let copies = order.prefix_copies.iter().filter(|copy| {
+            let is_inside = |part: &Span| {
+                part.file == warning.span.file.source()
+                    && (part.start..part.end).contains(&warning.span.start)
+            };
+            (copy.phase == Phase::Prefixes || phase == Phase::Resolver)
+                && copy.parts.iter().any(is_inside)
+        });
+        copies
+            .map(|copy| {
+                let (module, copy_phase, is_copy, copy_rank, ..) =
+                    key(copy.phase, warning.span, copy.rank);
+                let key = (module, copy_phase, is_copy, copy_rank, phase, rank);
+                (key, warning.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut copies = Vec::new();
+    for copy in &order.prefix_copies {
+        for (name, span) in &copy.hidden {
+            let (module, phase, is_copy, rank, step, _) = key(copy.phase, *span, copy.rank);
+            let message = format!("Shadowed local-variable name: {name}");
+            let warning = Diagnostic::warning(*span, message);
+            copies.push(((module, phase, is_copy, rank, step, usize::MAX), warning));
+        }
+    }
+    for warning in &resolver_warnings {
+        copies.extend(prefix_copies(
+            Phase::Resolver,
+            order.rank_of(warning),
+            warning,
+        ));
+    }
+    for (phase, warnings) in [
+        (Phase::Inference, &late.inference),
+        (Phase::Loops, &late.loops),
+    ] {
+        for warning in warnings {
+            let rank = rank_in(&order.loop_regions, warning.span);
+            copies.extend(prefix_copies(phase, rank, warning));
+        }
+    }
+    let in_phase = |phase: Phase, warnings: Vec<Diagnostic>| {
+        warnings.into_iter().map(move |warning| (phase, warning))
+    };
+    let rewriters: Vec<(Phase, Diagnostic)> = in_phase(Phase::Induction, late.induction)
+        .chain(in_phase(Phase::Constructors, late.constructors))
+        .chain(in_phase(Phase::Linter, late.linter))
+        .collect();
+    let mut ranked: Vec<_> = (resolver_warnings.into_iter())
+        .map(|w| (key(Phase::Resolver, w.span, order.rank_of(&w)), w))
+        .chain((clause_warnings.into_iter()).map(|(member, w)| {
+            let rank = rank_in(&order.regions, member);
+            (key(Phase::Resolver, member, rank), w)
+        }))
+        .chain((late.inference.into_iter()).map(|w| {
+            let rank = rank_in(&order.loop_regions, w.span);
+            (key(Phase::Inference, w.span, rank), w)
+        }))
+        .chain((late.loops.into_iter()).map(|w| {
+            let rank = rank_in(&order.loop_regions, w.span);
+            (key(Phase::Loops, w.span, rank), w)
+        }))
+        .chain(rewriters.into_iter().map(|(phase, w)| {
+            let rank = rank_in(&order.rewriter_regions, w.span);
+            (key(phase, w.span, rank), w)
+        }))
+        .chain((module_warnings.into_iter()).map(|(phase, rank, w)| (key(phase, w.span, rank), w)))
+        .chain(copies)
+        .collect();
+    // The later steps for a module need a module without errors.
+    let module_of = |error: &Diagnostic| key(Phase::Resolver, error.span, order.rank_of(error)).0;
+    let failed: Vec<usize> = ctx.diagnostics.iter().map(module_of).collect();
+    let unresolved = failed.get(..late.resolver_errors).unwrap_or(&failed);
+    ranked.retain(|((module, phase, ..), _)| match phase {
+        Phase::Limits | Phase::Exports | Phase::Resolver => true,
+        Phase::Inference => !unresolved.contains(module),
+        _ => !failed.contains(module),
+    });
+    ranked.sort_by_key(|(key, _)| *key);
     ctx.warnings = ranked.into_iter().map(|(_, warning)| warning).collect();
+}
+
+/// The places of the members and types, first those outside of a type.
+fn late_regions(decls: &[&TopDecl]) -> Vec<Span> {
+    let place = |member: &TopDecl| match member {
+        TopDecl::Function(d) => Some(d.span),
+        TopDecl::Method(d) => Some(d.span),
+        TopDecl::Const(d) => Some(d.span),
+        _ => None,
+    };
+    let mut places: Vec<Span> = (decls.iter())
+        .filter(|decl| is_member(decl))
+        .filter_map(|decl| place(decl))
+        .collect();
+    for decl in decls {
+        match decl {
+            TopDecl::Iterator(d) => places.push(d.span),
+            TopDecl::TypeDecl(d) => places.push(d.span),
+            TopDecl::Newtype(d) => places.push(d.span),
+            TopDecl::Datatype(d) => places.push(d.span),
+            _ => {}
+        }
+        places.extend(type_parts(decl).1.iter().filter_map(place));
+    }
+    places
+}
+
+/// The steps of Dafny for one module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Limits,
+    Exports,
+    Resolver,
+    Inference,
+    Loops,
+    Prefixes,
+    Datatypes,
+    OnlyMembers,
+    Linter,
+    Induction,
+    Constructors,
 }
 
 /// The start and the rank of each part of a file.
 type Regions = HashMap<FileId, Vec<(u32, usize)>>;
 
-fn rank_in(regions: &Regions, warning: &Diagnostic) -> usize {
-    let Some(regions) = regions.get(&warning.span.file.source()) else {
+fn rank_in(regions: &Regions, at: Span) -> usize {
+    let Some(regions) = regions.get(&at.file.source()) else {
         return 0;
     };
-    let after = regions.partition_point(|(start, _)| *start <= warning.span.start);
+    let after = regions.partition_point(|(start, _)| *start <= at.start);
     after
         .checked_sub(1)
         .and_then(|idx| regions.get(idx))
         .map_or(0, |(_, rank)| *rank)
 }
 
+/// Dafny resolves these parts of a member again as parts of its prefix predicate or prefix lemma.
+struct PrefixCopy {
+    phase: Phase,
+    rank: usize,
+    parts: Vec<Span>,
+    /// The parameters of a prefix lemma, which the generated `forall` statement in it hides.
+    hidden: Vec<(String, Span)>,
+}
+
 #[derive(Default)]
 struct Order {
+    /// The place of each module, by its name in the source.
+    modules: HashMap<Span, usize>,
+    /// The first rank of each module.
+    module_starts: Vec<usize>,
     refresh: bool,
     next_rank: usize,
     regions: Regions,
+    empty_datatypes: HashSet<Span>,
+    limit: &'static str,
+    warn_shadowing: bool,
+    prefix_copies: Vec<PrefixCopy>,
+    /// The members in the order of the search for loops without a body.
+    loop_regions: Regions,
+    /// Warnings about parts of a module, with their ranks.
+    module_warnings: Vec<(Phase, usize, Diagnostic)>,
     /// The members in the order of the rewriters, which run after the resolver of the module.
     rewriter_regions: Regions,
     /// The ranks of the names of type parameters that hide another one.
@@ -118,7 +295,7 @@ impl Order {
         if let Some(rank) = self.type_param_ranks.get(&warning.span) {
             return *rank;
         }
-        rank_in(&self.regions, warning)
+        rank_in(&self.regions, warning.span)
     }
 
     fn rank(&mut self) -> usize {
@@ -140,40 +317,121 @@ impl Order {
             if let TopDecl::Module(module) = decl {
                 self.modules(&module.decls);
                 self.module(&module.decls.iter().collect::<Vec<_>>());
+                let place = self.module_starts.len();
+                self.modules
+                    .extend(module.name.iter().map(|name| (name.span, place)));
             }
         }
     }
 
     fn module(&mut self, decls: &[&TopDecl]) {
+        self.module_starts.push(self.next_rank + 1);
+        self.empty_exports(decls);
         self.resolver_parts(decls);
-        for member in decls.iter().filter(|decl| is_member(decl)) {
-            self.rewriter_region(member);
+        self.empty_datatypes(decls);
+        for at in late_regions(decls) {
+            let rank = self.rank();
+            let regions = self.loop_regions.entry(at.file.source()).or_default();
+            regions.push((at.start, rank));
         }
+        let own = decls.iter().copied().filter(|decl| is_member(decl));
+        for member in own.chain(decls.iter().flat_map(|decl| type_parts(decl).1)) {
+            self.only_member(Phase::OnlyMembers, member);
+            self.time_limit(member);
+        }
+        for at in late_regions(decls) {
+            let rank = self.rank();
+            let regions = self.rewriter_regions.entry(at.file.source()).or_default();
+            regions.push((at.start, rank));
+        }
+    }
+
+    fn module_warning(&mut self, phase: Phase, span: Span, message: impl Into<String>) {
+        let rank = self.rank();
+        self.module_warnings
+            .push((phase, rank, Diagnostic::warning(span, message)));
+    }
+
+    /// An export set without a name in it, if a member has the name of the set.
+    fn empty_exports(&mut self, decls: &[&TopDecl]) {
+        let names: HashSet<&str> = (decls.iter())
+            .filter_map(|decl| match decl {
+                TopDecl::Function(d) => Some(d.name.name.as_str()),
+                TopDecl::Method(d) => d.name.as_ref().map(|name| name.name.as_str()),
+                TopDecl::Const(d) => Some(d.name.name.as_str()),
+                _ => None,
+            })
+            .collect();
         for decl in decls {
-            if let TopDecl::Iterator(iterator) = decl {
-                self.rewriter_region_at(iterator.span);
-            }
-            for member in type_parts(decl).1 {
-                self.rewriter_region(member);
+            if let TopDecl::Export(export) = decl
+                && let Some(name) = &export.name
+                && export.extends.is_empty()
+                && export.provides.is_empty()
+                && export.reveals.is_empty()
+                && names.contains(name.name.as_str())
+            {
+                self.module_warning(Phase::Exports, name.span, "this export set is empty (did you perhaps forget the 'provides' or 'reveals' keyword?)");
             }
         }
     }
 
-    fn rewriter_region(&mut self, member: &TopDecl) {
-        let at = match member {
-            TopDecl::Function(d) => d.span,
-            TopDecl::Method(d) => d.span,
+    fn empty_datatypes(&mut self, decls: &[&TopDecl]) {
+        for decl in decls {
+            if let TopDecl::Datatype(datatype) = decl
+                && self.empty_datatypes.contains(&datatype.span)
+            {
+                let name = &datatype.name.name;
+                self.module_warning(Phase::Datatypes, datatype.name.span, format!("because of cyclic dependencies among constructor argument types, no instances of datatype '{name}' can be constructed"));
+            }
+        }
+    }
+
+    fn time_limit(&mut self, member: &TopDecl) {
+        let (attrs, at) = match member {
+            TopDecl::Function(d) => (&d.attrs, d.name.span),
+            TopDecl::Method(d) => (&d.attrs, d.name.as_ref().map_or(d.span, |name| name.span)),
             _ => return,
         };
-        self.rewriter_region_at(at);
+        let limit = self.limit;
+        let has_multiplier = attrs.iter().any(|attr| {
+            attr.name == "timeLimitMultiplier"
+                && matches!(&attr.args[..], [Expr::IntLit(value, _)] if value.trim_matches('0') != "")
+        });
+        if has_multiplier && attrs.iter().any(|attr| attr.name == limit) {
+            self.module_warning(
+                Phase::Limits,
+                at,
+                format!("timeLimitMultiplier annotation overrides {limit} annotation"),
+            );
+        }
     }
 
-    fn rewriter_region_at(&mut self, at: Span) {
-        let rank = self.rank();
-        self.rewriter_regions
-            .entry(at.file.source())
-            .or_default()
-            .push((at.start, rank));
+    /// A member with `{:only}`. Dafny reports it in two steps.
+    fn only_member(&mut self, phase: Phase, member: &TopDecl) {
+        let attrs = match member {
+            TopDecl::Function(d) => &d.attrs,
+            TopDecl::Method(d) => &d.attrs,
+            TopDecl::Const(d) => &d.attrs,
+            _ => return,
+        };
+        let is_only = |attr: &&Attribute| {
+            attr.name
+                == if attr.is_at_attr {
+                    "VerifyOnly"
+                } else {
+                    "only"
+                }
+        };
+        if let Some(attr) = attrs.iter().find(is_only) {
+            self.module_warning(phase, attr_name_span(attr), "Members with @VerifyOnly temporarily disable the verification of other members in the entire file");
+            if let Some(arg) = attr.args.first() {
+                self.module_warning(
+                    phase,
+                    expr_span(arg),
+                    "@VerifyOnly on members does not support arguments",
+                );
+            }
+        }
     }
 
     /// The parts of one module. Its members outside a type come before its types.
@@ -204,8 +462,12 @@ impl Order {
                 }
             }
         }
-        for decl in members().filter(|decl| !matches!(decl, TopDecl::Const(_))) {
-            self.member(decl);
+        for decl in members() {
+            if matches!(decl, TopDecl::Const(_)) {
+                self.only_member(Phase::Resolver, decl);
+            } else {
+                self.member(decl);
+            }
         }
         for decl in decls.iter().filter(is_type) {
             self.second_part(decl);
@@ -243,6 +505,8 @@ impl Order {
         for member in type_parts(decl).1 {
             if self.refresh || !matches!(member, TopDecl::Const(_)) {
                 self.member(member);
+            } else {
+                self.only_member(Phase::Resolver, member);
             }
         }
     }
@@ -254,6 +518,9 @@ impl Order {
     }
 
     fn member(&mut self, decl: &TopDecl) {
+        if self.refresh || !matches!(decl, TopDecl::Const(_)) {
+            self.only_member(Phase::Resolver, decl);
+        }
         match decl {
             TopDecl::Const(d) => self.region(d.span),
             TopDecl::Function(d) => {
@@ -265,6 +532,14 @@ impl Order {
                 if let Some(body) = &d.by_method {
                     self.region(body.span);
                 }
+                if matches!(
+                    d.kind,
+                    FunctionKind::LeastPredicate | FunctionKind::GreatestPredicate
+                ) {
+                    let body = d.body.iter().map(expr_span);
+                    let parts = d.specs.iter().map(clause_span).chain(body).collect();
+                    self.prefix_copy(Phase::Resolver, parts, Vec::new());
+                }
             }
             TopDecl::Method(d) => {
                 self.region(d.span);
@@ -272,9 +547,50 @@ impl Order {
                 if let Some(body) = &d.body {
                     self.region(body.span);
                 }
+                self.prefix_lemma(d);
             }
             _ => {}
         }
+    }
+
+    fn prefix_copy(&mut self, phase: Phase, parts: Vec<Span>, hidden: Vec<(String, Span)>) {
+        let rank = self.rank();
+        self.prefix_copies.push(PrefixCopy {
+            phase,
+            rank,
+            parts,
+            hidden,
+        });
+    }
+
+    /// The body of a prefix lemma, and the clauses that depend on the kind, come later.
+    fn prefix_lemma(&mut self, lemma: &MethodDecl) {
+        let is_least = match lemma.kind {
+            MethodKind::LeastLemma => true,
+            MethodKind::GreatestLemma => false,
+            _ => return,
+        };
+        let is_late = |spec: &&SpecClause| match spec {
+            SpecClause::Requires { .. } => is_least,
+            SpecClause::Ensures { .. } => !is_least,
+            _ => false,
+        };
+        let (late, early): (Vec<_>, Vec<_>) = lemma.specs.iter().partition(is_late);
+        self.prefix_copy(
+            Phase::Resolver,
+            early.into_iter().map(clause_span).collect(),
+            Vec::new(),
+        );
+        let body = lemma.body.iter().map(|body| body.span);
+        let late = late.into_iter().map(clause_span).chain(body).collect();
+        let warns = attr_bool(&lemma.attrs, "warnShadowing").unwrap_or(self.warn_shadowing)
+            && lemma.body.is_some()
+            && !matches!(&lemma.k_type, Some(TypeExpr::Primitive(name, _)) if name == "nat");
+        let names = lemma.params.iter().filter_map(|param| param.name.as_ref());
+        let hidden = names
+            .filter(|_| warns)
+            .map(|name| (name.name.clone(), name.span));
+        self.prefix_copy(Phase::Prefixes, late, hidden.collect());
     }
 
     /// The clauses in the order of Dafny. A method resolves `ensures` after `decreases`, when
@@ -292,13 +608,7 @@ impl Order {
         let mut ordered: Vec<&SpecClause> = specs.iter().collect();
         ordered.sort_by_key(|spec| place(spec));
         for spec in ordered {
-            let (SpecClause::Requires { span, .. }
-            | SpecClause::Reads { span, .. }
-            | SpecClause::Modifies { span, .. }
-            | SpecClause::Decreases { span, .. }
-            | SpecClause::Ensures { span, .. }
-            | SpecClause::Invariant { span, .. }) = spec;
-            self.region(*span);
+            self.region(clause_span(spec));
         }
     }
 
@@ -322,6 +632,16 @@ impl Order {
     }
 }
 
+const fn clause_span(spec: &SpecClause) -> Span {
+    let (SpecClause::Requires { span, .. }
+    | SpecClause::Reads { span, .. }
+    | SpecClause::Modifies { span, .. }
+    | SpecClause::Decreases { span, .. }
+    | SpecClause::Ensures { span, .. }
+    | SpecClause::Invariant { span, .. }) = spec;
+    *span
+}
+
 fn same_name(a: &Ident, b: &Ident) -> bool {
     a.name == b.name
 }
@@ -343,14 +663,4 @@ fn type_parts(decl: &TopDecl) -> (&[TypeParam], &[TopDecl]) {
         TopDecl::Newtype(d) => (&d.type_params, &d.members),
         _ => (&[], &[]),
     }
-}
-
-/// Does Dafny resolve the body of the function two times? It copies the body of an extreme
-/// predicate to the prefix predicate.
-#[must_use]
-pub const fn has_prefix_copy(kind: FunctionKind) -> bool {
-    matches!(
-        kind,
-        FunctionKind::LeastPredicate | FunctionKind::GreatestPredicate
-    )
 }

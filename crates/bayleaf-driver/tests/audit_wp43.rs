@@ -59,6 +59,11 @@ fn ext_1_warn_shadowing() {
 }
 
 #[test]
+fn ext_23_resolver_warnings() {
+    check("warnings");
+}
+
+#[test]
 fn ext_1_warn_missing_constructor_parentheses() {
     check("parens");
 }

@@ -143,7 +143,16 @@ pub struct ResolverCtx {
     pub general_newtypes: bool,
     pub referrers: bool,
     pub allow_axioms: bool,
+    pub allow_external_contracts: bool,
     pub warn_shadowing: bool,
+    /// The warnings about the clauses of members without a body, with the places of the members.
+    pub clause_warnings: Vec<(Span, Diagnostic)>,
+    /// The warnings about `{:induction}`.
+    pub induction_warnings: Vec<Diagnostic>,
+    /// The statements of the form `assert!(..)`.
+    pub negated_asserts: HashSet<Span>,
+    /// The quantifiers of the form `exists x :: A ==> B`.
+    pub exists_implications: HashSet<Span>,
     pub enforce_determinism: bool,
     /// With `--warn-missing-constructor-parentheses`, the patterns that need parentheses, as text.
     pub bare_patterns: Option<HashMap<Span, String>>,
@@ -202,7 +211,12 @@ impl ResolverCtx {
             general_newtypes: false,
             referrers: false,
             allow_axioms: false,
+            allow_external_contracts: false,
             warn_shadowing: false,
+            clause_warnings: Vec::new(),
+            induction_warnings: Vec::new(),
+            negated_asserts: HashSet::new(),
+            exists_implications: HashSet::new(),
             enforce_determinism: false,
             bare_patterns: None,
             included_files: HashSet::new(),
