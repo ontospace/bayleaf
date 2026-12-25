@@ -7901,7 +7901,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
     }
     ctx.in_codatatype_ctor = was_co && callee_abstemious;
     for a in args {
-        wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+        wf_argument(ctx, expr.span, a, env, current_fn, fuel, out);
     }
     ctx.in_codatatype_ctor = was_co;
 
@@ -8244,6 +8244,30 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
     ctx.in_codatatype_ctor = prev_co;
 }
 
+/// Checks an argument of the call at `call`. A text outside the call is the default value of the
+/// parameter. If a refining module inherits it, Dafny does not check again that it terminates.
+fn wf_argument<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    call: Span,
+    arg: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    let start = out.len();
+    wf_expr_inner(ctx, arg, env, current_fn, fuel, out);
+    let is_default =
+        arg.span.file != call.file || arg.span.start < call.start || call.end < arg.span.end;
+    if is_default && arg.span.is_copy() {
+        for item in out.iter_mut().skip(start) {
+            if let WfItem::Forced(at, message, goal) = item {
+                *item = WfItem::Assert(*at, std::mem::take(message), goal.clone());
+            }
+        }
+    }
+}
+
 fn wf_expr_inner_body<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -8451,7 +8475,7 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
             let prev = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = prev || is_co_ctor;
             for x in xs {
-                wf_expr_inner(ctx, x, env, current_fn, fuel, out);
+                wf_argument(ctx, expr.span, x, env, current_fn, fuel, out);
             }
             ctx.in_codatatype_ctor = prev;
         }
