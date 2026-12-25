@@ -358,7 +358,7 @@ fn check_expr_sem(
                 diags.push((
                     expr.span,
                     format!(
-                        "ghost variables such as {name} are allowed only in specification contexts"
+                        "ghost variables such as {name} are allowed only in specification contexts. {name} was inferred to be ghost based on its declaration or initialization."
                     ),
                 ));
             }

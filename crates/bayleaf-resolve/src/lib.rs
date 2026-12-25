@@ -69,6 +69,7 @@ pub fn resolve_units(
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
     crate::validate::validate_program(&mut ctx, &pending, opts);
+    crate::validate::skip_dependent_modules(&mut ctx, &pending, units);
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
     ctx.program.warnings = ctx.warnings;

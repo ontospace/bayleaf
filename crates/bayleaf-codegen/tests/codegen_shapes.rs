@@ -424,7 +424,7 @@ method Main() {
     }
 
     let unbounded = r"
-method Main() {
+method Main() decreases * {
   var i := 0;
   for k := 0 to * {
     i := i + 1;

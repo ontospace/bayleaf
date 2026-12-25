@@ -1,10 +1,13 @@
 mod bounds;
 mod casts;
 mod decls;
+mod duplicate_names;
 mod exprs;
 mod frames;
 mod ghost;
 mod meta;
+mod overrides;
+mod skipped_modules;
 mod stmts;
 mod termination;
 mod traits;
@@ -12,6 +15,7 @@ mod types;
 mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
+pub use skipped_modules::skip_dependent_modules;
 
 use std::collections::HashSet;
 
@@ -43,10 +47,17 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .collect();
     cast_errors
         .retain(|(span, _)| !failed_declarations.contains(&pending.module_spans.module_at(*span)));
+    let nullable_errors = traits::check_nullable_traits(ctx, &meta);
+    meta.fail_modules(&nullable_errors);
+    diags.extend(nullable_errors);
     let termination_errors = termination::validate_termination(ctx, pending);
     meta.fail_modules(&termination_errors);
     diags.extend(termination_errors);
-    let member_errors = traits::check_implementations(ctx, pending);
+    let mut member_errors = overrides::check_implementations(ctx, pending);
+    let redeclared = member_errors.iter().map(|(span, _)| *span).collect();
+    member_errors.extend(overrides::check_signatures(ctx, pending, &redeclared));
+    member_errors
+        .retain(|(span, _)| !failed_declarations.contains(&pending.module_spans.module_at(*span)));
     meta.fail_modules(&member_errors);
     diags.extend(member_errors);
     let frame_errors = frames::validate_frames(ctx, pending, &meta);

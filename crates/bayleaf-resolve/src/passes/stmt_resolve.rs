@@ -3894,9 +3894,11 @@ fn resolve_hide_or_reveal_stmt(
                         if !is_reveal {
                             hide_all = true;
                         }
-                    } else if !ctx.included_files.contains(&span.file) {
-                        ctx.error(id.span, format!("unresolved identifier: {}", id.name));
+                    } else {
+                        report_not_revealable(ctx, scope, t);
                     }
+                } else {
+                    report_not_revealable(ctx, scope, t);
                 }
             }
         }
@@ -5187,7 +5189,7 @@ fn resolve_method_callee(
                     return Some((mid, None, None, Vec::new()));
                 }
                 if !shadowed_by_local
-                    && let Some(raw_t_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
+                    && let Some(raw_t_mod) = ctx.visible_module_path(scope.mod_idx, &mod_path)
                 {
                     let t_mod = ctx.effective_mod_view(scope.mod_idx, raw_t_mod);
                     if let Some(val) = ctx.lookup_value_in_mod(t_mod, &member.name) {
@@ -5621,7 +5623,7 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
     let target_mod = if segs.len() == 1 {
         scope.mod_idx
     } else {
-        let Some(tm) = ctx.lookup_module_path(scope.mod_idx, &segs[..segs.len() - 1]) else {
+        let Some(tm) = ctx.visible_module_path(scope.mod_idx, &segs[..segs.len() - 1]) else {
             return RevealLookup::Missing;
         };
         tm
@@ -5637,6 +5639,32 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
             })
             .map_or(RevealLookup::Missing, RevealLookup::Def),
         _ => RevealLookup::Missing,
+    }
+}
+
+/// Reports the error for a target of `reveal` or `hide` that is not a function or constant.
+fn report_not_revealable(ctx: &mut ResolverCtx, scope: &LocalScope, target: &Expr) {
+    // Dafny forgets the name if there are parentheses after it.
+    let (target, is_call) = match target {
+        Expr::Call { callee, .. } | Expr::Apply { callee, .. } => (callee.as_ref(), true),
+        _ => (target, false),
+    };
+    let position = reveal_expr_span(target);
+    if ctx.included_files.contains(&position.file) {
+        return;
+    }
+    let errors = ctx.diagnostics.len();
+    let resolved = resolve_expr(ctx, &mut scope.clone(), target, None);
+    if ctx.diagnostics.len() == errors
+        && let TypedExprKind::Local(_, name) = &resolved.kind
+    {
+        let name = if is_call { "" } else { name };
+        ctx.error(
+            position,
+            format!(
+                "cannot reveal '{name}' because no revealable constant, function, assert label, or requires label in the current scope is named '{name}'"
+            ),
+        );
     }
 }
 
