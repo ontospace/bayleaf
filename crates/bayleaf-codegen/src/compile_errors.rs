@@ -73,6 +73,11 @@ pub fn finish(
     mut refusals: Vec<Refusal>,
 ) -> Result<String, String> {
     let target = opts.target;
+    let mut messages = replacement_errors(cp, &opts.outline);
+    if !messages.is_empty() {
+        messages.push(ABORTED.to_owned());
+        return Err(messages.join("\n"));
+    }
     let outline = &*opts.outline.emitted_by(target);
     refusals.extend(outline_refusals(cp, outline, target));
     let order = |r: &Refusal| (outline.place(r.at), EMIT, r.at.start);
@@ -93,7 +98,6 @@ pub fn finish(
         findings.retain(|f| f.order < end);
     }
 
-    let mut messages = Vec::new();
     if !opts.test_mode {
         // `dafny test` makes its own main method.
         messages.extend(opts.outline.main_errors(cp).iter().map(|d| cp.render(d)));
@@ -121,6 +125,26 @@ pub fn finish(
         return generated;
     }
     Err(messages.join("\n"))
+}
+
+/// The errors for replaceable modules without a replacement, and for the names of replacements.
+fn replacement_errors(cp: &CompiledProgram<'_>, outline: &Outline) -> Vec<String> {
+    let mut errors = Vec::new();
+    for module in &outline.modules {
+        let Some(at) = module.at else { continue };
+        if module.is_replacement && matches!(module.extern_args.first(), Some(Some(_))) {
+            let message = "inside a module that replaces another, {:extern} attributes may only be used without arguments";
+            errors.push(cp.render(&Diagnostic::error(at, message)));
+        }
+        if module.is_replaceable && !cp.program.replaced_modules.contains(&module.path) {
+            let name = module.path.last().map_or("", String::as_str);
+            let message = format!(
+                "when producing executable code, replaceable modules must be replaced somewhere in the program. For example, `module {name}Impl replaces {name} {{ ... }}`"
+            );
+            errors.push(cp.render(&Diagnostic::error(at, message)));
+        }
+    }
+    errors
 }
 
 /// The refusals that depend on declarations only.
@@ -328,14 +352,8 @@ fn shared_errors(cp: &CompiledProgram<'_>, outline: &Outline) -> Vec<Finding> {
         if !module.is_compiled {
             continue;
         }
-        // An inherited declaration has no location in this module.
-        let related = |is_inherited: bool| module.at.filter(|_| is_inherited);
-        let mut add = |order, at, message: &str, inherited| {
-            let mut error = Diagnostic::error(at, message);
-            if let Some(module) = related(inherited) {
-                error = error.with_related(module, "refining module");
-            }
-            let message = cp.render(&error);
+        let mut add = |order, at, message: &str| {
+            let message = cp.render(&Diagnostic::error(at, message));
             found.push(Finding { order, message });
         };
         for (i, member) in module.members.iter().enumerate() {
@@ -358,13 +376,13 @@ fn shared_errors(cp: &CompiledProgram<'_>, outline: &Outline) -> Vec<Finding> {
                 if !ty.is_extern {
                     let text = "cannot be compiled; perhaps make it a type synonym or use :extern.";
                     let message = format!("Abstract type ('{name}') {text}");
-                    add((place, MISSING_BODY, 0), ty.at, &message, ty.is_inherited);
+                    add((place, MISSING_BODY, 0), ty.at, &message);
                 }
                 continue;
             }
             if ty.kind == TypeKind::Iterator && !ty.has_body {
                 let message = format!("iterator {name} has no body");
-                add((place, MISSING_BODY, 0), ty.at, &message, ty.is_inherited);
+                add((place, MISSING_BODY, 0), ty.at, &message);
             }
             for (i, member) in ty.members.iter().enumerate() {
                 let place = Place(m, t + 1, i + 1);
@@ -375,8 +393,8 @@ fn shared_errors(cp: &CompiledProgram<'_>, outline: &Outline) -> Vec<Finding> {
     found
 }
 
-/// Adds an error with its order, location and text, and whether the declaration is inherited.
-type AddError<'a> = dyn FnMut((Place, u8, u32), Span, &str, bool) + 'a;
+/// Adds an error with its order, location and text.
+type AddError<'a> = dyn FnMut((Place, u8, u32), Span, &str) + 'a;
 
 fn member_errors(
     cp: &CompiledProgram<'_>,
@@ -425,12 +443,7 @@ fn member_errors(
             .then(|| format!("{what} {name} has no body so it cannot be compiled"))
     };
     if let Some(message) = message {
-        add(
-            (place, MISSING_BODY, 0),
-            member.at,
-            &message,
-            member.is_inherited,
-        );
+        add((place, MISSING_BODY, 0), member.at, &message);
     }
 
     let mut visitor = BodyErrors {
@@ -443,16 +456,15 @@ fn member_errors(
         such_that: None,
         is_rust: false,
     };
-    if let Some(f) = bodies.functions.get(&member.body_at) {
+    if let Some(f) = bodies.functions.get(&key) {
         visitor.function(f);
     }
-    if let Some(m) = bodies.methods.get(&member.body_at) {
+    if let Some(m) = bodies.methods.get(&key) {
         visitor.method(m);
     }
-    let has_inherited_body = member.is_inherited || member.body_at != key;
     for (stage, errors) in [(EMIT, visitor.arrays), (VISIT, visitor.loops)] {
         for (at, message) in errors {
-            add((place, stage, at.start), at, message, has_inherited_body);
+            add((place, stage, at.start), at, message);
         }
     }
 }
@@ -1001,12 +1013,6 @@ impl Outline {
         let Some((ty, main)) = choice.method else {
             return errors;
         };
-        let module_of = |member: &Member| {
-            let is_same = |m: &Member| std::ptr::eq(m, member);
-            self.methods(is_same)
-                .next()
-                .and_then(|(module, _, _)| module.at)
-        };
         for other in &choice.others {
             let more = if choice.is_marked {
                 "More than one method is marked {:main}".to_owned()
@@ -1015,11 +1021,7 @@ impl Outline {
             };
             let first = cp.location(main.at);
             let message = format!("{more}. First declaration appeared at {first}.");
-            let mut error = Diagnostic::error(other.at, message);
-            if let Some(module) = module_of(other).filter(|_| other.is_inherited) {
-                error = error.with_related(module, "refining module");
-            }
-            errors.push(error);
+            errors.push(Diagnostic::error(other.at, message));
         }
         if !choice.others.is_empty() {
             return errors;

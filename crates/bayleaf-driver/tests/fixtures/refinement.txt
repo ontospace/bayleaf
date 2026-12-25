@@ -1,3 +1,590 @@
+==== copies a_abs_cls_repl
+abstract module A { type T { function V(): int } function G(t: T): int { t.V() } }
+module B refines A { class T { function V(): int { 5 } constructor() {} } method K() { var t := new T(); assert G(t) == 5; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_abs_import
+abstract module A { type T function F(t: T): int { 3 } }
+module A1 refines A { type T = int }
+abstract module P { import I : A method M(t: I.T) returns (r: int) ensures r == I.F(t) { r := I.F(t); } }
+module Q refines P { import I = A1 method K() { var x := M(3); assert x == 3; } }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_chain
+abstract module A { function F(): int method M() returns (r: int) ensures r >= F() { r := F(); } }
+abstract module B refines A { function H(): int { F() } method M... { ...; r := r + 1; } }
+module C refines B { function F(): int { 8 } method M... { ...; assert r == 9; } method K() { var x := M(); assert x >= 8; assert H() == 8; } }
+----
+<stdin>(2,73): Warning: the ... refinement feature in statements is deprecated
+<stdin>(3,62): Warning: the ... refinement feature in statements is deprecated
+<stdin>(2,75): Error: refinement method cannot assign to variable defined in parent module ('r')
+1 resolution/type errors detected in <stdin>
+==== copies a_class
+abstract module A { function F(): int class C { var x: int method M() modifies this ensures x == F() { x := F(); } constructor () ensures x == F() { x := F(); } } }
+module B refines A { function F(): int { 3 } method K() { var c := new C(); assert c.x == 3; c.M(); assert c.x == 3; } }
+----
+Dafny program verifier finished with 3 verified, 0 errors
+==== copies a_const
+abstract module A { const k: int
+  function G(): int { k } method M() returns (r: int) ensures r == k { r := G(); } }
+module B refines A { const k: int := 5 method K() { var x := M(); assert x == 5; } }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_cycle
+module A refines B { }
+module B refines A { }
+----
+<stdin>(1,7): Error: module definition contains a cycle (note: parent modules implicitly depend on submodules): module A -> module B -> module A
+1 resolution/type errors detected in <stdin>
+==== copies a_default
+abstract module A { function F(): int }
+module B refines A { function F(): int { 3 } }
+import opened B
+method Main() { assert F() == 3; }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_dt_member
+abstract module A { function F(): int datatype D = X | Y { function G(): int { F() } method M() returns (r: int) ensures r == F() { r := G(); } } newtype W = x: int | 0 <= x < 9 { function G(): int { F() } } type S { function G(): int { F() } } }
+module B refines A { function F(): int { 3 } method T() { assert X.G() == 3; assert (4 as W).G() == 3; } method U(s: S) { assert s.G() == 3; } }
+----
+Dafny program verifier finished with 4 verified, 0 errors
+==== copies a_dupname
+abstract module A { method M() { } function K(): int }
+module B refines A { const K: int := 3 }
+----
+<stdin>(2,27): Error: a const declaration (K) in a refining class (_default) must replace a const in the refinement base
+1 resolution/type errors detected in <stdin>
+==== copies a_err_in_parent
+abstract module A { method M() { assert 1 == 2; } function F(): int }
+module B refines A { function F(): int { 3 } }
+----
+<stdin>(1,33): Error: assertion might not hold
+Dafny program verifier finished with 0 verified, 1 error
+==== copies a_export
+abstract module A { export E provides F reveals H function F(): int function H(): int { F() } }
+module B refines A { export E... provides K function F(): int { 3 } function K(): int { 2 } }
+module C { import B`E method T() { assert B.H() == B.F(); } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_export3
+abstract module A { export provides F function F(): int function H(): int { F() } }
+module B refines A { export reveals * function F(): int { 3 } }
+module C { import B method T() { assert B.H() == 3; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_extreme
+abstract module A { function F(x: int): int least predicate P(x: int) { x == 0 || P(F(x)) } greatest lemma L(x: int) ensures true { } lemma I(k: nat, x: int) requires P(x) ensures true { } }
+module B refines A { function F(x: int): int { x - 1 } lemma T() ensures P(1) { assert F(1) == 0; } }
+----
+Dafny program verifier finished with 3 verified, 0 errors
+==== copies a_forall
+abstract module A { ghost predicate P(x: int) lemma L(x: int) ensures P(x) lemma All() ensures forall x :: P(x) { forall x ensures P(x) { L(x); } } method W(n: nat) { var i := 0; while i < n invariant i <= n { i := i + 1; } } }
+module B refines A { ghost predicate P(x: int) { x == x } lemma L(x: int) { } }
+----
+Dafny program verifier finished with 3 verified, 0 errors
+==== copies a_fun
+abstract module A { function F(): int function G(): int { F() + 1 } lemma L() ensures G() == F() + 1 {} }
+module B refines A { function F(): int { 3 } lemma K() ensures G() == 4 {} }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_ghostvar
+abstract module A { ghost predicate Inv(s: seq<int>) method Add(s: seq<int>, x: int) returns (r: seq<int>) requires Inv(s) ensures Inv(r) }
+module B refines A { ghost predicate Inv(s: seq<int>) { |s| > 0 } method Add(s: seq<int>, x: int) returns (r: seq<int>) { r := s + [x]; } }
+module C refines B { method Add(s: seq<int>, x: int) returns (r: seq<int>) ensures |r| > |s| { ...; } }
+----
+<stdin>(3,98): Warning: the ... refinement feature in statements is deprecated
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_imp_in_parent
+module L { function G(): int { 4 } }
+abstract module A { import L function F(): int function H(): int { L.G() + F() } }
+module B refines A { function F(): int { L.G() } method K() { assert H() == 8; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_imp_opened
+module L { function G(): int { 4 } }
+abstract module A { import opened L function F(): int function H(): int { G() + F() } }
+module B refines A { function F(): int { G() } method K() { assert H() == 8; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_imp_opened2
+module L { function G(): int { 4 } }
+abstract module A { import opened L function F(): int function H(): int { G() + F() } }
+module B refines A { function F(): int { 3 } function G(): int { 5 } method K() { assert H() == 8; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_later_parent
+module B refines A { function F(): int { 3 } method K() { assert H() == 3; } }
+abstract module A { function F(): int function H(): int { F() } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_later_user
+module U { import B method T() { assert B.H() == 3; } }
+module B refines A { function F(): int { 3 } }
+abstract module A { function F(): int function H(): int { F() } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_nested
+abstract module A { function F(): int module I { function G(): int { 3 } method W() { assert G() == 3; } } function H(): int { I.G() + F() } }
+module B refines A { function F(): int { 1 } method K() { assert H() == 4; assert I.G() == 3; } }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_nested_child
+module O { abstract module A { function F(): int function H(): int { F() } } module B refines A { function F(): int { 3 } } method T() { assert B.H() == 3; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_opaque
+abstract module A { function F(): int opaque function H(): int { F() } }
+module B refines A { function F(): int { 3 } method T() { reveal H(); assert H() == 3; } method U() { assert H() == 3; } }
+----
+<stdin>(2,102): Error: assertion might not hold
+Dafny program verifier finished with 1 verified, 1 error
+==== copies a_parent_alias
+module O { abstract module A { function F(): int function H(): int { F() } } }
+module P { import Q = O.A module B refines Q { function F(): int { 3 } method T() { assert H() == 3; } } }
+----
+<stdin>(2,22): Error: a compiled module (P) is not allowed to import an abstract module (O.A)
+1 resolution/type errors detected in <stdin>
+==== copies a_parent_qual
+module O { abstract module A { function F(): int function H(): int { F() } } }
+module B refines O.A { function F(): int { 3 } method T() { assert H() == 3; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_static_const
+abstract module A { class C { static const k: int := 3 const j: int static function F(): int { k } } function G(): int { C.F() + C.k } }
+module B refines A { method T() { assert G() == 6; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== copies a_subset
+abstract module A { const lim: int
+  type S = x: int | x < lim witness * newtype N = x: int | 0 <= x < 10 function Q(s: S): int { s } }
+module B refines A { const lim: int := 5 method K(s: S) { assert s < 5; assert Q(s) < 5; var n: N := 3; } }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_two
+abstract module A { function F(): int function H(): int { F() } }
+module B refines A { function F(): int { 3 } }
+module C refines A { function F(): int { 4 } }
+method T() { assert B.H() == 3 && C.H() == 4; assert B.F() == C.F(); }
+----
+<stdin>(4,46): Error: assertion might not hold
+Dafny program verifier finished with 0 verified, 1 error
+==== copies a_type
+abstract module A { type T(0,==)
+  function Id(t: T): T { t } method M(t: T) returns (r: T) ensures r == t { r := Id(t); } }
+module B refines A { type T = int method K() { var x := M(4); assert x == 4; var y: int := Id(6); assert y == 6; } }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== copies a_unknown
+module A refines Z { function F(): int { 3 } }
+----
+<stdin>(1,17): Error: module Z named as refinement base does not exist
+1 resolution/type errors detected in <stdin>
+==== copies a_warn
+abstract module A { method M(x: int) { var x := 3; assume x == 3; } function F(): int }
+module B refines A { function F(): int { 3 } }
+----
+<stdin>(1,51): Warning: assume statement has no {:axiom} annotation
+<stdin>(1,51): Warning: assume statement has no {:axiom} annotation
+<stdin>(2,7): Related location: refining module
+Dafny program verifier finished with 0 verified, 0 errors
+==== merge w_1
+abstract module A { class C { var a: int method I(c: C) modifies c { } method J() modifies this { } } method M(c: C) modifies c { var x: C; print 1; } }
+module B refines A { method M(c: C) { var d := new C.I(c); var e := new C.J(); ...; if * { var h := new C.I(c); } } }
+----
+<stdin>(2,82): Warning: the ... refinement feature in statements is deprecated
+<stdin>(2,47): Error: assignment RHS in refinement method is not allowed to affect previously defined state
+<stdin>(2,100): Error: assignment RHS in refinement method is not allowed to affect previously defined state
+2 resolution/type errors detected in <stdin>
+==== merge w_2
+abstract module A { class C { var a: int method I(c: C) modifies c { } method J() modifies this { } } method M(c: C) modifies c { var x: C; print 1; } }
+module B refines A { method M(c: C) { var x := new C.I(c); ...; } }
+----
+<stdin>(2,62): Warning: the ... refinement feature in statements is deprecated
+Dafny program verifier finished with 1 verified, 0 errors
+==== merge b_abs_kind
+abstract module A { type T(0) type U(!new) type V(00) type W(==) }
+module B refines A { class T { } class U { } type V = x: int | false type W = int -> int }
+----
+<stdin>(2,27): Error: to be a refinement of abstract type 'A.T' declared with (0), class 'B.T' must support auto-initialization
+<stdin>(2,39): Error: to be a refinement of abstract type 'A.U' declared with (!new), class 'B.U' must contain no references
+<stdin>(2,74): Error: to be a refinement of abstract type 'A.W' declared with (==), type synonym 'B.W' must support equality
+3 resolution/type errors detected in <stdin>
+==== merge b_abs_kind2
+abstract module A { type T(0) type U(!new) type V(00) type W(==) }
+module B refines A { datatype T = T(T0) type T0 type U = object? type V = nat trait W { } }
+----
+<stdin>(2,30): Error: to be a refinement of abstract type 'A.T' declared with (0), datatype 'B.T' must support auto-initialization
+<stdin>(2,53): Error: to be a refinement of abstract type 'A.U' declared with (!new), type synonym 'B.U' must contain no references
+2 resolution/type errors detected in <stdin>
+==== merge b_abs_members
+abstract module A { type T { function F(): int } }
+module B refines A { type T = int }
+----
+<stdin>(2,26): Error: a type synonym (T) cannot declare members, so it cannot refine an abstract type with members
+1 resolution/type errors detected in <stdin>
+==== merge b_abs_params
+abstract module A { type U<X> type V type W<X(==)> type Z<+X> }
+module B refines A { type U = int datatype V<T> = V datatype W<X> = W datatype Z<X> = Z }
+----
+<stdin>(2,26): Error: type 'U' is declared with a different number of type parameters (0 instead of 1) than the corresponding type in the module it refines
+<stdin>(2,43): Error: datatype 'V' is declared with a different number of type parameters (1 instead of 0) than the corresponding datatype in the module it refines
+<stdin>(2,63): Error: type parameter 'X' is not allowed to change the requirement of supporting equality
+<stdin>(2,81): Error: type parameter 'X' is not allowed to change variance (here, from '+' to '=')
+4 resolution/type errors detected in <stdin>
+==== merge b_body
+abstract module A { function F(): int { 3 } predicate P() { true } method M() { } }
+module B refines A { function F(): int { 3 } predicate P() { true } method M() { } }
+----
+<stdin>(2,30): Error: a refining function is not allowed to extend/change the body
+<stdin>(2,55): Error: a refining predicate is not allowed to extend/change the body
+2 resolution/type errors detected in <stdin>
+==== merge b_chain_warn
+abstract module A { method M(x: int) { assume x == 3; } }
+abstract module B refines A { }
+module C refines B { method M(x: int) { ...; assume x == 5; } }
+----
+<stdin>(3,43): Warning: the ... refinement feature in statements is deprecated
+<stdin>(1,39): Warning: assume statement has no {:axiom} annotation
+<stdin>(1,39): Warning: assume statement has no {:axiom} annotation
+<stdin>(2,16): Related location: refining module
+<stdin>(1,39): Warning: assume statement has no {:axiom} annotation
+<stdin>(3,7): Related location: refining module
+<stdin>(3,45): Warning: assume statement has no {:axiom} annotation
+Dafny program verifier finished with 0 verified, 0 errors
+==== merge b_cls_nodots
+abstract module A { class D { } newtype N = int  trait T {} type S = x: int | x > 0 witness 3 }
+module B refines A { class D { } newtype N = int trait T {} type S = x: int | x > 0 witness 3 }
+----
+<stdin>(2,27): Error: to redeclare and refine declaration 'D' from module 'A', you must use the refining (`...`) notation
+<stdin>(2,41): Error: to redeclare and refine declaration 'N' from module 'A', you must use the refining (`...`) notation
+<stdin>(2,55): Error: to redeclare and refine declaration 'T' from module 'A', you must use the refining (`...`) notation
+<stdin>(2,65): Error: a type synonym (S) is not allowed to replace a subset type from the refined module (A), even if it denotes the same type
+4 resolution/type errors detected in <stdin>
+==== merge b_const
+abstract module A { const a: int const b: int := 3 const c := 3 ghost const d: int const e: int ghost const f: int := 3 const g: int }
+module B refines A { const a: bool := true const b: int := 4 const c: int const d: int const e: int const f: int := 5 const g := 7 }
+----
+<stdin>(2,27): Error: the type of a const declaration (a) in a refining class (_default) must be syntactically the same as for the const being refined
+<stdin>(2,49): Error: a const re-declaration (b) can give an initializing expression only if the const in the refinement base does not
+<stdin>(2,67): Error: a const re-declaration (c) must be to add 'ghost' to the const declaration
+<stdin>(2,80): Error: a const re-declaration (d) is not allowed to remove 'ghost' from the const declaration
+<stdin>(2,93): Error: a const re-declaration (e) must be to add 'ghost' to the const declaration or to provide an initializing expression
+<stdin>(2,106): Error: a const re-declaration (f) can give an initializing expression only if the const in the refinement base does not
+6 resolution/type errors detected in <stdin>
+==== merge b_ctor_dt
+abstract module A { datatype D = X(n: int) | Y { function G(): int { 1 } } }
+module B refines A { datatype D ... { function H(): int { G() + 1 } } method T() { assert X(2).H() == 2; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== merge b_ctor_dt2
+abstract module A { datatype D = X(n: int) | Y }
+module B refines A { datatype D ... = Z { } method T(d: D) { match d case X(_) => case Y => case Z => } }
+----
+<stdin>(2,36): Error: rbrace expected
+1 parse errors detected in <stdin>
+==== merge b_dt_nodots
+abstract module A { datatype D = X }
+module B refines A { datatype D = X | Y }
+----
+<stdin>(2,30): Error: to redeclare and refine declaration 'D' from module 'A', you must use the refining (`...`) notation
+1 resolution/type errors detected in <stdin>
+==== merge b_export_def
+abstract module A { export provides F function F(): int { 3 } export E provides F }
+module B refines A { export E provides * export A ... reveals F }
+----
+<stdin>(2,48): Error: can't change if a module export is default (A)
+<stdin>(2,28): Error: to redeclare and refine declaration 'E' from module 'A', you must use the refining (`...`) notation
+2 resolution/type errors detected in <stdin>
+==== merge b_field
+abstract module A { class C { var x: int var y: int ghost var z: int const c: int var w: int var v: int } }
+module B refines A { class C ... { var x: int ghost var y: int ghost var z: int var c: int ghost var w: bool method v() { } } }
+----
+<stdin>(2,39): Error: a field re-declaration (x) must be to add 'ghost' to the field declaration
+<stdin>(2,73): Error: a field re-declaration (z) must be to add 'ghost' to the field declaration
+<stdin>(2,84): Error: a field declaration (c) in a refining class (C) must replace a field in the refinement base
+<stdin>(2,101): Error: a field declaration (w) in a refining class (C) must repeat the syntactically same type as the field has in the refinement base
+<stdin>(2,116): Error: a method declaration (v) can only refine a method
+5 resolution/type errors detected in <stdin>
+==== merge b_fields_cls
+abstract module A { class C { var x: int constructor (n: int) ensures x == n { x := n; } } }
+module B refines A { class C ... { var y: int constructor (n: int) ensures y == n + 1 { y := n + 1; } } method T() { var c := new C(3); assert c.x == 3 && c.y == 4; } }
+----
+Dafny program verifier finished with 3 verified, 0 errors
+==== merge b_ghost
+abstract module A { ghost function F(): int function G(): int ghost method M() method N() ghost function H(): int { 3 } function I(): int { 3 } }
+module B refines A { function F(): int { 3 } ghost function G(): int { 3 } method M() { } ghost method N() { } function H(): int ghost function I(): int }
+----
+<stdin>(2,60): Error: a compiled function cannot be changed into a ghost function in a refining module: G
+<stdin>(2,82): Error: a ghost method cannot be changed into a non-ghost method in a refining module: M
+<stdin>(2,103): Error: a method cannot be changed into a ghost method in a refining module: N
+<stdin>(2,120): Error: a ghost function can be changed into a compiled function in a refining module only if the function has not yet been given a body: H
+<stdin>(2,144): Error: a compiled function cannot be changed into a ghost function in a refining module: I
+5 resolution/type errors detected in <stdin>
+==== merge b_import_redecl
+module L { const c := 3 } module L2 { const c := 4 }
+abstract module A { import L function F(): int { L.c } }
+module B refines A { import L = L2 method T() { assert F() == 4; } }
+----
+<stdin>(3,28): Error: to redeclare and refine declaration 'L' from module 'A', you must use the refining (`...`) notation
+1 resolution/type errors detected in <stdin>
+==== merge b_kind
+abstract module A { class C { } datatype D = X newtype N = int trait T { } iterator I() { } codatatype E = Y }
+module B refines A { datatype C ... { } class D ... { } trait N ... { } class T ... { } class I ... { } }
+----
+<stdin>(2,30): Error: a datatype declaration (C) in a refinement module can only refine a datatype declaration or replace an abstract type declaration
+<stdin>(2,46): Error: a class declaration (D) in a refinement module can only refine a class declaration or replace an abstract type declaration
+<stdin>(2,62): Error: a trait declaration (N) in a refinement module can only refine a trait declaration or replace an abstract type declaration
+<stdin>(2,78): Error: a class declaration (T) in a refinement module can only refine a class declaration or replace an abstract type declaration
+4 resolution/type errors detected in <stdin>
+==== merge b_kind2
+abstract module A { class C { } codatatype E = Y trait T { } datatype D = X }
+module B refines A { iterator C ... { } datatype E ... { } newtype T ... { } codatatype D ... { } }
+----
+<stdin>(2,30): Error: an iterator declaration (C) in a refining module cannot replace a different kind of declaration in the refinement base
+<stdin>(2,49): Error: a datatype declaration (E) in a refinement module can only refine a datatype declaration or replace an abstract type declaration
+<stdin>(2,67): Error: a newtype declaration (T) in a refinement module can only refine a newtype declaration or replace an abstract type declaration
+<stdin>(2,88): Error: a codatatype declaration (D) in a refinement module can only refine a codatatype declaration or replace an abstract type declaration
+<stdin>(2,30): Error: iterator signature can be omitted only in refining methods
+5 resolution/type errors detected in <stdin>
+==== merge b_member_kind
+abstract module A { method M() function F(): int lemma L() const c: int predicate P() greatest predicate Q() twostate function T(): int }
+module B refines A { lemma M() { } method F() returns (r: int) { r := 3; } method L() { } function c(): int { 3 } function P(): int { 3 } predicate Q() { true } function T(): int { 3 } }
+----
+<stdin>(2,27): Error: a method cannot be changed into a ghost method in a refining module: M
+<stdin>(2,42): Error: a method declaration (F) can only refine a method
+<stdin>(2,82): Error: a ghost method cannot be changed into a non-ghost method in a refining module: L
+<stdin>(2,99): Error: a function declaration (c) can only refine a function
+<stdin>(2,123): Error: a function declaration (P) can only refine a function
+<stdin>(2,148): Error: a predicate declaration (Q) can only refine a predicate
+<stdin>(2,170): Error: a function declaration (T) can only refine a function
+7 resolution/type errors detected in <stdin>
+==== merge b_member_kind2
+abstract module A { least lemma M() greatest lemma N() twostate lemma O() class C { constructor () method K() } }
+module B refines A { greatest lemma M() { } lemma N() { } lemma O() { } class C ... { method _ctor() { } constructor K() { } } }
+----
+<stdin>(2,93): Error: cannot declare identifier beginning with underscore
+1 parse errors detected in <stdin>
+==== merge b_nested_abs
+abstract module A { abstract module I { function G(): int } module J refines I { function G(): int { 3 } } function H(): int { J.G() } }
+module B refines A { module K refines I { function G(): int { 5 } } method T() { assert H() == 3; assert K.G() == 5; } }
+----
+<stdin>(2,38): Error: module I named as refinement base does not exist
+1 resolution/type errors detected in <stdin>
+==== merge b_nested_deep
+abstract module A { module I { const c := 3 module J { function G(): int { 3 } } } function H(): int { I.J.G() + I.c } }
+module B refines A { method K() { assert H() == 6; assert I.J.G() == 3; assert I.c == 3; } }
+----
+Dafny program verifier finished with 1 verified, 0 errors
+==== merge b_nested_redecl
+abstract module A { module I { function G(): int { 3 } } function H(): int { I.G() } }
+module B refines A { module I { function G(): int { 4 } } }
+----
+<stdin>(2,28): Error: to redeclare and refine declaration 'I' from module 'A', you must use the refining (`...`) notation
+1 resolution/type errors detected in <stdin>
+==== merge b_nested_warn
+abstract module A { module I { method M(x: int) { assume x == 3; } } }
+module B refines A { }
+----
+<stdin>(1,50): Warning: assume statement has no {:axiom} annotation
+Dafny program verifier finished with 0 verified, 0 errors
+==== merge b_newtype
+abstract module A { newtype N = x: int | 0 <= x < 9 { function G(): int { 1 } } }
+module B refines A { newtype N ... { function H(): int { G() + 1 } } method T(n: N) { assert n.H() == 2; assert n as int < 9; } }
+----
+Dafny program verifier finished with 3 verified, 0 errors
+==== merge b_nonnull
+abstract module A { class C { constructor() {} } method M() returns (c: C) { c := new C(); } }
+module B refines A { class C ... { method Z() { } } method K() { var c := M(); c.Z(); } }
+----
+Dafny program verifier finished with 2 verified, 0 errors
+==== merge b_params2
+abstract module A { method M(a: int) returns (r: int) method N(ghost a: int, b: int) returns (r: int) method O(a: int) twostate lemma L(new a: object, b: object) lemma P(a: int) }
+module B refines A { method M(a: int, b: int) { } method N(a: int, ghost b: int) returns (ghost r: int) { r := 3; } method O(a: int := 3) { } twostate lemma L(a: object, new b: object) { } lemma P(a: nat) { } }
+----
+<stdin>(2,28): Error: method 'M' is declared with a different number of in-parameter (2 instead of 1) than the corresponding method in the module it refines
+<stdin>(2,28): Error: method 'M' is declared with a different number of out-parameter (0 instead of 1) than the corresponding method in the module it refines
+<stdin>(2,59): Error: in-parameter 'a' of method N cannot be changed, compared to the corresponding method in the module it refines, from ghost to non-ghost
+<stdin>(2,73): Error: in-parameter 'b' of method N cannot be changed, compared to the corresponding method in the module it refines, from non-ghost to ghost
+<stdin>(2,96): Error: out-parameter 'r' of method N cannot be changed, compared to the corresponding method in the module it refines, from non-ghost to ghost
+<stdin>(2,125): Error: a refining formal parameter ('a') in a refinement module is not allowed to give a default-value expression
+<stdin>(2,159): Error: in-parameter 'a' of method L cannot be changed, compared to the corresponding method in the module it refines, from new to non-new
+<stdin>(2,174): Error: in-parameter 'b' of method L cannot be changed, compared to the corresponding method in the module it refines, from non-new to new
+<stdin>(2,197): Error: the type of in-parameter 'a' is different from the type of the same in-parameter in the corresponding method in the module it refines ('nat' instead of 'int')
+9 resolution/type errors detected in <stdin>
+==== merge b_reads_loop
+abstract module A { lemma L(n: nat) ensures n >= 0 decreases n { if n > 0 { L(n-1); } } }
+module B refines A { lemma L(n: nat) { if ... { L(n-1); ...; } } }
+----
+<stdin>(2,42): Warning: the ... refinement feature in statements is deprecated
+<stdin>(2,59): Warning: the ... refinement feature in statements is deprecated
+Dafny program verifier finished with 2 verified, 0 errors
+==== merge b_static
+abstract module A { class C { static function F(): int function G(): int static method M() method N() const c: int static const d: int } }
+module B refines A { class C ... { function F(): int { 3 } static function G(): int { 3 } method M() { } static method N() { } static const c: int := 3 const d: int := 3 } }
+----
+<stdin>(2,44): Error: a function in a refining module cannot be changed from static to non-static or vice versa: F
+<stdin>(2,75): Error: a function in a refining module cannot be changed from static to non-static or vice versa: G
+<stdin>(2,97): Error: a method in a refining module cannot be changed from static to non-static or vice versa: M
+<stdin>(2,119): Error: a method in a refining module cannot be changed from static to non-static or vice versa: N
+<stdin>(2,140): Error: a const in a refining module cannot be changed from static to non-static or vice versa: c
+<stdin>(2,158): Error: a const in a refining module cannot be changed from static to non-static or vice versa: d
+6 resolution/type errors detected in <stdin>
+==== merge b_superfluous2
+module B { class C ... { } datatype D ... { } newtype N ... { } }
+----
+<stdin>(1,17): Error: declaration 'C' indicates refining (notation `...`), but does not refine anything
+<stdin>(1,36): Error: declaration 'D' indicates refining (notation `...`), but does not refine anything
+<stdin>(1,54): Error: declaration 'N' indicates refining (notation `...`), but does not refine anything
+3 resolution/type errors detected in <stdin>
+==== merge b_syn_repl
+abstract module A { datatype D = X }
+module B refines A { type D = int }
+----
+<stdin>(2,26): Error: a type synonym (D) is not allowed to replace a datatype from the refined module (A), even if it denotes the same type
+1 resolution/type errors detected in <stdin>
+==== merge b_syn_repl2
+abstract module A { type D = int }
+module B refines A { type D = int }
+----
+<stdin>(2,26): Error: a type synonym (D) is not allowed to replace a type synonym from the refined module (A), even if it denotes the same type
+1 resolution/type errors detected in <stdin>
+==== merge b_tbounds
+abstract module A { trait T {} class K extends T {} method M<X extends T>(x: X) method N<X>(x: X) method O<X extends T>(x: X) }
+module B refines A { method M<X>(x: X) { } method N<X extends T>(x: X) { } method O<X extends K>(x: X) { } }
+----
+<stdin>(2,30): Error: type parameter 'X' of method 'M' is declared with a different number of type bounds than in the corresponding method in the module it refines (expected 1, found 0)
+<stdin>(2,52): Error: type parameter 'X' of method 'N' is declared with a different number of type bounds than in the corresponding method in the module it refines (expected 0, found 1)
+<stdin>(2,84): Error: type bound for type parameter 'X' of method 'O' is different from the corresponding type bound of the corresponding type parameter of the corresponding method in the module it refines (expected 'T', found 'K')
+3 resolution/type errors detected in <stdin>
+==== merge b_tparams
+abstract module A { function F<X>(x: X): int method M<X, Y>(x: X, y: Y) function G<X>(x: X): int function H<X(0)>(x: X): int function I<X(==)>(x: X): int function J<X(!new)>(x: X): int }
+module B refines A { function F(x: int): int { 3 } method M<X>(x: X) { } function G<Y>(x: Y): int { 3 } function H<X>(x: X): int { 3 } function I<X>(x: X): int { 3 } function J<X>(x: X): int { 3 } }
+----
+<stdin>(2,30): Error: function 'F' is declared with a different number of type parameters (0 instead of 1) than the corresponding function in the module it refines
+<stdin>(2,32): Error: the type of parameter 'x' is different from the type of the same parameter in the corresponding function in the module it refines ('int' instead of 'X')
+<stdin>(2,58): Error: method 'M' is declared with a different number of type parameters (1 instead of 2) than the corresponding method in the module it refines
+<stdin>(2,58): Error: method 'M' is declared with a different number of in-parameter (1 instead of 2) than the corresponding method in the module it refines
+<stdin>(2,84): Error: type parameters are not allowed to be renamed from the names given in the function in the module being refined (expected 'X', found 'Y')
+<stdin>(2,87): Error: the type of parameter 'x' is different from the type of the same parameter in the corresponding function in the module it refines ('Y' instead of 'X')
+<stdin>(2,115): Error: type parameter 'X' is not allowed to change the requirement of supporting auto-initialization
+<stdin>(2,146): Error: type parameter 'X' is not allowed to change the requirement of supporting equality
+<stdin>(2,177): Error: type parameter 'X' is not allowed to change the no-reference-type requirement
+9 resolution/type errors detected in <stdin>
+==== merge b_trait_merge
+abstract module A { trait T { method M() } trait U { method V() { } } class C extends T { method M() { } } }
+module B refines A { class C extends U ... { method W() { V(); M(); } } }
+----
+<stdin>(2,39): Error: this symbol not expected in ClassDecl
+1 parse errors detected in <stdin>
+==== merge v_7
+abstract module A { type T(==) }
+abstract module A2 { method M() returns (r: int) { r := 1; } }
+module B refines A { type T = object? -> int  }
+module C refines A2 { method M() returns (r: int) { r := 2; ...; } }
+----
+<stdin>(4,63): Warning: the ... refinement feature in statements is deprecated
+<stdin>(3,26): Error: to be a refinement of abstract type 'A.T' declared with (==), type synonym 'B.T' must support equality
+<stdin>(4,52): Error: refinement method cannot assign to variable defined in parent module ('r')
+2 resolution/type errors detected in <stdin>
+==== merge v_9
+abstract module A { method M() returns (r: int) { r := 1; } }
+module B refines A { method M() returns (r: int) { r := 2; ...; } }
+module E { module F refines B { method M() returns (r: int) { r := 3; ...; } } }
+----
+<stdin>(2,62): Warning: the ... refinement feature in statements is deprecated
+<stdin>(3,73): Warning: the ... refinement feature in statements is deprecated
+<stdin>(2,51): Error: refinement method cannot assign to variable defined in parent module ('r')
+<stdin>(3,62): Error: refinement method cannot assign to variable defined in parent module ('r')
+2 resolution/type errors detected in <stdin>
+==== iterators b_iter2
+abstract module A { class K { var x: int } iterator It(n: int, k: K) yields (r: int) requires n > 0 yield ensures r > 0 ensures n > 0 }
+module B refines A { iterator It(n: int, k: K) ... yields (r: int) requires n > 1 yield requires n > 1 modifies k reads k decreases n yield ensures r > 1 ensures n > 1 { yield n; } }
+----
+<stdin>(2,47): Error: this symbol not expected in IteratorSpec
+1 parse errors detected in <stdin>
+==== iterators b_iter3
+abstract module A { iterator It(n: int) yields (r: int) yield ensures r == n { yield n; } }
+module B refines A { iterator It(n: int) yields (r: int) { ...; yield n; } }
+----
+<stdin>(2,62): Warning: the ... refinement feature in statements is deprecated
+<stdin>(2,30): Error: to redeclare and refine declaration 'It' from module 'A', you must use the refining (`...`) notation
+<stdin>(2,59): Error: skeleton statements are allowed only in refining methods
+2 resolution/type errors detected in <stdin>
+==== iterators d_it2
+abstract module A { iterator I(n: nat) yields (r: int) yield ensures r > 0 { r := 1; yield; } }
+module B refines A { iterator I ... yield ensures r > 1 { ...; r := 1; yield; } }
+----
+<stdin>(2,61): Warning: the ... refinement feature in statements is deprecated
+<stdin>(2,71): Error: yield statements are not allowed in skeletons
+<stdin>(2,63): Error: refinement method cannot assign to a field defined in parent module ('r')
+2 resolution/type errors detected in <stdin>
+==== replace b_replaceable
+replaceable module A { method M() }
+module B refines A { method M() { } }
+module C replaces A { method M() { } }
+----
+<stdin>(2,17): Error: replaceable module cannot be refined
+1 resolution/type errors detected in <stdin>
+==== replace c_rep_conc2
+module A { method M() }
+module B replaces A { method M() { } }
+module C { import A }
+----
+<stdin>(2,7): Error: modules 'A' and 'B' both have CompileName 'A'
+1 resolution/type errors detected in <stdin>
+==== replace c_rep_three
+replaceable module A { }
+module B replaces A { }
+module C replaces A { }
+module D replaces A { }
+----
+<stdin>(3,7): Error: a replaceable module may only be replaced once
+<stdin>(4,7): Related location: other replacing module
+<stdin>(2,7): Error: a replaceable module may only be replaced once
+<stdin>(4,7): Related location: other replacing module
+<stdin>(3,7): Error: modules 'B' and 'C' both have CompileName 'A'
+<stdin>(4,7): Error: modules 'B' and 'D' both have CompileName 'A'
+4 resolution/type errors detected in <stdin>
+==== replace c_rep_twice
+replaceable module A { method M() returns (r: int) }
+module B replaces A { method M() returns (r: int) { r := 3; } }
+module C replaces A { method M() returns (r: int) { r := 4; } }
+----
+<stdin>(2,7): Error: a replaceable module may only be replaced once
+<stdin>(3,7): Related location: other replacing module
+<stdin>(3,7): Error: modules 'B' and 'C' both have CompileName 'A'
+2 resolution/type errors detected in <stdin>
+==== replace r_rep_chain
+replaceable module A { method M() returns (r: int) }
+module B replaces A { method M() returns (r: int) { r := 3; } }
+module C replaces B { method M() returns (r: int) { ...; print "C"; } }
+module U { import A import B method T() { var x := A.M(); var y := B.M(); print x, y, "\n"; } }
+method Main() { U.T(); }
+----
+<stdin>(3,55): Warning: the ... refinement feature in statements is deprecated
+<stdin>(3,7): Error: modules 'B' and 'C' both have CompileName 'A'
+1 resolution/type errors detected in <stdin>
+==== replace r_rep_twice
+replaceable module A { method M() returns (r: int) }
+module B replaces A { method M() returns (r: int) { r := 3; } }
+module C replaces A { method M() returns (r: int) { r := 4; } }
+module U { import A method T() { var x := A.M(); print x, "\n"; } }
+method Main() { U.T(); }
+----
+<stdin>(2,7): Error: a replaceable module may only be replaced once
+<stdin>(3,7): Related location: other replacing module
+<stdin>(3,7): Error: modules 'B' and 'C' both have CompileName 'A'
+2 resolution/type errors detected in <stdin>
+==== replace v_8
+replaceable module A { method M() }
+replaceable module B replaces A { }
+module C replaces B { method M() { } }
+module D replaces A { method M() { } }
+----
+<stdin>(2,19): Error: a replaceable module may only be replaced once
+<stdin>(4,7): Related location: other replacing module
+<stdin>(4,7): Error: modules 'C' and 'D' both have CompileName 'A'
+2 resolution/type errors detected in <stdin>
 ==== modules e_1
 abstract module A { method M() { } class C { } }
 module B refines A { class C { } }
@@ -33,6 +620,14 @@ abstract module A { method M() { } class C { } }
 ----
 <stdin>(1,18): Error: The abstract import named X (using :) may only be used in an abstract or replaceable module declaration
 1 resolution/type errors detected in <stdin>
+==== modules e_7
+abstract module A { method M() { } class C { } }
+module B refines A { class C { } }
+module E { import X = B.Nope }
+----
+<stdin>(2,27): Error: to redeclare and refine declaration 'C' from module 'A', you must use the refining (`...`) notation
+<stdin>(3,24): Error: module Nope does not exist (position 1 in path B.Nope)
+2 resolution/type errors detected in <stdin>
 ==== modules e_8
 abstract module A { method M() { } class C { } }
 module D { import X : A method M() { var x: int := true; } }

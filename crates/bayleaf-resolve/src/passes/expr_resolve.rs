@@ -155,20 +155,6 @@ fn type_args_compatible(
             })
 }
 
-fn same_refined_def(program: &ResolvedProgram, a: DefId, b: DefId) -> bool {
-    let refines = |mut cur: DefId, ancestor: DefId| {
-        for _ in 0..8 {
-            match program.refined_type_parents.get(&cur) {
-                Some(&p) if p == ancestor => return true,
-                Some(&p) => cur = p,
-                None => break,
-            }
-        }
-        false
-    };
-    a == b || refines(a, b) || refines(b, a)
-}
-
 fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Option<bool> {
     let res = match (got, want) {
         (Ty::Seq(a), Ty::Seq(b))
@@ -189,7 +175,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
             Ty::Datatype {
                 id: id2, args: a2, ..
             },
-        ) if same_refined_def(program, *id1, *id2) && a1.len() == a2.len() => {
+        ) if id1 == id2 && a1.len() == a2.len() => {
             let tps = program
                 .datatypes
                 .iter()
@@ -221,7 +207,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
                 id: id2, args: a2, ..
             },
         ) => {
-            if !same_refined_def(program, *id1, *id2) {
+            if id1 != id2 {
                 return Some(false);
             }
             let tps = program
@@ -238,7 +224,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
             Ty::Trait {
                 id: id2, args: a2, ..
             },
-        ) if same_refined_def(program, *id1, *id2) => {
+        ) if id1 == id2 => {
             let tps = program
                 .traits
                 .iter()
@@ -246,11 +232,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
                 .map_or(&[][..], |t| t.type_params.as_slice());
             type_args_compatible(program, tps, a1, a2)
         }
-        (Ty::Newtype { id: id1, .. }, Ty::Newtype { id: id2, .. })
-            if same_refined_def(program, *id1, *id2) =>
-        {
-            true
-        }
+        (Ty::Newtype { id: id1, .. }, Ty::Newtype { id: id2, .. }) if id1 == id2 => true,
         (
             Ty::Array {
                 dims: d1, elem: e1, ..
@@ -1138,7 +1120,7 @@ fn resolve_atom_expr(
 }
 
 fn check_named_tuple_bindings(ctx: &mut ResolverCtx, elems: &[Expr], sp: Span) {
-    if ctx.included_files.contains(&sp.file) {
+    if ctx.included_files.contains(&sp.file.source()) {
         return;
     }
     let mut seen_indices = HashSet::new();
@@ -1936,7 +1918,7 @@ fn join_if_branch_tys(
     }
     if !matches!(lt, Ty::Error | Ty::Proxy(_))
         && !matches!(rt, Ty::Error | Ty::Proxy(_))
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             span,
@@ -2510,7 +2492,7 @@ fn resolve_match_expr(
             r_scrut.kind,
             TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
         )
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             r_scrut.span,
@@ -2695,7 +2677,7 @@ fn resolve_prefix_eq_expr(
             lt.unwrap_subset_base(),
             Ty::Datatype { id, .. } if ctx.datatype(*id).is_some_and(|d| d.is_codatatype)
         );
-        if !is_codata && !ctx.included_files.contains(&span.file) {
+        if !is_codata && !ctx.included_files.contains(&span.file.source()) {
             ctx.error(
                 span,
                 format!("prefix equality can only be applied to codatatypes (got '{lt}')"),
@@ -3137,7 +3119,7 @@ fn resolve_ident_expr(
     if let Some(exp) = expected
         && let Ty::Datatype { id, args, .. } = ctx.unifier.resolve(exp)
         && (ctx.module_reveals_datatype(scope.mod_idx, id)
-            || ctx.included_files.contains(&span.file))
+            || ctx.included_files.contains(&span.file.source()))
         && let Some(dt) = ctx.datatype(id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == name)
         && dt.ctors[cidx].params.is_empty()
@@ -3601,7 +3583,7 @@ fn resolve_typedef_const_ty(
     if tps.is_empty() {
         return c.ty.clone();
     }
-    if receiver_ta.is_empty() && !ctx.included_files.contains(&span.file) {
+    if receiver_ta.is_empty() && !ctx.included_files.contains(&span.file.source()) {
         let any_unmentioned = tps.iter().any(|tp| !ty_mentions_tp(&c.ty, tp.id));
         if any_unmentioned {
             ctx.error(
@@ -3648,7 +3630,7 @@ fn resolve_typedef_member(
 ) -> Option<TypedExpr> {
     if let Some(dt_id) = typedef_datatype_id(ctx, tdef)
         && (ctx.module_reveals_datatype(scope.mod_idx, dt_id)
-            || ctx.included_files.contains(&spec.span.file))
+            || ctx.included_files.contains(&spec.span.file.source()))
         && let Some(dt) = ctx.datatype(dt_id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == spec.member_name)
     {
@@ -3754,7 +3736,7 @@ fn report_unknown_module_member(
     let unknown = ctx.lookup_type_def(scope_mod, mod_path).is_none()
         && !ctx.modules[target_mod].submodules.contains_key(name)
         && !ctx.modules[target_mod].alias_imports.contains_key(name)
-        && !ctx.included_files.contains(&span.file);
+        && !ctx.included_files.contains(&span.file.source());
     if unknown {
         ctx.error(span, format!("unresolved identifier: {name}"));
     }
@@ -3828,7 +3810,8 @@ fn resolve_dt_member_on_rec(
     let Ty::Datatype { id, args, .. } = base_rec_ty else {
         return None;
     };
-    if !ctx.module_reveals_datatype(scope.mod_idx, *id) && !ctx.included_files.contains(&span.file)
+    if !ctx.module_reveals_datatype(scope.mod_idx, *id)
+        && !ctx.included_files.contains(&span.file.source())
     {
         return None;
     }
@@ -6863,14 +6846,14 @@ fn resolve_tuple_pattern(
     if elems.len() == 1
         && !matches!(exp.unwrap_subset_base(), Ty::Tuple(ts) if ts.len() == 1)
         && !matches!(exp.unwrap_subset_base(), Ty::Proxy(_) | Ty::Error)
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(span, "parentheses are not allowed around a pattern");
     }
     if elems.len() > 1
         && let Ty::Tuple(ts) = exp.unwrap_subset_base()
         && ts.len() != elems.len()
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             span,
@@ -6921,7 +6904,7 @@ fn resolve_typed_pattern(
             Ty::Object { .. } | Ty::Trait { .. }
         )
         && matches!(pre_want.unwrap_subset_base(), Ty::Class { .. })
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             span,
@@ -6933,7 +6916,7 @@ fn resolve_typed_pattern(
         if !matches!(got, Ty::Error | Ty::Proxy(_))
             && !matches!(want, Ty::Error | Ty::Proxy(_))
             && !is_assignable_subtype(&ctx.program, &got, &want)
-            && !ctx.included_files.contains(&span.file)
+            && !ctx.included_files.contains(&span.file.source())
         {
             ctx.error(
                 span,
@@ -6962,7 +6945,7 @@ fn resolve_ident_pattern(
         id: dt_id, args, ..
     } = exp.unwrap_subset_base()
         && (ctx.module_reveals_datatype(scope.mod_idx, *dt_id)
-            || ctx.included_files.contains(&ident.span.file))
+            || ctx.included_files.contains(&ident.span.file.source()))
         && let Some(dt) = ctx.datatype(*dt_id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ident.name)
     {
@@ -6987,7 +6970,7 @@ fn resolve_ident_pattern(
                 )
             },
         );
-        if !valid_init && !ctx.included_files.contains(&ident.span.file) {
+        if !valid_init && !ctx.included_files.contains(&ident.span.file.source()) {
             ctx.error(
                 ident.span,
                 format!("{} is not initialized as a constant literal", ident.name),
@@ -7076,7 +7059,7 @@ fn resolve_pattern_ctor(
         && (ctx.module_reveals_datatype(scope.mod_idx, *id)
             || path
                 .first()
-                .is_some_and(|p| ctx.included_files.contains(&p.span.file)))
+                .is_some_and(|p| ctx.included_files.contains(&p.span.file.source())))
         && let Some(dt) = ctx.datatype(*id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ctor_name)
     {
@@ -7092,7 +7075,7 @@ fn resolve_pattern_ctor(
             && (ctx.module_reveals_datatype(scope.mod_idx, dt_id)
                 || path
                     .first()
-                    .is_some_and(|p| ctx.included_files.contains(&p.span.file)))
+                    .is_some_and(|p| ctx.included_files.contains(&p.span.file.source())))
             && let Some(dt) = ctx.datatype(dt_id)
             && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ctor_name)
             && (matches!(base_exp, Ty::Datatype { id, .. } if *id == dt_id)

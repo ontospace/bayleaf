@@ -292,6 +292,7 @@ mod tests {
             kind: "assertion",
             is_split_here: false,
             is_focus: false,
+            is_forced: false,
         }
     }
 

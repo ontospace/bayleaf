@@ -532,6 +532,8 @@ fn verify_collecting_logs(
                                 .unwrap_or("this proposition could not be proved");
                             diag = diag.with_related(rel, rel_msg);
                         }
+                        let modules = &rewritten.program.refining_modules;
+                        let diag = diag.with_refining_module(modules);
                         write_diagnostic(&diag, sources, opts, diag_out);
                     }
                     if vc_errors == 0 {

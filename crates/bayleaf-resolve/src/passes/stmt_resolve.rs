@@ -905,7 +905,7 @@ fn resolve_newtype_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let r_witness = resolve_witness(ctx, &mut scope, pn.decl.witness.as_ref(), &nt.base);
         let unresolved_base = pn.decl.base.is_none()
             && !pn.decl.is_refining
-            && !ctx.included_files.contains(&pn.decl.span.file)
+            && !ctx.included_files.contains(&pn.decl.span.file.source())
             && matches!(
                 ctx.unifier.resolve(&nt.base),
                 Ty::Proxy(id) if !ctx.unifier.is_numeric_proxy(id)
@@ -1060,7 +1060,7 @@ fn resolve_datatype_param_defaults(ctx: &mut ResolverCtx, pending: &PendingUnits
         let Some(dt) = ctx.datatype(pdt.id).cloned() else {
             continue;
         };
-        let is_included = ctx.included_files.contains(&pdt.decl.span.file);
+        let is_included = ctx.included_files.contains(&pdt.decl.span.file.source());
         for (ci, ctor) in pdt.decl.ctors.iter().enumerate() {
             let Some(ctor_hir) = dt.ctors.get(ci) else {
                 continue;
@@ -3754,7 +3754,7 @@ fn resolve_match_stmt(
             r_scrut.kind,
             TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
         )
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             r_scrut.span,
@@ -3850,7 +3850,7 @@ fn resolve_hide_or_reveal_stmt(
                         if !is_reveal {
                             hide_all = true;
                         }
-                    } else if !ctx.included_files.contains(&span.file) {
+                    } else if !ctx.included_files.contains(&span.file.source()) {
                         ctx.error(id.span, format!("unresolved identifier: {}", id.name));
                     }
                 }

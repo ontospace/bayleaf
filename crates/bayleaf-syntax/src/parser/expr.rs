@@ -1,8 +1,8 @@
 use bayleaf_core::{QuantifierSyntax, Span};
 
 use crate::model::ast::{
-    AssignRhs, Attribute, BinOp, BoundVar, CompKind, Expr, Ident, MatchCaseExpr, QuantKind, Stmt,
-    UnOp,
+    AssignRhs, Attribute, BinOp, BoundVar, CompKind, Expr, FrameExpr, Ident, MatchCaseExpr,
+    QuantKind, Stmt, UnOp,
 };
 use crate::model::token::TokenKind;
 use crate::parser::recover::{may_follow_name, starts_expr, starts_ident};
@@ -1890,7 +1890,18 @@ pub(crate) struct NewParts {
     pub(crate) span: Span,
 }
 
-pub(crate) fn expr_span(expr: &Expr) -> Span {
+/// The location of an item of a `reads` or `modifies` clause.
+#[must_use]
+pub fn frame_span(frame: &FrameExpr) -> Span {
+    match frame {
+        FrameExpr::Star(span) => *span,
+        FrameExpr::Backtick(name) => name.span,
+        FrameExpr::Expr(expr) => expr_span(expr),
+    }
+}
+
+#[must_use]
+pub fn expr_span(expr: &Expr) -> Span {
     match expr {
         Expr::BoolLit(_, sp)
         | Expr::IntLit(_, sp)

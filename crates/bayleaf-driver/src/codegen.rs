@@ -66,9 +66,12 @@ pub fn run_codegen(
     }
 
     let stem = compute_stem(opts, &program.primary_basename);
-    let units: Vec<Unit<'_>> = (program.loaded.units.iter())
-        .map(|u| Unit {
-            program: &u.program,
+    let programs: Vec<_> = (program.loaded.units.iter())
+        .map(|u| resolved.with_inherited(&u.program))
+        .collect();
+    let units: Vec<Unit<'_>> = (program.loaded.units.iter().zip(&programs))
+        .map(|(u, program)| Unit {
+            program,
             is_included: !u.is_root,
             is_library: u.is_library,
         })

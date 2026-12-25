@@ -2,6 +2,7 @@ mod decls;
 mod exprs;
 mod ghost;
 mod meta;
+mod refinement;
 mod stmts;
 mod traits;
 mod types;
@@ -25,6 +26,7 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut diags);
     exprs::validate_expressions(ctx, pending, &meta, &mut diags);
     stmts::validate_statements(ctx, pending, &meta, opts, &mut diags);
+    refinement::validate_refinements(ctx, pending, &meta, &mut diags);
 
     for (span, msg) in diags {
         ctx.error(span, msg);

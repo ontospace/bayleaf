@@ -835,6 +835,7 @@ mod tests {
                         kind: "assertion violation",
                         is_split_here: false,
                         is_focus: false,
+                        is_forced: false,
                     },
                     BoogieExpr::bin(
                         bayleaf_boogie::BBinOp::Le,
@@ -870,6 +871,7 @@ mod tests {
                     kind: "assertion violation",
                     is_split_here: split,
                     is_focus: focus,
+                    is_forced: false,
                 },
                 BoogieExpr::bin(
                     bayleaf_boogie::BBinOp::Le,

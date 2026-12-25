@@ -1,8 +1,11 @@
 //! Programs with refining modules, with the output of Dafny for `verify`.
 
+use std::time::{Duration, Instant};
+
 mod audit_support;
 
-use audit_support::cli;
+use audit_support::{ALL, check, cli};
+use bayleaf_core::ExitValue;
 
 struct Case {
     name: String,
@@ -68,6 +71,172 @@ fn compare(topic: &str) {
 }
 
 #[test]
+fn members_use_the_declarations_of_their_own_module() {
+    compare("copies");
+}
+
+#[test]
+fn merges_are_checked() {
+    compare("merge");
+}
+
+#[test]
+fn iterators_are_merged() {
+    compare("iterators");
+}
+
+#[test]
+fn modules_are_replaced_once() {
+    compare("replace");
+}
+
+#[test]
 fn module_names_and_cycles_come_before_other_errors() {
     compare("modules");
+}
+
+/// The refined `F` terminates only in `A`: in `B` it calls itself through the new body of `G`.
+#[test]
+fn termination_is_checked_in_the_refining_module() {
+    let src = "abstract module A {
+  function G(n: nat): int
+  function F(n: nat): int { G(n) }
+}
+module B refines A {
+  function G(n: nat): int { F(n) + 1 }
+  lemma False() ensures false { var x := F(0); }
+}
+";
+    let (exit, out) = cli(&["verify", "--no-cache", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(!out.contains("0 errors"), "{out}");
+}
+
+#[test]
+fn run_copies_of_constants_and_functions() {
+    let src = r#"abstract module A { const k: int function F(): int function G(): int { F() + k } method M() { print F(), G(); N(); } method N() { print "n"; } const z := F() * 2 }
+module B refines A { const k: int := 5 function F(): int { 3 } method N ... { print "x"; } }
+module D refines B { method W() { M(); } }
+method Main() { B.M(); D.W(); print B.z, D.G(); }
+"#;
+    check(ALL, src, "38xn38xn68");
+}
+
+#[test]
+fn run_copies_of_traits() {
+    let src = r#"abstract module A { trait T { function N(): int method Show() { print N(); } } method Use(t: T) { t.Show(); } }
+module B refines A { class K extends T { constructor () {} function N(): int { 6 } } method Go() { var k := new K(); Use(k); } }
+method Main() { B.Go(); }
+"#;
+    check(ALL, src, "6");
+}
+
+#[test]
+fn run_copies_of_generic_types() {
+    let src = r#"abstract module A { type V(0) datatype Opt<T> = None | Some(v: T) { function Get(d: T): T { match this case None => d case Some(v) => v } } class Box<T(0)> { var o: Opt<T> constructor () { o := None; } method Put(t: T) modifies this { o := Some(t); } method Get(d: T) returns (r: T) { r := o.Get(d); } } method Go(v: V) returns (r: V) { var b := new Box<V>(); b.Put(v); r := b.Get(v); } }
+module B refines A { type V = seq<int> }
+method Main() { var r := B.Go([1,2]); print r; var b := new B.Box<int>(); var g := b.Get(5); print g; }
+"#;
+    check(ALL, src, "[1, 2]5");
+}
+
+#[test]
+fn run_nested_modules_are_shared() {
+    let src = r#"abstract module A { function F(): int module I { datatype D = X | Y function G(): int { 3 } method W() { print G(), X; } } function H(): int { I.G() + F() } }
+module B refines A { function F(): int { 1 } }
+method Main() { B.I.W(); print B.H(); }
+"#;
+    check(ALL, src, "3I.D.X4");
+}
+
+#[test]
+fn run_copies_of_lambdas() {
+    let src = r#"abstract module A { function F(x: int): int function Map(s: seq<int>): seq<int> { seq(|s|, i requires 0 <= i < |s| => F(s[i])) } method All(s: seq<int>) { print Map(s), set x | x in s :: F(x); var f := (x: int) => F(x) + 1; print f(3); } function {:tailrecursion} Sum(n: nat, a: int): int { if n == 0 then a else Sum(n - 1, a + F(n)) } }
+module B refines A { function F(x: int): int { x * 2 } }
+method Main() { B.All([1,2,3]); print B.Sum(5, 0); }
+"#;
+    check(ALL, src, "[2, 4, 6]{2, 4, 6}730");
+}
+
+#[test]
+fn run_copies_with_other_imports() {
+    let src = r#"module L { function G(): int { 4 } method P() { print "L"; } } module L2 { type T = int function V(): int { 9 } method P() { print "L2"; } }
+abstract module P { type T function V(): T }  
+abstract module A { import L import Z : P import opened O = L method M() { L.P(); P(); } method N() returns (t: Z.T) { t := Z.V(); } }
+module P1 refines P { type T = int function V(): T { 8 } }
+module B refines A { import Z = P1 }
+method Main() { B.M(); var t := B.N(); print t; }
+"#;
+    check(ALL, src, "LL8");
+}
+
+#[test]
+fn run_copies_of_types() {
+    let src = r#"abstract module A { type T(0) function Name(t: T): string
+  datatype D = C(t: T, n: int) | N { method Show() { match this { case C(t, n) => print Name(t), n; case N => print "N"; } } }
+  class K { var t: T constructor (t: T) { this.t := t; } method Show() { print Name(t); } static method S() { print "S"; } }
+  trait R { method Hi() { print "hi", W(); } function W(): int } class Q extends R { constructor () {} function W(): int { 7 } }
+  newtype B8 = x: int | 0 <= x < 256 { method P() { print this as int + 1; } } type Sub = x: int | x < 9 witness 4
+  method Run(t: T) { var d := C(t, 3); d.Show(); var e: D := N; e.Show(); var k := new K(t); k.Show(); K.S(); var q := new Q(); q.Hi(); var b: B8 := 5; b.P(); var s: Sub := 2; print s; } }
+module B refines A { type T = int function Name(t: T): string { if t == 3 then "three" else "?" } }
+module C refines A { datatype T = X | Y function Name(t: T): string { if t.X? then "ex" else "why" } }
+method Main() { B.Run(3); C.Run(C.T.X); var d := B.C(3, 4); d.Show(); var e := C.C(C.Y, 5); e.Show(); print d, e; }
+"#;
+    check(
+        ALL,
+        src,
+        "three3NthreeShi762ex3NexShi762three4why5B.D.C(3, 4)C.D.C(C.T.Y, 5)",
+    );
+}
+
+#[test]
+fn run_replaced_modules() {
+    let src = r#"replaceable module A { method M() returns (r: int) function F(): int }
+module C replaces A { method M() returns (r: int) { r := 3; } function F(): int { 5 } }
+module U { import A method T() { var x := A.M(); print x, A.F(); } }
+method Main() { U.T(); }
+"#;
+    check(ALL, src, "35");
+}
+
+/// The best time for 16 times the declarations is below 120 times the best time for the first number.
+/// In processor time, a linear cost gives a factor near 20, and a quadratic one gives 250. The limit
+/// is far from both, because a busy machine slows down the long run more than the short one.
+#[test]
+fn time_is_linear_in_the_number_of_inherited_declarations() {
+    let source = |count: usize| {
+        let members: Vec<String> = (0..count)
+            .map(|i| format!("  method M{i}() {{ print F{i}(); }}\n  function F{i}(): int\n"))
+            .collect();
+        let bodies: Vec<String> = (0..count)
+            .map(|i| format!("  function F{i}(): int {{ {i} }}\n"))
+            .collect();
+        format!(
+            "abstract module A {{\n{}}}\nmodule B refines A {{\n{}}}\nmethod Main() {{}}\n",
+            members.concat(),
+            bodies.concat()
+        )
+    };
+    let sources = [250, 4000].map(source);
+    let out = std::env::temp_dir().join(format!("bayleaf_inherited_{}.js", std::process::id()));
+    let out = out.to_string_lossy();
+    let mut best = [Duration::MAX; 2];
+    for _ in 0..10 {
+        for (source, best) in sources.iter().zip(&mut best) {
+            let args = ["translate", "js", "--no-verify", "--stdin", "-o", &out];
+            let start = Instant::now();
+            let (exit, _) = cli(&args, Some(source));
+            assert_eq!(exit, ExitValue::Success);
+            *best = start.elapsed().min(*best);
+        }
+        if best[1] < best[0] * 120 {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&*out);
+    let [few, many] = best;
+    assert!(
+        many < few * 120,
+        "{few:?}, and {many:?} for 16 times as many"
+    );
 }

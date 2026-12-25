@@ -539,7 +539,8 @@ pub(crate) fn type_span(ty: &TypeExpr) -> Span {
 }
 
 /// The type as Dafny writes it in messages.
-pub(crate) fn type_to_string(ty: &TypeExpr) -> String {
+#[must_use]
+pub fn type_to_string(ty: &TypeExpr) -> String {
     let join = |types: &[TypeExpr]| {
         types
             .iter()

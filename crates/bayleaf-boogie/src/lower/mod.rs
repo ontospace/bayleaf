@@ -409,7 +409,28 @@ impl<'a> LowerCtx<'a> {
             kind,
             is_split_here,
             is_focus,
+            is_forced: false,
         }
+    }
+
+    /// Whether the inherited call at `at` calls a method of the refining module. That module can
+    /// change what the preconditions mean, so Dafny proves them again.
+    pub fn is_refining_callee(&self, callee: &MethodHir, at: Span) -> bool {
+        let copy = usize::try_from(at.file.copy()).unwrap_or_default();
+        (copy.checked_sub(1))
+            .and_then(|i| self.prog.program.refining_module_paths.get(i))
+            .is_some_and(|path| *path == callee.module_path)
+    }
+
+    /// Adds a procedure to verify. Dafny does not verify a declaration that a module inherits.
+    pub fn push_proc(&mut self, mut proc: BoogieProc) {
+        if proc.span.is_copy() {
+            return;
+        }
+        proc.body
+            .iter_mut()
+            .for_each(crate::ir::ast::BoogieCmd::assume_inherited);
+        self.procs.push(proc);
     }
 
     #[must_use]
@@ -457,25 +478,6 @@ impl<'a> LowerCtx<'a> {
         None
     }
 
-    fn find_declaring_refined_class_field(&self, cid: DefId, field: &str) -> Option<String> {
-        let mut cur = cid;
-        let mut best = None;
-        let mut visited = HashSet::new();
-        visited.insert(cur);
-        while let Some(&parent_id) = self.prog.program.refined_type_parents.get(&cur) {
-            if !visited.insert(parent_id) {
-                break;
-            }
-            if let Some(pcls) = self.classes_by_id.get(&parent_id)
-                && pcls.fields.iter().any(|f| f.name == field)
-            {
-                best = Some(pcls.boogie_name.clone());
-            }
-            cur = parent_id;
-        }
-        best
-    }
-
     #[must_use]
     pub fn resolve_field_boogie_name(
         &self,
@@ -492,7 +494,6 @@ impl<'a> LowerCtx<'a> {
         if let Some(c) = self.classes_by_id.get(&oid) {
             let owner_bname = self
                 .find_declaring_trait_field(&c.extends, field)
-                .or_else(|| self.find_declaring_refined_class_field(oid, field))
                 .unwrap_or_else(|| c.boogie_name.clone());
             return format!("{owner_bname}.{field}");
         }
@@ -673,13 +674,7 @@ impl<'a> LowerCtx<'a> {
             let Ty::Opaque { id, .. } = ty else {
                 break;
             };
-            if let Some(next) = self
-                .prog
-                .program
-                .refined_opaque_tys
-                .get(id)
-                .or_else(|| self.prog.program.synonym_tys.get(id))
-            {
+            if let Some(next) = self.prog.program.synonym_tys.get(id) {
                 if matches!(next, Ty::Opaque { id: nid, .. } if nid == id) {
                     break;
                 }

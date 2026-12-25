@@ -15,7 +15,7 @@ use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
-use crate::outline::{Outline, RefinedDecl};
+use crate::outline::Outline;
 use crate::visit::for_each_child;
 
 /// The source files, and how the program shows their names.
@@ -49,11 +49,19 @@ pub struct CompiledProgram<'a> {
     /// The members of the modules and types that Dafny does not compile. The generated code has
     /// them only if other code uses them.
     pub uncompiled: HashSet<DefId>,
-    refined: Vec<RefinedDecl>,
+    /// The abstract modules and the replaceable modules.
+    abstract_modules: HashSet<Vec<String>>,
     pub(crate) datatype_rules: DatatypeRules,
 }
 
 impl<'a> CompiledProgram<'a> {
+    /// Whether the generated code has the types of the module. A refining module has its own copies
+    /// of the types of an abstract module.
+    #[must_use]
+    pub fn has_types_of(&self, module_path: &[String]) -> bool {
+        !self.abstract_modules.contains(module_path)
+    }
+
     /// Whether the generated code has the member `id` also if no code uses it.
     #[must_use]
     pub fn is_always_emitted(&self, id: DefId, is_included: bool) -> bool {
@@ -79,22 +87,33 @@ impl<'a> CompiledProgram<'a> {
         general_traits: GeneralTraits,
         outline: &Outline,
     ) -> Self {
-        let datatypes: HashMap<DefId, &'a DatatypeHir> =
+        let mut datatypes: HashMap<DefId, &'a DatatypeHir> =
             program.datatypes.iter().map(|d| (d.id, d)).collect();
-        let classes: HashMap<DefId, &'a ClassHir> =
+        let mut classes: HashMap<DefId, &'a ClassHir> =
             program.classes.iter().map(|c| (c.id, c)).collect();
-        let traits: HashMap<DefId, &'a TraitHir> =
+        let mut traits: HashMap<DefId, &'a TraitHir> =
             program.traits.iter().map(|t| (t.id, t)).collect();
-        let consts: HashMap<DefId, &'a ConstHir> =
+        let mut consts: HashMap<DefId, &'a ConstHir> =
             program.consts.iter().map(|c| (c.id, c)).collect();
-        let functions: HashMap<DefId, &'a FunctionHir> =
+        let mut functions: HashMap<DefId, &'a FunctionHir> =
             program.functions.iter().map(|f| (f.id, f)).collect();
-        let methods: HashMap<DefId, &'a MethodHir> =
+        let mut methods: HashMap<DefId, &'a MethodHir> =
             program.methods.iter().map(|m| (m.id, m)).collect();
-        let newtypes: HashMap<DefId, &'a NewtypeHir> =
+        let mut newtypes: HashMap<DefId, &'a NewtypeHir> =
             program.newtypes.iter().map(|n| (n.id, n)).collect();
-        let subsets: HashMap<DefId, &'a SubsetTypeHir> =
+        let mut subsets: HashMap<DefId, &'a SubsetTypeHir> =
             program.subsets.iter().map(|s| (s.id, s)).collect();
+
+        for (from, to) in &program.replaced_defs {
+            replace_def(&mut datatypes, *from, *to);
+            replace_def(&mut classes, *from, *to);
+            replace_def(&mut traits, *from, *to);
+            replace_def(&mut consts, *from, *to);
+            replace_def(&mut functions, *from, *to);
+            replace_def(&mut methods, *from, *to);
+            replace_def(&mut newtypes, *from, *to);
+            replace_def(&mut subsets, *from, *to);
+        }
 
         let main_start = outline.main_method();
         let main_method = program.methods.iter().find(|m| {
@@ -155,7 +174,10 @@ impl<'a> CompiledProgram<'a> {
             sources: None,
             overrides: HashMap::new(),
             uncompiled: HashSet::new(),
-            refined: outline.refined_decls(),
+            abstract_modules: (outline.modules.iter())
+                .filter(|m| m.is_abstract)
+                .map(|m| m.path.clone())
+                .collect(),
             datatype_rules,
         };
         compiled.overrides = compute_overrides(&compiled);
@@ -163,24 +185,10 @@ impl<'a> CompiledProgram<'a> {
         compiled
     }
 
-    /// The first compiled module that takes the declaration at `at` from the module that it refines.
-    fn refining_module(&self, at: Span) -> Option<Span> {
-        let place = (at.file, at.start);
-        let next = self.refined.partition_point(|(start, _)| *start <= place);
-        let (start, module) = self.refined.get(next.checked_sub(1)?)?;
-        module.filter(|_| start.0 == at.file)
-    }
-
     /// The text of an error. Without the source files, the error has no location.
     #[must_use]
     pub fn render(&self, error: &Diagnostic) -> String {
-        let is_refined = error
-            .related
-            .is_empty()
-            .then(|| self.refining_module(error.span));
-        let with_module = (is_refined.flatten())
-            .map(|module| error.clone().with_related(module, "refining module"));
-        let error = with_module.as_ref().unwrap_or(error);
+        let error = (error.clone()).with_refining_module(&self.program.refining_modules);
         self.sources.map_or_else(
             || format!("(0,-1): Error: {}", error.message),
             |s| {
@@ -1694,23 +1702,20 @@ pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor: &DatatypeCtorHir) -> String 
     )
 }
 
-/// Maps each trait function and method to the members that override it.
+/// Uses the declaration `to` for `from`, which is in a replaced module.
+fn replace_def<T>(defs: &mut HashMap<DefId, &T>, from: DefId, to: DefId) {
+    if let Some(new) = defs.get(&to).copied() {
+        defs.insert(from, new);
+    }
+}
+
+/// Finds the members of the modules and types that Dafny does not compile.
 fn uncompiled_members(cp: &CompiledProgram<'_>, outline: &Outline) -> HashSet<DefId> {
     let mut modules: HashSet<&[String]> = HashSet::new();
     let mut types: HashSet<(&[String], &str)> = HashSet::new();
-    // A module that refines an abstract module uses the bodies of that module.
-    let mut used = HashSet::new();
     for module in &outline.modules {
         if !module.is_compiled {
             modules.insert(&module.path);
-        }
-        if module.is_compiled {
-            let in_types = module.types.iter().filter(|t| t.is_compiled);
-            let members = module
-                .members
-                .iter()
-                .chain(in_types.flat_map(|t| &t.members));
-            used.extend(members.map(|m| m.body_at));
         }
         let uncompiled = module.types.iter().filter(|t| !t.is_compiled);
         types.extend(uncompiled.map(|t| (module.path.as_slice(), t.name.as_str())));
@@ -1729,19 +1734,19 @@ fn uncompiled_members(cp: &CompiledProgram<'_>, outline: &Outline) -> HashSet<De
     let methods = cp.program.methods.iter();
     let consts = cp.program.consts.iter();
     functions
-        .map(|f| (f.id, &f.module_path, f.enclosing_datatype, f.span))
-        .chain(methods.map(|m| (m.id, &m.module_path, m.enclosing_datatype, m.span)))
-        .chain(consts.map(|c| (c.id, &c.module_path, c.enclosing_type, c.span)))
-        .filter(|(_, path, owner, span)| {
+        .map(|f| (f.id, &f.module_path, f.enclosing_datatype))
+        .chain(methods.map(|m| (m.id, &m.module_path, m.enclosing_datatype)))
+        .chain(consts.map(|c| (c.id, &c.module_path, c.enclosing_type)))
+        .filter(|(_, path, owner)| {
             let owner = owner.and_then(type_name);
-            let is_outside = modules.contains(path.as_slice())
-                || owner.is_some_and(|name| types.contains(&(path.as_slice(), name)));
-            is_outside && !used.contains(&(span.file, span.start))
+            modules.contains(path.as_slice())
+                || owner.is_some_and(|name| types.contains(&(path.as_slice(), name)))
         })
-        .map(|(id, _, _, _)| id)
+        .map(|(id, _, _)| id)
         .collect()
 }
 
+/// Maps each trait function and method to the members that override it.
 fn compute_overrides(cp: &CompiledProgram<'_>) -> HashMap<DefId, Vec<DefId>> {
     let program = cp.program;
     let owners = (program.classes.iter())

@@ -109,14 +109,6 @@ pub struct DeferredMemberCheck {
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
-pub struct RefinedMethodInfo {
-    pub child_own_body_span: Span,
-    pub is_body_skeleton: bool,
-    pub parent_vars: HashSet<String>,
-    pub parent_fields: HashSet<String>,
-}
-
 pub type SynonymAstEntry = (
     Vec<crate::model::hir::TypeParamHir>,
     HashMap<String, u32>,
@@ -146,7 +138,6 @@ pub struct ResolverCtx {
     pub report_unresolved_types: bool,
     pub assume_such_that_spans: HashSet<Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
-    pub refined_method_info: HashMap<DefId, RefinedMethodInfo>,
     datatype_idx: HashMap<DefId, usize>,
     class_idx: HashMap<DefId, usize>,
     trait_idx: HashMap<DefId, usize>,
@@ -192,7 +183,6 @@ impl ResolverCtx {
             report_unresolved_types: false,
             assume_such_that_spans: HashSet::new(),
             bind_or_return_info: HashMap::new(),
-            refined_method_info: HashMap::new(),
             datatype_idx: HashMap::new(),
             class_idx: HashMap::new(),
             trait_idx: HashMap::new(),
@@ -480,7 +470,7 @@ impl ResolverCtx {
         if !self.report_unresolved_types
             || path.len() != 1
             || span == Span::dummy()
-            || self.included_files.contains(&span.file)
+            || self.included_files.contains(&span.file.source())
         {
             return;
         }
@@ -534,7 +524,7 @@ impl ResolverCtx {
     pub fn check_value_ambiguity(&mut self, mod_idx: usize, name: &str, span: Span) {
         if !self.report_unresolved_types
             || span == Span::dummy()
-            || self.included_files.contains(&span.file)
+            || self.included_files.contains(&span.file.source())
         {
             return;
         }

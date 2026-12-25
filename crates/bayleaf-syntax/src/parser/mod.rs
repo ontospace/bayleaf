@@ -8,6 +8,9 @@ pub mod ty;
 
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 
+pub use expr::{expr_span, frame_span};
+pub use ty::type_to_string;
+
 use crate::model::ast::{Attribute, Expr, Ident, Include, Program};
 use crate::model::token::{Token, TokenKind};
 use crate::parser::recover::{keyword_text, token_name, token_text};

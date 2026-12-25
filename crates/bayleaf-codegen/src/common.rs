@@ -1127,12 +1127,28 @@ impl<'a> CodegenCtx<'a> {
         let mut top_used = HashSet::new();
         let mut member_used: HashMap<DefId, HashSet<String>> = HashMap::new();
 
-        let type_names = collect_type_names(cp, cfg.reserved, &mut top_used);
-        let const_names = collect_const_names(cp, &type_names, cfg.reserved, &mut top_used);
-        let fn_names = collect_fn_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
-        let method_names =
+        let mut type_names = collect_type_names(cp, cfg.reserved, &mut top_used);
+        let mut const_names = collect_const_names(cp, &type_names, cfg.reserved, &mut top_used);
+        let mut fn_names = collect_fn_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
+        let mut method_names =
             collect_method_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
-        let reachable = compute_reachable_included(cp);
+        let mut reachable = compute_reachable_included(cp);
+        // The code of a replaced module is that of its replacement.
+        for (from, to) in &cp.program.replaced_defs {
+            for names in [
+                &mut type_names,
+                &mut const_names,
+                &mut fn_names,
+                &mut method_names,
+            ] {
+                if let Some(name) = names.get(to).cloned() {
+                    names.insert(*from, name);
+                }
+            }
+            if reachable.remove(from) {
+                reachable.insert(*to);
+            }
+        }
 
         Self {
             cp,
@@ -2300,6 +2316,8 @@ pub fn compute_abstract_bodyless_callers(cp: &CompiledProgram<'_>) -> HashSet<De
             dead.insert(m.id);
         }
     }
+    // The code of a replaced module is that of its replacement.
+    dead.retain(|id| !cp.program.replaced_defs.contains_key(id));
     if dead.is_empty() {
         return dead;
     }

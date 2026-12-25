@@ -1143,21 +1143,21 @@ fn emit_program(g: &mut RustGen<'_>, opts: &CodegenOptions) -> Result<String, St
         opts.unicode_char
     ));
 
-    for dt in &cp.program.datatypes {
+    for dt in (cp.program.datatypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         g.ctx.enter(dt.span);
         g.ctx.check_datatype_conversion(dt);
         emit_datatype(g, dt)?;
     }
-    for tr in &cp.program.traits {
+    for tr in (cp.program.traits.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         g.ctx.enter(tr.span);
         emit_trait(g, tr)?;
     }
-    for nt in &cp.program.newtypes {
+    for nt in (cp.program.newtypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         g.ctx.enter(nt.span);
         check_newtype(g, nt);
         emit_newtype(g, nt)?;
     }
-    for cls in &cp.program.classes {
+    for cls in (cp.program.classes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         g.ctx.enter(cls.span);
         emit_class(g, cls)?;
     }

@@ -1326,17 +1326,6 @@ fn compute_ambient_hash(
     }
 
     // Refinement & synonym maps sorted by canonical name.
-    let mut parents: Vec<_> = prog
-        .refined_type_parents
-        .iter()
-        .map(|(k, v)| (def_name(def_names, *k), def_name(def_names, *v)))
-        .collect();
-    parents.sort_unstable();
-    ctx.seq(&parents, |ctx, (k, v)| {
-        ctx.h.update_str(k);
-        ctx.h.update_str(v);
-    });
-
     ctx.hash_named_tys(&prog.refined_opaque_tys);
     ctx.hash_named_tys(&prog.synonym_tys);
 
@@ -1391,6 +1380,7 @@ fn hash_function_interface(ctx: &mut HashCtx<'_>, f: &FunctionHir) {
     ctx.h.update_bool(f.is_axiom);
     ctx.h.update_bool(f.is_concurrent);
     ctx.h.update_bool(f.verify_disabled);
+    ctx.h.update_bool(f.span.is_copy());
     ctx.h.update_bool(f.is_recursive);
     ctx.opt_usize(f.fuel);
     ctx.opt_u64(f.resource_limit);
@@ -1425,6 +1415,7 @@ fn hash_method_interface(ctx: &mut HashCtx<'_>, m: &MethodHir) {
     ctx.h.update_bool(m.is_axiom);
     ctx.h.update_bool(m.is_concurrent);
     ctx.h.update_bool(m.verify_disabled);
+    ctx.h.update_bool(m.span.is_copy());
     ctx.h.update_bool(m.is_recursive);
     ctx.h.update_bool(m.induction_disabled);
     ctx.h.update_usize(m.induction_vars.len());

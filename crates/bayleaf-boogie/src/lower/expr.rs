@@ -6144,6 +6144,8 @@ pub(crate) fn ty_contains_type_param(ty: &Ty) -> bool {
 #[derive(Debug, Clone)]
 pub enum WfItem {
     Assert(Span, String, BoogieExpr),
+    /// A check that stays when the code comes from a refined module.
+    Forced(Span, String, BoogieExpr),
     Assume(BoogieExpr),
 }
 
@@ -6151,6 +6153,7 @@ impl WfItem {
     pub(super) fn map_expr(self, f: impl FnOnce(BoogieExpr) -> BoogieExpr) -> Self {
         match self {
             Self::Assert(sp, msg, g) => Self::Assert(sp, msg, f(g)),
+            Self::Forced(sp, msg, g) => Self::Forced(sp, msg, f(g)),
             Self::Assume(g) => Self::Assume(f(g)),
         }
     }
@@ -6162,9 +6165,11 @@ pub fn emit_wf_cmds(
     out: &mut Vec<crate::ir::ast::BoogieCmd>,
 ) {
     for item in items {
+        let is_forced = matches!(item, WfItem::Forced(..));
         match item {
-            WfItem::Assert(sp, msg, g) => {
-                let meta = ctx.alloc_assert(sp, None, msg, "well-formedness");
+            WfItem::Assert(sp, msg, g) | WfItem::Forced(sp, msg, g) => {
+                let mut meta = ctx.alloc_assert(sp, None, msg, "well-formedness");
+                meta.is_forced = is_forced;
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
             WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
@@ -6256,11 +6261,12 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     }
     for req in &callee.requires {
         let cond = lower_expr(ctx, &req.expr, &c_env, fuel.cloned());
-        out.push(WfItem::Assert(
-            stmt_span,
-            "a precondition for this call could not be proved".to_owned(),
-            cond,
-        ));
+        let message = "a precondition for this call could not be proved".to_owned();
+        out.push(if ctx.is_refining_callee(&callee, stmt_span) {
+            WfItem::Forced(stmt_span, message, cond)
+        } else {
+            WfItem::Assert(stmt_span, message, cond)
+        });
     }
     for ens in &callee.ensures {
         out.push(WfItem::Assume(lower_expr(
@@ -6286,12 +6292,11 @@ pub(super) fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) 
                     None => a,
                 });
             }
-            WfItem::Assert(sp, msg, g) => {
-                let guarded = match &guard {
+            check @ (WfItem::Assert(..) | WfItem::Forced(..)) => {
+                out.push(check.map_expr(|g| match &guard {
                     Some(p) => BoogieExpr::implies(p.clone(), g),
                     None => g,
-                };
-                out.push(WfItem::Assert(sp, msg, guarded));
+                }));
             }
         }
     }
@@ -6499,7 +6504,9 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
     wf_expr_inner(ctx, expr, env, current_fn, fuel, &mut obs);
     for item in obs {
         match item {
-            WfItem::Assert(_, _, g) | WfItem::Assume(g) => out.push(WfItem::Assume(g)),
+            WfItem::Assert(_, _, g) | WfItem::Forced(_, _, g) | WfItem::Assume(g) => {
+                out.push(WfItem::Assume(g))
+            }
         }
     }
 }
@@ -8004,11 +8011,15 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
             crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
         let cond =
             crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, old_decs, dec_tys);
-        out.push(WfItem::Assert(
-            expr.span,
-            "decreases expression might not decrease".to_owned(),
-            cond,
-        ));
+        let is_forced = ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
+            crate::lower::stmt::has_own_decreases(&f.decreases, &f.reads, &f.params)
+        });
+        let message = "decreases expression might not decrease".to_owned();
+        out.push(if is_forced {
+            WfItem::Forced(expr.span, message, cond)
+        } else {
+            WfItem::Assert(expr.span, message, cond)
+        });
     }
 }
 

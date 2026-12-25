@@ -189,9 +189,12 @@ pub fn translate_project(
             return err_response(&diags_json, "resolution failed");
         }
     };
-    let units: Vec<Unit<'_>> = (loaded.units.iter())
-        .map(|u| Unit {
-            program: &u.program,
+    let programs: Vec<_> = (loaded.units.iter())
+        .map(|u| resolved.with_inherited(&u.program))
+        .collect();
+    let units: Vec<Unit<'_>> = (loaded.units.iter().zip(&programs))
+        .map(|(u, program)| Unit {
+            program,
             is_included: !u.is_root,
             is_library: u.is_library,
         })

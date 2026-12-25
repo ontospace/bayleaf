@@ -537,7 +537,7 @@ fn push_type_symbols(
         );
     }
     for nt in &resolved.newtypes {
-        if !user_files.contains(&nt.file_id) {
+        if !user_files.contains(&nt.span.file) {
             continue;
         }
         let full = qualify_sym(&nt.module_path, &nt.name);
@@ -565,7 +565,7 @@ fn push_callable_symbols(
     user_files: &HashSet<FileId>,
 ) {
     for c in &resolved.consts {
-        if !user_files.contains(&c.file_id) {
+        if !user_files.contains(&c.span.file) {
             continue;
         }
         let full = qualify_sym(&c.module_path, &c.name);
@@ -584,7 +584,7 @@ fn push_callable_symbols(
         );
     }
     for f in &resolved.functions {
-        if !user_files.contains(&f.file_id) {
+        if !user_files.contains(&f.span.file) {
             continue;
         }
         let kind = match f.kind {
@@ -621,7 +621,7 @@ fn push_callable_symbols(
         );
     }
     for m in &resolved.methods {
-        if !user_files.contains(&m.file_id) {
+        if !user_files.contains(&m.span.file) {
             continue;
         }
         let kind = match m.kind {

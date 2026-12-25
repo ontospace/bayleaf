@@ -1603,13 +1603,16 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             let e_assert = lower_assert_expr(ctx, &replaced, &ens_env, Some(default_fuel()));
             ctx.ensures_rec_scc = None;
             let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
-            let meta = ctx.alloc_assert(
-                ens.span,
-                Some(f.span),
-                "a postcondition could not be proved on this return path",
-                "postcondition violation",
-            );
-            body.push(BoogieCmd::Assert(meta, e_assert));
+            if !ens.span.is_copy() {
+                let mut meta = ctx.alloc_assert(
+                    f.body.as_ref().map_or(f.span, |b| b.span),
+                    Some(ens.span),
+                    "a postcondition could not be proved on this return path",
+                    "postcondition violation",
+                );
+                meta.is_forced = true;
+                body.push(BoogieCmd::Assert(meta, e_assert));
+            }
             body.push(BoogieCmd::Assume(e_assume));
         }
     }
@@ -1617,7 +1620,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
 
     if body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
-        ctx.procs.push(BoogieProc {
+        ctx.push_proc(BoogieProc {
             name: format!("CheckWellformed$${}", f.boogie_name),
             verbose_name: format!("{} (well-formedness)", f.full_name),
             member_name: f.full_name.clone(),
@@ -1874,7 +1877,6 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         has_explicit_decreases: f.has_explicit_decreases,
         k_param: None,
         body: Some(stmts.clone()),
-        refined_own_body_span: None,
         file_id: f.file_id,
         is_included: f.is_included,
         span: f.span,
@@ -2032,12 +2034,7 @@ struct ProcBuilder<'a, 'b> {
     ctor_defass_fields: BTreeMap<String, String>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
-    refined_own_body_span: Option<Span>,
     yield_ensures: Option<(&'a ClassHir, &'a [SpecClauseHir])>,
-}
-
-fn is_inherited_span(own: Option<Span>, sp: Span) -> bool {
-    own.is_some_and(|o| sp.file != o.file || !(o.start <= sp.start && sp.end <= o.end))
 }
 
 impl ProcBuilder<'_, '_> {
@@ -2111,12 +2108,15 @@ impl ProcBuilder<'_, '_> {
         wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
         for item in obs {
             match item {
-                WfItem::Assert(_, _, g) | WfItem::Assume(g) => out.push(BoogieCmd::Assume(g)),
+                WfItem::Assert(_, _, g) | WfItem::Forced(_, _, g) | WfItem::Assume(g) => {
+                    out.push(BoogieCmd::Assume(g))
+                }
             }
         }
     }
 
-    fn emit_postconditions(&mut self, return_span: Span, out: &mut Vec<BoogieCmd>) {
+    /// Checks the postconditions at a `return`, or at the end of the body with `is_end`.
+    fn emit_postconditions(&mut self, return_span: Span, is_end: bool, out: &mut Vec<BoogieCmd>) {
         for (fname, dvar) in &self.ctor_defass_fields {
             let meta = self.ctx.alloc_assert(
                 return_span,
@@ -2128,6 +2128,14 @@ impl ProcBuilder<'_, '_> {
         }
         let ensures_items = self.ensures_list.clone();
         for (ens_span, cond, ind_quant) in ensures_items {
+            // The refined module proves its postconditions, except for a `return` that is new here.
+            if ens_span.is_copy() && (is_end || return_span.is_copy()) {
+                out.push(BoogieCmd::Assume(cond));
+                continue;
+            }
+            let start = out.len();
+            // A new postcondition is checked, also at the end of an inherited body.
+            let at = return_span.in_copy(0);
             if let Some(q_expr) = ind_quant
                 && let bayleaf_resolve::TypedExprKind::Quantifier {
                     binders,
@@ -2146,7 +2154,7 @@ impl ProcBuilder<'_, '_> {
                         range: range.as_deref(),
                         body,
                         ind_idx,
-                        sp: return_span,
+                        sp: at,
                         related: Some(ens_span),
                         msg: "a postcondition could not be proved on this return path",
                         kind: "postcondition violation",
@@ -2156,15 +2164,18 @@ impl ProcBuilder<'_, '_> {
                     },
                     out,
                 );
-                continue;
+            } else {
+                let meta = self.ctx.alloc_assert(
+                    at,
+                    Some(ens_span),
+                    "a postcondition could not be proved on this return path",
+                    "postcondition violation",
+                );
+                out.push(BoogieCmd::Assert(meta, cond));
             }
-            let meta = self.ctx.alloc_assert(
-                return_span,
-                Some(ens_span),
-                "a postcondition could not be proved on this return path",
-                "postcondition violation",
-            );
-            out.push(BoogieCmd::Assert(meta, cond));
+            for cmd in out.iter_mut().skip(start) {
+                cmd.force_checks();
+            }
         }
         for (rname, rty) in &self.return_vars {
             if self.ctx.ty_has_refinement_constraint(rty)
@@ -3164,7 +3175,6 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         ctor_defass_fields: BTreeMap::new(),
         k_param_ref: None,
         loop_labels: Vec::new(),
-        refined_own_body_span: None,
         yield_ensures: Some((cls, &cls.yield_ensures)),
     };
     pb.ctx.in_ghost_wf = false;
@@ -3173,7 +3183,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
     }
     if pre_cmds.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&pre_cmds, &mut pb.locals);
-        pb.ctx.procs.push(BoogieProc {
+        pb.ctx.push_proc(BoogieProc {
             name: format!("Impl$${}.__iterator_body", cls.boogie_name),
             verbose_name: format!("{} (iterator body)", cls.name),
             member_name: cls.name.clone(),
@@ -3550,7 +3560,6 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         ctor_defass_fields,
         k_param_ref,
         loop_labels: Vec::new(),
-        refined_own_body_span: m.refined_own_body_span,
         yield_ensures: None,
     };
 
@@ -3598,9 +3607,9 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             }
         }
         if !m.ensures.is_empty() || !m.returns.is_empty() || !pb.ctor_defass_fields.is_empty() {
-            pb.emit_postconditions(m.span, &mut pre_cmds);
+            pb.emit_postconditions(m.span, true, &mut pre_cmds);
         }
-        pb.ctx.procs.push(BoogieProc {
+        pb.ctx.push_proc(BoogieProc {
             name: format!("Impl$${}", m.boogie_name),
             verbose_name: format!("{} (correctness)", m.full_name),
             member_name: m.full_name.clone(),
@@ -3615,7 +3624,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             body: pre_cmds,
         });
     } else if pre_cmds.iter().any(cmd_has_assert) {
-        pb.ctx.procs.push(BoogieProc {
+        pb.ctx.push_proc(BoogieProc {
             name: format!("CheckWellformed$${}", m.boogie_name),
             verbose_name: format!("{} (well-formedness)", m.full_name),
             member_name: m.full_name.clone(),
@@ -6196,6 +6205,23 @@ fn resolve_call_prefix_k(
     Some((synth_k_expr, k_bv))
 }
 
+/// Whether no part of the `decreases` clause comes from a refined module. Dafny then proves again
+/// that inherited calls terminate. Without a clause, the parameters are the clause, and a refining
+/// member takes them from the refined member.
+pub(crate) fn has_own_decreases(
+    decreases: &[TypedDecreases],
+    reads: &[TypedExpr],
+    params: &[bayleaf_resolve::VarDeclHir],
+) -> bool {
+    if decreases.is_empty() {
+        return reads.is_empty() && !params.iter().any(|p| is_default_decreases_ty(&p.ty));
+    }
+    decreases.iter().all(|d| match d {
+        TypedDecreases::Expr(e) => !e.span.is_copy(),
+        TypedDecreases::Star(span) => !span.is_copy(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_recursive_call_decreases(
     pb: &mut ProcBuilder<'_, '_>,
@@ -6263,12 +6289,13 @@ fn check_recursive_call_decreases(
         new_decs.insert(0, k_bv.clone());
         new_tys.insert(0, Ty::Nat);
     }
-    let meta = pb.ctx.alloc_assert(
+    let mut meta = pb.ctx.alloc_assert(
         sp,
         None,
         "cannot prove termination; try supplying a decreases clause",
         "termination violation",
     );
+    meta.is_forced = has_own_decreases(&pb.method.decreases, &[], &pb.method.params);
     let term = build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
     out.push(BoogieCmd::Assert(meta, term));
 }
@@ -6445,12 +6472,13 @@ fn assert_call_requires(
             req.expr.clone()
         };
         let cond = lower_assert_expr(ctx, &eff_req, c_env, Some(default_fuel()));
-        let meta = ctx.alloc_assert(
+        let mut meta = ctx.alloc_assert(
             sp,
             Some(req.span),
             "a precondition for this call could not be proved",
             "precondition violation",
         );
+        meta.is_forced = ctx.is_refining_callee(callee, sp);
         out.push(BoogieCmd::Assert(meta, cond));
     }
 }
@@ -7250,14 +7278,19 @@ fn lower_stmt_assert(
     }
     pb.emit_wf(expr, out);
     let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel.cloned());
-    let meta = pb.ctx.alloc_assert_full(
+    // `assert ...;` stands for the proposition of the refined module.
+    let refined = (expr.span.is_copy() && !sp.is_copy()).then(|| expr.span.in_copy(0));
+    let mut meta = pb.ctx.alloc_assert_full(
         sp,
-        None,
+        refined,
         "assertion might not hold",
         "assertion violation",
         is_split_here,
         is_focus,
     );
+    if refined.is_some() {
+        meta.related_message = Some("refined proposition".to_owned());
+    }
     out.push(BoogieCmd::Assert(meta, le));
     emit_tautology_assert_seeds(pb, expr, fuel, out);
     if matches!(
@@ -7324,7 +7357,7 @@ fn lower_stmt_jump_or_label(
                     out.push(BoogieCmd::Assign(pairs));
                 }
             }
-            pb.emit_postconditions(sp, out);
+            pb.emit_postconditions(sp, false, out);
             out.push(BoogieCmd::Return);
         }
         TypedStmtKind::Break { label, count } => {
@@ -8632,17 +8665,13 @@ fn lower_while_iter_branch(
 
     for inv in spec.invariants {
         let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        if is_inherited_span(pb.refined_own_body_span, inv.span) {
-            iter_cmds.push(BoogieCmd::Assume(li));
-        } else {
-            let meta = pb.ctx.alloc_assert(
-                inv.span,
-                None,
-                "this invariant could not be proved to be maintained by the loop",
-                "invariant violation",
-            );
-            iter_cmds.push(BoogieCmd::Assert(meta, li));
-        }
+        let meta = pb.ctx.alloc_assert(
+            inv.span,
+            None,
+            "this invariant could not be proved to be maintained by the loop",
+            "invariant violation",
+        );
+        iter_cmds.push(BoogieCmd::Assert(meta, li));
     }
 
     for (de, init_v) in decr_inits {
@@ -8685,17 +8714,13 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     for inv in spec.invariants {
         pb.emit_wf(&inv.expr, out);
         let li = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        if is_inherited_span(pb.refined_own_body_span, inv.span) {
-            out.push(BoogieCmd::Assume(li));
-        } else {
-            let meta = pb.ctx.alloc_assert(
-                inv.span,
-                None,
-                "this loop invariant could not be proved on entry",
-                "invariant violation",
-            );
-            out.push(BoogieCmd::Assert(meta, li));
-        }
+        let meta = pb.ctx.alloc_assert(
+            inv.span,
+            None,
+            "this loop invariant could not be proved on entry",
+            "invariant violation",
+        );
+        out.push(BoogieCmd::Assert(meta, li));
     }
     pb.ctx.in_ghost_wf = prev_ghost;
 
