@@ -157,7 +157,7 @@ class LLNode<T(0)>
 /// EXT-16: the verdict depended on whether a wall-clock cap stopped the first attempt.
 #[test]
 fn ext_16_whole_vc_decides_when_single_assertions_are_incomplete() {
-    let (exit, out) = verify_src(SEPARATION_LOGIC_LIST, &[]);
+    let (exit, out) = verify_src(SEPARATION_LOGIC_LIST, &["--allow-deprecation"]);
     assert_eq!(exit, ExitValue::Success, "out={out}");
     assert!(out.contains(" verified, 0 errors"), "out={out}");
 }
@@ -170,7 +170,7 @@ fn ext_16_control_broken_postcondition_is_an_error() {
         "    head := h;\n    Contents := Contents;",
     );
     assert_ne!(broken, SEPARATION_LOGIC_LIST);
-    let (exit, out) = verify_src(&broken, &[]);
+    let (exit, out) = verify_src(&broken, &["--allow-deprecation"]);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert_eq!(
         out.matches("Error: a postcondition could not be proved on this return path")
