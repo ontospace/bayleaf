@@ -1,5 +1,5 @@
 use crate::model::hir::{
-    TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
+    FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
@@ -567,5 +567,30 @@ pub fn walk_decreases<V: HirVisitor + ?Sized>(visitor: &mut V, dec: &TypedDecrea
     match dec {
         TypedDecreases::Star(_) => {}
         TypedDecreases::Expr(e) => visitor.visit_expr(e),
+    }
+}
+
+/// Visits the specification and the body of a function, but not its `by method` body.
+pub(super) fn walk_function(v: &mut (impl HirVisitor + ?Sized), f: &FunctionHir) {
+    let clauses = f.requires.iter().chain(&f.ensures).map(|c| &c.expr);
+    for e in clauses.chain(&f.reads).chain(&f.body) {
+        v.visit_expr(e);
+    }
+    for d in &f.decreases {
+        v.visit_decreases(d);
+    }
+}
+
+/// Visits the specification and the body of a method.
+pub(super) fn walk_method(v: &mut (impl HirVisitor + ?Sized), m: &MethodHir) {
+    let clauses = m.requires.iter().chain(&m.ensures).map(|c| &c.expr);
+    for e in clauses.chain(&m.reads).chain(&m.modifies) {
+        v.visit_expr(e);
+    }
+    for d in &m.decreases {
+        v.visit_decreases(d);
+    }
+    for stmt in m.body.iter().flatten() {
+        v.visit_stmt(stmt);
     }
 }

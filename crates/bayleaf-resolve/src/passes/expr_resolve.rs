@@ -2554,6 +2554,9 @@ fn declare_let_vars(
     for (idx, bv) in spec.vars.iter().enumerate() {
         let id = ctx.alloc_local();
         let ty = resolve_let_var_ty(ctx, scope, spec, bv, idx, r_rhs);
+        if bv.ty.is_some() {
+            ctx.typed_locals.insert(id);
+        }
         let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, spec, bv, idx, r_rhs);
         let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
             let rty = ctx.unifier.resolve(&ty);

@@ -346,6 +346,7 @@ fn make_or_pattern_hir_program() -> ResolvedProgram {
             span,
         }),
         by_method: None,
+        by_method_scc_id: None,
         by_span: None,
         file_id: FileId(0),
         is_included: false,

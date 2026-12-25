@@ -168,6 +168,8 @@ pub struct ResolverCtx {
     pub inferred_real_tests: HashSet<Span>,
     /// Errors that do not stop the later stages of Dafny.
     pub late_error_spans: HashSet<Span>,
+    /// The locals with a type in the text.
+    pub typed_locals: HashSet<LocalId>,
     /// How many of `diagnostics` come from declarations. The others come from bodies.
     pub declaration_error_count: usize,
     pub assume_such_that_spans: HashSet<Span>,
@@ -221,6 +223,7 @@ impl ResolverCtx {
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
             late_error_spans: HashSet::new(),
+            typed_locals: HashSet::new(),
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
             bind_or_return_info: HashMap::new(),

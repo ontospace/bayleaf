@@ -101,6 +101,8 @@ pub(super) struct ValidationMeta {
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
     /// Filled by the ghost checks, see `ResolvedProgram::ghost_frames`.
     pub(super) ghost_frames: RefCell<HashSet<Span>>,
+    /// Filled by the ghost checks, see `ResolvedProgram::by_method_calls`.
+    pub(super) by_method_calls: RefCell<HashSet<Span>>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     pub(super) module_spans: ModuleSpans,
@@ -656,6 +658,7 @@ impl ValidationMeta {
             }),
             subset_witness,
             ghost_frames: RefCell::default(),
+            by_method_calls: RefCell::default(),
             newtype_witness,
             module_spans: pending.module_spans.clone(),
             failed_modules: (ctx.diagnostics.iter())

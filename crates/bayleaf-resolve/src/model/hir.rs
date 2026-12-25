@@ -27,6 +27,14 @@ pub struct VarDeclHir {
     pub span: Span,
 }
 
+impl VarDeclHir {
+    /// Whether the argument `arg` of a call is the default value of this parameter.
+    #[must_use]
+    pub fn is_default_argument(&self, arg: &TypedExpr) -> bool {
+        self.default.as_ref().is_some_and(|d| d.span == arg.span)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldHir {
     pub name: String,
@@ -267,6 +275,8 @@ pub struct FunctionHir {
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,
     pub by_method: Option<Vec<TypedStmt>>,
+    /// The component of the `by method` body in the call graph.
+    pub by_method_scc_id: Option<usize>,
     /// The `by` keyword of a `by method` body.
     pub by_span: Option<Span>,
     pub file_id: FileId,
@@ -333,6 +343,13 @@ pub struct TypedExpr {
 }
 
 impl TypedExpr {
+    /// Whether this argument of the call at `call` is the default value of the parameter: its text
+    /// is outside the call.
+    #[must_use]
+    pub fn is_default_argument(&self, call: Span) -> bool {
+        self.span.file != call.file || self.span.start < call.start || call.end < self.span.end
+    }
+
     /// The position that Dafny gives to this expression: a binary expression has the position of
     /// its operator.
     ///
@@ -861,6 +878,12 @@ pub struct ResolvedProgram {
     pub constrained_literal_patterns: std::collections::HashSet<Span>,
     /// The loops without a body, by the position of the loop.
     pub bodyless_loops: std::collections::HashMap<Span, LoopFrame>,
+    /// The calls in compiled code of functions with a `by method` body.
+    pub by_method_calls: std::collections::HashSet<Span>,
+    /// The components with more than one node have the numbers below this one.
+    pub mutual_scc_count: usize,
+    /// The components with a node that is not a function. A call in them is not co-recursive.
+    pub mixed_sccs: std::collections::HashSet<usize>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,

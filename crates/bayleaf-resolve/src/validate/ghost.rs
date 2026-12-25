@@ -159,10 +159,19 @@ fn check_bodies_semantic(
             }
         }
     }
+    // The call graph needs the compiled calls of `by method` bodies in included files too.
+    let has_by_method = (ctx.program.functions.iter()).any(|f| f.by_method.is_some());
+    let mut included_diags = Vec::new();
     for f in &ctx.program.functions {
-        if f.is_included || is_inc(pending, f.span) {
+        let is_included = f.is_included || is_inc(pending, f.span);
+        if is_included && !has_by_method {
             continue;
         }
+        let diags = if is_included {
+            &mut included_diags
+        } else {
+            &mut *diags
+        };
         let f_ghost = meta.is_fn_ghost(f.id);
         let is_twostate = matches!(
             f.kind,
@@ -247,9 +256,15 @@ fn check_bodies_semantic(
         all_ghosts.extend(ghosts);
     }
     for m in &ctx.program.methods {
-        if m.is_included || is_inc(pending, m.span) {
+        let is_included = m.is_included || is_inc(pending, m.span);
+        if is_included && !has_by_method {
             continue;
         }
+        let diags = if is_included {
+            &mut included_diags
+        } else {
+            &mut *diags
+        };
         let m_ghost = meta.is_method_ghost(m);
         let is_twostate = m.kind == MethodKind::TwostateLemma;
         let return_ids: HashSet<LocalId> = m.returns.iter().map(|r| r.id).collect();
@@ -438,6 +453,9 @@ fn check_expr_sem(
                     args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. });
                 let f_is_ghost = meta.is_fn_ghost(*func);
                 if !sc.in_ghost {
+                    if f.by_method.is_some() {
+                        meta.by_method_calls.borrow_mut().insert(expr.span);
+                    }
                     if f_is_ghost {
                         diags.push((
                             expr.span,

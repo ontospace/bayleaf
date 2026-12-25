@@ -6452,12 +6452,14 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     if let Some(r) = receiver {
         wf_expr_inner(ctx, r, env, current_fn, fuel, out);
     }
-    for a in args {
-        wf_expr_inner(ctx, a, env, current_fn, fuel, out);
-    }
     let Some(callee) = ctx.methods_by_id.get(&method).copied().cloned() else {
         return;
     };
+    for (i, a) in args.iter().enumerate() {
+        if !(callee.params.get(i)).is_some_and(|p| p.is_default_argument(a)) {
+            wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+        }
+    }
     let prev_this = ctx.cur_this.clone();
     let prev_this_sort = ctx.cur_this_sort.clone();
     let mut c_env = HashMap::new();
@@ -6482,7 +6484,9 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     );
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
-        wf_argument_type(ctx, a, &la, &p.ty, &mapping, ARGUMENT_TYPE, out);
+        if !p.is_default_argument(a) {
+            wf_argument_type(ctx, a, &la, &p.ty, &mapping, ARGUMENT_TYPE, out);
+        }
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
     }
     let owner_tags = ctx.owner_tag_args(callee.enclosing_datatype, callee.is_static, owner_args);
@@ -6513,6 +6517,16 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
             WfItem::Forced(stmt_span, message, cond)
         } else {
             WfItem::Assert(stmt_span, message, cond)
+        });
+    }
+    if let Some((caller, condition)) =
+        crate::lower::stmt::method_call_termination(ctx, &callee, &c_env, None)
+    {
+        let message = caller.message().to_owned();
+        out.push(if caller.is_forced() {
+            WfItem::Forced(stmt_span, message, condition)
+        } else {
+            WfItem::Assert(stmt_span, message, condition)
         });
     }
     for ens in &callee.ensures {
@@ -8014,6 +8028,17 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
 const ARGUMENT_TYPE: &str = "argument might not satisfy parameter type";
 const VALUE_TYPE: &str = "value might not satisfy type";
 
+/// Checks that the default value of a parameter has the type of the parameter.
+pub(super) fn wf_default_value_type(
+    ctx: &LowerCtx<'_>,
+    value: &TypedExpr,
+    lowered: &BoogieExpr,
+    param_ty: &Ty,
+    out: &mut Vec<WfItem>,
+) {
+    wf_argument_type(ctx, value, lowered, param_ty, &[], VALUE_TYPE, out);
+}
+
 /// Checks that argument `a`, with the value `value`, has the type of its parameter in this call.
 fn wf_argument_type(
     ctx: &LowerCtx<'_>,
@@ -8076,7 +8101,9 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
             ));
         }
         let coerced = if let Some(p) = callee.params.get(i) {
-            wf_argument_type(ctx, a, &la, &p.ty, type_args, ARGUMENT_TYPE, out);
+            if !p.is_default_argument(a) {
+                wf_argument_type(ctx, a, &la, &p.ty, type_args, ARGUMENT_TYPE, out);
+            }
             ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
         } else {
             la
@@ -8131,8 +8158,11 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         wf_expr_inner(ctx, r, env, current_fn, fuel, out);
     }
     ctx.in_codatatype_ctor = was_co && callee_abstemious;
-    for a in args {
-        wf_argument(ctx, expr.span, a, env, current_fn, fuel, out);
+    for (i, a) in args.iter().enumerate() {
+        let param = callee.and_then(|c| c.params.get(i));
+        if !param.is_some_and(|p| p.is_default_argument(a)) {
+            wf_argument(ctx, expr.span, a, env, current_fn, fuel, out);
+        }
     }
     ctx.in_codatatype_ctor = was_co;
 
@@ -8181,7 +8211,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
             req,
         ));
     }
-    wf_check_callee_decreases(ctx, expr, callee, was_co, current_fn, env, out);
+    wf_check_callee_decreases(ctx, expr, callee, was_co, env, out);
     if !mapping.is_empty() && ty_contains_type_param(&callee.return_ty) {
         let call_expr = lower_expr(ctx, expr, env, fuel.cloned());
         if let Some(tc) = ctx.type_constraint(&call_expr, &expr.ty) {
@@ -8196,12 +8226,10 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     expr: &TypedExpr,
     callee: &bayleaf_resolve::FunctionHir,
     was_co: bool,
-    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
     env: &HashMap<LocalId, BoogieExpr, S>,
     out: &mut Vec<WfItem>,
 ) {
     let TypedExprKind::FunctionCall {
-        func,
         receiver,
         args,
         prefix_k,
@@ -8210,60 +8238,72 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     else {
         return;
     };
-    let caller_returns_co = current_fn.is_some_and(|(cur_id, _, _)| {
-        ctx.functions_by_id
-            .get(&cur_id)
-            .is_some_and(|f| returns_codatatype_or_co_dt(ctx, &f.return_ty))
-    });
-    let caller_has_explicit_dec = current_fn.is_some_and(|(cur_id, _, _)| {
-        ctx.functions_by_id
-            .get(&cur_id)
-            .is_some_and(|f| f.has_explicit_decreases)
-    });
-    let is_co = (was_co
-        && (returns_codatatype_or_co_dt(ctx, &callee.return_ty) || caller_returns_co))
+    let Some(caller) = ctx.caller.clone() else {
+        return;
+    };
+    let is_by_method_call =
+        callee.by_method.is_some() && ctx.prog.program.by_method_calls.contains(&expr.span);
+    let scc_id = if is_by_method_call {
+        callee.by_method_scc_id
+    } else {
+        callee.scc_id
+    };
+    if !caller.is_recursive_call(scc_id)
         || (prefix_k.is_none()
-            && !callee.has_explicit_decreases
             && matches!(
                 callee.kind,
                 bayleaf_syntax::FunctionKind::GreatestPredicate
                     | bayleaf_syntax::FunctionKind::LeastPredicate
             ))
-        || (current_fn.is_some_and(|(cur_id, _, _)| {
-            !callee.has_explicit_decreases
-                && !caller_has_explicit_dec
-                && returns_codatatype(ctx, &callee.return_ty)
-                && !crate::lower::coinduction::has_unguarded_co_cycle(ctx, cur_id, *func)
-        }));
-    let caller_star = current_fn.is_some_and(|(cur_id, _, _)| {
-        ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-            f.decreases
-                .iter()
-                .any(|d| matches!(d, bayleaf_resolve::TypedDecreases::Star(_)))
-        })
-    });
-    if let Some((cur_id, old_decs, dec_tys)) = current_fn
-        && !is_co
-        && !caller_star
-        && (cur_id == *func
-            || (callee.is_recursive
-                && callee.scc_id.is_some()
-                && callee.scc_id == ctx.functions_by_id.get(&cur_id).and_then(|f| f.scc_id)))
+        || is_corecursive_call(ctx, &caller, callee, was_co)
     {
-        let (new_decs, new_tys) =
-            crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
-        let cond =
-            crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, old_decs, dec_tys);
-        let is_forced = ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-            crate::lower::stmt::has_own_decreases(ctx, &f.decreases, &f.reads, &f.params)
-        });
-        let message = "decreases expression might not decrease".to_owned();
-        out.push(if is_forced {
-            WfItem::Forced(expr.span, message, cond)
-        } else {
-            WfItem::Assert(expr.span, message, cond)
-        });
+        return;
     }
+    if caller.part == crate::lower::stmt::CallerPart::DefaultValue {
+        let message = caller.message().to_owned();
+        out.push(WfItem::Assert(expr.span, message, BoogieExpr::BoolLit(false)));
+        return;
+    }
+    let (new_decs, new_tys, params) =
+        crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
+    let heap = ctx.cur_heap.clone();
+    let (old_decs, old_tys) = caller.lower(ctx, heap);
+    let mut cond =
+        crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, &old_decs, &old_tys);
+    if let Some(own_result) = caller.own_result(ctx, callee, &params) {
+        cond = BoogieExpr::or(own_result, cond);
+    }
+    let message = caller.message().to_owned();
+    out.push(if caller.is_forced() {
+        WfItem::Forced(expr.span, message, cond)
+    } else {
+        WfItem::Assert(expr.span, message, cond)
+    });
+}
+
+/// Whether the call is co-recursive. Dafny permits this only in the body of a function, and only
+/// if all members of the component are functions.
+fn is_corecursive_call(
+    ctx: &LowerCtx<'_>,
+    caller: &crate::lower::stmt::CallerMeasure,
+    callee: &bayleaf_resolve::FunctionHir,
+    was_co: bool,
+) -> bool {
+    let is_mixed =
+        (callee.scc_id).is_some_and(|scc| ctx.prog.program.mixed_sccs.contains(&scc));
+    if caller.part != crate::lower::stmt::CallerPart::FunctionBody || is_mixed {
+        return false;
+    }
+    let Some(function) = ctx.functions_by_id.get(&caller.id()) else {
+        return false;
+    };
+    let returns_co = returns_codatatype_or_co_dt(ctx, &callee.return_ty)
+        || returns_codatatype_or_co_dt(ctx, &function.return_ty);
+    (was_co && returns_co)
+        || (!callee.has_explicit_decreases
+            && !function.has_explicit_decreases
+            && returns_codatatype(ctx, &callee.return_ty)
+            && !crate::lower::coinduction::has_unguarded_co_cycle(ctx, caller.id(), callee.id))
 }
 
 /// Checks that each new value in a datatype update has the type of its field.

@@ -83,6 +83,8 @@ pub struct LowerCtx<'a> {
     pub is_alloc_box_emitted: bool,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub instantiated_dt_specs: Vec<(DefId, Vec<Ty>, String)>,
+    /// The member whose procedure is lowered, if its calls can need a termination check.
+    pub caller: Option<std::rc::Rc<stmt::CallerMeasure>>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub ensures_rec_scc: Option<(Option<usize>, DefId)>,
     pub prefix_pred_ctx: Option<(Option<usize>, DefId, BoogieExpr)>,
@@ -581,6 +583,7 @@ impl<'a> LowerCtx<'a> {
             is_alloc_box_emitted: false,
             instantiated_dt_is: HashMap::new(),
             instantiated_dt_specs: Vec::new(),
+            caller: None,
             def_rec_scc: None,
             ensures_rec_scc: None,
             prefix_pred_ctx: None,
@@ -1199,6 +1202,12 @@ impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn is_auto_init_ty(&self, ty: &Ty) -> bool {
         has_default(self, ty, DefaultValue::Compiled)
+    }
+
+    pub(crate) fn set_caller_part(&mut self, part: stmt::CallerPart) {
+        if let Some(caller) = &mut self.caller {
+            std::rc::Rc::make_mut(caller).part = part;
+        }
     }
 
     #[must_use]

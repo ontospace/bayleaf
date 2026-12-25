@@ -3155,6 +3155,8 @@ fn build_var_decl_bindings(
                 .is_some();
         if bv.ty.is_none() {
             scope.unannotated_locals.insert(id);
+        } else {
+            ctx.typed_locals.insert(id);
         }
         if !is_zero_ctor {
             scope.insert(

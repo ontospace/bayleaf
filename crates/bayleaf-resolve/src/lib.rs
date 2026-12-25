@@ -12,9 +12,9 @@ use model::scope::{LateConst, ResolverCtx};
 pub use model::types::{DefId, LocalId, Ty};
 pub use model::{datatypes, hir, scope, types, unify};
 use passes::decl_resolve::{
-    PendingUnits, check_extends_and_overrides, compute_recursion_sccs, populate_export_member_sigs,
-    populate_signatures, refresh_cached_export_views, register_declarations,
-    resolve_all_imports_and_exports, resolve_type_synonyms_and_subsets,
+    PendingUnits, check_extends_and_overrides, populate_export_member_sigs, populate_signatures,
+    refresh_cached_export_views, register_declarations, resolve_all_imports_and_exports,
+    resolve_type_synonyms_and_subsets,
 };
 use passes::stmt_resolve::resolve_all_bodies;
 pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
@@ -72,7 +72,6 @@ pub fn resolve_units(
     check_extends_and_overrides(&mut ctx, &pending, opts);
     resolve_all_bodies(&mut ctx, &pending, opts);
     passes::pretype::solve_deferred_members(&mut ctx);
-    compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
