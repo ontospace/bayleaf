@@ -93,13 +93,13 @@ fn searches_use_direct_bounds_only() {
 }
 
 /// Checks that `translate` needs a time that is linear in the number of declarations: the best time
-/// of three runs for 4 times the declarations is below 10 times the best time for the first number.
-/// A quadratic cost gives a factor near 16. The runs alternate, so other work on the machine slows
-/// down both.
+/// for 16 times the declarations is below 120 times the best time for the first number. In processor
+/// time, a linear cost gives a factor near 20, and a quadratic one gives 250. The limit is far from
+/// both, because a busy machine slows down the long run more than the short one.
 fn assert_linear(name: &str, target: &str, count: usize, declaration: impl Fn(usize) -> String) {
     let dir = std::env::temp_dir().join(format!("bayleaf_{name}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create folder");
-    let files = [count, 4 * count].map(|count| {
+    let files = [count, 16 * count].map(|count| {
         let file = dir.join(format!("n{count}.dfy"));
         let lines: Vec<String> = (0..count).map(&declaration).collect();
         let src = format!("method Main() {{ print 3; }}\n{}\n", lines.join("\n"));
@@ -108,7 +108,7 @@ fn assert_linear(name: &str, target: &str, count: usize, declaration: impl Fn(us
     });
     let out = dir.join("out");
     let mut best = [Duration::MAX; 2];
-    for _ in 0..3 {
+    for _ in 0..10 {
         for (file, best) in files.iter().zip(&mut best) {
             let (file, out) = (file.to_string_lossy(), out.to_string_lossy());
             let mut args = vec!["translate", target, "--no-verify", &file, "-o", &out];
@@ -117,18 +117,21 @@ fn assert_linear(name: &str, target: &str, count: usize, declaration: impl Fn(us
             assert_eq!(cli(&args, None).0, ExitValue::Success);
             *best = start.elapsed().min(*best);
         }
+        if best[1] < best[0] * 120 {
+            break;
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
     let [few, many] = best;
     assert!(
-        many < few * 10,
-        "{target}: {few:?} for {count} declarations, {many:?} for 4 times as many"
+        many < few * 120,
+        "{target}: {few:?} for {count} declarations, {many:?} for 16 times as many"
     );
 }
 
 #[test]
 fn the_time_for_accumulators_is_linear() {
-    assert_linear("accumulators", "js", 5000, |i| {
+    assert_linear("accumulators", "js", 1250, |i| {
         format!("function F{i}(n: nat): int {{ if n == 0 then 0 else n + F{i}(n - 1) }}")
     });
 }
@@ -137,7 +140,7 @@ fn the_time_for_accumulators_is_linear() {
 #[test]
 fn the_time_for_declarations_is_linear() {
     for target in ALL {
-        assert_linear("declarations", target, 300, |i| {
+        assert_linear("declarations", target, 150, |i| {
             let function = format!(
                 "function F{i}(n: nat, d: D{i}): int {{ if n == 0 then 0 else (match d case X(a, b) => a + |b| case Y => 3) + F{i}(n - 1, d) }}"
             );
