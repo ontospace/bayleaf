@@ -296,6 +296,8 @@ fn locals_have_their_type_only_when_assigned() {
                 1,
                 r#"method M() { var x: Empty; label L: { x := *; break L; } assert 1 == 2; }"#,
             ),
+            (0, 0, r#"method M() { var x: Ow; match x case _ => }"#),
+            (0, 0, r#"method M() { var x: Ow; match x case y => }"#),
             (
                 4,
                 1,
@@ -304,7 +306,17 @@ fn locals_have_their_type_only_when_assigned() {
             (
                 4,
                 1,
+                r#"method M() { var x: Ow; match x { case _ => assert 1 == 2; } }"#,
+            ),
+            (
+                4,
+                1,
                 r#"method M() { var x: Ow; match x case 4 => case _ => }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var x: Ow; var z := match x case _ => 3; }"#,
             ),
             (
                 4,
@@ -895,6 +907,160 @@ fn loops_without_a_body_change_their_frame() {
                 4,
                 1,
                 r#"method A(n: nat, c: C) modifies c { c.x := 0; var k := 0; while k < 3 { k := k + 1; if k == 2 { Set(c); } } assert c.x == 0; }"#,
+            ),
+        ],
+    );
+}
+
+/// A `match` with one case for all values does not use its scrutinee, or uses it at the binding.
+#[test]
+fn match_with_one_case_uses_the_scrutinee_with_the_variable() {
+    same_as_dafny(
+        r#"type Ow = x: int | x > 3 witness * datatype O = N | S(v: int) datatype DW = DW(o: Ow) method Use(x: int) class C { var f: int } type T0(!new)"#,
+        &[
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match x case y => Use(3); }"#,
+            ),
+            (4, 1, r#"method M() { var x: Ow; match x case y => { } }"#),
+            (
+                0,
+                0,
+                r#"method M() { var x: Ow; match x case _ => Use(3); }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match x case y => assert y > 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match x { case y => var z := 3; } }"#,
+            ),
+            (0, 0, r#"method M() { var x: O; match x case _ => }"#),
+            (0, 0, r#"method M() { var x: O; match x case y => }"#),
+            (
+                4,
+                1,
+                r#"method M() { var x: O; match x case N => case S(_) => }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: O; match x case N => case _ => }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: O; match x case _ => case N => }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(n: int) { var x: Ow; match n case 3 => match x { case _ => } case _ => }"#,
+            ),
+            (0, 0, r#"method M() { var x: Ow; match (x, 3) case _ => }"#),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match (x, 3) case (_, _) => }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match (x, 3) case (a, b) => }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match (x, 3) case (a, b) => Use(b); }"#,
+            ),
+            (0, 0, r#"method M() { var x: Ow; match x + 1 case _ => }"#),
+            (0, 0, r#"method M(n: int) { match 1 / n case _ => }"#),
+            (0, 0, r#"method M(n: int) { match 1 / n case y => }"#),
+            (
+                4,
+                1,
+                r#"method M(n: int) { match 1 / n case y => Use(3); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(n: int) { match 1 / n case _ => Use(3); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(n: int) { var z := match 1 / n case _ => 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(n: int) { var z := match 1 / n case y => 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(n: int) { match 1 / n case 3 => case _ => }"#,
+            ),
+            (0, 0, r#"method M(c: C?) { match c.f case _ => Use(3); }"#),
+            (4, 1, r#"method M(c: C?) { match c.f case y => Use(y); }"#),
+            (
+                4,
+                1,
+                r#"method M(c: C?) { match c.f case 0 => case y => Use(y); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var x: Ow; ghost var z := match x case _ => 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var x: Ow; assert match x case _ => true; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; assert match x case y => true; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var x: Ow; match x case _ => match x case _ => }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: Ow; match x case _ => assert false; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(n: int) { match S(1 / n) case S(_) => Use(3); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(n: int) { match S(1 / n) case _ => Use(3); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"function F(n: int): int { match 1 / n case _ => 3 }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(n: int): int { match 1 / n case y => 3 }"#,
+            ),
+            (
+                0,
+                0,
+                r#"lemma F(n: int) { match 1 / n case _ => assert n == n; }"#,
             ),
         ],
     );

@@ -337,6 +337,16 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 desugar_pattern(ctx, &mut c.pattern);
                 desugar_expr(ctx, &mut c.body);
             }
+            if let [c] = cases.as_mut_slice() {
+                match &c.pattern {
+                    TypedPattern::Wildcard(..) => {
+                        *expr = c.body.clone();
+                        return;
+                    }
+                    TypedPattern::Var(v) => use_at_binding(scrutinee, v),
+                    _ => {}
+                }
+            }
             let out_ty = expr.ty.clone();
             let tmp = ctx.fresh_local("_scrut", scrutinee.ty.clone(), sp);
             let tmp_ref = local_ref(&tmp, sp);
@@ -900,6 +910,20 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_pattern(ctx, &mut c.pattern);
                 desugar_stmt_list(ctx, &mut c.body);
             }
+            if let [c] = cases.as_mut_slice() {
+                let uses_value = match &c.pattern {
+                    TypedPattern::Wildcard(..) => false,
+                    TypedPattern::Var(v) => {
+                        use_at_binding(scrutinee, v);
+                        !c.body.is_empty()
+                    }
+                    _ => true,
+                };
+                if !uses_value {
+                    stmt.kind = TypedStmtKind::Block(std::mem::take(&mut c.body));
+                    return;
+                }
+            }
             let tmp = ctx.fresh_local("_scrut", scrutinee.ty.clone(), sp);
             let tmp_ref = local_ref(&tmp, sp);
             let case_pats: Vec<&TypedPattern> = cases.iter().map(|c| &c.pattern).collect();
@@ -1200,6 +1224,14 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
+    }
+}
+
+/// `match x case y => ..` is `var y := x; ..` in Dafny, and a check of `x` is at the position of
+/// `y`. The value is not used if the only pattern is `_`.
+fn use_at_binding(scrutinee: &mut TypedExpr, var: &VarDeclHir) {
+    if matches!(scrutinee.kind, TypedExprKind::Local(..)) {
+        scrutinee.span = var.span;
     }
 }
 
