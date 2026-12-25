@@ -40,6 +40,7 @@ pub fn resolve_units(
             pending.included_files.insert(unit.file_id);
             ctx.included_files.insert(unit.file_id);
         }
+        ctx.assign_ops.extend(&unit.program.assign_ops);
         register_declarations(
             &mut ctx,
             &unit.program.decls,
@@ -62,6 +63,8 @@ pub fn resolve_units(
     check_extends_and_overrides(&mut ctx, &pending, opts);
     resolve_all_bodies(&mut ctx, &pending, opts);
     passes::pretype::solve_deferred_members(&mut ctx);
+    ctx.unifier.bind_open_reals();
+    passes::operands::check_deferred_operands(&mut ctx);
     compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();

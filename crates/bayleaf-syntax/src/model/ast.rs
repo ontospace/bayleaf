@@ -24,6 +24,9 @@ pub struct Include {
 pub struct Program {
     pub includes: Vec<Include>,
     pub decls: Vec<TopDecl>,
+    /// The position of `:=` in each assignment and declaration of variables, by the position of
+    /// the statement.
+    pub assign_ops: std::collections::HashMap<Span, Span>,
     pub span: Span,
 }
 

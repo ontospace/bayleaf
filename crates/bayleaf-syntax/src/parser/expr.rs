@@ -1893,7 +1893,8 @@ pub(crate) struct NewParts {
     pub(crate) span: Span,
 }
 
-pub(crate) fn expr_span(expr: &Expr) -> Span {
+#[must_use]
+pub fn expr_span(expr: &Expr) -> Span {
     match expr {
         Expr::BoolLit(_, sp)
         | Expr::IntLit(_, sp)

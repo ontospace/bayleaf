@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
-use bayleaf_syntax::ExportDecl;
+use bayleaf_syntax::{BinOp, ExportDecl};
 
 use crate::model::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, OpaqueTypeHir,
@@ -131,6 +131,17 @@ pub struct CastTypes {
     pub is_test: bool,
 }
 
+/// The operands of a shift or of a bitwise operator.
+#[derive(Debug)]
+pub struct OperandCheck {
+    pub op: BinOp,
+    pub left: Ty,
+    pub right: Ty,
+    /// A type of an operand is not final.
+    pub is_open: bool,
+    pub span: Span,
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -141,6 +152,11 @@ pub struct ResolverCtx {
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
+    /// Operands that must be bitvectors or integers when all types are known.
+    pub deferred_operands: Vec<OperandCheck>,
+    pub mismatches: Vec<crate::passes::mismatch::Mismatch>,
+    /// The position of `:=`, by the position of the statement.
+    pub assign_ops: HashMap<Span, Span>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
     pub export_const_tys: HashMap<(usize, DefId), Ty>,
@@ -197,6 +213,9 @@ impl ResolverCtx {
             warnings: Vec::new(),
             deferred_members: Vec::new(),
             deferred_in_bounds: Vec::new(),
+            deferred_operands: Vec::new(),
+            mismatches: Vec::new(),
+            assign_ops: HashMap::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),
             export_const_tys: HashMap::new(),
@@ -235,6 +254,10 @@ impl ResolverCtx {
     #[must_use]
     pub const fn next_def_id(&self) -> u32 {
         self.next_def_id
+    }
+
+    pub(crate) const fn set_next_local_id(&mut self, id: u32) {
+        self.next_local_id = id;
     }
 
     #[must_use]
@@ -713,6 +736,28 @@ impl ResolverCtx {
     }
 }
 
+/// The type of a local variable that is known from an earlier resolution of the same body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalLocal {
+    pub ty: Ty,
+    /// Another value cannot make the type wider.
+    pub is_fixed: bool,
+}
+
+/// The type of the first value of a local variable.
+#[derive(Debug, Clone)]
+pub struct FirstType {
+    /// The position of the name in the declaration.
+    pub name: Span,
+    pub ty: Ty,
+    /// The type had no type variables at the declaration.
+    pub is_known: bool,
+    /// The first value was a number without a type of its own.
+    pub is_number: bool,
+    /// The first value was `null`.
+    pub is_null: bool,
+}
+
 /// Lexical scope stack for expressions, patterns, and statements inside a module.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -730,6 +775,11 @@ pub struct LocalScope {
     pub return_vars: Vec<LocalBinding>,
     pub unannotated_locals: HashSet<LocalId>,
     pub widened_locals: HashMap<LocalId, Ty>,
+    /// The first value of each local variable without a declared type.
+    pub first_types: HashMap<LocalId, FirstType>,
+    /// Keyed by the position of the name in the declaration.
+    pub final_locals: HashMap<Span, FinalLocal>,
+    pub locals_used_as_class: HashSet<LocalId>,
     pub assert_labels: HashSet<String>,
     pub enclosing_datatype: Option<DefId>,
     pub this_binding: Option<(Ty, Span)>,
@@ -752,6 +802,9 @@ impl LocalScope {
             return_vars: Vec::new(),
             unannotated_locals: HashSet::new(),
             widened_locals: HashMap::new(),
+            first_types: HashMap::new(),
+            final_locals: HashMap::new(),
+            locals_used_as_class: HashSet::new(),
             assert_labels: HashSet::new(),
             enclosing_datatype: None,
             this_binding: None,

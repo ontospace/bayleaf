@@ -8,7 +8,7 @@ mod meta;
 mod stmts;
 mod traits;
 mod types;
-mod visitor;
+pub(crate) mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
 
