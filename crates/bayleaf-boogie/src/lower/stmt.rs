@@ -5817,23 +5817,27 @@ fn emit_assign_such_that_exists_assert(
         "cannot establish the existence of LHS values that satisfy the such-that predicate",
         "assertion violation",
     );
-    if lhs.len() == 1
-        && let TypedAssignLhs::Local(id, name, ty, lspan) = &lhs[0]
-    {
-        let v_hir = VarDeclHir {
-            id: *id,
-            name: name.clone(),
-            ty: ty.clone(),
-            is_ghost: true,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span: *lspan,
-        };
+    let locals: Option<Vec<VarDeclHir>> = lhs
+        .iter()
+        .map(|l| match l {
+            TypedAssignLhs::Local(id, name, ty, span) => Some(VarDeclHir {
+                id: *id,
+                name: name.clone(),
+                ty: ty.clone(),
+                is_ghost: true,
+                is_assumption: false,
+                is_new: false,
+                is_older: false,
+                default: None,
+                span: *span,
+            }),
+            _ => None,
+        })
+        .collect();
+    if let Some(locals) = locals {
         let ex_assert = crate::lower::expr::build_exists_with_witness_candidates(
             pb.ctx,
-            &[v_hir],
+            &locals,
             predicate,
             &pb.env,
             qvars,

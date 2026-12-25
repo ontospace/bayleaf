@@ -2510,3 +2510,406 @@ fn postconditions_are_well_formed_in_the_final_state() {
         ],
     );
 }
+
+/// Dafny guesses witnesses for `:|`. The solver must not find others with quantifier elimination.
+#[test]
+fn such_that_uses_the_witnesses_of_dafny() {
+    same_as_dafny(
+        r#"type G = r: real | r > 3.0 witness 4.0
+newtype R = r: real | r > 3.0 witness 4.0"#,
+        &[
+            (4, 1, r#"method M(r: real) { var t: real :| t < r; }"#),
+            (4, 1, r#"method M(r: real) { var t: real :| t > r; }"#),
+            (4, 1, r#"method M(r: real) { var t: real :| t <= r; }"#),
+            (4, 1, r#"method M(r: real) { var t: real :| r < t; }"#),
+            (0, 0, r#"method M(r: real) { var t: real :| t == r; }"#),
+            (0, 0, r#"method M(r: real) { var t: real :| t < 3.0; }"#),
+            (0, 0, r#"method M(r: int) { var t: int :| t < r; }"#),
+            (0, 0, r#"method M(r: int) { var t: int :| t > r; }"#),
+            (0, 0, r#"method M(r: int) { var t: int :| t > r + 1; }"#),
+            (0, 0, r#"method M(r: int) { var t: int :| t < 3; }"#),
+            (4, 1, r#"method M(r: int) { var t: int :| t * 2 < r; }"#),
+            (0, 0, r#"method M(r: int) { var t: nat :| t > r; }"#),
+            (
+                4,
+                1,
+                r#"method M(r: real, s: real) requires r < s { var t: real :| r < t < s; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(r: int, s: int) requires r + 1 < s { var t: int :| r < t < s; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: real) { assert exists t: real :: t < r; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: real) { assert exists t: real :: t > r; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: int) { assert exists t: int :: t < r; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"function F(r: real): real { var t: real :| t == r; t }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost function F(r: real): real { var t: real :| t < r; t }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost function F(r: int): int { var t: int :| t < r; t }"#,
+            ),
+            (4, 1, r#"method M(r: real) { var t: real; t :| t < r; }"#),
+            (
+                4,
+                1,
+                r#"method M(r: real) { var t: real, u: real :| t < r && u < t; }"#,
+            ),
+            (4, 1, r#"method M(r: real) { var t: real :| t != r; }"#),
+            (4, 1, r#"method M(r: int) { var t: int :| t != r; }"#),
+            (
+                4,
+                1,
+                r#"method M(r: int) { var t: int :| t >= r && t != 7; }"#,
+            ),
+            (4, 1, r#"method M(r: real) { var t: G :| t > r; }"#),
+            (4, 1, r#"method M(r: R) { var t: R :| t > r; }"#),
+            (
+                4,
+                1,
+                r#"method M(r: real) ensures exists t: real :: t < r { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: int) ensures exists t: int :: t < r { }"#,
+            ),
+            (4, 1, r#"method M(r: real) { var t: real :| t < r + 1.0; }"#),
+            (4, 1, r#"method M(r: real) { var t: real :| t - 1.0 < r; }"#),
+            (4, 1, r#"method M(r: bv8) { var t: bv8 :| t < r; }"#),
+            (
+                0,
+                0,
+                r#"method M(r: bv8) requires r > 0 { var t: bv8 :| t < r; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(r: char) requires r > 'a' { var t: char :| t < r; }"#,
+            ),
+            (4, 1, r#"method M(r: ORDINAL) { var t: ORDINAL :| t > r; }"#),
+            (
+                4,
+                1,
+                r#"method M(r: real) { var t: int :| t as real < r; }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method M(r: real) { var t: real :| t < r; assert false; }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int } datatype D = A | B(i: int) | E
+datatype L = N | Co(h: int, t: L)"#,
+        &[
+            (0, 0, r#"method M() { var t: set<int> :| 3 !in t; }"#),
+            (0, 0, r#"method M() { var t: seq<int> :| |t| < 3; }"#),
+            (0, 0, r#"method M() { var t: multiset<int> :| 3 !in t; }"#),
+            (0, 0, r#"method M() { var t: map<int, int> :| 3 !in t; }"#),
+            (0, 0, r#"method M() { var t: iset<int> :| 3 !in t; }"#),
+            (0, 0, r#"method M() { var t: D :| t != B(3); }"#),
+            (0, 0, r#"method M() { var t: D :| t.E?; }"#),
+            (4, 1, r#"method M() { var t: D :| t.B?; }"#),
+            (0, 0, r#"method M() { var t: L :| t.N?; }"#),
+            (
+                0,
+                0,
+                r#"method M() { var t: C? :| t == null || t.x == 3; }"#,
+            ),
+            (0, 0, r#"method M(c: C) { var t: C :| t != c || t == c; }"#),
+            (0, 0, r#"method M() { var t: string :| t != "abc"; }"#),
+            (4, 1, r#"method M() { var t: char :| t != 'c'; }"#),
+            (4, 1, r#"method M() { var t: char :| t < 'c'; }"#),
+            (0, 0, r#"method M() { var t: bv8 :| t < 7; }"#),
+            (4, 1, r#"method M() { var t: bv8 :| t > 7; }"#),
+            (4, 1, r#"method M() { var t: bv8 :| t != 0; }"#),
+            (0, 0, r#"method M() { var t: real :| t < 7.0; }"#),
+            (4, 1, r#"method M() { var t: real :| t > 7.0; }"#),
+            (4, 1, r#"method M() { var t: real :| t >= 7.0; }"#),
+            (4, 1, r#"method M() { var t: (int, int) :| t.0 == t.1; }"#),
+            (0, 0, r#"method M() { var t: int, u: int :| t < u; }"#),
+            (0, 0, r#"method M() { var t: int, u: int :| t <= u; }"#),
+            (0, 0, r#"method M() { var t: real, u: real :| t == u; }"#),
+            (
+                0,
+                0,
+                r#"method M() { var t: real, u: int :| t == 0.0 && u == 0; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var t: int, u: bool :| t == 0 && u; }"#,
+            ),
+            (0, 0, r#"method M() { var t: bool :| t; }"#),
+            (
+                0,
+                0,
+                r#"method M(x: int) { var t: int, u: int :| t > x && u > t; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) { var t: int, u: int :| t > x && u > x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: set<int>) requires s != {} { var t :| t in s; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: set<int>) requires |s| > 3 { var t :| t in s; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<real>) requires |s| > 3 { var t :| t in s; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<int>) requires |s| > 3 { var t, u :| t in s && u in s; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var t: set<int> :| t <= {1, 2} && t != {}; }"#,
+            ),
+            (0, 0, r#"method M() { var t: set<int> :| {1, 2} <= t; }"#),
+            (
+                4,
+                1,
+                r#"method M(r: int) { assert exists t: int :: t > r; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: int, b: int) requires a > 0 && b > 0 { assert a * b > 0; }"#,
+            ),
+            (0, 0, r#"method M(a: int) { assert a * a >= 0; }"#),
+            (
+                0,
+                0,
+                r#"method M(a: int, b: int) { assert a * a + b * b >= 2 * a * b; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: real, b: real) { assert a * a + b * b >= 2.0 * a * b; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: int) { assert a % 2 == 0 || a % 2 == 1; }"#,
+            ),
+            (
+                4,
+                0,
+                r#"method M(a: int, n: int) requires n > 0 { assert (a * n) % n == 0; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: int, n: int) requires n > 0 { assert a == (a / n) * n + a % n; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: bv8, b: bv8) { assert a & b == b & a; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: bv32, b: bv32) { assert (a ^ b) ^ b == a; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: real) requires a > 0.0 { assert 1.0 / a > 0.0; }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"datatype D = A | B(i: int) | E"#,
+        &[
+            (
+                4,
+                1,
+                r#"method M(s: seq<int>) requires |s| > 3 { var t :| t in s; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<int>) requires |s| > 3 { var t: int :| t in s && t == t; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<D>) requires |s| > 3 { var t :| t in s; }"#,
+            ),
+            (0, 0, r#"method M() { var t: int :| t in [1, 2]; }"#),
+            (
+                0,
+                0,
+                r#"method M() { var t: int :| t in {1, 2} && t != 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var t: int :| t in multiset{1, 2} && t != 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var t: int :| t in map[1 := 2, 3 := 4] && t != 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() { var t: real :| t in [1.0, 2.0] && t != 1.0; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(m: map<int, int>) requires m != map[] { var t: int :| t in m; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(m: map<int, int>) requires 3 in m { var t: int :| t in m; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(m: set<int>) requires 3 in m { var t: int, u: int :| t in m && u in m; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(m: set<int>) requires 3 in m { var t: int, u: int :| t in m && u == t; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(m: set<int>) requires 3 in m { var t: int, u: int :| t in m && u > t; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(m: set<int>) requires 3 in m { var t: int, u: bool :| t in m && u; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) { var t: int, u: int, v: int :| x < t < u < v; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) { var t: int, u: int, v: int :| v < u < t < x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) { var t: int, u: int :| t + u == x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) { var t: nat, u: nat :| t - u == x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: nat) { var t: nat, u: nat :| t + u == x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(x: int) requires x > 9 { var t: int, u: int :| 0 < t < x && 0 < u < x && t != u; }"#,
+            ),
+            (0, 0, r#"method M() { var t: D, u: D :| t != u; }"#),
+            (0, 0, r#"method M() { var t: D, u: D :| t == u; }"#),
+            (
+                0,
+                0,
+                r#"method M() { var s: seq<int>, t: set<int> :| |s| == |t|; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(k: int) { var s: seq<int> :| |s| == 0 && k == k; }"#,
+            ),
+            (4, 1, r#"method M(k: nat) { var s: seq<int> :| |s| == k; }"#),
+            (
+                0,
+                0,
+                r#"method M(r: real) { var t: real, u: int :| t == u as real; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(r: real) { var t: real, u: real :| t == r && u == t; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: real) { var t: real, u: real :| t == r && u != t; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: int) { var t: int, u: int :| t == r && u != t; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: int) { var t: int :| t > r || t < r; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(r: int) { var t: int :| t > r && t % 2 == 0; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<int>) requires a.Length > 0 { var i :| 0 <= i < a.Length; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<int>) requires a.Length > 1 { var i, j :| 0 <= i < j < a.Length; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<int>) requires a.Length > 1 { var i, j :| 0 <= i < a.Length && 0 <= j < a.Length && i != j; }"#,
+            ),
+        ],
+    );
+}

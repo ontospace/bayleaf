@@ -5556,11 +5556,9 @@ fn collect_cands_from_rel<S: BuildHasher + Clone>(
         {
             out.push(lo);
         }
-        BinOp::In if left_is_var && matches!(other.ty.unwrap_subset_base(), Ty::Seq(_)) => {
-            out.push(ctx.unbox_expr(
-                BoogieExpr::app("Seq#Index", vec![lo, BoogieExpr::int(0)]),
-                &var.ty,
-            ));
+        // The bounds of `var <= set` and `set <= var`.
+        BinOp::Le | BinOp::Ge if matches!(var.ty.unwrap_subset_base(), Ty::Set(_)) => {
+            out.push(lo);
         }
         _ => {}
     }
@@ -5609,6 +5607,14 @@ pub(crate) fn collect_such_that_candidates<S: BuildHasher + Clone>(
 ) -> Vec<BoogieExpr> {
     let mut out = Vec::new();
     collect_cands_in_conjunct(ctx, var, pred, env, fuel, &mut out);
+    let empty = |ctx: &mut LowerCtx<'_>, kind| {
+        let display = TypedExpr {
+            kind,
+            ty: var.ty.clone(),
+            span: var.span,
+        };
+        lower_expr(ctx, &display, env, None)
+    };
     match var.ty.unwrap_newtype_and_subset_base() {
         Ty::Bool => {
             out.push(BoogieExpr::BoolLit(false));
@@ -5620,6 +5626,19 @@ pub(crate) fn collect_such_that_candidates<S: BuildHasher + Clone>(
                 out.push(zero);
             }
         }
+        Ty::Real => out.push(BoogieExpr::RealLit("0.0".to_owned())),
+        Ty::Class { nullable: true, .. }
+        | Ty::Trait { nullable: true, .. }
+        | Ty::Object { nullable: true }
+        | Ty::Array { nullable: true, .. } => out.push(BoogieExpr::var("null")),
+        Ty::Set(_) | Ty::ISet(_) => {
+            let elems = Vec::new();
+            let is_iset = matches!(var.ty.unwrap_newtype_and_subset_base(), Ty::ISet(_));
+            out.push(empty(ctx, TypedExprKind::SetDisplay { is_iset, elems }));
+        }
+        Ty::MultiSet(_) => out.push(empty(ctx, TypedExprKind::MultiSetDisplay(Vec::new()))),
+        Ty::Seq(_) => out.push(empty(ctx, TypedExprKind::SeqDisplay(Vec::new()))),
+        Ty::BitVec(w) if *w > 0 => out.push(BoogieExpr::BvLit("0".to_owned(), *w)),
         _ => {}
     }
     out.truncate(6);
@@ -5636,6 +5655,7 @@ pub(crate) fn build_exists_with_witness_candidates<S: BuildHasher + Clone>(
     exists_body: BoogieExpr,
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
+    let names = qvars.clone();
     let mut disj = if qvars.is_empty() {
         exists_body
     } else {
@@ -5647,21 +5667,99 @@ pub(crate) fn build_exists_with_witness_candidates<S: BuildHasher + Clone>(
             body: Box::new(exists_body),
         }
     };
-    if vars.len() == 1 {
-        let var = &vars[0];
-        let cands = collect_such_that_candidates(ctx, var, pred, base_env, fuel);
-        for c in cands.into_iter().rev() {
-            let mut cand_env = base_env.clone();
-            cand_env.insert(var.id, c.clone());
-            let pred_c = lower_expr(ctx, pred, &cand_env, fuel.cloned());
-            let cand_check = match ctx.type_constraint(&c, &var.ty) {
-                Some(tc) => BoogieExpr::and(tc, pred_c),
-                None => pred_c,
-            };
-            disj = BoogieExpr::or(cand_check, disj);
+    let guesses = guess_witnesses(ctx, vars, pred, base_env, &names, fuel);
+    for guess in guesses.into_iter().rev() {
+        let mut env = base_env.clone();
+        for ((var, (name, _)), value) in vars.iter().zip(&names).zip(&guess) {
+            // The value of a single variable replaces it. Other values can depend on variables.
+            let value = value.as_ref().filter(|_| vars.len() == 1);
+            let value = value.cloned().unwrap_or_else(|| BoogieExpr::var(name));
+            env.insert(var.id, value);
         }
+        let mut check = lower_expr(ctx, pred, &env, fuel.cloned());
+        for (var, (name, sort)) in vars.iter().zip(&names).rev() {
+            let v = env
+                .get(&var.id)
+                .cloned()
+                .unwrap_or_else(|| BoogieExpr::var(name));
+            if let Some(tc) = ctx.type_constraint(&v, &var.ty) {
+                check = BoogieExpr::and(tc, check);
+            }
+            let value = guess[names.iter().position(|(n, _)| n == name).unwrap_or(0)].clone();
+            check = match value {
+                Some(_) if vars.len() == 1 => check,
+                Some(value) => BoogieExpr::Let(vec![(name.clone(), value)], Box::new(check)),
+                None => {
+                    if ctx.heap_in_scope
+                        && let Some(ac) = ctx.binder_alloc_constraint(&v, &var.ty, &ctx.cur_heap)
+                    {
+                        check = BoogieExpr::and(ac, check);
+                    }
+                    BoogieExpr::Quant {
+                        is_forall: false,
+                        vars: vec![(name.clone(), sort.clone())],
+                        triggers: Vec::new(),
+                        weight: None,
+                        body: Box::new(check),
+                    }
+                }
+            };
+        }
+        disj = BoogieExpr::or(check, disj);
     }
     disj
+}
+
+/// The limit for the number of guesses for a predicate with more than one variable.
+const MAX_GUESSES: usize = 32;
+
+/// The witnesses that Dafny tries for a such-that predicate, from the last variable to the first.
+/// `None` in a guess leaves the variable under a quantifier. A value can depend on the variables
+/// before it, by their names in `names`. The guess with only `None` is not in the result.
+fn guess_witnesses<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    vars: &[VarDeclHir],
+    pred: &TypedExpr,
+    base_env: &HashMap<LocalId, BoogieExpr, S>,
+    names: &[(String, BoogieSort)],
+    fuel: Option<&BoogieExpr>,
+) -> Vec<Vec<Option<BoogieExpr>>> {
+    if names.len() != vars.len() {
+        return Vec::new();
+    }
+    let mut guesses: Vec<Vec<Option<BoogieExpr>>> = vec![vec![None; vars.len()]];
+    for (i, var) in vars.iter().enumerate().rev() {
+        let mut next = Vec::new();
+        for guess in &guesses {
+            let mut env = base_env.clone();
+            for ((v, (name, _)), value) in vars.iter().zip(names).zip(guess) {
+                let value = value.clone().unwrap_or_else(|| BoogieExpr::var(name));
+                env.insert(v.id, value);
+            }
+            let values = collect_such_that_candidates(ctx, var, pred, &env, fuel);
+            // A value can use only the variables before this one.
+            let is_known = |value: &BoogieExpr| {
+                let mut unknown = names.iter().skip(i);
+                !unknown.any(|(name, _)| boogie_expr_mentions_var(value, name))
+            };
+            let mut with = |value| {
+                let mut guess = guess.clone();
+                guess[i] = value;
+                next.push(guess);
+            };
+            values
+                .into_iter()
+                .filter(is_known)
+                .for_each(|v| with(Some(v)));
+            with(None);
+        }
+        if vars.len() > 1 {
+            next.truncate(MAX_GUESSES);
+        }
+        guesses = next;
+    }
+    guesses.retain(|g| g.iter().any(Option::is_some));
+    guesses
 }
 
 #[allow(clippy::too_many_lines)]

@@ -39,6 +39,8 @@ const BASE_Z3_BATCH_OPTIONS: &str = "\
 (set-option :smt.arith.solver 2)
 ";
 
+/// The assertion about `tickleBool` comes from Boogie. Without an uninterpreted function, Z3 uses a
+/// tactic for pure arithmetic that eliminates quantifiers: it proves formulas that Dafny rejects.
 const CORE_SORTS_HEADER: &str = "\
 (declare-sort DafnyBox 0)
 (declare-sort DafnyTy 0)
@@ -51,6 +53,8 @@ const CORE_SORTS_HEADER: &str = "\
 (declare-sort DafnyHandle 0)
 (declare-sort DafnyRef 0)
 (declare-sort DafnyField 0)
+(declare-fun tickleBool (Bool) Bool)
+(assert (and (tickleBool true) (tickleBool false)))
 ";
 
 const fn is_core_sort_name(name: &str) -> bool {
