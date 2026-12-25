@@ -4,6 +4,7 @@
 use bayleaf_codegen::common::{
     CS_RESERVED, GO_RESERVED, JAVA_RESERVED, JS_RESERVED, RUST_RESERVED,
 };
+use bayleaf_codegen::outline::Outline;
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
 use bayleaf_core::GeneralTraits;
 use bayleaf_resolve::hir::ResolvedProgram;
@@ -18,7 +19,7 @@ fn runtime(target: Target) -> String {
         unicode_char: true,
         enforce_determinism: true,
         general_traits: GeneralTraits::Legacy,
-        module_order: Vec::new(),
+        outline: Outline::default(),
     };
     compile_program(&ResolvedProgram::default(), &opts)
         .expect("compile")

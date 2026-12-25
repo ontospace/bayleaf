@@ -290,9 +290,17 @@ impl fmt::Display for Ty {
                     ArrowKind::Partial => "-->",
                     ArrowKind::Total => "~>",
                 };
-                f.write_str("(")?;
-                write_comma_separated(f, params)?;
-                write!(f, ") {sym} {ret}")
+                match params.as_slice() {
+                    [param] if !matches!(param, Self::Arrow { .. } | Self::Tuple(_)) => {
+                        write!(f, "{param}")?;
+                    }
+                    _ => {
+                        f.write_str("(")?;
+                        write_comma_separated(f, params)?;
+                        f.write_str(")")?;
+                    }
+                }
+                write!(f, " {sym} {ret}")
             }
             Self::Datatype { name, args, .. }
             | Self::Subset { name, args, .. }

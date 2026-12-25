@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use bayleaf_codegen::module_order::module_order;
+use bayleaf_codegen::outline::{Outline, Unit};
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
 use bayleaf_core::{
     DafnyOptions, Diagnostic, JsonVal, Severity, SourceMap, Span, json_string, parse_json,
@@ -189,6 +189,13 @@ pub fn translate_project(
             return err_response(&diags_json, "resolution failed");
         }
     };
+    let units: Vec<Unit<'_>> = (loaded.units.iter())
+        .map(|u| Unit {
+            program: &u.program,
+            is_included: !u.is_root,
+            is_library: u.is_library,
+        })
+        .collect();
     let cg_opts = CodegenOptions {
         target: parsed_target,
         stem: file_stem_of(entry_file),
@@ -198,7 +205,7 @@ pub fn translate_project(
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
         general_traits: opts.general_traits,
-        module_order: module_order(loaded.units.iter().map(|u| &u.program)),
+        outline: Outline::new(&units),
     };
     match compile_program(&resolved, &cg_opts) {
         Ok(generated) => {

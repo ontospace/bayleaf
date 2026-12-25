@@ -43,6 +43,12 @@ pub struct DatatypeRules {
 }
 
 impl DatatypeRules {
+    /// Whether the trait extends `object`.
+    #[must_use]
+    pub fn is_reference_trait(&self, id: DefId) -> bool {
+        self.reference_traits.contains(&id)
+    }
+
     /// `has_witness` tells whether a subset type declares a witness expression.
     #[must_use]
     pub fn new(

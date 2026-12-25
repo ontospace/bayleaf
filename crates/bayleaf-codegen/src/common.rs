@@ -1,6 +1,7 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use bayleaf_core::{FileId, Span};
 use bayleaf_resolve::hir::{
     ConstHir, DatatypeCtorHir, DatatypeFieldHir, FunctionHir, MethodHir, TypedAssignLhs,
     TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
@@ -9,6 +10,7 @@ use bayleaf_resolve::hir::{
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::BinOp;
 
+use crate::compile_errors::{Pass, Refusal};
 use crate::dast::{
     CompiledProgram, const_is_compiled, func_is_compiled, method_is_compiled, qual_type_name,
     sanitize_ident,
@@ -1103,8 +1105,12 @@ pub struct CodegenCtx<'a> {
     pub tp_subst: HashMap<u32, Ty>,
     pub tmp_counter: usize,
     pub writer: CodeWriter,
-    /// The width of a bit-vector type that Rust does not support, if the program uses one.
-    pub wide_bv: Cell<Option<u32>>,
+    /// The declaration or the statement that the generator emits now.
+    pub at: Cell<Span>,
+    /// Whether the declaration has a type that the target does not support.
+    pub type_refused: Cell<bool>,
+    /// The constructs that Dafny does not compile to the target.
+    pub refusals: RefCell<Vec<Refusal>>,
     fn_prefix: &'static str,
     method_prefix: &'static str,
     const_prefix: &'static str,
@@ -1137,7 +1143,9 @@ impl<'a> CodegenCtx<'a> {
             proxy_type_params: HashMap::new(),
             tp_subst: HashMap::new(),
             tmp_counter: 0,
-            wide_bv: Cell::new(None),
+            at: Cell::new(Span::new(FileId(0), 0, 0)),
+            type_refused: Cell::new(false),
+            refusals: RefCell::new(Vec::new()),
             writer: CodeWriter::new(cfg.indent_unit, 8192),
             fn_prefix: cfg.fn_prefix,
             method_prefix: cfg.method_prefix,
@@ -1229,6 +1237,20 @@ impl<'a> CodegenCtx<'a> {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| format!("{}{}", self.const_prefix, id.0))
+    }
+
+    /// Records a construct that Dafny refuses. The generator continues, because Dafny can find another
+    /// error first.
+    pub fn refuse(&self, pass: Pass, at: Span, message: String) {
+        self.refusals
+            .borrow_mut()
+            .push(Refusal { pass, at, message });
+    }
+
+    /// Starts a declaration.
+    pub fn enter(&self, at: Span) {
+        self.at.set(at);
+        self.type_refused.set(false);
     }
 
     #[must_use]

@@ -5,7 +5,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bayleaf_codegen::dast::SourceNames;
-use bayleaf_codegen::module_order::module_order;
+use bayleaf_codegen::outline::{Outline, Unit};
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
 use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
@@ -66,6 +66,13 @@ pub fn run_codegen(
     }
 
     let stem = compute_stem(opts, &program.primary_basename);
+    let units: Vec<Unit<'_>> = (program.loaded.units.iter())
+        .map(|u| Unit {
+            program: &u.program,
+            is_included: !u.is_root,
+            is_library: u.is_library,
+        })
+        .collect();
     let cg_opts = CodegenOptions {
         target,
         stem,
@@ -75,7 +82,7 @@ pub fn run_codegen(
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
         general_traits: opts.general_traits,
-        module_order: module_order(program.loaded.units.iter().map(|u| &u.program)),
+        outline: Outline::new(&units),
     };
     let sources = SourceNames {
         map: &program.sources,

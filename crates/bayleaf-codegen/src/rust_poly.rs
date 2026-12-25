@@ -7,6 +7,7 @@ use bayleaf_resolve::hir::{
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 
 use crate::common::{CodegenCtx, RUST_RESERVED};
+use crate::compile_errors::Pass;
 use crate::dast::{
     CompiledProgram, binder_type_constraints, collect_transitive_traits, infer_enclosing_type_args,
     owner_type_params, sanitize_ident, subst_ty_params,
@@ -448,6 +449,7 @@ pub fn rust_coerce(
         to_sub = subst_ty_params(to_ty, &g.ctx.tp_subst);
         (&from_sub, &to_sub)
     };
+    g.ctx.check_coercion(from_ty, to_ty);
     let src = cp.unwrap_ty(from_ty);
     let dst = cp.unwrap_ty(to_ty);
     let src_rust = rust_ty(cp, &g.ctx, src);
@@ -584,7 +586,9 @@ fn rust_coerce_pair(
             Ok(format!("({expr_s}).downcast_val::<{dst_rust}>()"))
         }
         (Ty::TypeParam { name, .. }, Ty::Trait { .. } | Ty::Object { .. }) => {
-            Err(type_param_cast(cp, name, dst))
+            let message = type_param_cast(cp, name, dst);
+            g.ctx.refuse(Pass::Second, g.ctx.at.get(), message);
+            Ok(expr_s.to_owned())
         }
         (Ty::TypeParam { .. }, _) | (_, Ty::TypeParam { .. }) => Ok(format!(
             "dafny_coerce_any::<{src_rust}, {dst_rust}>({expr_s})"

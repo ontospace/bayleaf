@@ -1,0 +1,3456 @@
+# Programs with Dafny's result for `translate TARGET --no-verify --type-system-refresh
+# --general-traits=datatype` (and `--enforce-determinism` for rs), from Dafny 4.11.0. The lines after
+# `----` are Dafny's output without the warnings. Without such lines, Dafny accepts the program.
+==== rs abs
+type X
+method P(x: X) { print 1; }
+method Main() { print 1, "\n"; }
+----
+abs.dfy(1,5): Error: Abstract type ('_module.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | type X
+  |      ^
+Translation was aborted because errors were found
+==== rs arrow17
+method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
+----
+==== rs bv0
+method Main() { var x: bv0 := 0; print x, "\n"; }
+----
+==== rs bv200
+method Main() { var x: bv200 := 5; print x, "\n"; }
+----
+bv200.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for bv200 (Microsoft.Dafny.BitvectorType)</i>
+  |
+1 | method Main() { var x: bv200 := 5; print x, "\n"; }
+  |                        ^^^^^
+==== rs charq
+method Main() { print exists c: char :: c == 'a', "\n"; }
+----
+==== rs cobst
+codatatype L<A> = Nil | Cons(h: A, t: L<A>)
+method Main() { var l := Cons(1, Nil); print l, l.h, "\n"; }
+----
+==== rs cod
+codatatype S = N(h: int, t: S)
+function U(n: int): S { N(n, U(n + 1)) }
+method Main() { var s := U(0); print s.t.h, "\n"; }
+----
+==== rs contra1
+datatype D<-A> = D(f: A --> int)
+method Main() { print 1, "\n"; }
+----
+contra1.dfy(1,12): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | datatype D<-A> = D(f: A --> int)
+  |             ^
+==== rs contra2
+type F<!A> = A -> int
+method Main() { print 1, "\n"; }
+----
+==== rs contra3
+type F<-A> = A -> int
+method Main() { print 1, "\n"; }
+----
+==== rs contra4
+codatatype D<-A> = D(f: A --> int)
+method Main() { print 1, "\n"; }
+----
+contra4.dfy(1,14): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | codatatype D<-A> = D(f: A --> int)
+  |               ^
+==== rs contra6
+type S<-A(!new)> = f: A -> int | true witness *
+method Main() { print 1, "\n"; }
+----
+contra6.dfy(1,8): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | type S<-A(!new)> = f: A -> int | true witness *
+  |         ^
+==== rs cv1
+method Main() { var c := 'a'; print c as real, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs cv10
+newtype N = r: int | 0 <= r < 100
+method Main() { var r: N := 5; print r as real, " ", 5.0 as N, " ", r as char, " ", r as bv8, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from u8 to ::dafny_runtime::BigRational
+==== rs cv11
+newtype N = r: int | true
+method Main() { var r: N := 5; print r as real, " ", 5.0 as N, "\n"; }
+----
+==== rs cv2
+method Main() { var r := 5.0; print r as bv8, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from ::dafny_runtime::BigRational to u8
+==== rs cv3
+method Main() { var r := 65.0; print r as char, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to ::dafny_runtime::DafnyChar</i> not yet implemented
+==== rs cv4
+method Main() { var b: bv8 := 5; print b as real, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from u8 to ::dafny_runtime::BigRational
+==== rs cv5
+method Main() { var b: bv8 := 65; print b as char, b as int, b as bv16, "\n"; }
+----
+==== rs cv6
+method Main() { var b: ORDINAL := 5; print b as int, "\n"; }
+----
+cv6.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | method Main() { var b: ORDINAL := 5; print b as int, "\n"; }
+  |                        ^^^^^^^
+==== rs cv7
+method Main() { var b: bv8 := 5; print b.RotateLeft(1), "\n"; }
+----
+cv7.dfy(1,39): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var b: bv8 := 5; print b.RotateLeft(1), "\n"; }
+  |                                        ^
+==== rs dim1
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Unsupported: Creation of arrays of more than 16 dimensions
+==== rs dim2
+method P(a: array17<int>) { }
+method Main() { print 1, "\n"; }
+----
+==== rs dim3
+method P(a: array17<int>) returns (r: int) requires a.Length0 > 0 { if a.Length1 > 0 { r := a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; } }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Array length of something not an array but <i>Array of dimensions greater than 16</i>
+==== rs dim4
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+==== rs ext1
+method {:extern "a", "b"} M()
+method Main() { print 1, "\n"; }
+----
+==== rs ext2
+module {:extern "a", "b"} A { method P() { print 1; } }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Externs on modules can only have 1 string argument
+==== rs ext3
+class {:extern "a", "b", "c"} A { constructor () {} }
+method Main() { print 1, "\n"; }
+----
+==== rs ext4
+type {:extern} X
+method Main() { print 1, "\n"; }
+----
+==== rs ext5
+datatype D = D(ghost x: int, {:extern "y"} z: int)
+function {:extern "f"} F(x: int): int
+method Main() { print 1, "\n"; }
+----
+==== rs fa1
+method Main() { var a := new int[5](i => i); forall i | 0 <= i < 4 { a[i] := a[i + 1]; } print a[..], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa10
+method Main() { var a := new int[2](i => i); forall i: int | i == 0 { a[i] := |a[..]|; } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa11
+method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 && a[0] == 0 { a[1 - i] := 4; } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa12
+method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 { a[i] := if a[0] == 0 then 4 else 5; } forall i: int | 0 <= i < 2 { a[i] := var k := a[i]; k; } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa13
+method Main() { var a := new int[2](i => i); forall i: int, j: int | 0 <= i < 1 && 0 <= j < 1 { a[i + j] := a[i + j]; } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa14
+method Main() { var a := new int[2](i => i); var m := new int[2, 2]((i, j) => i); forall i: int | 0 <= i < 2 { m[i, 0] := a[i]; } forall i: int | 0 <= i < 2 { a[i] := m[i, 0]; } forall i: int | 0 <= i < 2 { m[a[i], 0] := 7; } print a[0], "\n"; }
+----
+==== rs fa16
+method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 && forall k | 0 <= k < 1 :: a[k] == 0 { a[i] := 3; } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa17
+function F(a: array<int>): int reads a requires a.Length > 0 { a[0] }
+method Main() { var a := new int[2](i => i); forall i: int | 0 <= i < 2 { a[i] := F(a) + 1; } print a[..], "\n"; }
+----
+==== rs fa2
+method Main() { var a := new int[5](i => i); forall i | 0 <= i < 5 { a[i] := a[i] + 1; } print a[..], "\n"; }
+----
+==== rs fa3
+method Main() { var a := new int[5](i => i); var s := a[..]; forall i | 0 <= i < 5 { a[4 - i] := s[i]; } print a[..], "\n"; }
+----
+==== rs fa4
+class C { var x: int var n: C? constructor () { x := 1; n := null; } }
+method Main() { var c := new C(); var d := new C(); var s: set<C> := {c, d}; forall o | o in s { o.x := o.x + 1; } forall o | o in s { o.x := c.x; } print c.x, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa5
+method Main() { var a := new int[2,2]((i,j) => i + j); forall i, j | 0 <= i < 2 && 0 <= j < 2 { a[i,j] := a[j,i]; } print a[0,1], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa6
+function F(x: int): int { x } 
+method Main() { var a := new int[2]; var f := (x: int) => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
+----
+==== rs fa7
+method Main() { var a := new int[2](i => i); var f: int ~> int := x reads a => if a.Length > 0 then a[0] else x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa8
+method Main() { var a := new int[2](i => i); forall i | 0 <= i < 2 { } forall i: int | i == 0 { a[i] := |a[..]|; } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fa9
+class C { var x: int constructor () { x := 1; } }
+method Main() { var c := new C(); var s: set<C> := {c}; forall o <- s { o.x := o.x + 1; } forall o: C | o in s { o.x := c.x; } print c.x, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs fl
+method Main() { for i := 0 to 3 { print i; } for i := 3 downto 0 { print i; } print "\n"; }
+----
+==== rs gmt
+datatype Opt<T> = None | Some(v: T)
+class Obj { var k: int constructor (k: int) { this.k := k; } }
+trait Gen {
+  function Wrap<X>(x: X): Opt<X>
+  function Many<X, Z>(xs: seq<X>, m: map<int, Z>, t: (X, Z)): (seq<Z>, X)
+  function App<X, Z>(f: X -> Z, x: X): Z
+  method First<X(0)>(s: seq<X>) returns (x: X, n: int)
+  method Uniq<X(==)>(s: seq<X>) returns (r: set<X>)
+}
+class G<Y> extends Gen {
+  var y: Y
+  constructor (y: Y) { this.y := y; }
+  function Wrap<X>(x: X): Opt<X> { Some(x) }
+  function Many<X, Z>(xs: seq<X>, m: map<int, Z>, t: (X, Z)): (seq<Z>, X) { ([t.1] + (if 1 in m then [m[1]] else []), if |xs| > 0 then xs[0] else t.0) }
+  function App<X, Z>(f: X -> Z, x: X): Z { f(x) }
+  method First<X(0)>(s: seq<X>) returns (x: X, n: int) { n := |s|; if n > 0 { x := s[0]; } else { var d: X; x := d; } }
+  method Uniq<X(==)>(s: seq<X>) returns (r: set<X>) { r := set e | e in s; print y, " "; }
+}
+class H<Y, W> extends Gen {
+  var w: W
+  constructor (w: W) { this.w := w; }
+  function Wrap<X>(x: X): Opt<X> { None }
+  function Many<X, Z>(xs: seq<X>, m: map<int, Z>, t: (X, Z)): (seq<Z>, X) { ([], t.0) }
+  function App<X, Z>(f: X -> Z, x: X): Z { f(x) }
+  method First<X(0)>(s: seq<X>) returns (x: X, n: int) { n := -1; if |s| > 1 { x := s[1]; } else { var d: X; x := d; } }
+  method Uniq<X(==)>(s: seq<X>) returns (r: set<X>) { r := {}; }
+}
+method Use<Q(==,0)>(g: Gen, q: Q, o: Obj) {
+  print g.Wrap(q), g.Many([q], map[1 := 5], (q, 6)), g.App((z: Q) => (z, z), q), "\n";
+  var f, n := g.First<Q>([]); print n, " ";
+  var u := g.Uniq([q, q]); print |u|, q in u, "\n";
+  var k := g.Wrap(o); if k.Some? { k.v.k := k.v.k + 1; print k.v == o, "\n"; }
+}
+method Main() {
+  var o := new Obj(7);
+  var g: Gen := new G<bool>(true); var h: Gen := new G<int>(12); var i: Gen := new H<int, real>(2.5);
+  Use(g, 1, o); Use(h, true, o); Use(i, 1.5, o); Use(g, {2, 1}, o);
+  var z, n := h.First<int>([]); print z, n, "\n"; z, n := i.First([4, 5]); print z, n, o.k, "\n";
+}
+----
+==== rs gt1
+trait T {}
+trait U extends T {}
+datatype D extends U = D
+method Main() { var d: U := D; print d is T, " ", d is U, "\n"; }
+----
+==== rs gt2
+trait T {}
+class C extends T { constructor () {} }
+method Main() { var d: T := new C(); print d is C, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Source and/or target types of type test is/are not Object, Ptr, General trait or Datatype
+==== rs gt4
+trait T {}
+class C extends T { constructor () {} }
+method Main() { var d: T := new C(); var c := d as C; print c is T, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::std::boxed::Box<dyn crate::_module::T> to ::dafny_runtime::Object<crate::_module::C></i> not yet implemented
+==== rs is1
+class C {}
+trait T extends object {}
+class D extends T { constructor () {} }
+method Main() { var t: T := new D(); print t is D, " ", t is object, "\n"; }
+----
+==== rs is11
+method Main() { var x: int := 5; print x is int, " ", x is real, " ", 'a' is int, " ", 'a' is char, "\n"; }
+----
+==== rs is2
+method Main() { var x := 5.0; print x is int, "\n"; }
+----
+is2.dfy(1,36): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var x := 5.0; print x is int, "\n"; }
+  |                                     ^
+==== rs is3
+newtype N = x: int | 0 <= x < 10
+method Main() { var x := 5; print x is N, "\n"; }
+----
+is3.dfy(2,34): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { var x := 5; print x is N, "\n"; }
+  |                                   ^
+==== rs is4
+method Main() { var x := 5; print x is nat, "\n"; }
+----
+==== rs is5
+type E = x: int | x % 2 == 0
+method Main() { var x := 5; print x is E, "\n"; }
+----
+==== rs is6
+method Main() { var x := 5; print x is char, " ", x is bv8, "\n"; }
+----
+is6.dfy(1,34): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var x := 5; print x is char, " ", x is bv8, "\n"; }
+  |                                   ^
+==== rs is7
+datatype D = A | B
+type S = d: D | d == A
+method Main() { var x := B; print x is S, "\n"; }
+----
+==== rs is8
+trait T {}
+datatype D extends T = A | B
+method Main() { var x: T := B; print x is D, "\n"; }
+----
+==== rs let1
+method Main() { var x := var y :| y in {1}; y; print x, "\n"; }
+----
+==== rs mapitems
+method Main() { var m := map[1 := 2]; print m.Items, m.Keys, m.Values, "\n"; }
+----
+==== rs ms1
+method Main() { var m := multiset{1, 2}; print m[1 := 5], "\n"; }
+----
+ms1.dfy(1,47): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
+  |
+1 | method Main() { var m := multiset{1, 2}; print m[1 := 5], "\n"; }
+  |                                                ^
+==== rs ms2
+method Main() { var m := multiset([1, 2]); var n := multiset({3}); print |m|, |n|, "\n"; }
+----
+==== rs mul1
+method Main() { var a: array<int> := new int[2](i => i); a[0], a[1] := a[1], a[0]; print a[..], "\n"; }
+----
+==== rs nst
+method A() { var c := 'a'; print c as real, "\n"; }
+class C { method Q() { var x := 5.0; print x is int; } constructor () {} }
+method Main() { print 5.0 is int, "\n"; }
+----
+nst.dfy(3,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+3 | method Main() { print 5.0 is int, "\n"; }
+  |                       ^^^
+==== rs nst2
+datatype D<-A> = D(f: A --> int)
+method Main() { print 5.0 is int, "\n"; }
+----
+nst2.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { print 5.0 is int, "\n"; }
+  |                       ^^^
+==== rs nst3
+trait T extends object { var x: int }
+method Main() { print 5.0 is int, "\n"; }
+----
+nst3.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { print 5.0 is int, "\n"; }
+  |                       ^^^
+==== rs nst4
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, 5.0 is int, "\n"; }
+----
+nst4.dfy(1,86): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, 5.0 is int, "\n"; }
+  |                                                                                       ^^^
+==== rs nst5
+method A() { var c := 'a'; print c as real, "\n"; }
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; A(); print a.Length0, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs oldref
+class C { constructor () {} }
+method Main() { var c := new C(); var d: C? := c; print c == d, " ", d == null, "\n"; }
+----
+==== rs ord
+method Main() { var o: ORDINAL := 5; print o, "\n"; }
+----
+ord.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | method Main() { var o: ORDINAL := 5; print o, "\n"; }
+  |                        ^^^^^^^
+==== rs ord2
+method P(o: ORDINAL) { print 2, "\n"; }
+method Main() { P(5); }
+----
+ord2.dfy(1,12): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | method P(o: ORDINAL) { print 2, "\n"; }
+  |             ^^^^^^^
+==== rs q_co2
+newtype N<-A> = x: int | true
+method Main() { print 1, "\n"; }
+----
+q_co2.dfy(1,11): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | newtype N<-A> = x: int | true
+  |            ^
+==== rs q_co3
+type {:extern} N<-A>
+method Main() { print 1, "\n"; }
+----
+==== rs q_co4
+datatype D<A, +B, -C, -E> = D(b: B, f: C --> int, g: E --> int)
+method Main() { print 1, "\n"; }
+----
+q_co4.dfy(1,19): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | datatype D<A, +B, -C, -E> = D(b: B, f: C --> int, g: E --> int)
+  |                    ^
+==== rs q_co5
+module B { datatype D<-C> = D(f: C --> int) }
+module A { datatype E<-C> = D(f: C --> int) }
+method Main() { print 1.0 is int, "\n"; }
+----
+q_co5.dfy(3,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+3 | method Main() { print 1.0 is int, "\n"; }
+  |                       ^^^
+==== rs q_co7
+type S<-C> = x: int | true
+method Main() { print 1, "\n"; }
+----
+q_co7.dfy(1,8): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | type S<-C> = x: int | true
+  |         ^
+==== rs q_co8
+datatype D<!C> = D(f: C --> int)
+method Main() { print 1, "\n"; }
+----
+==== rs q_dm1
+method P(a: array17<int>) modifies a requires a.Length0 > 0 { a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] := 1; }
+method Main() { print 1, "\n"; }
+----
+q_dm1.dfy(1,63): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
+  |
+1 | method P(a: array17<int>) modifies a requires a.Length0 > 0 { a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] := 1; }
+  |                                                                ^
+==== rs q_dm2
+method P(a: array17<int>) returns (r: int) { r := a.Length5; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Array length of something not an array but <i>Array of dimensions greater than 16</i>
+==== rs q_dm3
+method P(a: array17<int>) returns (r: int) requires a.Length0 > 0 && a.Length1 > 0 { r := a[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; }
+method Main() { print 1, "\n"; }
+----
+==== rs q_fl7
+method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
+method Main() { print 1, "\n"; }
+----
+q_fl7.dfy(1,80): Error: compiler currently does not support assignments to more-than-6-dimensional arrays in forall statements
+  |
+1 | method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
+  |                                                                                 ^
+Translation was aborted because errors were found
+==== rs q_gt6
+trait T {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); print c is T, " ", c is object, "\n"; }
+----
+==== rs q_gt7
+trait T {}
+datatype D extends T = D
+method Main() { var d := D; print d is T, "\n"; var t: T := d; print t is T, "\n"; }
+----
+==== rs q_gt8
+trait T {}
+class C extends T { constructor () {} }
+method Main() { var t: T := new C(); var o: object? := null; print o is C, " ", o is C?, "\n"; }
+----
+==== rs q_io1
+method Main() { var a := 1.0; var b := 2.0; print (a + b) is int, "\n"; }
+----
+q_io1.dfy(1,50): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var a := 1.0; var b := 2.0; print (a + b) is int, "\n"; }
+  |                                                   ^
+==== rs q_io10
+method Main() { var x := 'a'; print x is int, "\n"; }
+----
+==== rs q_io11
+newtype R = r: real | true
+method Main() { var x := 5; print x is real, " ", x is R, "\n"; }
+----
+==== rs q_io12
+type P = x: int | 0 < x witness 1
+newtype N = x: P | x < 10 witness 1
+method Main() { var x := 5; print x is N, "\n"; }
+----
+q_io12.dfy(3,34): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+3 | method Main() { var x := 5; print x is N, "\n"; }
+  |                                   ^
+==== rs q_io13
+type P = c: char | c > 'a' witness 'b'
+method Main() { var x := 5; print 'c' is P, x is P, "\n"; }
+----
+q_io13.dfy(2,44): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { var x := 5; print 'c' is P, x is P, "\n"; }
+  |                                             ^
+==== rs q_io14
+method P(ghost g: bool) {}
+method Main() { var x := 5.0; ghost var b := x is int; P(x is int); assert x is int; print 1, "\n"; }
+----
+==== rs q_io2
+function F(x: real): real { x }
+method Main() { print F(1.0) is int, "\n"; }
+----
+q_io2.dfy(2,23): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { print F(1.0) is int, "\n"; }
+  |                        ^
+==== rs q_io3
+datatype D = D(f: real)
+method Main() { var o := D(1.0); print o.f is int, "\n"; }
+----
+q_io3.dfy(2,41): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { var o := D(1.0); print o.f is int, "\n"; }
+  |                                          ^
+==== rs q_io4
+method Main() { var o := [1.0]; print o[0] is int, (1.0) is int, "\n"; }
+----
+q_io4.dfy(1,39): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var o := [1.0]; print o[0] is int, (1.0) is int, "\n"; }
+  |                                        ^
+==== rs q_io6
+newtype N = x: int | 0 <= x < 10
+newtype M = x: int | 0 <= x < 300
+method Main() { var x: N := 5; print x is M, "\n"; }
+----
+q_io6.dfy(3,37): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+3 | method Main() { var x: N := 5; print x is M, "\n"; }
+  |                                      ^
+==== rs q_io7
+newtype N = x: int | 0 <= x < 10
+newtype M = x: int | 0 <= x < 20
+method Main() { var x: N := 5; print x is M, "\n"; }
+----
+==== rs q_io8
+method Main() { var x: bv8 := 5; print x is bv16, " ", x is int, " ", x is bv8, "\n"; }
+----
+q_io8.dfy(1,39): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var x: bv8 := 5; print x is bv16, " ", x is int, " ", x is bv8, "\n"; }
+  |                                        ^
+==== rs q_io9
+method Main() { var x: bv8 := 5; print x is bv4, "\n"; }
+----
+q_io9.dfy(1,39): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var x: bv8 := 5; print x is bv4, "\n"; }
+  |                                        ^
+==== rs q_is10
+newtype N = x: int | 0 <= x < 10
+newtype M = x: int | true
+method Main() { var x: N := 5; print x is int, " ", (x as int) is M, "\n"; }
+----
+==== rs q_mx1
+datatype D<-C> = D(f: C --> int)
+method Main(x: int) { print 1, "\n"; }
+----
+q_mx1.dfy(2,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).
+  |
+2 | method Main(x: int) { print 1, "\n"; }
+  |        ^^^^
+q_mx1.dfy(1,12): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | datatype D<-C> = D(f: C --> int)
+  |             ^
+==== rs q_mx10
+class C { const q: bool := 3.0 is int function F(): bool { 1.0 is int } }
+method Main() { print 1, "\n"; }
+----
+q_mx10.dfy(1,59): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | class C { const q: bool := 3.0 is int function F(): bool { 1.0 is int } }
+  |                                                            ^^^
+==== rs q_mx2
+datatype D<-C> = D(f: C --> int)
+type T
+method Q()
+method Main() { print 1, "\n"; }
+----
+q_mx2.dfy(3,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+3 | method Q()
+  |        ^
+q_mx2.dfy(1,12): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | datatype D<-C> = D(f: C --> int)
+  |             ^
+==== rs q_mx3
+datatype D<-C> = D(f: C --> int)
+method A() { print 1.0 is int; }
+method Q()
+method Main() { print 1, "\n"; }
+----
+q_mx3.dfy(2,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method A() { print 1.0 is int; }
+  |                    ^^^
+==== rs q_mx4
+method A() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; }
+method Q()
+method Main() { print 1, "\n"; }
+----
+q_mx4.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+2 | method Q()
+  |        ^
+(0,-1): Error: Unsupported Invalid Operation: Unsupported: Creation of arrays of more than 16 dimensions
+==== rs q_mx5
+method A() { print multiset{1}[1 := 2]; }
+method B() { print 1.0 is int; }
+method Main() { print 1, "\n"; }
+----
+q_mx5.dfy(1,19): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
+  |
+1 | method A() { print multiset{1}[1 := 2]; }
+  |                    ^^^^^^^^
+==== rs q_mx6
+method A() { print 1.0 is int; }
+method B() { print multiset{1}[1 := 2]; }
+method Main() { print 1, "\n"; }
+----
+q_mx6.dfy(1,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method A() { print 1.0 is int; }
+  |                    ^^^
+==== rs q_mx7
+class C { method Z() { print 1.0 is int; } constructor () { print 2.0 is int; } const q: bool := 3.0 is int }
+trait T extends object { var x: int }
+class E { method Y() { print 1.0 is int; } }
+method Main() { print 1, "\n"; }
+----
+q_mx7.dfy(1,29): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | class C { method Z() { print 1.0 is int; } constructor () { print 2.0 is int; } const q: bool := 3.0 is int }
+  |                              ^^^
+==== rs q_mx8
+trait T extends object { var x: int method Z() { print 1.0 is int; } }
+const q: bool := 3.0 is int
+method Main() { print 1, "\n"; }
+----
+q_mx8.dfy(2,17): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | const q: bool := 3.0 is int
+  |                  ^^^
+==== rs q_mx9
+const q: bool := 3.0 is int
+function F(): bool { 1.0 is int }
+method Main() { print 1, "\n"; }
+----
+q_mx9.dfy(2,21): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | function F(): bool { 1.0 is int }
+  |                      ^^^
+==== rs q_or1
+lemma L(o: ORDINAL) {}
+method P(ghost p: ORDINAL, o: ORDINAL) { }
+method Main() { P(1, 1); }
+----
+q_or1.dfy(2,30): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+2 | method P(ghost p: ORDINAL, o: ORDINAL) { }
+  |                               ^^^^^^^
+==== rs q_or3
+datatype D = D(o: ORDINAL)
+method Main() { print 1, "\n"; }
+----
+q_or3.dfy(1,18): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | datatype D = D(o: ORDINAL)
+  |                   ^^^^^^^
+==== rs q_or4
+method Main() { var s := 1 as ORDINAL; print 1, "\n"; }
+----
+q_or4.dfy(1,30): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | method Main() { var s := 1 as ORDINAL; print 1, "\n"; }
+  |                               ^^^^^^^
+==== rs q_or5
+method Main() { print 1 as ORDINAL, "\n"; }
+----
+q_or5.dfy(1,27): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | method Main() { print 1 as ORDINAL, "\n"; }
+  |                            ^^^^^^^
+==== rs q_or6
+function F(): ORDINAL { 1 }
+method Main() { print F(), "\n"; }
+----
+q_or6.dfy(1,14): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | function F(): ORDINAL { 1 }
+  |               ^^^^^^^
+==== rs q_or7
+greatest predicate G(x: int) { G(x) }
+ghost function F(o: ORDINAL): int { 1 }
+method Main() { print 1, "\n"; }
+----
+==== rs q_or8
+class C { var o: ORDINAL constructor () { o := 1; } }
+method Main() { print 1, "\n"; }
+----
+q_or8.dfy(1,17): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | class C { var o: ORDINAL constructor () { o := 1; } }
+  |                  ^^^^^^^
+==== rs q_or9
+type O = ORDINAL
+method P(o: O) {}
+method Main() { print 1, "\n"; }
+----
+q_or9.dfy(2,12): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.UserDefinedType)</i>
+  |
+2 | method P(o: O) {}
+  |             ^
+==== rs q_wh1
+method Main() { var i := 0; while i < 1 invariant i == 0 print 1, "\n"; }
+----
+q_wh1.dfy(1,28): Error: a loop without a body cannot be compiled
+  |
+1 | method Main() { var i := 0; while i < 1 invariant i == 0 print 1, "\n"; }
+  |                             ^^^^^
+Translation was aborted because errors were found
+==== rs q_xt1
+module {:extern "a", "b"} A { method P() { print 1; } }
+method Main() { print 1.0 is int, "\n"; }
+----
+q_xt1.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { print 1.0 is int, "\n"; }
+  |                       ^^^
+==== rs q_xt2
+module {:extern} A { method P() { print 1; } }
+module {:extern "a"} B { method P() { print 1; } }
+method Main() { print 1, "\n"; }
+----
+==== rs q_xt3
+module {:extern "a", "b"} A { const x := 1 }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Externs on modules can only have 1 string argument
+==== rs q_xt4
+module {:extern "a", "b"} A { datatype D = D }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Externs on modules can only have 1 string argument
+==== rs q_xt5
+class {:extern "a", "b"} A { method {:extern "c", "d"} P() }
+method Main() { print 1, "\n"; }
+----
+==== rs q_xt6
+module {:extern "a" + "b"} A { method P() { print 1; } }
+method Main() { print 1, "\n"; }
+----
+==== rs qn1
+method Main() { var s := {1, 2}; print exists x: nat | x in s :: x == 1, "\n"; }
+----
+==== rs qn2
+datatype D = A | B | C
+method Main() { print exists x: D :: x == B, " ", |set x: D | x != A|, "\n"; }
+----
+==== rs qn3
+method Main() { print |set s | s <= {1, 2}|, "\n"; }
+----
+qn3.dfy(1,36): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
+  |
+1 | method Main() { print |set s | s <= {1, 2}|, "\n"; }
+  |                                     ^
+==== rs qn5
+method Main() { print exists x: bv4 :: x == 3, " ", exists b: bool :: b, "\n"; }
+----
+==== rs qn7
+newtype N = x: int | 0 <= x < 5
+method Main() { print exists x: N :: x == 3, "\n"; }
+----
+==== rs sa1
+class B { method Main() { print 1; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs sa2
+class B { static method Main() { print 1; } }
+----
+==== rs sa3
+module A { class B { method Main() { print 1; } } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs sa4
+datatype B = B { static method Main() { print 1; } }
+----
+==== rs sa5
+class B<T> { static method Main() { print 1; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs sa6
+datatype B = B | C { method Main() { print 1; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs sa7
+module A { method Main() { print 1; } }
+----
+==== rs sa8
+newtype N = int { static method Main() { print 1; } }
+----
+==== rs sb1
+datatype D = D(ghost v:nat)
+function p():D { ghost var v:nat :| true; D(v) }
+method Main() { print p(); }
+----
+==== rs sb2
+datatype G = G(v:nat)
+function q():G { var v:nat :| true; G(v) }
+method Main() { print q(); }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>EmitNull</i>
+==== rs sb3
+datatype D = D(ghost v:nat)
+function p():D { D(3) }
+method Main() { print p(); }
+----
+==== rs sb4
+function p(): int { ghost var v:nat :| true; 5 }
+method Main() { print p(); }
+----
+==== rs sc1
+newtype pos = n: nat | n > 0 witness 1
+method Main() { var p: pos := 3; print p; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
+==== rs sc2
+type P = n: nat | n > 0 witness 1
+newtype pos = n: P | n > 2 witness 3
+method Main() { var p: pos := 3; print p; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to crate::_module::P</i> not yet implemented
+==== rs sc3
+newtype a = n: int | n > 0 witness 1
+newtype pos = n: a | n > 2 witness 3
+method Main() { var p: pos := 3; print p; }
+----
+==== rs sd1
+newtype b6 = x | 0 <= x < 'c' as real as int
+method Main() { var p: b6 := 3; print p; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs sd2
+type b6 = x | 0 <= x < 'c' as real as int
+method Main() { var p: b6 := 3; print p; }
+----
+==== rs sd3
+type b6 = x: int | (var f := (y: int) => y as real; f(x) != 0.5) && x is nat
+method Main() { var p: b6 := 3; print p; }
+----
+==== rs se1
+function Bar(x: int): int requires false { match x { } }
+method Main() { print 1; }
+----
+se1.dfy(1,43): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | function Bar(x: int): int requires false { match x { } }
+  |                                            ^^^^^
+Translation was aborted because errors were found
+==== rs se2
+datatype E = X | Y
+function Bar(x: E): int requires false { 1 + match x { } }
+method Main() { print 1; }
+----
+==== rs se3
+method Main() { var s := 4; if s == 5 { match s { } } print 1; }
+----
+==== rs se4
+function Bar(x: int, y: int): int requires false { match (x, y) { } }
+method Main() { print 1; }
+----
+==== rs seqc
+function F(i: int): int { i * 2 }
+method Main() { var s := seq(3, i => i); var t := seq(3, F); print s, t, "\n"; }
+----
+==== rs seqm
+method Main() { var m := multiset([1]) + multiset{2}; print m[1], " ", 1 in m, " ", [1, 2][0 := 3], "\n"; }
+----
+==== rs setc
+method Main() { var s := {1, 2}; print |set x: nat | x in s|, |set x | x in s :: x + 1|, |map x | x in s :: x + 1|, "\n"; }
+----
+==== rs setq
+method Main() { var s := {1, 2}; print exists x: nat :: x in s && x == 1, forall x: nat | x in s :: x > 0, "\n"; }
+----
+==== rs sf1
+datatype D = D { function {:extern "Foo"} Foo() : bool static method {:extern "M"} M() }
+class C { constructor () {} function {:extern "Foo"} Foo() : bool }
+method Main() { print D; }
+----
+==== rs sf2
+newtype D = int { function {:extern "Foo"} Foo() : bool }
+trait T { method {:extern "M"} M() }
+method Main() { print 1; }
+----
+==== rs sg1
+abstract module A { datatype D = D { function f(): int function g(): int { 1 } method m() { print "m"; } } newtype N = int { function f(): int function g(): int { 1 } } class C { function g(): int { 1 } method m() { print "c"; } } }
+module B refines A { datatype D ... { function f(): int { 1 } function g ... method m ... } newtype N ... { function f(): int { 1 } function g ... } class C ... { function g ... method m ... } }
+method Main() { print B.D.D.f(), B.D.D.g(), (3 as B.N).g(); B.D.D.m(); }
+----
+==== rs sm
+class C { static const x: int := 3 var y: int constructor () {} }
+method Main() { print C.x, "\n"; }
+----
+==== rs syn
+method {:synthesize} M() returns (r: int) ensures r == 1
+method Main() { print 1, "\n"; }
+----
+syn.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method {:synthesize} M() returns (r: int) ensures r == 1
+  |                      ^
+==== rs ta1
+newtype pos = nat
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::_System::nat to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs ta2
+newtype pos = n: nat | true witness 1
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
+==== rs ta3
+type R = r: real | r > 0.5 witness 1.0
+newtype pos = n: R | n > 2.0 witness 3.0
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to crate::_module::R</i> not yet implemented
+==== rs ta4
+type P = n: nat | n < 100
+newtype pos = n: P | n > 2 witness 3
+method Main() { print 1; }
+----
+==== rs ta5
+newtype {:nativeType "byte"} b = x: int | 0 <= x < 256
+newtype c = x: b | x < 100
+method Main() { print 1; }
+----
+==== rs ta6
+type P = n: nat | n < 100
+newtype pos = P
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs ta9
+type P = n: nat | n < 100
+newtype pos = n: P | n > 2 ghost witness 3
+method Main() { print 1; }
+----
+==== rs tb1
+type b6 = x: int | 'c' as real as int > x
+function f(): int { 1 }
+method Main() { print 1; }
+----
+==== rs tb2
+newtype b6 = x: int | x < 10 && forall y: int :: 'c' as real > 0.5
+method Main() { print 1; }
+----
+==== rs tb3
+newtype N = x: int | x >= 0 && (var f := (y: int) => y; f(x) == x)
+method Main() { print 1; }
+----
+==== rs tb4
+trait T { const v: int }
+class C extends T { constructor () { v := 1; } }
+newtype N = x: int | x >= 0 && (var f: T ~> int := (y: T) => y.v; true)
+method Main() { print 1; }
+----
+==== rs tb5
+class A { method Main() { print 1; var x: real := 'c' as real; } }
+class Z { method P() { var x: real := 'c' as real; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs tb6
+class A<T> { static method Main() { print 1; var x: ORDINAL := 1; } }
+----
+tb6.dfy(1,52): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+1 | class A<T> { static method Main() { print 1; var x: ORDINAL := 1; } }
+  |                                                     ^^^^^^^
+==== rs tb7
+function q(): int { var v: int :| v < 0; v }
+function r(): int { var v: int :| v > 0; v }
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>EmitNull</i>
+==== rs tb8
+function r(): int { var v: int :| true; v }
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>EmitWiggleWaggleBoundedPool</i>
+==== rs tb9
+function r(): int { var v: int :| 0 <= v < 10 && v % 3 == 2 && v % 4 == 1; v }
+method Main() { print 1; }
+----
+==== rs tc2
+type P = n: nat | n < 100
+type Q = n: P | n < 90
+newtype pos = Q
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::Q to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs tc3
+type P = n: nat | n < 100
+type Q = P
+newtype pos = Q
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs tc4
+newtype b = x: int | 0 <= x < 256
+type P = n: b | n < 100
+newtype pos = P
+method Main() { print 1; }
+----
+==== rs tc5
+newtype b = x: int | 0 <= x < 256
+type P = n: b | n < 100
+newtype pos = n: P | n < 9
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from crate::_module::P to u8
+==== rs tc6
+newtype b = x: int | 0 <= x
+type P = n: b | n < 100
+newtype pos = n: P | n > 9 witness 11
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to crate::_module::P</i> not yet implemented
+==== rs tc7
+type R = r: real | r > 0.5 witness 1.0
+newtype pos = R witness 1.0
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to crate::_module::R</i> not yet implemented
+==== rs tc8
+newtype pos = n: nat | n > 0 && (forall y: nat :: y > 0 ==> n > 0) witness 1
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
+==== rs tc9
+newtype pos = n: nat | n > 0 ghost witness 1
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::_System::nat to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs tcon
+trait T extends object { const x: int := 3 const y: int }
+class C extends T { constructor () { y := 1; } }
+method Main() { var c := new C(); print c.x, c.y, "\n"; }
+----
+==== rs tcon2
+trait T { const x: int := 3 }
+datatype D extends T = D
+method Main() { var c := D; print c.x, "\n"; }
+----
+==== rs td1
+newtype pos = n: nat | n > 0 && n < 'c' as real as int witness 1
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs td2
+newtype pos = n: int | n > 0 && n < 'c' as real as int witness 1
+newtype pos2 = n: nat | n > 0 witness 1
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs td3
+type P = n: nat | n < 100
+newtype pos = n: P | n > 2 witness 3
+newtype pos3 = n: pos | n > 2 witness 3
+newtype pos4 = pos
+method Main() { print 1; }
+----
+==== rs td4
+type P = n: int | -5 < n
+newtype pos = n: P | n > 2 witness 3
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to crate::_module::P</i> not yet implemented
+==== rs td5
+newtype pos = n: nat | n > 0 witness 1 { method M() { var x: real := 'c' as real; } }
+class C { constructor () {} method M() { var x: ORDINAL := 1; } }
+method Main() { print 1; }
+----
+td5.dfy(2,48): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>
+  |
+2 | class C { constructor () {} method M() { var x: ORDINAL := 1; } }
+  |                                                 ^^^^^^^
+==== rs td6
+class A { method M() { var x: real := 'c' as real; } }
+newtype pos = n: nat | n > 0 witness 1
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs td7
+type P = n: nat | n < 100
+newtype pos = n: P | n < 'c' as real as int
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs td8
+function r(): (int,int) { var v: int, w: nat, u: nat :| v == 3 && w < v && u > w; (v, w) }
+method Main() { print 1; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `for` loops. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs te1
+newtype b = x: int | 0 <= x < 256
+type P = n: b | n < 100
+newtype pos = n: P | n < 9 witness 2
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from u8 to crate::_module::P
+==== rs te2
+newtype b = x: int | 0 <= x
+type P = n: b | n < 100
+newtype pos = P
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs te3
+newtype b = x: int | 0 <= x
+type P = n: b | n < 100
+newtype pos = n: P | n % 2 == 0
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::P to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs te4
+newtype pos = n: nat | n < 100
+method Main() { print 1; }
+----
+==== rs te6
+ghost predicate G(x: int) { x > 3 }
+newtype pos = n: nat | G(n) ghost witness 9
+newtype pos2 = n: nat | G(n) witness 9
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyInt to ::dafny_runtime::_System::nat</i> not yet implemented
+==== rs te7
+class A { static method Main() { print 1; } var x: int constructor () { x := 1; } method Q() { var r: real := 'a' as real; } }
+class B<T> { method {:main} Foo() { print 1; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs te8
+function f(): int { var v: nat :| v > 3; v }
+class B<T> { static method Main() { print 1; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>EmitNull</i>
+==== rs te9
+class B<T> { static method Main() { print 1; } method Q() { var r: ORDINAL := 1; } }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>create static main</i>
+==== rs tf1
+module M { function f(s: seq<int>): int requires |s| > 0 { var v: int, w: int :| v in s && w > v; w } }
+method Main() { print 1; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `for` loops. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs tf2
+function f(): int { var v: int, u: int :| 0 < v < 9 && u == v; u }
+function g(): bool { var b: bool, c: char :| b || c == 'a'; b }
+function h(): int { var v: int :| 0 < v < 9 && v % 5 == 4; v }
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>EmitCharBoundedPool</i>
+==== rs tf3
+function f(s: set<int>): set<int> { var v: set<int> :| v <= s && |v| == |s|; v }
+datatype E = X | Y
+function g(): E { var e: E :| e.Y?; e }
+method Main() { print 1; }
+----
+tf3.dfy(1,60): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
+  |
+1 | function f(s: set<int>): set<int> { var v: set<int> :| v <= s && |v| == |s|; v }
+  |                                                             ^
+==== rs tg1
+function Bar(x: int): bool requires false { match x { } }
+method Main() { print 1; }
+----
+tg1.dfy(1,44): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | function Bar(x: int): bool requires false { match x { } }
+  |                                             ^^^^^
+Translation was aborted because errors were found
+==== rs tg4
+function Bar(x: int): string requires false { match x { } }
+method Main() { print 1; }
+----
+tg4.dfy(1,46): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | function Bar(x: int): string requires false { match x { } }
+  |                                               ^^^^^
+Translation was aborted because errors were found
+==== rs tg5
+method M(y: int) returns (r: int) requires false { r := match y + 1 { }; }
+method Main() { print 1; }
+----
+tg5.dfy(1,56): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | method M(y: int) returns (r: int) requires false { r := match y + 1 { }; }
+  |                                                         ^^^^^
+Translation was aborted because errors were found
+==== rs tg6
+datatype E = X | Y
+function Bar(x: int): E requires false { match x { } }
+method Main() { print 1; }
+----
+tg6.dfy(2,41): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+2 | function Bar(x: int): E requires false { match x { } }
+  |                                          ^^^^^
+Translation was aborted because errors were found
+==== rs tg7
+datatype E = X | Y(e: E)
+function Bar(x: real): E requires false { match x { } }
+method Main() { print 1; }
+----
+tg7.dfy(2,42): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+2 | function Bar(x: real): E requires false { match x { } }
+  |                                           ^^^^^
+Translation was aborted because errors were found
+==== rs tg8
+function Bar<T>(x: int): T requires false { match x { } }
+method Main() { print 1; }
+----
+tg8.dfy(1,44): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | function Bar<T>(x: int): T requires false { match x { } }
+  |                                             ^^^^^
+Translation was aborted because errors were found
+==== rs tg9
+function Bar(x: int): nat requires false { match x { } }
+method Main() { print 1; }
+----
+tg9.dfy(1,43): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | function Bar(x: int): nat requires false { match x { } }
+  |                                            ^^^^^
+Translation was aborted because errors were found
+==== rs tgen
+trait T extends object { method M<A>(a: A) { print a, "\n"; } }
+class C extends T { constructor () {} }
+method Main() { var c := new C(); c.M(1); }
+----
+==== rs tget
+trait T extends object { var x: int }
+class C extends T { constructor () {} }
+method Main() { var c := new C(); c.x := 1; print c.x, "\n"; }
+----
+tget.dfy(1,29): Error: Unsupported Invalid Operation: <i>Create Getter Setter</i>
+  |
+1 | trait T extends object { var x: int }
+  |                              ^
+==== rs traitgen
+trait T { method M<A>(a: A) { print a, "\n"; } }
+class C extends T { constructor () {} }
+method Main() { var c := new C(); c.M(1); }
+----
+==== rs tst
+trait T extends object { static const x: int := 3 static method P() { print 1; } }
+method Main() { print T.x, "\n"; T.P(); }
+----
+==== rs tup21
+method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+----
+==== rs tz7
+type P = b: bool | b witness true
+newtype pos = n: P | !n == false witness true
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from bool to crate::_module::P</i> not yet implemented
+==== rs tz8
+type P = b: seq<int> | |b| < 3
+newtype pos = n: P | |n| > 0 witness [1]
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::Sequence<::dafny_runtime::DafnyInt> to crate::_module::P</i> not yet implemented
+==== rs ua1
+ghost predicate G(x: int) { x > 3 }
+newtype pos = n: nat | G(n) witness *
+method Main() { print 1; }
+----
+==== rs ua3
+newtype pos = n: nat | n >= 0 && (forall y: int :: y * y != n) witness *
+method Main() { print 1; }
+----
+==== rs ua4
+newtype pos = n: nat | n >= 0 && (forall y: int | 0 < y < n :: y * y != n) witness *
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::_System::nat to ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs ua5
+ghost predicate G(x: int) { x > 3 }
+newtype pos = n: nat | G(n) ghost witness 9
+method Main() { print 1; }
+----
+==== rs uc1
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new C(); var s: set<C> := {c}; print forall u: C :: u in s ==> u == c; }
+----
+==== rs uc2
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new C(); var s: set<C> := {c}; print forall u | u in s :: u == c; }
+----
+==== rs uc3
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new C(); var s: seq<C?> := [c]; print forall u: C | u in s :: u == c; }
+----
+uc3.dfy(2,63): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() { var c := new C(); var s: seq<C?> := [c]; print forall u: C | u in s :: u == c; }
+  |                                                                ^^^^^^
+==== rs uc4
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new D(); var s: set<T> := {c}; print |set u: D | u in s|; }
+----
+uc4.dfy(2,63): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() { var c := new D(); var s: set<T> := {c}; print |set u: D | u in s|; }
+  |                                                                ^^^
+==== rs uc5
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new D(); var s: set<object> := {c}; print |set u: object | u in s|; }
+----
+==== rs uc6
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new D(); var s: set<T> := {c}; print |set u: T? | u in s|; }
+----
+==== rs uc7
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var a := new int[2]; var s: set<array<int>> := {a}; print |set u: array<int> | u in s|, |set u | u in s|; }
+----
+==== rs uc8
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var c := new C(); var s: set<C> := {c}; print |set u: C | u in s|; }
+----
+==== rs ud1
+class C { constructor () {} } trait T extends object { } class D extends T { constructor () {} }
+method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3) + w.RotateLeft(1); }
+----
+ud1.dfy(2,52): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3) + w.RotateLeft(1); }
+  |                                                     ^
+==== rs ud2
+datatype Q = Q(t: O, n: int) datatype O = O(o: C)
+class C { constructor () {} }
+function f(m: map<O, int>, c: C): bool { exists o :: o in m && o.o == c }
+function g(m: multiset<C>, c: C): bool { exists o :: o in m && o == c }
+function h(m: map<C, int>, c: C): bool { exists o :: o in m.Keys && o == c }
+function i(m: map<C, int>, c: C): map<C, int> { map o | o in m :: 3 }
+
+method Main() { }
+----
+==== rs ud3
+method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3); }
+----
+ud3.dfy(1,52): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var w: bv12 := 5; print w.RotateLeft(2).RotateRight(3); }
+  |                                                     ^
+==== rs ud4
+method Main() { var w: bv12 := 5; var u := w.RotateLeft(2).RotateRight(3); }
+----
+ud4.dfy(1,55): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var w: bv12 := 5; var u := w.RotateLeft(2).RotateRight(3); }
+  |                                                        ^
+==== rs ud5
+method Main() { var w: bv12 := 5; print 1 as bv12 + w.RotateLeft(2); }
+----
+ud5.dfy(1,52): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var w: bv12 := 5; print 1 as bv12 + w.RotateLeft(2); }
+  |                                                     ^
+==== rs ud6
+method M(w: bv12) { } method Main() { var w: bv12 := 5; M(w.RotateLeft(1).RotateLeft(2)); print (w + w).RotateLeft(2).RotateLeft(2); }
+----
+ud6.dfy(1,70): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method M(w: bv12) { } method Main() { var w: bv12 := 5; M(w.RotateLeft(1).RotateLeft(2)); print (w + w).RotateLeft(2).RotateLeft(2); }
+  |                                                                       ^
+==== rs ud7
+method Main() { var w: bv12 := 5; print (w + w).RotateLeft(2).RotateLeft(2); }
+----
+ud7.dfy(1,58): Error: Feature not supported for this compilation target: Bitvector RotateLeft/RotateRight functions. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | method Main() { var w: bv12 := 5; print (w + w).RotateLeft(2).RotateLeft(2); }
+  |                                                           ^
+==== rs ue1
+class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
+method Main() modifies {} { var c := new D(); var s: set<T> := {c}; forall u: D | u in s { u.x := 3; } print c.x; }
+----
+ue1.dfy(2,7): Error: This method 'Main' is not permitted as a main method (the method has modifies clauses).
+  |
+2 | method Main() modifies {} { var c := new D(); var s: set<T> := {c}; forall u: D | u in s { u.x := 3; } print c.x; }
+  |        ^^^^
+ue1.dfy(2,84): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() modifies {} { var c := new D(); var s: set<T> := {c}; forall u: D | u in s { u.x := 3; } print c.x; }
+  |                                                                                     ^^
+==== rs ue2
+class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
+method Main() { var c := new D(); var s: set<T> := {c}; print |map u: D | u in s :: u|; }
+----
+ue2.dfy(2,67): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() { var c := new D(); var s: set<T> := {c}; print |map u: D | u in s :: u|; }
+  |                                                                    ^
+==== rs ue3
+class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
+method Main() { var c := new D(); var s: set<T> := {c}; var z := (var u: D :| u in s; u); print z.x; }
+----
+ue3.dfy(2,70): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() { var c := new D(); var s: set<T> := {c}; var z := (var u: D :| u in s; u); print z.x; }
+  |                                                                       ^
+==== rs ue4
+class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
+method Main() { var c := new D(); var s: set<object> := {c}; print exists u: T, v: D :: u in s && v in s && u == v; }
+----
+ue4.dfy(2,67): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() { var c := new D(); var s: set<object> := {c}; print exists u: T, v: D :: u in s && v in s && u == v; }
+  |                                                                    ^^^^^^
+==== rs ue5
+class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
+method Main() { var c := new D(); var s: set<object> := {c}; print 3 + |set k | k in {1} && (exists u: T | u in s :: u.x == 3)|; }
+----
+ue5.dfy(2,93): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+2 | method Main() { var c := new D(); var s: set<object> := {c}; print 3 + |set k | k in {1} && (exists u: T | u in s :: u.x == 3)|; }
+  |                                                                                              ^^^^^^
+==== rs ue6
+class C { var x: int constructor () { x := 0; } } trait T extends object { var x: int } class D extends T { constructor () { x := 0; } }
+function f<X>(x: X): X { x }
+method Main() { var c := new D(); var s: set<object> := {c}; var t := f(set x: D | x in s); print |t|; }
+----
+ue6.dfy(3,72): Error: Unsupported Invalid Operation: <i>TypeName</i>
+  |
+3 | method Main() { var c := new D(); var s: set<object> := {c}; var t := f(set x: D | x in s); print |t|; }
+  |                                                                         ^^^
+==== rs up1
+trait T extends object {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); var s: seq<C> := [c]; var t: seq<T> := s; print |t|, "\n"; }
+----
+==== rs up2
+trait T extends object {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); var f: int -> C := x => c; var g: int -> T := f; print g(1) == c, "\n"; }
+----
+==== rs up3
+trait T extends object {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); var f: (int, int) -> C := (x, y) => c; var g: (int, int) -> T := f; print g(1, 2) == c, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<crate::_module::C> to dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<dyn crate::_module::T></i> not yet implemented
+==== rs up4
+trait T extends object {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); var f: T -> int := x => 1; var g: C -> int := f; print g(c), "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::Object<dyn crate::_module::T>) -> ::dafny_runtime::DafnyInt to dyn ::std::ops::Fn(&::dafny_runtime::Object<crate::_module::C>) -> ::dafny_runtime::DafnyInt</i> not yet implemented
+==== rs up5
+trait T extends object {}
+class C extends T { constructor () {} }
+datatype D<+A> = D(a: A)
+method Main() { var c := new C(); var f: D<C> := D(c); var g: D<T> := f; print g.a == c, "\n"; }
+----
+==== rs up6
+trait T extends object {}
+class C extends T { constructor () {} }
+datatype D<+A> = D(a: int -> A, b: (A, int))
+method Main() { var c := new C(); var f: D<C> := D(_ => c, (c, 1)); var g: D<T> := f; print g.b.1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 1 of D
+==== rs up7
+trait T extends object {}
+class C extends T { constructor () {} }
+datatype D<+A> = D(a: (int, int) -> A)
+method Main() { var c := new C(); var f: D<C> := D((_, _) => c); var g: D<T> := f; print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
+==== rs up8
+trait T extends object {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); var f: map<C, int> := map[c := 1]; var g: map<T, int> := f; print |g|, "\n"; }
+----
+==== rs up9
+trait T extends object {}
+class C extends T { constructor () {} }
+method Main() { var c := new C(); var f: multiset<C> := multiset{c}; var g: multiset<T> := f; print |g|, "\n"; }
+----
+==== rs v_r7
+method P()
+method Main() { }
+----
+v_r7.dfy(1,7): Error: Method _module._default.P has no body so it cannot be compiled
+  |
+1 | method P()
+  |        ^
+Translation was aborted because errors were found
+==== rs x_a1
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype D<+A> = D(b: (A, int))
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
+==== rs x_a11
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+codatatype D<+A> = D(b: (A, int))
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
+==== rs x_a13
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype O<+A> = N | S(a: A)
+datatype D<+A> = D(b: O<A>, c: O<(A, int)>)
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 1 of D
+==== rs x_a16
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+
+method Main() { var c := new C(); var g: (int, int) -> T := (x: int, y: int) => c; print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<crate::_module::C> to dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<dyn crate::_module::T></i> not yet implemented
+==== rs x_a18
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+function F(x: int, y: int): C
+method P(g: (int, int) -> T) { }
+method Q(c: C) { P((x, y) => c); }
+method Main() { print 1, "\n"; }
+----
+x_a18.dfy(6,9): Error: Function _module._default.F has no body so it cannot be compiled
+  |
+6 | function F(x: int, y: int): C
+  |          ^
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<crate::_module::C> to dyn ::std::ops::Fn(&::dafny_runtime::DafnyInt, &::dafny_runtime::DafnyInt) -> ::dafny_runtime::Object<dyn crate::_module::T></i> not yet implemented
+==== rs x_a19
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(c: C) returns (r: set<T>) { r := {c}; var s := {c}; r := s; var a: array<C> := new C[1](_ => c); }
+method Main() { print 1, "\n"; }
+----
+==== rs x_a2
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype D<A> = D(b: (A, int))
+method Main() { print 1, "\n"; }
+----
+==== rs x_a20
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(c: T) returns (r: C) requires c is C { r := c as C; var s: seq<T> := [c]; }
+method Main() { print 1, "\n"; }
+----
+==== rs x_a21
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+newtype N = x: int | 0 <= x < 10
+newtype M = x: int | -5 <= x < 10
+newtype B = x: int | 0 <= x < 0x1_0000_0000_0000_0000_0000
+method P(n: N, m: M, b: B, w: bv60) { print m as real; }
+method Q(n: N, m: M, b: B, w: bv60) { print 1.0 as N, 1.0 as B, w as real; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from i8 to ::dafny_runtime::BigRational
+==== rs x_a22
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+newtype M = x: int | -5 <= x < 10
+method Q(m: M, w: bv60) { print 1.0 as M; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from ::dafny_runtime::BigRational to i8
+==== rs x_a23
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(w: bv60) { print w as real; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from u64 to ::dafny_runtime::BigRational
+==== rs x_a24
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+newtype B = x: int | 0 <= x < 0x1_0000_0000_0000_0000_0000
+method Q(m: B, w: bv60) { print m as real; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: No conversion available from u128 to ::dafny_runtime::BigRational
+==== rs x_a25
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+newtype R = x: real | x >= 0.0
+method Q(m: R, c: char) { print m as int; print 3 as R; print m as char; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::BigRational to ::dafny_runtime::DafnyChar</i> not yet implemented
+==== rs x_a26
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+newtype R = x: real | x >= 0.0
+method Q(m: R, c: char) { print c as R; }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::dafny_runtime::DafnyChar to ::dafny_runtime::BigRational</i> not yet implemented
+==== rs x_a27
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+newtype B = x: int | 0 <= x < 0x1_0000_0000_0000_0000_0000_0000_0000_0000_0000
+method Q(m: B, w: bv60) { print m as real; print 1.0 as B; }
+method Main() { print 1, "\n"; }
+----
+==== rs x_a28
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(g: G) requires g is Z { print g is Z; print 1 as nat; }
+class Z extends G { constructor () {} }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Source and/or target types of type test is/are not Object, Ptr, General trait or Datatype
+==== rs x_a29
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(g: G) returns (z: Z) requires g is Z { z := g as Z; }
+class Z extends G { constructor () {} }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from ::std::boxed::Box<dyn crate::_module::G> to ::dafny_runtime::Object<crate::_module::Z></i> not yet implemented
+==== rs x_a30
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(z: Z) returns (z1: G) { z1 := z as G; z1 := z; var s: seq<G> := [z]; var t: seq<Z> := [z]; s := t; }
+class Z extends G { constructor () {} }
+method Main() { print 1, "\n"; }
+----
+==== rs x_a31
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q<X>(x: X) returns (o: object) requires false { }
+class Z extends G { constructor () {} }
+method Main() { print 1, "\n"; }
+----
+==== rs x_a32
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+method Q(z: object) returns (z1: T?, z2: C?) requires z is T && z is C { z1 := z as T; z2 := z as C?; var d := z1 as C?; }
+method Main() { print 1, "\n"; }
+----
+==== rs x_a5
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype D<+A> = D(b: seq<(A, A)>)
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
+==== rs x_a6
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype D<+A> = D(b: () -> A)
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Could not generate coercion function for contructor 0 of D
+==== rs x_a7
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype D<+A> = D(b: int -> int -> A)
+method Main() { print 1, "\n"; }
+----
+==== rs x_a9
+trait T extends object {}
+class C extends T { constructor () {} }
+trait G {}
+class K<A> { constructor () {} }
+trait GG<A> {}
+datatype D<!A> = D(b: (A, int))
+method Main() { print 1, "\n"; }
+----
+==== rs y2
+method R(m: multiset<int>, s: set<int>) { print (m + m)[1 := 2]; }
+----
+y2.dfy(1,48): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
+  |
+1 | method R(m: multiset<int>, s: set<int>) { print (m + m)[1 := 2]; }
+  |                                                 ^
+==== rs y3
+method R(m: multiset<int>, s: set<int>) { print m[1 := 2]; }
+----
+y3.dfy(1,48): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
+  |
+1 | method R(m: multiset<int>, s: set<int>) { print m[1 := 2]; }
+  |                                                 ^
+==== rs y4
+method R(m: seq<int>, s: set<int>) { print multiset(m)[1 := 2]; }
+----
+y4.dfy(1,51): Error: Unsupported Invalid Operation: <i>EmitIndexCollectionUpdate for multiset<int></i>
+  |
+1 | method R(m: seq<int>, s: set<int>) { print multiset(m)[1 := 2]; }
+  |                                                    ^
+==== rs y5
+method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s + s; }
+----
+y5.dfy(1,68): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
+  |
+1 | method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s + s; }
+  |                                                                     ^
+==== rs y6
+method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s; }
+----
+y6.dfy(1,66): Error: Unsupported Invalid Operation: <i>EmitSubSetBoundedPool</i>
+  |
+1 | method R(m: seq<int>, s: set<int>) { print set x: set<int> | x <= s; }
+  |                                                                   ^
+==== rs y7
+module A { method P() { print 1.0 is int; } }
+method Main() { print 1.0 is int, "\n"; }
+----
+y7.dfy(2,22): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method Main() { print 1.0 is int, "\n"; }
+  |                       ^^^
+==== rs y8
+module A { datatype E<-C> = D(f: C --> int) }
+method Main() { print 1, "\n"; }
+----
+y8.dfy(1,23): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | module A { datatype E<-C> = D(f: C --> int) }
+  |                        ^
+==== rs y9
+module A { datatype E<-C> = D(f: C --> int) method P() { print 1.0 is int; } }
+method Main() { print 1, "\n"; }
+----
+y9.dfy(1,63): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | module A { datatype E<-C> = D(f: C --> int) method P() { print 1.0 is int; } }
+  |                                                                ^^^
+==== rs ya
+module A { method P() { print 1.0 is int; } }
+module B { method P() { print 1.0 is int; } }
+module C { import A method P() { print 1.0 is int; } }
+method Main() { print 1, "\n"; }
+----
+ya.dfy(1,30): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+1 | module A { method P() { print 1.0 is int; } }
+  |                               ^^^
+==== rs yb
+module A { method P() { print 1.0 is int; } }
+datatype E<-C> = D(f: C --> int)
+method Main() { print 1, "\n"; }
+----
+yb.dfy(2,12): Error: Unsupported Invalid Operation: Contravariance
+  |
+2 | datatype E<-C> = D(f: C --> int)
+  |             ^
+==== rs yc
+method Main() { print 1, "\n"; }
+module A { datatype E<-C> = D(f: C --> int) }
+module B { method P() { print 1.0 is int; } }
+----
+yc.dfy(2,23): Error: Unsupported Invalid Operation: Contravariance
+  |
+2 | module A { datatype E<-C> = D(f: C --> int) }
+  |                        ^
+==== rs yd
+module A { method P() method P2() { print 1.0 is int; } }
+method Q()
+method R() { print 1.0 is int; }
+method Main() { print 1, "\n"; }
+----
+yd.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+2 | method Q()
+  |        ^
+yd.dfy(3,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+3 | method R() { print 1.0 is int; }
+  |                    ^^^
+==== rs ye
+module A { method P2() { print 1.0 is int; } }
+method R() { print 1.0 is int; }
+method Main() { print 1, "\n"; }
+----
+ye.dfy(2,19): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+2 | method R() { print 1.0 is int; }
+  |                    ^^^
+==== rs yg
+module A { method P2() { print 1.0 is int; } }
+module B { method P2() { print 1.0 is int; } module C { method P2() { print 1.0 is int; } } }
+module D { import B.C method P2() { print 1.0 is int; } }
+class E { method R() { print 1.0 is int; } }
+method Main() { print 1, "\n"; }
+----
+yg.dfy(4,29): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code
+  |
+4 | class E { method R() { print 1.0 is int; } }
+  |                              ^^^
+==== rs yh
+module B { method P() }
+module A { import B method P2() }
+method R()
+module C { method P2() module D { method P2() } }
+method Main() { print 1, "\n"; }
+----
+yh.dfy(3,7): Error: Method _module._default.R has no body so it cannot be compiled
+  |
+3 | method R()
+  |        ^
+yh.dfy(2,27): Error: Method A._default.P2 has no body so it cannot be compiled
+  |
+2 | module A { import B method P2() }
+  |                            ^^
+yh.dfy(1,18): Error: Method B._default.P has no body so it cannot be compiled
+  |
+1 | module B { method P() }
+  |                   ^
+yh.dfy(4,18): Error: Method C._default.P2 has no body so it cannot be compiled
+  |
+4 | module C { method P2() module D { method P2() } }
+  |                   ^^
+yh.dfy(4,41): Error: Method C.D._default.P2 has no body so it cannot be compiled
+  |
+4 | module C { method P2() module D { method P2() } }
+  |                                          ^^
+Translation was aborted because errors were found
+==== rs yi
+method Main() { var a := new int[2]; var f: int ~> int := (x: int) => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs yj
+method Main() { var a := new int[2]; var f := (x: int) requires x < 9 => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
+----
+==== rs yk
+method Main() { var a := new int[2]; var f := (x: int) reads a => x; forall i | 0 <= i < 2 { a[i] := f(i); } print a[0], "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== js arrow17
+method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
+----
+==== js dim1
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+==== js dim2
+method P(a: array17<int>) { }
+method Main() { print 1, "\n"; }
+----
+==== js m_p1
+method Main(x: int) { print 1; }
+----
+m_p1.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).
+  |
+1 | method Main(x: int) { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p10
+module A { method Main() { print 1; } } module B { method Main() { print 2; } }
+----
+m_p10.dfy(1,58): Error: More than one method is declared as 'Main'. First declaration appeared at m_p10.dfy(1,18).
+  |
+1 | module A { method Main() { print 1; } } module B { method Main() { print 2; } }
+  |                                                           ^^^^
+Translation was aborted because errors were found
+==== js m_p11
+method {:main} Foo() { print 1; } method Main() { print 2; }
+----
+==== js m_p12
+method {:main} Foo() { print 1; } method {:main} Bar() { print 2; }
+----
+m_p12.dfy(1,49): Error: More than one method is marked {:main}. First declaration appeared at m_p12.dfy(1,15).
+  |
+1 | method {:main} Foo() { print 1; } method {:main} Bar() { print 2; }
+  |                                                  ^^^
+Translation was aborted because errors were found
+==== js m_p13
+method {:main} Foo(x: int) { print 1; }
+----
+m_p13.dfy(1,15): Error: This method marked {:main} is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).
+  |
+1 | method {:main} Foo(x: int) { print 1; }
+  |                ^^^
+Translation was aborted because errors were found
+==== js m_p14
+method Main(args: seq<string>) { print |args|; }
+----
+==== js m_p15
+method Main(ghost x: int) { print 1; }
+----
+==== js m_p16
+datatype D = A { method Main() { print 1; } }
+----
+==== js m_p17
+class C<T> { static method Main() { print 1; } }
+----
+==== js m_p18
+class C { var x: int method Main() { print x; } }
+----
+==== js m_p19
+type S = seq<string> method Main(a: S) { print |a|; }
+----
+==== js m_p2
+method Main(a: seq<string>, b: int) { print 1; }
+----
+m_p2.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has two or more non-ghost parameters).
+  |
+1 | method Main(a: seq<string>, b: int) { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p20
+method Foo() { print 1; }
+----
+==== js m_p21
+method Main() returns (ghost r: int) { print 1; }
+----
+==== js m_p22
+module A { method Main(x: int) { print 1; } } method Main() { print 2; }
+----
+m_p22.dfy(1,53): Error: More than one method is declared as 'Main'. First declaration appeared at m_p22.dfy(1,18).
+  |
+1 | module A { method Main(x: int) { print 1; } } method Main() { print 2; }
+  |                                                      ^^^^
+Translation was aborted because errors were found
+==== js m_p23
+type S = x: seq<string> | |x| >= 0 method Main(a: S) { print |a|; }
+----
+==== js m_p24
+method Main(a: array<string>) { print 1; }
+----
+m_p24.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got array<string>).
+  |
+1 | method Main(a: array<string>) { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p25
+method Main(x: nat) { print 1; }
+----
+m_p25.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got nat).
+  |
+1 | method Main(x: nat) { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p27
+abstract module A { method Main() { print 1; } } module B refines A { }
+----
+==== js m_p28
+abstract module A { method Main() { print 1; } } method Main() { print 2; }
+----
+==== js m_p29
+method {:main} Foo() requires true { print 1; }
+----
+==== js m_p3
+ghost method Main() { }
+----
+m_p3.dfy(1,13): Error: This method 'Main' is not permitted as a main method (the method is ghost).
+  |
+1 | ghost method Main() { }
+  |              ^^^^
+Translation was aborted because errors were found
+==== js m_p30
+type T { static method Main() }
+----
+m_p30.dfy(1,23): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
+  |
+1 | type T { static method Main() }
+  |                        ^^^^
+m_p30.dfy(1,5): Error: Abstract type ('_module.T') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | type T { static method Main() }
+  |      ^
+Translation was aborted because errors were found
+==== js m_p31
+method Main()
+----
+m_p31.dfy(1,7): Error: Method _module._default.Main has no body so it cannot be compiled
+  |
+1 | method Main()
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p32
+class C<T> { method Main() { print 1; } }
+----
+==== js m_p33
+method Main() modifies {} { print 1; }
+----
+m_p33.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has modifies clauses).
+  |
+1 | method Main() modifies {} { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p4
+method Main<T>() { print 1; }
+----
+m_p4.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has type parameters).
+  |
+1 | method Main<T>() { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p5
+class C { constructor () {} method Main() { print 1; } }
+----
+m_p5.dfy(1,35): Error: This method 'Main' is not permitted as a main method (the method is not static and the enclosing class has constructors).
+  |
+1 | class C { constructor () {} method Main() { print 1; } }
+  |                                    ^^^^
+Translation was aborted because errors were found
+==== js m_p6
+trait T { method Main() { print 1; } }
+----
+m_p6.dfy(1,17): Error: This method 'Main' is not permitted as a main method (the method is not static and the enclosing type does not support auto-initialization).
+  |
+1 | trait T { method Main() { print 1; } }
+  |                  ^^^^
+Translation was aborted because errors were found
+==== js m_p7
+method Main() returns (r: int) { print 1; }
+----
+m_p7.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has non-ghost out parameters).
+  |
+1 | method Main() returns (r: int) { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p8
+method Main() requires true { print 1; }
+----
+m_p8.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method has requires clauses).
+  |
+1 | method Main() requires true { print 1; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js m_p9
+class C { static method Main() modifies {} { print 1; } }
+----
+m_p9.dfy(1,24): Error: This method 'Main' is not permitted as a main method (the method has modifies clauses).
+  |
+1 | class C { static method Main() modifies {} { print 1; } }
+  |                         ^^^^
+Translation was aborted because errors were found
+==== js o7
+method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+----
+o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+  |                            ^^^^^^^^^
+Translation was aborted because errors were found
+==== js o8
+method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+----
+o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js o9
+method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+----
+o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^
+Translation was aborted because errors were found
+==== js oa
+method Main() { var b: bv8 :| 3 < b < 9; print b, "\n"; }
+----
+oa.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| 3 < b < 9; print b, "\n"; }
+  |                            ^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js of
+method Main() { var x: bv8, y: int :| x < 9 && y == x as int; print y, "\n"; }
+----
+of.dfy(1,35): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+1 | method Main() { var x: bv8, y: int :| x < 9 && y == x as int; print y, "\n"; }
+  |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js oi
+method Main() { var b := var c: bv8 :| c > 3; c; print b, "\n"; var c: bool :| c; print c, "\n"; var d: char :| d > 'x'; print d, "\n"; }
+----
+oi.dfy(1,25): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'c'
+  |
+1 | method Main() { var b := var c: bv8 :| c > 3; c; print b, "\n"; var c: bool :| c; print c, "\n"; var d: char :| d > 'x'; print d, "\n"; }
+  |                          ^^^
+Translation was aborted because errors were found
+==== js s_b1
+function F(): int
+method Main() { print 1, "\n"; }
+----
+s_b1.dfy(1,9): Error: Function _module._default.F has no body so it cannot be compiled
+  |
+1 | function F(): int
+  |          ^
+Translation was aborted because errors were found
+==== js s_b10
+iterator I() yields (x: int) { yield 1; }
+method Q()
+method Main() { print 1, "\n"; }
+----
+s_b10.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+2 | method Q()
+  |        ^
+Translation was aborted because errors were found
+==== js s_b11
+method {:synthesize} S() returns (r: int) ensures r == 1
+method {:synthesize} U() { }
+method Main() { print 1, "\n"; }
+----
+s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                      ^
+==== js s_b12
+method {:synthesize} U() { }
+method Main() { print 1, "\n"; }
+----
+s_b12.dfy(1,21): Error: Method _module._default.U is annotated with :synthesize but is not static, has a body, or does not return anything
+  |
+1 | method {:synthesize} U() { }
+  |                      ^
+Translation was aborted because errors were found
+==== js s_b13
+type X
+type {:extern} Y
+type Z(==, 0)
+module M { type W }
+method Main() { print 1, "\n"; }
+----
+s_b13.dfy(4,16): Error: Abstract type ('M.W') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+4 | module M { type W }
+  |                 ^
+s_b13.dfy(1,5): Error: Abstract type ('_module.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | type X
+  |      ^
+s_b13.dfy(3,5): Error: Abstract type ('_module.Z') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+3 | type Z(==, 0)
+  |      ^
+Translation was aborted because errors were found
+==== js s_b14
+method {:extern} E()
+function {:extern} F(): int
+method Main() { print 1, "\n"; }
+----
+==== js s_b15
+predicate P(x: int) { x == 3 }
+method Main() { var x: int :| P(x); print x, "\n"; }
+----
+==== js s_b17
+predicate P(x: seq<int>) { x == [] }
+method Main() { var x: seq<int> :| P(x); var y := var z: seq<int> :| P(z); z; print x, "\n"; }
+----
+s_b17.dfy(2,32): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'x'
+  |
+2 | method Main() { var x: seq<int> :| P(x); var y := var z: seq<int> :| P(z); z; print x, "\n"; }
+  |                                 ^^^^^^^^
+s_b17.dfy(2,50): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'z'
+  |
+2 | method Main() { var x: seq<int> :| P(x); var y := var z: seq<int> :| P(z); z; print x, "\n"; }
+  |                                                   ^^^
+Translation was aborted because errors were found
+==== js s_b18
+function {:test} F(): int { 1 }
+ghost function {:test} G(): int { 1 }
+method Main() { print 1, "\n"; }
+----
+s_b18.dfy(2,23): Error: Function _module._default.G must be compiled to use the {:test} attribute
+  |
+2 | ghost function {:test} G(): int { 1 }
+  |                        ^
+Translation was aborted because errors were found
+==== js s_b19
+function F(): int
+method Q()
+function G(): int
+datatype D = D { method R() function H(): int }
+newtype N = x: int | true { method R() }
+method Main() { print 1, "\n"; }
+----
+s_b19.dfy(1,9): Error: Function _module._default.F has no body so it cannot be compiled
+  |
+1 | function F(): int
+  |          ^
+s_b19.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+2 | method Q()
+  |        ^
+s_b19.dfy(3,9): Error: Function _module._default.G has no body so it cannot be compiled
+  |
+3 | function G(): int
+  |          ^
+s_b19.dfy(4,24): Error: Method _module.D.R has no body so it cannot be compiled
+  |
+4 | datatype D = D { method R() function H(): int }
+  |                         ^
+s_b19.dfy(4,37): Error: Function _module.D.H has no body so it cannot be compiled
+  |
+4 | datatype D = D { method R() function H(): int }
+  |                                      ^
+s_b19.dfy(5,35): Error: Method _module.N.R has no body so it cannot be compiled
+  |
+5 | newtype N = x: int | true { method R() }
+  |                                    ^
+Translation was aborted because errors were found
+==== js s_b2
+ghost function F(): int
+lemma L()
+ghost method G()
+method Main() { print 1, "\n"; }
+----
+==== js s_b20
+class C { static method Q() }
+type X { method R() static method V() }
+method Main() { print 1, "\n"; }
+----
+s_b20.dfy(1,24): Error: Method _module.C.Q has no body so it cannot be compiled
+  |
+1 | class C { static method Q() }
+  |                         ^
+s_b20.dfy(2,5): Error: Abstract type ('_module.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+2 | type X { method R() static method V() }
+  |      ^
+Translation was aborted because errors were found
+==== js s_b21
+const c: int
+class C { const d: int constructor () { d := 1; } }
+method Main() { print 1, "\n"; }
+----
+==== js s_b22
+method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
+method Main() { print 1, "\n"; }
+----
+s_b22.dfy(1,80): Error: compiler currently does not support assignments to more-than-6-dimensional arrays in forall statements
+  |
+1 | method P(a: array7<int>) modifies a { forall i | 0 <= i < 1 && 0 < a.Length0 { a[0,0,0,0,0,0,0] := a[0,0,0,0,0,0,0]; } }
+  |                                                                                 ^
+Translation was aborted because errors were found
+==== js s_b23
+module A { type X method P(x: X) }
+module B refines A { type X = int method P(x: X) { } }
+method Main() { print 1, "\n"; }
+----
+s_b23.dfy(1,25): Error: Method A._default.P has no body so it cannot be compiled
+  |
+1 | module A { type X method P(x: X) }
+  |                          ^
+s_b23.dfy(1,16): Error: Abstract type ('A.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { type X method P(x: X) }
+  |                 ^
+Translation was aborted because errors were found
+==== js s_b24
+module A { type X method P(x: X) }
+module B refines A { type X = int }
+method Main() { print 1, "\n"; }
+----
+s_b24.dfy(1,25): Error: Method A._default.P has no body so it cannot be compiled
+  |
+1 | module A { type X method P(x: X) }
+  |                          ^
+s_b24.dfy(1,16): Error: Abstract type ('A.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { type X method P(x: X) }
+  |                 ^
+s_b24.dfy(1,25): Error: Method B._default.P has no body so it cannot be compiled
+  |
+1 | module A { type X method P(x: X) }
+  |                          ^
+s_b24.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { type X = int }
+  |        ^
+Translation was aborted because errors were found
+==== js s_b25
+method {:axiom} Q()
+function {:axiom} F(): int
+method Main() { print 1, "\n"; }
+----
+s_b25.dfy(1,16): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+1 | method {:axiom} Q()
+  |                 ^
+s_b25.dfy(2,18): Error: Function _module._default.F has no body so it cannot be compiled
+  |
+2 | function {:axiom} F(): int
+  |                   ^
+Translation was aborted because errors were found
+==== js s_b26
+module A { class C { } type S = seq<string> method Main(c: C) { } }
+method P() { print 1, "\n"; }
+----
+s_b26.dfy(1,51): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got C).
+  |
+1 | module A { class C { } type S = seq<string> method Main(c: C) { } }
+  |                                                    ^^^^
+Translation was aborted because errors were found
+==== js s_b27
+module A { class C<T> { } method Main(c: C<int>) { } }
+method P() { print 1, "\n"; }
+----
+s_b27.dfy(1,33): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got C<int>).
+  |
+1 | module A { class C<T> { } method Main(c: C<int>) { } }
+  |                                  ^^^^
+Translation was aborted because errors were found
+==== js s_b28
+method Main(f: int -> int) { }
+----
+s_b28.dfy(1,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int -> int).
+  |
+1 | method Main(f: int -> int) { }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js s_b29
+type S = x: seq<string> | |x| > 3 witness ["", "", "", ""]
+method Main(f: S) { print |f|; }
+----
+==== js s_b3
+trait T { method P() function F(): int static method Q() }
+method Main() { print 1, "\n"; }
+----
+s_b3.dfy(1,53): Error: Method _module.T.Q has no body so it cannot be compiled
+  |
+1 | trait T { method P() function F(): int static method Q() }
+  |                                                      ^
+Translation was aborted because errors were found
+==== js s_b30
+type S = x: int | x > 3 witness 4
+type U = S
+method Main(f: U) { print f; }
+----
+s_b30.dfy(3,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got S).
+  |
+3 | method Main(f: U) { print f; }
+  |        ^^^^
+Translation was aborted because errors were found
+==== js s_b31
+module A { module B { method Main() { print 1; } } }
+----
+==== js s_b32
+newtype N = x: int | x > 5 witness * { method Main() { print 1; } }
+----
+s_b32.dfy(1,46): Error: This method 'Main' is not permitted as a main method (the method is not static and the enclosing type does not support auto-initialization).
+  |
+1 | newtype N = x: int | x > 5 witness * { method Main() { print 1; } }
+  |                                               ^^^^
+Translation was aborted because errors were found
+==== js s_b33
+datatype D<T> = A(t: T) { method Main() { print 1; } }
+----
+==== js s_b34
+class C { ghost method Main() {} }
+method P() {}
+----
+s_b34.dfy(1,23): Error: This method 'Main' is not permitted as a main method (the method is ghost).
+  |
+1 | class C { ghost method Main() {} }
+  |                        ^^^^
+Translation was aborted because errors were found
+==== js s_b35
+method {:main} P(ghost x: int) requires true { print 1; }
+method {:main false} Q() { print 2; }
+----
+s_b35.dfy(2,21): Error: More than one method is marked {:main}. First declaration appeared at s_b35.dfy(1,15).
+  |
+2 | method {:main false} Q() { print 2; }
+  |                      ^
+Translation was aborted because errors were found
+==== js s_b36
+method {:main false} Q() { print 2; }
+method Main() { print 3; }
+----
+==== js s_b37
+class C { function Main(): int { 1 } }
+method P() {}
+----
+==== js s_b38
+class C { constructor Main() { } }
+method P() {}
+----
+==== js s_b39
+lemma Main() { }
+----
+s_b39.dfy(1,6): Error: This method 'Main' is not permitted as a main method (the method is ghost).
+  |
+1 | lemma Main() { }
+  |       ^^^^
+Translation was aborted because errors were found
+==== js s_b4
+class C { method P() function F(): int constructor () static method Q() }
+method Main() { print 1, "\n"; }
+----
+s_b4.dfy(1,17): Error: Method _module.C.P has no body so it cannot be compiled
+  |
+1 | class C { method P() function F(): int constructor () static method Q() }
+  |                  ^
+s_b4.dfy(1,30): Error: Function _module.C.F has no body so it cannot be compiled
+  |
+1 | class C { method P() function F(): int constructor () static method Q() }
+  |                               ^
+s_b4.dfy(1,39): Error: Method _module.C._ctor has no body so it cannot be compiled
+  |
+1 | class C { method P() function F(): int constructor () static method Q() }
+  |                                        ^^^^^^^^^^^^^^
+s_b4.dfy(1,68): Error: Method _module.C.Q has no body so it cannot be compiled
+  |
+1 | class C { method P() function F(): int constructor () static method Q() }
+  |                                                                     ^
+Translation was aborted because errors were found
+==== js s_b40
+method {:compile false} Q()
+class {:compile false} C { method Q() }
+type {:compile false} X
+method Main() { print 3; }
+----
+s_b40.dfy(1,24): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+1 | method {:compile false} Q()
+  |                         ^
+Translation was aborted because errors were found
+==== js s_b5
+module A { method P() type X }
+abstract module B { method P() type X }
+module C { method P() }
+method P()
+method Main() { print 1, "\n"; }
+----
+s_b5.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
+  |
+1 | module A { method P() type X }
+  |                   ^
+s_b5.dfy(1,27): Error: Abstract type ('A.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { method P() type X }
+  |                            ^
+s_b5.dfy(3,18): Error: Method C._default.P has no body so it cannot be compiled
+  |
+3 | module C { method P() }
+  |                   ^
+s_b5.dfy(4,7): Error: Method _module._default.P has no body so it cannot be compiled
+  |
+4 | method P()
+  |        ^
+Translation was aborted because errors were found
+==== js s_b6
+method Main() { var i := 0; while i < 1 invariant i == 0
+ print 1, "\n"; }
+----
+s_b6.dfy(1,28): Error: a loop without a body cannot be compiled
+  |
+1 | method Main() { var i := 0; while i < 1 invariant i == 0
+  |                             ^^^^^
+Translation was aborted because errors were found
+==== js s_b7
+method Main() { forall i: int | 0 <= i < 1 ensures i == i
+ for i := 0 to 3
+ print 1, "\n"; }
+----
+s_b7.dfy(1,16): Error: a forall statement without a body cannot be compiled
+  |
+1 | method Main() { forall i: int | 0 <= i < 1 ensures i == i
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+s_b7.dfy(2,1): Error: a loop without a body cannot be compiled
+  |
+2 |  for i := 0 to 3
+  |  ^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js s_b9
+iterator I() yields (x: int)
+method Main() { print 1, "\n"; }
+----
+s_b9.dfy(1,9): Error: iterator _module.I has no body
+  |
+1 | iterator I() yields (x: int)
+  |          ^
+Translation was aborted because errors were found
+==== js sa1
+class B { method Main() { print 1; } }
+----
+==== js sa2
+class B { static method Main() { print 1; } }
+----
+==== js sa3
+module A { class B { method Main() { print 1; } } }
+----
+==== js sa4
+datatype B = B { static method Main() { print 1; } }
+----
+==== js sa5
+class B<T> { static method Main() { print 1; } }
+----
+==== js sa6
+datatype B = B | C { method Main() { print 1; } }
+----
+==== js sa7
+module A { method Main() { print 1; } }
+----
+==== js sa8
+newtype N = int { static method Main() { print 1; } }
+----
+==== js sb1
+datatype D = D(ghost v:nat)
+function p():D { ghost var v:nat :| true; D(v) }
+method Main() { print p(); }
+----
+==== js sb2
+datatype G = G(v:nat)
+function q():G { var v:nat :| true; G(v) }
+method Main() { print q(); }
+----
+==== js sb3
+datatype D = D(ghost v:nat)
+function p():D { D(3) }
+method Main() { print p(); }
+----
+==== js sb4
+function p(): int { ghost var v:nat :| true; 5 }
+method Main() { print p(); }
+----
+==== js sc1
+newtype pos = n: nat | n > 0 witness 1
+method Main() { var p: pos := 3; print p; }
+----
+==== js sc2
+type P = n: nat | n > 0 witness 1
+newtype pos = n: P | n > 2 witness 3
+method Main() { var p: pos := 3; print p; }
+----
+==== js sc3
+newtype a = n: int | n > 0 witness 1
+newtype pos = n: a | n > 2 witness 3
+method Main() { var p: pos := 3; print p; }
+----
+==== js sd1
+newtype b6 = x | 0 <= x < 'c' as real as int
+method Main() { var p: b6 := 3; print p; }
+----
+==== js sd2
+type b6 = x | 0 <= x < 'c' as real as int
+method Main() { var p: b6 := 3; print p; }
+----
+==== js sd3
+type b6 = x: int | (var f := (y: int) => y as real; f(x) != 0.5) && x is nat
+method Main() { var p: b6 := 3; print p; }
+----
+==== js se1
+function Bar(x: int): int requires false { match x { } }
+method Main() { print 1; }
+----
+==== js se2
+datatype E = X | Y
+function Bar(x: E): int requires false { 1 + match x { } }
+method Main() { print 1; }
+----
+==== js se3
+method Main() { var s := 4; if s == 5 { match s { } } print 1; }
+----
+==== js se4
+function Bar(x: int, y: int): int requires false { match (x, y) { } }
+method Main() { print 1; }
+----
+==== js sf1
+datatype D = D { function {:extern "Foo"} Foo() : bool static method {:extern "M"} M() }
+class C { constructor () {} function {:extern "Foo"} Foo() : bool }
+method Main() { print D; }
+----
+==== js sf2
+newtype D = int { function {:extern "Foo"} Foo() : bool }
+trait T { method {:extern "M"} M() }
+method Main() { print 1; }
+----
+==== js sg1
+abstract module A { datatype D = D { function f(): int function g(): int { 1 } method m() { print "m"; } } newtype N = int { function f(): int function g(): int { 1 } } class C { function g(): int { 1 } method m() { print "c"; } } }
+module B refines A { datatype D ... { function f(): int { 1 } function g ... method m ... } newtype N ... { function f(): int { 1 } function g ... } class C ... { function g ... method m ... } }
+method Main() { print B.D.D.f(), B.D.D.g(), (3 as B.N).g(); B.D.D.m(); }
+----
+==== js tup21
+method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+----
+==== js u_g1
+module {:extern "_"} A { method P() { print 1; } }
+method Main() { print 1; }
+----
+==== js u_g10
+codatatype D = A | B(n: int) { method Main() { print 1; } }
+----
+==== js u_g11
+trait T { method P() { } }
+class C extends T { method Q() }
+method Main() { print 1; }
+----
+u_g11.dfy(2,27): Error: Method _module.C.Q has no body so it cannot be compiled
+  |
+2 | class C extends T { method Q() }
+  |                            ^
+Translation was aborted because errors were found
+==== js u_g12
+method Main() { var i := 0; while i < 1 invariant i == 0 decreases 1 - i
+ if i == 1 { while true
+ } print 1; }
+----
+u_g12.dfy(1,28): Error: a loop without a body cannot be compiled
+  |
+1 | method Main() { var i := 0; while i < 1 invariant i == 0 decreases 1 - i
+  |                             ^^^^^
+u_g12.dfy(2,13): Error: a loop without a body cannot be compiled
+  |
+2 |  if i == 1 { while true
+  |              ^^^^^
+Translation was aborted because errors were found
+==== js u_g14
+method Main() { calc { 1; { forall x: int ensures x == x
+ } 1; } assert true by { forall x: int ensures x == x
+ } print 1; }
+----
+u_g14.dfy(1,28): Error: a forall statement without a body cannot be compiled
+  |
+1 | method Main() { calc { 1; { forall x: int ensures x == x
+  |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+u_g14.dfy(2,25): Error: a forall statement without a body cannot be compiled
+  |
+2 |  } 1; } assert true by { forall x: int ensures x == x
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js u_g15
+iterator I()
+iterator J() { while true
+ }
+method Main() { while * 
+ print 1; }
+----
+u_g15.dfy(4,16): Error: a loop without a body cannot be compiled
+  |
+4 | method Main() { while * 
+  |                 ^^^^^
+u_g15.dfy(1,9): Error: iterator _module.I has no body
+  |
+1 | iterator I()
+  |          ^
+Translation was aborted because errors were found
+==== js u_g16
+function F(): int { forall x: int ensures x == x
+ 1 }
+method Main() { print 1; }
+----
+u_g16.dfy(1,20): Error: a forall statement without a body cannot be compiled
+  |
+1 | function F(): int { forall x: int ensures x == x
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js u_g17
+function F(): int { 1 } by method { while * 
+ return 1; }
+method Main() { print 1; }
+----
+u_g17.dfy(1,36): Error: a loop without a body cannot be compiled
+  |
+1 | function F(): int { 1 } by method { while * 
+  |                                     ^^^^^
+Translation was aborted because errors were found
+==== js u_g18
+method Main() { var s: seq<int> :| s == s && |s| > 1; print 1; }
+method P() { var x, y: seq<int>, z: seq<int> :| x == 1 && y == y; print 1; }
+----
+u_g18.dfy(1,32): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 's'
+  |
+1 | method Main() { var s: seq<int> :| s == s && |s| > 1; print 1; }
+  |                                 ^^^^^^^^^^^^^^^^^^^^^
+u_g18.dfy(2,45): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'y'
+  |
+2 | method P() { var x, y: seq<int>, z: seq<int> :| x == 1 && y == y; print 1; }
+  |                                              ^^^^^^^^^^^^^^^^^^^^
+u_g18.dfy(2,45): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'z'
+  |
+2 | method P() { var x, y: seq<int>, z: seq<int> :| x == 1 && y == y; print 1; }
+  |                                              ^^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js u_g2
+type S = (int, int)
+datatype D = D(x: int, ghost y: int) { const c: int := 1 static function F(): int }
+method Main() { print 1; }
+----
+u_g2.dfy(2,73): Error: Function _module.D.F has no body so it cannot be compiled
+  |
+2 | datatype D = D(x: int, ghost y: int) { const c: int := 1 static function F(): int }
+  |                                                                          ^
+Translation was aborted because errors were found
+==== js u_g20
+method {:extern "a"} Main()
+----
+==== js u_g21
+type X { static method Main() { print 1; } }
+----
+u_g21.dfy(1,23): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
+  |
+1 | type X { static method Main() { print 1; } }
+  |                        ^^^^
+u_g21.dfy(1,5): Error: Abstract type ('_module.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | type X { static method Main() { print 1; } }
+  |      ^
+Translation was aborted because errors were found
+==== js u_g22
+type {:extern} X { static method Main() { print 1; } }
+----
+u_g22.dfy(1,33): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
+  |
+1 | type {:extern} X { static method Main() { print 1; } }
+  |                                  ^^^^
+Translation was aborted because errors were found
+==== js u_g23
+class C { constructor () {} static method Main() { print 1; } }
+----
+==== js u_g24
+module A { type X { static method Main() { print 1; } } }
+----
+u_g24.dfy(1,34): Error: This method 'Main' is not permitted as a main method (the enclosing type is an abstract type).
+  |
+1 | module A { type X { static method Main() { print 1; } } }
+  |                                   ^^^^
+u_g24.dfy(1,16): Error: Abstract type ('A.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { type X { static method Main() { print 1; } } }
+  |                 ^
+Translation was aborted because errors were found
+==== js u_g26
+method Main(ghost y: int, a: seq<seq<char>>) { print |a|; }
+----
+==== js u_g27
+newtype N = int { method Main() { print 1; } }
+----
+==== js u_g3
+ghost predicate Q(x: int) { x > 3 }
+class A { method P(x: int) function G(): int { 1 } }
+trait T { static function H(): int }
+module M { class B { method P() } }
+method Main() { print 1; }
+----
+u_g3.dfy(4,28): Error: Method M.B.P has no body so it cannot be compiled
+  |
+4 | module M { class B { method P() } }
+  |                             ^
+u_g3.dfy(2,17): Error: Method _module.A.P has no body so it cannot be compiled
+  |
+2 | class A { method P(x: int) function G(): int { 1 } }
+  |                  ^
+u_g3.dfy(3,26): Error: Function _module.T.H has no body so it cannot be compiled
+  |
+3 | trait T { static function H(): int }
+  |                           ^
+Translation was aborted because errors were found
+==== js u_g4
+module {:compile false} M { method P() type X }
+method Main() { print 1; }
+----
+==== js u_g5
+module A { module B { type X } type Y module C { type Z } }
+module D { import A type W }
+method Main() { print 1; }
+----
+u_g5.dfy(1,27): Error: Abstract type ('A.B.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { module B { type X } type Y module C { type Z } }
+  |                            ^
+u_g5.dfy(1,54): Error: Abstract type ('A.C.Z') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { module B { type X } type Y module C { type Z } }
+  |                                                       ^
+u_g5.dfy(1,36): Error: Abstract type ('A.Y') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { module B { type X } type Y module C { type Z } }
+  |                                     ^
+u_g5.dfy(2,25): Error: Abstract type ('D.W') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+2 | module D { import A type W }
+  |                          ^
+Translation was aborted because errors were found
+==== js u_g6
+trait T { method Main() }
+class C extends T { method Main() { print 1; } }
+----
+u_g6.dfy(2,27): Error: More than one method is declared as 'Main'. First declaration appeared at u_g6.dfy(1,17).
+  |
+2 | class C extends T { method Main() { print 1; } }
+  |                            ^^^^
+Translation was aborted because errors were found
+==== js u_g7
+trait T { static method Main() { print 1; } }
+----
+==== js u_g8
+module A { method Main() { print 1; } }
+module B refines A { }
+----
+u_g8.dfy(1,18): Error: More than one method is declared as 'Main'. First declaration appeared at u_g8.dfy(1,18).
+  |
+1 | module A { method Main() { print 1; } }
+  |                   ^^^^
+u_g8.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== js u_t2
+method Q()
+method {:test} T() { print 2; }
+----
+u_t2.dfy(1,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+1 | method Q()
+  |        ^
+Translation was aborted because errors were found
+==== js u_t7
+method {:test} T() returns (x: int) { print 2; }
+----
+==== js u_t9
+method {:test} T() requires true { print 2; }
+----
+==== js ub4
+class C { constructor () {} static method {:extern "a", "b", "c"} F() }
+method Main() { print 1; }
+----
+==== js ub6
+datatype D = D { function {:extern Foo} Foo(): bool }
+method Main() { print 1; }
+----
+ub6.dfy(1,40): Error: Function _module.D.Foo has no body so it cannot be compiled
+  |
+1 | datatype D = D { function {:extern Foo} Foo(): bool }
+  |                                         ^^^
+Translation was aborted because errors were found
+==== js v_r1
+module A { method P() method Q() function F(): int type T1 { } type T2 }
+module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+method Main() { }
+----
+v_r1.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                   ^
+v_r1.dfy(1,29): Error: Method A._default.Q has no body so it cannot be compiled
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                              ^
+v_r1.dfy(1,42): Error: Function A._default.F has no body so it cannot be compiled
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                                           ^
+v_r1.dfy(1,56): Error: Abstract type ('A.T1') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                                                         ^^
+v_r1.dfy(1,68): Error: Abstract type ('A.T2') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                                                                     ^^
+v_r1.dfy(2,28): Error: Method B._default.R has no body so it cannot be compiled
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |                             ^
+v_r1.dfy(2,39): Error: Method B._default.Q has no body so it cannot be compiled
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |                                        ^
+v_r1.dfy(1,18): Error: Method B._default.P has no body so it cannot be compiled
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                   ^
+v_r1.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |        ^
+v_r1.dfy(1,42): Error: Function B._default.F has no body so it cannot be compiled
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                                           ^
+v_r1.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |        ^
+v_r1.dfy(2,61): Error: Abstract type ('B.T3') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |                                                              ^^
+v_r1.dfy(2,88): Error: Method B.D.Z has no body so it cannot be compiled
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |                                                                                         ^
+v_r1.dfy(1,56): Error: Abstract type ('B.T1') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                                                         ^^
+v_r1.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |        ^
+v_r1.dfy(1,68): Error: Abstract type ('B.T2') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { method P() method Q() function F(): int type T1 { } type T2 }
+  |                                                                     ^^
+v_r1.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method R() method Q() ensures true type T3 datatype D = D { method Z() } }
+  |        ^
+Translation was aborted because errors were found
+==== js v_r2
+module A { method L() { while true
+ } class C { method P() } }
+module B refines A { class C ... { method Q() } }
+module E refines B { }
+method Main() { }
+----
+v_r2.dfy(1,24): Error: a loop without a body cannot be compiled
+  |
+1 | module A { method L() { while true
+  |                         ^^^^^
+v_r2.dfy(2,20): Error: Method A.C.P has no body so it cannot be compiled
+  |
+2 |  } class C { method P() } }
+  |                     ^
+v_r2.dfy(1,24): Error: a loop without a body cannot be compiled
+  |
+1 | module A { method L() { while true
+  |                         ^^^^^
+v_r2.dfy(3,7): Related location: refining module
+  |
+3 | module B refines A { class C ... { method Q() } }
+  |        ^
+v_r2.dfy(3,42): Error: Method B.C.Q has no body so it cannot be compiled
+  |
+3 | module B refines A { class C ... { method Q() } }
+  |                                           ^
+v_r2.dfy(2,20): Error: Method B.C.P has no body so it cannot be compiled
+  |
+2 |  } class C { method P() } }
+  |                     ^
+v_r2.dfy(3,7): Related location: refining module
+  |
+3 | module B refines A { class C ... { method Q() } }
+  |        ^
+v_r2.dfy(1,24): Error: a loop without a body cannot be compiled
+  |
+1 | module A { method L() { while true
+  |                         ^^^^^
+v_r2.dfy(4,7): Related location: refining module
+  |
+4 | module E refines B { }
+  |        ^
+v_r2.dfy(3,42): Error: Method E.C.Q has no body so it cannot be compiled
+  |
+3 | module B refines A { class C ... { method Q() } }
+  |                                           ^
+v_r2.dfy(4,7): Related location: refining module
+  |
+4 | module E refines B { }
+  |        ^
+v_r2.dfy(2,20): Error: Method E.C.P has no body so it cannot be compiled
+  |
+2 |  } class C { method P() } }
+  |                     ^
+v_r2.dfy(4,7): Related location: refining module
+  |
+4 | module E refines B { }
+  |        ^
+Translation was aborted because errors were found
+==== js v_r3
+module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
+method Main() { }
+----
+v_r3.dfy(1,61): Error: Method A.D.Q has no body so it cannot be compiled
+  |
+1 | module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
+  |                                                              ^
+v_r3.dfy(1,72): Error: Method A.D.P has no body so it cannot be compiled
+  |
+1 | module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
+  |                                                                         ^
+v_r3.dfy(1,95): Error: Method A.K.P has no body so it cannot be compiled
+  |
+1 | module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
+  |                                                                                                ^
+v_r3.dfy(1,125): Error: Method A.E.P has no body so it cannot be compiled
+  |
+1 | module A { const c := 1 datatype D = D { const e := 2 method Q() method P() } class K { method P() } datatype E = E { method P() } }
+  |                                                                                                                              ^
+Translation was aborted because errors were found
+==== js v_r4
+abstract module A { method P() type X }
+module B refines A { type X = int }
+module C refines A { type X = int method P() { } }
+method Main() { }
+----
+v_r4.dfy(1,27): Error: Method B._default.P has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() type X }
+  |                            ^
+v_r4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { type X = int }
+  |        ^
+Translation was aborted because errors were found
+==== js v_r5
+module A { export provides P method P() { } method Q() }
+import I = A
+module Z { import A method P() }
+method Main() { }
+----
+v_r5.dfy(1,51): Error: Method A._default.Q has no body so it cannot be compiled
+  |
+1 | module A { export provides P method P() { } method Q() }
+  |                                                    ^
+v_r5.dfy(3,27): Error: Method Z._default.P has no body so it cannot be compiled
+  |
+3 | module Z { import A method P() }
+  |                            ^
+Translation was aborted because errors were found
+==== js v_r6
+class C { constructor I() constructor J() { } lemma L() ghost constructor K() }
+method Main() { }
+----
+v_r6.dfy(1,22): Error: Method _module.C.I has no body so it cannot be compiled
+  |
+1 | class C { constructor I() constructor J() { } lemma L() ghost constructor K() }
+  |                       ^
+Translation was aborted because errors were found
+==== js v_r7
+method P()
+method Main() { }
+----
+v_r7.dfy(1,7): Error: Method _module._default.P has no body so it cannot be compiled
+  |
+1 | method P()
+  |        ^
+Translation was aborted because errors were found
+==== js y1
+predicate F(x: int) { true }
+method Main() { for i := 0 to 3
+  print 1;
+  forall i | 0 <= i < 3 ensures i < 3
+  { }
+  var x: int, y :| F(x) && y == x;   print x;
+  var z := var q :| F(q); q;
+  if true { x :| F(x)  ; }
+}
+method Q(m: multiset<int>, s: set<int>) { var i := 0; print multiset([1])[2 := 3], m[1 := 2];
+  while i < 3 decreases 3 - i
+  if i < 3 { while { case i < 3 => i := 2; } }
+}
+method R(m: multiset<int>, s: set<int>) { print m[1 := 2]; }
+----
+y1.dfy(2,16): Error: a loop without a body cannot be compiled
+  |
+2 | method Main() { for i := 0 to 3
+  |                 ^^^^^^^^^^^^^^^
+y1.dfy(11,2): Error: a loop without a body cannot be compiled
+   |
+11 |   while i < 3 decreases 3 - i
+   |   ^^^^^
+Translation was aborted because errors were found
+==== js yd
+module A { method P() method P2() { print 1.0 is int; } }
+method Q()
+method R() { print 1.0 is int; }
+method Main() { print 1, "\n"; }
+----
+yd.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
+  |
+1 | module A { method P() method P2() { print 1.0 is int; } }
+  |                   ^
+yd.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+2 | method Q()
+  |        ^
+Translation was aborted because errors were found
+==== js yh
+module B { method P() }
+module A { import B method P2() }
+method R()
+module C { method P2() module D { method P2() } }
+method Main() { print 1, "\n"; }
+----
+yh.dfy(1,18): Error: Method B._default.P has no body so it cannot be compiled
+  |
+1 | module B { method P() }
+  |                   ^
+yh.dfy(2,27): Error: Method A._default.P2 has no body so it cannot be compiled
+  |
+2 | module A { import B method P2() }
+  |                            ^^
+yh.dfy(4,41): Error: Method C.D._default.P2 has no body so it cannot be compiled
+  |
+4 | module C { method P2() module D { method P2() } }
+  |                                          ^^
+yh.dfy(4,18): Error: Method C._default.P2 has no body so it cannot be compiled
+  |
+4 | module C { method P2() module D { method P2() } }
+  |                   ^^
+yh.dfy(3,7): Error: Method _module._default.R has no body so it cannot be compiled
+  |
+3 | method R()
+  |        ^
+Translation was aborted because errors were found
+==== java arrow17
+method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
+Translation was aborted because errors were found
+==== java dim1
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
+(0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
+Translation was aborted because errors were found
+==== java dim2
+method P(a: array17<int>) { }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
+(0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
+Translation was aborted because errors were found
+==== java o7
+method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+----
+o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+  |                            ^^^^^^^^^
+Translation was aborted because errors were found
+==== java o8
+method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+----
+o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== java o9
+method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+----
+o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^
+Translation was aborted because errors were found
+==== java s_b10
+iterator I() yields (x: int) { yield 1; }
+method Q()
+method Main() { print 1, "\n"; }
+----
+s_b10.dfy(2,7): Error: Method _module._default.Q has no body so it cannot be compiled
+  |
+2 | method Q()
+  |        ^
+s_b10.dfy(1,9): Error: Feature not supported for this compilation target: Iterators
+  |
+1 | iterator I() yields (x: int) { yield 1; }
+  |          ^
+==== java s_b11
+method {:synthesize} S() returns (r: int) ensures r == 1
+method {:synthesize} U() { }
+method Main() { print 1, "\n"; }
+----
+s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                      ^
+==== java s_b5
+module A { method P() type X }
+abstract module B { method P() type X }
+module C { method P() }
+method P()
+method Main() { print 1, "\n"; }
+----
+s_b5.dfy(1,18): Error: Method A._default.P has no body so it cannot be compiled
+  |
+1 | module A { method P() type X }
+  |                   ^
+s_b5.dfy(1,27): Error: Abstract type ('A.X') cannot be compiled; perhaps make it a type synonym or use :extern.
+  |
+1 | module A { method P() type X }
+  |                            ^
+s_b5.dfy(3,18): Error: Method C._default.P has no body so it cannot be compiled
+  |
+3 | module C { method P() }
+  |                   ^
+s_b5.dfy(4,7): Error: Method _module._default.P has no body so it cannot be compiled
+  |
+4 | method P()
+  |        ^
+Translation was aborted because errors were found
+==== java s_b9
+iterator I() yields (x: int)
+method Main() { print 1, "\n"; }
+----
+s_b9.dfy(1,9): Error: Feature not supported for this compilation target: Iterators
+  |
+1 | iterator I() yields (x: int)
+  |          ^
+==== java tup21
+method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+----
+tup21.dfy(1,25): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments
+  |
+1 | method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+  |                          ^
+Translation was aborted because errors were found
+==== cs arrow17
+method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
+Translation was aborted because errors were found
+==== cs dim1
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
+(0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
+Translation was aborted because errors were found
+==== cs dim2
+method P(a: array17<int>) { }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Arrow types with more than 16 arguments
+(0,-1): Error: Feature not supported for this compilation target: Arrays with more than 16 dimensions
+Translation was aborted because errors were found
+==== cs o7
+method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+----
+o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+  |                            ^^^^^^^^^
+Translation was aborted because errors were found
+==== cs o8
+method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+----
+o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== cs o9
+method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+----
+o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^
+Translation was aborted because errors were found
+==== cs s_b1
+function F(): int
+method Main() { print 1, "\n"; }
+----
+s_b1.dfy(1,9): Error: Function _module._default.F has no body so it cannot be compiled
+  |
+1 | function F(): int
+  |          ^
+Translation was aborted because errors were found
+==== cs tup21
+method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+----
+tup21.dfy(1,25): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments
+  |
+1 | method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+  |                          ^
+Translation was aborted because errors were found
+==== go arrow17
+method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
+----
+==== go dim1
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+==== go dim2
+method P(a: array17<int>) { }
+method Main() { print 1, "\n"; }
+----
+==== go o7
+method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+----
+o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+  |                            ^^^^^^^^^
+Translation was aborted because errors were found
+==== go o8
+method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+----
+o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== go o9
+method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+----
+o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^
+Translation was aborted because errors were found
+==== go s_b11
+method {:synthesize} S() returns (r: int) ensures r == 1
+method {:synthesize} U() { }
+method Main() { print 1, "\n"; }
+----
+s_b11.dfy(1,21): Error: Feature not supported for this compilation target: Method synthesis
+  |
+1 | method {:synthesize} S() returns (r: int) ensures r == 1
+  |                      ^
+==== go tup21
+method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+----
+==== go u_g1
+module {:extern "_"} A { method P() { print 1; } }
+method Main() { print 1; }
+----
+(0,-1): Error: Cannot have a package name with only underscores: _
+==== py arrow17
+method Main() { var f := (a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int,o:int,p:int,q:int) => 1; print f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17), "\n"; }
+----
+==== py dim1
+method Main() { var a := new int[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; print a.Length0, "\n"; }
+----
+==== py dim2
+method P(a: array17<int>) { }
+method Main() { print 1, "\n"; }
+----
+==== py o7
+method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+----
+o7.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| 3 < b; print b, "\n"; }
+  |                            ^^^^^^^^^
+Translation was aborted because errors were found
+==== py o8
+method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+----
+o8.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b < 3 && b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^^^^^^^^^^
+Translation was aborted because errors were found
+==== py o9
+method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+----
+o9.dfy(1,27): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'b'
+  |
+1 | method Main() { var b: bv8 :| b != 0; print b, "\n"; }
+  |                            ^^^^^^^^^^
+Translation was aborted because errors were found
+==== py s_b11
+method {:synthesize} S() returns (r: int) ensures r == 1
+method {:synthesize} U() { }
+method Main() { print 1, "\n"; }
+----
+(0,-1): Error: Feature not supported for this compilation target: Method synthesis
+==== py tup21
+method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
+----

@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-use bayleaf_core::{FileId, GeneralTraits, SourceMap, Span};
+use bayleaf_core::{Diagnostic, FileId, GeneralTraits, SourceMap, Span};
 use bayleaf_resolve::datatypes::DatatypeRules;
 use bayleaf_resolve::hir::{
     ClassHir, ConstHir, DatatypeCtorHir, DatatypeHir, FieldHir, FunctionHir, MethodHir, NewtypeHir,
@@ -14,6 +15,7 @@ use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
+use crate::outline::Outline;
 use crate::visit::for_each_child;
 
 /// The source files, and how the program shows their names.
@@ -38,17 +40,25 @@ pub struct CompiledProgram<'a> {
     pub main_method: Option<&'a MethodHir>,
     pub test_methods: Vec<&'a MethodHir>,
     pub optimize_erasable_datatype_wrappers: bool,
+    pub unicode_char: bool,
+    pub(crate) pure_lambdas: OnceCell<HashSet<LocalId>>,
     /// The source files, if known, to give the location of a halt.
     pub sources: Option<SourceNames<'a>>,
     /// For each trait function and method, the members of other types that override it.
     pub overrides: HashMap<DefId, Vec<DefId>>,
-    datatype_rules: DatatypeRules,
+    pub(crate) datatype_rules: DatatypeRules,
 }
 
 impl<'a> CompiledProgram<'a> {
     #[must_use]
     pub fn build(program: &'a ResolvedProgram, test_filters: &[String]) -> Self {
-        Self::build_with_options(program, test_filters, true, GeneralTraits::Legacy, &[])
+        Self::build_with_options(
+            program,
+            test_filters,
+            true,
+            GeneralTraits::Legacy,
+            &Outline::default(),
+        )
     }
 
     #[must_use]
@@ -57,7 +67,7 @@ impl<'a> CompiledProgram<'a> {
         test_filters: &[String],
         optimize_erasable_datatype_wrappers: bool,
         general_traits: GeneralTraits,
-        module_order: &[Vec<String>],
+        outline: &Outline,
     ) -> Self {
         let datatypes: HashMap<DefId, &'a DatatypeHir> =
             program.datatypes.iter().map(|d| (d.id, d)).collect();
@@ -76,20 +86,14 @@ impl<'a> CompiledProgram<'a> {
         let subsets: HashMap<DefId, &'a SubsetTypeHir> =
             program.subsets.iter().map(|s| (s.id, s)).collect();
 
-        let is_main = |m: &&MethodHir| !m.is_ghost && m.body.is_some() && m.name == "Main";
-        let is_top_level = |m: &&MethodHir| is_main(m) && m.enclosing_datatype.is_none();
-        let main_method = program
-            .methods
-            .iter()
-            .find(|m| is_top_level(m) && !m.is_included)
-            .or_else(|| program.methods.iter().find(is_top_level))
-            .or_else(|| {
-                program
-                    .methods
-                    .iter()
-                    .find(|m| is_main(m) && !m.is_included)
-            })
-            .or_else(|| program.methods.iter().find(is_main));
+        let main_start = outline.main_method();
+        let main_method = program.methods.iter().find(|m| {
+            main_start.map_or_else(
+                // The caller gave no outline.
+                || outline.modules.is_empty() && m.name == "Main" && m.body.is_some(),
+                |start| (m.span.file, m.span.start) == start,
+            )
+        });
 
         let mut test_methods: Vec<&MethodHir> = program
             .methods
@@ -103,7 +107,8 @@ impl<'a> CompiledProgram<'a> {
             })
             .collect();
         // Dafny compiles the default module last, and the members of a module before its types.
-        let mut modules: Vec<&[String]> = module_order.iter().map(Vec::as_slice).collect();
+        let mut modules: Vec<&[String]> =
+            outline.modules.iter().map(|m| m.path.as_slice()).collect();
         for m in &test_methods {
             if !modules.contains(&m.module_path.as_slice()) {
                 modules.push(&m.module_path);
@@ -135,12 +140,39 @@ impl<'a> CompiledProgram<'a> {
             main_method,
             test_methods,
             optimize_erasable_datatype_wrappers,
+            unicode_char: true,
+            pure_lambdas: OnceCell::new(),
             sources: None,
             overrides: HashMap::new(),
             datatype_rules,
         };
         compiled.overrides = compute_overrides(&compiled);
         compiled
+    }
+
+    /// The text of an error. Without the source files, the error has no location.
+    #[must_use]
+    pub fn render(&self, error: &Diagnostic) -> String {
+        self.sources.map_or_else(
+            || format!("(0,-1): Error: {}", error.message),
+            |s| {
+                let text = error.render(s.map, s.use_basename, s.show_snippets);
+                // Only a snippet has an empty line after it.
+                let lines = if s.show_snippets {
+                    &text
+                } else {
+                    text.trim_end()
+                };
+                lines.to_owned()
+            },
+        )
+    }
+
+    /// The text `file(line,col)` for a location.
+    #[must_use]
+    pub fn location(&self, span: Span) -> String {
+        let prefix = self.halt_prefix(span);
+        prefix.strip_suffix(": ").unwrap_or(&prefix).to_owned()
     }
 
     /// The `file(line,col): ` text that Dafny puts before the message of a halt.
@@ -2183,7 +2215,7 @@ fn subst_expr_local(
 }
 
 /// Whether all parts of `expr` have a meaning in compiled code.
-fn expr_is_compilable(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
+pub fn expr_is_compilable(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
     let is_ghost_member = match &expr.kind {
         TypedExprKind::FunctionCall { func, .. } => {
             (cp.functions.get(func)).is_some_and(|f| !func_is_callable(cp, f))

@@ -238,3 +238,54 @@ method Main() {
         expected,
     );
 }
+
+/// `{:main}` wins against the name `Main`.
+#[test]
+fn the_attribute_main_wins() {
+    let src = "method {:main} Foo() { print 1; } method Main() { print 2; }";
+    check(ALL, src, "1");
+}
+
+/// `dafny test` has its own main method and does not check the one of the program.
+#[test]
+fn tests_run_with_any_main_method() {
+    let src = "method Main(x: int) { print 1; }\nmethod {:test} T() { print 2; }\n";
+    let files = [("t.dfy", src)];
+    check_files(
+        "test",
+        ALL,
+        &[],
+        &files,
+        &[],
+        "T: 2PASSED\n",
+        ExitValue::Success,
+    );
+}
+
+/// The modules come in Dafny's order, and the files that the program includes come last.
+#[test]
+fn errors_in_included_files() {
+    let files = [
+        (
+            "t.dfy",
+            "include \"b.dfy\"\nmodule Z { method P() }\nmethod Main() { print 2; }\n",
+        ),
+        ("b.dfy", "method IA()\nmodule IM { type IX }\ntype IY\n"),
+    ];
+    let expected = "t.dfy(2,18): Error: Method Z._default.P has no body so it cannot be compiled
+b.dfy(2,17): Error: Abstract type ('IM.IX') cannot be compiled; perhaps make it a type synonym or use :extern.
+b.dfy(1,7): Error: Method _module._default.IA has no body so it cannot be compiled
+b.dfy(3,5): Error: Abstract type ('_module.IY') cannot be compiled; perhaps make it a type synonym or use :extern.
+Translation was aborted because errors were found
+";
+    let exit = ExitValue::CompileError;
+    check_files(
+        "run",
+        MANAGED,
+        &["--show-snippets:false"],
+        &files,
+        &[],
+        expected,
+        exit,
+    );
+}

@@ -1,8 +1,10 @@
 pub mod common;
+pub mod compile_errors;
 mod cs_domain;
 pub mod cs_gen;
 mod cs_runtime;
 pub mod dast;
+pub mod forall_order;
 mod go_domain;
 pub mod go_gen;
 mod go_runtime;
@@ -12,11 +14,13 @@ mod java_runtime;
 pub mod js_gen;
 pub mod module_order;
 mod native_ints;
+pub mod outline;
 mod py_domain;
 pub mod py_gen;
 mod py_runtime;
 pub mod rust_gen;
 mod rust_poly;
+mod rust_refusals;
 mod rust_tables;
 mod tail_functions;
 mod target_limits;
@@ -83,8 +87,9 @@ pub struct CodegenOptions {
     /// Dafny's Rust backend rejects each program without this option.
     pub enforce_determinism: bool,
     pub general_traits: GeneralTraits,
-    /// Dafny's order of the modules, for the order of tests. See [`module_order::module_order`].
-    pub module_order: Vec<Vec<String>>,
+    /// The declarations in Dafny's order. Without it, the generator does not report the errors that
+    /// Dafny finds in declarations.
+    pub outline: outline::Outline,
 }
 
 /// Generated source artifact(s) ready to write to disk.
@@ -120,9 +125,10 @@ pub fn compile_with_sources(
         &opts.test_filters,
         opts.optimize_erasable_datatype_wrappers,
         opts.general_traits,
-        &opts.module_order,
+        &opts.outline,
     );
     compiled.sources = sources;
+    compiled.unicode_char = opts.unicode_char;
     let file_stem = if opts.target == Target::Java {
         let mut class_name = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
         if let Some(first) = class_name.get_mut(..1) {
@@ -137,30 +143,16 @@ pub fn compile_with_sources(
         opts.stem.clone()
     };
 
-    match opts.target {
-        Target::Java => target_limits::check_java(&compiled)?,
-        Target::Rs | Target::Js | Target::Py | Target::Go | Target::Cs => {}
-    }
-    let source = match opts.target {
-        Target::Rs => target_limits::check_rust(&compiled)
-            .and_then(|()| rust_gen::emit_rust(&compiled, opts))
-            .map_err(|error| {
-                // Dafny compiles the functions and methods of a module before its types.
-                rust_gen::check_module_members(&compiled, opts)
-                    .err()
-                    .filter(|first| first.contains("): Error: "))
-                    .unwrap_or(error)
-            })
-            .and_then(|source| {
-                target_limits::check_rust_determinism(opts.enforce_determinism)?;
-                Ok(source)
-            })?,
-        Target::Js => js_gen::emit_js(&compiled, opts)?,
-        Target::Py => py_gen::emit_python(&compiled, opts)?,
-        Target::Go => go_gen::emit_go(&compiled, opts)?,
-        Target::Cs => cs_gen::emit_cs(&compiled, opts)?,
-        Target::Java => java_gen::emit_java(&compiled, opts, &file_stem)?,
+    let mut refusals = Vec::new();
+    let generated = match opts.target {
+        Target::Rs => rust_gen::emit_rust(&compiled, opts, &mut refusals),
+        Target::Js => js_gen::emit_js(&compiled, opts),
+        Target::Py => py_gen::emit_python(&compiled, opts),
+        Target::Go => go_gen::emit_go(&compiled, opts),
+        Target::Cs => cs_gen::emit_cs(&compiled, opts),
+        Target::Java => java_gen::emit_java(&compiled, opts, &file_stem),
     };
+    let source = compile_errors::finish(&compiled, opts, generated, refusals)?;
 
     let entry_file = PathBuf::from(format!("{file_stem}.{}", opts.target.extension()));
     Ok(GeneratedCode {

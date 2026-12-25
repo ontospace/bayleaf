@@ -6,6 +6,7 @@ use bayleaf_codegen::common::{
 use bayleaf_codegen::dast::{
     CompiledProgram, escape_go_rune_lit, method_is_compiled, sanitize_ident,
 };
+use bayleaf_codegen::outline::Outline;
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
 use bayleaf_core::{DafnyOptions, FileId, GeneralTraits, SourceMap, Span};
 use bayleaf_resolve::hir::{
@@ -38,7 +39,7 @@ fn options(target: Target, stem: &str) -> CodegenOptions {
         unicode_char: true,
         enforce_determinism: true,
         general_traits: GeneralTraits::Legacy,
-        module_order: Vec::new(),
+        outline: Outline::default(),
     }
 }
 
@@ -714,10 +715,14 @@ fn unsupported_constructs_return_explicit_errors() {
     let assign_st_src = "method Main() { var x: int :| x > 0; print x; }";
     for src in [quantifier_src, set_comp_src, assign_st_src] {
         for target in all_targets() {
-            assert!(
-                compile_src(src, target).is_ok(),
-                "expected Ok for {target:?} on:\n{src}"
-            );
+            let result = compile_src(src, target);
+            if src == assign_st_src && target == Target::Rs {
+                // Dafny's Rust backend has no search without an upper bound.
+                let error = result.expect_err("a refusal");
+                assert!(error.contains("<i>EmitNull</i>"), "{error}");
+            } else {
+                assert!(result.is_ok(), "expected Ok for {target:?} on:\n{src}");
+            }
         }
     }
 }

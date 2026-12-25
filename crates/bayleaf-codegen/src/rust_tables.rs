@@ -79,6 +79,15 @@ impl<'a> Signature<'a> {
     }
 }
 
+/// Converts between the type of a member and its type in a table. Dafny has no tables, thus it
+/// refuses none of these conversions.
+fn convert_erased(g: &mut RustGen<'_>, expr: &str, from: &Ty, to: &Ty) -> Result<String, String> {
+    let known = g.ctx.refusals.borrow().len();
+    let converted = rust_coerce(g, expr, from, to);
+    g.ctx.refusals.borrow_mut().truncate(known);
+    converted
+}
+
 /// Whether a value of `ty` can be converted when `type_params` become `DafnyObject`.
 fn is_erasable(ty: &Ty, type_params: &[TypeParamHir]) -> bool {
     if let Ty::TypeParam { .. } = ty {
@@ -413,12 +422,12 @@ fn convert_call(
     for tp in signature.defaults() {
         let ty = type_param_ty(tp);
         let default = format!("_td_{}.clone()", tp.id);
-        let arg = rust_coerce(g, &default, &ty, &signature.erased(&ty))?;
+        let arg = convert_erased(g, &default, &ty, &signature.erased(&ty))?;
         let _ = write!(args, ", {arg}");
     }
     for p in &signature.params {
         let name = format!("{}.clone()", sanitize_ident(&p.name, RUST_RESERVED));
-        let arg = rust_coerce(g, &name, &p.ty, &signature.erased(&p.ty))?;
+        let arg = convert_erased(g, &name, &p.ty, &signature.erased(&p.ty))?;
         let _ = write!(args, ", {arg}");
     }
     if signature.type_params.is_empty() {
@@ -426,11 +435,11 @@ fn convert_call(
     }
     let result = match signature.rets.as_slice() {
         [] => None,
-        [one] => Some(rust_coerce(g, "_r", &signature.erased(one), one)?),
+        [one] => Some(convert_erased(g, "_r", &signature.erased(one), one)?),
         many => {
             let mut parts = Vec::with_capacity(many.len());
             for (i, ty) in many.iter().enumerate() {
-                parts.push(rust_coerce(
+                parts.push(convert_erased(
                     g,
                     &format!("_r.{i}"),
                     &signature.erased(ty),
