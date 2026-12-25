@@ -377,6 +377,10 @@ impl<'a> HashCtx<'a> {
                 self.h.update_u8(2);
                 self.hash_expr(e);
             }
+            TypedWitness::Ghost(e) => {
+                self.h.update_u8(3);
+                self.hash_expr(e);
+            }
         }
     }
 
@@ -1224,6 +1228,7 @@ fn compute_ambient_hash(
         QuantifierSyntax::Version4 => 1,
     });
     ctx.h.update_bool(opts.type_system_refresh);
+    ctx.h.update_bool(opts.general_newtypes);
     ctx.h.update_u8(match opts.general_traits {
         GeneralTraits::Legacy => 0,
         GeneralTraits::Datatype => 1,
@@ -1258,6 +1263,7 @@ fn compute_ambient_hash(
                 ctx.h.update_str(&field.name);
                 ctx.hash_ty(&field.ty);
                 ctx.h.update_bool(field.is_ghost);
+                ctx.h.update_bool(field.is_declared_ghost);
                 ctx.hash_opt_expr(field.default.as_deref());
             });
         });
@@ -1301,6 +1307,8 @@ fn compute_ambient_hash(
         ctx.hash_opt_stmts(c.iterator_body.as_deref());
         ctx.seq(&c.iterator_yields, |ctx, y| ctx.h.update_str(y));
         ctx.hash_specs(&c.yield_ensures);
+        ctx.seq(&c.iterator_reads, HashCtx::hash_expr);
+        ctx.seq(&c.iterator_decreases, HashCtx::hash_expr);
     }
 
     // Traits sorted by boogie_name.

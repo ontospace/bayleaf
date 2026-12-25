@@ -8,17 +8,25 @@ use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
+use super::casts::CastRules;
 use super::meta::{ValidationMeta, is_inc};
-use super::types::{is_cast_or_is_compatible, is_static_subset_of};
 use super::visitor::{HirVisitor, walk_expr, walk_pattern};
 
+/// Gives the errors for `as` and `is`, which Dafny finds in an earlier stage than the other errors.
 pub(super) fn validate_expressions(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
     meta: &ValidationMeta,
     diags: &mut Vec<(Span, String)>,
-) {
-    let mut validator = ExprValidator { ctx, meta, diags };
+) -> Vec<(Span, String)> {
+    let mut validator = ExprValidator {
+        ctx,
+        meta,
+        casts: CastRules::new(ctx, pending),
+        cast_errors: Vec::new(),
+        reported: ctx.diagnostics.iter().map(|d| d.span).collect(),
+        diags,
+    };
     for st in &ctx.program.subsets {
         if !is_inc(pending, st.span) {
             validator.visit_expr(&st.constraint);
@@ -78,12 +86,18 @@ pub(super) fn validate_expressions(
         }
     }
 
+    let cast_errors = validator.cast_errors;
     check_recursion_and_coinductive(ctx, pending, diags);
+    cast_errors
 }
 
 struct ExprValidator<'a> {
     ctx: &'a ResolverCtx,
     meta: &'a ValidationMeta,
+    casts: CastRules<'a>,
+    cast_errors: Vec<(Span, String)>,
+    /// The positions of the errors from the earlier passes.
+    reported: HashSet<Span>,
     diags: &'a mut Vec<(Span, String)>,
 }
 
@@ -142,31 +156,11 @@ impl HirVisitor for ExprValidator<'_> {
             TypedExprKind::IsType {
                 expr: inner,
                 target,
-            } => {
-                if !is_cast_or_is_compatible(self.ctx, &inner.ty, target) {
-                    self.diags.push((
-                        expr.span,
-                        format!(
-                            "type test for type '{target}' must be from an expression assignable to it (got '{}')",
-                            inner.ty
-                        ),
-                    ));
-                } else if !self.ctx.type_system_refresh
-                    && matches!(target, Ty::Nat | Ty::Subset { .. })
-                    && !matches!(
-                        target.unwrap_newtype_and_subset_base(),
-                        Ty::Class { .. } | Ty::Trait { .. } | Ty::Object { .. } | Ty::Array { .. }
-                    )
-                    && !is_static_subset_of(&inner.ty, target)
-                {
-                    self.diags.push((
-                        expr.span,
-                        format!(
-                            "in the legacy resolver, a type test to '{target}' requires the expression to already be of type '{target}' or a subset of it (got '{}')",
-                            inner.ty
-                        ),
-                    ));
-                }
+            } if !self.reported.contains(&expr.span)
+                && !self.ctx.inferred_real_tests.contains(&expr.span) =>
+            {
+                let error = self.casts.test_error(&inner.ty, target);
+                self.cast_errors.extend(error.map(|msg| (expr.span, msg)));
             }
             TypedExprKind::Index { receiver, indices } => {
                 if let Ty::Array { dims, .. } = receiver.ty.unwrap_subset_base() {
@@ -202,21 +196,9 @@ impl HirVisitor for ExprValidator<'_> {
             | TypedExprKind::MultiSetDisplay(elems) => {
                 check_collection_elems_compat(elems, self.diags);
             }
-            TypedExprKind::Cast { expr: inner, to } => {
-                if let (Ty::Class { id: i1, .. }, Ty::Class { id: i2, .. }) = (
-                    inner.ty.unwrap_newtype_and_subset_base(),
-                    to.unwrap_newtype_and_subset_base(),
-                ) && i1 == i2
-                    && !is_cast_or_is_compatible(self.ctx, &inner.ty, to)
-                {
-                    self.diags.push((
-                        expr.span,
-                        format!(
-                            "a type cast to a reference type ({to}) must be from a compatible type (got {}); this cast could never succeed",
-                            inner.ty
-                        ),
-                    ));
-                }
+            TypedExprKind::Cast { expr: inner, to } if !self.reported.contains(&expr.span) => {
+                let error = self.casts.cast_error(&inner.ty, to);
+                self.cast_errors.extend(error.map(|msg| (expr.span, msg)));
             }
             _ => {}
         }

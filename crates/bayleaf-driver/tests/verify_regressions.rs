@@ -567,7 +567,7 @@ lemma Test(p: Rec, c: Impl) {
     );
 
     assert_verify_ok(
-        &[],
+        &["--type-system-refresh:true", "--general-newtypes:true"],
         r"
 newtype B = x: bv8 | !x != 0 witness 0
 lemma Test(a: B) {
@@ -990,9 +990,9 @@ function ConstStream(x: int): Stream { SCons(x, ConstStream(x)) }
 trait PairConst<X> { const p: (int, X) }
 class IntPair extends PairConst<int> { constructor() { p := (1, 2); } }
 lemma CheckTraitConst(c: IntPair) ensures c.p == c.p { }
-twostate predicate NoRefOk<X(!new), Y>(x: X, new y: Y)
+twostate lemma NoRefOk<X(!new), Y>(x: X, new y: Y)
   ensures old(allocated(x)) && allocated(y)
-{ true }
+{ }
 ",
         "fresh set diff, InSetComp, guarded corecursion, generic trait const WF, allocated/(!new)/twostate new",
     );

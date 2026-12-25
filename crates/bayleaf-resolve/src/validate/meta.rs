@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::{DafnyOptions, FunctionSyntax, Span};
 use bayleaf_syntax::{
     AssignRhs, Attribute, BinOp, Expr, FunctionKind, MethodKind, SpecClause, Stmt,
-    TypeCharacteristic, TypeParam, TypeSynonymRhs, UnOp, VarInit, Witness,
+    TypeCharacteristic, TypeParam, TypeSynonymRhs, VarInit, Witness,
 };
 
 use crate::model::datatypes::DatatypeRules;
@@ -11,9 +11,9 @@ use crate::model::hir::{
     FunctionHir, MethodHir, TypeParamHir, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
     TypedVarInit,
 };
-use crate::model::scope::ResolverCtx;
+use crate::model::scope::{ResolverCtx, TypeDef};
 use crate::model::types::{DefId, LocalId, Ty};
-use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::decl_resolve::{ModuleSpans, PendingUnits};
 
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 
@@ -100,11 +100,9 @@ pub(super) struct ValidationMeta {
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
-    /// Subset/Newtype `(has_lower_bound, has_upper_bound)` inferred from constraint.
-    pub(super) subset_bounds: HashMap<DefId, (bool, bool)>,
-    pub(super) newtype_bounds: HashMap<DefId, (bool, bool)>,
-    /// BoundVar spans whose AST node has a `<-` domain collection.
-    pub(super) domain_bounded_spans: HashSet<Span>,
+    pub(super) module_spans: ModuleSpans,
+    /// The modules with errors from the stages before the ghost check.
+    pub(super) failed_modules: HashSet<usize>,
     /// Type params implicitly used as map keys / set elements in enclosing signatures.
     pub(super) inferred_eq_tps: HashSet<u32>,
     /// Type parameter IDs that appeared explicitly in AST `<...>` declarations.
@@ -122,19 +120,18 @@ pub(super) struct ValidationMeta {
     pub(super) ghost_constraint_types: HashSet<DefId>,
 }
 
+fn declared_chars(characteristics: &[TypeCharacteristic]) -> TypeCharReq {
+    TypeCharReq {
+        eq: characteristics.contains(&TypeCharacteristic::Equality),
+        auto_init: characteristics.contains(&TypeCharacteristic::AutoInit),
+        nonempty: characteristics.contains(&TypeCharacteristic::NonEmpty),
+        no_ref: characteristics.contains(&TypeCharacteristic::NoReference),
+    }
+}
+
 fn extract_tp_reqs(tps: &[TypeParam]) -> Vec<ParamBounds> {
     tps.iter()
-        .map(|tp| {
-            let req = TypeCharReq {
-                eq: tp.characteristics.contains(&TypeCharacteristic::Equality),
-                auto_init: tp.characteristics.contains(&TypeCharacteristic::AutoInit),
-                nonempty: tp.characteristics.contains(&TypeCharacteristic::NonEmpty),
-                no_ref: tp
-                    .characteristics
-                    .contains(&TypeCharacteristic::NoReference),
-            };
-            (req, Vec::new())
-        })
+        .map(|tp| (declared_chars(&tp.characteristics), Vec::new()))
         .collect()
 }
 
@@ -175,6 +172,21 @@ fn populate_tp_meta(
 }
 
 impl ValidationMeta {
+    /// Records the modules of `errors`, which come from a stage before the ghost check.
+    pub(super) fn fail_modules(&mut self, errors: &[(Span, String)]) {
+        let modules = errors
+            .iter()
+            .map(|(span, _)| self.module_spans.module_at(*span));
+        self.failed_modules.extend(modules);
+    }
+
+    /// Whether an earlier stage found an error in the module at `span`. Then Dafny does not check
+    /// ghost code in this module.
+    pub(super) fn has_failed(&self, span: Span) -> bool {
+        self.failed_modules
+            .contains(&self.module_spans.module_at(span))
+    }
+
     #[must_use]
     pub(super) fn has_tp_char(&self, tp_id: u32, pred: impl Fn(&TypeCharReq) -> bool) -> bool {
         self.tp_chars.get(&tp_id).is_some_and(pred)
@@ -379,22 +391,35 @@ impl ValidationMeta {
         for ps in &pending.subsets {
             type_param_reqs.insert(ps.id, extract_tp_reqs(&ps.decl.type_params));
         }
+        for pt in &pending.types {
+            type_param_reqs.insert(pt.id, extract_tp_reqs(&pt.decl.type_params));
+        }
         for it in &pending.iterators {
             type_param_reqs.insert(it.class_id, extract_tp_reqs(&it.decl.type_params));
         }
 
+        // An export set can hide the definition of a synonym, a subset type or a trait. Then only
+        // the declaration tells what the type supports.
         let mut opaque_chars = HashMap::new();
+        for pt in &pending.types {
+            opaque_chars.insert(pt.id, declared_chars(&pt.decl.characteristics));
+        }
+        for ps in &pending.subsets {
+            opaque_chars.insert(ps.id, declared_chars(&ps.decl.characteristics));
+        }
+        for pt in &pending.traits {
+            let support = TypeCharReq {
+                eq: true,
+                ..declared_chars(&[])
+            };
+            opaque_chars.insert(pt.id, support);
+        }
         for po in &pending.opaques {
-            let cs = &po.decl.characteristics;
-            opaque_chars.insert(
-                po.id,
-                TypeCharReq {
-                    eq: cs.contains(&TypeCharacteristic::Equality),
-                    auto_init: cs.contains(&TypeCharacteristic::AutoInit),
-                    nonempty: cs.contains(&TypeCharacteristic::NonEmpty),
-                    no_ref: cs.contains(&TypeCharacteristic::NoReference),
-                },
-            );
+            let support = TypeCharReq {
+                no_ref: ctx.opaque(po.id).is_some_and(|o| o.is_no_ref),
+                ..declared_chars(&po.decl.characteristics)
+            };
+            opaque_chars.insert(po.id, support);
             type_param_reqs.insert(po.id, extract_tp_reqs(&po.decl.type_params));
         }
 
@@ -477,6 +502,28 @@ impl ValidationMeta {
                 &mut explicit_tp_ids,
             );
         }
+        let synonyms: Vec<_> = pending
+            .types
+            .iter()
+            .filter_map(
+                |pt| match ctx.modules[pt.mod_idx].types.get(&pt.decl.name.name)? {
+                    TypeDef::Synonym { id, params, rhs } if *id == pt.id => {
+                        Some((*id, params, rhs))
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        for (id, params, _) in &synonyms {
+            populate_tp_meta(
+                ctx,
+                *id,
+                params,
+                &mut type_param_reqs,
+                &mut tp_chars,
+                &mut explicit_tp_ids,
+            );
+        }
         for o in &ctx.program.opaques {
             populate_tp_meta(
                 ctx,
@@ -534,110 +581,46 @@ impl ValidationMeta {
             .map(|n| (n.id, collect_trait_ids(&n.extends)))
             .collect();
 
-        let mut subset_bounds = HashMap::new();
-        for st in &ctx.program.subsets {
-            let mut has_lo = matches!(st.base.unwrap_newtype_and_subset_base(), Ty::Nat);
-            let mut has_hi = false;
-            check_bound_expr(
-                st.binder.id,
-                &st.base,
-                &st.constraint,
-                &mut has_lo,
-                &mut has_hi,
+        // A declaration that needs `==` for its parameter can cause the same need in another one.
+        let program = &ctx.program;
+        let is_ghost = |id: DefId| {
+            fn_is_ghost.get(&id).copied().unwrap_or(false) || ghost_methods.contains(&id)
+        };
+        let mut eq_support = EqSupport::default();
+        let mut infer = |id: DefId, params: &[TypeParamHir], tys: &mut dyn Iterator<Item = &Ty>| {
+            let owned = params.iter().enumerate().map(|(i, p)| (p.id, (id, i)));
+            eq_support.owners.extend(owned);
+            tys.for_each(|ty| eq_support.collect(ty, &type_param_reqs));
+        };
+        for d in &program.datatypes {
+            let fields = d.ctors.iter().flat_map(|c| &c.params);
+            infer(
+                d.id,
+                &d.type_params,
+                &mut fields.map(|p| &p.ty).chain(&d.extends),
             );
-            if has_lo || has_hi {
-                subset_bounds.insert(st.id, (has_lo, has_hi));
-            }
         }
-        let mut newtype_bounds = HashMap::new();
-        for nt in &ctx.program.newtypes {
-            let mut has_lo = matches!(nt.base.unwrap_newtype_and_subset_base(), Ty::Nat);
-            let mut has_hi = false;
-            if let (Some(b), Some(c)) = (&nt.binder, &nt.constraint) {
-                check_bound_expr(b.id, &nt.base, c, &mut has_lo, &mut has_hi);
-            }
-            if has_lo || has_hi {
-                newtype_bounds.insert(nt.id, (has_lo, has_hi));
-            }
+        for (id, params, rhs) in &synonyms {
+            infer(*id, params, &mut std::iter::once(*rhs));
         }
-        loop {
-            let mut changed = false;
-            for st in &ctx.program.subsets {
-                let inherited = match &st.base {
-                    Ty::Subset { id: bid, .. } => subset_bounds.get(bid).copied(),
-                    Ty::Newtype { id: bid, .. } => newtype_bounds.get(bid).copied(),
-                    _ => None,
-                };
-                if let Some((lo, hi)) = inherited {
-                    let cur = subset_bounds.entry(st.id).or_insert((false, false));
-                    let next = (cur.0 | lo, cur.1 | hi);
-                    if next != *cur {
-                        *cur = next;
-                        changed = true;
-                    }
-                }
-            }
-            for nt in &ctx.program.newtypes {
-                let inherited = match &nt.base {
-                    Ty::Newtype { id: bid, .. } => newtype_bounds.get(bid).copied(),
-                    Ty::Subset { id: bid, .. } => subset_bounds.get(bid).copied(),
-                    _ => None,
-                };
-                if let Some((lo, hi)) = inherited {
-                    let cur = newtype_bounds.entry(nt.id).or_insert((false, false));
-                    let next = (cur.0 | lo, cur.1 | hi);
-                    if next != *cur {
-                        *cur = next;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
+        for s in &program.subsets {
+            infer(s.id, &s.type_params, &mut std::iter::once(&s.base));
         }
-
-        let mut domain_bounded_spans = HashSet::new();
-        for pf in &pending.functions {
-            if !is_inc(pending, pf.decl.span) {
-                if let Some(b) = &pf.decl.body {
-                    collect_ast_domain_binders(b, &mut domain_bounded_spans);
-                }
-                if let Some(bm) = &pf.decl.by_method {
-                    collect_stmt_domain_binders(&bm.stmts, &mut domain_bounded_spans);
-                }
-            }
+        for n in &program.newtypes {
+            infer(n.id, &n.type_params, &mut std::iter::once(&n.base));
         }
-        for pm in &pending.methods {
-            if !is_inc(pending, pm.decl.span)
-                && let Some(b) = &pm.decl.body
-            {
-                collect_stmt_domain_binders(&b.stmts, &mut domain_bounded_spans);
-            }
+        for c in program.classes.iter().filter(|c| c.is_iterator) {
+            infer(c.id, &c.type_params, &mut c.fields.iter().map(|f| &f.ty));
         }
-        for pc in &pending.consts {
-            if !is_inc(pending, pc.decl.span)
-                && let Some(init) = &pc.decl.init
-            {
-                collect_ast_domain_binders(init, &mut domain_bounded_spans);
-            }
+        for f in program.functions.iter().filter(|f| !is_ghost(f.id)) {
+            let params = f.params.iter().map(|p| &p.ty);
+            infer(f.id, &f.type_params, &mut params.chain([&f.return_ty]));
         }
-
-        let mut inferred_eq_tps = HashSet::new();
-        for f in &ctx.program.functions {
-            for p in &f.params {
-                collect_eq_tps_from_ty(&p.ty, &mut inferred_eq_tps);
-            }
-            collect_eq_tps_from_ty(&f.return_ty, &mut inferred_eq_tps);
+        for m in program.methods.iter().filter(|m| !is_ghost(m.id)) {
+            let vars = m.params.iter().chain(&m.returns);
+            infer(m.id, &m.type_params, &mut vars.map(|v| &v.ty));
         }
-        for m in &ctx.program.methods {
-            for p in &m.params {
-                collect_eq_tps_from_ty(&p.ty, &mut inferred_eq_tps);
-            }
-            for r in &m.returns {
-                collect_eq_tps_from_ty(&r.ty, &mut inferred_eq_tps);
-            }
-        }
+        let inferred_eq_tps = eq_support.solve(&mut type_param_reqs);
 
         let mut ghost_ite_ifs = HashMap::new();
         let mut such_that_collector = SuchThatEqCollector {
@@ -733,9 +716,11 @@ impl ValidationMeta {
             }),
             subset_witness,
             newtype_witness,
-            subset_bounds,
-            newtype_bounds,
-            domain_bounded_spans,
+            module_spans: pending.module_spans.clone(),
+            failed_modules: (ctx.diagnostics.iter())
+                .filter(|d| !ctx.late_error_spans.contains(&d.span))
+                .map(|d| pending.module_spans.module_at(d.span))
+                .collect(),
             inferred_eq_tps,
             explicit_tp_ids,
             ghost_ite_ifs,
@@ -1098,296 +1083,59 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
     }
 }
 
-fn collect_eq_tps_from_ty(ty: &Ty, out: &mut HashSet<u32>) {
-    match ty {
-        Ty::Set(t) | Ty::MultiSet(t) => {
-            if let Ty::TypeParam { id, .. } = t.unwrap_subset_base() {
-                out.insert(*id);
-            }
-            collect_eq_tps_from_ty(t, out);
-        }
-        Ty::Map(k, v) => {
-            if let Ty::TypeParam { id, .. } = k.unwrap_subset_base() {
-                out.insert(*id);
-            }
-            collect_eq_tps_from_ty(k, out);
-            collect_eq_tps_from_ty(v, out);
-        }
-        Ty::Seq(t) | Ty::ISet(t) | Ty::Array { elem: t, .. } | Ty::Newtype { base: t, .. } => {
-            collect_eq_tps_from_ty(t, out);
-        }
-        Ty::IMap(k, v) => {
-            collect_eq_tps_from_ty(k, out);
-            collect_eq_tps_from_ty(v, out);
-        }
-        Ty::Tuple(es) => {
-            for e in es {
-                collect_eq_tps_from_ty(e, out);
-            }
-        }
-        Ty::Datatype { args, .. }
-        | Ty::Class { args, .. }
-        | Ty::Trait { args, .. }
-        | Ty::Opaque { args, .. } => {
-            for a in args {
-                collect_eq_tps_from_ty(a, out);
-            }
-        }
-        Ty::Subset { base, args, .. } => {
-            collect_eq_tps_from_ty(base, out);
-            for a in args {
-                collect_eq_tps_from_ty(a, out);
-            }
-        }
-        Ty::Arrow { params, ret, .. } => {
-            for p in params {
-                collect_eq_tps_from_ty(p, out);
-            }
-            collect_eq_tps_from_ty(ret, out);
-        }
-        _ => {}
-    }
+/// `InferRequiredEqualitySupport` in Dafny: finds the type parameters that need `==`, because a
+/// declaration uses them as the element of a set or as an argument that must support equality.
+#[derive(Default)]
+struct EqSupport {
+    /// The declaration of each type parameter that can get the need, and its position there.
+    owners: HashMap<u32, (DefId, usize)>,
+    /// The type parameters that need `==` if the parameter at this position needs it.
+    dependents: HashMap<(DefId, usize), Vec<u32>>,
+    needed: Vec<u32>,
 }
 
-#[allow(clippy::too_many_lines)]
-fn collect_ast_domain_binders(expr: &Expr, out: &mut HashSet<Span>) {
-    match expr {
-        Expr::SetComprehension {
-            binders,
-            range,
-            term,
-            map_val,
-            ..
-        } => {
-            for b in binders {
-                if b.domain.is_some() {
-                    out.insert(b.span);
-                    out.insert(b.name.span);
-                }
-                if let Some(d) = &b.domain {
-                    collect_ast_domain_binders(d, out);
-                }
+impl EqSupport {
+    fn collect(&mut self, ty: &Ty, reqs: &HashMap<DefId, Vec<ParamBounds>>) {
+        let param = |t: &Ty| match t.unwrap_subset_base() {
+            Ty::TypeParam { id, .. } => Some(*id),
+            _ => None,
+        };
+        match ty {
+            Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Map(t, _) | Ty::IMap(t, _) => {
+                self.needed.extend(param(t));
             }
-            if let Some(r) = range {
-                collect_ast_domain_binders(r, out);
-            }
-            if let Some(t) = term {
-                collect_ast_domain_binders(t, out);
-            }
-            if let Some(mv) = map_val {
-                collect_ast_domain_binders(mv, out);
-            }
-        }
-        Expr::Quantifier {
-            binders,
-            range,
-            body,
-            ..
-        } => {
-            for b in binders {
-                if b.domain.is_some() {
-                    out.insert(b.span);
-                    out.insert(b.name.span);
-                }
-                if let Some(d) = &b.domain {
-                    collect_ast_domain_binders(d, out);
-                }
-            }
-            if let Some(r) = range {
-                collect_ast_domain_binders(r, out);
-            }
-            collect_ast_domain_binders(body, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_ast_domain_binders(left, out);
-            collect_ast_domain_binders(right, out);
-        }
-        Expr::Unary { expr: e, .. }
-        | Expr::Paren(e, _)
-        | Expr::Ghost(e, _)
-        | Expr::As { expr: e, .. }
-        | Expr::Is { expr: e, .. }
-        | Expr::Old { expr: e, .. }
-        | Expr::Fresh { expr: e, .. }
-        | Expr::Cardinality(e, _) => collect_ast_domain_binders(e, out),
-        Expr::Apply { callee, args, .. } | Expr::Call { callee, args, .. } => {
-            collect_ast_domain_binders(callee, out);
-            for a in args {
-                collect_ast_domain_binders(a, out);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_ast_domain_binders(cond, out);
-            collect_ast_domain_binders(then_branch, out);
-            collect_ast_domain_binders(else_branch, out);
-        }
-        Expr::Let { rhs, body, .. } => {
-            for r in rhs {
-                collect_ast_domain_binders(r, out);
-            }
-            collect_ast_domain_binders(body, out);
-        }
-        Expr::Match {
-            scrutinee, cases, ..
-        } => {
-            collect_ast_domain_binders(scrutinee, out);
-            for c in cases {
-                collect_ast_domain_binders(&c.body, out);
-            }
-        }
-        Expr::Lambda { specs, body, .. } => {
-            for sp in specs {
-                if let SpecClause::Requires { expr: r, .. } = sp {
-                    collect_ast_domain_binders(r, out);
-                }
-            }
-            collect_ast_domain_binders(body, out);
-        }
-        Expr::Tuple(es, _)
-        | Expr::SeqDisplay(es, _)
-        | Expr::SetDisplay { elems: es, .. }
-        | Expr::MultisetDisplay { elems: es, .. } => {
-            for e in es {
-                collect_ast_domain_binders(e, out);
-            }
-        }
-        Expr::StmtExpr { stmt, expr, .. } => {
-            collect_stmt_domain_binders(std::slice::from_ref(stmt.as_ref()), out);
-            collect_ast_domain_binders(expr, out);
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn collect_stmt_domain_binders(stmts: &[Stmt], out: &mut HashSet<Span>) {
-    for s in stmts {
-        match s {
-            Stmt::Block(b) => collect_stmt_domain_binders(&b.stmts, out),
-            Stmt::VarDecl {
-                init: Some(VarInit::Assign(rhs)),
-                ..
-            }
-            | Stmt::Assign { rhs, .. } => {
-                for r in rhs {
-                    match r {
-                        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e) => {
-                            collect_ast_domain_binders(e, out);
-                        }
-                        AssignRhs::Expect { expr, msg, .. } => {
-                            collect_ast_domain_binders(expr, out);
-                            if let Some(m) = msg {
-                                collect_ast_domain_binders(m, out);
-                            }
-                        }
-                        _ => {}
+            Ty::Datatype { id, args, .. }
+            | Ty::Class { id, args, .. }
+            | Ty::Trait { id, args, .. }
+            | Ty::Opaque { id, args, .. }
+            | Ty::Subset { id, args, .. } => {
+                let params = reqs.get(id).into_iter().flatten();
+                for (index, ((req, _), arg)) in params.zip(args).enumerate() {
+                    if req.eq {
+                        self.needed.extend(param(arg));
+                    } else if let Some(arg) = param(arg) {
+                        self.dependents.entry((*id, index)).or_default().push(arg);
                     }
-                }
-            }
-            Stmt::VarDecl {
-                init: Some(VarInit::SuchThat { pred, .. }),
-                ..
-            } => collect_ast_domain_binders(pred, out),
-            Stmt::Forall {
-                binders,
-                range,
-                ensures,
-                body,
-                ..
-            } => {
-                for b in binders {
-                    if b.domain.is_some() {
-                        out.insert(b.span);
-                        out.insert(b.name.span);
-                    }
-                    if let Some(d) = &b.domain {
-                        collect_ast_domain_binders(d, out);
-                    }
-                }
-                if let Some(r) = range {
-                    collect_ast_domain_binders(r, out);
-                }
-                for (_, e) in ensures {
-                    collect_ast_domain_binders(e, out);
-                }
-                if let Some(b) = body {
-                    collect_stmt_domain_binders(&b.stmts, out);
-                }
-            }
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                if let Some(c) = cond {
-                    collect_ast_domain_binders(c, out);
-                }
-                collect_stmt_domain_binders(&then_branch.stmts, out);
-                if let Some(eb) = else_branch {
-                    collect_stmt_domain_binders(std::slice::from_ref(eb.as_ref()), out);
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                if let Some(c) = cond {
-                    collect_ast_domain_binders(c, out);
-                }
-                if let Some(b) = body {
-                    collect_stmt_domain_binders(&b.stmts, out);
-                }
-            }
-            Stmt::Print { args, .. } => {
-                for a in args {
-                    collect_ast_domain_binders(a, out);
-                }
-            }
-            Stmt::For { body: Some(b), .. } | Stmt::Opaque { body: b, .. } => {
-                collect_stmt_domain_binders(&b.stmts, out);
-            }
-            Stmt::Match {
-                scrutinee, cases, ..
-            } => {
-                collect_ast_domain_binders(scrutinee, out);
-                for c in cases {
-                    collect_stmt_domain_binders(&c.body, out);
-                }
-            }
-            Stmt::Expect { expr, msg, .. } => {
-                collect_ast_domain_binders(expr, out);
-                if let Some(m) = msg {
-                    collect_ast_domain_binders(m, out);
-                }
-            }
-            Stmt::Assert { expr, by_block, .. } | Stmt::CallOrExpr { expr, by_block, .. } => {
-                collect_ast_domain_binders(expr, out);
-                if let Some(b) = by_block {
-                    collect_stmt_domain_binders(&b.stmts, out);
-                }
-            }
-            Stmt::IfCase { cases, .. } => {
-                for (_, cond, body, _) in cases {
-                    collect_ast_domain_binders(cond, out);
-                    collect_stmt_domain_binders(body, out);
-                }
-            }
-            Stmt::Label { stmt: inner, .. } => {
-                collect_stmt_domain_binders(std::slice::from_ref(inner.as_ref()), out);
-            }
-            Stmt::Assume { expr, .. } => {
-                collect_ast_domain_binders(expr, out);
-            }
-            Stmt::Return { values, .. } => {
-                for v in values {
-                    collect_ast_domain_binders(v, out);
                 }
             }
             _ => {}
         }
+        ty.for_each_child(&mut |child| self.collect(child, reqs));
+    }
+
+    fn solve(mut self, reqs: &mut HashMap<DefId, Vec<ParamBounds>>) -> HashSet<u32> {
+        let mut inferred = HashSet::new();
+        while let Some(param) = self.needed.pop() {
+            if inferred.insert(param)
+                && let Some(position @ (id, index)) = self.owners.get(&param)
+                && let Some((req, _)) = reqs.get_mut(id).and_then(|r| r.get_mut(*index))
+            {
+                req.eq = true;
+                self.needed
+                    .extend(self.dependents.remove(position).into_iter().flatten());
+            }
+        }
+        inferred
     }
 }
 
@@ -1593,206 +1341,4 @@ pub(super) fn expr_mentions_local(expr: &TypedExpr, target: LocalId) -> bool {
     };
     finder.visit_expr(expr);
     finder.found
-}
-
-pub(super) fn check_bound_expr(
-    var_id: LocalId,
-    var_ty: &Ty,
-    expr: &TypedExpr,
-    has_lo: &mut bool,
-    has_hi: &mut bool,
-) -> bool {
-    check_bound_expr_with_meta(None, var_id, var_ty, expr, has_lo, has_hi)
-}
-
-pub(super) fn expr_bounds_var(
-    meta: &ValidationMeta,
-    var_id: LocalId,
-    var_ty: &Ty,
-    expr: &TypedExpr,
-) -> bool {
-    let mut has_lo = matches!(var_ty.unwrap_subset_base(), Ty::Nat);
-    let mut has_hi = false;
-    if let Ty::Subset { id, .. } = var_ty
-        && let Some(&(lo, hi)) = meta.subset_bounds.get(id)
-    {
-        has_lo |= lo;
-        has_hi |= hi;
-    }
-    if let Ty::Newtype { id, .. } = var_ty
-        && let Some(&(lo, hi)) = meta.newtype_bounds.get(id)
-    {
-        has_lo |= lo;
-        has_hi |= hi;
-    }
-    check_bound_expr_with_meta(Some(meta), var_id, var_ty, expr, &mut has_lo, &mut has_hi)
-        || (has_lo && has_hi)
-}
-
-pub(super) fn check_bound_expr_with_meta(
-    meta: Option<&ValidationMeta>,
-    var_id: LocalId,
-    var_ty: &Ty,
-    expr: &TypedExpr,
-    has_lo: &mut bool,
-    has_hi: &mut bool,
-) -> bool {
-    match &expr.kind {
-        TypedExprKind::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } => {
-            if check_bound_expr_with_meta(meta, var_id, var_ty, left, has_lo, has_hi)
-                || check_bound_expr_with_meta(meta, var_id, var_ty, right, has_lo, has_hi)
-            {
-                return true;
-            }
-            *has_lo && *has_hi
-        }
-        TypedExprKind::Binary {
-            op: BinOp::Or,
-            left,
-            right,
-        } => meta.is_some_and(|m| {
-            expr_bounds_var(m, var_id, var_ty, left) && expr_bounds_var(m, var_id, var_ty, right)
-        }),
-        TypedExprKind::Binary {
-            op: BinOp::In,
-            left,
-            right,
-        } => {
-            is_local(left, var_id)
-                && !matches!(right.ty.unwrap_subset_base(), Ty::ISet(_) | Ty::IMap(_, _))
-        }
-        TypedExprKind::Binary {
-            op: BinOp::Eq,
-            left,
-            right,
-        } => {
-            (is_local(left, var_id) && !expr_mentions_local(right, var_id))
-                || (is_local(right, var_id) && !expr_mentions_local(left, var_id))
-        }
-        TypedExprKind::Binary {
-            op: rel_op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
-            left,
-            right,
-        } if is_compilable_int_range_ty(var_ty) => {
-            update_rel_bounds(var_id, *rel_op, left, right, has_lo, has_hi);
-            *has_lo && *has_hi
-        }
-        TypedExprKind::Binary {
-            op: rel_op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
-            left,
-            right,
-        } if matches!(var_ty.unwrap_subset_base(), Ty::Set(_)) => match rel_op {
-            BinOp::Le | BinOp::Lt => is_local(left, var_id) && !expr_mentions_local(right, var_id),
-            BinOp::Ge | BinOp::Gt => is_local(right, var_id) && !expr_mentions_local(left, var_id),
-            _ => false,
-        },
-        TypedExprKind::ChainedRel { first, ops } => {
-            let mut prev = first.as_ref();
-            for (op, next) in ops {
-                match op {
-                    BinOp::In => {
-                        if is_local(prev, var_id)
-                            && !matches!(next.ty.unwrap_subset_base(), Ty::ISet(_) | Ty::IMap(_, _))
-                        {
-                            return true;
-                        }
-                    }
-                    BinOp::Eq => {
-                        if (is_local(prev, var_id) && !expr_mentions_local(next, var_id))
-                            || (is_local(next, var_id) && !expr_mentions_local(prev, var_id))
-                        {
-                            return true;
-                        }
-                    }
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        if is_compilable_int_range_ty(var_ty) =>
-                    {
-                        update_rel_bounds(var_id, *op, prev, next, has_lo, has_hi);
-                        if *has_lo && *has_hi {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-                prev = next;
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn is_compilable_int_range_ty(ty: &Ty) -> bool {
-    matches!(
-        ty.unwrap_newtype_and_subset_base(),
-        Ty::Int | Ty::Nat | Ty::BitVec(_)
-    )
-}
-
-fn update_rel_bounds(
-    var_id: LocalId,
-    op: BinOp,
-    left: &TypedExpr,
-    right: &TypedExpr,
-    has_lo: &mut bool,
-    has_hi: &mut bool,
-) {
-    let apply = |lhs_dir: i8, has_lo: &mut bool, has_hi: &mut bool| match (op, lhs_dir) {
-        (BinOp::Lt | BinOp::Le, 1) | (BinOp::Gt | BinOp::Ge, -1) => *has_hi = true,
-        (BinOp::Lt | BinOp::Le, -1) | (BinOp::Gt | BinOp::Ge, 1) => *has_lo = true,
-        _ => {}
-    };
-    if let Some(dir) = linear_var_sign(left, var_id)
-        && !expr_mentions_local(right, var_id)
-    {
-        apply(dir, has_lo, has_hi);
-    }
-    if let Some(dir) = linear_var_sign(right, var_id)
-        && !expr_mentions_local(left, var_id)
-    {
-        // `right` is on the RHS of `op`, which flips the bound direction.
-        apply(-dir, has_lo, has_hi);
-    }
-}
-
-fn linear_var_sign(expr: &TypedExpr, target: LocalId) -> Option<i8> {
-    match &expr.kind {
-        TypedExprKind::Local(id, _) if *id == target => Some(1),
-        TypedExprKind::Cast { expr: inner, .. } => linear_var_sign(inner, target),
-        TypedExprKind::Unary {
-            op: UnOp::Neg,
-            expr: inner,
-        } => linear_var_sign(inner, target).map(|s| -s),
-        TypedExprKind::Binary {
-            op: BinOp::Add,
-            left,
-            right,
-        } => {
-            if !expr_mentions_local(right, target) {
-                linear_var_sign(left, target)
-            } else if !expr_mentions_local(left, target) {
-                linear_var_sign(right, target)
-            } else {
-                None
-            }
-        }
-        TypedExprKind::Binary {
-            op: BinOp::Sub,
-            left,
-            right,
-        } => {
-            if !expr_mentions_local(right, target) {
-                linear_var_sign(left, target)
-            } else if !expr_mentions_local(left, target) {
-                linear_var_sign(right, target).map(|s| -s)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }

@@ -1,14 +1,80 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, GeneralTraits, Span};
-use bayleaf_syntax::Expr;
+use bayleaf_syntax::{Expr, Ident, TypeExpr};
 
 use crate::model::hir::{FieldHir, TypedDecreases};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
-use super::meta::{has_attr, is_inc};
+use super::meta::{ValidationMeta, has_attr, is_inc};
+
+/// Which types that are not classes can have traits as parents depends on `--general-traits`.
+pub(super) fn check_general_traits(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    opts: &DafnyOptions,
+    diags: &mut Vec<(Span, String)>,
+) {
+    let mut check = |kind: &str, name: &Ident, parents: &[TypeExpr], resolved: &[Ty]| {
+        if parents.is_empty() || is_inc(pending, name.span) {
+            return;
+        }
+        let is_enabled = match opts.general_traits {
+            GeneralTraits::Legacy => false,
+            GeneralTraits::Datatype => kind != "newtype",
+            GeneralTraits::Full => true,
+        };
+        if !is_enabled {
+            let msg = if kind == "newtype" {
+                "newtype extending traits is not fully supported (specifically, compilation of such types is not supported); to use them for verification only, use --general-traits=full".to_owned()
+            } else {
+                format!(
+                    "{kind} extending traits is not yet enabled by default; use --general-traits=datatype to enable it"
+                )
+            };
+            diags.push((name.span, msg));
+            return;
+        }
+        for (parent, ty) in parents.iter().zip(resolved) {
+            let is_reference = match ty {
+                Ty::Object { .. } => true,
+                Ty::Trait { id, .. } => meta.datatype_rules.is_reference_trait(*id),
+                _ => false,
+            };
+            if is_reference {
+                diags.push((
+                    parent.span(),
+                    format!(
+                        "{kind} is not allowed to extend '{ty}', because it is a reference type"
+                    ),
+                ));
+            }
+        }
+    };
+    for d in &pending.datatypes {
+        let kind = if d.decl.is_codatatype {
+            "codatatype"
+        } else {
+            "datatype"
+        };
+        if let Some(hir) = ctx.datatype(d.id) {
+            check(kind, &d.decl.name, &d.decl.extends, &hir.extends);
+        }
+    }
+    for n in &pending.newtypes {
+        if let Some(hir) = ctx.newtype(n.id) {
+            check("newtype", &n.decl.name, &n.decl.extends, &hir.extends);
+        }
+    }
+    for o in &pending.opaques {
+        if let Some(hir) = ctx.opaque(o.id) {
+            check("abstract type", &o.decl.name, &o.decl.extends, &hir.extends);
+        }
+    }
+}
 
 pub(super) fn validate_traits_and_overrides(
     ctx: &ResolverCtx,

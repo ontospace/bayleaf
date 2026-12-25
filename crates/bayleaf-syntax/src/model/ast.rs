@@ -329,6 +329,19 @@ pub enum TypeExpr {
     Infer(Span),
 }
 
+impl TypeExpr {
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Primitive(_, span)
+            | Self::Infer(span)
+            | Self::Named { span, .. }
+            | Self::Tuple { span, .. }
+            | Self::Arrow { span, .. } => *span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrowKind {
     Total,   // `~>`
@@ -790,11 +803,15 @@ pub enum Expr {
     As {
         expr: Box<Self>,
         ty: TypeExpr,
+        /// The keyword, which is where Dafny reports errors.
+        op_span: Span,
         span: Span,
     },
     Is {
         expr: Box<Self>,
         ty: TypeExpr,
+        /// The keyword, which is where Dafny reports errors.
+        op_span: Span,
         span: Span,
     },
     Member {
