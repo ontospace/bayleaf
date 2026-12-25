@@ -887,6 +887,31 @@ fn bug_a_001_a_for_loop_without_an_end_needs_a_measure() {
     }
 }
 
+/// Boogie counts each procedure that has a call or an assertion, also if nothing is left to prove.
+#[test]
+fn a_procedure_with_a_call_is_counted() {
+    let members = "method V()\nlemma L()\nlemma P(x: int)\ntype E = x: int | x > 3 witness 4\nmethod Op(e: E)\n";
+    for (src, verified) in [
+        ("method M() { V(); }", 2),
+        ("method M() { }", 1),
+        ("method M() { if false { V(); } }", 2),
+        ("method M() { return; V(); }", 2),
+        ("function F(): int { L(); 3 }", 2),
+        ("function F(): int { 3 }", 1),
+        ("method M() { var x := (L(); 3); }", 2),
+        ("class D { constructor () { V(); } }", 2),
+        ("method M() { var x: E := *; Op(x); }", 2),
+        ("method M(x: E) { Op(x); }", 2),
+    ] {
+        let (exit, out) = verify_src(&format!("{members}{src}"));
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+        assert!(
+            out.contains(&format!("{verified} verified, 0 errors")),
+            "{src}\n{out}"
+        );
+    }
+}
+
 /// A module that sees only the name of a type knows its declared type characteristics.
 #[test]
 fn an_exported_type_name_has_its_type_characteristics() {
@@ -935,6 +960,57 @@ fn a_variable_in_ghost_code_needs_only_a_nonempty_type() {
     ] {
         let (exit, out) = verify_src_with(&format!("type T(00)\n{body}"), &[flag]);
         assert_eq!(exit, ExitValue::VerificationError, "{body}\n{out}");
+    }
+}
+
+/// The interval analysis finds the same bounds as Boogie, whose thresholds also come from the
+/// negation of a condition, for integers of any size.
+#[test]
+fn bug_a_027_the_negation_of_a_condition_gives_thresholds() {
+    for src in [
+        "method M() decreases * { var x := 0; while true decreases * { if x > 10 { break; } x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 0; while true decreases * { if 10 < x { break; } x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 0; while true decreases * { if x == 11 { break; } x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 0; while true decreases * { if x != 10 { x := x + 1; } else { break; } } assert x == 10; }",
+        "method M() decreases * { var x := 0; while x < 10 decreases * { x := x + 1; } assert x == 10; }",
+        "method M() decreases * { var x := 0; while !(x > 10) decreases * { x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 20; while true decreases * { if x < 10 { break; } x := x - 1; } assert x == 9; }",
+        "method M() decreases * { var x := 20; while x > 10 decreases * { x := x - 1; } assert x == 10; }",
+        "method M() decreases * { var x := 0; while x < 10 decreases * { x := x + 1; if x > 5 { break; } } assert x <= 6; }",
+        "method M() decreases * { var x: nat := 0; while true decreases * { if x > 10 { break; } x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 100000000000000000000000000000000000000000; while x < 100000000000000000000000000000000000000010 decreases * { x := x + 1; } assert x == 100000000000000000000000000000000000000010; }",
+        "method M() decreases * { var x := 100000000000000000000000000000000000000000; while x != 7 decreases * { x := x + 1; } assert false; }",
+        "method M() decreases * { var x := 0; while !(10 < x) decreases * { x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 0; while !!(x < 11) decreases * { x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var j := 0; while true decreases * { if j > 10 { j := 0; } j := j + 1; assert j <= 11; } }",
+        "method M() decreases * { var j := 0; while true decreases * { if j > 10 && true { j := 0; } j := j + 1; assert j <= 11; } }",
+        "method M() decreases * { var j := 0; while true decreases * { j := if j > 10 then 0 else j + 1; assert j <= 11; } }",
+        "method M() decreases * { var j := 0; while true decreases * { if { case j > 10 => break; case j <= 10 => j := j + 1; } } assert j == 11; }",
+        "method M() decreases * { var j := 0; while decreases * { case j < 11 => j := j + 1; } assert j == 11; }",
+        "method M() decreases * { var x := 100000000000000000000000000000000000000000; while true decreases * { if x > 100000000000000000000000000000000000000010 { break; } x := x + 1; } assert x == 100000000000000000000000000000000000000011; }",
+        "method M() decreases * { var x := -100000000000000000000000000000000000000000; while x < -99999999999999999999999999999999999999990 decreases * { x := x + 1; } assert x == -99999999999999999999999999999999999999990; }",
+        "method M(b: bool) decreases * { var j := 0; while true decreases * { if { case b => j := 0; case j > 10 => break; case j <= 10 => j := j + 1; } } assert j == 11; }",
+        "method M(b: bool) decreases * { var j := 0; while decreases * { case b && j < 11 => j := j + 1; case !b && j < 12 => j := j + 1; } assert j <= 12; }",
+    ] {
+        let (exit, out) = verify_src(src);
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+    }
+    for src in [
+        "method M() decreases * { var x := 0; while true decreases * { if x >= 11 { break; } x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 0; while true decreases * { if !(x <= 10) { break; } x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 0; while x <= 10 decreases * { x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var x := 20; while x >= 10 decreases * { x := x - 1; } assert x == 9; }",
+        "method M() decreases * { var x := 0; while true decreases * { if x > 10 { break; } x := x + 2; } assert x <= 12; }",
+        "method M() decreases * { var x := 0; while true decreases * { if x > 10 { break; } x := x + 2; } assert x <= 100; }",
+        "method M() decreases * { var x := 1.0; while x < 10.0 decreases * { x := x + 1.0; } assert x <= 11.0; }",
+        "method M() decreases * { var x := 0; while true decreases * { if !(x > 10) { x := x + 1; } else { break; } } assert x == 11; }",
+        "method M() decreases * { var x := 0; while !(x >= 11) decreases * { x := x + 1; } assert x == 11; }",
+        "method M() decreases * { var j := 0; while true decreases * { match j > 10 { case true => break; case false => j := j + 1; } } assert j == 11; }",
+        "method M() decreases * { var j := 0; while true decreases * { assert j > 20 || true; if j <= 30 { j := j + 1; } else { break; } } assert j == 31; }",
+        "method M() decreases * { var x := 3.5; while true decreases * { if x > 10.0 { break; } x := x + 1.0; } assert x <= 11.0; }",
+    ] {
+        let (exit, out) = verify_src(src);
+        assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
     }
 }
 

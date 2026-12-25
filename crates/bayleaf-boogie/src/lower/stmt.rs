@@ -9,7 +9,9 @@ use bayleaf_resolve::{
 };
 use bayleaf_syntax::BinOp;
 
-use crate::ir::ast::{BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, TRACKER_PREFIX};
+use crate::ir::ast::{
+    AssertMeta, BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, TRACKER_PREFIX,
+};
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
@@ -1577,7 +1579,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 fbody.span,
                 None,
                 format!("return value might not satisfy type '{}'", f.return_ty),
-                "well-formedness",
+                AssertMeta::TYPE_CHECK,
             );
             body.push(BoogieCmd::Assert(meta, tc));
         }
@@ -1837,7 +1839,7 @@ fn emit_invariant_ref_assert(
             span,
             rel_span,
             format!("value might not satisfy type '{dst_ty}'"),
-            "well-formedness",
+            AssertMeta::TYPE_CHECK,
         );
         out.push(BoogieCmd::Assert(
             meta,
@@ -2322,7 +2324,7 @@ impl ProcBuilder<'_, '_> {
             arg.span,
             Some(p.span),
             format!("argument might not satisfy parameter type '{}'", c.ty),
-            "well-formedness",
+            AssertMeta::TYPE_CHECK,
         );
         out.push(BoogieCmd::Assert(meta, c.constraint));
     }
@@ -2369,7 +2371,9 @@ impl ProcBuilder<'_, '_> {
         wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
         for item in obs {
             match item {
-                WfItem::Assert(_, _, g) | WfItem::Assume(g) => out.push(BoogieCmd::Assume(g)),
+                WfItem::Assert(_, _, g) | WfItem::AssertType(_, _, g) | WfItem::Assume(g) => {
+                    out.push(BoogieCmd::Assume(g))
+                }
             }
         }
     }
@@ -2464,7 +2468,7 @@ impl ProcBuilder<'_, '_> {
                     return_span,
                     None,
                     format!("return value might not satisfy type '{rty}'"),
-                    "well-formedness",
+                    AssertMeta::TYPE_CHECK,
                 );
                 out.push(BoogieCmd::Assert(meta, tc));
             }
@@ -4240,7 +4244,7 @@ fn eval_parallel_rhs(
                 e.span,
                 rel_span,
                 format!("value might not satisfy type '{target_ty}'"),
-                "well-formedness",
+                AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
@@ -4450,7 +4454,7 @@ fn lower_var_decl_assign_init(
                     e.span,
                     Some(*vsp),
                     format!("value might not satisfy type '{vty}'"),
-                    "well-formedness",
+                    AssertMeta::TYPE_CHECK,
                 );
                 out.push(BoogieCmd::Assert(meta, tc));
             }
@@ -4480,7 +4484,7 @@ fn lower_var_decl_assign_init(
                             e.span,
                             Some(*vsp),
                             format!("value might not satisfy type '{vty}'"),
-                            "well-formedness",
+                            AssertMeta::TYPE_CHECK,
                         );
                         out.push(BoogieCmd::Assert(meta, tc));
                     }
@@ -4675,7 +4679,7 @@ fn lower_assign_single_rhs_expr(
             rspan,
             None,
             format!("value might not satisfy type '{ty}'"),
-            "well-formedness",
+            AssertMeta::TYPE_CHECK,
         );
         out.push(BoogieCmd::Assert(meta, tc));
     }
@@ -5119,7 +5123,7 @@ fn lower_assign_local_item(
                 *rhs_sp,
                 lsp,
                 format!("value might not satisfy type '{lty}'"),
-                "well-formedness",
+                AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
@@ -5133,7 +5137,7 @@ fn lower_assign_local_item(
                 e.span,
                 lsp,
                 format!("value might not satisfy type '{lty}'"),
-                "well-formedness",
+                AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
@@ -6493,7 +6497,7 @@ fn write_call_outs(
                 w.span,
                 None,
                 format!("value might not satisfy type '{}'", w.lhs_ty),
-                "well-formedness",
+                AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
@@ -8508,7 +8512,7 @@ fn emit_invariant_checks(
     out: &mut Vec<BoogieCmd>,
 ) {
     let check = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, Some(default_fuel()));
-    emit_loop_check(pb, inv.span, message, "invariant violation", check, out);
+    emit_loop_check(pb, inv.span, message, AssertMeta::INVARIANT, check, out);
 }
 
 fn lower_while_iter_branch(

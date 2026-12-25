@@ -9,32 +9,33 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use super::big_int::BigInt;
 use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort};
 
 /// Bounds of a value. For an integer: `lo <= v < hi`. For a real: `lo <= v <= hi`. For a Boolean:
-/// `lo` is 1 if the value is true, `hi` is 1 if it is false.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// `lo` is 0 if the value is true, `hi` is 0 if it is false.
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Bounds {
-    lo: Option<i128>,
-    hi: Option<i128>,
+    lo: Option<BigInt>,
+    hi: Option<BigInt>,
 }
 
 impl Bounds {
     const NONE: Self = Self { lo: None, hi: None };
     const TRUE: Self = Self {
-        lo: Some(1),
+        lo: Some(BigInt::zero()),
         hi: None,
     };
     const FALSE: Self = Self {
         lo: None,
-        hi: Some(1),
+        hi: Some(BigInt::zero()),
     };
 
-    const fn is_none(self) -> bool {
+    const fn is_none(&self) -> bool {
         self.lo.is_none() && self.hi.is_none()
     }
 
-    const fn swapped(self) -> Self {
+    fn swapped(self) -> Self {
         Self {
             lo: self.hi,
             hi: self.lo,
@@ -59,26 +60,36 @@ impl Bounds {
     }
 
     /// All values of `self` are values of `other`.
-    fn within(self, other: Self) -> bool {
-        other.lo.is_none_or(|o| self.lo.is_some_and(|s| o <= s))
-            && other.hi.is_none_or(|o| self.hi.is_some_and(|s| s <= o))
+    fn within(&self, other: &Self) -> bool {
+        let below = |a: &Option<BigInt>, b: &Option<BigInt>| holds(a, b, |a, b| a <= b);
+        (other.lo.is_none() || below(&other.lo, &self.lo))
+            && (other.hi.is_none() || below(&self.hi, &other.hi))
     }
 }
 
-fn both(
-    a: Option<i128>,
-    b: Option<i128>,
-    f: impl FnOnce(i128, i128) -> Option<i128>,
-) -> Option<i128> {
+fn both<T>(
+    a: Option<BigInt>,
+    b: Option<BigInt>,
+    f: impl FnOnce(BigInt, BigInt) -> Option<T>,
+) -> Option<T> {
     f(a?, b?)
 }
 
-fn add(a: Option<i128>, b: Option<i128>) -> Option<i128> {
-    both(a, b, i128::checked_add)
+/// Both bounds are known, and `test` is true for them.
+fn holds(
+    a: &Option<BigInt>,
+    b: &Option<BigInt>,
+    test: impl FnOnce(&BigInt, &BigInt) -> bool,
+) -> bool {
+    a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| test(a, b))
 }
 
-fn sub(a: Option<i128>, b: Option<i128>) -> Option<i128> {
-    both(a, b, i128::checked_sub)
+fn add(a: &Option<BigInt>, b: &BigInt) -> Option<BigInt> {
+    a.as_ref().map(|a| a.add(b))
+}
+
+fn sub(a: &Option<BigInt>, b: &BigInt) -> Option<BigInt> {
+    a.as_ref().map(|a| a.sub(b))
 }
 
 type VarId = usize;
@@ -92,7 +103,7 @@ fn state_below(a: &State, b: &State) -> bool {
         (_, None) => false,
         (Some(a), Some(b)) => b
             .iter()
-            .all(|(v, want)| a.get(v).is_some_and(|have| have.within(*want))),
+            .all(|(v, want)| a.get(v).is_some_and(|have| have.within(want))),
     }
 }
 
@@ -103,7 +114,7 @@ fn combine(a: &State, b: State, f: impl Fn(Bounds, Bounds) -> Bounds) -> State {
     Some(
         a.iter()
             .filter_map(|(v, x)| {
-                let joined = f(*x, *b.get(v)?);
+                let joined = f(x.clone(), b.get(v)?.clone());
                 (!joined.is_none()).then_some((*v, joined))
             })
             .collect(),
@@ -112,8 +123,8 @@ fn combine(a: &State, b: State, f: impl Fn(Bounds, Bounds) -> Bounds) -> State {
 
 /// Constants of the program at which widening stops before it gives up a bound.
 struct Thresholds {
-    down: BTreeSet<i128>,
-    up: BTreeSet<i128>,
+    down: BTreeSet<BigInt>,
+    up: BTreeSet<BigInt>,
 }
 
 impl Thresholds {
@@ -123,14 +134,14 @@ impl Thresholds {
                 if o <= n {
                     Some(o)
                 } else {
-                    self.down.range(..=n).next_back().copied()
+                    self.down.range(..=n).next_back().cloned()
                 }
             }),
             hi: both(old.hi, new.hi, |o, n| {
                 if n <= o {
                     Some(o)
                 } else {
-                    self.up.range(n..).next().copied()
+                    self.up.range(n..).next().cloned()
                 }
             }),
         }
@@ -296,6 +307,16 @@ impl<'a> Graph<'a> {
         (then_bb, else_bb)
     }
 
+    /// As `branch`, for the guard of a loop. Dafny writes `if (!guard) { break; }` and removes a
+    /// double negation, so the state in an iteration knows what `!c` says about `c`.
+    fn loop_branch(&mut self, guard: Option<&'a BoogieExpr>) -> (usize, usize) {
+        let Some(BoogieExpr::Unary(BUnOp::Not, inner)) = guard else {
+            return self.branch(guard);
+        };
+        let (done_bb, iter_bb) = self.branch(Some(inner));
+        (iter_bb, done_bb)
+    }
+
     fn find_scope(
         &self,
         label: Option<&String>,
@@ -342,7 +363,7 @@ impl<'a> Graph<'a> {
             self.edge(check, last);
             self.edge(skip, last);
             let last = self.seq(parts.before, last);
-            let (iter_bb, done_bb) = self.branch(parts.guard);
+            let (iter_bb, done_bb) = self.loop_branch(parts.guard);
             self.blocks[last].succs = vec![done_bb, iter_bb];
             let iter_end = self.seq(parts.iteration, iter_bb);
             self.edge(iter_end, head);
@@ -426,16 +447,16 @@ fn is_lit_wrapper(name: &str) -> bool {
 }
 
 /// The value of an integer literal without a `Lit` wrapper.
-fn raw_int(e: &BoogieExpr) -> Option<i128> {
+fn raw_int(e: &BoogieExpr) -> Option<BigInt> {
     match e {
-        BoogieExpr::IntLit(s) => s.parse().ok(),
-        BoogieExpr::Unary(BUnOp::Neg, inner) => raw_int(inner)?.checked_neg(),
+        BoogieExpr::IntLit(s) => BigInt::parse(s),
+        BoogieExpr::Unary(BUnOp::Neg, inner) => Some(raw_int(inner)?.neg()),
         _ => None,
     }
 }
 
 /// The value of an integer literal, with or without a `Lit` wrapper.
-fn wrapped_int(e: &BoogieExpr) -> Option<i128> {
+fn wrapped_int(e: &BoogieExpr) -> Option<BigInt> {
     match e {
         BoogieExpr::App(name, args) if is_lit_wrapper(name) && args.len() == 1 => raw_int(&args[0]),
         _ => raw_int(e),
@@ -456,7 +477,7 @@ fn not_equal_sides(e: &BoogieExpr) -> Option<(&BoogieExpr, &BoogieExpr)> {
 /// The integers around a real literal.
 fn real_bounds(text: &str) -> Bounds {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let Ok(floor) = whole.parse::<i128>() else {
+    let Some(floor) = BigInt::parse(whole) else {
         return Bounds::NONE;
     };
     if !fraction.chars().all(|c| c.is_ascii_digit()) {
@@ -464,17 +485,9 @@ fn real_bounds(text: &str) -> Bounds {
     }
     let is_whole = fraction.chars().all(|c| c == '0');
     Bounds {
+        hi: Some(floor.add(&BigInt::from(!is_whole))),
         lo: Some(floor),
-        hi: floor.checked_add(i128::from(!is_whole)),
     }
-}
-
-/// A check of a subset type or of a loop invariant. Boogie sees a type test or an implication
-/// there, and the analysis takes nothing from them.
-fn is_opaque_check(kind: &str, message: &str) -> bool {
-    kind == "invariant violation"
-        || message.contains("satisfy type")
-        || message.contains("satisfy parameter type")
 }
 
 impl<'a> Analysis<'a> {
@@ -527,14 +540,14 @@ impl<'a> Analysis<'a> {
             BoogieExpr::IntLit(_) => {
                 let n = raw_int(e);
                 Bounds {
+                    hi: add(&n, &BigInt::from(true)),
                     lo: n,
-                    hi: add(n, Some(1)),
                 }
             }
             BoogieExpr::RealLit(s) => real_bounds(s),
             BoogieExpr::Var(_) => self
                 .var(e)
-                .and_then(|(v, _)| state.get(&v).copied())
+                .and_then(|(v, _)| state.get(&v).cloned())
                 .unwrap_or_default(),
             BoogieExpr::App(name, args) if is_lit_wrapper(name) && args.len() == 1 => {
                 self.eval(&args[0], state)
@@ -542,10 +555,10 @@ impl<'a> Analysis<'a> {
             BoogieExpr::Unary(BUnOp::Not, inner) => self.eval(inner, state).swapped(),
             BoogieExpr::Unary(BUnOp::Neg, inner) => {
                 let b = self.eval(inner, state);
-                let zero = Some(i128::from(!self.has_sort(inner, &BoogieSort::Real)));
+                let unit = BigInt::from(!self.has_sort(inner, &BoogieSort::Real));
                 Bounds {
-                    lo: sub(zero, b.hi),
-                    hi: sub(zero, b.lo),
+                    lo: b.hi.map(|hi| unit.sub(&hi)),
+                    hi: b.lo.map(|lo| unit.sub(&lo)),
                 }
             }
             BoogieExpr::Binary(op, l, r) => self.eval_binary(*op, l, r, state),
@@ -583,8 +596,7 @@ impl<'a> Analysis<'a> {
             }
         }
         // The exclusive upper bound of an integer is one more than its largest value.
-        let unit = i128::from(!is_real);
-        let less = |x: Option<i128>, y: Option<i128>| both(x, y, |x, y| (x < y).then_some(1));
+        let unit = BigInt::from(!is_real);
         let truth = |yes: bool, no: bool| {
             if yes {
                 Bounds::TRUE
@@ -607,10 +619,10 @@ impl<'a> Analysis<'a> {
                 a.hi.is_some() || b.lo.is_some(),
                 a.lo.is_some() && b.hi.is_some(),
             ),
-            BBinOp::Equiv => Self::eval_equal(true, is_real, a, b),
+            BBinOp::Equiv => Self::eval_equal(true, is_real, &a, &b),
             BBinOp::Eq | BBinOp::Neq => {
                 let is_bool = self.has_sort(left, &BoogieSort::Bool);
-                let equal = Self::eval_equal(is_bool, is_real, a, b);
+                let equal = Self::eval_equal(is_bool, is_real, &a, &b);
                 if op == BBinOp::Eq {
                     equal
                 } else {
@@ -621,41 +633,37 @@ impl<'a> Analysis<'a> {
             BBinOp::Ge => self.eval_binary(BBinOp::Le, right, left, state),
             // The largest value of `a` is `a.hi - unit`.
             BBinOp::Lt => truth(
-                less(sub(a.hi, Some(unit)), b.lo).is_some(),
-                both(b.hi, a.lo, |x, y| (x - unit <= y).then_some(1)).is_some(),
+                holds(&a.hi, &b.lo, |x, y| x.sub(&unit) < *y),
+                holds(&b.hi, &a.lo, |x, y| x.sub(&unit) <= *y),
             ),
             BBinOp::Le => truth(
-                both(a.hi, b.lo, |x, y| (x - unit <= y).then_some(1)).is_some(),
-                less(sub(b.hi, Some(unit)), a.lo).is_some(),
+                holds(&a.hi, &b.lo, |x, y| x.sub(&unit) <= *y),
+                holds(&b.hi, &a.lo, |x, y| x.sub(&unit) < *y),
             ),
             BBinOp::Add => Bounds {
-                lo: add(a.lo, b.lo),
-                hi: sub(add(a.hi, b.hi), Some(unit)),
+                lo: both(a.lo, b.lo, |x, y| Some(x.add(&y))),
+                hi: both(a.hi, b.hi, |x, y| Some(x.add(&y).sub(&unit))),
             },
             BBinOp::Sub => Bounds {
-                lo: add(sub(a.lo, b.hi), Some(unit)),
-                hi: sub(a.hi, b.lo),
+                lo: both(a.lo, b.hi, |x, y| Some(x.sub(&y).add(&unit))),
+                hi: both(a.hi, b.lo, |x, y| Some(x.sub(&y))),
             },
             // Dafny writes integer `*`, `/` and `%` as functions. Boogie also has an upper bound
             // for the product of two reals with negative lower bounds. That bound is wrong (-2.0
             // is a lower bound of 100.0), so it is not here.
             BBinOp::Mul if is_real => match (a.lo, b.lo) {
-                (Some(x), Some(y)) if 0 <= x && 0 <= y => Bounds {
-                    lo: x.checked_mul(y),
-                    hi: both(a.hi, b.hi, i128::checked_mul),
+                (Some(x), Some(y)) if !x.is_negative() && !y.is_negative() => Bounds {
+                    lo: Some(x.mul(&y)),
+                    hi: both(a.hi, b.hi, |x, y| Some(x.mul(&y))),
                 },
                 _ => Bounds::NONE,
             },
+            // The bound 0 also holds for a divisor from 0 on: division by zero is an error that
+            // Dafny reports before this value is used.
             BBinOp::RealDiv => match (a.lo, b.lo) {
-                (Some(x), Some(y)) if 0 <= x && 0 < y => Bounds {
-                    lo: Some(0),
-                    hi: a.hi,
-                },
-                // The bound 0 also holds for a divisor from 0 on: division by zero is an error
-                // that Dafny reports before this value is used.
-                (Some(x), Some(0)) if 0 <= x => Bounds {
-                    lo: Some(0),
-                    hi: None,
+                (Some(x), Some(y)) if !x.is_negative() && !y.is_negative() => Bounds {
+                    lo: Some(BigInt::zero()),
+                    hi: if y.is_zero() { None } else { a.hi },
                 },
                 _ => Bounds::NONE,
             },
@@ -663,7 +671,7 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    fn eval_equal(is_bool: bool, is_real: bool, a: Bounds, b: Bounds) -> Bounds {
+    fn eval_equal(is_bool: bool, is_real: bool, a: &Bounds, b: &Bounds) -> Bounds {
         if is_bool {
             return if (a.lo.is_some() && b.lo.is_some()) || (a.hi.is_some() && b.hi.is_some()) {
                 Bounds::TRUE
@@ -673,11 +681,8 @@ impl<'a> Analysis<'a> {
                 Bounds::NONE
             };
         }
-        let apart = |x: Bounds, y: Bounds| {
-            both(x.hi, y.lo, |h, l| {
-                (if is_real { h < l } else { h <= l }).then_some(1)
-            })
-            .is_some()
+        let apart = |x: &Bounds, y: &Bounds| {
+            holds(&x.hi, &y.lo, |h, l| if is_real { h < l } else { h <= l })
         };
         if apart(a, b) || apart(b, a) {
             Bounds::FALSE
@@ -694,13 +699,13 @@ impl<'a> Analysis<'a> {
         if bounds.is_none() {
             return Some(vars);
         }
-        let met = vars.get(&v).copied().unwrap_or_default().meet(bounds);
+        let met = vars.get(&v).cloned().unwrap_or_default().meet(bounds);
         let is_real = *sort == BoogieSort::Real;
-        if both(met.lo, met.hi, |lo, hi| {
-            (if is_real { hi < lo } else { hi <= lo }).then_some(1)
-        })
-        .is_some()
-        {
+        if holds(
+            &met.lo,
+            &met.hi,
+            |lo, hi| if is_real { hi < lo } else { hi <= lo },
+        ) {
             return None;
         }
         vars.insert(v, met);
@@ -750,7 +755,7 @@ impl<'a> Analysis<'a> {
         // Both sides use the state before this constraint.
         let (left, right) = (self.eval(l, &vars), self.eval(r, &vars));
         let (lvar, rvar) = (self.var(l), self.var(r));
-        let unit = |sort: &BoogieSort| Some(i128::from(*sort != BoogieSort::Real));
+        let unit = |sort: &BoogieSort| BigInt::from(*sort != BoogieSort::Real);
         match op {
             // Boogie does not use the value of the left side for a variable on the right side.
             BBinOp::Eq | BBinOp::Equiv => match lvar {
@@ -765,13 +770,13 @@ impl<'a> Analysis<'a> {
                     let Some((v, sort)) = var else {
                         return Bounds::NONE;
                     };
-                    if *sort == BoogieSort::Real || !is_single(other, false) {
+                    if *sort == BoogieSort::Real || !is_single(&other, false) {
                         return Bounds::NONE;
                     }
-                    let known = vars.get(&v).copied().unwrap_or_default();
+                    let known = vars.get(&v).cloned().unwrap_or_default();
                     if known.lo.is_some() && known.lo == other.lo {
                         Bounds {
-                            lo: add(known.lo, Some(1)),
+                            lo: add(&known.lo, &BigInt::from(true)),
                             hi: None,
                         }
                     } else if known.hi.is_some() && known.hi == other.hi {
@@ -801,15 +806,15 @@ impl<'a> Analysis<'a> {
                     if op == BBinOp::Lt {
                         unit(sort)
                     } else {
-                        Some(0)
+                        BigInt::zero()
                     }
                 };
                 if let Some((v, sort)) = rvar {
-                    let lo = add(left.lo, strict(sort));
+                    let lo = add(&left.lo, &strict(sort));
                     state = Self::restrict(state, v, sort, Bounds { lo, hi: None });
                 }
                 if let Some((v, sort)) = lvar {
-                    let hi = sub(right.hi, strict(sort));
+                    let hi = sub(&right.hi, &strict(sort));
                     state = Self::restrict(state, v, sort, Bounds { lo: None, hi });
                 }
                 state
@@ -862,7 +867,7 @@ impl<'a> Analysis<'a> {
             Step::Guard(e, true) => self.assume(state, e),
             Step::Guard(e, false) => self.assume_not(state, e),
             Step::Cmd(BoogieCmd::Assert(meta, e)) => {
-                if is_opaque_check(meta.kind, &meta.message) {
+                if meta.has_opaque_condition() {
                     state
                 } else {
                     self.assume(state, e)
@@ -944,11 +949,12 @@ impl<'a> Analysis<'a> {
                 BoogieSort::Int | BoogieSort::Real => {
                     let is_real = **sort == BoogieSort::Real;
                     let number = |n| literal(n, is_real);
-                    match (bounds.lo, bounds.hi) {
-                        (Some(lo), _) if is_single(*bounds, is_real) => {
+                    match (&bounds.lo, &bounds.hi) {
+                        (Some(lo), _) if is_single(bounds, is_real) => {
                             BoogieExpr::eq(var, number(lo))
                         }
                         (lo, hi) => {
+                            let (lo, hi) = (lo.as_ref(), hi.as_ref());
                             let upper = if is_real { BBinOp::Le } else { BBinOp::Lt };
                             let lo =
                                 lo.map(|n| BoogieExpr::bin(BBinOp::Le, number(n), var.clone()));
@@ -968,21 +974,20 @@ impl<'a> Analysis<'a> {
 }
 
 /// The bounds admit one value only.
-fn is_single(b: Bounds, is_real: bool) -> bool {
-    both(b.lo, b.hi, |lo, hi| {
-        (add(Some(lo), Some(i128::from(!is_real))) == Some(hi)).then_some(1)
+fn is_single(b: &Bounds, is_real: bool) -> bool {
+    holds(&b.lo, &b.hi, |lo, hi| {
+        lo.add(&BigInt::from(!is_real)) == *hi
     })
-    .is_some()
 }
 
-fn literal(n: i128, is_real: bool) -> BoogieExpr {
-    let digits = n.unsigned_abs().to_string();
+fn literal(n: &BigInt, is_real: bool) -> BoogieExpr {
+    let digits = n.abs().to_string();
     let abs = if is_real {
         BoogieExpr::RealLit(format!("{digits}.0"))
     } else {
         BoogieExpr::IntLit(digits)
     };
-    if n < 0 {
+    if n.is_negative() {
         BoogieExpr::Unary(BUnOp::Neg, Box::new(abs))
     } else {
         abs
@@ -992,8 +997,8 @@ fn literal(n: i128, is_real: bool) -> BoogieExpr {
 impl Thresholds {
     fn collect(cmds: &[BoogieCmd], opaque_arithmetic: bool) -> Self {
         let mut out = Self {
-            down: BTreeSet::from([-1, 0, 1]),
-            up: BTreeSet::from([0, 1]),
+            down: BTreeSet::from([-1, 0, 1].map(BigInt::from)),
+            up: BTreeSet::from([0, 1].map(BigInt::from)),
         };
         out.cmds(cmds, opaque_arithmetic);
         out
@@ -1011,12 +1016,26 @@ impl Thresholds {
                 } => {
                     if let Some(c) = cond {
                         self.expr(c, opaque);
+                        self.negation(c, opaque);
+                    } else {
+                        // The cases of an `if` statement. Dafny adds a last branch that assumes the
+                        // negation of each guard.
+                        for branch in [then_cmds, else_cmds] {
+                            if let Some(BoogieCmd::Assume(guard)) = branch.first() {
+                                self.negation(guard, opaque);
+                            }
+                        }
                     }
                     self.cmds(then_cmds, opaque);
                     self.cmds(else_cmds, opaque);
                 }
-                BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => {
+                BoogieCmd::Block(body) => self.cmds(body, opaque),
+                BoogieCmd::LoopScope { body, .. } => {
                     self.cmds(body, opaque);
+                    let guard = split_loop_body(body).and_then(|parts| parts.guard);
+                    if let Some(BoogieExpr::Unary(BUnOp::Not, inner)) = guard {
+                        self.negation(inner, opaque);
+                    }
                 }
                 BoogieCmd::Label(_, inner) => self.cmds(std::slice::from_ref(inner), opaque),
                 BoogieCmd::Havoc(_)
@@ -1033,7 +1052,7 @@ impl Thresholds {
     /// without a wrapper here.
     fn expr(&mut self, e: &BoogieExpr, opaque: bool) {
         if let Some((l, r)) = not_equal_sides(e) {
-            self.relation(BBinOp::Neq, l, r);
+            self.relation(BBinOp::Neq, l, r, true);
             self.expr(l, opaque);
             self.expr(r, opaque);
             return;
@@ -1042,7 +1061,8 @@ impl Thresholds {
             BoogieExpr::Binary(op, l, r) => {
                 let is_order = matches!(op, BBinOp::Lt | BBinOp::Le | BBinOp::Gt | BBinOp::Ge);
                 if !(opaque && is_order) {
-                    self.relation(*op, l, r);
+                    let is_bare = matches!(op, BBinOp::Lt | BBinOp::Gt | BBinOp::Neq);
+                    self.relation(*op, l, r, is_bare);
                 }
                 self.expr(l, opaque);
                 self.expr(r, opaque);
@@ -1078,43 +1098,50 @@ impl Thresholds {
         }
     }
 
-    fn relation(&mut self, op: BBinOp, l: &BoogieExpr, r: &BoogieExpr) {
-        let mut add_all = |down: &[Option<i128>], up: &[Option<i128>]| {
-            self.down.extend(down.iter().flatten());
-            self.up.extend(up.iter().flatten());
-        };
-        let near = |k: i128, d: i128| k.checked_add(d);
+    /// Adds the literals of the negation of `cond`, which Boogie assumes in the other branch. It
+    /// writes `!(a < b)` as `b <= a`, which gives other thresholds.
+    fn negation(&mut self, cond: &BoogieExpr, opaque: bool) {
+        match cond {
+            BoogieExpr::Binary(op, l, r) if !opaque => match op {
+                BBinOp::Lt => self.relation(BBinOp::Le, r, l, true),
+                BBinOp::Gt => self.relation(BBinOp::Le, l, r, true),
+                BBinOp::Le => self.relation(BBinOp::Lt, r, l, false),
+                BBinOp::Ge => self.relation(BBinOp::Lt, l, r, false),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// `is_bare` is true if Dafny writes the literals of this relation without a wrapper.
+    fn relation(&mut self, op: BBinOp, l: &BoogieExpr, r: &BoogieExpr, is_bare: bool) {
+        let int = |e| if is_bare { wrapped_int(e) } else { raw_int(e) };
+        let near = |k: &BigInt, d: i8| k.add(&BigInt::from(d));
         match op {
             BBinOp::Eq | BBinOp::Neq => {
-                for side in [l, r] {
-                    let k = if op == BBinOp::Eq {
-                        raw_int(side)
-                    } else {
-                        wrapped_int(side)
-                    };
-                    if let Some(k) = k {
-                        add_all(&[near(k, -1), Some(k)], &[near(k, 1), near(k, 2)]);
-                    }
+                for k in [l, r].into_iter().filter_map(int) {
+                    self.up.extend([near(&k, 1), near(&k, 2)]);
+                    self.down.extend([near(&k, -1), k]);
                 }
             }
             BBinOp::Le => {
-                if let Some(k) = raw_int(l) {
-                    add_all(&[near(k, -1), Some(k)], &[]);
+                if let Some(k) = int(l) {
+                    self.down.extend([near(&k, -1), k]);
                 }
-                if let Some(k) = raw_int(r) {
-                    add_all(&[], &[near(k, 1), near(k, 2)]);
+                if let Some(k) = int(r) {
+                    self.up.extend([near(&k, 1), near(&k, 2)]);
                 }
             }
             BBinOp::Lt => {
-                if let Some(k) = wrapped_int(l) {
-                    add_all(&[Some(k), near(k, 1)], &[]);
+                if let Some(k) = int(l) {
+                    self.down.extend([near(&k, 1), k]);
                 }
-                if let Some(k) = wrapped_int(r) {
-                    add_all(&[], &[Some(k), near(k, 1)]);
+                if let Some(k) = int(r) {
+                    self.up.extend([near(&k, 1), k]);
                 }
             }
-            BBinOp::Ge => self.relation(BBinOp::Le, r, l),
-            BBinOp::Gt => self.relation(BBinOp::Lt, r, l),
+            BBinOp::Ge => self.relation(BBinOp::Le, r, l, is_bare),
+            BBinOp::Gt => self.relation(BBinOp::Lt, r, l, is_bare),
             _ => {}
         }
     }
@@ -1220,20 +1247,27 @@ pub(super) fn assume_loop_bounds(proc: &mut BoogieProc, opaque_arithmetic: bool)
 mod tests {
     use super::*;
 
-    fn range(lo: Option<i128>, hi: Option<i128>) -> Bounds {
-        Bounds { lo, hi }
+    fn ints<const N: usize>(values: [i8; N]) -> BTreeSet<BigInt> {
+        BTreeSet::from(values.map(BigInt::from))
+    }
+
+    fn range(lo: Option<i8>, hi: Option<i8>) -> Bounds {
+        Bounds {
+            lo: lo.map(BigInt::from),
+            hi: hi.map(BigInt::from),
+        }
     }
 
     #[test]
     fn widening_stops_at_the_next_constant() {
         let thresholds = Thresholds {
-            down: BTreeSet::from([-1, 0, 1]),
-            up: BTreeSet::from([0, 1, 10, 11]),
+            down: ints([-1, 0, 1]),
+            up: ints([0, 1, 10, 11]),
         };
-        let old = range(Some(0), Some(1));
-        assert!(thresholds.widen(old, range(Some(0), Some(2))) == range(Some(0), Some(10)));
-        assert!(thresholds.widen(old, range(Some(0), Some(12))) == range(Some(0), None));
-        assert!(thresholds.widen(old, range(Some(-5), Some(1))) == range(None, Some(1)));
+        let old = || range(Some(0), Some(1));
+        assert!(thresholds.widen(old(), range(Some(0), Some(2))) == range(Some(0), Some(10)));
+        assert!(thresholds.widen(old(), range(Some(0), Some(12))) == range(Some(0), None));
+        assert!(thresholds.widen(old(), range(Some(-5), Some(1))) == range(None, Some(1)));
     }
 
     #[test]
@@ -1243,9 +1277,22 @@ mod tests {
             let e = BoogieExpr::bin(op, BoogieExpr::var("x"), wrapped());
             Thresholds::collect(&[BoogieCmd::Assume(e)], false).up
         };
-        assert_eq!(collect(BBinOp::Lt), BTreeSet::from([0, 1, 7, 8]));
-        assert_eq!(collect(BBinOp::Neq), BTreeSet::from([0, 1, 8, 9]));
-        assert_eq!(collect(BBinOp::Le), BTreeSet::from([0, 1]));
+        assert_eq!(collect(BBinOp::Lt), ints([0, 1, 7, 8]));
+        assert_eq!(collect(BBinOp::Neq), ints([0, 1, 8, 9]));
+        assert_eq!(collect(BBinOp::Le), ints([0, 1]));
+    }
+
+    #[test]
+    fn the_negation_of_a_condition_gives_thresholds() {
+        let bare = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(10), BoogieExpr::var("x"));
+        let branch = BoogieCmd::If {
+            cond: Some(bare),
+            then_cmds: Vec::new(),
+            else_cmds: Vec::new(),
+        };
+        let found = Thresholds::collect(&[branch], false);
+        assert_eq!(found.up, ints([0, 1, 11, 12]));
+        assert_eq!(found.down, ints([-1, 0, 1, 10, 11]));
     }
 
     #[test]

@@ -6,7 +6,9 @@ use bayleaf_resolve::{
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
-use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
+use crate::ir::ast::{
+    AssertMeta, BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort,
+};
 use crate::lower::expr::{
     LoweredOperand, combine_binary, emit_wf_cmds, lower_expr, lower_observed, wf_expr,
 };
@@ -3468,7 +3470,7 @@ fn emit_witness_wf_proc(
                     w_expr.span,
                     None,
                     format!("trying witness: value of expression might not satisfy type '{base}'"),
-                    "witness well-formedness",
+                    AssertMeta::TYPE_CHECK,
                 );
                 cmds.push(BoogieCmd::Assert(meta, tc));
             }
@@ -3594,7 +3596,7 @@ fn emit_const_type_constraint(
             expr.span,
             None,
             format!("constant initializer must satisfy type '{ty}'"),
-            "well-formedness",
+            AssertMeta::TYPE_CHECK,
         );
         cmds.push(BoogieCmd::Assert(meta, tc));
     }

@@ -195,6 +195,19 @@ pub struct AssertMeta {
     pub is_focus: bool,
 }
 
+impl AssertMeta {
+    /// The kind of a check that a value has a type.
+    pub const TYPE_CHECK: &'static str = "type check";
+    /// The kind of a check of a loop invariant.
+    pub const INVARIANT: &'static str = "invariant violation";
+
+    /// Boogie sees a type test or an implication here, not the condition.
+    #[must_use]
+    pub fn has_opaque_condition(&self) -> bool {
+        self.kind == Self::TYPE_CHECK || self.kind == Self::INVARIANT
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoogieCmd {
     Assert(AssertMeta, BoogieExpr),

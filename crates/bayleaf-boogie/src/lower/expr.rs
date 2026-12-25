@@ -6334,6 +6334,8 @@ pub(crate) fn ty_contains_type_param(ty: &Ty) -> bool {
 #[derive(Debug, Clone)]
 pub enum WfItem {
     Assert(Span, String, BoogieExpr),
+    /// A value has a type.
+    AssertType(Span, String, BoogieExpr),
     Assume(BoogieExpr),
 }
 
@@ -6341,6 +6343,7 @@ impl WfItem {
     pub(super) fn map_expr(self, f: impl FnOnce(BoogieExpr) -> BoogieExpr) -> Self {
         match self {
             Self::Assert(sp, msg, g) => Self::Assert(sp, msg, f(g)),
+            Self::AssertType(sp, msg, g) => Self::AssertType(sp, msg, f(g)),
             Self::Assume(g) => Self::Assume(f(g)),
         }
     }
@@ -6355,6 +6358,10 @@ pub fn emit_wf_cmds(
         match item {
             WfItem::Assert(sp, msg, g) => {
                 let meta = ctx.alloc_assert(sp, None, msg, "well-formedness");
+                out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
+            }
+            WfItem::AssertType(sp, msg, g) => {
+                let meta = ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::TYPE_CHECK);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
             WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
@@ -6486,13 +6493,10 @@ pub(super) fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) 
                     None => a,
                 });
             }
-            WfItem::Assert(sp, msg, g) => {
-                let guarded = match &guard {
-                    Some(p) => BoogieExpr::implies(p.clone(), g),
-                    None => g,
-                };
-                out.push(WfItem::Assert(sp, msg, guarded));
-            }
+            check => out.push(match &guard {
+                Some(p) => check.map_expr(|g| BoogieExpr::implies(p.clone(), g)),
+                None => check,
+            }),
         }
     }
 }
@@ -6699,7 +6703,9 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
     wf_expr_inner(ctx, expr, env, current_fn, fuel, &mut obs);
     for item in obs {
         match item {
-            WfItem::Assert(_, _, g) | WfItem::Assume(g) => out.push(WfItem::Assume(g)),
+            WfItem::Assert(_, _, g) | WfItem::AssertType(_, _, g) | WfItem::Assume(g) => {
+                out.push(WfItem::Assume(g))
+            }
         }
     }
 }
@@ -7402,7 +7408,7 @@ fn wf_let_tuple<S: BuildHasher + Clone>(
         );
         let unboxed = ctx.unbox_expr(proj, &v.ty);
         if let Some(tc) = ctx.type_constraint(&unboxed, &v.ty) {
-            out.push(WfItem::Assert(
+            out.push(WfItem::AssertType(
                 r0.span,
                 format!("value might not satisfy type '{}'", v.ty),
                 BoogieExpr::Let(vec![(tup_name.clone(), lr.clone())], Box::new(tc)),
@@ -7477,7 +7483,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
             let lr = lower_expr(ctx, r, env, None);
             let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &v.ty);
             if let Some(tc) = ctx.value_constraint(&coerced, r, &v.ty) {
-                out.push(WfItem::Assert(
+                out.push(WfItem::AssertType(
                     r.span,
                     format!("value might not satisfy type '{}'", v.ty),
                     tc,
@@ -7968,7 +7974,7 @@ fn wf_argument_type(
         out.push(if c.is_known {
             WfItem::Assume(c.constraint)
         } else {
-            WfItem::Assert(a.span, format!("{message} '{}'", c.ty), c.constraint)
+            WfItem::AssertType(a.span, format!("{message} '{}'", c.ty), c.constraint)
         });
     }
 }
