@@ -4073,7 +4073,7 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
         if !decl.characteristics.is_empty() {
             ctx.program.type_characteristics.insert(
                 id,
-                crate::TypeCharacteristics {
+                crate::model::hir::TypeCharacteristics {
                     is_no_ref: has(TypeCharacteristic::NoReference),
                     is_auto_init: has(TypeCharacteristic::AutoInit),
                     is_nonempty: has(TypeCharacteristic::NonEmpty),
