@@ -2239,6 +2239,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
 
 fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(format!("{}n", clean_js_int_lit(s))),
         TypedExprKind::RealLit(s) => Ok(format!("_dafny.realFromStr(\"{}\")", decimal_digits(s))),
@@ -2248,7 +2249,7 @@ fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
         )),
         TypedExprKind::StringLit(s, raw_units) => Ok(js_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             js_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(g.this_name().to_owned()),

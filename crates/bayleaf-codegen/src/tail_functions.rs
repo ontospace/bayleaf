@@ -218,6 +218,7 @@ fn first_call(
     TypedExpr {
         kind: TypedExprKind::FunctionCall {
             func: helper.id,
+            owner_args: Vec::new(),
             type_args,
             receiver,
             prefix_k: None,
@@ -402,6 +403,7 @@ impl Rewrite<'_> {
             } if analysis.is_self_call(expr) => {
                 let call = |acc: Option<&TypedExpr>| TypedExprKind::FunctionCall {
                     func: self.helper,
+                    owner_args: Vec::new(),
                     type_args: type_args.clone(),
                     receiver: receiver.clone(),
                     prefix_k: prefix_k.clone(),

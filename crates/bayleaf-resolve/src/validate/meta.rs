@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, Span};
@@ -98,6 +99,8 @@ pub(super) struct ValidationMeta {
     pub(super) tp_chars: HashMap<u32, TypeCharReq>,
     pub(super) opaque_chars: HashMap<DefId, TypeCharReq>,
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
+    /// Filled by the ghost checks, see `ResolvedProgram::ghost_frames`.
+    pub(super) ghost_frames: RefCell<HashSet<Span>>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     pub(super) module_spans: ModuleSpans,
@@ -172,6 +175,14 @@ fn populate_tp_meta(
 }
 
 impl ValidationMeta {
+    pub(super) fn ghost_witnesses(&self) -> HashSet<DefId> {
+        let witnesses = self.subset_witness.iter().chain(&self.newtype_witness);
+        witnesses
+            .filter(|(_, kind)| matches!(kind, WitnessKind::Ghost))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Records the modules of `errors`, which come from a stage before the ghost check.
     pub(super) fn fail_modules(&mut self, errors: &[(Span, String)]) {
         let modules = errors
@@ -644,6 +655,7 @@ impl ValidationMeta {
                 )
             }),
             subset_witness,
+            ghost_frames: RefCell::default(),
             newtype_witness,
             module_spans: pending.module_spans.clone(),
             failed_modules: (ctx.diagnostics.iter())
@@ -720,7 +732,7 @@ fn constraint_expr_uses_ghost(
                 return;
             }
             match &expr.kind {
-                TypedExprKind::ConstRef(cid, _, _) if self.ghost_consts.contains(cid) => {
+                TypedExprKind::ConstRef(cid, _, _, _) if self.ghost_consts.contains(cid) => {
                     self.found = true;
                 }
                 TypedExprKind::FunctionCall { func, .. }
@@ -763,6 +775,7 @@ fn constraint_expr_uses_ghost(
                 TypedExprKind::Old { .. }
                 | TypedExprKind::Fresh { .. }
                 | TypedExprKind::Allocated(_)
+                | TypedExprKind::Assigned(_)
                 | TypedExprKind::Unchanged { .. } => {
                     self.found = true;
                 }

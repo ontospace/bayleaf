@@ -1360,6 +1360,8 @@ fn emit_stmt_inner(
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => Ok(()),
@@ -2114,6 +2116,7 @@ fn py_default_datatype(
 
 pub(crate) fn py_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "True" } else { "False" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_py_int_lit(s)),
         TypedExprKind::RealLit(s) => Ok(format!("_dafny_real_from_str(\"{}\")", decimal_digits(s))),
@@ -2123,7 +2126,7 @@ pub(crate) fn py_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, Str
         )),
         TypedExprKind::StringLit(s, raw_units) => Ok(py_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             py_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(g.this_name().to_owned()),

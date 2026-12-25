@@ -2273,6 +2273,7 @@ fn cs_default_datatype(
 
 pub(crate) fn cs_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("(object?)True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(format!("(object?){b}")),
         TypedExprKind::IntLit(s) => Ok(clean_cs_int_lit(s)),
         TypedExprKind::RealLit(s) => Ok(format!("DafnyReal.FromStr(\"{}\")", decimal_digits(s))),
@@ -2285,7 +2286,7 @@ pub(crate) fn cs_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Str
         }
         TypedExprKind::StringLit(s, raw_units) => Ok(cs_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             cs_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(g.this_override.as_deref().unwrap_or("this").to_owned()),

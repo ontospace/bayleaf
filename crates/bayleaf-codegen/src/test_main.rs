@@ -154,6 +154,7 @@ fn call_stmts(
     });
     stmts.push(stmt(TypedStmtKind::MethodCall {
         method: method.id,
+        owner_args: Vec::new(),
         type_args: Vec::new(),
         receiver: None,
         prefix_k: None,
@@ -187,6 +188,7 @@ fn is_failure_call(cp: &CompiledProgram<'_>, result: &TypedExpr) -> Option<Typed
     Some(TypedExpr {
         kind: TypedExprKind::FunctionCall {
             func: func.id,
+            owner_args: Vec::new(),
             type_args: Vec::new(),
             receiver: Some(Box::new(result.clone())),
             prefix_k: None,

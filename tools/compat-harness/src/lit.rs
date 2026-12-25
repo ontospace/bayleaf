@@ -290,8 +290,10 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             {
                 extra_flags.push("--allow-warnings".to_owned());
             }
-            if expects_verify_err && !has_flag(&extra_flags, "--verification-time-limit") {
-                extra_flags.push("--verification-time-limit:5".to_owned());
+            if !has_flag(&extra_flags, "--verification-time-limit") {
+                // lit.site.cfg gives each proof 300 s. An expected failure needs no long search.
+                let limit = if expects_verify_err { 5 } else { 300 };
+                extra_flags.push(format!("--verification-time-limit:{limit}"));
             }
             items.push(LitVerifyItem {
                 suite,
@@ -479,9 +481,8 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
         println!("  {count:>4}  {bucket}");
     }
     if !failures.is_empty() {
-        let shown = failures.len().min(50);
-        println!("First {shown} failures:");
-        for (rel, bucket) in failures.iter().take(shown) {
+        println!("All {} failures:", failures.len());
+        for (rel, bucket) in &failures {
             println!("  {rel} -> {bucket}");
         }
     }
@@ -743,10 +744,7 @@ pub fn run_comp_lit(
         );
         if !failed_names.is_empty() {
             any_failed = true;
-            println!(
-                "  First failures ({target}): {}",
-                failed_names[..failed_names.len().min(10)].join(", ")
-            );
+            println!("  Failures ({target}): {}", failed_names.join(", "));
         }
     }
     if any_failed && !allow_failures {

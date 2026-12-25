@@ -380,7 +380,7 @@ fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
     impl HirVisitor for DeclRefCollector<'_> {
         fn visit_expr(&mut self, expr: &TypedExpr) {
             match &expr.kind {
-                TypedExprKind::ConstRef(id, _, _) => self.out.push(*id),
+                TypedExprKind::ConstRef(id, _, _, _) => self.out.push(*id),
                 TypedExprKind::FunctionCall {
                     func, type_args, ..
                 } => {

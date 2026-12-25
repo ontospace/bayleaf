@@ -1208,7 +1208,7 @@ ghost function BadFib(): Stream<int> {
 #[test]
 fn lambda_canon_ctor_fresh_and_rank_regressions() {
     assert_verify_ok(
-        &[],
+        &["--relax-definite-assignment"],
         r"
 datatype M<A> = Wrap(val: A)
 function ApplyFn<A, B>(m: M<A>, f: A -> M<B>): M<B> {
@@ -1633,7 +1633,7 @@ lemma LemmaSplit<T>(a: seq<T>, s: int, t: int, u: int, x: T)
   ensures Count(a, s, t, x) + Count(a, t, u, x) == Count(a, s, u, x)
 {}
 
-method PickFromExists<T(==)>(a: seq<T>)
+method PickFromExists<T(==, 00)>(a: seq<T>)
 {
   ghost var b := exists c :: Count(a, 0, |a|, c) > 0;
   ghost var w :| b ==> Count(a, 0, |a|, w) > 0;
@@ -1659,7 +1659,7 @@ class {:autocontracts} AutoBuf {
   }
   method Set(i: nat, v: int)
     requires i < size
-    ensures arr[i] == v
+    ensures i < arr.Length && arr[i] == v
   {
     arr[i] := v;
   }
@@ -2890,7 +2890,7 @@ method IssueTitle(markdown: string) returns (res: Option<string>)
 ";
     let (exit, out_s) = verify_src(&["--unicode-char:false", "--allow-deprecation"], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("1 verified, 0 errors"), "out={out_s}");
+    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
 }
 
 #[test]
@@ -2912,7 +2912,7 @@ lemma ScaleAtEnsures(eye: real, depth: real)
 ";
     let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+    assert!(out_s.contains("3 verified, 0 errors"), "out={out_s}");
 }
 
 #[test]
@@ -2936,7 +2936,7 @@ lemma ChromaEnsures(colour: seq<real>)
 ";
     let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
+    assert!(out_s.contains("3 verified, 0 errors"), "out={out_s}");
 }
 
 #[test]
@@ -3647,6 +3647,7 @@ datatype Term = S | K | Apply(car: Term, cdr: Term)
 lemma PartialOut(t: Term) returns (r: Term, u: Term)
   ensures r == t
 {
+  if t == S { u := K; }
   r := t;
 }
 function Max(x: int, y: int): int { if x > y then x else y }
@@ -3659,7 +3660,7 @@ function MaxF<T(!new)>(f: T ~> int, ts: seq<T>, default: int): int
 }
 ";
     assert_verify_ok(
-        &["--no-cache"],
+        &["--no-cache", "--relax-definite-assignment"],
         src,
         "auto-init out-param on partial path and multi-binder set comprehension reads",
     );

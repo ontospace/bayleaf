@@ -546,7 +546,7 @@ impl Finder<'_> {
                 let name = match &other.kind {
                     TypedExprKind::Local(_, name) => Some(format!("variable '{name}'")),
                     TypedExprKind::FieldRead { field, .. } => Some(format!("field '{field}'")),
-                    TypedExprKind::ConstRef(_, name, _) => Some(format!("field '{name}'")),
+                    TypedExprKind::ConstRef(_, name, ..) => Some(format!("field '{name}'")),
                     _ => None,
                 };
                 let hint = name.map_or_else(String::new, |name| {

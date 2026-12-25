@@ -2,13 +2,13 @@ pub mod model;
 pub mod passes;
 pub mod validate;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 use bayleaf_syntax::LoadedUnit;
 
 pub use model::hir::*;
-use model::scope::ResolverCtx;
+use model::scope::{LateConst, ResolverCtx};
 pub use model::types::{DefId, LocalId, Ty};
 pub use model::{datatypes, hir, scope, types, unify};
 use passes::decl_resolve::{
@@ -131,9 +131,13 @@ pub fn resolve_units(
 #[allow(clippy::too_many_lines)]
 fn finalize_program_types(ctx: &mut ResolverCtx) {
     let unifier = &ctx.unifier;
+    let late_consts = &ctx.late_consts;
+    let widened = &widened_types(unifier, &ctx.provisional_types);
     let fin = Finalizer {
         unifier,
         keep: HashSet::new(),
+        late_consts,
+        widened,
     };
     for s in &mut ctx.program.subsets {
         fin.ty(&mut s.base);
@@ -178,7 +182,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         }
     }
     for f in &mut ctx.program.functions {
-        let fin = Finalizer::keeping_param_proxies(unifier, &f.params);
+        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, widened, &f.params);
         fin.params(&mut f.params);
         fin.ty(&mut f.return_ty);
         fin.vars(&mut f.return_var);
@@ -194,7 +198,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.stmts(f.by_method.iter_mut().flatten());
     }
     for m in &mut ctx.program.methods {
-        let fin = Finalizer::keeping_param_proxies(unifier, &m.params);
+        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, widened, &m.params);
         fin.params(&mut m.params);
         fin.vars(&mut m.returns);
         fin.exprs(
@@ -217,22 +221,53 @@ fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
     }
 }
 
+/// For the position of an expression: the type that it got early, and its last type.
+type WidenedTypes = HashMap<Span, Vec<(Ty, Ty)>>;
+
+/// The expressions of [`ResolverCtx::provisional_types`] whose type changed after it was read.
+fn widened_types(
+    unifier: &model::unify::TypeUnifier,
+    provisional: &[(Span, Ty, Ty)],
+) -> WidenedTypes {
+    let mut widened = WidenedTypes::new();
+    for (span, early, inferred) in provisional {
+        let last = unifier.resolve(inferred);
+        if last != unifier.resolve(early) {
+            widened
+                .entry(*span)
+                .or_default()
+                .push((early.clone(), last));
+        }
+    }
+    widened
+}
+
 /// Writes solved types back into the HIR, defaulting unsolved proxies outside `keep` to `int`.
 struct Finalizer<'u> {
     unifier: &'u model::unify::TypeUnifier,
     keep: HashSet<u32>,
+    /// See [`ResolverCtx::late_consts`].
+    late_consts: &'u [LateConst],
+    widened: &'u WidenedTypes,
 }
 
 impl<'u> Finalizer<'u> {
     fn keeping_param_proxies(
         unifier: &'u model::unify::TypeUnifier,
+        late_consts: &'u [LateConst],
+        widened: &'u WidenedTypes,
         params: &[VarDeclHir],
     ) -> Self {
         let mut keep = HashSet::new();
         for p in params {
             unifier.resolve(&p.ty).collect_proxy_ids(&mut keep);
         }
-        Self { unifier, keep }
+        Self {
+            unifier,
+            keep,
+            late_consts,
+            widened,
+        }
     }
 
     fn ty(&self, ty: &mut Ty) {
@@ -272,8 +307,42 @@ impl<'u> Finalizer<'u> {
         }
     }
 
+    /// Replaces the read of a member of a receiver whose type was not known when the read was
+    /// resolved, if the member is a const.
+    fn late_const(&self, expr: &mut TypedExpr) {
+        let TypedExprKind::FieldRead {
+            receiver,
+            owner: None,
+            field,
+        } = &expr.kind
+        else {
+            return;
+        };
+        let rec_ty = self.unifier.resolve(&receiver.ty);
+        if let Some(late) = self
+            .late_consts
+            .iter()
+            .find(|l| l.name == *field && self.unifier.resolve(&l.rec_ty) == rec_ty)
+        {
+            expr.kind = TypedExprKind::ConstRef(
+                late.id,
+                late.name.clone(),
+                (!late.is_static).then(|| receiver.clone()),
+                late.owner_args.clone(),
+            );
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn expr(&self, expr: &mut TypedExpr) {
+        self.late_const(expr);
+        if let Some((_, last)) = self
+            .widened
+            .get(&expr.span)
+            .and_then(|types| types.iter().find(|(early, _)| *early == expr.ty))
+        {
+            expr.ty = last.clone();
+        }
         self.ty(&mut expr.ty);
         match &mut expr.kind {
             TypedExprKind::Tuple(xs)
@@ -309,9 +378,13 @@ impl<'u> Finalizer<'u> {
             | TypedExprKind::Old { expr: e, .. }
             | TypedExprKind::Fresh { expr: e, .. }
             | TypedExprKind::Allocated(e)
+            | TypedExprKind::Assigned(e)
             | TypedExprKind::FieldRead { receiver: e, .. }
-            | TypedExprKind::ArrayLength { receiver: e, .. }
-            | TypedExprKind::ConstRef(_, _, Some(e)) => self.expr(e),
+            | TypedExprKind::ArrayLength { receiver: e, .. } => self.expr(e),
+            TypedExprKind::ConstRef(_, _, receiver, owner_args) => {
+                self.exprs(receiver.as_deref_mut());
+                self.tys(owner_args);
+            }
             TypedExprKind::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -356,13 +429,14 @@ impl<'u> Finalizer<'u> {
                 self.exprs(updates.iter_mut().map(|(_, v)| v));
             }
             TypedExprKind::FunctionCall {
+                owner_args,
                 type_args,
                 receiver,
                 prefix_k,
                 args,
                 ..
             } => {
-                self.tys(type_args);
+                self.tys(owner_args.iter_mut().chain(type_args));
                 self.exprs(receiver.as_deref_mut());
                 self.exprs(prefix_k.as_deref_mut());
                 self.exprs(args);
@@ -467,7 +541,6 @@ impl<'u> Finalizer<'u> {
             | TypedExprKind::CharLit(..)
             | TypedExprKind::StringLit(..)
             | TypedExprKind::Local(_, _)
-            | TypedExprKind::ConstRef(_, _, None)
             | TypedExprKind::This
             | TypedExprKind::Null
             | TypedExprKind::Error
@@ -569,6 +642,7 @@ impl<'u> Finalizer<'u> {
                 self.expr(predicate);
             }
             TypedStmtKind::MethodCall {
+                owner_args,
                 type_args,
                 receiver,
                 prefix_k,
@@ -576,7 +650,7 @@ impl<'u> Finalizer<'u> {
                 outs,
                 ..
             } => {
-                self.tys(type_args);
+                self.tys(owner_args.iter_mut().chain(type_args));
                 self.exprs(receiver);
                 self.exprs(prefix_k.as_deref_mut());
                 self.exprs(args);
@@ -671,9 +745,11 @@ impl<'u> Finalizer<'u> {
             }
             TypedStmtKind::Return { values: xs }
             | TypedStmtKind::Print(xs)
+            | TypedStmtKind::Modify { frames: xs, .. }
             | TypedStmtKind::Yield(xs) => self.exprs(xs),
             TypedStmtKind::Label { stmt: inner, .. } => self.stmt(inner),
-            TypedStmtKind::Reveal { .. }
+            TypedStmtKind::Reveal { consts, .. } => self.exprs(consts),
+            TypedStmtKind::ConstructorDivider
             | TypedStmtKind::Hide { .. }
             | TypedStmtKind::Break { .. }
             | TypedStmtKind::Continue { .. } => {}

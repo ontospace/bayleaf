@@ -94,7 +94,7 @@ respan_struct!(TypeDecl { attrs, name, type_params, extends, rhs, members, span 
 respan_struct!(NewtypeDecl { attrs, name, type_params, base, extends, constraint_binder, constraint, witness, members, span } keep { is_refining });
 respan_struct!(ConstDecl { attrs, name, ty, init, span } keep { is_static, is_ghost, is_opaque });
 respan_struct!(FieldDecl { attrs, names, span } keep { is_ghost });
-respan_struct!(FunctionDecl { attrs, name, type_params, params, return_name, return_type, k_type, specs, body, by_method, span } keep { is_static, is_ghost, is_opaque, is_refining, kind });
+respan_struct!(FunctionDecl { attrs, name, type_params, params, return_name, return_type, k_type, specs, body, by_method, by_span, span } keep { is_static, is_ghost, is_opaque, is_refining, kind });
 respan_struct!(MethodDecl { attrs, name, type_params, params, returns, k_type, specs, body, span } keep { is_static, is_ghost, is_opaque, is_refining, kind });
 respan_struct!(IteratorDecl { attrs, name, type_params, params, yields, specs, body, span } keep { is_refining });
 respan_struct!(BlockStmt { stmts, span } keep {  });

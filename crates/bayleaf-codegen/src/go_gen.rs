@@ -2602,6 +2602,7 @@ fn go_default_datatype(
 
 pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
+        TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_go_int_lit(s)),
         TypedExprKind::RealLit(s) => Ok(format!("DafnyRealFromStr(\"{}\")", decimal_digits(s))),
@@ -2614,7 +2615,7 @@ pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, Str
         }
         TypedExprKind::StringLit(s, raw_units) => Ok(go_string_lit(s, raw_units.as_deref())),
         TypedExprKind::Local(id, name) => Ok(g.ctx.lookup_local(*id, name)),
-        TypedExprKind::ConstRef(id, _, receiver) => {
+        TypedExprKind::ConstRef(id, _, receiver, _) => {
             go_const_ref_expr(g, *id, receiver.as_deref(), &expr.ty)
         }
         TypedExprKind::This => Ok(go_this(g)),

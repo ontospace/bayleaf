@@ -171,7 +171,7 @@ fn constant(expr: &TypedExpr) -> Option<i128> {
             op: UnOp::Neg,
             expr,
         } => constant(expr)?.checked_neg(),
-        TypedExprKind::ConstRef(_, _, Some(init)) => constant(init),
+        TypedExprKind::ConstRef(_, _, Some(init), _) => constant(init),
         TypedExprKind::Cast { expr, .. } => constant(expr),
         TypedExprKind::Binary { op, left, right } => {
             let (left, right) = (constant(left)?, constant(right)?);

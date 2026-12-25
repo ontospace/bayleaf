@@ -1,3 +1,4 @@
+mod bodyless;
 mod bounds;
 mod casts;
 mod decls;
@@ -6,6 +7,7 @@ mod exprs;
 mod frames;
 mod ghost;
 mod meta;
+mod modify;
 mod refinement;
 mod stmts;
 mod traits;
@@ -53,7 +55,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     meta.fail_modules(&bounds_errors);
     diags.extend(bounds_errors);
     let mut ghost_errors = Vec::new();
-    ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
+    let ghost_locals =
+        ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
+    modify::check_modified_frames(ctx, pending, &meta, &mut ghost_errors);
     let mut statement_errors = Vec::new();
     stmts::validate_statements(ctx, pending, &meta, opts, &mut statement_errors);
     let mut initial_value_errors = decls::check_initial_values(ctx, pending, &meta);
@@ -78,6 +82,10 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     diags.extend(expr_errors);
     diags.extend(statement_errors);
     refinement::validate_refinements(ctx, pending, &meta, &mut diags);
+    ctx.program.ghost_locals = ghost_locals;
+    ctx.program.ghost_witnesses = meta.ghost_witnesses();
+    ctx.program.ghost_frames = meta.ghost_frames.into_inner();
+    bodyless::find_missing_bodies(ctx);
 
     for (span, msg) in diags {
         ctx.error(span, msg);

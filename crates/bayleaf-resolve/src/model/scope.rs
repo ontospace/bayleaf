@@ -10,7 +10,7 @@ use crate::model::hir::{
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::TypeUnifier;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeDef {
     Datatype(DefId),
     Subset(DefId),
@@ -109,6 +109,16 @@ pub struct DeferredMemberCheck {
     pub span: Span,
 }
 
+/// The const that a deferred member read names, once its receiver type is known.
+#[derive(Debug, Clone)]
+pub struct LateConst {
+    pub rec_ty: Ty,
+    pub name: String,
+    pub id: DefId,
+    pub is_static: bool,
+    pub owner_args: Vec<Ty>,
+}
+
 pub type SynonymAstEntry = (
     Vec<crate::model::hir::TypeParamHir>,
     HashMap<String, u32>,
@@ -132,6 +142,12 @@ pub struct ResolverCtx {
     pub diagnostics: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
+    /// Consts whose reads were resolved before the receiver type was known.
+    pub late_consts: Vec<LateConst>,
+    /// Expressions whose type was read while it still depended on an inferred type: the position,
+    /// the type at that time, and the type with its inferred parts. A later use can widen the
+    /// inferred part, for example from `nat` to `int`.
+    pub provisional_types: Vec<(Span, Ty, Ty)>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
@@ -200,6 +216,8 @@ impl ResolverCtx {
             diagnostics: Vec::new(),
             warnings: Vec::new(),
             deferred_members: Vec::new(),
+            late_consts: Vec::new(),
+            provisional_types: Vec::new(),
             deferred_in_bounds: Vec::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),

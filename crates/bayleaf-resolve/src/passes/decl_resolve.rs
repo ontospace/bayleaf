@@ -195,7 +195,7 @@ pub struct PendingSubset {
     pub decl: TypeDecl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingConst {
     pub id: DefId,
     pub mod_idx: usize,
@@ -743,6 +743,7 @@ fn synthetic_valid_fn(span: Span) -> FunctionDecl {
         specs: Vec::new(),
         body: None,
         by_method: None,
+        by_span: None,
         span,
     }
 }
@@ -882,6 +883,7 @@ fn build_iterator_valid_fn(
         has_explicit_decreases: false,
         body: None,
         by_method: None,
+        by_span: None,
         file_id,
         is_included: true,
         span,
@@ -2502,6 +2504,22 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
     }
 
     resolve_datatype_ctors_and_extends(ctx, pending);
+
+    let synonyms = pending.types.iter().map(|t| (t.id, &t.decl));
+    let subsets = pending.subsets.iter().map(|t| (t.id, &t.decl));
+    for (id, decl) in synonyms.chain(subsets) {
+        let has = |c| decl.characteristics.contains(&c);
+        if !decl.characteristics.is_empty() {
+            ctx.program.type_characteristics.insert(
+                id,
+                crate::model::hir::TypeCharacteristics {
+                    is_no_ref: has(TypeCharacteristic::NoReference),
+                    is_auto_init: has(TypeCharacteristic::AutoInit),
+                    is_nonempty: has(TypeCharacteristic::NonEmpty),
+                },
+            );
+        }
+    }
 }
 
 fn init_synonym_type_params(ctx: &mut ResolverCtx, pending: &PendingUnits) -> SynonymTypeParamMap {
@@ -2930,6 +2948,7 @@ fn register_function(
         has_explicit_decreases: false,
         body: None,
         by_method: None,
+        by_span: None,
         file_id,
         is_included,
         span: f.span,
@@ -5152,9 +5171,10 @@ fn collect_expr_calls_with_skip(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
-        | TypedExprKind::ConstRef(_, _, Some(e)) => {
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => {
             collect_expr_calls_with_skip(e, funcs, methods, skip_self);
         }
         TypedExprKind::Binary { left, right, .. }
@@ -5445,10 +5465,12 @@ fn collect_stmt_calls(
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             collect_expr_slice_calls(values, funcs, methods);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}

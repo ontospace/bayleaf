@@ -337,6 +337,16 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                 desugar_pattern(ctx, &mut c.pattern);
                 desugar_expr(ctx, &mut c.body);
             }
+            if let [c] = cases.as_mut_slice() {
+                match &c.pattern {
+                    TypedPattern::Wildcard(..) => {
+                        *expr = c.body.clone();
+                        return;
+                    }
+                    TypedPattern::Var(v) => use_at_binding(scrutinee, v),
+                    _ => {}
+                }
+            }
             let out_ty = expr.ty.clone();
             let tmp = ctx.fresh_local("_scrut", scrutinee.ty.clone(), sp);
             let tmp_ref = local_ref(&tmp, sp);
@@ -525,9 +535,10 @@ fn match_is_syntactically_exhaustive(
 
 fn is_trivial_for_bound(expr: &TypedExpr, body: Option<&[TypedStmt]>) -> bool {
     match &expr.kind {
-        TypedExprKind::IntLit(_) | TypedExprKind::ConstRef(_, _, None) => true,
+        TypedExprKind::IntLit(_) | TypedExprKind::ConstRef(_, _, None, _) => true,
         TypedExprKind::Local(id, _) => !body.is_some_and(|stmts| stmts_modify_local(stmts, *id)),
-        _ => false,
+        // The variables of the bound are in the frame of a loop without a body.
+        _ => body.is_none(),
     }
 }
 
@@ -584,11 +595,13 @@ fn stmt_modifies_local(stmt: &TypedStmt, target: LocalId) -> bool {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Expect { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => false,
     }
 }
@@ -823,7 +836,13 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     } else {
                         BinOp::Sub
                     };
-                    (op, None, None, None)
+                    // Only `break` ends such a loop.
+                    let always = TypedExpr {
+                        kind: TypedExprKind::BoolLit(true),
+                        ty: Ty::Bool,
+                        span: sp,
+                    };
+                    (op, Some(always), None, None)
                 }
             };
 
@@ -891,6 +910,20 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             for c in cases.iter_mut() {
                 desugar_pattern(ctx, &mut c.pattern);
                 desugar_stmt_list(ctx, &mut c.body);
+            }
+            if let [c] = cases.as_mut_slice() {
+                let uses_value = match &c.pattern {
+                    TypedPattern::Wildcard(..) => false,
+                    TypedPattern::Var(v) => {
+                        use_at_binding(scrutinee, v);
+                        !c.body.is_empty()
+                    }
+                    _ => true,
+                };
+                if !uses_value {
+                    stmt.kind = TypedStmtKind::Block(std::mem::take(&mut c.body));
+                    return;
+                }
             }
             let tmp = ctx.fresh_local("_scrut", scrutinee.ty.clone(), sp);
             let tmp_ref = local_ref(&tmp, sp);
@@ -1115,10 +1148,20 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             if body.is_some() || !effective_ensures.is_empty() {
                 let mut check_branch = Vec::new();
                 if !binders.is_empty() {
+                    // `var x :| assume true`: a bound variable always has a value, so it is not
+                    // subject to the definite-assignment rules.
+                    let predicate = TypedExpr {
+                        kind: TypedExprKind::BoolLit(true),
+                        ty: Ty::Bool,
+                        span: sp,
+                    };
                     check_branch.push(TypedStmt {
                         kind: TypedStmtKind::VarDecl {
                             vars: binders.clone(),
-                            init: None,
+                            init: Some(TypedVarInit::SuchThat {
+                                predicate,
+                                has_assume: true,
+                            }),
                         },
                         span: sp,
                     });
@@ -1130,7 +1173,12 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     check_branch.extend(b.clone());
                 }
                 for ens in &effective_ensures {
-                    check_branch.push(assert_stmt(ens.clone(), ens.span));
+                    // Without a body, only the well-formedness of the conclusion is checked.
+                    check_branch.push(if body.is_some() {
+                        assert_stmt(ens.clone(), ens.span)
+                    } else {
+                        assume_stmt(ens.clone(), ens.span)
+                    });
                 }
                 out.push(isolated_branch(check_branch, sp));
             }
@@ -1160,6 +1208,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 desugar_expr(ctx, v);
@@ -1173,9 +1222,18 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             desugar_stmt_list(ctx, body);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
+    }
+}
+
+/// `match x case y => ..` is `var y := x; ..` in Dafny, and a check of `x` is at the position of
+/// `y`. The value is not used if the only pattern is `_`.
+fn use_at_binding(scrutinee: &mut TypedExpr, var: &VarDeclHir) {
+    if matches!(scrutinee.kind, TypedExprKind::Local(..)) {
+        scrutinee.span = var.span;
     }
 }
 
@@ -1312,7 +1370,16 @@ fn calc_step_expr(
 fn same_calc_k(a: &TypedExpr, b: &TypedExpr) -> bool {
     match (&a.kind, &b.kind) {
         (TypedExprKind::Local(id1, _), TypedExprKind::Local(id2, _)) => id1 == id2,
-        (TypedExprKind::ConstRef(d1, _, _), TypedExprKind::ConstRef(d2, _, _)) => d1 == d2,
+        (TypedExprKind::ConstRef(d1, _, r1, t1), TypedExprKind::ConstRef(d2, _, r2, t2)) => {
+            d1 == d2
+                && t1 == t2
+                && match (r1, r2) {
+                    (Some(r1), Some(r2)) => same_calc_k(r1, r2),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (TypedExprKind::This, TypedExprKind::This) => true,
         (TypedExprKind::IntLit(s1), TypedExprKind::IntLit(s2)) => s1 == s2,
         (TypedExprKind::Unary { op: o1, expr: e1 }, TypedExprKind::Unary { op: o2, expr: e2 }) => {
             o1 == o2 && same_calc_k(e1, e2)
@@ -1524,9 +1591,22 @@ fn subst_expr_type_params(expr: &TypedExpr, mapping: &[(u32, Ty)]) -> TypedExpr 
         TypedExprKind::Cast { to: ty, .. } | TypedExprKind::IsType { target: ty, .. } => {
             *ty = ty.substitute_params(mapping);
         }
-        TypedExprKind::DatatypeCtor { type_args, .. }
-        | TypedExprKind::FunctionCall { type_args, .. } => {
+        TypedExprKind::DatatypeCtor { type_args, .. } => {
             for ta in type_args {
+                *ta = ta.substitute_params(mapping);
+            }
+        }
+        TypedExprKind::FunctionCall {
+            owner_args,
+            type_args,
+            ..
+        } => {
+            for ta in owner_args.iter_mut().chain(type_args) {
+                *ta = ta.substitute_params(mapping);
+            }
+        }
+        TypedExprKind::ConstRef(_, _, _, owner_args) => {
+            for ta in owner_args {
                 *ta = ta.substitute_params(mapping);
             }
         }
@@ -1577,7 +1657,9 @@ fn subst_expr_type_params(expr: &TypedExpr, mapping: &[(u32, Ty)]) -> TypedExpr 
             | TypedExprKind::Old { .. }
             | TypedExprKind::Fresh { .. }
             | TypedExprKind::Allocated(_)
+            | TypedExprKind::Assigned(_)
             | TypedExprKind::FieldRead { .. }
+            | TypedExprKind::ConstRef(..)
             | TypedExprKind::ArrayLength { .. }
             | TypedExprKind::Cast { .. }
             | TypedExprKind::IsType { .. }

@@ -75,12 +75,17 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v14");
+        h.update_str("bayleaf-prog-v18");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
         h.update_bool(opts.allow_warnings);
         h.update_bool(opts.allow_deprecation);
+        h.update_bool(opts.warn_shadowing);
+        h.update_bool(opts.warn_missing_constructor_parentheses);
+        h.update_bool(opts.has_project_warning);
+        hash_str_slice(&mut h, &opts.cli_warnings);
+        hash_opt_path(&mut h, opts.project_file.as_deref());
         h.update_bool(opts.use_basename_for_filename);
         h.update_bool(opts.show_snippets);
         hash_str_slice(&mut h, &opts.filter_symbol);

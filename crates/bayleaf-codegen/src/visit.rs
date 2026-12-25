@@ -19,8 +19,8 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
         | TypedExprKind::Error
-        | TypedExprKind::ConstRef(_, _, None) => {}
-        TypedExprKind::ConstRef(_, _, Some(e))
+        | TypedExprKind::ConstRef(_, _, None, _) => {}
+        TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::TupleIndex { receiver: e, .. }
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::Cardinality(e)
@@ -34,6 +34,7 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::StmtExpr { expr: e, .. }
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }

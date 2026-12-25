@@ -225,9 +225,10 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
-        | TypedExprKind::ConstRef(_, _, Some(e)) => f(e),
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => f(e),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -361,7 +362,7 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -386,9 +387,10 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ArrayLength { receiver: e, .. }
-        | TypedExprKind::ConstRef(_, _, Some(e)) => f(e),
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => f(e),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -522,7 +524,7 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
-        | TypedExprKind::ConstRef(_, _, None)
+        | TypedExprKind::ConstRef(_, _, None, _)
         | TypedExprKind::This
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
@@ -771,6 +773,7 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 f(StmtPart::Expr(v));
@@ -784,6 +787,7 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
             visit_stmts_parts(body, f);
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => {}
@@ -1782,7 +1786,7 @@ fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Optio
             };
             Some(compare(BinOp::Lt, len(smaller), len(larger)))
         }
-        Ty::Datatype { .. } => Some(compare(BinOp::DecreasesTo, smaller.clone(), larger.clone())),
+        Ty::Datatype { .. } => Some(compare(BinOp::DecreasesTo, larger.clone(), smaller.clone())),
         _ => None,
     }
 }
@@ -2076,6 +2080,7 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 *v = subst_local(v, target, rep);
@@ -2094,6 +2099,7 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             false
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. } => false,

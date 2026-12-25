@@ -272,6 +272,8 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,
@@ -645,7 +647,9 @@ pub fn is_compiled_noop<S: std::hash::BuildHasher>(
                     .as_deref()
                     .is_none_or(|e| is_compiled_noop(cp, ghost_locals, e))
         }
-        TypedStmtKind::While { body, .. } | TypedStmtKind::Forall { body, .. } => body
+        TypedStmtKind::While { body, .. }
+        | TypedStmtKind::For { body, .. }
+        | TypedStmtKind::Forall { body, .. } => body
             .as_deref()
             .is_none_or(|b| b.iter().all(|s| is_compiled_noop(cp, ghost_locals, s))),
         TypedStmtKind::Label { stmt: inner, .. } => is_compiled_noop(cp, ghost_locals, inner),
@@ -713,7 +717,7 @@ pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::Old { expr: inner, .. }
         | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_mentions_any_local(inner, ids),
+        | TypedExprKind::ConstRef(_, _, Some(inner), _) => expr_mentions_any_local(inner, ids),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -1500,7 +1504,7 @@ pub fn expr_uses_this(e: &TypedExpr) -> bool {
         | TypedExprKind::Cast { expr: inner, .. }
         | TypedExprKind::IsType { expr: inner, .. }
         | TypedExprKind::StmtExpr { expr: inner, .. }
-        | TypedExprKind::ConstRef(_, _, Some(inner)) => expr_uses_this(inner),
+        | TypedExprKind::ConstRef(_, _, Some(inner), _) => expr_uses_this(inner),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -1865,7 +1869,8 @@ fn collect_free_locals_rec(
         | TypedExprKind::Old { expr: e, .. }
         | TypedExprKind::Fresh { expr: e, .. }
         | TypedExprKind::Allocated(e)
-        | TypedExprKind::ConstRef(_, _, Some(e)) => collect_free_locals_rec(e, bound, seen, out),
+        | TypedExprKind::Assigned(e)
+        | TypedExprKind::ConstRef(_, _, Some(e), _) => collect_free_locals_rec(e, bound, seen, out),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
@@ -2071,12 +2076,14 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
         },
         TypedExprKind::FunctionCall {
             func,
+            owner_args,
             type_args,
             receiver,
             prefix_k,
             args,
         } => TypedExprKind::FunctionCall {
             func: *func,
+            owner_args: owner_args.clone(),
             type_args: type_args.clone(),
             receiver: receiver.as_deref().map(boxed),
             prefix_k: prefix_k.as_deref().map(boxed),
@@ -2132,9 +2139,12 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             datatype: *datatype,
             field_name: field_name.clone(),
         },
-        TypedExprKind::ConstRef(id, name, receiver) => {
-            TypedExprKind::ConstRef(*id, name.clone(), receiver.as_deref().map(boxed))
-        }
+        TypedExprKind::ConstRef(id, name, receiver, owner_args) => TypedExprKind::ConstRef(
+            *id,
+            name.clone(),
+            receiver.as_deref().map(boxed),
+            owner_args.clone(),
+        ),
         TypedExprKind::Tuple(xs) => TypedExprKind::Tuple(all(xs)),
         TypedExprKind::SeqDisplay(xs) => TypedExprKind::SeqDisplay(all(xs)),
         TypedExprKind::MultiSetDisplay(xs) => TypedExprKind::MultiSetDisplay(all(xs)),
@@ -2305,7 +2315,7 @@ pub fn expr_is_compilable(cp: &CompiledProgram<'_>, expr: &TypedExpr) -> bool {
         TypedExprKind::FunctionCall { func, .. } => {
             (cp.functions.get(func)).is_some_and(|f| !func_is_callable(cp, f))
         }
-        TypedExprKind::ConstRef(id, _, _) => cp.consts.get(id).is_some_and(|c| c.is_ghost),
+        TypedExprKind::ConstRef(id, _, _, _) => cp.consts.get(id).is_some_and(|c| c.is_ghost),
         TypedExprKind::Old { .. }
         | TypedExprKind::Fresh { .. }
         | TypedExprKind::Allocated(_)

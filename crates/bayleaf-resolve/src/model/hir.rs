@@ -169,6 +169,14 @@ pub struct SubsetTypeHir {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeCharacteristics {
+    pub is_no_ref: bool,
+    pub is_auto_init: bool,
+    /// Declared with `(00)`.
+    pub is_nonempty: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaqueTypeHir {
     pub id: DefId,
@@ -259,6 +267,8 @@ pub struct FunctionHir {
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,
     pub by_method: Option<Vec<TypedStmt>>,
+    /// The `by` keyword of a `by method` body.
+    pub by_span: Option<Span>,
     pub file_id: FileId,
     pub is_included: bool,
     pub span: Span,
@@ -322,6 +332,27 @@ pub struct TypedExpr {
     pub span: Span,
 }
 
+impl TypedExpr {
+    /// The position that Dafny gives to this expression: a binary expression has the position of
+    /// its operator.
+    ///
+    /// The operator is not in the HIR. It is found if at most one space is on each side of it;
+    /// if not, the position is the start of the expression.
+    #[must_use]
+    pub fn origin(&self) -> Span {
+        if let TypedExprKind::Binary { left, right, .. } = &self.kind {
+            let offset = match right.span.start.checked_sub(left.span.end) {
+                Some(1) => 0,
+                Some(3) => 1,
+                _ => return self.span,
+            };
+            let start = left.span.end + offset;
+            return Span::new(self.span.file, start, start + 1);
+        }
+        self.span
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     BoolLit(bool),
@@ -330,7 +361,9 @@ pub enum TypedExprKind {
     CharLit(String, Option<u16>),
     StringLit(String, Option<Vec<u16>>),
     Local(LocalId, String),
-    ConstRef(DefId, String, Option<Box<TypedExpr>>),
+    /// A const with its name, its receiver (for an instance const), and the arguments of the type
+    /// parameters of the type that declares it.
+    ConstRef(DefId, String, Option<Box<TypedExpr>>, Vec<Ty>),
     This,
     Null,
     Tuple(Vec<TypedExpr>),
@@ -406,6 +439,8 @@ pub enum TypedExprKind {
     },
     FunctionCall {
         func: DefId,
+        /// Arguments of the type parameters of the type that declares `func`.
+        owner_args: Vec<Ty>,
         type_args: Vec<Ty>,
         receiver: Option<Box<TypedExpr>>,
         prefix_k: Option<Box<TypedExpr>>,
@@ -492,6 +527,9 @@ pub enum TypedExprKind {
         expr: Box<TypedExpr>,
     },
     Allocated(Box<TypedExpr>),
+    /// `assigned(x)`. For a local, the operand is the local [`LocalId::tracker`]; for a member it
+    /// is the member.
+    Assigned(Box<TypedExpr>),
     StmtExpr {
         stmt: Box<TypedStmt>,
         expr: Box<TypedExpr>,
@@ -581,6 +619,8 @@ pub enum TypedAssignLhs {
     Field {
         receiver: Box<TypedExpr>,
         owner: Option<DefId>,
+        /// The const that `field` names, if it is an instance const and not a mutable field.
+        const_id: Option<DefId>,
         field: String,
         ty: Ty,
         span: Span,
@@ -598,6 +638,15 @@ impl TypedAssignLhs {
     pub const fn ty(&self) -> &Ty {
         match self {
             Self::Local(_, _, ty, _) | Self::Field { ty, .. } | Self::Index { ty, .. } => ty,
+        }
+    }
+
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Local(_, _, _, span) | Self::Field { span, .. } | Self::Index { span, .. } => {
+                *span
+            }
         }
     }
 }
@@ -634,6 +683,8 @@ pub enum TypedStmtKind {
     },
     MethodCall {
         method: DefId,
+        /// Arguments of the type parameters of the type that declares `method`.
+        owner_args: Vec<Ty>,
         type_args: Vec<Ty>,
         receiver: Option<TypedExpr>,
         prefix_k: Option<Box<TypedExpr>>,
@@ -649,6 +700,12 @@ pub enum TypedStmtKind {
     },
     IfCase {
         cases: Vec<(TypedExpr, Vec<TypedStmt>, Span)>,
+    },
+    /// `modify frames;`. With `is_block_start`, it is the head of `modify frames { .. }`: it is then
+    /// the first statement of the block, and the frame is that of the rest of the block.
+    Modify {
+        frames: Vec<TypedExpr>,
+        is_block_start: bool,
     },
     While {
         cond: Option<TypedExpr>,
@@ -691,8 +748,12 @@ pub enum TypedStmtKind {
     },
     Reveal {
         targets: Vec<DefId>,
+        /// The `ConstRef` of each target that is a const; a const is revealed for one receiver.
+        consts: Vec<TypedExpr>,
         labels: Vec<String>,
     },
+    /// `new;` in the body of a constructor.
+    ConstructorDivider,
     Calc {
         default_op: BinOp,
         default_op_k: Option<TypedExpr>,
@@ -747,6 +808,14 @@ pub struct TypedMatchCaseStmt {
     pub span: Span,
 }
 
+/// What an iteration of a loop without a body can change: the variables and the heap that its guard
+/// and its specification read.
+#[derive(Debug, Default, Clone)]
+pub struct LoopFrame {
+    pub locals: Vec<LocalId>,
+    pub heap: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedProgram {
     pub datatypes: Vec<DatatypeHir>,
@@ -779,7 +848,25 @@ pub struct ResolvedProgram {
     /// The types that a replacement gives to the abstract types of a replaceable module.
     pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
     pub synonym_tys: std::collections::HashMap<DefId, Ty>,
+    /// The synonyms and subset types that declare a type characteristic. A module that sees such a
+    /// type only by its name uses the characteristics.
+    pub type_characteristics: std::collections::HashMap<DefId, TypeCharacteristics>,
     pub included_files: std::collections::HashSet<FileId>,
+    /// The ghost variables, also those that are ghost only because of the code around them.
+    pub ghost_locals: std::collections::HashSet<LocalId>,
+    /// The subset types and newtypes with `ghost witness`: compiled code has no default for them.
+    pub ghost_witnesses: std::collections::HashSet<DefId>,
+    /// The `modify` statements and loops in compiled methods that are ghost: they can change only
+    /// ghost fields.
+    pub ghost_frames: std::collections::HashSet<Span>,
+    /// The positions of the patterns with a constructor. The fields that they read have the same
+    /// position.
+    pub ctor_patterns: std::collections::HashSet<Span>,
+    /// The positions of the patterns with a literal or a const, for a value of a subset type or a
+    /// newtype.
+    pub constrained_literal_patterns: std::collections::HashSet<Span>,
+    /// The loops without a body, by the position of the loop.
+    pub bodyless_loops: std::collections::HashMap<Span, LoopFrame>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,
