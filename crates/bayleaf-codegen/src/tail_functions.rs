@@ -5,7 +5,8 @@
 //! parameter, and the function calls the helper. The targets already make loops of tail calls.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_resolve::hir::{FunctionHir, ResolvedProgram, TypedExpr, TypedExprKind, VarDeclHir};
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
@@ -57,8 +58,13 @@ enum Operand {
 
 /// Gives each function that Dafny calls "auto-accumulator tail recursive" its helper.
 pub fn add_accumulators(program: &ResolvedProgram) -> Cow<'_, ResolvedProgram> {
-    let found: Vec<(usize, Status)> = (program.functions.iter().enumerate())
-        .filter(|(_, f)| !f.is_ghost && f.by_method.is_none() && !is_mutually_recursive(program, f))
+    let mut scc_sizes = HashMap::new();
+    for scc in program.functions.iter().filter_map(|f| f.scc_id) {
+        *scc_sizes.entry(scc).or_insert(0_usize) += 1;
+    }
+    let is_alone = |f: &FunctionHir| f.scc_id.is_none_or(|scc| scc_sizes.get(&scc) == Some(&1));
+    let mut found: HashMap<usize, Status> = (program.functions.iter().enumerate())
+        .filter(|(_, f)| !f.is_ghost && f.by_method.is_none() && is_alone(f))
         .filter_map(|(i, f)| {
             let body = f.body.as_ref()?;
             let status = Analysis { function: f }.status(body, true);
@@ -75,20 +81,26 @@ pub fn add_accumulators(program: &ResolvedProgram) -> Cow<'_, ResolvedProgram> {
         .chain(program.methods.iter().map(|m| m.name.clone()))
         .chain(program.consts.iter().map(|c| c.name.clone()))
         .collect();
-    // From the last to the first, so that the indices stay correct.
-    for (i, status) in found.into_iter().rev() {
-        let mut function = program.functions[i].clone();
-        let Some(body) = function.body.take() else {
+    let mut helpers: HashMap<DefId, Vec<DefId>> = HashMap::new();
+    let old_functions = std::mem::take(&mut program.functions);
+    let mut functions = Vec::with_capacity(old_functions.len() + found.len());
+    for (i, mut function) in old_functions.into_iter().enumerate() {
+        let found = found.remove(&i);
+        let Some((status, body)) = found.and_then(|s| Some((s, function.body.take()?))) else {
+            functions.push(function);
             continue;
         };
+        let next_local_id = Cell::new(program.next_local_id);
         let Status::Accumulates(accumulator) = status else {
             let rewrite = Rewrite {
-                function: &program.functions[i],
+                function: &function,
                 accumulator: None,
                 helper: function.id,
+                next_local_id: &next_local_id,
             };
             let body = rewrite.expr(&body, None);
-            program.functions[i].body = Some(body);
+            function.body = Some(body);
+            functions.push(function);
             continue;
         };
         let helper_id = DefId(program.next_def_id);
@@ -97,21 +109,13 @@ pub fn add_accumulators(program: &ResolvedProgram) -> Cow<'_, ResolvedProgram> {
         while !names.insert(name.clone()) {
             name.push('_');
         }
-        let param = VarDeclHir {
-            id: fresh_local(&mut program),
-            name: "_accumulator".to_owned(),
-            ty: function.return_ty.clone(),
-            is_ghost: false,
-            is_assumption: false,
-            is_new: false,
-            is_older: false,
-            default: None,
-            span: function.span,
-        };
+        let ty = &function.return_ty;
+        let param = accumulator_var("_accumulator", &next_local_id, ty, function.span);
         let rewrite = Rewrite {
-            function: &program.functions[i],
+            function: &function,
             accumulator: Some(accumulator),
             helper: helper_id,
+            next_local_id: &next_local_id,
         };
         let helper_body = rewrite.expr(&body, Some(&local(&param)));
 
@@ -125,39 +129,56 @@ pub fn add_accumulators(program: &ResolvedProgram) -> Cow<'_, ResolvedProgram> {
 
         // The helper has the parameters of the old body, so the function gets new ones.
         for p in &mut function.params {
-            p.id = fresh_local(&mut program);
+            p.id = fresh_local(&next_local_id);
         }
         function.body = Some(first_call(&function, &helper, accumulator, body.span));
 
         if let Some(owner) = function.enclosing_datatype {
-            add_member(&mut program, owner, helper_id);
+            helpers.entry(owner).or_default().push(helper_id);
         }
-        program.functions[i] = function;
-        program.functions.insert(i + 1, helper);
+        functions.push(function);
+        functions.push(helper);
+        program.next_local_id = next_local_id.get();
     }
+    program.functions = functions;
+    add_members(&mut program, helpers);
     Cow::Owned(program)
 }
 
-fn fresh_local(program: &mut ResolvedProgram) -> LocalId {
-    let id = LocalId(program.next_local_id);
-    program.next_local_id += 1;
-    id
+fn fresh_local(next: &Cell<u32>) -> LocalId {
+    let id = next.get();
+    next.set(id + 1);
+    LocalId(id)
 }
 
-fn add_member(program: &mut ResolvedProgram, owner: DefId, helper: DefId) {
+/// Adds the helpers to the types of their functions.
+fn add_members(program: &mut ResolvedProgram, mut helpers: HashMap<DefId, Vec<DefId>>) {
     let classes = program.classes.iter_mut().map(|c| (c.id, &mut c.functions));
     let datatypes = (program.datatypes.iter_mut()).map(|d| (d.id, &mut d.functions));
     let traits = program.traits.iter_mut().map(|t| (t.id, &mut t.functions));
     let newtypes = (program.newtypes.iter_mut()).map(|n| (n.id, &mut n.functions));
-    let owner = (classes.chain(datatypes).chain(traits).chain(newtypes))
-        .find_map(|(id, functions)| (id == owner).then_some(functions));
-    if let Some(functions) = owner {
-        functions.push(helper);
+    for (owner, functions) in classes.chain(datatypes).chain(traits).chain(newtypes) {
+        functions.extend(helpers.remove(&owner).into_iter().flatten());
     }
 }
 
-fn is_mutually_recursive(program: &ResolvedProgram, f: &FunctionHir) -> bool {
-    f.scc_id.is_some() && (program.functions.iter()).any(|g| g.id != f.id && g.scc_id == f.scc_id)
+fn accumulator_var(
+    name: &str,
+    next_local_id: &Cell<u32>,
+    ty: &Ty,
+    span: bayleaf_core::Span,
+) -> VarDeclHir {
+    VarDeclHir {
+        id: fresh_local(next_local_id),
+        name: name.to_owned(),
+        ty: ty.clone(),
+        is_ghost: false,
+        is_assumption: false,
+        is_new: false,
+        is_older: false,
+        default: None,
+        span,
+    }
 }
 
 fn local(v: &VarDeclHir) -> TypedExpr {
@@ -362,6 +383,7 @@ struct Rewrite<'a> {
     accumulator: Option<Accumulator>,
     /// The function that the tail calls name.
     helper: DefId,
+    next_local_id: &'a Cell<u32>,
 }
 
 impl Rewrite<'_> {
@@ -377,13 +399,34 @@ impl Rewrite<'_> {
                 prefix_k,
                 args,
                 ..
-            } if analysis.is_self_call(expr) => TypedExprKind::FunctionCall {
-                func: self.helper,
-                type_args: type_args.clone(),
-                receiver: receiver.clone(),
-                prefix_k: prefix_k.clone(),
-                args: args.iter().chain(acc).cloned().collect(),
-            },
+            } if analysis.is_self_call(expr) => {
+                let call = |acc: Option<&TypedExpr>| TypedExprKind::FunctionCall {
+                    func: self.helper,
+                    type_args: type_args.clone(),
+                    receiver: receiver.clone(),
+                    prefix_k: prefix_k.clone(),
+                    args: args.iter().chain(acc).cloned().collect(),
+                };
+                match acc {
+                    // Dafny calculates the new accumulator before the receiver and the arguments.
+                    Some(acc) if !matches!(acc.kind, TypedExprKind::Local(..)) => {
+                        let var = accumulator_var("_next", self.next_local_id, &acc.ty, acc.span);
+                        let body = TypedExpr {
+                            kind: call(Some(&local(&var))),
+                            ty: expr.ty.clone(),
+                            span: expr.span,
+                        };
+                        TypedExprKind::Let {
+                            is_ghost: false,
+                            vars: vec![var],
+                            is_such_that: false,
+                            rhs: vec![acc.clone()],
+                            body: Box::new(body),
+                        }
+                    }
+                    _ => call(acc),
+                }
+            }
             TypedExprKind::StmtExpr { expr, .. } => return self.expr(expr, acc),
             TypedExprKind::Let {
                 is_ghost,

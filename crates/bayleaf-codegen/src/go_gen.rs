@@ -1607,8 +1607,8 @@ fn emit_go_tail_continue(
         let rv = go_expr(g, recv)?;
         let this_s = go_this(g);
         if rv != this_s {
-            names.push(this_s);
-            vals.push(rv);
+            names.insert(0, this_s);
+            vals.insert(0, rv);
         }
     }
     if names.len() == 1 {

@@ -1464,8 +1464,8 @@ fn emit_java_tail_continue(
             .unwrap_or("_dafny_this")
             .to_owned();
         if rv != this_s {
-            names.push(this_s);
-            vals.push(rv);
+            names.insert(0, this_s);
+            vals.insert(0, rv);
         }
     }
     if names.len() == 1 {
