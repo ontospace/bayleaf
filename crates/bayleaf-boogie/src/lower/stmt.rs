@@ -20,7 +20,7 @@ use crate::lower::expr::{
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
-    measure_of_call, measure_of_override, sequence_rank_fact,
+    measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
 };
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
@@ -1277,6 +1277,19 @@ pub fn build_lex_decreases(
     old_tys: &[Ty],
 ) -> BoogieExpr {
     measure_of_call(ctx, (new_decs, new_tys), (old_decs, old_tys))
+}
+
+/// The condition that a call terminates: `build_lex_decreases`, with the facts that it can need.
+#[must_use]
+pub fn call_terminates(
+    ctx: &LowerCtx<'_>,
+    new_decs: &[BoogieExpr],
+    new_tys: &[Ty],
+    old_decs: &[BoogieExpr],
+    old_tys: &[Ty],
+) -> BoogieExpr {
+    let term = build_lex_decreases(ctx, new_decs, new_tys, old_decs, old_tys);
+    with_rank_fact(new_tys, old_tys, term)
 }
 
 /// An `ensures` clause of `f` in which a local variable, also returned, stands for the result.
@@ -6424,7 +6437,7 @@ fn check_recursive_call_decreases(
         "termination violation",
     );
     meta.is_forced = has_own_decreases(pb.ctx, &pb.method.decreases, &[], &pb.method.params);
-    let term = build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
+    let term = call_terminates(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
     out.push(BoogieCmd::Assert(meta, term));
 }
 

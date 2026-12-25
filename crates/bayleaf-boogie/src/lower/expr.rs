@@ -8252,8 +8252,7 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     {
         let (new_decs, new_tys) =
             crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
-        let cond =
-            crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, old_decs, dec_tys);
+        let cond = crate::lower::stmt::call_terminates(ctx, &new_decs, &new_tys, old_decs, dec_tys);
         let is_forced = ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
             crate::lower::stmt::has_own_decreases(ctx, &f.decreases, &f.reads, &f.params)
         });

@@ -4702,3 +4702,57 @@ fn objects_of_a_trait_have_the_same_rank() {
         ],
     );
 }
+
+#[test]
+fn a_part_of_a_sequence_has_a_smaller_rank() {
+    same_as_dafny(
+        "datatype D = A | B(ds: seq<D>)",
+        &[
+            (
+                0,
+                0,
+                "ghost function F(xs: seq<int>): int { if |xs| == 0 then 0 else var i :| 0 <= i < |xs|; i + F(xs[..i] + xs[i+1..]) }",
+            ),
+            (
+                0,
+                0,
+                "method M(xs: seq<int>, i: nat) { if i < |xs| { M(xs[..i] + xs[i+1..], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(xs: seq<int>, i: nat) { if i < |xs| { M(xs[..i] + xs[i..], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(xs: seq<int>, i: nat) { if i < |xs| { M(xs[i+1..] + xs[..i], 0); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(xs: seq<D>, i: nat) decreases xs { if i < |xs| { M(xs[..i] + xs[i+1..], 0); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(d: D, i: nat) decreases d { if d.B? && i < |d.ds| { M(d.ds[i], 0); N(d.ds); N(d.ds[1..]); } } method N(s: seq<D>) decreases s { if s != [] { M(s[0], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(xs: seq<int>, i: nat) decreases xs { if i < |xs| { M(xs[i := 3], 0); } }",
+            ),
+            (
+                4,
+                1,
+                "function F(xs: seq<int>): int { if |xs| == 0 then 0 else F(seq(|xs| - 1, i requires 0 <= i < |xs| - 1 => xs[i])) }",
+            ),
+            (
+                0,
+                0,
+                "trait T { method M(xs: seq<int>) requires |xs| > 2 decreases xs } class C extends T { method M(xs: seq<int>) requires |xs| > 2 decreases xs[..1] + xs[2..] { } }",
+            ),
+        ],
+    );
+}

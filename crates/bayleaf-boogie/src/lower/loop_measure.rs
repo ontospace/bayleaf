@@ -518,7 +518,7 @@ impl MeasureStep {
 
 /// The axiom of Dafny's prelude that a sequence without some of its middle elements has a smaller
 /// rank. The prelude of bayleaf does not have it, because it makes proofs about other sequences
-/// slow, so only a loop that measures a sequence assumes it.
+/// slow, so only a check that compares sequences assumes it.
 pub(super) fn sequence_rank_fact() -> BoogieExpr {
     let var = |name: &str| BoogieExpr::var(name);
     let rank = |seq: BoogieExpr| BoogieExpr::app("Seq#Rank", vec![seq]);
@@ -604,6 +604,16 @@ pub(super) fn measure_of_call(ctx: &LowerCtx<'_>, new: Clause<'_>, old: Clause<'
         })
 }
 
+/// `term`, with `sequence_rank_fact` if the clauses have sequences.
+pub(super) fn with_rank_fact(new: &[Ty], old: &[Ty], term: BoogieExpr) -> BoogieExpr {
+    let is_seq = |ty: &Ty| matches!(ty.unwrap_newtype_and_subset_base(), Ty::Seq(_));
+    if new.iter().any(is_seq) && old.iter().any(is_seq) {
+        BoogieExpr::implies(sequence_rank_fact(), term)
+    } else {
+        term
+    }
+}
+
 /// The clause `new` of an overriding member is not above the clause `old` in the trait.
 pub(super) fn measure_of_override(
     ctx: &LowerCtx<'_>,
@@ -611,11 +621,12 @@ pub(super) fn measure_of_override(
     old: Clause<'_>,
 ) -> BoogieExpr {
     let steps = clause_steps(ctx, new, old);
-    if steps.len() == old.0.len() && old.0.len() <= new.0.len() {
+    let term = if steps.len() == old.0.len() && old.0.len() <= new.0.len() {
         measure_at_most(&steps)
     } else {
         measure_decreases(&steps)
-    }
+    };
+    with_rank_fact(new.1, old.1, term)
 }
 
 /// The checks that each component has a lower bound where the measure uses it, with the index of
