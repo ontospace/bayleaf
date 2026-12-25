@@ -3187,6 +3187,17 @@ fn resolve_non_heap_member(
             span,
         });
     }
+    // An object has no field for a static constant of its class.
+    if let Ty::Class { id, .. } | Ty::Trait { id, .. } = rec_ty.unwrap_subset_base()
+        && let Some(cid) = lookup_const_by_owner(ctx, *id, name)
+        && let Some(c) = ctx.const_decl(cid).filter(|c| c.is_static)
+    {
+        return Some(TypedExpr {
+            kind: TypedExprKind::ConstRef(cid, c.name.clone(), None),
+            ty: c.ty.clone(),
+            span,
+        });
+    }
     None
 }
 
