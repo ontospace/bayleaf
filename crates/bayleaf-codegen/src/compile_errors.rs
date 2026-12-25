@@ -11,15 +11,18 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_resolve::hir::{
-    FunctionHir, MethodHir, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit,
-    TypedWitness, VarDeclHir,
+    FunctionHir, MethodHir, SpecClauseHir, TypedAssignRhs, TypedDecreases, TypedExpr,
+    TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::model::datatypes::{DefaultValue, DefaultValues, has_default};
-use bayleaf_resolve::types::{DefId, Ty};
+use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_resolve::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 use crate::common::is_ghost_stmt_in;
-use crate::dast::{CompiledProgram, collect_conjuncts, extract_binder_domain};
+use crate::dast::{
+    CompiledProgram, collect_conjuncts, collect_ghost_locals, extract_binder_domain,
+    func_is_compiled, is_compiled_noop, is_ghost_lhs,
+};
 use crate::forall_order::forall_assignment;
 use crate::outline::{Member, MemberKind, ModuleOutline, Outline, Place, TypeKind, TypeOutline};
 use crate::target_limits::{feature_error, find_symbol, index_bracket, type_word, unsupported};
@@ -319,7 +322,7 @@ impl HirVisitor for Sizes {
 
 /// The errors that Dafny reports for each target, except those of `:|`.
 fn shared_errors(cp: &CompiledProgram<'_>, outline: &Outline) -> Vec<Finding> {
-    let bodies = Bodies::new(cp);
+    let bodies = Bodies::new(cp, outline);
     let mut found = Vec::new();
     for (m, module) in outline.modules.iter().enumerate() {
         if !module.is_compiled {
@@ -385,7 +388,9 @@ fn member_errors(
 ) {
     let key = (member.at.file, member.start);
     let is_ghost = match member.kind {
-        MemberKind::Function => bodies.functions.get(&key).is_none_or(|f| f.is_ghost),
+        MemberKind::Function => {
+            (bodies.functions.get(&key)).is_none_or(|f| f.is_ghost && f.by_method.is_none())
+        }
         MemberKind::Method => bodies.methods.get(&key).is_none_or(|m| m.is_ghost),
         MemberKind::Field | MemberKind::Const => true,
     };
@@ -415,7 +420,8 @@ fn member_errors(
                 _ => (bodies.functions.get(&key))
                     .is_some_and(|f| f.body.is_some() || f.by_method.is_some()),
             };
-        (!is_virtual && !has_body && !member.is_extern)
+        let is_extern = member.is_extern || bodies.externs.contains(&key);
+        (!is_virtual && !has_body && !is_extern)
             .then(|| format!("{what} {name} has no body so it cannot be compiled"))
     };
     if let Some(message) = message {
@@ -430,24 +436,23 @@ fn member_errors(
     let mut visitor = BodyErrors {
         cp,
         in_compiled_code: !is_ghost,
+        ghost_locals: HashSet::new(),
+        ghost_returns: Vec::new(),
         arrays: Vec::new(),
         loops: Vec::new(),
         such_that: None,
         is_rust: false,
     };
-    if let Some(f) = bodies.functions.get(&key) {
-        f.body.iter().for_each(|e| visitor.visit_expr(e));
-        f.by_method
-            .iter()
-            .flatten()
-            .for_each(|s| visitor.visit_stmt(s));
+    if let Some(f) = bodies.functions.get(&member.body_at) {
+        visitor.function(f);
     }
-    if let Some(m) = bodies.methods.get(&key) {
-        m.body.iter().flatten().for_each(|s| visitor.visit_stmt(s));
+    if let Some(m) = bodies.methods.get(&member.body_at) {
+        visitor.method(m);
     }
+    let has_inherited_body = member.is_inherited || member.body_at != key;
     for (stage, errors) in [(EMIT, visitor.arrays), (VISIT, visitor.loops)] {
         for (at, message) in errors {
-            add((place, stage, at.start), at, message, member.is_inherited);
+            add((place, stage, at.start), at, message, has_inherited_body);
         }
     }
 }
@@ -456,13 +461,25 @@ fn member_errors(
 struct Bodies<'a> {
     functions: HashMap<(FileId, u32), &'a FunctionHir>,
     methods: HashMap<(FileId, u32), &'a MethodHir>,
+    /// The members that override a trait member with `{:extern}`. Dafny copies the attribute.
+    externs: HashSet<(FileId, u32)>,
 }
 
 impl<'a> Bodies<'a> {
-    fn new(cp: &CompiledProgram<'a>) -> Self {
+    fn new(cp: &CompiledProgram<'a>, outline: &Outline) -> Self {
         let functions = cp.program.functions.iter();
         let methods = cp.program.methods.iter();
+        let place = |id: &DefId| {
+            let function = cp.functions.get(id).map(|f| f.span);
+            let span = function.or_else(|| cp.methods.get(id).map(|m| m.span))?;
+            Some((span.file, span.start))
+        };
+        let externs = (cp.overrides.iter())
+            .filter(|(id, _)| place(id).is_some_and(|p| outline.extern_trait_members.contains(&p)))
+            .flat_map(|(_, members)| members.iter().filter_map(place))
+            .collect();
         Self {
+            externs,
             functions: functions
                 .map(|f| ((f.span.file, f.span.start), f))
                 .collect(),
@@ -493,6 +510,9 @@ fn such_that_operator(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> Span {
 struct BodyErrors<'a, 'b> {
     cp: &'b CompiledProgram<'a>,
     in_compiled_code: bool,
+    ghost_locals: HashSet<LocalId>,
+    /// For each result of the method, whether it is ghost.
+    ghost_returns: Vec<bool>,
     /// Assignments to large arrays.
     arrays: Vec<(Span, &'static str)>,
     /// Loops without a body. Dafny also reports those in ghost code.
@@ -531,12 +551,13 @@ impl HirVisitor for BodyErrors<'_, '_> {
             let message = no_bound("this let-such-that expression", "x");
             found.push((keyword(expr.span, "match"), message));
         }
-        walk_expr(self, expr);
+        self.parts_of_expr(expr);
     }
 
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
         let was_compiled = self.in_compiled_code;
-        self.in_compiled_code &= !is_ghost_stmt_in(self.cp, stmt);
+        self.in_compiled_code &= !is_ghost_stmt_in(self.cp, stmt)
+            && !is_compiled_noop(self.cp, &self.ghost_locals, stmt);
         match &stmt.kind {
             TypedStmtKind::Forall { body: None, .. } => {
                 let message = "a forall statement without a body cannot be compiled";
@@ -579,7 +600,7 @@ impl HirVisitor for BodyErrors<'_, '_> {
             }
             _ => {}
         }
-        walk_stmt(self, stmt);
+        self.parts_of_stmt(stmt);
         self.in_compiled_code = was_compiled;
     }
 }
@@ -602,6 +623,278 @@ fn local_target(lhs: &bayleaf_resolve::hir::TypedAssignLhs) -> Option<VarDeclHir
 }
 
 impl BodyErrors<'_, '_> {
+    fn function(&mut self, f: &FunctionHir) {
+        // With `by method`, only the method is compiled.
+        self.values(&f.body, |_| f.by_method.is_some());
+        let body = f.by_method.as_deref().unwrap_or_default();
+        self.ghost_locals = collect_ghost_locals(&f.params, &[], body);
+        self.stmts(body);
+    }
+
+    fn method(&mut self, m: &MethodHir) {
+        let body = m.body.as_deref().unwrap_or_default();
+        self.ghost_locals = collect_ghost_locals(&m.params, &m.returns, body);
+        self.ghost_returns = m.returns.iter().map(|r| r.is_ghost).collect();
+        self.stmts(body);
+        self.ghost_returns.clear();
+    }
+
+    fn exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e TypedExpr>) {
+        for e in exprs {
+            self.visit_expr(e);
+        }
+    }
+
+    fn stmts<'e>(&mut self, stmts: impl IntoIterator<Item = &'e TypedStmt>) {
+        for s in stmts {
+            self.visit_stmt(s);
+        }
+    }
+
+    fn ghost_exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e TypedExpr>) {
+        let was_compiled = std::mem::replace(&mut self.in_compiled_code, false);
+        self.exprs(exprs);
+        self.in_compiled_code = was_compiled;
+    }
+
+    /// Visits the values of variables, parameters or fields. `is_ghost` tells which ones are ghost.
+    fn values<'e>(
+        &mut self,
+        exprs: impl IntoIterator<Item = &'e TypedExpr>,
+        is_ghost: impl Fn(usize) -> bool,
+    ) {
+        for (i, e) in exprs.into_iter().enumerate() {
+            if is_ghost(i) {
+                self.ghost_exprs([e]);
+            } else {
+                self.visit_expr(e);
+            }
+        }
+    }
+
+    fn parts_of_expr(&mut self, expr: &TypedExpr) {
+        let cp = self.cp;
+        let ghost_param =
+            |params: &[VarDeclHir], i: usize| params.get(i).is_some_and(|p| p.is_ghost);
+        match &expr.kind {
+            TypedExprKind::FunctionCall {
+                func,
+                receiver,
+                prefix_k: None,
+                args,
+                ..
+            } => {
+                self.exprs(receiver.as_deref());
+                let f = cp.functions.get(func);
+                self.values(args, |i| f.is_some_and(|f| ghost_param(&f.params, i)));
+            }
+            TypedExprKind::NewObject { ctor_id, args, .. } => {
+                let ctor = ctor_id.and_then(|id| cp.methods.get(&id));
+                self.values(args, |i| ctor.is_some_and(|m| ghost_param(&m.params, i)));
+            }
+            TypedExprKind::DatatypeCtor { .. } | TypedExprKind::DatatypeUpdate { .. } => {
+                self.parts_of_datatype_value(expr);
+            }
+            TypedExprKind::Tuple(elems) => {
+                let Ty::Tuple(types) = &expr.ty else {
+                    return self.values(elems, |_| false);
+                };
+                self.values(elems, |i| matches!(types.get(i), Some(Ty::Ghost(_))));
+            }
+            TypedExprKind::Let {
+                is_ghost,
+                vars,
+                is_such_that,
+                rhs,
+                body,
+            } => {
+                let is_ghost_var = |i| !is_such_that && ghost_param(vars, i);
+                self.values(rhs, |i| *is_ghost || is_ghost_var(i));
+                self.visit_expr(body);
+            }
+            TypedExprKind::Lambda {
+                requires,
+                reads,
+                body,
+                ..
+            } => {
+                self.ghost_exprs(requires.iter().chain(reads));
+                self.visit_expr(body);
+            }
+            TypedExprKind::StmtExpr { stmt, expr } => {
+                let was_compiled = std::mem::replace(&mut self.in_compiled_code, false);
+                self.visit_stmt(stmt);
+                self.in_compiled_code = was_compiled;
+                self.visit_expr(expr);
+            }
+            TypedExprKind::Quantifier {
+                range,
+                body,
+                triggers,
+                ..
+            } => {
+                self.exprs(range.as_deref());
+                self.visit_expr(body);
+                self.ghost_exprs(triggers.iter().flatten());
+            }
+            TypedExprKind::SetComprehension {
+                range,
+                term,
+                map_val,
+                triggers,
+                ..
+            } => {
+                let parts = range.iter().chain(term).chain(map_val);
+                self.exprs(parts.map(Box::as_ref));
+                self.ghost_exprs(triggers.iter().flatten());
+            }
+            TypedExprKind::FunctionCall { .. }
+            | TypedExprKind::Old { .. }
+            | TypedExprKind::Fresh { .. }
+            | TypedExprKind::Allocated(_)
+            | TypedExprKind::Unchanged { .. }
+            | TypedExprKind::PrefixEq { .. }
+            | TypedExprKind::ArrowRequires { .. }
+            | TypedExprKind::ArrowReads { .. } => {
+                let was_compiled = std::mem::replace(&mut self.in_compiled_code, false);
+                walk_expr(self, expr);
+                self.in_compiled_code = was_compiled;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+
+    fn parts_of_datatype_value(&mut self, expr: &TypedExpr) {
+        let cp = self.cp;
+        match &expr.kind {
+            TypedExprKind::DatatypeCtor {
+                datatype,
+                ctor_idx,
+                args,
+                ..
+            } => {
+                let ctor = (cp.datatypes.get(datatype)).and_then(|d| d.ctors.get(*ctor_idx));
+                let field = |i| ctor.and_then(|c| c.params.get(i));
+                self.values(args, |i| field(i).is_some_and(|p| p.is_ghost));
+            }
+            TypedExprKind::DatatypeUpdate {
+                receiver,
+                datatype,
+                updates,
+            } => {
+                self.visit_expr(receiver);
+                let ctors = cp.datatypes.get(datatype).map_or(&[][..], |d| &d.ctors);
+                let is_ghost = |name: &str| {
+                    let mut params = ctors.iter().flat_map(|c| &c.params);
+                    params.any(|p| p.is_ghost && p.name == name)
+                };
+                let names: Vec<&str> = updates.iter().map(|(name, _)| name.as_str()).collect();
+                let values = updates.iter().map(|(_, value)| value);
+                self.values(values, |i| names.get(i).is_some_and(|name| is_ghost(name)));
+            }
+            _ => {}
+        }
+    }
+
+    fn parts_of_stmt(&mut self, stmt: &TypedStmt) {
+        let cp = self.cp;
+        match &stmt.kind {
+            TypedStmtKind::VarDecl {
+                vars,
+                init: Some(TypedVarInit::Assign(rhs)),
+            } if rhs.len() == vars.len() => {
+                for (var, value) in vars.iter().zip(rhs) {
+                    self.assigned(value, var.is_ghost);
+                }
+            }
+            TypedStmtKind::Assign { lhs, rhs } if rhs.len() == lhs.len() => {
+                for (target, value) in lhs.iter().zip(rhs) {
+                    let is_ghost = is_ghost_lhs(cp, &self.ghost_locals, target);
+                    self.visit_assign_lhs(target);
+                    self.assigned(value, is_ghost);
+                }
+            }
+            TypedStmtKind::MethodCall {
+                method,
+                receiver,
+                prefix_k: None,
+                args,
+                outs,
+                ..
+            } => {
+                self.exprs(receiver);
+                let params = cp.methods.get(method).map_or(&[][..], |m| &m.params);
+                self.values(args, |i| params.get(i).is_some_and(|p| p.is_ghost));
+                for out in outs {
+                    self.visit_assign_lhs(out);
+                }
+            }
+            TypedStmtKind::Return { values } => {
+                let is_ghost = self.ghost_returns.clone();
+                self.values(values, |i| is_ghost.get(i) == Some(&true));
+            }
+            TypedStmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                modifies,
+                body,
+            } => {
+                self.exprs(cond);
+                self.loop_parts(invariants, decreases, modifies, body.as_deref());
+            }
+            TypedStmtKind::For {
+                start,
+                end,
+                invariants,
+                decreases,
+                modifies,
+                body,
+                ..
+            } => {
+                self.visit_expr(start);
+                self.exprs(end);
+                self.loop_parts(invariants, decreases, modifies, body.as_deref());
+            }
+            TypedStmtKind::Forall {
+                range,
+                ensures,
+                body,
+                ..
+            } => {
+                self.exprs(range);
+                self.ghost_exprs(ensures);
+                self.stmts(body.iter().flatten());
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn assigned(&mut self, value: &TypedAssignRhs, is_ghost: bool) {
+        if let TypedAssignRhs::Expr(value) = value {
+            self.values([value], |_| is_ghost);
+        }
+    }
+
+    fn loop_parts(
+        &mut self,
+        invariants: &[SpecClauseHir],
+        decreases: &[TypedDecreases],
+        modifies: &[TypedExpr],
+        body: Option<&[TypedStmt]>,
+    ) {
+        let decreases = decreases.iter().filter_map(|d| match d {
+            TypedDecreases::Expr(e) => Some(e),
+            TypedDecreases::Star(_) => None,
+        });
+        let invariants = invariants.iter().map(|i| &i.expr);
+        self.ghost_exprs(invariants.chain(decreases).chain(modifies));
+        body.iter()
+            .copied()
+            .flatten()
+            .for_each(|s| self.visit_stmt(s));
+    }
+
     fn search(
         &mut self,
         at: impl Fn(&CompiledProgram<'_>) -> Span,
@@ -636,22 +929,29 @@ fn such_that_errors(cp: &CompiledProgram<'_>, outline: &Outline, is_rust: bool) 
     let mut visitor = BodyErrors {
         cp,
         in_compiled_code: true,
+        ghost_locals: HashSet::new(),
+        ghost_returns: Vec::new(),
         arrays: Vec::new(),
         loops: Vec::new(),
         such_that: Some(Vec::new()),
         is_rust,
     };
-    for f in cp.program.functions.iter().filter(|f| !f.is_ghost) {
-        f.body.iter().for_each(|e| visitor.visit_expr(e));
-        f.by_method
-            .iter()
-            .flatten()
-            .for_each(|s| visitor.visit_stmt(s));
+    for f in &cp.program.functions {
+        if !func_is_compiled(f) || cp.uncompiled.contains(&f.id) {
+            continue;
+        }
+        visitor.function(f);
     }
-    for m in cp.program.methods.iter().filter(|m| !m.is_ghost) {
-        m.body.iter().flatten().for_each(|s| visitor.visit_stmt(s));
+    for m in &cp.program.methods {
+        if m.is_ghost || cp.uncompiled.contains(&m.id) {
+            continue;
+        }
+        visitor.method(m);
     }
-    for c in cp.program.consts.iter().filter(|c| !c.is_ghost) {
+    for c in &cp.program.consts {
+        if c.is_ghost || cp.uncompiled.contains(&c.id) {
+            continue;
+        }
         c.init.iter().for_each(|e| visitor.visit_expr(e));
     }
     (visitor.such_that.unwrap_or_default().into_iter())

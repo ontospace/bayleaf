@@ -3454,3 +3454,1111 @@ method Main() { print 1, "\n"; }
 ==== py tup21
 method Main() { var a := (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21); print a.20, "\n"; }
 ----
+==== rs refine_r01
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
+method Main() { var y := B.P(); print y, B.F(); }
+----
+refine_r01.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+  |                                                                                                                                                                                                                                                                                                                       ^
+refine_r01.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
+  |        ^
+Translation was aborted because errors were found
+==== rs refine_r02
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() { } class C ... { constructor () ensures x == 1  constructor I() ensures x == 2  method Q() ensures x == old(x) + 1  function G(): int ensures G() == 9  static method S() ensures true } }
+method Main() { var c := new B.C(); c.Q(); print c.x, c.G(); B.C.S(); var d := new B.C.I(); print d.x; }
+----
+==== rs refine_r03
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { }
+method Main() { print 1; }
+----
+refine_r03.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+  |                                                                                                                                                                                                                                                                                                                       ^
+refine_r03.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== rs refine_r04
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() }
+method Main() { print 1; }
+----
+refine_r04.dfy(2,28): Error: Method B._default.N has no body so it cannot be compiled
+  |
+2 | module B refines A { method N() }
+  |                             ^
+Translation was aborted because errors were found
+==== rs refine_r06
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() {} trait T ... { method R() ensures true } class E extends T { constructor () {} } }
+method Main() { var e := new B.E(); e.R(); }
+----
+==== rs refine_r07
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+abstract module B refines A { method P() returns (x: int) ensures x > 0 }
+module C refines B { method N() {} method P() returns (x: int) ensures x > 1 }
+method Main() { var y := C.P(); print y; }
+----
+==== rs refine_r08
+abstract module A { method {:extern} P() class {:extern} C { method M() } }
+module B refines A { method P() ensures true class C ... { method M() ensures true } }
+method Main() { print 1; }
+----
+refine_r08.dfy(2,66): Error: Method B.C.M has no body so it cannot be compiled
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                                                                   ^
+Translation was aborted because errors were found
+==== rs refine_r09
+abstract module A { method P() { while true } }
+module B refines A { method P() ensures true }
+method Main() { print 1; }
+----
+refine_r09.dfy(1,33): Error: a loop without a body cannot be compiled
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() ensures true }
+  |        ^
+Translation was aborted because errors were found
+==== rs refine_r15
+abstract module A { trait T { method {:extern} m() } }
+module B refines A { trait T ... { method m() ensures true } class C extends T { constructor () {} method m() } }
+method Main() { print 1; }
+----
+==== rs refine_fn1
+abstract module A { class C { constructor () { } function G(): int { 9 } method Q() returns (r: int) { r := 8; } } function F(): int { 7 } }
+module B refines A { function F(): int ensures F() == 7 class C ... { function G(): int ensures G() == 9 method Q() returns (r: int) ensures r == 8 } }
+method Main() { var c := new B.C(); var q := c.Q(); print c.G(), q, B.F(); }
+----
+==== rs refine_sk4
+abstract module A { method P() returns (x: int) { x := 0; while x < 3 invariant x <= 3 { x := x + 1; } } }
+module B refines A { method P ... { ...; while ... invariant 0 <= x ... ...; print 7; } }
+method Main() { var y := B.P(); print y; }
+----
+==== rs refine_r17
+abstract module A { method P(x: int) { var i := 0; if x > 1 { while i < 2 { i := i + 1; } } print i; } }
+module B refines A { method P ... { ...; if ... { while ... ... } ...; } }
+method Main() { B.P(4); }
+----
+==== rs extern_r10
+trait {:extern} T { method {:extern} m() function {:extern} f(): int static method {:extern} s() }
+trait U extends T { method n() { print 1; } }
+class C extends U { constructor () {} method m() function f(): int }
+method Main() { print 1; }
+----
+==== rs extern_r11
+trait T { method m() }
+class C extends T { constructor () {} method m() }
+method Main() { print 1; }
+----
+extern_r11.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+2 | class C extends T { constructor () {} method m() }
+  |                                              ^
+Translation was aborted because errors were found
+==== rs extern_r12
+trait {:extern} T { method m() }
+class C extends T { constructor () {} method m() }
+method Main() { print 1; }
+----
+extern_r12.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+2 | class C extends T { constructor () {} method m() }
+  |                                              ^
+Translation was aborted because errors were found
+==== rs extern_r13
+trait T { method {:extern "a", "b"} m() }
+trait U extends T { method m() }
+class C extends U { constructor () {} method m() }
+method Main() { print 1; }
+----
+==== rs extern_r20
+class {:extern} C { constructor () method m() static function f(): int }
+method Main() { print 1; }
+----
+extern_r20.dfy(1,20): Error: Method _module.C._ctor has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                     ^^^^^^^^^^^^^^
+extern_r20.dfy(1,42): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                                           ^
+extern_r20.dfy(1,62): Error: Function _module.C.f has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                                                               ^
+Translation was aborted because errors were found
+==== rs extern_trait
+trait {:extern} T1 { method {:extern "m1"} m1() }
+class C extends T1 { constructor () { } method m1() }
+method Main() { print 1, "\n"; }
+----
+==== rs extern_trait_member
+trait T1 { method {:extern "m1"} m1() }
+class C extends T1 { constructor () { } method m1() }
+method Main() { print 1, "\n"; }
+----
+==== rs refine_class
+abstract module A { class C { var x: int constructor Init() { x := 5; } method Inc() modifies this { x := x + 1; } function G(): int { 8 } } method P() { print 3; } function F(): int { 7 } }
+module B refines A { class C ... { constructor Init() ensures x == 5 method Inc() ensures x == old(x) + 1 } }
+method Main() { var c := new B.C.Init(); c.Inc(); B.P(); print c.x, B.F(), "\n"; }
+----
+==== rs ghost_g01
+method P() { ghost var y := (var r: real :| r > 1.0; r); var z: real; ghost var g: real; g := (var r: real :| r > 1.0; r); if (var r: real :| r > 1.0; r) > 2.0 { assert true; } print 1; } method Main() { P(); }
+----
+==== rs ghost_g02
+method P() returns (x: int, ghost y: real) { return 1, (var r: real :| r > 1.0; r); } method Main() { print 1; }
+----
+==== rs ghost_g03
+method P() returns (x: int, ghost y: real) { x := 1; y := (var r: real :| r > 1.0; r); } method Main() { print 1; }
+----
+==== rs ghost_g04
+class C { ghost var g: real; var v: int; constructor () { g := (var r: real :| r > 1.0; r); v := 1; new; g := (var r: real :| r > 1.0; r); } } method Main() { var c := new C(); c.g := (var r: real :| r > 1.0; r); print c.v; }
+----
+==== rs ghost_g05
+method Main() { var f := (x: int) requires (var r: real :| r > 1.0; r) > 0.0 reads {} => x; print f(1); }
+----
+==== rs ghost_g06
+method Main() { for i := 0 to 3 invariant (var r: real :| r > 1.0; r) > 0.0 { print i; } }
+----
+==== rs ghost_g07
+method Main() { var a := new int[3]; forall i | 0 <= i < 3 { a[i] := 1; } assert (var r: real :| r > 1.0; r) > 0.0; var x := assert (var r: real :| r > 1.0; r) > 0.0; 3; print x; calc { 1; { assert (var r: real :| r > 1.0; r) > 0.0; } 1; } }
+----
+==== rs ghost_g09
+function F(ghost r: real, x: int := 3): int { x } method Main() { var g := F((var r: real :| r > 1.0; r)); print g; }
+----
+==== rs ghost_g15
+method Main() { var i := 0; while i < 3 decreases 3 - i modifies {} { i := i + 1; ghost var h := (var r: real :| r > 1.0; r); } print i; }
+----
+==== rs ghost_g16
+datatype D = D(ghost r: real, x: int) function U(d: D): D { d.(r := (var r: real :| r > 1.0; r)) } method Main() { print U(D((var r: real :| r > 1.0; r), 3)).x; }
+----
+==== rs ghost_g18
+function F(x: int): int requires (var r: real :| r > 1.0; r) > 0.0 ensures (var r: real :| r > 1.0; r) > 0.0 decreases if (var r: real :| r > 1.0; r) > 0.0 then 1 else 1 { ghost var z := (var r: real :| r > 1.0; r); x } method Main() { print F(1); }
+----
+==== rs ghost_g19
+method Main() { var x := match 1 case _ => ghost var y := (var r: real :| r > 1.0; r); 2; print x; }
+----
+==== rs ghost_g21
+method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+----
+ghost_g21.dfy(1,53): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+  |                                                      ^^^
+Translation was aborted because errors were found
+==== rs ghost_g22
+type T = x: int | (var r: real :| r > 1.0; r) > 0.0 && x == x witness * type U = x: int | x > 0 ghost witness (var i: int :| i > 5; i) method Main() { print 1; }
+----
+==== rs ghost_g23
+class {:compile false} C { method P() { print (var r: real :| r > 1.0; r); } } method Main() { print 1; }
+----
+==== rs ghost_g24
+abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+----
+ghost_g24.dfy(1,40): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+  |                                         ^^^
+ghost_g24.dfy(1,79): Related location: refining module
+  |
+1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+  |                                                                                ^
+Translation was aborted because errors were found
+==== rs ghost_g25
+module {:compile false} A { method P() { print 3; } class C { var x: int constructor () { x := 4; } method Q() { print x; } } } method Main() { print 1; }
+----
+==== rs ghost_g26
+module {:compile false} A { const k: int := 5 trait T { method Q() } class C extends T { constructor () {} method Q() { print 2; } } } method Main() { print 1; }
+----
+==== rs ghost_ghinv
+method Main() { var i := 0; while i < 3 invariant (var r: real :| r > 1.0; r) > 0.0 decreases 3 - i { i := i + 1; } print i; }
+----
+==== rs ghost_ghlet3
+method P(ghost r: real, x: int) { print x; }
+method Main() { P((var r: real :| r > 1.0; r), 2); }
+----
+==== rs ghost_by_method
+function F(x: int): int { if (var r: real :| r > 1.0; r) > 0.0 then x else x } by method { return x; }
+method Main() { print F(1); }
+----
+==== rs module_not_compiled
+module {:compile false} A { function F(): real { (var r: real :| r > 1.0; r) } }
+method Main() { print 1, "\n"; }
+----
+==== rs module_ma1
+module {:compile false} A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+method Main() { print 1; }
+----
+==== rs module_ma2
+module {:compile false} A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+method Main() { print 1; }
+----
+==== rs module_ma4
+module {:compile false} A { method Q() function G(): int method L() { while true } }
+method Main() { print 1; }
+----
+==== rs module_ma5
+module {:compile false} A { datatype D<-X> = D(f: X -> int) }
+method Main() { print 1; }
+----
+==== rs module_mb1
+abstract module A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+method Main() { print 1; }
+----
+==== rs module_mb2
+abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+method Main() { print 1; }
+----
+==== rs module_mb4
+abstract module A { method Q() function G(): int method L() { while true } }
+method Main() { print 1; }
+----
+==== rs module_mb5
+abstract module A { datatype D<-X> = D(f: X -> int) }
+method Main() { print 1; }
+----
+==== rs module_mc1
+abstract module A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+module B refines A { }
+method Main() { print 1; }
+----
+(0,-1): Error: Unsupported Invalid Operation: Source and/or target types of type test is/are not Object, Ptr, General trait or Datatype
+==== rs module_mc2
+abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+module B refines A { }
+method Main() { print 1; }
+----
+(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code
+==== rs module_mc4
+abstract module A { method Q() function G(): int method L() { while true } }
+module B refines A { }
+method Main() { print 1; }
+----
+module_mc4.dfy(1,27): Error: Method B._default.Q has no body so it cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                            ^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc4.dfy(1,40): Error: Function B._default.G has no body so it cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                         ^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc4.dfy(1,62): Error: a loop without a body cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== rs module_mc5
+abstract module A { datatype D<-X> = D(f: X -> int) }
+module B refines A { }
+method Main() { print 1; }
+----
+module_mc5.dfy(1,32): Error: Unsupported Invalid Operation: Contravariance
+  |
+1 | abstract module A { datatype D<-X> = D(f: X -> int) }
+  |                                 ^
+module_mc5.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+==== js refine_r01
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
+method Main() { var y := B.P(); print y, B.F(); }
+----
+refine_r01.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+  |                                                                                                                                                                                                                                                                                                                       ^
+refine_r01.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
+  |        ^
+Translation was aborted because errors were found
+==== js refine_r02
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() { } class C ... { constructor () ensures x == 1  constructor I() ensures x == 2  method Q() ensures x == old(x) + 1  function G(): int ensures G() == 9  static method S() ensures true } }
+method Main() { var c := new B.C(); c.Q(); print c.x, c.G(); B.C.S(); var d := new B.C.I(); print d.x; }
+----
+==== js refine_r03
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { }
+method Main() { print 1; }
+----
+refine_r03.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+  |                                                                                                                                                                                                                                                                                                                       ^
+refine_r03.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== js refine_r04
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() }
+method Main() { print 1; }
+----
+refine_r04.dfy(2,28): Error: Method B._default.N has no body so it cannot be compiled
+  |
+2 | module B refines A { method N() }
+  |                             ^
+Translation was aborted because errors were found
+==== js refine_r06
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() {} trait T ... { method R() ensures true } class E extends T { constructor () {} } }
+method Main() { var e := new B.E(); e.R(); }
+----
+==== js refine_r07
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+abstract module B refines A { method P() returns (x: int) ensures x > 0 }
+module C refines B { method N() {} method P() returns (x: int) ensures x > 1 }
+method Main() { var y := C.P(); print y; }
+----
+==== js refine_r08
+abstract module A { method {:extern} P() class {:extern} C { method M() } }
+module B refines A { method P() ensures true class C ... { method M() ensures true } }
+method Main() { print 1; }
+----
+refine_r08.dfy(2,66): Error: Method B.C.M has no body so it cannot be compiled
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                                                                   ^
+Translation was aborted because errors were found
+==== js refine_r09
+abstract module A { method P() { while true } }
+module B refines A { method P() ensures true }
+method Main() { print 1; }
+----
+refine_r09.dfy(1,33): Error: a loop without a body cannot be compiled
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() ensures true }
+  |        ^
+Translation was aborted because errors were found
+==== js refine_r15
+abstract module A { trait T { method {:extern} m() } }
+module B refines A { trait T ... { method m() ensures true } class C extends T { constructor () {} method m() } }
+method Main() { print 1; }
+----
+==== js refine_fn1
+abstract module A { class C { constructor () { } function G(): int { 9 } method Q() returns (r: int) { r := 8; } } function F(): int { 7 } }
+module B refines A { function F(): int ensures F() == 7 class C ... { function G(): int ensures G() == 9 method Q() returns (r: int) ensures r == 8 } }
+method Main() { var c := new B.C(); var q := c.Q(); print c.G(), q, B.F(); }
+----
+==== js refine_sk2
+abstract module A { method P() returns (x: int) { x := 0; while * decreases 3 - x { if x >= 3 { break; } x := x + 1; } } }
+module B refines A { method P ... { ...; while (x < 3) ... ...; } }
+method Main() { var y := B.P(); print y; }
+----
+==== js refine_sk3
+abstract module A { method P() returns (x: int) { x := 0; while * invariant x == 0 } }
+module B refines A { method P ... { ...; while (x < 3) ... ...; } }
+method Main() { var y := B.P(); print y; }
+----
+==== js refine_sk4
+abstract module A { method P() returns (x: int) { x := 0; while x < 3 invariant x <= 3 { x := x + 1; } } }
+module B refines A { method P ... { ...; while ... invariant 0 <= x ... ...; print 7; } }
+method Main() { var y := B.P(); print y; }
+----
+==== js refine_r17
+abstract module A { method P(x: int) { var i := 0; if x > 1 { while i < 2 { i := i + 1; } } print i; } }
+module B refines A { method P ... { ...; if ... { while ... ... } ...; } }
+method Main() { B.P(4); }
+----
+==== js extern_r10
+trait {:extern} T { method {:extern} m() function {:extern} f(): int static method {:extern} s() }
+trait U extends T { method n() { print 1; } }
+class C extends U { constructor () {} method m() function f(): int }
+method Main() { print 1; }
+----
+==== js extern_r11
+trait T { method m() }
+class C extends T { constructor () {} method m() }
+method Main() { print 1; }
+----
+extern_r11.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+2 | class C extends T { constructor () {} method m() }
+  |                                              ^
+Translation was aborted because errors were found
+==== js extern_r12
+trait {:extern} T { method m() }
+class C extends T { constructor () {} method m() }
+method Main() { print 1; }
+----
+extern_r12.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+2 | class C extends T { constructor () {} method m() }
+  |                                              ^
+Translation was aborted because errors were found
+==== js extern_r13
+trait T { method {:extern "a", "b"} m() }
+trait U extends T { method m() }
+class C extends U { constructor () {} method m() }
+method Main() { print 1; }
+----
+==== js extern_r20
+class {:extern} C { constructor () method m() static function f(): int }
+method Main() { print 1; }
+----
+extern_r20.dfy(1,20): Error: Method _module.C._ctor has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                     ^^^^^^^^^^^^^^
+extern_r20.dfy(1,42): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                                           ^
+extern_r20.dfy(1,62): Error: Function _module.C.f has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                                                               ^
+Translation was aborted because errors were found
+==== js extern_trait
+trait {:extern} T1 { method {:extern "m1"} m1() }
+class C extends T1 { constructor () { } method m1() }
+method Main() { print 1, "\n"; }
+----
+==== js extern_trait_member
+trait T1 { method {:extern "m1"} m1() }
+class C extends T1 { constructor () { } method m1() }
+method Main() { print 1, "\n"; }
+----
+==== js refine_class
+abstract module A { class C { var x: int constructor Init() { x := 5; } method Inc() modifies this { x := x + 1; } function G(): int { 8 } } method P() { print 3; } function F(): int { 7 } }
+module B refines A { class C ... { constructor Init() ensures x == 5 method Inc() ensures x == old(x) + 1 } }
+method Main() { var c := new B.C.Init(); c.Inc(); B.P(); print c.x, B.F(), "\n"; }
+----
+==== js ghost_g01
+method P() { ghost var y := (var r: real :| r > 1.0; r); var z: real; ghost var g: real; g := (var r: real :| r > 1.0; r); if (var r: real :| r > 1.0; r) > 2.0 { assert true; } print 1; } method Main() { P(); }
+----
+==== js ghost_g02
+method P() returns (x: int, ghost y: real) { return 1, (var r: real :| r > 1.0; r); } method Main() { print 1; }
+----
+==== js ghost_g03
+method P() returns (x: int, ghost y: real) { x := 1; y := (var r: real :| r > 1.0; r); } method Main() { print 1; }
+----
+==== js ghost_g04
+class C { ghost var g: real; var v: int; constructor () { g := (var r: real :| r > 1.0; r); v := 1; new; g := (var r: real :| r > 1.0; r); } } method Main() { var c := new C(); c.g := (var r: real :| r > 1.0; r); print c.v; }
+----
+==== js ghost_g05
+method Main() { var f := (x: int) requires (var r: real :| r > 1.0; r) > 0.0 reads {} => x; print f(1); }
+----
+==== js ghost_g06
+method Main() { for i := 0 to 3 invariant (var r: real :| r > 1.0; r) > 0.0 { print i; } }
+----
+==== js ghost_g07
+method Main() { var a := new int[3]; forall i | 0 <= i < 3 { a[i] := 1; } assert (var r: real :| r > 1.0; r) > 0.0; var x := assert (var r: real :| r > 1.0; r) > 0.0; 3; print x; calc { 1; { assert (var r: real :| r > 1.0; r) > 0.0; } 1; } }
+----
+==== js ghost_g08
+method Main() { ghost var r: real :| r > 1.0; ghost var q; q :| q == r; print 1; }
+----
+==== js ghost_g09
+function F(ghost r: real, x: int := 3): int { x } method Main() { var g := F((var r: real :| r > 1.0; r)); print g; }
+----
+==== js ghost_g11
+function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
+----
+ghost_g11.dfy(1,54): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
+  |                                                       ^^^^^^^^^^^
+Translation was aborted because errors were found
+==== js ghost_g15
+method Main() { var i := 0; while i < 3 decreases 3 - i modifies {} { i := i + 1; ghost var h := (var r: real :| r > 1.0; r); } print i; }
+----
+==== js ghost_g16
+datatype D = D(ghost r: real, x: int) function U(d: D): D { d.(r := (var r: real :| r > 1.0; r)) } method Main() { print U(D((var r: real :| r > 1.0; r), 3)).x; }
+----
+==== js ghost_g18
+function F(x: int): int requires (var r: real :| r > 1.0; r) > 0.0 ensures (var r: real :| r > 1.0; r) > 0.0 decreases if (var r: real :| r > 1.0; r) > 0.0 then 1 else 1 { ghost var z := (var r: real :| r > 1.0; r); x } method Main() { print F(1); }
+----
+==== js ghost_g19
+method Main() { var x := match 1 case _ => ghost var y := (var r: real :| r > 1.0; r); 2; print x; }
+----
+==== js ghost_g21
+method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+----
+ghost_g21.dfy(1,53): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+  |                                                      ^^^
+Translation was aborted because errors were found
+==== js ghost_g22
+type T = x: int | (var r: real :| r > 1.0; r) > 0.0 && x == x witness * type U = x: int | x > 0 ghost witness (var i: int :| i > 5; i) method Main() { print 1; }
+----
+==== js ghost_g23
+class {:compile false} C { method P() { print (var r: real :| r > 1.0; r); } } method Main() { print 1; }
+----
+==== js ghost_g24
+abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+----
+ghost_g24.dfy(1,40): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+  |                                         ^^^
+ghost_g24.dfy(1,79): Related location: refining module
+  |
+1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+  |                                                                                ^
+Translation was aborted because errors were found
+==== js ghost_g25
+module {:compile false} A { method P() { print 3; } class C { var x: int constructor () { x := 4; } method Q() { print x; } } } method Main() { print 1; }
+----
+==== js ghost_g26
+module {:compile false} A { const k: int := 5 trait T { method Q() } class C extends T { constructor () {} method Q() { print 2; } } } method Main() { print 1; }
+----
+==== js ghost_ghinv
+method Main() { var i := 0; while i < 3 invariant (var r: real :| r > 1.0; r) > 0.0 decreases 3 - i { i := i + 1; } print i; }
+----
+==== js ghost_ghlet3
+method P(ghost r: real, x: int) { print x; }
+method Main() { P((var r: real :| r > 1.0; r), 2); }
+----
+==== js ghost_by_method
+function F(x: int): int { if (var r: real :| r > 1.0; r) > 0.0 then x else x } by method { return x; }
+method Main() { print F(1); }
+----
+==== js module_not_compiled
+module {:compile false} A { function F(): real { (var r: real :| r > 1.0; r) } }
+method Main() { print 1, "\n"; }
+----
+==== js module_ma1
+module {:compile false} A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+method Main() { print 1; }
+----
+==== js module_ma2
+module {:compile false} A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+method Main() { print 1; }
+----
+==== js module_ma3
+module {:compile false} A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+method Main() { print 1; }
+----
+==== js module_ma4
+module {:compile false} A { method Q() function G(): int method L() { while true } }
+method Main() { print 1; }
+----
+==== js module_ma5
+module {:compile false} A { datatype D<-X> = D(f: X -> int) }
+method Main() { print 1; }
+----
+==== js module_mb1
+abstract module A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+method Main() { print 1; }
+----
+==== js module_mb2
+abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+method Main() { print 1; }
+----
+==== js module_mb3
+abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+method Main() { print 1; }
+----
+==== js module_mb4
+abstract module A { method Q() function G(): int method L() { while true } }
+method Main() { print 1; }
+----
+==== js module_mb5
+abstract module A { datatype D<-X> = D(f: X -> int) }
+method Main() { print 1; }
+----
+==== js module_mc1
+abstract module A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+module B refines A { }
+method Main() { print 1; }
+----
+==== js module_mc2
+abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+module B refines A { }
+method Main() { print 1; }
+----
+==== js module_mc3
+abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+module B refines A { }
+method Main() { print 1; }
+----
+module_mc3.dfy(1,45): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+  |                                              ^^^^^^^^^^^
+module_mc3.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc3.dfy(1,89): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+  |                                                                                          ^^^
+module_mc3.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== js module_mc4
+abstract module A { method Q() function G(): int method L() { while true } }
+module B refines A { }
+method Main() { print 1; }
+----
+module_mc4.dfy(1,27): Error: Method B._default.Q has no body so it cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                            ^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc4.dfy(1,40): Error: Function B._default.G has no body so it cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                         ^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc4.dfy(1,62): Error: a loop without a body cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== js module_mc5
+abstract module A { datatype D<-X> = D(f: X -> int) }
+module B refines A { }
+method Main() { print 1; }
+----
+==== cs refine_r01
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
+method Main() { var y := B.P(); print y, B.F(); }
+----
+refine_r01.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+  |                                                                                                                                                                                                                                                                                                                       ^
+refine_r01.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() returns (x: int) ensures x == 5  function F(): int ensures F() == 7 }
+  |        ^
+Translation was aborted because errors were found
+==== cs refine_r02
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() { } class C ... { constructor () ensures x == 1  constructor I() ensures x == 2  method Q() ensures x == old(x) + 1  function G(): int ensures G() == 9  static method S() ensures true } }
+method Main() { var c := new B.C(); c.Q(); print c.x, c.G(); B.C.S(); var d := new B.C.I(); print d.x; }
+----
+==== cs refine_r03
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { }
+method Main() { print 1; }
+----
+refine_r03.dfy(1,310): Error: Method B._default.N has no body so it cannot be compiled
+  |
+1 | abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+  |                                                                                                                                                                                                                                                                                                                       ^
+refine_r03.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== cs refine_r04
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() }
+method Main() { print 1; }
+----
+refine_r04.dfy(2,28): Error: Method B._default.N has no body so it cannot be compiled
+  |
+2 | module B refines A { method N() }
+  |                             ^
+Translation was aborted because errors were found
+==== cs refine_r06
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+module B refines A { method N() {} trait T ... { method R() ensures true } class E extends T { constructor () {} } }
+method Main() { var e := new B.E(); e.R(); }
+----
+==== cs refine_r07
+abstract module A { method P() returns (x: int) { x := 5; } function F(): int { 7 } class C { var x: int constructor () { x := 1; } constructor I() { x := 2; } method Q() modifies this { x := x + 1; } function G(): int { 9 } static method S() { print "s"; } } datatype D = D { function H(): int { 4 } } method N() trait T { method R() { print "r"; } } newtype Z = int { function J(): int { 3 } } }
+abstract module B refines A { method P() returns (x: int) ensures x > 0 }
+module C refines B { method N() {} method P() returns (x: int) ensures x > 1 }
+method Main() { var y := C.P(); print y; }
+----
+==== cs refine_r08
+abstract module A { method {:extern} P() class {:extern} C { method M() } }
+module B refines A { method P() ensures true class C ... { method M() ensures true } }
+method Main() { print 1; }
+----
+refine_r08.dfy(2,66): Error: Method B.C.M has no body so it cannot be compiled
+  |
+2 | module B refines A { method P() ensures true class C ... { method M() ensures true } }
+  |                                                                   ^
+Translation was aborted because errors were found
+==== cs refine_r09
+abstract module A { method P() { while true } }
+module B refines A { method P() ensures true }
+method Main() { print 1; }
+----
+refine_r09.dfy(1,33): Error: a loop without a body cannot be compiled
+  |
+1 | abstract module A { method P() { while true } }
+  |                                  ^^^^^
+refine_r09.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { method P() ensures true }
+  |        ^
+Translation was aborted because errors were found
+==== cs refine_r15
+abstract module A { trait T { method {:extern} m() } }
+module B refines A { trait T ... { method m() ensures true } class C extends T { constructor () {} method m() } }
+method Main() { print 1; }
+----
+==== cs refine_fn1
+abstract module A { class C { constructor () { } function G(): int { 9 } method Q() returns (r: int) { r := 8; } } function F(): int { 7 } }
+module B refines A { function F(): int ensures F() == 7 class C ... { function G(): int ensures G() == 9 method Q() returns (r: int) ensures r == 8 } }
+method Main() { var c := new B.C(); var q := c.Q(); print c.G(), q, B.F(); }
+----
+==== cs refine_sk2
+abstract module A { method P() returns (x: int) { x := 0; while * decreases 3 - x { if x >= 3 { break; } x := x + 1; } } }
+module B refines A { method P ... { ...; while (x < 3) ... ...; } }
+method Main() { var y := B.P(); print y; }
+----
+==== cs refine_sk3
+abstract module A { method P() returns (x: int) { x := 0; while * invariant x == 0 } }
+module B refines A { method P ... { ...; while (x < 3) ... ...; } }
+method Main() { var y := B.P(); print y; }
+----
+==== cs refine_sk4
+abstract module A { method P() returns (x: int) { x := 0; while x < 3 invariant x <= 3 { x := x + 1; } } }
+module B refines A { method P ... { ...; while ... invariant 0 <= x ... ...; print 7; } }
+method Main() { var y := B.P(); print y; }
+----
+==== cs refine_r17
+abstract module A { method P(x: int) { var i := 0; if x > 1 { while i < 2 { i := i + 1; } } print i; } }
+module B refines A { method P ... { ...; if ... { while ... ... } ...; } }
+method Main() { B.P(4); }
+----
+==== cs extern_r10
+trait {:extern} T { method {:extern} m() function {:extern} f(): int static method {:extern} s() }
+trait U extends T { method n() { print 1; } }
+class C extends U { constructor () {} method m() function f(): int }
+method Main() { print 1; }
+----
+==== cs extern_r11
+trait T { method m() }
+class C extends T { constructor () {} method m() }
+method Main() { print 1; }
+----
+extern_r11.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+2 | class C extends T { constructor () {} method m() }
+  |                                              ^
+Translation was aborted because errors were found
+==== cs extern_r12
+trait {:extern} T { method m() }
+class C extends T { constructor () {} method m() }
+method Main() { print 1; }
+----
+extern_r12.dfy(2,45): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+2 | class C extends T { constructor () {} method m() }
+  |                                              ^
+Translation was aborted because errors were found
+==== cs extern_r13
+trait T { method {:extern "a", "b"} m() }
+trait U extends T { method m() }
+class C extends U { constructor () {} method m() }
+method Main() { print 1; }
+----
+==== cs extern_r20
+class {:extern} C { constructor () method m() static function f(): int }
+method Main() { print 1; }
+----
+extern_r20.dfy(1,20): Error: Method _module.C._ctor has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                     ^^^^^^^^^^^^^^
+extern_r20.dfy(1,42): Error: Method _module.C.m has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                                           ^
+extern_r20.dfy(1,62): Error: Function _module.C.f has no body so it cannot be compiled
+  |
+1 | class {:extern} C { constructor () method m() static function f(): int }
+  |                                                               ^
+Translation was aborted because errors were found
+==== cs extern_trait
+trait {:extern} T1 { method {:extern "m1"} m1() }
+class C extends T1 { constructor () { } method m1() }
+method Main() { print 1, "\n"; }
+----
+==== cs extern_trait_member
+trait T1 { method {:extern "m1"} m1() }
+class C extends T1 { constructor () { } method m1() }
+method Main() { print 1, "\n"; }
+----
+==== cs refine_class
+abstract module A { class C { var x: int constructor Init() { x := 5; } method Inc() modifies this { x := x + 1; } function G(): int { 8 } } method P() { print 3; } function F(): int { 7 } }
+module B refines A { class C ... { constructor Init() ensures x == 5 method Inc() ensures x == old(x) + 1 } }
+method Main() { var c := new B.C.Init(); c.Inc(); B.P(); print c.x, B.F(), "\n"; }
+----
+==== cs ghost_g01
+method P() { ghost var y := (var r: real :| r > 1.0; r); var z: real; ghost var g: real; g := (var r: real :| r > 1.0; r); if (var r: real :| r > 1.0; r) > 2.0 { assert true; } print 1; } method Main() { P(); }
+----
+==== cs ghost_g02
+method P() returns (x: int, ghost y: real) { return 1, (var r: real :| r > 1.0; r); } method Main() { print 1; }
+----
+==== cs ghost_g03
+method P() returns (x: int, ghost y: real) { x := 1; y := (var r: real :| r > 1.0; r); } method Main() { print 1; }
+----
+==== cs ghost_g04
+class C { ghost var g: real; var v: int; constructor () { g := (var r: real :| r > 1.0; r); v := 1; new; g := (var r: real :| r > 1.0; r); } } method Main() { var c := new C(); c.g := (var r: real :| r > 1.0; r); print c.v; }
+----
+==== cs ghost_g05
+method Main() { var f := (x: int) requires (var r: real :| r > 1.0; r) > 0.0 reads {} => x; print f(1); }
+----
+==== cs ghost_g06
+method Main() { for i := 0 to 3 invariant (var r: real :| r > 1.0; r) > 0.0 { print i; } }
+----
+==== cs ghost_g07
+method Main() { var a := new int[3]; forall i | 0 <= i < 3 { a[i] := 1; } assert (var r: real :| r > 1.0; r) > 0.0; var x := assert (var r: real :| r > 1.0; r) > 0.0; 3; print x; calc { 1; { assert (var r: real :| r > 1.0; r) > 0.0; } 1; } }
+----
+==== cs ghost_g08
+method Main() { ghost var r: real :| r > 1.0; ghost var q; q :| q == r; print 1; }
+----
+==== cs ghost_g09
+function F(ghost r: real, x: int := 3): int { x } method Main() { var g := F((var r: real :| r > 1.0; r)); print g; }
+----
+==== cs ghost_g11
+function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
+----
+ghost_g11.dfy(1,54): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | function F(x: int): int { x } by method { var r: real :| r > 1.0; return x; } method Main() { print 1; }
+  |                                                       ^^^^^^^^^^^
+Translation was aborted because errors were found
+==== cs ghost_g15
+method Main() { var i := 0; while i < 3 decreases 3 - i modifies {} { i := i + 1; ghost var h := (var r: real :| r > 1.0; r); } print i; }
+----
+==== cs ghost_g16
+datatype D = D(ghost r: real, x: int) function U(d: D): D { d.(r := (var r: real :| r > 1.0; r)) } method Main() { print U(D((var r: real :| r > 1.0; r), 3)).x; }
+----
+==== cs ghost_g18
+function F(x: int): int requires (var r: real :| r > 1.0; r) > 0.0 ensures (var r: real :| r > 1.0; r) > 0.0 decreases if (var r: real :| r > 1.0; r) > 0.0 then 1 else 1 { ghost var z := (var r: real :| r > 1.0; r); x } method Main() { print F(1); }
+----
+==== cs ghost_g19
+method Main() { var x := match 1 case _ => ghost var y := (var r: real :| r > 1.0; r); 2; print x; }
+----
+==== cs ghost_g21
+method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+----
+ghost_g21.dfy(1,53): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | method Main() { print forall x: int | 0 <= x < 3 :: (var r: real :| r > 1.0; r) > 0.0; }
+  |                                                      ^^^
+Translation was aborted because errors were found
+==== cs ghost_g22
+type T = x: int | (var r: real :| r > 1.0; r) > 0.0 && x == x witness * type U = x: int | x > 0 ghost witness (var i: int :| i > 5; i) method Main() { print 1; }
+----
+==== cs ghost_g23
+class {:compile false} C { method P() { print (var r: real :| r > 1.0; r); } } method Main() { print 1; }
+----
+==== cs ghost_g24
+abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+----
+ghost_g24.dfy(1,40): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+  |                                         ^^^
+ghost_g24.dfy(1,79): Related location: refining module
+  |
+1 | abstract module A { method P() { print (var r: real :| r > 1.0; r); } } module B refines A { } method Main() { print 1; }
+  |                                                                                ^
+Translation was aborted because errors were found
+==== cs ghost_g25
+module {:compile false} A { method P() { print 3; } class C { var x: int constructor () { x := 4; } method Q() { print x; } } } method Main() { print 1; }
+----
+==== cs ghost_g26
+module {:compile false} A { const k: int := 5 trait T { method Q() } class C extends T { constructor () {} method Q() { print 2; } } } method Main() { print 1; }
+----
+==== cs ghost_ghinv
+method Main() { var i := 0; while i < 3 invariant (var r: real :| r > 1.0; r) > 0.0 decreases 3 - i { i := i + 1; } print i; }
+----
+==== cs ghost_ghlet3
+method P(ghost r: real, x: int) { print x; }
+method Main() { P((var r: real :| r > 1.0; r), 2); }
+----
+==== cs ghost_by_method
+function F(x: int): int { if (var r: real :| r > 1.0; r) > 0.0 then x else x } by method { return x; }
+method Main() { print F(1); }
+----
+==== cs module_not_compiled
+module {:compile false} A { function F(): real { (var r: real :| r > 1.0; r) } }
+method Main() { print 1, "\n"; }
+----
+==== cs module_ma1
+module {:compile false} A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+method Main() { print 1; }
+----
+==== cs module_ma2
+module {:compile false} A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+method Main() { print 1; }
+----
+==== cs module_ma3
+module {:compile false} A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+method Main() { print 1; }
+----
+==== cs module_ma4
+module {:compile false} A { method Q() function G(): int method L() { while true } }
+method Main() { print 1; }
+----
+==== cs module_ma5
+module {:compile false} A { datatype D<-X> = D(f: X -> int) }
+method Main() { print 1; }
+----
+==== cs module_mb1
+abstract module A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+method Main() { print 1; }
+----
+==== cs module_mb2
+abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+method Main() { print 1; }
+----
+==== cs module_mb3
+abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+method Main() { print 1; }
+----
+==== cs module_mb4
+abstract module A { method Q() function G(): int method L() { while true } }
+method Main() { print 1; }
+----
+==== cs module_mb5
+abstract module A { datatype D<-X> = D(f: X -> int) }
+method Main() { print 1; }
+----
+==== cs module_mc1
+abstract module A { trait T {} class C extends T { constructor () {} } method P(t: T) { print t is C; } }
+module B refines A { }
+method Main() { print 1; }
+----
+==== cs module_mc2
+abstract module A { method P(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := if i > 0 then a[i-1] else 0; } } }
+module B refines A { }
+method Main() { print 1; }
+----
+==== cs module_mc3
+abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+module B refines A { }
+method Main() { print 1; }
+----
+module_mc3.dfy(1,45): Error: this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+  |                                              ^^^^^^^^^^^
+module_mc3.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc3.dfy(1,89): Error: this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable 'r'
+  |
+1 | abstract module A { method P() { var r: real :| r > 1.0; print r; } function F(): real { var r: real :| r > 1.0; r } }
+  |                                                                                          ^^^
+module_mc3.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== cs module_mc4
+abstract module A { method Q() function G(): int method L() { while true } }
+module B refines A { }
+method Main() { print 1; }
+----
+module_mc4.dfy(1,27): Error: Method B._default.Q has no body so it cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                            ^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc4.dfy(1,40): Error: Function B._default.G has no body so it cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                         ^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+module_mc4.dfy(1,62): Error: a loop without a body cannot be compiled
+  |
+1 | abstract module A { method Q() function G(): int method L() { while true } }
+  |                                                               ^^^^^
+module_mc4.dfy(2,7): Related location: refining module
+  |
+2 | module B refines A { }
+  |        ^
+Translation was aborted because errors were found
+==== cs module_mc5
+abstract module A { datatype D<-X> = D(f: X -> int) }
+module B refines A { }
+method Main() { print 1; }
+----
+==== rs refine_r16
+abstract module A { type X(0) method P(x: X) { var i := 0; while i < 2 { i := i + 1; } print i; } }
+module B refines A { type X = int method P(x: X) { ...; while ... invariant i <= 2 { ...; } print x; } }
+method Main() { B.P(4); }
+----
+==== rs refine_r14
+abstract module A { trait T { method {:extern} m() } }
+module B refines A { class C extends T { constructor () {} method m() } }
+method Main() { print 1; }
+----
+==== js refine_r16
+abstract module A { type X(0) method P(x: X) { var i := 0; while i < 2 { i := i + 1; } print i; } }
+module B refines A { type X = int method P(x: X) { ...; while ... invariant i <= 2 { ...; } print x; } }
+method Main() { B.P(4); }
+----
+==== js refine_r14
+abstract module A { trait T { method {:extern} m() } }
+module B refines A { class C extends T { constructor () {} method m() } }
+method Main() { print 1; }
+----
+==== cs refine_r16
+abstract module A { type X(0) method P(x: X) { var i := 0; while i < 2 { i := i + 1; } print i; } }
+module B refines A { type X = int method P(x: X) { ...; while ... invariant i <= 2 { ...; } print x; } }
+method Main() { B.P(4); }
+----
+==== cs refine_r14
+abstract module A { trait T { method {:extern} m() } }
+module B refines A { class C extends T { constructor () {} method m() } }
+method Main() { print 1; }
+----

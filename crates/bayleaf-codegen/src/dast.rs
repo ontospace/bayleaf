@@ -15,7 +15,7 @@ use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
-use crate::outline::Outline;
+use crate::outline::{Outline, RefinedDecl};
 use crate::visit::for_each_child;
 
 /// The source files, and how the program shows their names.
@@ -46,10 +46,20 @@ pub struct CompiledProgram<'a> {
     pub sources: Option<SourceNames<'a>>,
     /// For each trait function and method, the members of other types that override it.
     pub overrides: HashMap<DefId, Vec<DefId>>,
+    /// The members of the modules and types that Dafny does not compile. The generated code has
+    /// them only if other code uses them.
+    pub uncompiled: HashSet<DefId>,
+    refined: Vec<RefinedDecl>,
     pub(crate) datatype_rules: DatatypeRules,
 }
 
 impl<'a> CompiledProgram<'a> {
+    /// Whether the generated code has the member `id` also if no code uses it.
+    #[must_use]
+    pub fn is_always_emitted(&self, id: DefId, is_included: bool) -> bool {
+        !is_included && !self.uncompiled.contains(&id)
+    }
+
     #[must_use]
     pub fn build(program: &'a ResolvedProgram, test_filters: &[String]) -> Self {
         Self::build_with_options(
@@ -144,15 +154,33 @@ impl<'a> CompiledProgram<'a> {
             pure_lambdas: OnceCell::new(),
             sources: None,
             overrides: HashMap::new(),
+            uncompiled: HashSet::new(),
+            refined: outline.refined_decls(),
             datatype_rules,
         };
         compiled.overrides = compute_overrides(&compiled);
+        compiled.uncompiled = uncompiled_members(&compiled, outline);
         compiled
+    }
+
+    /// The first compiled module that takes the declaration at `at` from the module that it refines.
+    fn refining_module(&self, at: Span) -> Option<Span> {
+        let place = (at.file, at.start);
+        let next = self.refined.partition_point(|(start, _)| *start <= place);
+        let (start, module) = self.refined.get(next.checked_sub(1)?)?;
+        module.filter(|_| start.0 == at.file)
     }
 
     /// The text of an error. Without the source files, the error has no location.
     #[must_use]
     pub fn render(&self, error: &Diagnostic) -> String {
+        let is_refined = error
+            .related
+            .is_empty()
+            .then(|| self.refining_module(error.span));
+        let with_module = (is_refined.flatten())
+            .map(|module| error.clone().with_related(module, "refining module"));
+        let error = with_module.as_ref().unwrap_or(error);
         self.sources.map_or_else(
             || format!("(0,-1): Error: {}", error.message),
             |s| {
@@ -1417,7 +1445,8 @@ pub fn order_emitted_top_consts<'a, S: std::hash::BuildHasher>(
         .consts
         .iter()
         .filter(|c| {
-            should_emit_top_const_base(cp, c) && (!c.is_included || reachable.contains(&c.id))
+            should_emit_top_const_base(cp, c)
+                && (cp.is_always_emitted(c.id, c.is_included) || reachable.contains(&c.id))
         })
         .collect();
     let by_id: HashMap<DefId, &ConstHir> = top_consts.iter().map(|c| (c.id, *c)).collect();
@@ -1666,6 +1695,53 @@ pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor: &DatatypeCtorHir) -> String 
 }
 
 /// Maps each trait function and method to the members that override it.
+fn uncompiled_members(cp: &CompiledProgram<'_>, outline: &Outline) -> HashSet<DefId> {
+    let mut modules: HashSet<&[String]> = HashSet::new();
+    let mut types: HashSet<(&[String], &str)> = HashSet::new();
+    // A module that refines an abstract module uses the bodies of that module.
+    let mut used = HashSet::new();
+    for module in &outline.modules {
+        if !module.is_compiled {
+            modules.insert(&module.path);
+        }
+        if module.is_compiled {
+            let in_types = module.types.iter().filter(|t| t.is_compiled);
+            let members = module
+                .members
+                .iter()
+                .chain(in_types.flat_map(|t| &t.members));
+            used.extend(members.map(|m| m.body_at));
+        }
+        let uncompiled = module.types.iter().filter(|t| !t.is_compiled);
+        types.extend(uncompiled.map(|t| (module.path.as_slice(), t.name.as_str())));
+    }
+    if modules.is_empty() && types.is_empty() {
+        return HashSet::new();
+    }
+    let type_name = |id: DefId| {
+        let class = cp.classes.get(&id).map(|c| c.name.as_str());
+        let datatype = || cp.datatypes.get(&id).map(|d| d.name.as_str());
+        let newtype = || cp.newtypes.get(&id).map(|n| n.name.as_str());
+        let trait_name = || cp.traits.get(&id).map(|t| t.name.as_str());
+        class.or_else(datatype).or_else(newtype).or_else(trait_name)
+    };
+    let functions = cp.program.functions.iter();
+    let methods = cp.program.methods.iter();
+    let consts = cp.program.consts.iter();
+    functions
+        .map(|f| (f.id, &f.module_path, f.enclosing_datatype, f.span))
+        .chain(methods.map(|m| (m.id, &m.module_path, m.enclosing_datatype, m.span)))
+        .chain(consts.map(|c| (c.id, &c.module_path, c.enclosing_type, c.span)))
+        .filter(|(_, path, owner, span)| {
+            let owner = owner.and_then(type_name);
+            let is_outside = modules.contains(path.as_slice())
+                || owner.is_some_and(|name| types.contains(&(path.as_slice(), name)));
+            is_outside && !used.contains(&(span.file, span.start))
+        })
+        .map(|(id, _, _, _)| id)
+        .collect()
+}
+
 fn compute_overrides(cp: &CompiledProgram<'_>) -> HashMap<DefId, Vec<DefId>> {
     let program = cp.program;
     let owners = (program.classes.iter())

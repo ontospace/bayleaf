@@ -21,7 +21,12 @@ pub struct Outline {
     pub modules: Vec<ModuleOutline>,
     /// The start of each declaration with its place in the order.
     starts: Vec<(FileId, u32, Place)>,
+    /// The start of each member of a trait with `{:extern}`, also in libraries.
+    pub extern_trait_members: HashSet<(FileId, u32)>,
 }
+
+/// The start of a declaration, and the module that takes it from the module that it refines.
+pub type RefinedDecl = ((FileId, u32), Option<Span>);
 
 /// The place of a declaration in the order: the module, the type in it and the member of the type.
 ///
@@ -89,6 +94,8 @@ pub struct Member {
     pub name: String,
     pub at: Span,
     pub start: u32,
+    /// The start of the declaration with the body. A refining module can leave out the body.
+    pub body_at: (FileId, u32),
     pub is_inherited: bool,
     pub is_static: bool,
     /// A field with the keyword `ghost`. The resolved program tells this for the other members.
@@ -155,8 +162,22 @@ impl Outline {
         for module in &mut modules {
             module.sort_constants();
         }
-        let starts = starts(&modules);
-        Self { modules, starts }
+        let mut extern_trait_members = HashSet::new();
+        for unit in units {
+            collect_extern_trait_members(&unit.program.decls, &mut extern_trait_members);
+        }
+        // A refining trait takes the attribute from the refined one. A class member has no overrides.
+        let members = modules
+            .iter()
+            .flat_map(|m| &m.types)
+            .flat_map(|ty| &ty.members);
+        let externs = members.filter(|m| m.is_extern);
+        extern_trait_members.extend(externs.map(|m| (m.at.file, m.start)));
+        Self {
+            starts: starts(&modules),
+            modules,
+            extern_trait_members,
+        }
     }
 
     /// The order in which a backend of Dafny emits the modules. Only the Rust backend sorts them.
@@ -167,8 +188,11 @@ impl Outline {
         }
         let mut modules = self.modules.clone();
         modules.sort_by_cached_key(|m| m.path.join("."));
-        let starts = starts(&modules);
-        Cow::Owned(Self { modules, starts })
+        Cow::Owned(Self {
+            starts: starts(&modules),
+            modules,
+            extern_trait_members: self.extern_trait_members.clone(),
+        })
     }
 
     /// The place of the declaration that contains the location.
@@ -180,6 +204,43 @@ impl Outline {
             .and_then(|i| self.starts.get(i))
             .filter(|(file, _, _)| *file == at.file)
             .map_or_else(Place::default, |(_, _, place)| *place)
+    }
+
+    /// The start of each declaration, sorted. The module is `None` for a declaration that its own
+    /// module compiles.
+    #[must_use]
+    pub fn refined_decls(&self) -> Vec<RefinedDecl> {
+        let (mut modules, mut own) = (HashMap::new(), Vec::new());
+        for module in self.modules.iter().filter(|m| m.is_compiled) {
+            let Some(at) = module.at else { continue };
+            let mut add = |members: &[Member]| {
+                for m in members {
+                    if m.is_inherited || m.body_at != (m.at.file, m.start) {
+                        modules.entry(m.body_at).or_insert(at);
+                    } else {
+                        own.push(m.body_at);
+                    }
+                }
+            };
+            add(&module.members);
+            module.types.iter().for_each(|ty| add(&ty.members));
+            for ty in &module.types {
+                let start = (ty.at.file, ty.start);
+                if ty.is_inherited {
+                    modules.entry(start).or_insert(at);
+                } else {
+                    own.push(start);
+                }
+            }
+        }
+        for start in own {
+            modules.remove(&start);
+        }
+        if modules.is_empty() {
+            return Vec::new();
+        }
+        let starts = self.starts.iter().map(|(file, start, _)| (*file, *start));
+        starts.map(|at| (at, modules.get(&at).copied())).collect()
     }
 
     /// The methods with the name `name`, or with the attribute `{:main}`, that a compiled module
@@ -215,11 +276,16 @@ impl ModuleOutline {
     /// declarations of the module itself.
     fn inherit(&mut self, base: &Self) {
         inherit_members(&mut self.members, &base.members);
+        let places: HashMap<String, usize> = (self.types.iter().enumerate())
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
         for ty in &base.types {
-            if let Some(own) = self.types.iter_mut().find(|t| t.name == ty.name) {
+            if let Some(own) = (places.get(&ty.name)).and_then(|i| self.types.get_mut(*i)) {
                 inherit_members(&mut own.members, &ty.members);
                 own.contravariant = own.contravariant.or(ty.contravariant);
                 own.has_body |= ty.has_body;
+                own.is_extern |= ty.is_extern;
+                own.is_compiled &= ty.is_compiled;
             } else {
                 let mut ty = ty.clone();
                 ty.is_inherited = true;
@@ -257,9 +323,21 @@ impl ModuleOutline {
 }
 
 fn inherit_members(own: &mut Vec<Member>, base: &[Member]) {
-    let names: HashSet<String> = own.iter().map(|m| m.name.clone()).collect();
+    let places: HashMap<String, usize> = (own.iter().enumerate())
+        .map(|(i, m)| (m.name.clone(), i))
+        .collect();
     for member in base {
-        if !names.contains(&member.name) {
+        if let Some(refined) = places.get(&member.name).and_then(|i| own.get_mut(*i)) {
+            // Dafny adds the body and the attributes of the refined member.
+            if !refined.has_body {
+                refined.has_body = member.has_body;
+                refined.body_at = member.body_at;
+            }
+            refined.is_extern |= member.is_extern;
+            refined.is_main |= member.is_main;
+            refined.is_test |= member.is_test;
+            refined.is_synthesized |= member.is_synthesized;
+        } else {
             let mut member = member.clone();
             member.is_inherited = true;
             own.push(member);
@@ -289,6 +367,20 @@ fn starts(modules: &[ModuleOutline]) -> Vec<(FileId, u32, Place)> {
     }
     starts.sort_unstable();
     starts
+}
+
+fn collect_extern_trait_members(decls: &[TopDecl], out: &mut HashSet<(FileId, u32)>) {
+    for decl in decls {
+        match decl {
+            TopDecl::Module(module) => collect_extern_trait_members(&module.decls, out),
+            TopDecl::Trait(_) => {
+                let members = type_outline(decl).map_or_else(Vec::new, |ty| ty.members);
+                let externs = members.iter().filter(|m| m.is_extern);
+                out.extend(externs.map(|m| (m.at.file, m.start)));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_modules<'a>(
@@ -416,6 +508,7 @@ fn add_members(decl: &TopDecl, out: &mut Vec<Member>) {
         name: name.to_owned(),
         at,
         start: start.start,
+        body_at: (at.file, start.start),
         is_inherited: false,
         is_static: false,
         is_ghost_field: false,

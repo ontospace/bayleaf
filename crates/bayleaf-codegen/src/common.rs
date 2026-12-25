@@ -1260,17 +1260,20 @@ impl<'a> CodegenCtx<'a> {
 
     #[must_use]
     pub fn is_const_emitted(&self, c: &ConstHir) -> bool {
-        const_is_compiled(c) && (!c.is_included || self.reachable.contains(&c.id))
+        const_is_compiled(c)
+            && (self.cp.is_always_emitted(c.id, c.is_included) || self.reachable.contains(&c.id))
     }
 
     #[must_use]
     pub fn is_fn_emitted(&self, f: &FunctionHir) -> bool {
-        func_is_compiled(f) && (!f.is_included || self.reachable.contains(&f.id))
+        func_is_compiled(f)
+            && (self.cp.is_always_emitted(f.id, f.is_included) || self.reachable.contains(&f.id))
     }
 
     #[must_use]
     pub fn is_method_emitted(&self, m: &MethodHir) -> bool {
-        method_is_compiled(m) && (!m.is_included || self.reachable.contains(&m.id))
+        method_is_compiled(m)
+            && (self.cp.is_always_emitted(m.id, m.is_included) || self.reachable.contains(&m.id))
     }
 
     pub fn register_pattern_aliases(&mut self, pat: &TypedPattern) {
@@ -1767,17 +1770,17 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
     let mut queue = VecDeque::new();
 
     for c in &cp.program.consts {
-        if !c.is_included && const_is_compiled(c) {
+        if cp.is_always_emitted(c.id, c.is_included) && const_is_compiled(c) {
             queue.push_back(c.id);
         }
     }
     for f in &cp.program.functions {
-        if !f.is_included && func_is_compiled(f) {
+        if cp.is_always_emitted(f.id, f.is_included) && func_is_compiled(f) {
             queue.push_back(f.id);
         }
     }
     for m in &cp.program.methods {
-        if !m.is_included && method_is_compiled(m) {
+        if cp.is_always_emitted(m.id, m.is_included) && method_is_compiled(m) {
             queue.push_back(m.id);
         }
     }

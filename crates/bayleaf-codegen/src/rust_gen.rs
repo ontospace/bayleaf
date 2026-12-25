@@ -1114,7 +1114,11 @@ pub fn emit_rust(
         .iter()
         .filter(|c| c.is_included)
         .map(|c| c.id);
-    let included: HashSet<DefId> = functions.chain(methods).chain(consts).collect();
+    let included: HashSet<DefId> = functions
+        .chain(methods)
+        .chain(consts)
+        .filter(|id| !cp.uncompiled.contains(id))
+        .collect();
     if generated.is_ok() && !included.is_subset(&g.ctx.reachable) {
         let mut all = new_rust_gen(cp, opts);
         all.ctx.reachable.extend(included);
