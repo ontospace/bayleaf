@@ -3166,6 +3166,7 @@ fn build_var_decl_bindings(
     r_vars
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_var_decl_exprs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4500,6 +4501,7 @@ pub(crate) fn has_failure_member(ctx: &ResolverCtx, ty: &Ty, member: &str) -> bo
     lookup_method_on_ty(ctx, base, member, &mut visited).is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_tmp_member(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,

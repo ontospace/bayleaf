@@ -39,7 +39,7 @@ pub(super) fn validate_statements(
 ) {
     check_resolved_stmts(ctx, pending, meta, diags);
     check_determinism(ctx, pending, opts, diags);
-    check_ast_flow_and_tests(pending, opts, diags);
+    check_ast_flow_and_tests(pending, diags);
     check_tail_recursion(ctx, pending, diags);
     validate_skeleton_and_loop_decreases(ctx, pending, diags);
 }
@@ -599,11 +599,7 @@ fn stmt_is_loop(mut stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::While { .. } | Stmt::For { .. })
 }
 
-fn check_ast_flow_and_tests(
-    pending: &PendingUnits,
-    opts: &DafnyOptions,
-    diags: &mut Vec<(Span, String)>,
-) {
+fn check_ast_flow_and_tests(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
     for pm in &pending.methods {
         if is_inc(pending, pm.decl.span) {
             continue;
@@ -616,14 +612,7 @@ fn check_ast_flow_and_tests(
         }
         if let Some(body) = &pm.decl.body {
             let mut labels = FlowLabels::default();
-            check_ast_stmts_flow(
-                &body.stmts,
-                0,
-                &mut labels,
-                !pm.decl.returns.is_empty(),
-                opts,
-                diags,
-            );
+            check_ast_stmts_flow(&body.stmts, 0, &mut labels, diags);
         }
     }
     for pf in &pending.functions {
@@ -644,11 +633,11 @@ fn check_ast_flow_and_tests(
                 all: req_labels,
                 ..FlowLabels::default()
             };
-            check_ast_expr_assert_labels(body, &mut labels, opts, diags);
+            check_ast_expr_assert_labels(body, &mut labels, diags);
         }
         if let Some(bm) = &pf.decl.by_method {
             let mut labels = FlowLabels::default();
-            check_ast_stmts_flow(&bm.stmts, 0, &mut labels, true, opts, diags);
+            check_ast_stmts_flow(&bm.stmts, 0, &mut labels, diags);
         }
     }
 }
@@ -658,15 +647,13 @@ fn check_ast_stmts_flow(
     stmts: &[Stmt],
     loop_depth: usize,
     labels: &mut FlowLabels,
-    has_out_params: bool,
-    opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
     let mut local_assert_labels = Vec::new();
     for s in stmts {
         match s {
             Stmt::Block(b) => {
-                check_ast_stmts_flow(&b.stmts, loop_depth, labels, has_out_params, opts, diags)
+                check_ast_stmts_flow(&b.stmts, loop_depth, labels, diags);
             }
             Stmt::Break {
                 label: None,
@@ -750,8 +737,6 @@ fn check_ast_stmts_flow(
                     std::slice::from_ref(stmt.as_ref()),
                     loop_depth,
                     labels,
-                    has_out_params,
-                    opts,
                     diags,
                 );
                 if inserted_loop {
@@ -785,53 +770,30 @@ fn check_ast_stmts_flow(
                         all: labels.all.clone(),
                         ..FlowLabels::default()
                     };
-                    check_ast_stmts_flow(
-                        &b.stmts,
-                        0,
-                        &mut inner_labels,
-                        has_out_params,
-                        opts,
-                        diags,
-                    );
+                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, diags);
                 }
             }
             Stmt::While { body: Some(b), .. } | Stmt::For { body: Some(b), .. } => {
-                check_ast_stmts_flow(
-                    &b.stmts,
-                    loop_depth + 1,
-                    labels,
-                    has_out_params,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(&b.stmts, loop_depth + 1, labels, diags);
             }
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                check_ast_stmts_flow(
-                    &then_branch.stmts,
-                    loop_depth,
-                    labels,
-                    has_out_params,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(&then_branch.stmts, loop_depth, labels, diags);
                 if let Some(eb) = else_branch {
                     check_ast_stmts_flow(
                         std::slice::from_ref(eb.as_ref()),
                         loop_depth,
                         labels,
-                        has_out_params,
-                        opts,
                         diags,
                     );
                 }
             }
             Stmt::IfCase { cases, .. } => {
                 for (_, _, body, _) in cases {
-                    check_ast_stmts_flow(body, loop_depth, labels, has_out_params, opts, diags);
+                    check_ast_stmts_flow(body, loop_depth, labels, diags);
                 }
             }
             Stmt::CallOrExpr {
@@ -841,11 +803,11 @@ fn check_ast_stmts_flow(
                     all: labels.all.clone(),
                     ..FlowLabels::default()
                 };
-                check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, has_out_params, opts, diags);
+                check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, diags);
             }
             Stmt::Match { cases, .. } => {
                 for c in cases {
-                    check_ast_stmts_flow(&c.body, loop_depth, labels, has_out_params, opts, diags);
+                    check_ast_stmts_flow(&c.body, loop_depth, labels, diags);
                 }
             }
             _ => {}
@@ -860,7 +822,6 @@ fn check_ast_stmts_flow(
 fn check_ast_expr_assert_labels(
     expr: &Expr,
     labels: &mut FlowLabels,
-    opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
     match expr {
@@ -890,19 +851,12 @@ fn check_ast_expr_assert_labels(
                         all: labels.all.clone(),
                         ..FlowLabels::default()
                     };
-                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, true, opts, diags);
+                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, diags);
                 }
             } else {
-                check_ast_stmts_flow(
-                    std::slice::from_ref(stmt.as_ref()),
-                    0,
-                    labels,
-                    true,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(std::slice::from_ref(stmt.as_ref()), 0, labels, diags);
             }
-            check_ast_expr_assert_labels(inner, labels, opts, diags);
+            check_ast_expr_assert_labels(inner, labels, diags);
             if let Some(l) = added_lbl {
                 labels.all.remove(&l);
             }
@@ -919,16 +873,16 @@ fn check_ast_expr_assert_labels(
         | Expr::Fresh { expr: e, .. }
         | Expr::Allocated(e, _)
         | Expr::NamedArg { value: e, .. } => {
-            check_ast_expr_assert_labels(e, labels, opts, diags);
+            check_ast_expr_assert_labels(e, labels, diags);
         }
         Expr::Binary { left, right, .. } => {
-            check_ast_expr_assert_labels(left, labels, opts, diags);
-            check_ast_expr_assert_labels(right, labels, opts, diags);
+            check_ast_expr_assert_labels(left, labels, diags);
+            check_ast_expr_assert_labels(right, labels, diags);
         }
         Expr::ChainedRel { first, ops, .. } => {
-            check_ast_expr_assert_labels(first, labels, opts, diags);
+            check_ast_expr_assert_labels(first, labels, diags);
             for (_, e) in ops {
-                check_ast_expr_assert_labels(e, labels, opts, diags);
+                check_ast_expr_assert_labels(e, labels, diags);
             }
         }
         Expr::Tuple(es, _)
@@ -936,17 +890,17 @@ fn check_ast_expr_assert_labels(
         | Expr::SetDisplay { elems: es, .. }
         | Expr::MultisetDisplay { elems: es, .. } => {
             for e in es {
-                check_ast_expr_assert_labels(e, labels, opts, diags);
+                check_ast_expr_assert_labels(e, labels, diags);
             }
         }
         Expr::SeqComprehension { len, init, .. } => {
-            check_ast_expr_assert_labels(len, labels, opts, diags);
-            check_ast_expr_assert_labels(init, labels, opts, diags);
+            check_ast_expr_assert_labels(len, labels, diags);
+            check_ast_expr_assert_labels(init, labels, diags);
         }
         Expr::MapDisplay { entries, .. } => {
             for (k, v) in entries {
-                check_ast_expr_assert_labels(k, labels, opts, diags);
-                check_ast_expr_assert_labels(v, labels, opts, diags);
+                check_ast_expr_assert_labels(k, labels, diags);
+                check_ast_expr_assert_labels(v, labels, diags);
             }
         }
         Expr::SetComprehension {
@@ -956,27 +910,27 @@ fn check_ast_expr_assert_labels(
             ..
         } => {
             if let Some(r) = range {
-                check_ast_expr_assert_labels(r, labels, opts, diags);
+                check_ast_expr_assert_labels(r, labels, diags);
             }
             if let Some(t) = term {
-                check_ast_expr_assert_labels(t, labels, opts, diags);
+                check_ast_expr_assert_labels(t, labels, diags);
             }
             if let Some(v) = map_val {
-                check_ast_expr_assert_labels(v, labels, opts, diags);
+                check_ast_expr_assert_labels(v, labels, diags);
             }
         }
         Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => {
-            check_ast_expr_assert_labels(callee, labels, opts, diags);
+            check_ast_expr_assert_labels(callee, labels, diags);
             for a in args {
-                check_ast_expr_assert_labels(a, labels, opts, diags);
+                check_ast_expr_assert_labels(a, labels, diags);
             }
         }
         Expr::Index {
             receiver, indices, ..
         } => {
-            check_ast_expr_assert_labels(receiver, labels, opts, diags);
+            check_ast_expr_assert_labels(receiver, labels, diags);
             for idx in indices {
-                check_ast_expr_assert_labels(idx, labels, opts, diags);
+                check_ast_expr_assert_labels(idx, labels, diags);
             }
         }
         Expr::If {
@@ -985,32 +939,32 @@ fn check_ast_expr_assert_labels(
             else_branch,
             ..
         } => {
-            check_ast_expr_assert_labels(cond, labels, opts, diags);
-            check_ast_expr_assert_labels(then_branch, labels, opts, diags);
-            check_ast_expr_assert_labels(else_branch, labels, opts, diags);
+            check_ast_expr_assert_labels(cond, labels, diags);
+            check_ast_expr_assert_labels(then_branch, labels, diags);
+            check_ast_expr_assert_labels(else_branch, labels, diags);
         }
         Expr::Let { rhs, body, .. } => {
             for r in rhs {
-                check_ast_expr_assert_labels(r, labels, opts, diags);
+                check_ast_expr_assert_labels(r, labels, diags);
             }
-            check_ast_expr_assert_labels(body, labels, opts, diags);
+            check_ast_expr_assert_labels(body, labels, diags);
         }
         Expr::Match {
             scrutinee, cases, ..
         } => {
-            check_ast_expr_assert_labels(scrutinee, labels, opts, diags);
+            check_ast_expr_assert_labels(scrutinee, labels, diags);
             for c in cases {
-                check_ast_expr_assert_labels(&c.body, labels, opts, diags);
+                check_ast_expr_assert_labels(&c.body, labels, diags);
             }
         }
         Expr::Quantifier { range, body, .. } => {
             if let Some(r) = range {
-                check_ast_expr_assert_labels(r, labels, opts, diags);
+                check_ast_expr_assert_labels(r, labels, diags);
             }
-            check_ast_expr_assert_labels(body, labels, opts, diags);
+            check_ast_expr_assert_labels(body, labels, diags);
         }
         Expr::Lambda { body, .. } => {
-            check_ast_expr_assert_labels(body, labels, opts, diags);
+            check_ast_expr_assert_labels(body, labels, diags);
         }
         _ => {}
     }

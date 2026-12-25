@@ -193,6 +193,7 @@ impl<'a> BodyMerger<'a> {
         }
     }
 
+    #[must_use]
     pub fn merge(mut self, own: &BlockStmt, base: &BlockStmt) -> BlockStmt {
         collect_variables(&base.stmts, &mut self.variables);
         let new_at = |b: &BlockStmt| b.stmts.iter().position(|s| matches!(s, Stmt::New(_)));

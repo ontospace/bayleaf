@@ -21,6 +21,7 @@ impl ResolverCtx {
 
 /// Finds the patterns without parentheses in the `match` cases of functions and methods. The
 /// warnings of one member are in the order of Dafny.
+#[must_use]
 pub fn find_bare_patterns(ctx: &ResolverCtx, units: &[LoadedUnit]) -> Vec<Diagnostic> {
     if ctx.bare_patterns.is_none() {
         return Vec::new();
@@ -56,7 +57,9 @@ struct Finder<'a> {
 
 impl Finder<'_> {
     fn clauses(&mut self, clauses: &[SpecClauseHir]) {
-        clauses.iter().for_each(|c| self.visit_expr(&c.expr));
+        for c in clauses {
+            self.visit_expr(&c.expr);
+        }
     }
 
     fn check(&mut self, pattern: &TypedPattern) {
@@ -65,7 +68,9 @@ impl Finder<'_> {
             TypedPattern::Tuple { elems, span, .. } => (elems, *span),
             _ => return,
         };
-        parts.iter().for_each(|part| self.check(part));
+        for part in parts {
+            self.check(part);
+        }
         let bare = self.ctx.bare_patterns.as_ref();
         if let Some(text) = bare.and_then(|patterns| patterns.get(&span)) {
             let text = self.number_wildcards(text, span);
@@ -83,17 +88,16 @@ impl Finder<'_> {
     /// Gives each `_` in the text its name in Dafny, which numbers them in each file.
     fn number_wildcards(&self, text: &str, span: Span) -> String {
         let unit = self.units.iter().find(|u| u.file_id == span.file.source());
-        let mut number = unit.map_or(0, |unit| {
+        let first = unit.map_or(0, |unit| {
             let wildcards = &unit.program.wildcards;
             wildcards.partition_point(|start| *start < span.start)
         });
         let mut parts = text.split(WILDCARD);
         let mut out = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
+        for (number, part) in (first..).zip(parts) {
             out.push_str("_v");
             out.push_str(&number.to_string());
             out.push_str(part);
-            number += 1;
         }
         out
     }
@@ -102,14 +106,18 @@ impl Finder<'_> {
 impl HirVisitor for Finder<'_> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
         if let TypedExprKind::Match { cases, .. } = &expr.kind {
-            cases.iter().for_each(|case| self.check(&case.pattern));
+            for case in cases {
+                self.check(&case.pattern);
+            }
         }
         walk_expr(self, expr);
     }
 
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
         if let TypedStmtKind::Match { cases, .. } = &stmt.kind {
-            cases.iter().for_each(|case| self.check(&case.pattern));
+            for case in cases {
+                self.check(&case.pattern);
+            }
         }
         if let TypedStmtKind::While {
             cond,
@@ -122,9 +130,12 @@ impl HirVisitor for Finder<'_> {
         {
             // Dafny visits the specification of a loop first.
             self.clauses(invariants);
-            decreases.iter().for_each(|d| self.visit_decreases(d));
-            modifies.iter().for_each(|e| self.visit_expr(e));
-            cond.iter().for_each(|e| self.visit_expr(e));
+            for d in decreases {
+                self.visit_decreases(d);
+            }
+            for e in modifies.iter().chain(cond) {
+                self.visit_expr(e);
+            }
             body.iter().flatten().for_each(|s| self.visit_stmt(s));
             return;
         }

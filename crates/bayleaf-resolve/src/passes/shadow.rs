@@ -66,6 +66,7 @@ pub struct LateWarnings {
 
 /// Reports the type parameters of members that hide a type parameter of the enclosing type, and
 /// puts all warnings in the order of Dafny.
+#[allow(clippy::too_many_lines)]
 pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWarnings) {
     let mut order = Order {
         refresh: ctx.type_system_refresh,
@@ -175,10 +176,9 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
     let in_phase = |phase: Phase, warnings: Vec<Diagnostic>| {
         warnings.into_iter().map(move |warning| (phase, warning))
     };
-    let rewriters: Vec<(Phase, Diagnostic)> = in_phase(Phase::Induction, late.induction)
+    let rewriters = in_phase(Phase::Induction, late.induction)
         .chain(in_phase(Phase::Constructors, late.constructors))
-        .chain(in_phase(Phase::Linter, late.linter))
-        .collect();
+        .chain(in_phase(Phase::Linter, late.linter));
     let mut ranked: Vec<_> = (resolver_warnings.into_iter())
         .map(|w| (key(Phase::Resolver, w.span, order.rank_of(&w)), w))
         .chain((clause_warnings.into_iter()).map(|(member, w)| {
@@ -438,7 +438,7 @@ impl Order {
         let limit = self.limit;
         let has_multiplier = attrs.iter().any(|attr| {
             attr.name == "timeLimitMultiplier"
-                && matches!(&attr.args[..], [Expr::IntLit(value, _)] if value.trim_matches('0') != "")
+                && matches!(&attr.args[..], [Expr::IntLit(value, _)] if !value.trim_matches('0').is_empty())
         });
         if has_multiplier && attrs.iter().any(|attr| attr.name == limit) {
             self.module_warning(

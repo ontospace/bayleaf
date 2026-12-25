@@ -139,16 +139,12 @@ fn warn_callable(ctx: &mut ResolverCtx, callable: &Callable<'_>) -> bool {
         && (callable.owner).is_some_and(|id| ctx.program.traits.iter().any(|t| t.id == id));
     let is_abstract = (ctx.modules.get(callable.module))
         .is_some_and(|module| module.is_abstract || module.is_replaceable);
-    if callable.has_body
+    !(callable.has_body
         || is_virtual
         || is_abstract
         || is_extern
         || is_axiom_member
-        || ctx.allow_axioms
-    {
-        return false;
-    }
-    true
+        || ctx.allow_axioms)
 }
 
 /// Warns about each `ensures` clause of a member that needs `{:axiom}`.
@@ -243,6 +239,7 @@ pub fn warn_induction(
 }
 
 /// The part of `span` that its first word `word` has.
+#[must_use]
 pub fn keyword(span: Span, word: &str) -> Span {
     let len = u32::try_from(word.len()).unwrap_or(0);
     Span {
@@ -252,6 +249,7 @@ pub fn keyword(span: Span, word: &str) -> Span {
 }
 
 /// Dafny gives the position of the name of an attribute, or that of the `@`.
+#[must_use]
 pub fn attr_name_span(attr: &Attribute) -> Span {
     if attr.is_at_attr {
         return keyword(attr.span, "@");
@@ -290,6 +288,7 @@ pub fn warn_assert(ctx: &mut ResolverCtx, attrs: &[Attribute], expr: &Expr, span
 }
 
 /// The datatypes whose constructors all need a value of the type itself.
+#[must_use]
 pub fn find_empty_datatypes(ctx: &ResolverCtx) -> HashSet<Span> {
     let datatypes = &ctx.program.datatypes;
     (datatypes.iter())
@@ -355,6 +354,7 @@ pub struct BodyWarnings {
     pub linter: Vec<Diagnostic>,
 }
 
+#[must_use]
 pub fn find_body_warnings(ctx: &ResolverCtx, units: &[LoadedUnit]) -> BodyWarnings {
     let operators = units.iter().flat_map(|unit| &unit.program.null_operators);
     let mut finder = Finder {
@@ -432,9 +432,9 @@ struct Finder<'a> {
 
 impl Finder<'_> {
     fn clauses(&mut self, clauses: &[SpecClauseHir]) {
-        clauses
-            .iter()
-            .for_each(|clause| self.visit_expr(&clause.expr));
+        for clause in clauses {
+            self.visit_expr(&clause.expr);
+        }
     }
 
     fn defaults(&mut self, params: &[VarDeclHir]) {
@@ -474,7 +474,9 @@ impl Finder<'_> {
             .into_iter()
             .flatten()
             .for_each(|e| free.visit_expr(e));
-        invariants.iter().for_each(|inv| free.visit_expr(&inv.expr));
+        for inv in invariants {
+            free.visit_expr(&inv.expr);
+        }
         for measure in decreases {
             if let TypedDecreases::Expr(e) = measure {
                 free.visit_expr(e);
@@ -652,6 +654,7 @@ fn with_null(mut ty: Ty) -> Ty {
 
 /// Is the conclusion of the body of a `forall` statement without `ensures` clauses known? It is for
 /// one assignment, one call and one calculation.
+#[must_use]
 pub fn has_known_conclusion(body: &BlockStmt) -> bool {
     let mut stmts = &body.stmts[..];
     if stmts.is_empty() {
