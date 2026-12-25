@@ -1463,11 +1463,11 @@ fn emit_stmt_tail(
             emit_stmt_impl(g, stmt, all_returns, in_tail, Some(label.clone()))
         }
         TypedStmtKind::Print(args) => {
-            let ps: Vec<String> = args
-                .iter()
-                .map(|a| print_arg(g, a, true))
-                .collect::<Result<_, String>>()?;
-            g.ctx.line(&format!("_dafny.print({});", ps.join(", ")));
+            // Dafny prints each value before it calculates the next one.
+            for a in args {
+                let value = print_arg(g, a, true)?;
+                g.ctx.line(&format!("_dafny.print({value});"));
+            }
             Ok(())
         }
         TypedStmtKind::Yield(values) => {

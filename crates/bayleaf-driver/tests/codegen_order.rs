@@ -43,6 +43,19 @@ n4 b2 a1 n4 b1 a2 4
     check(ALL, &format!("{TRACED}{src}"), expected);
 }
 
+#[test]
+fn print_shows_a_value_before_it_calculates_the_next_one() {
+    let src = r#"function Stop(): int { 0 } by method { print "stop "; expect false, "end"; return 0; }
+method Main() { print 1, A(2), "\n"; print A(1), A(2), [A(3)], "\n"; print "before ", Stop(), "\n"; }
+"#;
+    for target in ALL {
+        let (exit, out) = audit_support::run_target(target, &[], &format!("{TRACED}{src}"));
+        let shown = "1a2 2\na1 1a2 2a3 [3]\nbefore stop ";
+        assert!(out.starts_with(shown), "target {target}: {out}");
+        assert_eq!(exit, ExitValue::CompileError, "target {target}");
+    }
+}
+
 fn translation_time(functions: usize, dir: &std::path::Path) -> Duration {
     use std::fmt::Write as _;
     let mut src = "method Main() { print F0(3); }\n".to_owned();

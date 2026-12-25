@@ -1651,11 +1651,11 @@ fn print_arg(g: &mut CsGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, 
 }
 
 fn emit_print_stmt(g: &mut CsGen<'_>, args: &[TypedExpr]) -> Result<(), String> {
-    let ps: Vec<String> = args
-        .iter()
-        .map(|a| print_arg(g, a, true))
-        .collect::<Result<_, String>>()?;
-    g.ctx.line(&format!("DafnyPrint({});", ps.join(", ")));
+    // Dafny prints each value before it calculates the next one.
+    for a in args {
+        let value = print_arg(g, a, true)?;
+        g.ctx.line(&format!("DafnyPrint({value});"));
+    }
     Ok(())
 }
 

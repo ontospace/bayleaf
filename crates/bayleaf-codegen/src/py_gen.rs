@@ -1333,11 +1333,11 @@ fn emit_stmt_inner(
             emit_stmt(g, stmt, all_returns, Some(label.clone()))
         }
         TypedStmtKind::Print(args) => {
-            let ps: Vec<String> = args
-                .iter()
-                .map(|a| print_arg(g, a))
-                .collect::<Result<_, String>>()?;
-            g.ctx.line(&format!("_dafny_print({})", ps.join(", ")));
+            // Dafny prints each value before it calculates the next one.
+            for a in args {
+                let value = print_arg(g, a)?;
+                g.ctx.line(&format!("_dafny_print({value})"));
+            }
             Ok(())
         }
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {
