@@ -1,8 +1,34 @@
 use std::path::{Path, PathBuf};
 
 /// Interned identifier for a loaded source file.
+///
+/// The high bits give the copy that a location belongs to. A refining module has its own copy of
+/// each declaration that it inherits, so one place in the text can stand for several declarations.
+/// The copy 0 is the text itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct FileId(pub u32);
+
+impl FileId {
+    const SOURCE_BITS: u32 = 14;
+
+    /// The number of files that a program can have.
+    pub const MAX_SOURCES: u32 = 1 << Self::SOURCE_BITS;
+
+    /// The number of the last copy that a program can have.
+    pub const MAX_COPY: u32 = u32::MAX >> Self::SOURCE_BITS;
+
+    /// The file that has the text.
+    #[must_use]
+    pub const fn source(self) -> Self {
+        Self(self.0 % Self::MAX_SOURCES)
+    }
+
+    /// The number of the copy, or 0 for the text itself.
+    #[must_use]
+    pub const fn copy(self) -> u32 {
+        self.0 >> Self::SOURCE_BITS
+    }
+}
 
 /// Half-open UTF-8 byte range `[start, end)` within a single [`FileId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +42,19 @@ impl Span {
     #[must_use]
     pub const fn new(file: FileId, start: u32, end: u32) -> Self {
         Self { file, start, end }
+    }
+
+    /// The same text as a part of the copy `copy`, which is at most [`FileId::MAX_COPY`].
+    #[must_use]
+    pub const fn in_copy(self, copy: u32) -> Self {
+        let file = FileId(self.file.source().0 | (copy << FileId::SOURCE_BITS));
+        Self { file, ..self }
+    }
+
+    /// Whether a refining module took this from the module that it refines.
+    #[must_use]
+    pub const fn is_copy(self) -> bool {
+        self.file.copy() != 0
     }
 
     #[must_use]
@@ -173,7 +212,7 @@ impl SourceMap {
 
     #[must_use]
     pub fn get(&self, id: FileId) -> Option<&SourceFile> {
-        usize::try_from(id.0)
+        usize::try_from(id.source().0)
             .ok()
             .and_then(|idx| self.files.get(idx))
     }

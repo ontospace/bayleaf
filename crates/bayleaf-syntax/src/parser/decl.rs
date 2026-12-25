@@ -11,7 +11,7 @@ use crate::parser::recover::{
     is_replaceable, starts_ident, starts_member, starts_method, starts_top_decl,
 };
 use crate::parser::spec::SpecContext;
-use crate::parser::ty::{type_span, type_to_string};
+use crate::parser::ty::type_to_string;
 use crate::parser::{Parser, is_digits, is_ident_like, is_ident_or_int};
 
 /// The modifiers in front of a declaration, each with the token that set it.
@@ -1203,7 +1203,7 @@ impl Parser<'_> {
             let (name, ty) = self.parse_named_result();
             if !matches!(&ty, TypeExpr::Primitive(s, _) if s == "bool") {
                 self.sem_err(
-                    type_span(&ty),
+                    ty.span(),
                     format!(
                         "{what} return type should be bool, got {}",
                         type_to_string(&ty)
@@ -1218,7 +1218,7 @@ impl Parser<'_> {
         }
         let ty = self.parse_type();
         self.sem_err(
-            type_span(&ty),
+            ty.span(),
             format!(
                 "{what}s do not have an explicitly declared return type; it is always bool. Unless you want to name the result: ': (result: bool)'"
             ),
@@ -1619,7 +1619,7 @@ impl Parser<'_> {
                 name = formal_name_of(&first);
                 if name.is_none() {
                     self.sem_err(
-                        type_span(&first),
+                        first.span(),
                         "invalid formal-parameter name in datatype constructor",
                     );
                 }

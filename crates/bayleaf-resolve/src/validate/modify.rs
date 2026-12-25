@@ -1,17 +1,16 @@
-//! The resolution rules of Dafny for `modify` statements and for the `modifies` clauses of methods
-//! and loops, and for the changes that ghost methods can make.
+//! The rules of Dafny for `modify` statements and `modifies` clauses in proofs, and for the changes
+//! that ghost methods can make.
 
 use std::collections::HashSet;
 
 use bayleaf_core::Span;
 use bayleaf_syntax::MethodKind;
 
-use super::ghost::{assign_lhs_is_ghost, is_valid_reads_ty};
+use super::ghost::assign_lhs_is_ghost;
 use super::meta::{ValidationMeta, is_inc};
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 use crate::model::hir::{TypedAssignLhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind};
 use crate::model::scope::ResolverCtx;
-use crate::model::types::Ty;
 use crate::passes::decl_resolve::PendingUnits;
 
 pub fn check_modified_frames(
@@ -32,7 +31,6 @@ pub fn check_modified_frames(
         if m.is_included || is_inc(pending, m.span) {
             continue;
         }
-        checker.check_types(&m.modifies);
         checker.proof = match m.kind {
             MethodKind::Method | MethodKind::Constructor => None,
             MethodKind::Lemma => Some("a lemma"),
@@ -79,32 +77,6 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
-    fn check_types(&mut self, frames: &[TypedExpr]) {
-        for e in frames {
-            let element = match e.ty.unwrap_newtype_and_subset_base() {
-                Ty::Set(t) | Ty::ISet(t) | Ty::Seq(t) | Ty::MultiSet(t) => t,
-                ty => ty,
-            };
-            let is_object = match element.unwrap_newtype_and_subset_base() {
-                Ty::TypeParam { .. }
-                | Ty::Arrow { .. }
-                | Ty::Set(_)
-                | Ty::ISet(_)
-                | Ty::Seq(_)
-                | Ty::MultiSet(_) => false,
-                ty => is_valid_reads_ty(ty, self.ctx.referrers),
-            };
-            let is_location = matches!(e.kind, TypedExprKind::MemLoc { .. });
-            if !is_object && !is_location && !is_empty_display(e) {
-                let message = format!(
-                    "a modifies-clause expression must denote an object, a single field location like o`x or a`[i] of type (object, field)  (with `--referrers`), or a set/iset/multiset/seq of objects or single field locations (with `--referrers`) (instead got {})",
-                    e.ty
-                );
-                self.diags.push((e.span, message));
-            }
-        }
-    }
-
     /// All statements of a ghost method are ghost, so they cannot change what compiled code reads.
     fn check_ghost_stmt(&mut self, member: &str, stmt: &TypedStmt) {
         let context = "is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)";
@@ -180,15 +152,13 @@ impl HirVisitor for Checker<'_> {
             self.check_ghost_stmt(member, stmt);
         }
         match &stmt.kind {
-            TypedStmtKind::Modify { frames, .. } => {
-                self.check_types(frames);
+            TypedStmtKind::Modify { .. } => {
                 if let Some(proof) = self.proof {
                     let message = format!("a modify statement is not allowed in {proof}");
                     self.diags.push((stmt.span, message));
                 }
             }
             TypedStmtKind::While { modifies, .. } | TypedStmtKind::For { modifies, .. } => {
-                self.check_types(modifies);
                 if let (Some(proof), [first, ..]) = (self.proof, modifies.as_slice()) {
                     let message =
                         format!("a loop in {proof} is not allowed to use 'modifies' clauses");
@@ -221,20 +191,5 @@ impl HirVisitor for Checker<'_> {
             _ => {}
         }
         walk_stmt(self, stmt);
-    }
-}
-
-/// An empty display has no type for its elements, which Dafny takes from the context.
-fn is_empty_display(e: &TypedExpr) -> bool {
-    match &e.kind {
-        TypedExprKind::SetDisplay { elems, .. }
-        | TypedExprKind::SeqDisplay(elems)
-        | TypedExprKind::MultiSetDisplay(elems) => elems.is_empty(),
-        TypedExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => is_empty_display(then_branch) && is_empty_display(else_branch),
-        _ => false,
     }
 }

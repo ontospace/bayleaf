@@ -5,7 +5,7 @@ use bayleaf_core::Span;
 use bayleaf_resolve::{
     LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs, TypedAssignRhs,
     TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
-    TypedWitness, VarDeclHir,
+    VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
@@ -42,7 +42,7 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
     for sub in &mut prog.subsets {
         rewrite_var_decl(&mut sub.binder, &mut ctx);
         rewrite_expr_quantifiers(&mut sub.constraint, &mut ctx);
-        if let TypedWitness::Expr(w) = &mut sub.witness {
+        if let Some(w) = sub.witness.expr_mut() {
             rewrite_expr_quantifiers(w, &mut ctx);
         }
     }
@@ -53,7 +53,7 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
         if let Some(constraint) = &mut nt.constraint {
             rewrite_expr_quantifiers(constraint, &mut ctx);
         }
-        if let TypedWitness::Expr(w) = &mut nt.witness {
+        if let Some(w) = nt.witness.expr_mut() {
             rewrite_expr_quantifiers(w, &mut ctx);
         }
     }

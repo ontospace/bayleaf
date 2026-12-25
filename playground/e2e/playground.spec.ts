@@ -87,7 +87,8 @@ test.describe("bayleaf playground", () => {
 
     // Run {:test}
     await page.getByRole("button", { name: /Run \{:test\}/ }).click()
-    await expect(page.getByText("Test summary: 2 passed, 0 failed")).toBeVisible()
+    await expect(page.getByText("TestFibBase: PASSED")).toBeVisible()
+    await expect(page.getByText("TestFibTen: PASSED")).toBeVisible()
 
     // Translate to all 6 targets
     await page.getByRole("button", { name: "Translate" }).click()

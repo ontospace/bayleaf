@@ -701,6 +701,7 @@ fn method_probe(m: &MethodHir) -> MethodHir {
 
 fn function_probe(f: &FunctionHir) -> MethodHir {
     MethodHir {
+        body_start: None,
         id: f.id,
         module_path: f.module_path.clone(),
         name: f.name.clone(),
@@ -736,7 +737,6 @@ fn function_probe(f: &FunctionHir) -> MethodHir {
         has_explicit_decreases: false,
         k_param: None,
         body: Some(Vec::new()),
-        refined_own_body_span: None,
         file_id: f.file_id,
         is_included: false,
         span: f.span,

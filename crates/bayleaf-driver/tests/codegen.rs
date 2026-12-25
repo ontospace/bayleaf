@@ -4,7 +4,12 @@ use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
 fn run(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
-    let opts = parse_cli_args(args).expect("parse args");
+    let mut args = args.to_vec();
+    if args.contains(&"rs") {
+        // Dafny's Rust backend rejects each program without this option.
+        args.push("--enforce-determinism");
+    }
+    let opts = parse_cli_args(&args).expect("parse args");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, stdin.map(str::to_owned), &mut out);
     (exit, String::from_utf8_lossy(&out).into_owned())
@@ -79,6 +84,7 @@ function FastSum(n: nat): nat
 
 class Counter {
   var count: int
+  constructor () { count := 0; }
   method Inc(delta: int)
     modifies this
   {
@@ -89,7 +95,7 @@ class Counter {
 method Main() {
   print "Hello, Dafny! ", true, " ", -7 / 3, " ", -7 % 3, "\n";
   print "Fib(7)=", Fib(7), " Sum(5)=", FastSum(5), "\n";
-  var c := new Counter;
+  var c := new Counter();
   c.Inc(10);
   c.Inc(5);
   print "Counter=", c.count, "\n";
@@ -138,13 +144,17 @@ method Main() {
   expect 1 + 1 == 3, "math broke";
 }
 "#;
-    for target in ["rs", "js"] {
+    for (target, shown) in [("rs", "\nLeft:\n2\nRight:\n3"), ("js", "math broke")] {
         let (exit, out_s) = run(
             &["run", "--no-verify", "--target", target, "--stdin"],
             Some(expect_src),
         );
-        assert_eq!(exit, ExitValue::DafnyError, "target={target}, out={out_s}");
-        assert!(out_s.contains("math broke"), "target={target}, out={out_s}");
+        assert_eq!(
+            exit,
+            ExitValue::CompileError,
+            "target={target}, out={out_s}"
+        );
+        assert!(out_s.contains(shown), "target={target}, out={out_s}");
     }
 
     let bad_verify_src = r#"
@@ -208,7 +218,10 @@ method {:test} FailingTest() {
   expect 2 + 2 == 5, "bad sum";
 }
 "#;
-    for target in ["rs", "js"] {
+    for (target, shown) in [
+        ("rs", "FailingTest: \nLeft:\n4\nRight:\n5"),
+        ("js", "FailingTest: FAILED\n\t"),
+    ] {
         let (exit, ps) = run(
             &[
                 "test",
@@ -222,16 +235,20 @@ method {:test} FailingTest() {
             Some(test_src),
         );
         assert_eq!(exit, ExitValue::Success, "target={target}, out={ps}");
-        assert!(ps.contains("PASS PassingTest"), "out={ps}");
-        assert!(ps.contains("1 passed, 0 failed"), "out={ps}");
+        assert!(ps.contains("PassingTest: PASSED\n"), "out={ps}");
+        assert!(!ps.contains("FailingTest"), "out={ps}");
 
         let (exit, fs_out) = run(
             &["test", "--no-verify", "-t", target, "--stdin"],
             Some(test_src),
         );
-        assert_eq!(exit, ExitValue::DafnyError, "target={target}, out={fs_out}");
-        assert!(fs_out.contains("FAIL FailingTest"), "out={fs_out}");
-        assert!(fs_out.contains("1 passed, 1 failed"), "out={fs_out}");
+        assert_eq!(
+            exit,
+            ExitValue::CompileError,
+            "target={target}, out={fs_out}"
+        );
+        assert!(fs_out.contains("PassingTest: PASSED\n"), "out={fs_out}");
+        assert!(fs_out.contains(shown), "out={fs_out}");
     }
 }
 

@@ -74,7 +74,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v5");
+        h.update_str("bayleaf-prog-v15");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -233,6 +233,7 @@ fn hash_verification_options(h: &mut Sha256, opts: &DafnyOptions) {
         QuantifierSyntax::Version4 => 1,
     });
     h.update_bool(opts.type_system_refresh);
+    h.update_bool(opts.general_newtypes);
     h.update_u8(match opts.general_traits {
         GeneralTraits::Legacy => 0,
         GeneralTraits::Datatype => 1,

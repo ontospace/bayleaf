@@ -7,28 +7,31 @@ use bayleaf_resolve::hir::{
     TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
+use bayleaf_syntax::{ArrowKind, BinOp, ForDir, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig,
-    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
-    exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, merge_or_bindings,
+    CodeWriter, CodegenCtx, JAVA_RESERVED, LoopFrame, NamingConfig, chain_lefts,
+    compute_abstract_bodyless_callers, decimal_digits, exec_call_args, exec_ctor_args,
+    exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
+    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, collect_class_traits,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_string_lit,
-    expr_has_tail_fn_call, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
-    is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    owner_type_params, stmts_have_tail_self_call, tail_fn_assign_call,
+    expr_has_tail_fn_call, func_is_callable, grounding_ctor, infer_enclosing_type_args,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, print_form, stmts_have_tail_self_call,
+    tail_fn_assign_call,
 };
 use crate::java_domain::{
     emit_java_forall, emit_java_such_that_stmt, java_comprehension, java_let_such_that,
     java_quantifier,
 };
 use crate::java_runtime::{JAVA_PRELUDE, clean_java_int_lit, java_ident, java_string_lit};
+use crate::native_ints::native_type;
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const JAVA_CFG: NamingConfig = NamingConfig {
     reserved: JAVA_RESERVED,
@@ -56,7 +59,6 @@ pub(crate) struct JavaGen<'a> {
     type_param_defaults: HashMap<u32, String>,
     this_override: Option<String>,
     tail_target: Option<TailTarget>,
-    iter_yields: Vec<String>,
     unicode_char: bool,
 }
 
@@ -314,7 +316,6 @@ pub fn emit_java(
         type_param_defaults: HashMap::new(),
         this_override: None,
         tail_target: None,
-        iter_yields: Vec::new(),
         unicode_char: opts.unicode_char,
     };
     g.ctx.line("import java.math.BigInteger;");
@@ -325,16 +326,16 @@ pub fn emit_java(
     g.ctx.writer.push_str(JAVA_PRELUDE);
     g.ctx.blank();
 
-    for dt in &cp.program.datatypes {
+    for dt in (cp.program.datatypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_datatype(&mut g, dt)?;
     }
-    for tr in &cp.program.traits {
+    for tr in (cp.program.traits.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_trait(&mut g, tr)?;
     }
-    for nt in &cp.program.newtypes {
+    for nt in (cp.program.newtypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_newtype(&mut g, nt)?;
     }
-    for cls in &cp.program.classes {
+    for cls in (cp.program.classes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
         emit_class(&mut g, cls)?;
     }
     emit_top_consts(&mut g, opts)?;
@@ -355,7 +356,7 @@ pub fn emit_java(
         }
     }
 
-    emit_java_main(&mut g, opts);
+    emit_java_main(&mut g, opts)?;
     g.ctx.dedent();
     g.ctx.line("}");
     Ok(g.ctx.writer.finish())
@@ -420,52 +421,74 @@ fn emit_static_consts(
     Ok(())
 }
 
-fn emit_java_main(g: &mut JavaGen<'_>, opts: &CodegenOptions) {
+/// Whether a type of the program or the text of the runtime uses the class name `name`.
+pub(crate) fn is_name_used(cp: &CompiledProgram<'_>, name: &str) -> bool {
+    let ctx = CodegenCtx::new(cp, JAVA_CFG);
+    ctx.type_names
+        .values()
+        .any(|n| n == name || n.strip_prefix("I_") == Some(name))
+        || JAVA_PRELUDE
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+}
+
+impl<'a> TestTarget<'a> for JavaGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r"boolean _success = true;",
+        try_open: r"try {",
+        catch: &[
+            r"} catch (DafnyHalt _e) {",
+            r#"    System.out.print("FAILED\n\t" + _e.getMessage() + "\n");"#,
+            r"    _success = false;",
+            r"}",
+        ],
+        if_open: (r"if (DafnyBool(", r")) {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false;",
+        finish: (r#"if (!_success) throw new DafnyHalt(""#, r#"");"#),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
+    }
+
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        java_expr(self, e)
+    }
+}
+
+fn emit_java_main(g: &mut JavaGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     g.ctx.line("public static void main(String[] args) {");
     g.ctx.indent();
     if opts.test_mode {
-        g.ctx.line("int passed = 0, failed = 0;");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let mname = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, false);
-            g.ctx.line("try {");
-            g.ctx.indent();
-            g.ctx.line(&format!("{mname}();"));
-            g.ctx
-                .line(&format!("System.out.println(\"PASS {label}\"); passed++;"));
-            g.ctx.dedent();
-            g.ctx.line("} catch (RuntimeException ex) {");
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "System.out.println(\"FAIL {label}: \" + ex.getMessage()); failed++;"
-            ));
-            g.ctx.dedent();
-            g.ctx.line("}");
-        }
-        g.ctx.line(
-            "System.out.println(\"Test summary: \" + passed + \" passed, \" + failed + \" failed\");",
-        );
-        g.ctx.line("if (failed > 0) System.exit(1);");
+        g.ctx.line("DafnyRunMain(() -> {");
+        g.ctx.indent();
+        emit_tests(g)?;
+        g.ctx.dedent();
+        g.ctx.line("});");
     } else if let Some(main_m) = g.ctx.cp.main_method {
         let mname = g.ctx.method_name(main_m.id);
         let arg = if main_m.params.iter().any(|p| !p.is_ghost) {
-            "DafnySeq.fromItems(DafnyStr.fromString(\"\"))"
+            "DafnyMainArgs(args)"
         } else {
             ""
         };
-        if let Some(cid) = main_m.enclosing_datatype {
-            let cname = g.ctx.ty_name(cid);
-            if main_m.is_static {
-                g.ctx.line(&format!("{cname}.{mname}({arg});"));
-            } else {
-                g.ctx.line(&format!("new {cname}().{mname}({arg});"));
-            }
-        } else {
-            g.ctx.line(&format!("{mname}({arg});"));
-        }
+        let callee = match main_m.enclosing_datatype {
+            Some(cid) if main_m.is_static => format!("{}.{mname}", g.ctx.ty_name(cid)),
+            Some(cid) => format!("new {}().{mname}", g.ctx.ty_name(cid)),
+            None => mname,
+        };
+        g.ctx
+            .line(&format!("DafnyRunMain(() -> {{ {callee}({arg}); }});"));
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
 }
 
 fn emit_datatype(g: &mut JavaGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
@@ -573,7 +596,7 @@ fn emit_datatype_ctor(
 ) {
     let cname = format!("_C_{}", java_ident(&ctor.name));
     let raw_cname = escape_string_lit(&ctor.name, false);
-    let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
+    let display_name = escape_string_lit(&dt_ctor_display_name(dt, ctor), false);
     let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
     let fields: Vec<String> = non_ghost.iter().map(|p| java_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost
@@ -603,6 +626,11 @@ fn emit_datatype_ctor(
     ));
     g.ctx.line(&format!(
         "@Override public String _tag() {{ return \"{raw_cname}\"; }}"
+    ));
+    let tag_index = dt.ctors.iter().position(|c| std::ptr::eq(c, ctor));
+    g.ctx.line(&format!(
+        "@Override public int _tagIndex() {{ return {}; }}",
+        tag_index.unwrap_or(0)
     ));
     g.ctx.line(&format!(
         "@Override public String _display() {{ return \"{display_name}\"; }}"
@@ -696,6 +724,23 @@ fn emit_datatype_consts(g: &mut JavaGen<'_>, dt: &DatatypeHir) -> Result<(), Str
                 "public Object _get_{fname}({td_s}) {{ Object _dafny_this = this; return {val}; }}"
             ));
         }
+    }
+    for (c, tr, tr_args) in
+        collect_inherited_consts(g.ctx.cp, dt.id, &identity_type_args(&dt.type_params))
+    {
+        for (tp, arg) in tr.type_params.iter().zip(&tr_args) {
+            if tp.is_auto_init {
+                let td = java_default(g, arg)?;
+                g.type_param_defaults.insert(tp.id, td);
+            }
+        }
+        let fname = java_ident(&c.name);
+        let prev_this = g.this_override.replace("_dafny_this".to_owned());
+        let val = java_const_value(g, c)?;
+        g.this_override = prev_this;
+        g.ctx.line(&format!(
+            "public Object _get_{fname}() {{ Object _dafny_this = this; return {val}; }}"
+        ));
     }
     g.type_param_defaults = prev_td;
     Ok(())
@@ -951,9 +996,6 @@ fn emit_class_ctor_body(
     tr_td_inits: Vec<(u32, String)>,
     field_inits: Vec<(String, String)>,
 ) {
-    if cls.is_iterator {
-        g.ctx.line("private java.util.Iterator<Object> _gen;");
-    }
     g.ctx
         .line(&format!("public {cname}({}) {{", ctor_td_params.join(", ")));
     g.ctx.indent();
@@ -1023,9 +1065,6 @@ fn emit_class_members(
             }
         }
     }
-    if cls.is_iterator {
-        return emit_java_iterator_methods(g, cls, class_tds);
-    }
     let mut seen_methods = HashSet::new();
     for mid in &cls.methods {
         if let Some(m) = g.ctx.cp.methods.get(mid).copied()
@@ -1045,98 +1084,6 @@ fn emit_class_members(
                 emit_method_ex(g, m, true, false, Some(class_tds))?;
             }
         }
-    }
-    Ok(())
-}
-
-fn emit_java_iterator_methods(
-    g: &mut JavaGen<'_>,
-    cls: &ClassHir,
-    class_tds: &HashMap<u32, String>,
-) -> Result<(), String> {
-    let methods: Vec<&MethodHir> = cls
-        .methods
-        .iter()
-        .filter_map(|mid| g.ctx.cp.methods.get(mid).copied())
-        .collect();
-    if let Some(ctor_m) = methods
-        .iter()
-        .copied()
-        .find(|m| m.kind == MethodKind::Constructor)
-    {
-        g.ctx.locals.clear();
-        g.ctx.local_aliases.clear();
-        let mname = g.ctx.method_name(ctor_m.id);
-        let mut params: Vec<String> = td_param_decls(&ctor_m.type_params).collect();
-        let non_ghost_p: Vec<&VarDeclHir> = ctor_m.params.iter().filter(|p| !p.is_ghost).collect();
-        for p in &non_ghost_p {
-            params.push(format!("Object {}", g.ctx.local_name(p)));
-        }
-        g.ctx
-            .line(&format!("public void {mname}({}) {{", params.join(", ")));
-        g.ctx.indent();
-        for p in &non_ghost_p {
-            let fname = java_ident(&p.name);
-            let lname = g.ctx.local_name(p);
-            g.ctx.line(&format!("this.{fname} = {lname};"));
-        }
-        g.ctx.line("this._gen = this._IterBody();");
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
-    if let Some(body) = &cls.iterator_body {
-        g.ctx.locals.clear();
-        g.ctx.local_aliases.clear();
-        let prev_td = std::mem::replace(&mut g.type_param_defaults, class_tds.clone());
-        let prev_this = g.this_override.replace("_dafny_this".to_owned());
-        let prev_yields = std::mem::replace(&mut g.iter_yields, cls.iterator_yields.clone());
-        let prev_ghost =
-            std::mem::replace(&mut g.ghost_locals, collect_ghost_locals(&[], &[], body));
-        g.ctx
-            .line("private java.util.Iterator<Object> _IterBody() {");
-        g.ctx.indent();
-        g.ctx.line("Object _dafny_this = this;");
-        g.ctx
-            .line("ArrayList<Object[]> _yielded = new ArrayList<>();");
-        emit_stmt_seq(g, body, &[], false)?;
-        g.ctx
-            .line("java.util.Iterator<Object[]> _it = _yielded.iterator();");
-        g.ctx.line("return new java.util.Iterator<Object>() {");
-        g.ctx.indent();
-        g.ctx
-            .line("@Override public boolean hasNext() { return _it.hasNext(); }");
-        g.ctx.line("@Override public Object next() {");
-        g.ctx.indent();
-        g.ctx.line("Object[] _row = _it.next();");
-        let cname = g.ctx.ty_name(cls.id);
-        for (i, yf) in cls.iterator_yields.iter().enumerate() {
-            let f_ident = java_ident(yf);
-            g.ctx.line(&format!("{cname}.this.{f_ident} = _row[{i}];"));
-        }
-        g.ctx.line("return null;");
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ctx.dedent();
-        g.ctx.line("};");
-        g.ctx.dedent();
-        g.ctx.line("}");
-        g.ghost_locals = prev_ghost;
-        g.iter_yields = prev_yields;
-        g.this_override = prev_this;
-        g.type_param_defaults = prev_td;
-    }
-    if let Some(mn_m) = methods.iter().copied().find(|m| m.name == "MoveNext") {
-        let mname = g.ctx.method_name(mn_m.id);
-        g.ctx.line(&format!("public Object {mname}() {{"));
-        g.ctx.indent();
-        g.ctx
-            .line("if (this._gen == null) this._gen = this._IterBody();");
-        g.ctx
-            .line("if (!this._gen.hasNext()) return Boolean.FALSE;");
-        g.ctx.line("this._gen.next();");
-        g.ctx.line("return Boolean.TRUE;");
-        g.ctx.dedent();
-        g.ctx.line("}");
     }
     Ok(())
 }
@@ -1518,8 +1465,8 @@ fn emit_java_tail_continue(
             .unwrap_or("_dafny_this")
             .to_owned();
         if rv != this_s {
-            names.push(this_s);
-            vals.push(rv);
+            names.insert(0, this_s);
+            vals.insert(0, rv);
         }
     }
     if names.len() == 1 {
@@ -1635,6 +1582,7 @@ fn emit_java_labeled<'a>(
         continue_label: String::new(),
         is_loop: false,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{brk}: {{"));
     g.ctx.indent();
@@ -1719,9 +1667,12 @@ fn emit_stmt_misc(
             let es = format!("DafnyBool({})", java_expr(g, expr)?);
             let ms = match msg.as_ref() {
                 None => "\"expectation violation\"".to_owned(),
-                Some(m) => java_expr(g, m)?,
+                Some(m) => print_arg(g, m, true)?,
             };
-            g.ctx.line(&format!("DafnyExpect({es}, {ms});"));
+            let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
+            g.ctx.line(&format!(
+                "if (!{es}) throw new DafnyHalt(\"{at}\" + DafnyStrRaw({ms}));"
+            ));
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
@@ -1780,40 +1731,29 @@ fn emit_stmt_misc(
         {
             emit_java_forall(g, binders, range.as_ref(), stmts, all_returns)
         }
-        TypedStmtKind::Yield(values) => {
-            let yf_names = g.iter_yields.clone();
-            for (yf, val) in yf_names.iter().zip(values.iter()) {
-                let v_s = java_expr(g, val)?;
-                let f_ident = java_ident(yf);
-                g.ctx.line(&format!("this.{f_ident} = {v_s};"));
-            }
-            let vals: Vec<String> = yf_names
-                .iter()
-                .map(|yf| format!("this.{}", java_ident(yf)))
-                .collect();
-            g.ctx.line(&format!(
-                "_yielded.add(new Object[]{{ {} }});",
-                vals.join(", ")
-            ));
-            Ok(())
-        }
         _ => Ok(()),
     }
 }
 
+/// A value as `print` shows it, or as a halt shows it.
+fn print_arg(g: &mut JavaGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, String> {
+    let s = java_expr(g, arg)?;
+    if print_form(g.ctx.cp, &arg.ty, erase) == PrintForm::Text {
+        Ok(format!("DafnyPrintStr({s})"))
+    } else if unsigned_native_width(g.ctx.cp, &arg.ty).is_some() {
+        // Only here does Dafny print the value without a sign.
+        Ok(format!("DafnyInt({s})"))
+    } else {
+        Ok(s)
+    }
+}
+
 fn emit_print_stmt(g: &mut JavaGen<'_>, args: &[TypedExpr]) -> Result<(), String> {
-    let ps: Vec<String> = args
-        .iter()
-        .map(|a| {
-            let s = java_expr(g, a)?;
-            if is_string_ty(g.ctx.cp, &a.ty) {
-                Ok(format!("DafnyPrintStr({s})"))
-            } else {
-                Ok(s)
-            }
-        })
-        .collect::<Result<_, String>>()?;
-    g.ctx.line(&format!("DafnyPrint({});", ps.join(", ")));
+    // Dafny prints each value before it calculates the next one.
+    for a in args {
+        let value = print_arg(g, a, true)?;
+        g.ctx.line(&format!("DafnyPrint({value});"));
+    }
     Ok(())
 }
 
@@ -1830,6 +1770,21 @@ fn emit_block_stmt(
     }
 }
 
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn java_guard(g: &mut JavaGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    match cond {
+        // `while (false)` with a literal is an "unreachable statement" error in Java.
+        None => Ok(if star {
+            "Boolean.TRUE"
+        } else {
+            "Boolean.FALSE"
+        }
+        .to_owned()),
+        Some(c) => Ok(format!("DafnyBool({})", java_expr(g, c)?)),
+    }
+}
+
 fn emit_if_stmt(
     g: &mut JavaGen<'_>,
     cond: Option<&TypedExpr>,
@@ -1838,10 +1793,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", java_expr(g, c)?),
-    };
+    let cs = java_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if ({cs}) {{"));
     g.ctx.indent();
     emit_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -1882,10 +1834,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => format!("DafnyBool({})", java_expr(g, c)?),
-    };
+    let cs = java_guard(g, cond, false)?;
     let loop_lbl = g.ctx.fresh_tmp("_lp");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -1893,6 +1842,7 @@ fn emit_while_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{loop_lbl}: while ({cs}) {{"));
     g.ctx.indent();
@@ -1928,7 +1878,10 @@ fn emit_for_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
+    // Java rejects a statement after a loop that has no condition and no `break`.
+    let forever = "DafnyBool(true)";
     if let Some(end_e) = spec.end {
         let es = format!("DafnyInt({})", java_expr(g, end_e)?);
         let ev = g.ctx.fresh_tmp("_end");
@@ -1944,11 +1897,11 @@ fn emit_for_stmt(
         }
     } else if spec.dir == ForDir::To {
         g.ctx.line(&format!(
-            "{loop_lbl}: for (BigInteger {vn} = {ss}; ; {vn} = {vn}.add(BigInteger.ONE)) {{"
+            "{loop_lbl}: for (BigInteger {vn} = {ss}; {forever}; {vn} = {vn}.add(BigInteger.ONE)) {{"
         ));
     } else {
         g.ctx.line(&format!(
-            "{loop_lbl}: for (BigInteger {vn} = ({ss}).subtract(BigInteger.ONE); ; {vn} = {vn}.subtract(BigInteger.ONE)) {{"
+            "{loop_lbl}: for (BigInteger {vn} = ({ss}).subtract(BigInteger.ONE); {forever}; {vn} = {vn}.subtract(BigInteger.ONE)) {{"
         ));
     }
     g.ctx.indent();
@@ -2002,13 +1955,34 @@ fn emit_var_decl(
     Ok(())
 }
 
+/// Saves the value of a part of a target, if this is necessary.
+fn hold_java(
+    g: &mut JavaGen<'_>,
+    e: &TypedExpr,
+    of_call: bool,
+    prefix: &str,
+) -> Result<String, String> {
+    let value = java_expr(g, e)?;
+    if of_call && is_stable_expr(e) {
+        return Ok(value);
+    }
+    let tmp = g.ctx.fresh_tmp(prefix);
+    java_declare(g, &tmp, &value);
+    Ok(tmp)
+}
+
 enum PreparedJavaLhs {
     Local(String),
     Field(String, String, String, bool),
     Index(String, Vec<String>),
 }
 
-fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<PreparedJavaLhs, String> {
+/// Saves the parts of a target. For the target of a call, a stable part stays as it is.
+fn prepare_java_lhs(
+    g: &mut JavaGen<'_>,
+    lhs: &TypedAssignLhs,
+    of_call: bool,
+) -> Result<PreparedJavaLhs, String> {
     match lhs {
         TypedAssignLhs::Local(id, name, _, _) => {
             Ok(PreparedJavaLhs::Local(g.ctx.lookup_local(*id, name)))
@@ -2016,9 +1990,7 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
         TypedAssignLhs::Field {
             receiver, field, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = java_expr(g, receiver)?;
-            java_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_java(g, receiver, of_call, "_lr")?;
             let (owner, is_trait) = java_field_owner(g, &receiver.ty);
             Ok(PreparedJavaLhs::Field(
                 r_tmp,
@@ -2030,18 +2002,13 @@ fn prepare_java_lhs(g: &mut JavaGen<'_>, lhs: &TypedAssignLhs) -> Result<Prepare
         TypedAssignLhs::Index {
             receiver, indices, ..
         } => {
-            let r_tmp = g.ctx.fresh_tmp("_lr");
-            let rs = java_expr(g, receiver)?;
-            java_declare(g, &r_tmp, &rs);
+            let r_tmp = hold_java(g, receiver, of_call, "_lr")?;
             let mut idx_tmps = Vec::with_capacity(indices.len().max(1));
             if indices.is_empty() {
                 idx_tmps.push("BigInteger.ZERO".to_owned());
             } else {
                 for idx in indices {
-                    let it = g.ctx.fresh_tmp("_li");
-                    let is = java_expr(g, idx)?;
-                    java_declare(g, &it, &is);
-                    idx_tmps.push(it);
+                    idx_tmps.push(hold_java(g, idx, of_call, "_li")?);
                 }
             }
             Ok(PreparedJavaLhs::Index(r_tmp, idx_tmps))
@@ -2082,18 +2049,45 @@ fn emit_assign(
             continue;
         }
         let Some(r) = rhs.get(i) else { continue };
+        // Dafny prepares the target of a single assignment before it evaluates `new C()`, because the
+        // constructor can change the heap that the target reads.
+        let first = match lhs {
+            [_] => Some(prepare_java_lhs(g, l, true)?),
+            _ => None,
+        };
         let tmp = g.ctx.fresh_tmp("_rhs");
         let rs = match r {
             TypedAssignRhs::Expr(e) => java_expr(g, e)?,
             TypedAssignRhs::Havoc(_) => java_default(g, l.ty())?,
         };
         java_declare(g, &tmp, &rs);
-        pairs.push((prepare_java_lhs(g, l)?, tmp));
+        let target = match first {
+            Some(target) => target,
+            None => prepare_java_lhs(g, l, false)?,
+        };
+        pairs.push((target, tmp));
     }
     for (target, tmp) in pairs {
         write_java_lhs(g, target, &tmp);
     }
     Ok(())
+}
+
+/// Prepares the targets of a call before the call, because the call can change the heap that the
+/// receivers and indices read. `None` marks a result that only a ghost target receives.
+fn prepare_java_out_targets(
+    g: &mut JavaGen<'_>,
+    outs: &[&TypedAssignLhs],
+) -> Result<Vec<Option<PreparedJavaLhs>>, String> {
+    outs.iter()
+        .map(|l| {
+            if is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
+                Ok(None)
+            } else {
+                prepare_java_lhs(g, l, true).map(Some)
+            }
+        })
+        .collect()
 }
 
 fn emit_method_call(
@@ -2144,22 +2138,21 @@ fn emit_method_call(
         &cargs,
     )?;
     let exec_outs = exec_method_outs(m_hir.map(|m| m.returns.as_slice()), outs);
-    if exec_outs.is_empty() {
+    let targets = prepare_java_out_targets(g, &exec_outs)?;
+    if targets.is_empty() {
         g.ctx.line(&format!("{call};"));
-    } else if exec_outs.len() == 1 {
+    } else if targets.len() == 1 {
         let tmp = g.ctx.fresh_tmp("_call");
         java_declare(g, &tmp, &call);
-        if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, exec_outs[0]) {
-            let target = prepare_java_lhs(g, exec_outs[0])?;
+        for target in targets.into_iter().flatten() {
             write_java_lhs(g, target, &tmp);
         }
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx
             .line(&format!("Object[] {tmp} = (Object[]) ({call});"));
-        for (i, l) in exec_outs.iter().enumerate() {
-            if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-                let target = prepare_java_lhs(g, l)?;
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some(target) = target {
                 write_java_lhs(g, target, &format!("{tmp}[{i}]"));
             }
         }
@@ -2393,7 +2386,7 @@ fn java_default_datatype(
     let Some(dt) = cp.datatypes.get(&id).copied() else {
         return Ok("null".to_owned());
     };
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = grounding_ctor(cp, dt) else {
         return Ok("null".to_owned());
     };
     let dt_name = g.ctx.ty_name(dt.id);
@@ -2405,7 +2398,7 @@ fn java_default_datatype(
         .zip(args.iter().cloned())
         .collect();
     let mut ctor_args = Vec::new();
-    for p in &ctor.params {
+    for p in ctor.params.iter().filter(|_| !ctor.is_ghost) {
         if !p.is_ghost {
             let pty = if tp_map.is_empty() {
                 p.ty.clone()
@@ -2416,24 +2409,47 @@ fn java_default_datatype(
         }
     }
     let call = format!("new {dt_name}._C_{cname}({})", ctor_args.join(", "));
-    if dt.is_codatatype {
+    if dt.is_codatatype && !ctor.is_ghost {
         Ok(format!("new DafnyLazy(() -> {call})"))
     } else {
         Ok(call)
     }
 }
 
+/// The bits of the native type of Java that Dafny uses for values without a sign.
+fn unsigned_native_width(cp: &CompiledProgram<'_>, ty: &Ty) -> Option<u32> {
+    match native_type(cp, ty)? {
+        "u8" => Some(8),
+        "u16" => Some(16),
+        "u32" => Some(32),
+        "u64" => Some(64),
+        _ => None,
+    }
+}
+
 pub(crate) fn java_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
+    let value = java_expr_value(g, expr)?;
+    let is_new = matches!(
+        expr.kind,
+        TypedExprKind::IntLit(_)
+            | TypedExprKind::Binary { .. }
+            | TypedExprKind::Unary { .. }
+            | TypedExprKind::Cast { .. }
+    );
+    match unsigned_native_width(g.ctx.cp, &expr.ty) {
+        Some(width) if is_new => Ok(format!("DafnyUnsigned.of({value}, {width})")),
+        _ => Ok(value),
+    }
+}
+
+fn java_expr_value(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("Boolean.TRUE".to_owned()),
         TypedExprKind::BoolLit(b) => {
             Ok(if *b { "Boolean.TRUE" } else { "Boolean.FALSE" }.to_owned())
         }
         TypedExprKind::IntLit(s) => Ok(clean_java_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "DafnyReal.fromStr(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal.fromStr(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)
@@ -2668,32 +2684,34 @@ fn java_chained_rel(
             &Ty::Bool,
         );
     }
-    let mut decls = String::new();
+    // Each operand is evaluated once, and only after the comparisons before it succeed.
+    let mut body = String::new();
+    let mut operands = Vec::with_capacity(ops.len() + 1);
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = java_expr(g, first)?;
-    let _ = write!(decls, "Object {first_tmp} = {first_s}; ");
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let _ = write!(body, "Object {first_tmp} = {first_s}; ");
+    operands.push((first_tmp, &first.ty));
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = java_expr(g, rhs)?;
+        if !is_last || lefts.len() > 1 {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = java_expr(g, rhs)?;
-            let _ = write!(decls, "Object {tmp} = {rs}; ");
-            let cmp =
-                java_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &tmp, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("if (!DafnyBool({cmp})) return Boolean.FALSE;"));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = java_expr(g, rhs)?;
-            let cmp =
-                java_binary_parts(g.ctx.cp, *op, &prev_var, prev_ty, &rs, &rhs.ty, &Ty::Bool)?;
-            checks.push(format!("return {cmp};"));
+            let _ = write!(body, "Object {tmp} = {operand}; ");
+            operand = tmp;
         }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let cmp = java_binary_parts(g.ctx.cp, *op, ls, lty, &operand, &rhs.ty, &Ty::Bool)?;
+            if is_last && left == idx {
+                let _ = write!(body, "return {cmp};");
+            } else {
+                let _ = write!(body, "if (!DafnyBool({cmp})) return Boolean.FALSE; ");
+            }
+        }
+        operands.push((operand, &rhs.ty));
     }
-    let body_s = format!("{decls}{}", checks.join(" "));
-    Ok(wrap_java_thunk_captures(g, expr, &HashSet::new(), &body_s))
+    Ok(wrap_java_thunk_captures(g, expr, &HashSet::new(), &body))
 }
 
 fn java_cast_expr(g: &mut JavaGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
@@ -2717,6 +2735,7 @@ fn java_cast_expr(g: &mut JavaGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<Str
             "new DafnyChar(((DafnyReal) DafnyForce({s})).floor().intValueExact())"
         )),
         (_, Ty::BitVec(w)) => Ok(format!("DafnyBvMask(DafnyInt({s}), {w})")),
+        _ if unsigned_native_width(g.ctx.cp, &inner.ty).is_some() => Ok(format!("DafnyInt({s})")),
         _ => Ok(s),
     }
 }
@@ -2845,8 +2864,9 @@ fn java_call_and_heap_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<Stri
                     "Offset" => Ok(format!("({rs})")),
                     _ => Err(format!("unknown ORDINAL member `{field}` in Java codegen")),
                 },
+                // A constant with a value, for example of a trait, has only the method.
                 Ty::Class { id, .. } => Ok(format!(
-                    "(({}) DafnyForce({rs})).{}",
+                    "(({}) DafnyForce({rs}))._get_{}()",
                     g.ctx.ty_name(*id),
                     java_ident(field)
                 )),
@@ -3409,6 +3429,10 @@ pub(crate) fn java_is_type_expr(
             let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
             conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", {nullable})"));
         }
+        Ty::Datatype { id, .. } if !matches!(src_u, Ty::Datatype { .. }) => {
+            let tname = escape_string_lit(&g.ctx.ty_name(*id), false);
+            conds.push(format!("DafnyIsTypeObj({v_name}, \"{tname}\", false)"));
+        }
         Ty::Object { nullable: false }
         | Ty::Array {
             nullable: false, ..
@@ -3437,7 +3461,7 @@ pub(crate) fn java_is_type_expr(
         }
         _ => {}
     }
-    for c in binder_type_constraints(cp, tmp_id, &v_name, target) {
+    for c in binder_type_constraints(cp, tmp_id, &v_name, target)? {
         conds.push(format!("DafnyBool({})", java_expr(g, &c)?));
     }
     match prev_local {
@@ -3494,6 +3518,13 @@ fn java_binary_parts(
         Ty::BitVec(w) => format!("DafnyBvMask(DafnyInt({expr_s}), {w})"),
         _ => expr_s,
     };
+    // Dafny converts the count to the smallest type for the width, and Java's types have a sign. A
+    // negative count shifts in the other direction.
+    let shift_count = |rs: &str| match lty {
+        Ty::BitVec(65..=255) => format!("DafnyInt({rs}).byteValue()"),
+        Ty::BitVec(256..=65535) => format!("DafnyInt({rs}).shortValue()"),
+        _ => format!("DafnyInt({rs}).intValue()"),
+    };
     let is_prim_int = |ty: &Ty| matches!(ty, Ty::Int | Ty::Nat);
     match op {
         BinOp::Equiv | BinOp::Eq if matches!(lty, Ty::Bool) && matches!(rty, Ty::Bool) => {
@@ -3505,7 +3536,7 @@ fn java_binary_parts(
         BinOp::Equiv | BinOp::Eq => Ok(format!("DafnyEq({ls}, {rs})")),
         BinOp::Neq => Ok(format!("(!DafnyEq({ls}, {rs}))")),
         BinOp::Implies => Ok(format!("(!DafnyBool({ls}) || DafnyBool({rs}))")),
-        BinOp::Explies => Ok(format!("(DafnyBool({ls}) || !DafnyBool({rs}))")),
+        BinOp::Explies => Ok(format!("(!DafnyBool({rs}) || DafnyBool({ls}))")),
         BinOp::And => Ok(format!("(DafnyBool({ls}) && DafnyBool({rs}))")),
         BinOp::Or => Ok(format!("(DafnyBool({ls}) || DafnyBool({rs}))")),
         BinOp::Lt if is_prim_int(lty) && is_prim_int(rty) => {
@@ -3533,11 +3564,10 @@ fn java_binary_parts(
         BinOp::Div => Ok(format!("DafnyDiv({ls}, {rs})")),
         BinOp::Mod => Ok(format!("DafnyMod({ls}, {rs})")),
         BinOp::ShiftLeft => Ok(bv_mask(format!(
-            "DafnyInt({ls}).shiftLeft(DafnyInt({rs}).intValueExact())"
+            "DafnyInt({ls}).shiftLeft({})",
+            shift_count(rs)
         ))),
-        BinOp::ShiftRight => Ok(bv_mask(format!(
-            "DafnyInt({ls}).shiftRight(DafnyInt({rs}).intValueExact())"
-        ))),
+        BinOp::ShiftRight => Ok(format!("DafnyInt({ls}).shiftRight({})", shift_count(rs))),
         BinOp::BvRotateLeft | BinOp::BvRotateRight => {
             let rot = if op == BinOp::BvRotateLeft {
                 "DafnyBvRotl"

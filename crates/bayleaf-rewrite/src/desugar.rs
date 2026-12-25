@@ -4,7 +4,7 @@ use bayleaf_core::Span;
 use bayleaf_resolve::{
     DatatypeHir, DefId, LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs,
     TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
-    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
@@ -141,7 +141,7 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
     for sub in &mut prog.subsets {
         desugar_var_decl(&mut ctx, &mut sub.binder);
         desugar_expr(&mut ctx, &mut sub.constraint);
-        if let TypedWitness::Expr(w) = &mut sub.witness {
+        if let Some(w) = sub.witness.expr_mut() {
             desugar_expr(&mut ctx, w);
         }
     }
@@ -152,7 +152,7 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
         if let Some(constraint) = &mut nt.constraint {
             desugar_expr(&mut ctx, constraint);
         }
-        if let TypedWitness::Expr(w) = &mut nt.witness {
+        if let Some(w) = nt.witness.expr_mut() {
             desugar_expr(&mut ctx, w);
         }
     }

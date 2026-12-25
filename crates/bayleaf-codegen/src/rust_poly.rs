@@ -2,24 +2,34 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_resolve::hir::{
     ClassHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, TraitHir,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedStmt, TypedStmtKind, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 
-use crate::common::{CodegenCtx, RUST_RESERVED, is_ghost_stmt_in};
+use crate::common::{CodegenCtx, RUST_RESERVED};
+use crate::compile_errors::Pass;
 use crate::dast::{
     CompiledProgram, binder_type_constraints, collect_transitive_traits, infer_enclosing_type_args,
     owner_type_params, sanitize_ident, subst_ty_params,
 };
 use crate::rust_gen::{
-    ImplKind, RustGen, emit_function_ex, emit_method_ex, emit_method_stmt, fmt_type_params_decl,
-    fmt_type_params_use, has_unused_dt_type_param, is_boxed_field, push_type_default_params,
-    rust_cast_str, rust_default, rust_expr, rust_ty, setup_proxy_type_params,
+    ImplKind, RustGen, emit_function_ex, emit_method_ex, fmt_type_params_decl, fmt_type_params_use,
+    has_unused_dt_type_param, is_boxed_field, push_type_default_params, rust_cast_str,
+    rust_default, rust_expr, rust_ty, setup_proxy_type_params,
 };
+use crate::rust_tables::{
+    emit_const_table_call, emit_function_table_call, emit_method_table_call, emit_table_struct,
+    tables_of,
+};
+use crate::target_limits::type_param_cast;
 
 pub const RUST_POLY_PRELUDE: &str = r#"
+type DafnyTables = fn(u32) -> std::option::Option<&'static dyn Any>;
+fn dafny_no_tables(_trait: u32) -> std::option::Option<&'static dyn Any> { std::option::Option::None }
+
 trait DafnyDyn: Any {
     fn as_any(&self) -> &dyn Any;
+    fn dafny_table(&self, tr: u32) -> std::option::Option<&'static dyn Any>;
     fn dafny_has_type(&self, tag: &str) -> bool;
     fn dafny_is_ref(&self) -> bool;
     fn dafny_ptr_addr(&self) -> usize;
@@ -36,9 +46,11 @@ impl DafnyClassName for u8 {
 
 struct DafnyRefDyn<T: DafnyClassName + 'static> {
     inner: DafnyRef<T>,
+    tables: DafnyTables,
 }
 impl<T: DafnyClassName + 'static> DafnyDyn for DafnyRefDyn<T> {
     fn as_any(&self) -> &dyn Any { self }
+    fn dafny_table(&self, tr: u32) -> std::option::Option<&'static dyn Any> { (self.tables)(tr) }
     fn dafny_has_type(&self, tag: &str) -> bool {
         tag == "object" || T::dafny_type_tags().contains(&tag)
     }
@@ -61,9 +73,11 @@ impl<T: DafnyClassName + 'static> DafnyDyn for DafnyRefDyn<T> {
 struct DafnyValDyn<T: Clone + PartialEq + Ord + DafnyPrint + 'static> {
     val: T,
     tags: &'static [&'static str],
+    tables: DafnyTables,
 }
 impl<T: Clone + PartialEq + Ord + DafnyPrint + 'static> DafnyDyn for DafnyValDyn<T> {
     fn as_any(&self) -> &dyn Any { self }
+    fn dafny_table(&self, tr: u32) -> std::option::Option<&'static dyn Any> { (self.tables)(tr) }
     fn dafny_has_type(&self, tag: &str) -> bool { self.tags.contains(&tag) }
     fn dafny_is_ref(&self) -> bool { false }
     fn dafny_ptr_addr(&self) -> usize { 0 }
@@ -91,19 +105,27 @@ impl Default for DafnyObject {
 impl DafnyObject {
     fn null() -> Self { Self(std::option::Option::None) }
     fn is_null(&self) -> bool { self.0.is_none() }
-    fn plain() -> Self { Self::from_ref(DafnyRef::new(0_u8)) }
-    fn from_ref<T: DafnyClassName + 'static>(r: DafnyRef<T>) -> Self {
+    fn plain() -> Self { Self::from_ref(DafnyRef::new(0_u8), dafny_no_tables) }
+    fn from_ref<T: DafnyClassName + 'static>(r: DafnyRef<T>, tables: DafnyTables) -> Self {
         if r.is_null() {
             Self::null()
         } else {
-            Self(std::option::Option::Some(Rc::new(DafnyRefDyn { inner: r })))
+            Self(std::option::Option::Some(Rc::new(DafnyRefDyn { inner: r, tables })))
         }
     }
     fn from_val<T: Clone + PartialEq + Ord + DafnyPrint + 'static>(
         v: T,
         tags: &'static [&'static str],
+        tables: DafnyTables,
     ) -> Self {
-        Self(std::option::Option::Some(Rc::new(DafnyValDyn { val: v, tags })))
+        Self(std::option::Option::Some(Rc::new(DafnyValDyn { val: v, tags, tables })))
+    }
+    /// The method table of a trait, if the object has one. The code of the trait cannot name the
+    /// type of such an object.
+    fn table<V: 'static>(&self, tr: u32) -> std::option::Option<&'static V> {
+        self.0.as_ref().and_then(|d| d.dafny_table(tr)).map(|t| {
+            t.downcast_ref::<V>().expect("invalid generic trait specialization")
+        })
     }
     fn has_type(&self, tag: &str) -> bool {
         self.0.as_ref().is_some_and(|d| d.dafny_has_type(tag))
@@ -427,6 +449,7 @@ pub fn rust_coerce(
         to_sub = subst_ty_params(to_ty, &g.ctx.tp_subst);
         (&from_sub, &to_sub)
     };
+    g.ctx.check_coercion(from_ty, to_ty);
     let src = cp.unwrap_ty(from_ty);
     let dst = cp.unwrap_ty(to_ty);
     let src_rust = rust_ty(cp, &g.ctx, src);
@@ -448,6 +471,7 @@ pub fn rust_coerce(
     rust_coerce_pair(g, expr_s, src, dst, &src_rust, &dst_rust)
 }
 
+#[allow(clippy::too_many_lines)]
 fn rust_coerce_pair(
     g: &mut RustGen<'_>,
     expr_s: &str,
@@ -459,7 +483,11 @@ fn rust_coerce_pair(
     let cp = g.ctx.cp;
     match (src, dst) {
         (Ty::Class { .. } | Ty::Array { .. }, Ty::Object { .. } | Ty::Trait { .. }) => {
-            let obj = format!("DafnyObject::from_ref({expr_s})");
+            let tables = match src {
+                Ty::Class { id, .. } => tables_of(g, *id, &rust_inner_ref_ty(cp, &g.ctx, src)),
+                _ => "dafny_no_tables".to_owned(),
+            };
+            let obj = format!("DafnyObject::from_ref({expr_s}, {tables})");
             Ok(wrap_obj_to_target(cp, &g.ctx, &obj, dst))
         }
         (
@@ -467,7 +495,8 @@ fn rust_coerce_pair(
             Ty::Object { .. } | Ty::Trait { .. },
         ) => {
             let tags = format_tags_slice_lit(&type_tags_for_def(cp, *id));
-            let obj = format!("DafnyObject::from_val({expr_s}, {tags})");
+            let tables = tables_of(g, *id, src_rust);
+            let obj = format!("DafnyObject::from_val::<{src_rust}>({expr_s}, {tags}, {tables})");
             Ok(wrap_obj_to_target(cp, &g.ctx, &obj, dst))
         }
         (Ty::Trait { .. }, Ty::Object { .. }) => Ok(format!("({expr_s}).0")),
@@ -496,7 +525,7 @@ fn rust_coerce_pair(
             Ok(format!("({expr_s}).0.downcast_val::<{dst_rust}>()"))
         }
         (Ty::Seq(a), Ty::Seq(b)) => {
-            if expr_s == "Vec::<i128>::new()" || expr_s == "Vec::new()" {
+            if expr_s == "Vec::<DafnyInt>::new()" || expr_s == "Vec::new()" {
                 Ok(format!("Vec::<{}>::new()", rust_ty(cp, &g.ctx, b)))
             } else {
                 let step = rust_coerce(g, "_e", a, b)?;
@@ -506,7 +535,7 @@ fn rust_coerce_pair(
             }
         }
         (Ty::Set(a) | Ty::ISet(a), Ty::Set(b) | Ty::ISet(b)) => {
-            if expr_s == "BTreeSet::<i128>::new()" || expr_s == "BTreeSet::new()" {
+            if expr_s == "BTreeSet::<DafnyInt>::new()" || expr_s == "BTreeSet::new()" {
                 Ok(format!("BTreeSet::<{}>::new()", rust_ty(cp, &g.ctx, b)))
             } else {
                 let step = rust_coerce(g, "_e", a, b)?;
@@ -516,7 +545,7 @@ fn rust_coerce_pair(
             }
         }
         (Ty::MultiSet(a), Ty::MultiSet(b)) => {
-            if expr_s == "DafnyMultiSet::<i128>::new()" || expr_s == "DafnyMultiSet::new()" {
+            if expr_s == "DafnyMultiSet::<DafnyInt>::new()" || expr_s == "DafnyMultiSet::new()" {
                 Ok(format!(
                     "DafnyMultiSet::<{}>::new()",
                     rust_ty(cp, &g.ctx, b)
@@ -550,6 +579,17 @@ fn rust_coerce_pair(
                 id: i2, args: a2, ..
             },
         ) if i1 == i2 && a1.len() == a2.len() => rust_coerce_datatype(g, expr_s, *i1, a1, a2),
+        (Ty::TypeParam { .. }, Ty::Object { .. }) if g.erases_type_params => Ok(format!(
+            "DafnyObject::from_val::<{src_rust}>({expr_s}, &[], dafny_no_tables)"
+        )),
+        (Ty::Object { .. }, Ty::TypeParam { .. }) if g.erases_type_params => {
+            Ok(format!("({expr_s}).downcast_val::<{dst_rust}>()"))
+        }
+        (Ty::TypeParam { name, .. }, Ty::Trait { .. } | Ty::Object { .. }) => {
+            let message = type_param_cast(cp, name, dst);
+            g.ctx.refuse(Pass::Second, g.ctx.at.get(), message);
+            Ok(expr_s.to_owned())
+        }
         (Ty::TypeParam { .. }, _) | (_, Ty::TypeParam { .. }) => Ok(format!(
             "dafny_coerce_any::<{src_rust}, {dst_rust}>({expr_s})"
         )),
@@ -565,7 +605,7 @@ fn rust_coerce_map(
     k2: &Ty,
     v2: &Ty,
 ) -> Result<String, String> {
-    if expr_s == "BTreeMap::<i128, i128>::new()" || expr_s == "BTreeMap::new()" {
+    if expr_s == "BTreeMap::<DafnyInt, DafnyInt>::new()" || expr_s == "BTreeMap::new()" {
         return Ok(format!(
             "BTreeMap::<{}, {}>::new()",
             rust_ty(g.ctx.cp, &g.ctx, k2),
@@ -812,7 +852,7 @@ fn emit_datatype_enum_convert_body(
             };
             let mut val_expr = convert_field_for_dt(&conv, &src_val, &p.ty, true);
             if boxed {
-                val_expr = format!("Box::new({val_expr})");
+                val_expr = format!("Rc::new({val_expr})");
             }
             ctor_fields.push(format!("{pname}: {val_expr}"));
         }
@@ -1157,6 +1197,7 @@ pub fn emit_trait_wrapper_and_impl(g: &mut RustGen<'_>, tr: &TraitHir) -> Result
         ": Clone + Ord + Default + DafnyPrint + 'static",
     );
     let prev_owner = g.owner_def_id.replace(tr.id);
+    emit_table_struct(g, tr)?;
     g.ctx
         .line(&format!("impl{member_bounds} {name}{tp_use} {{"));
     g.ctx.indent();
@@ -1264,7 +1305,9 @@ fn find_trait_implementors<'a>(
     out
 }
 
-fn resolve_impl_for_trait(
+/// The type arguments with which the code of `tr` can name an implementor. There are none if the
+/// trait type does not give them all; such an implementor has method tables.
+pub fn resolve_impl_for_trait(
     cp: &CompiledProgram<'_>,
     imp_id: DefId,
     imp_tps: &[TypeParamHir],
@@ -1323,21 +1366,25 @@ pub fn emit_inherited_trait_this_binding(
     let Some(tr) = g.ctx.cp.traits.get(&tr_id).copied() else {
         return;
     };
+    let tables = g.owner_def_id.map_or_else(
+        || "dafny_no_tables".to_owned(),
+        |id| tables_of(g, id, "Self"),
+    );
     let obj_expr = match g.impl_kind {
-        ImplKind::Class => "DafnyObject::from_ref(_dafny_this.clone())".to_owned(),
+        ImplKind::Class => format!("DafnyObject::from_ref(_dafny_this.clone(), {tables})"),
         ImplKind::Datatype => {
             let tags = g.owner_def_id.map_or_else(
                 || "&[]".to_owned(),
                 |oid| format_tags_slice_lit(&type_tags_for_def(g.ctx.cp, oid)),
             );
-            format!("DafnyObject::from_val(self.clone(), {tags})")
+            format!("DafnyObject::from_val(self.clone(), {tags}, {tables})")
         }
         ImplKind::Newtype => {
             let tags = g.owner_def_id.map_or_else(
                 || "&[]".to_owned(),
                 |oid| format_tags_slice_lit(&type_tags_for_def(g.ctx.cp, oid)),
             );
-            format!("DafnyObject::from_val(_this.clone(), {tags})")
+            format!("DafnyObject::from_val(_this.clone(), {tags}, {tables})")
         }
         ImplKind::None => return,
     };
@@ -1361,12 +1408,13 @@ fn emit_trait_members(g: &mut RustGen<'_>, tr: &TraitHir) -> Result<(), String> 
     let imps = find_trait_implementors(g.ctx.cp, tr);
     let super_traits = collect_transitive_traits(g.ctx.cp, tr.id, &[]);
     let mut seen_fields: HashSet<String> = HashSet::new();
-    emit_trait_fields_for_owner(g, tr, tr, &[], &imps, &mut seen_fields);
+    emit_trait_fields_for_owner(g, tr, tr, &imps, &mut seen_fields)?;
     for (st, st_args) in &super_traits {
         let subst = trait_tp_subst_map(st, st_args);
         let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
-        emit_trait_fields_for_owner(g, tr, st, st_args, &imps, &mut seen_fields);
+        let res = emit_trait_fields_for_owner(g, tr, st, &imps, &mut seen_fields);
         g.ctx.tp_subst = prev_subst;
+        res?;
     }
     let mut seen_fns: HashSet<String> = HashSet::new();
     emit_trait_fns_for_owner(g, tr, tr, true, &imps, &mut seen_fns)?;
@@ -1393,15 +1441,9 @@ fn emit_trait_fields_for_owner(
     g: &mut RustGen<'_>,
     tr: &TraitHir,
     owner: &TraitHir,
-    _owner_args: &[Ty],
     imps: &[TraitImplMatch<'_>],
     seen_fields: &mut HashSet<String>,
-) {
-    for fld in &owner.fields {
-        if seen_fields.insert(fld.name.clone()) {
-            emit_trait_field_accessors(g, tr, &fld.name, &fld.ty, true, imps);
-        }
-    }
+) -> Result<(), String> {
     for c in g
         .ctx
         .cp
@@ -1411,9 +1453,10 @@ fn emit_trait_fields_for_owner(
         .filter(|c| !c.is_ghost && !c.is_static && c.enclosing_type == Some(owner.id))
     {
         if seen_fields.insert(c.name.clone()) {
-            emit_trait_field_accessors(g, tr, &c.name, &c.ty, false, imps);
+            emit_trait_field_accessors(g, tr, owner, &c.name, &c.ty, imps)?;
         }
     }
+    Ok(())
 }
 
 fn emit_trait_fns_for_owner(
@@ -1436,7 +1479,7 @@ fn emit_trait_fns_for_owner(
                 emit_function_ex(g, f, ImplKind::None, None)?;
             }
         } else if seen_fns.insert(f.name.clone()) {
-            emit_trait_instance_fn(g, tr, f, imps)?;
+            emit_trait_instance_fn(g, tr, owner, f, imps)?;
         }
     }
     Ok(())
@@ -1462,7 +1505,7 @@ fn emit_trait_methods_for_owner(
                 emit_method_ex(g, m, ImplKind::None, None)?;
             }
         } else if seen_ms.insert(m.name.clone()) {
-            emit_trait_instance_method(g, tr, m, imps)?;
+            emit_trait_instance_method(g, tr, owner, m, imps)?;
         }
     }
     Ok(())
@@ -1515,20 +1558,26 @@ pub fn cls_has_computed_const(cp: &CompiledProgram<'_>, cls_id: DefId, field_nam
 
 fn emit_trait_field_accessors(
     g: &mut RustGen<'_>,
-    _tr: &TraitHir,
+    tr: &TraitHir,
+    owner: &TraitHir,
     raw_name: &str,
     fty: &Ty,
-    is_mutable: bool,
     imps: &[TraitImplMatch<'_>],
-) {
+) -> Result<(), String> {
     let fname = sanitize_ident(raw_name, RUST_RESERVED);
     let rty = rust_ty(g.ctx.cp, &g.ctx, fty);
     g.ctx.line(&format!("fn _get_{fname}(&self) -> {rty} {{"));
     g.ctx.indent();
     for m in imps {
+        if let TraitImplKind::Datatype(dt) = m.kind {
+            let imp_ty = format_imp_concrete_ty(g, dt.id, &m.imp_tp_args, true);
+            g.ctx.line(&format!(
+                "if let std::option::Option::Some(_imp) = self.0.downcast_val_opt::<{imp_ty}>() {{ return dafny_coerce_any::<_, {rty}>(_imp._get_{fname}()); }}"
+            ));
+        }
         if let TraitImplKind::Class(cls) = m.kind {
             let imp_ty = format_imp_concrete_ty(g, cls.id, &m.imp_tp_args, true);
-            let val_expr = if !is_mutable && cls_has_computed_const(g.ctx.cp, cls.id, raw_name) {
+            let val_expr = if cls_has_computed_const(g.ctx.cp, cls.id, raw_name) {
                 let cls_name = g.ctx.ty_name(cls.id);
                 format!("{cls_name}::_get_{fname}(_imp.clone())")
             } else {
@@ -1539,30 +1588,15 @@ fn emit_trait_field_accessors(
             ));
         }
     }
+    let res = emit_const_table_call(g, tr, owner, raw_name);
     g.ctx
         .line("unreachable!(\"invalid trait field read target\")");
     g.ctx.dedent();
     g.ctx.line("}");
-    if is_mutable {
-        g.ctx
-            .line(&format!("fn _set_{fname}(&self, _val: {rty}) {{"));
-        g.ctx.indent();
-        for m in imps {
-            if let TraitImplKind::Class(cls) = m.kind {
-                let imp_ty = format_imp_concrete_ty(g, cls.id, &m.imp_tp_args, true);
-                g.ctx.line(&format!(
-                    "if let std::option::Option::Some(_imp) = self.0.downcast_ref_opt::<{imp_ty}>() {{ _imp.borrow_mut().{fname} = dafny_coerce_any::<{rty}, _>(_val); return; }}"
-                ));
-            }
-        }
-        g.ctx
-            .line("unreachable!(\"invalid trait field write target\")");
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
+    res
 }
 
-fn find_imp_function<'a>(
+pub fn find_imp_function<'a>(
     cp: &'a CompiledProgram<'a>,
     fn_ids: &[DefId],
     target_name: &str,
@@ -1573,7 +1607,7 @@ fn find_imp_function<'a>(
         .find(|f| !f.is_static && f.name == target_name)
 }
 
-fn find_imp_method<'a>(
+pub fn find_imp_method<'a>(
     cp: &'a CompiledProgram<'a>,
     m_ids: &[DefId],
     target_name: &str,
@@ -1601,9 +1635,27 @@ fn trait_dispatch_params(
     (sig_params, arg_forwards)
 }
 
+/// `this` in a member that `tr` inherits from `owner`: the same object as a value of `owner`.
+fn owner_view(g: &RustGen<'_>, tr: &TraitHir, owner: &TraitHir) -> String {
+    if tr.id == owner.id {
+        return "self.clone()".to_owned();
+    }
+    let args: Vec<Ty> = (owner.type_params.iter())
+        .map(|tp| {
+            let ty = Ty::TypeParam {
+                id: tp.id,
+                name: tp.name.clone(),
+            };
+            subst_ty_params(&ty, &g.ctx.tp_subst)
+        })
+        .collect();
+    trait_wrap_ctor(g.ctx.cp, &g.ctx, owner.id, &args, "self.0.clone()")
+}
+
 fn emit_trait_instance_fn(
     g: &mut RustGen<'_>,
-    _tr: &TraitHir,
+    tr: &TraitHir,
+    owner: &TraitHir,
     f: &FunctionHir,
     imps: &[TraitImplMatch<'_>],
 ) -> Result<(), String> {
@@ -1641,7 +1693,9 @@ fn emit_trait_instance_fn(
     for m in imps {
         emit_trait_fn_arm(g, f, m, &fn_targs_pass, &arg_forwards, &ret_ty);
     }
+    g.this_override = Some(owner_view(g, tr, owner));
     let fallback_res = (|| -> Result<(), String> {
+        emit_function_table_call(g, tr, owner, f)?;
         if f.body.is_some() || f.by_method.is_some() {
             g.ctx.locals.clear();
             for p in &f.params {
@@ -1737,7 +1791,8 @@ fn emit_trait_fn_arm(
 
 fn emit_trait_instance_method(
     g: &mut RustGen<'_>,
-    _tr: &TraitHir,
+    tr: &TraitHir,
+    owner: &TraitHir,
     m: &MethodHir,
     imps: &[TraitImplMatch<'_>],
 ) -> Result<(), String> {
@@ -1784,7 +1839,10 @@ fn emit_trait_instance_method(
     for imp_match in imps {
         emit_trait_method_arm(g, m, imp_match, &m_targs_pass, &arg_forwards, &ret_tys);
     }
-    let fallback_res = emit_trait_method_fallback(g, m, &non_ghost_rets);
+    let fallback_res = emit_method_table_call(g, tr, owner, m).and_then(|()| {
+        g.this_override = Some(owner_view(g, tr, owner));
+        emit_trait_method_fallback(g, m, &non_ghost_rets)
+    });
     g.ctx.dedent();
     g.ctx.line("}");
     g.ctx.blank();
@@ -1921,7 +1979,7 @@ pub fn rust_is_type_expr(
     };
     let base_check = rust_is_type_base_check(g, src_ty, target)?;
     let tmp_id = LocalId(0x3FFF_FFFE);
-    let constraints = binder_type_constraints(cp, tmp_id, "_v", target);
+    let constraints = binder_type_constraints(cp, tmp_id, "_v", target)?;
     if constraints.is_empty() {
         return Ok(format!("{{ let _v = {val_s}; {base_check} }}"));
     }
@@ -1949,21 +2007,17 @@ pub fn rust_is_type_expr(
 
 fn rust_is_type_numeric_check(unicode_char: bool, src_u: &Ty, tgt_u: &Ty) -> Option<String> {
     let char_cond = |var: &str| {
+        let within = |lo: u32, hi: u32| {
+            format!("(DafnyInt::S({lo}) <= {var} && {var} <= DafnyInt::S({hi}))")
+        };
         if unicode_char {
-            format!("((0 <= {var} && {var} <= 0xD7FF) || (0xE000 <= {var} && {var} <= 0x10FFFF))")
+            format!("({} || {})", within(0, 0xD7FF), within(0xE000, 0x10_FFFF))
         } else {
-            format!("(0 <= {var} && {var} <= 0xFFFF)")
+            within(0, 0xFFFF)
         }
     };
-    let bv_cond = |var: &str, w: u32| {
-        if w == 0 {
-            format!("({var} == 0)")
-        } else if w < 127 {
-            format!("(0 <= {var} && {var} < (1_i128 << {w}))")
-        } else {
-            format!("(0 <= {var})")
-        }
-    };
+    let bv_cond =
+        |var: &str, w: u32| format!("(DafnyInt::S(0) <= {var} && {var} < DafnyInt::pow2({w}))");
     match (src_u, tgt_u) {
         (Ty::Real, Ty::Int) => Some("(_v).is_integer()".to_owned()),
         (Ty::Real, Ty::Nat | Ty::Ordinal) => {
@@ -1972,22 +2026,24 @@ fn rust_is_type_numeric_check(unicode_char: bool, src_u: &Ty, tgt_u: &Ty) -> Opt
         (Ty::Real, Ty::Char) => {
             let cc = char_cond("_c");
             Some(format!(
-                "((_v).is_integer() && {{ let _c = (_v).floor_i128(); {cc} }})"
+                "((_v).is_integer() && {{ let _c = (_v).floor(); {cc} }})"
             ))
         }
         (Ty::Real, Ty::BitVec(w)) => {
             let bc = bv_cond("_i", *w);
             Some(format!(
-                "((_v).is_integer() && {{ let _i = (_v).floor_i128(); {bc} }})"
+                "((_v).is_integer() && {{ let _i = (_v).floor(); {bc} }})"
             ))
         }
         (Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal, Ty::Char) => Some(char_cond("_v")),
         (Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal, Ty::BitVec(w)) => Some(bv_cond("_v", *w)),
         (Ty::Char, Ty::BitVec(w)) => {
             let bc = bv_cond("_i", *w);
-            Some(format!("{{ let _i = _v as u32 as i128; {bc} }}"))
+            Some(format!(
+                "{{ let _i = DafnyInt::S(_v as u32 as i64); {bc} }}"
+            ))
         }
-        (_, Ty::Nat | Ty::Ordinal) => Some("(_v >= 0)".to_owned()),
+        (_, Ty::Nat | Ty::Ordinal) => Some("(_v >= DafnyInt::S(0))".to_owned()),
         _ => None,
     }
 }
@@ -2090,575 +2146,6 @@ pub fn format_enclosing_turbofish(
     } else {
         format!("::<{}>", ps.join(", "))
     }
-}
-
-pub fn emit_rust_iterator_class(
-    g: &mut RustGen<'_>,
-    cls: &ClassHir,
-    name: &str,
-    tp_unbounded: &str,
-    tp_use: &str,
-) -> Result<(), String> {
-    let prev_tps = g.in_scope_type_params.clone();
-    for tp in &cls.type_params {
-        g.in_scope_type_params
-            .insert(sanitize_ident(&tp.name, RUST_RESERVED));
-    }
-    let mut fields: Vec<(String, Ty)> = cls
-        .fields
-        .iter()
-        .filter(|f| !f.is_ghost)
-        .map(|f| (sanitize_ident(&f.name, RUST_RESERVED), f.ty.clone()))
-        .collect();
-    let mut seen_fields: HashSet<String> = fields.iter().map(|(n, _)| n.clone()).collect();
-    let mut hoisted: Vec<(LocalId, String, Ty)> = Vec::new();
-    if let Some(body) = &cls.iterator_body {
-        collect_iter_locals(g.ctx.cp, body, &mut hoisted);
-    }
-    let mut hoist_map: HashMap<LocalId, String> = HashMap::new();
-    for (id, raw_name, ty) in &hoisted {
-        let mut fname = format!(
-            "_iter_l_{}_{}",
-            sanitize_ident(raw_name, RUST_RESERVED),
-            id.0
-        );
-        while !seen_fields.insert(fname.clone()) {
-            fname.push('_');
-        }
-        hoist_map.insert(*id, fname.clone());
-        fields.push((fname, ty.clone()));
-    }
-    g.ctx.line("#[derive(Clone, Debug)]");
-    g.ctx.line(&format!("struct {name}{tp_unbounded} {{"));
-    g.ctx.indent();
-    for (fname, fty) in &fields {
-        let rty = rust_ty(g.ctx.cp, &g.ctx, fty);
-        g.ctx.line(&format!("{fname}: {rty},"));
-    }
-    g.ctx.line("_pc: usize,");
-    if !cls.type_params.is_empty() {
-        let tup = phantom_tuple(&cls.type_params);
-        g.ctx
-            .line(&format!("_phantom: std::marker::PhantomData<{tup}>,"));
-    }
-    g.ctx.dedent();
-    g.ctx.line("}");
-
-    let def_bounds =
-        fmt_type_params_decl(&cls.type_params, ": Clone + Default + DafnyPrint + 'static");
-    g.ctx
-        .line(&format!("impl{def_bounds} Default for {name}{tp_use} {{"));
-    g.ctx.indent();
-    g.ctx.line("fn default() -> Self {");
-    g.ctx.indent();
-    g.ctx.line("Self {");
-    g.ctx.indent();
-    for (fname, fty) in &fields {
-        let fdef = rust_default(g, fty)?;
-        g.ctx.line(&format!("{fname}: {fdef},"));
-    }
-    g.ctx.line("_pc: 0,");
-    if !cls.type_params.is_empty() {
-        g.ctx.line("_phantom: std::marker::PhantomData,");
-    }
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-
-    let tags_lit = format_tags_slice_lit(&type_tags_for_def(g.ctx.cp, cls.id));
-    let display_esc = crate::dast::escape_string_lit(&cls.name, true);
-    g.ctx.line(&format!(
-        "impl{tp_unbounded} DafnyClassName for {name}{tp_use} {{ fn dafny_class_name() -> &'static str {{ \"{display_esc}\" }} fn dafny_type_tags() -> &'static [&'static str] {{ {tags_lit} }} }}"
-    ));
-
-    let impl_bounds = fmt_type_params_decl(
-        &cls.type_params,
-        ": Clone + Ord + Default + DafnyPrint + 'static",
-    );
-    g.ctx.line(&format!("impl{impl_bounds} {name}{tp_use} {{"));
-    g.ctx.indent();
-    emit_iterator_ctor_and_move_next(g, cls, &hoist_map)?;
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.blank();
-    g.in_scope_type_params = prev_tps;
-    Ok(())
-}
-
-fn collect_iter_locals(
-    cp: &CompiledProgram<'_>,
-    stmts: &[TypedStmt],
-    out: &mut Vec<(LocalId, String, Ty)>,
-) {
-    for s in stmts {
-        if is_ghost_stmt_in(cp, s) {
-            continue;
-        }
-        match &s.kind {
-            TypedStmtKind::VarDecl { vars, .. } => {
-                for v in vars {
-                    if !v.is_ghost && !out.iter().any(|(id, _, _)| *id == v.id) {
-                        out.push((v.id, v.name.clone(), v.ty.clone()));
-                    }
-                }
-            }
-            TypedStmtKind::Block(inner) => collect_iter_locals(cp, inner, out),
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                collect_iter_locals(cp, std::slice::from_ref(inner), out);
-            }
-            TypedStmtKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_iter_locals(cp, then_branch, out);
-                if let Some(eb) = else_branch {
-                    collect_iter_locals(cp, std::slice::from_ref(eb.as_ref()), out);
-                }
-            }
-            TypedStmtKind::While { body: Some(b), .. } => collect_iter_locals(cp, b, out),
-            TypedStmtKind::For { var, body, .. } => {
-                if !var.is_ghost && !out.iter().any(|(id, _, _)| *id == var.id) {
-                    out.push((var.id, var.name.clone(), var.ty.clone()));
-                }
-                if let Some(b) = body {
-                    collect_iter_locals(cp, b, out);
-                }
-            }
-            TypedStmtKind::Match { cases, .. } => {
-                for c in cases {
-                    collect_iter_locals(cp, &c.body, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn emit_iterator_ctor_and_move_next(
-    g: &mut RustGen<'_>,
-    cls: &ClassHir,
-    hoist_map: &HashMap<LocalId, String>,
-) -> Result<(), String> {
-    let mut ctor_m: Option<&MethodHir> = None;
-    let mut move_m: Option<&MethodHir> = None;
-    for mid in &cls.methods {
-        if let Some(m) = g.ctx.cp.methods.get(mid).copied() {
-            if m.name == "MoveNext" {
-                move_m = Some(m);
-            } else if m.name == "_ctor" || ctor_m.is_none() {
-                ctor_m = Some(m);
-            }
-        }
-    }
-    if let Some(ctor) = ctor_m {
-        let mname = g.ctx.method_name(ctor.id);
-        let mut params = vec!["_dafny_this: DafnyRef<Self>".to_owned()];
-        for tp in &ctor.type_params {
-            if tp.is_auto_init {
-                params.push(format!(
-                    "_td_{}: {}",
-                    tp.id,
-                    sanitize_ident(&tp.name, RUST_RESERVED)
-                ));
-            }
-        }
-        let mut assigns = Vec::new();
-        for p in &ctor.params {
-            if !p.is_ghost {
-                let pname = sanitize_ident(&p.name, RUST_RESERVED);
-                let pty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
-                params.push(format!("{pname}: {pty}"));
-                assigns.push(format!("_dafny_this.borrow_mut().{pname} = {pname};"));
-            }
-        }
-        g.ctx.line(&format!("fn {mname}({}) {{", params.join(", ")));
-        g.ctx.indent();
-        for line in assigns {
-            g.ctx.line(&line);
-        }
-        g.ctx.line("_dafny_this.borrow_mut()._pc = 0;");
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
-
-    let mn_name = move_m.map_or_else(|| "MoveNext".to_owned(), |m| g.ctx.method_name(m.id));
-    let mut cfg = IterCfg::new();
-    let start_bb = cfg.new_block();
-    if let Some(body) = &cls.iterator_body {
-        let end_bb = cfg.lower_stmts(g.ctx.cp, body, start_bb, None, None);
-        cfg.finish_block(end_bb, IterTerm::DoneReturn);
-    } else {
-        cfg.finish_block(start_bb, IterTerm::DoneReturn);
-    }
-
-    let prev_impl = g.impl_kind;
-    let prev_this = g.this_override.take();
-    let prev_hoisted = std::mem::replace(&mut g.hoisted_locals, hoist_map.clone());
-    g.impl_kind = ImplKind::Class;
-    g.this_override = Some("_dafny_this.clone()".to_owned());
-
-    g.ctx.line(&format!(
-        "fn {mn_name}(_dafny_this: DafnyRef<Self>) -> bool {{"
-    ));
-    g.ctx.indent();
-    g.ctx.line("loop {");
-    g.ctx.indent();
-    g.ctx.line("let _pc_cur = _dafny_this.borrow()._pc;");
-    g.ctx.line("match _pc_cur {");
-    g.ctx.indent();
-    let res = emit_iter_cfg_blocks(g, cls, &cfg);
-    g.ctx.line("_ => return false,");
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-    g.ctx.dedent();
-    g.ctx.line("}");
-
-    g.impl_kind = prev_impl;
-    g.this_override = prev_this;
-    g.hoisted_locals = prev_hoisted;
-    res
-}
-
-enum IterOp<'a> {
-    Stmt(&'a TypedStmt),
-    InitFor(&'a VarDeclHir, &'a TypedExpr),
-    StepFor(&'a VarDeclHir, bool),
-    YieldAssign(&'a [TypedExpr]),
-}
-
-enum IterTerm<'a> {
-    Goto(usize),
-    Branch {
-        cond: Option<&'a TypedExpr>,
-        t_bb: usize,
-        f_bb: usize,
-    },
-    ForCond {
-        var: &'a VarDeclHir,
-        hi: &'a TypedExpr,
-        up: bool,
-        body_bb: usize,
-        exit_bb: usize,
-    },
-    YieldReturn(usize),
-    DoneReturn,
-}
-
-struct IterBlock<'a> {
-    ops: Vec<IterOp<'a>>,
-    term: IterTerm<'a>,
-}
-
-struct IterCfg<'a> {
-    blocks: Vec<IterBlock<'a>>,
-}
-
-impl<'a> IterCfg<'a> {
-    fn new() -> Self {
-        Self { blocks: Vec::new() }
-    }
-
-    fn new_block(&mut self) -> usize {
-        let id = self.blocks.len();
-        self.blocks.push(IterBlock {
-            ops: Vec::new(),
-            term: IterTerm::DoneReturn,
-        });
-        id
-    }
-
-    fn finish_block(&mut self, bb: usize, term: IterTerm<'a>) {
-        self.blocks[bb].term = term;
-    }
-
-    fn lower_stmts(
-        &mut self,
-        cp: &CompiledProgram<'_>,
-        stmts: &'a [TypedStmt],
-        mut cur: usize,
-        break_bb: Option<usize>,
-        cont_bb: Option<usize>,
-    ) -> usize {
-        for s in stmts {
-            if is_ghost_stmt_in(cp, s) {
-                continue;
-            }
-            cur = self.lower_stmt(cp, s, cur, break_bb, cont_bb);
-        }
-        cur
-    }
-
-    fn lower_stmt(
-        &mut self,
-        cp: &CompiledProgram<'_>,
-        stmt: &'a TypedStmt,
-        cur: usize,
-        break_bb: Option<usize>,
-        cont_bb: Option<usize>,
-    ) -> usize {
-        let in_cfg_loop = break_bb.is_some() || cont_bb.is_some();
-        if !stmt_needs_cfg(stmt, in_cfg_loop) {
-            self.blocks[cur].ops.push(IterOp::Stmt(stmt));
-            return cur;
-        }
-        if let TypedStmtKind::Break { .. } = &stmt.kind
-            && let Some(bbb) = break_bb
-        {
-            self.finish_block(cur, IterTerm::Goto(bbb));
-            return self.new_block();
-        }
-        if let TypedStmtKind::Continue { .. } = &stmt.kind
-            && let Some(cbb) = cont_bb
-        {
-            self.finish_block(cur, IterTerm::Goto(cbb));
-            return self.new_block();
-        }
-        match &stmt.kind {
-            TypedStmtKind::Block(inner) => self.lower_stmts(cp, inner, cur, break_bb, cont_bb),
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                self.lower_stmt(cp, inner, cur, break_bb, cont_bb)
-            }
-            TypedStmtKind::Yield(vals) => {
-                self.blocks[cur].ops.push(IterOp::YieldAssign(vals));
-                let next_bb = self.new_block();
-                self.finish_block(cur, IterTerm::YieldReturn(next_bb));
-                next_bb
-            }
-            TypedStmtKind::Return { .. } => {
-                self.finish_block(cur, IterTerm::DoneReturn);
-                self.new_block()
-            }
-            TypedStmtKind::If { .. } | TypedStmtKind::While { .. } | TypedStmtKind::For { .. } => {
-                self.lower_yielding_control(cp, stmt, cur, break_bb, cont_bb)
-            }
-            _ => {
-                self.blocks[cur].ops.push(IterOp::Stmt(stmt));
-                cur
-            }
-        }
-    }
-
-    fn lower_yielding_control(
-        &mut self,
-        cp: &CompiledProgram<'_>,
-        stmt: &'a TypedStmt,
-        cur: usize,
-        break_bb: Option<usize>,
-        cont_bb: Option<usize>,
-    ) -> usize {
-        match &stmt.kind {
-            TypedStmtKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let t_start = self.new_block();
-                let f_start = self.new_block();
-                let join = self.new_block();
-                self.finish_block(
-                    cur,
-                    IterTerm::Branch {
-                        cond: cond.as_ref(),
-                        t_bb: t_start,
-                        f_bb: f_start,
-                    },
-                );
-                let t_end = self.lower_stmts(cp, then_branch, t_start, break_bb, cont_bb);
-                self.finish_block(t_end, IterTerm::Goto(join));
-                let f_end = else_branch.as_deref().map_or(f_start, |eb| {
-                    self.lower_stmts(cp, std::slice::from_ref(eb), f_start, break_bb, cont_bb)
-                });
-                self.finish_block(f_end, IterTerm::Goto(join));
-                join
-            }
-            TypedStmtKind::While { cond, body, .. } => {
-                let head = self.new_block();
-                let body_start = self.new_block();
-                let exit = self.new_block();
-                self.finish_block(cur, IterTerm::Goto(head));
-                self.finish_block(
-                    head,
-                    IterTerm::Branch {
-                        cond: cond.as_ref(),
-                        t_bb: body_start,
-                        f_bb: exit,
-                    },
-                );
-                let body_end = body.as_deref().map_or(body_start, |b| {
-                    self.lower_stmts(cp, b, body_start, Some(exit), Some(head))
-                });
-                self.finish_block(body_end, IterTerm::Goto(head));
-                exit
-            }
-            TypedStmtKind::For {
-                var,
-                dir,
-                start,
-                end: Some(hi),
-                body,
-                ..
-            } => {
-                let up = matches!(dir, bayleaf_syntax::ForDir::To);
-                self.blocks[cur].ops.push(IterOp::InitFor(var, start));
-                let loop_cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let step_bb = self.new_block();
-                let exit_bb = self.new_block();
-                self.finish_block(cur, IterTerm::Goto(loop_cond_bb));
-                self.finish_block(
-                    loop_cond_bb,
-                    IterTerm::ForCond {
-                        var,
-                        hi,
-                        up,
-                        body_bb,
-                        exit_bb,
-                    },
-                );
-                let body_end = body.as_deref().map_or(body_bb, |b| {
-                    self.lower_stmts(cp, b, body_bb, Some(exit_bb), Some(step_bb))
-                });
-                self.finish_block(body_end, IterTerm::Goto(step_bb));
-                self.blocks[step_bb].ops.push(IterOp::StepFor(var, up));
-                self.finish_block(step_bb, IterTerm::Goto(loop_cond_bb));
-                exit_bb
-            }
-            _ => {
-                self.blocks[cur].ops.push(IterOp::Stmt(stmt));
-                cur
-            }
-        }
-    }
-}
-
-fn stmt_needs_cfg(stmt: &TypedStmt, in_cfg_loop: bool) -> bool {
-    match &stmt.kind {
-        TypedStmtKind::Yield(_) | TypedStmtKind::Return { .. } => true,
-        TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => in_cfg_loop,
-        TypedStmtKind::Block(ss) => ss.iter().any(|s| stmt_needs_cfg(s, in_cfg_loop)),
-        TypedStmtKind::Label { stmt: inner, .. } => stmt_needs_cfg(inner, in_cfg_loop),
-        TypedStmtKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            then_branch.iter().any(|s| stmt_needs_cfg(s, in_cfg_loop))
-                || else_branch
-                    .as_deref()
-                    .is_some_and(|e| stmt_needs_cfg(e, in_cfg_loop))
-        }
-        TypedStmtKind::While { body, .. } | TypedStmtKind::For { body, .. } => body
-            .as_deref()
-            .is_some_and(|b| b.iter().any(|s| stmt_needs_cfg(s, false))),
-        TypedStmtKind::Match { cases, .. } => cases
-            .iter()
-            .any(|c| c.body.iter().any(|s| stmt_needs_cfg(s, in_cfg_loop))),
-        _ => false,
-    }
-}
-
-fn emit_iter_cfg_blocks(
-    g: &mut RustGen<'_>,
-    cls: &ClassHir,
-    cfg: &IterCfg<'_>,
-) -> Result<(), String> {
-    let done_pc = cfg.blocks.len();
-    for (idx, bb) in cfg.blocks.iter().enumerate() {
-        g.ctx.line(&format!("{idx} => {{"));
-        g.ctx.indent();
-        for op in &bb.ops {
-            match op {
-                IterOp::Stmt(s) => emit_method_stmt(g, s, &[])?,
-                IterOp::InitFor(var, start) => {
-                    if let Some(fname) = g.hoisted_locals.get(&var.id).cloned() {
-                        let s_expr = rust_expr(g, start)?;
-                        g.ctx.line(&format!(
-                            "let _iter_init = {s_expr}; _dafny_this.borrow_mut().{fname} = _iter_init;"
-                        ));
-                    }
-                }
-                IterOp::StepFor(var, up) => {
-                    if let Some(fname) = g.hoisted_locals.get(&var.id).cloned() {
-                        let delta = if *up { "+ 1" } else { "- 1" };
-                        g.ctx.line(&format!(
-                            "let _iter_step = (_dafny_this.borrow().{fname}) {delta}; _dafny_this.borrow_mut().{fname} = _iter_step;"
-                        ));
-                    }
-                }
-                IterOp::YieldAssign(vals) => {
-                    if !vals.is_empty() {
-                        let mut compiled = Vec::with_capacity(vals.len());
-                        for v in *vals {
-                            compiled.push(rust_expr(g, v)?);
-                        }
-                        let mut temps = Vec::with_capacity(compiled.len());
-                        for (yi, vs) in compiled.iter().enumerate() {
-                            let yt = format!("_yv_{yi}");
-                            g.ctx.line(&format!("let {yt} = {vs};"));
-                            temps.push(yt);
-                        }
-                        for (yname, yt) in cls.iterator_yields.iter().zip(temps.iter()) {
-                            let yfield = sanitize_ident(yname, RUST_RESERVED);
-                            g.ctx
-                                .line(&format!("_dafny_this.borrow_mut().{yfield} = {yt};"));
-                        }
-                    }
-                }
-            }
-        }
-        match &bb.term {
-            IterTerm::Goto(next_bb) => {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut()._pc = {next_bb};"));
-            }
-            IterTerm::Branch { cond, t_bb, f_bb } => {
-                let cs = match cond {
-                    Some(c) => rust_expr(g, c)?,
-                    None => "true".to_owned(),
-                };
-                g.ctx.line(&format!(
-                    "let _iter_cond = {cs}; _dafny_this.borrow_mut()._pc = if _iter_cond {{ {t_bb} }} else {{ {f_bb} }};"
-                ));
-            }
-            IterTerm::ForCond {
-                var,
-                hi,
-                up,
-                body_bb,
-                exit_bb,
-            } => {
-                let fname = g
-                    .hoisted_locals
-                    .get(&var.id)
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_ident(&var.name, RUST_RESERVED));
-                let hs = rust_expr(g, hi)?;
-                let op = if *up { "<" } else { ">" };
-                g.ctx.line(&format!(
-                    "let _iter_hi = {hs}; let _iter_cur = _dafny_this.borrow().{fname}; _dafny_this.borrow_mut()._pc = if _iter_cur {op} _iter_hi {{ {body_bb} }} else {{ {exit_bb} }};"
-                ));
-            }
-            IterTerm::YieldReturn(next_bb) => {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut()._pc = {next_bb};"));
-                g.ctx.line("return true;");
-            }
-            IterTerm::DoneReturn => {
-                g.ctx
-                    .line(&format!("_dafny_this.borrow_mut()._pc = {done_pc};"));
-                g.ctx.line("return false;");
-            }
-        }
-        g.ctx.dedent();
-        g.ctx.line("}");
-    }
-    Ok(())
 }
 
 pub fn rust_var_init_coerced(

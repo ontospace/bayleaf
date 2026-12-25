@@ -1,6 +1,6 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, Hash};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasher;
 
 use bayleaf_core::{DafnyOptions, FileId, Span};
 use bayleaf_syntax::{
@@ -18,7 +18,9 @@ use crate::model::hir::{
 use crate::model::scc::tarjan_scc;
 use crate::model::scope::{LocalBinding, LocalScope, ModuleScope, ResolverCtx, TypeDef, ValueDef};
 use crate::model::types::{DefId, LocalId, Ty};
+use crate::passes::module_dependencies::missing_module;
 use crate::passes::pretype::type_param_mapping;
+use crate::passes::refine::TypeReplacement;
 
 /// Pending body/spec items paired with their AST sources for Pass 2 & Pass 3 resolution.
 #[derive(Debug, Default)]
@@ -37,12 +39,64 @@ pub struct PendingUnits {
     pub imports: Vec<(usize, usize, ImportDecl)>,
     pub exports: Vec<(usize, ExportDecl)>,
     pub refinements: Vec<PendingRefinement>,
-    pub resolved_refinements: Vec<(usize, usize)>,
+    /// The module that replaces each replaceable module.
+    pub replacements: HashMap<usize, usize>,
+    /// The location of each refining module, by its copy number less one.
+    pub refining: Vec<Span>,
+    /// The number of errors after the refining modules are merged.
+    pub merge_errors: usize,
+    /// Each module with `replaces`, in the order of the program.
+    pub replacing: Vec<Replacing>,
     pub included_files: HashSet<FileId>,
     pub declared_modules: HashSet<usize>,
+    pub module_spans: ModuleSpans,
     pub inherited_imports: HashSet<(usize, Span)>,
-    pub replaced_targets: HashMap<usize, usize>,
+    /// The abstract types that refining modules replace.
+    pub type_replacements: Vec<(usize, TypeReplacement)>,
+    /// The assignments that a refining method adds to an inherited body.
+    pub added_assignments: HashSet<Span>,
     pub pre_validation_diags: Vec<(Span, String)>,
+}
+
+/// The source range and the index of each `module` declaration.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleSpans {
+    declarations: Vec<(Span, usize)>,
+    /// The module of each copy of inherited declarations, and the module that it refines. The
+    /// first copy has the number 1.
+    copies: Vec<(usize, usize)>,
+}
+
+impl ModuleSpans {
+    fn declare(&mut self, span: Span, module: usize) {
+        self.declarations.push((span, module));
+    }
+
+    /// Adds the next copy of inherited declarations.
+    pub(super) fn add_copy(&mut self, module: usize, refined: usize) {
+        self.copies.push((module, refined));
+    }
+
+    /// Whether `module` refines a module with `property`.
+    pub fn refines(&self, module: usize, property: impl Fn(&usize) -> bool) -> bool {
+        (self.copies.iter()).any(|(child, refined)| *child == module && property(refined))
+    }
+
+    /// The innermost module at `span`, or the default module.
+    #[must_use]
+    pub fn module_at(&self, span: Span) -> usize {
+        if span.is_copy() {
+            let copy = usize::try_from(span.file.copy()).unwrap_or(usize::MAX);
+            return self.copies.get(copy - 1).map_or(0, |(module, _)| *module);
+        }
+        self.declarations
+            .iter()
+            .filter(|(outer, _)| {
+                outer.file == span.file && outer.start <= span.start && span.end <= outer.end
+            })
+            .max_by_key(|(outer, _)| outer.start)
+            .map_or(0, |(_, module)| *module)
+    }
 }
 
 impl PendingUnits {
@@ -52,12 +106,23 @@ impl PendingUnits {
     }
 }
 
+/// A module that replaces another one.
+#[derive(Debug, Clone, Copy)]
+pub struct Replacing {
+    pub module: usize,
+    pub target: usize,
+    /// The name of the module.
+    pub at: Span,
+}
+
+/// A refining module. Its declarations are not registered before the merge with those of the module
+/// that it refines.
 #[derive(Debug, Clone)]
 pub struct PendingRefinement {
     pub mod_idx: usize,
-    pub parent_path: Vec<String>,
-    pub is_replaces: bool,
-    pub span: Span,
+    pub file_id: FileId,
+    pub is_included: bool,
+    pub decl: ModuleDecl,
 }
 
 #[derive(Debug, Clone)]
@@ -206,7 +271,7 @@ pub fn register_declarations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn register_top_decls(
+pub(crate) fn register_top_decls(
     ctx: &mut ResolverCtx,
     decls: &[TopDecl],
     mod_idx: usize,
@@ -299,6 +364,7 @@ fn register_module(
 ) {
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
+    pending.module_spans.declare(m.span, child_mod);
     if !is_included && !pending.declared_modules.insert(child_mod) {
         let leaf = segs.last().map_or("module", String::as_str);
         pending
@@ -328,7 +394,7 @@ fn register_module(
                     .last()
                     .cloned()
                     .unwrap_or_default();
-                ctx.error(
+                ctx.late_error(
                     m.span,
                     format!(
                         "modules '{sib_name}' and '{mod_short}' both have CompileName '{ext_name}'"
@@ -338,13 +404,29 @@ fn register_module(
         }
         ctx.modules[child_mod].compile_name = Some(ext_name);
     }
-    if let Some(refines_path) = &m.refines {
+    if m.refines.is_some() {
         pending.refinements.push(PendingRefinement {
             mod_idx: child_mod,
-            parent_path: refines_path.iter().map(|i| i.name.clone()).collect(),
-            is_replaces: m.is_replaces,
-            span: m.span,
+            file_id,
+            is_included,
+            decl: m.clone(),
         });
+        let shared =
+            (m.decls.iter()).filter(|d| matches!(d, TopDecl::Module(_) | TopDecl::Import(_)));
+        for decl in shared {
+            let decl = std::slice::from_ref(decl);
+            register_top_decls(
+                ctx,
+                decl,
+                child_mod,
+                None,
+                file_id,
+                is_included,
+                opts,
+                pending,
+            );
+        }
+        return;
     }
     register_top_decls(
         ctx,
@@ -371,7 +453,7 @@ fn check_incompatible_attrs(ctx: &mut ResolverCtx, attrs: &[Attribute]) {
         && has_attr(attrs, "resource_limit")
         && let Some(attr) = attrs.iter().find(|a| a.name == "rlimit")
     {
-        ctx.error(
+        ctx.late_error(
             attr.span,
             "the rlimit and resource_limit attributes cannot be used together",
         );
@@ -494,6 +576,7 @@ fn register_datatype(
                 name,
                 ty: Ty::Error,
                 is_ghost: c.is_ghost || p.is_ghost,
+                is_declared_ghost: p.is_ghost,
                 default: None,
                 span: p.span,
             });
@@ -593,6 +676,8 @@ fn register_class(
         iterator_body: None,
         iterator_yields: Vec::new(),
         yield_ensures: Vec::new(),
+        iterator_reads: Vec::new(),
+        iterator_decreases: Vec::new(),
         span: c.span,
     });
     pending.classes.push(PendingClass {
@@ -849,8 +934,8 @@ fn build_iterator_ctor_method(
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
-        refined_own_body_span: None,
         file_id,
+        body_start: None,
         is_included: true,
         span,
     }
@@ -913,8 +998,8 @@ fn build_iterator_move_next_method(
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
-        refined_own_body_span: None,
         file_id,
+        body_start: None,
         is_included: true,
         span,
     }
@@ -959,6 +1044,8 @@ fn register_iterator(
         iterator_body: None,
         iterator_yields: Vec::new(),
         yield_ensures: Vec::new(),
+        iterator_reads: Vec::new(),
+        iterator_decreases: Vec::new(),
         span: it.span,
     });
 
@@ -1047,15 +1134,18 @@ fn register_opaque_type(
     ctx.modules[mod_idx]
         .types
         .insert(td.name.name.clone(), TypeDef::Opaque(id));
+    // As in Dafny, only a named module has to declare `(!new)`.
+    let is_no_ref = mod_path.is_empty()
+        || td
+            .characteristics
+            .contains(&TypeCharacteristic::NoReference);
     ctx.push_opaque(OpaqueTypeHir {
         id,
         module_path: mod_path,
         name: td.name.name.clone(),
         boogie_name,
         type_params: tp_hirs,
-        is_no_ref: td
-            .characteristics
-            .contains(&TypeCharacteristic::NoReference),
+        is_no_ref,
         is_auto_init: td.characteristics.contains(&TypeCharacteristic::AutoInit),
         is_nonempty: td.characteristics.contains(&TypeCharacteristic::NonEmpty),
         extends: Vec::new(),
@@ -1149,1045 +1239,6 @@ fn register_subset_type(
     id
 }
 
-pub fn resolve_refinements(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    report_missing: bool,
-) {
-    let items = std::mem::take(&mut pending.refinements);
-    let mut visited = HashSet::new();
-    let mut visiting = HashSet::new();
-    for item in &items {
-        apply_refinement(
-            ctx,
-            pending,
-            item,
-            &items,
-            &mut visiting,
-            &mut visited,
-            report_missing,
-        );
-    }
-}
-
-fn apply_refinement(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    item: &PendingRefinement,
-    all: &[PendingRefinement],
-    visiting: &mut HashSet<usize>,
-    visited: &mut HashSet<usize>,
-    report_missing: bool,
-) {
-    if visited.contains(&item.mod_idx) {
-        return;
-    }
-    if !visiting.insert(item.mod_idx) {
-        ctx.error(item.span, "cyclic module refinement");
-        return;
-    }
-    let start_scope = ctx.modules[item.mod_idx].parent.unwrap_or(0);
-    let Some(parent_mod) = ctx.lookup_module_path(start_scope, &item.parent_path) else {
-        if report_missing {
-            ctx.error(
-                item.span,
-                format!("refined module '{}' not found", item.parent_path.join(".")),
-            );
-            visited.insert(item.mod_idx);
-        } else {
-            pending.refinements.push(item.clone());
-        }
-        visiting.remove(&item.mod_idx);
-        return;
-    };
-    if let Some(parent_ref) = all.iter().find(|r| r.mod_idx == parent_mod) {
-        apply_refinement(
-            ctx,
-            pending,
-            parent_ref,
-            all,
-            visiting,
-            visited,
-            report_missing,
-        );
-    }
-
-    record_resolved_refinement(ctx, pending, item, parent_mod);
-    let overrides_parent_import =
-        inherit_refinement_imports_and_exports(ctx, pending, item.mod_idx, parent_mod);
-
-    let owner_names = collect_owner_names(ctx);
-    let ancestor_mods = collect_ancestor_mods(pending, parent_mod);
-
-    refine_functions(
-        pending,
-        item.mod_idx,
-        item.is_replaces,
-        &ancestor_mods,
-        &owner_names,
-    );
-    refine_methods(
-        ctx,
-        pending,
-        item.mod_idx,
-        item.is_replaces,
-        &ancestor_mods,
-        &owner_names,
-    );
-    check_refinement_redeclarations(pending, item.mod_idx, &ancestor_mods);
-    if overrides_parent_import
-        || (defines_inherited_member(pending, item.mod_idx, &ancestor_mods)
-            && !replaces_type(ctx, item.mod_idx, parent_mod))
-    {
-        clone_inherited_module_members(ctx, pending, item.mod_idx, &ancestor_mods);
-    }
-    refine_classes(ctx, pending, item.mod_idx, &ancestor_mods);
-    refine_datatypes(ctx, pending, item.mod_idx, &ancestor_mods);
-    refine_newtypes(ctx, pending, item.mod_idx, &ancestor_mods);
-    refine_traits(ctx, pending, item.mod_idx, &ancestor_mods);
-    refine_opaque_implementations(ctx, pending, item.mod_idx, parent_mod);
-
-    visiting.remove(&item.mod_idx);
-    visited.insert(item.mod_idx);
-}
-
-fn record_resolved_refinement(
-    ctx: &ResolverCtx,
-    pending: &mut PendingUnits,
-    item: &PendingRefinement,
-    parent_mod: usize,
-) {
-    if pending
-        .resolved_refinements
-        .contains(&(item.mod_idx, parent_mod))
-    {
-        return;
-    }
-    pending
-        .resolved_refinements
-        .push((item.mod_idx, parent_mod));
-    if !item.is_replaces && ctx.modules[parent_mod].is_replaceable {
-        pending
-            .pre_validation_diags
-            .push((item.span, "replaceable module cannot be refined".to_owned()));
-    }
-    if item.is_replaces {
-        if let Some(&prev) = pending.replaced_targets.get(&parent_mod)
-            && prev != item.mod_idx
-        {
-            pending.pre_validation_diags.push((
-                item.span,
-                "a replaceable module may only be replaced once".to_owned(),
-            ));
-        } else {
-            pending.replaced_targets.insert(parent_mod, item.mod_idx);
-        }
-    }
-}
-
-fn inherit_refinement_imports_and_exports(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    parent_mod: usize,
-) -> bool {
-    let child_imports: Vec<(String, bool, Span)> = pending
-        .imports
-        .iter()
-        .filter(|(dest, _, _)| *dest == child_mod)
-        .filter_map(|(_, _, imp)| {
-            imp.local_name
-                .as_ref()
-                .map(|i| i.name.clone())
-                .or_else(|| imp.target.last().map(|i| i.name.clone()))
-                .map(|a| (a, imp.opened, imp.span))
-        })
-        .collect();
-    let child_import_aliases: HashSet<String> =
-        child_imports.iter().map(|(a, _, _)| a.clone()).collect();
-
-    let mut overrides_parent_import = false;
-    for (dest, _, p_imp) in &pending.imports {
-        if *dest != parent_mod {
-            continue;
-        }
-        let p_alias = p_imp
-            .local_name
-            .as_ref()
-            .map(|i| i.name.as_str())
-            .or_else(|| p_imp.target.last().map(|i| i.name.as_str()));
-        if let Some(pa) = p_alias
-            && let Some((_, c_opened, c_span)) = child_imports.iter().find(|(a, _, _)| a == pa)
-        {
-            overrides_parent_import = true;
-            if *c_opened != p_imp.opened {
-                pending.pre_validation_diags.push((
-                    *c_span,
-                    format!(
-                        "import '{pa}' in refining module must match parent's 'opened' modifier"
-                    ),
-                ));
-            }
-        }
-    }
-
-    let parent_imports: Vec<(usize, ImportDecl)> = pending
-        .imports
-        .iter()
-        .filter(|(dest, _, imp)| {
-            if *dest != parent_mod {
-                return false;
-            }
-            let alias = imp
-                .local_name
-                .as_ref()
-                .map(|i| i.name.clone())
-                .or_else(|| imp.target.last().map(|i| i.name.clone()));
-            !alias.is_some_and(|a| child_import_aliases.contains(&a))
-        })
-        .map(|(_, lookup, imp)| (*lookup, imp.clone()))
-        .collect();
-    for (lookup, imp) in parent_imports {
-        pending.inherited_imports.insert((child_mod, imp.span));
-        pending.imports.push((child_mod, lookup, imp));
-    }
-
-    inherit_refinement_exports(ctx, child_mod, parent_mod);
-
-    let parent_types = ctx.modules[parent_mod].types.clone();
-    for (k, v) in parent_types {
-        ctx.modules[child_mod].types.entry(k).or_insert(v);
-    }
-    let parent_vals = ctx.modules[parent_mod].values.clone();
-    for (k, v) in parent_vals {
-        ctx.modules[child_mod].values.entry(k).or_insert(v);
-    }
-    overrides_parent_import
-}
-
-fn inherit_refinement_exports(ctx: &mut ResolverCtx, child_mod: usize, parent_mod: usize) {
-    let parent_short = ctx.modules[parent_mod].path.last().cloned();
-    let child_short = ctx.modules[child_mod].path.last().cloned();
-    let parent_exports = ctx.modules[parent_mod].exports.clone();
-    for mut exp in parent_exports {
-        let parent_is_default = exp
-            .name
-            .as_ref()
-            .is_none_or(|n| Some(&n.name) == parent_short.as_ref());
-        if exp.name.is_none()
-            && let Some(ref p_name) = parent_short
-        {
-            exp.name = Some(bayleaf_syntax::Ident {
-                name: p_name.clone(),
-                span: exp.span,
-            });
-        }
-        let exp_name = exp.name.as_ref().map(|n| n.name.as_str());
-        if let Some(existing) = ctx.modules[child_mod].exports.iter_mut().find(|e| {
-            e.name.as_ref().map(|n| n.name.as_str()) == exp_name
-                || (parent_is_default
-                    && e.is_refining
-                    && e.name
-                        .as_ref()
-                        .is_none_or(|n| Some(&n.name) == child_short.as_ref()))
-        }) {
-            if existing.is_refining {
-                existing.extends.extend(exp.extends);
-                existing.provides.extend(exp.provides);
-                existing.reveals.extend(exp.reveals);
-            }
-        } else {
-            ctx.modules[child_mod].exports.push(exp);
-        }
-    }
-}
-
-fn collect_owner_names(ctx: &ResolverCtx) -> HashMap<DefId, String> {
-    let mut owner_names = HashMap::new();
-    for d in &ctx.program.datatypes {
-        owner_names.insert(d.id, d.name.clone());
-    }
-    for c in &ctx.program.classes {
-        owner_names.insert(c.id, c.name.clone());
-    }
-    for t in &ctx.program.traits {
-        owner_names.insert(t.id, t.name.clone());
-    }
-    for n in &ctx.program.newtypes {
-        owner_names.insert(n.id, n.name.clone());
-    }
-    for o in &ctx.program.opaques {
-        owner_names.insert(o.id, o.name.clone());
-    }
-    owner_names
-}
-
-fn collect_ancestor_mods(pending: &PendingUnits, parent_mod: usize) -> Vec<usize> {
-    let mut ancestor_mods = Vec::new();
-    let mut cur_anc = parent_mod;
-    for _ in 0..16 {
-        ancestor_mods.push(cur_anc);
-        if let Some((_, p)) = pending
-            .resolved_refinements
-            .iter()
-            .find(|&&(c, _)| c == cur_anc)
-        {
-            cur_anc = *p;
-        } else {
-            break;
-        }
-    }
-    ancestor_mods
-}
-
-/// The members in the order of the source. The order of a map changes from run to run, and the ids
-/// of the copies and the text of the proofs would change with it.
-fn in_source_order<K, V>(members: HashMap<K, V>, id: impl Fn(&V) -> DefId) -> Vec<V> {
-    let mut members: Vec<V> = members.into_values().collect();
-    members.sort_by_key(id);
-    members
-}
-
-/// Entries of the refined ancestors' declarations; the nearest ancestor wins per key.
-fn inherited_by_key<T, K: Eq + Hash, V>(
-    items: &[T],
-    ancestor_mods: &[usize],
-    mod_of: impl Fn(&T) -> usize,
-    entry: impl Fn(&T) -> Option<(K, V)>,
-) -> HashMap<K, V> {
-    let mut inherited = HashMap::new();
-    for &anc in ancestor_mods.iter().rev() {
-        inherited.extend(
-            items
-                .iter()
-                .filter(|item| mod_of(item) == anc)
-                .filter_map(&entry),
-        );
-    }
-    inherited
-}
-
-fn refine_functions(
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    is_replaces: bool,
-    ancestor_mods: &[usize],
-    owner_names: &HashMap<DefId, String>,
-) {
-    let parent_funcs = inherited_by_key(
-        &pending.functions,
-        ancestor_mods,
-        |f| f.mod_idx,
-        |f| {
-            let oname = f
-                .enclosing_datatype
-                .and_then(|id| owner_names.get(&id).cloned());
-            Some(((oname, f.decl.name.name.clone()), f.decl.clone()))
-        },
-    );
-    for pf in &mut pending.functions {
-        if pf.mod_idx != child_mod {
-            continue;
-        }
-        let key = (
-            pf.enclosing_datatype
-                .and_then(|id| owner_names.get(&id).cloned()),
-            pf.decl.name.name.clone(),
-        );
-        let Some(orig) = parent_funcs.get(&key) else {
-            continue;
-        };
-        if orig.body.is_some() && pf.decl.body.is_some() {
-            pending.pre_validation_diags.push((
-                pf.decl.span,
-                "a refining function is not allowed to extend/change the body".to_owned(),
-            ));
-        }
-        if pf
-            .decl
-            .specs
-            .iter()
-            .any(|s| matches!(s, bayleaf_syntax::SpecClause::Requires { .. }))
-        {
-            pending.pre_validation_diags.push((
-                pf.decl.span,
-                "a refining function is not allowed to add preconditions".to_owned(),
-            ));
-        }
-        let return_name_compatible = pf.decl.return_name.is_none()
-            || orig.return_name.is_none()
-            || pf.decl.return_name.as_ref().map(|i| &i.name)
-                == orig.return_name.as_ref().map(|i| &i.name);
-        let params_compatible = pf.decl.is_refining
-            || (!is_replaces
-                && pf.enclosing_datatype.is_none()
-                && return_name_compatible
-                && (pf.decl.params.is_empty()
-                    || (pf.decl.params.len() == orig.params.len()
-                        && pf.decl.params.iter().zip(&orig.params).all(|(a, b)| {
-                            a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
-                        }))));
-        if params_compatible {
-            if pf.decl.params.is_empty() {
-                pf.decl.params.clone_from(&orig.params);
-            }
-            if pf.decl.return_type.is_none() {
-                pf.decl.return_type.clone_from(&orig.return_type);
-            }
-            if pf.decl.return_name.is_none() {
-                pf.decl.return_name.clone_from(&orig.return_name);
-            }
-            if pf.decl.type_params.is_empty() {
-                pf.decl.type_params.clone_from(&orig.type_params);
-            }
-            if pf.decl.body.is_none() {
-                pf.decl.body.clone_from(&orig.body);
-            }
-            let mut merged_specs = orig.specs.clone();
-            merged_specs.extend(pf.decl.specs.clone());
-            pf.decl.specs = merged_specs;
-        }
-    }
-}
-
-fn refine_methods(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    is_replaces: bool,
-    ancestor_mods: &[usize],
-    owner_names: &HashMap<DefId, String>,
-) {
-    let parent_methods = inherited_by_key(
-        &pending.methods,
-        ancestor_mods,
-        |m| m.mod_idx,
-        |m| {
-            let name = m.decl.name.as_ref()?.name.clone();
-            let oname = m
-                .enclosing_datatype
-                .and_then(|id| owner_names.get(&id).cloned());
-            Some(((oname, name), m.decl.clone()))
-        },
-    );
-    let mut method_infos: Vec<(DefId, crate::model::scope::RefinedMethodInfo)> = Vec::new();
-    for pm in &mut pending.methods {
-        if pm.mod_idx != child_mod {
-            continue;
-        }
-        let Some(name) = pm.decl.name.as_ref().map(|n| n.name.clone()) else {
-            continue;
-        };
-        let key = (
-            pm.enclosing_datatype
-                .and_then(|id| owner_names.get(&id).cloned()),
-            name.clone(),
-        );
-        let Some(orig) = parent_methods.get(&key) else {
-            continue;
-        };
-        if orig.body.is_some() && pm.decl.body.is_some() && !pm.decl.is_refining {
-            pending.pre_validation_diags.push((
-                pm.decl.span,
-                format!("member '{name}' already has a body in the refined module"),
-            ));
-        }
-        if pm.decl.specs.iter().any(|s| {
-            matches!(
-                s,
-                bayleaf_syntax::SpecClause::Requires { .. }
-                    | bayleaf_syntax::SpecClause::Modifies { .. }
-            )
-        }) {
-            pending.pre_validation_diags.push((
-                pm.decl.span,
-                "a refining method is not allowed to add preconditions or modifies clauses"
-                    .to_owned(),
-            ));
-        }
-        let params_match = pm.decl.params.is_empty()
-            || (pm.decl.params.len() == orig.params.len()
-                && pm.decl.params.iter().zip(&orig.params).all(|(a, b)| {
-                    a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
-                }));
-        let returns_match = pm.decl.returns.is_empty()
-            || (pm.decl.returns.len() == orig.returns.len()
-                && pm.decl.returns.iter().zip(&orig.returns).all(|(a, b)| {
-                    a.name.as_ref().map(|i| &i.name) == b.name.as_ref().map(|i| &i.name)
-                }));
-        if !(pm.decl.is_refining
-            || (!is_replaces
-                && (pm.enclosing_datatype.is_none() || orig.body.is_none())
-                && params_match
-                && returns_match))
-        {
-            continue;
-        }
-        if orig.body.is_some()
-            && let Some(child_blk) = &pm.decl.body
-        {
-            method_infos.push((
-                pm.id,
-                build_refined_method_info(
-                    child_blk,
-                    orig,
-                    pm.enclosing_datatype,
-                    ancestor_mods,
-                    owner_names,
-                    &pending.classes,
-                    &pending.traits,
-                ),
-            ));
-        }
-        merge_refined_method_decl(&mut pm.decl, orig);
-    }
-    for (mid, info) in method_infos {
-        if info.is_body_skeleton
-            && let Some(m) = ctx.program.methods.iter_mut().find(|m| m.id == mid)
-        {
-            m.refined_own_body_span = Some(info.child_own_body_span);
-        }
-        ctx.refined_method_info.entry(mid).or_insert(info);
-    }
-}
-
-fn build_refined_method_info(
-    child_blk: &bayleaf_syntax::BlockStmt,
-    orig: &MethodDecl,
-    enclosing_datatype: Option<DefId>,
-    ancestor_mods: &[usize],
-    owner_names: &HashMap<DefId, String>,
-    classes: &[PendingClass],
-    traits: &[PendingTrait],
-) -> crate::model::scope::RefinedMethodInfo {
-    let mut inherited_var_names = HashSet::new();
-    if block_has_skeleton(child_blk) {
-        for r in &orig.returns {
-            if let Some(rn) = &r.name {
-                inherited_var_names.insert(rn.name.clone());
-            }
-        }
-        if let Some(orig_blk) = &orig.body {
-            collect_ast_var_decl_names(&orig_blk.stmts, &mut inherited_var_names);
-        }
-    }
-    let mut parent_fields = HashSet::new();
-    if let Some(oname) = enclosing_datatype.and_then(|id| owner_names.get(&id)) {
-        for pc in classes {
-            if ancestor_mods.contains(&pc.mod_idx) && pc.decl.name.name == *oname {
-                for (fld, _, _) in &pc.fields {
-                    for (fname, _) in &fld.names {
-                        parent_fields.insert(fname.name.clone());
-                    }
-                }
-            }
-        }
-        for pt in traits {
-            if ancestor_mods.contains(&pt.mod_idx) && pt.decl.name.name == *oname {
-                for (fld, _, _) in &pt.fields {
-                    for (fname, _) in &fld.names {
-                        parent_fields.insert(fname.name.clone());
-                    }
-                }
-            }
-        }
-    }
-    crate::model::scope::RefinedMethodInfo {
-        child_own_body_span: child_blk.span,
-        is_body_skeleton: orig.body.is_some() && block_has_skeleton(child_blk),
-        parent_vars: inherited_var_names,
-        parent_fields,
-    }
-}
-
-fn merge_refined_method_decl(child: &mut MethodDecl, orig: &MethodDecl) {
-    if child.params.is_empty() {
-        child.params.clone_from(&orig.params);
-    }
-    if child.returns.is_empty() {
-        child.returns.clone_from(&orig.returns);
-    }
-    if child.type_params.is_empty() {
-        child.type_params.clone_from(&orig.type_params);
-    }
-    if child.body.is_none() {
-        child.body.clone_from(&orig.body);
-    } else if let (Some(child_blk), Some(orig_blk)) = (&mut child.body, &orig.body)
-        && block_has_skeleton(child_blk)
-    {
-        merge_skeleton_block(child_blk, orig_blk);
-    }
-    child.specs = merge_refined_specs(&orig.specs, &child.specs);
-}
-
-fn check_refinement_redeclarations(
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    ancestor_mods: &[usize],
-) {
-    let parent_synonyms: HashSet<String> = pending
-        .types
-        .iter()
-        .filter(|pt| {
-            ancestor_mods.contains(&pt.mod_idx)
-                && matches!(pt.decl.rhs, Some(TypeSynonymRhs::Synonym(_)))
-        })
-        .map(|pt| pt.decl.name.name.clone())
-        .collect();
-    for pt in &pending.types {
-        if pt.mod_idx == child_mod
-            && matches!(pt.decl.rhs, Some(TypeSynonymRhs::Synonym(_)))
-            && parent_synonyms.contains(&pt.decl.name.name)
-        {
-            pending.pre_validation_diags.push((
-                pt.decl.span,
-                format!(
-                    "a type synonym ({}) is not allowed to replace a type synonym from the refined module",
-                    pt.decl.name.name
-                ),
-            ));
-        }
-    }
-    let parent_newtype_names: HashSet<String> = pending
-        .newtypes
-        .iter()
-        .filter(|pn| ancestor_mods.contains(&pn.mod_idx))
-        .map(|pn| pn.decl.name.name.clone())
-        .collect();
-    for pn in &pending.newtypes {
-        if pn.mod_idx == child_mod
-            && !pn.decl.is_refining
-            && parent_newtype_names.contains(&pn.decl.name.name)
-        {
-            pending.pre_validation_diags.push((
-                pn.decl.span,
-                format!(
-                    "to redeclare and refine declaration '{}' from parent module, you must use refining notation",
-                    pn.decl.name.name
-                ),
-            ));
-        }
-    }
-}
-
-fn extend_unique_ids(dst: &mut Vec<DefId>, src: &[DefId]) {
-    for &id in src {
-        if !dst.contains(&id) {
-            dst.push(id);
-        }
-    }
-}
-
-/// Append the parent's field declarations that add at least one name the child lacks.
-fn inherit_fields(
-    child: &mut Vec<(FieldDecl, FileId, bool)>,
-    parent: &[(FieldDecl, FileId, bool)],
-) {
-    let existing: HashSet<String> = child
-        .iter()
-        .flat_map(|(f, _, _)| f.names.iter().map(|(n, _)| n.name.clone()))
-        .collect();
-    child.extend(
-        parent
-            .iter()
-            .filter(|(f, _, _)| !f.names.iter().all(|(n, _)| existing.contains(&n.name)))
-            .cloned(),
-    );
-}
-
-/// A copy of `orig` that keeps its declaration flags and leaves signature and body to be
-/// resolved again.
-fn unresolved_function_copy(orig: FunctionHir) -> FunctionHir {
-    FunctionHir {
-        is_recursive: false,
-        scc_id: None,
-        k_param: None,
-        this_param: None,
-        params: Vec::new(),
-        return_var: None,
-        return_ty: Ty::Bool,
-        requires: Vec::new(),
-        ensures: Vec::new(),
-        reads: Vec::new(),
-        reads_star: false,
-        decreases: Vec::new(),
-        has_explicit_decreases: false,
-        body: None,
-        by_method: None,
-        by_span: None,
-        ..orig
-    }
-}
-
-fn inherit_refined_class_members(
-    ctx: &mut ResolverCtx,
-    child_mod: usize,
-    pc: &PendingClass,
-    orig: &PendingClass,
-    pending_functions: &mut Vec<PendingFunction>,
-) {
-    let existing_fn_names: HashSet<String> = pending_functions
-        .iter()
-        .filter(|pf| pf.enclosing_datatype == Some(pc.id))
-        .map(|pf| pf.decl.name.name.clone())
-        .collect();
-    let orig_pfs: Vec<PendingFunction> = pending_functions
-        .iter()
-        .filter(|pf| {
-            pf.enclosing_datatype == Some(orig.id)
-                && !existing_fn_names.contains(&pf.decl.name.name)
-        })
-        .cloned()
-        .collect();
-    let child_mod_path = ctx.modules[child_mod].path.clone();
-    for orig_pf in orig_pfs {
-        let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
-            continue;
-        };
-        let new_id = ctx.alloc_def();
-        let mut cloned_decl = orig_pf.decl;
-        cloned_decl.is_refining = false;
-        let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
-        let boogie_name = make_boogie_name(
-            &child_mod_path,
-            Some(&pc.decl.name.name),
-            &cloned_decl.name.name,
-        );
-        let full_name = format!("{}.{}", pc.decl.name.name, cloned_decl.name.name);
-        if let Some((_, functions, _)) = owner_members_mut(ctx, pc.id) {
-            functions.push(new_id);
-        }
-        ctx.push_function(FunctionHir {
-            id: new_id,
-            module_path: child_mod_path.clone(),
-            full_name,
-            boogie_name,
-            enclosing_datatype: Some(pc.id),
-            type_params: tp_hirs,
-            ..unresolved_function_copy(orig_f_hir)
-        });
-        pending_functions.push(PendingFunction {
-            id: new_id,
-            mod_idx: child_mod,
-            enclosing_datatype: Some(pc.id),
-            type_param_map: tp_map,
-            decl: cloned_decl,
-        });
-    }
-    let existing_child_fn_names: HashSet<String> =
-        ctx.class_decl(pc.id).map_or_else(HashSet::new, |c| {
-            c.functions
-                .iter()
-                .filter_map(|fid| ctx.function(*fid).map(|f| f.name.clone()))
-                .collect()
-        });
-    if let Some(orig_hir) = ctx.class_decl(orig.id).cloned() {
-        let extra_fids: Vec<DefId> = orig_hir
-            .functions
-            .into_iter()
-            .filter(|&fid| {
-                ctx.function(fid)
-                    .is_none_or(|f| !existing_child_fn_names.contains(&f.name))
-            })
-            .collect();
-        if let Some(child_hir) = ctx.program.classes.iter_mut().find(|c| c.id == pc.id) {
-            extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-            extend_unique_ids(&mut child_hir.functions, &extra_fids);
-            extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-        }
-    }
-}
-
-fn refine_classes(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    ancestor_mods: &[usize],
-) {
-    let parent_classes = inherited_by_key(
-        &pending.classes,
-        ancestor_mods,
-        |c| c.mod_idx,
-        |c| Some((c.decl.name.name.clone(), c.clone())),
-    );
-    for pc in &mut pending.classes {
-        if pc.mod_idx == child_mod
-            && pc.decl.is_refining
-            && let Some(orig) = parent_classes.get(&pc.decl.name.name)
-        {
-            if pc.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
-                let tps = ctx
-                    .class_decl(orig.id)
-                    .map_or_else(Vec::new, |c| c.type_params.clone());
-                pc.type_param_map = orig.type_param_map.clone();
-                if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == pc.id) {
-                    ch.type_params = tps;
-                }
-            }
-            for a in &orig.decl.attrs {
-                if !has_attr(&pc.decl.attrs, &a.name) {
-                    pc.decl.attrs.push(a.clone());
-                }
-            }
-            ctx.program.refined_type_parents.insert(pc.id, orig.id);
-            inherit_fields(&mut pc.fields, &orig.fields);
-            if pc.decl.extends.is_empty() {
-                pc.decl.extends = orig.decl.extends.clone();
-            }
-            inherit_refined_class_members(ctx, child_mod, pc, orig, &mut pending.functions);
-        }
-    }
-}
-
-fn refine_datatypes(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    ancestor_mods: &[usize],
-) {
-    let parent_dts = inherited_by_key(
-        &pending.datatypes,
-        ancestor_mods,
-        |d| d.mod_idx,
-        |d| Some((d.decl.name.name.clone(), d.clone())),
-    );
-    for pd in &mut pending.datatypes {
-        if pd.mod_idx == child_mod
-            && pd.decl.is_refining
-            && let Some(orig) = parent_dts.get(&pd.decl.name.name)
-        {
-            ctx.program.refined_type_parents.insert(pd.id, orig.id);
-            if pd.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
-                let tps = ctx
-                    .datatype(orig.id)
-                    .map_or_else(Vec::new, |d| d.type_params.clone());
-                pd.type_param_map = orig.type_param_map.clone();
-                if let Some(dt) = ctx.program.datatypes.iter_mut().find(|d| d.id == pd.id) {
-                    dt.type_params = tps;
-                }
-            }
-            if pd.decl.ctors.is_empty() && !orig.decl.ctors.is_empty() {
-                pd.decl.ctors = orig.decl.ctors.clone();
-                for (cidx, c) in pd.decl.ctors.iter().enumerate() {
-                    ctx.modules[child_mod].insert_value(
-                        c.name.name.clone(),
-                        ValueDef::DatatypeCtor {
-                            datatype: pd.id,
-                            ctor_idx: cidx,
-                            ambiguous: false,
-                        },
-                    );
-                }
-            }
-            if pd.decl.extends.is_empty() {
-                pd.decl.extends = orig.decl.extends.clone();
-            }
-            if let (Some(orig_hir), Some(child_hir)) = (
-                ctx.datatype(orig.id).cloned(),
-                ctx.program.datatypes.iter_mut().find(|d| d.id == pd.id),
-            ) {
-                extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-                extend_unique_ids(&mut child_hir.functions, &orig_hir.functions);
-                extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-            }
-        }
-    }
-}
-
-fn refine_newtypes(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    ancestor_mods: &[usize],
-) {
-    let parent_newtypes = inherited_by_key(
-        &pending.newtypes,
-        ancestor_mods,
-        |n| n.mod_idx,
-        |n| Some((n.decl.name.name.clone(), n.clone())),
-    );
-    for pn in &mut pending.newtypes {
-        if pn.mod_idx == child_mod
-            && pn.decl.is_refining
-            && let Some(orig) = parent_newtypes.get(&pn.decl.name.name)
-        {
-            ctx.program.refined_type_parents.insert(pn.id, orig.id);
-            if pn.decl.base.is_none() {
-                pn.decl.base = orig.decl.base.clone();
-            }
-            if pn.decl.constraint.is_none() {
-                pn.decl.constraint = orig.decl.constraint.clone();
-                pn.decl.constraint_binder = orig.decl.constraint_binder.clone();
-            }
-            if pn.decl.extends.is_empty() {
-                pn.decl.extends = orig.decl.extends.clone();
-            }
-            if pn.decl.witness.is_none() {
-                pn.decl.witness = orig.decl.witness.clone();
-            }
-            let orig_hir = ctx.newtype(orig.id).cloned();
-            let allocated_binder = if let Some(b) = pn.decl.constraint_binder.clone()
-                && let Some(child_base) = ctx
-                    .newtype(pn.id)
-                    .filter(|n| n.binder.is_none())
-                    .map(|n| n.base.clone())
-            {
-                Some(VarDeclHir {
-                    id: ctx.alloc_local(),
-                    name: b.name,
-                    ty: child_base,
-                    is_ghost: false,
-                    is_assumption: false,
-                    is_new: false,
-                    is_older: false,
-                    default: None,
-                    span: b.span,
-                })
-            } else {
-                None
-            };
-            if let (Some(orig_hir), Some(child_hir)) = (
-                orig_hir,
-                ctx.program.newtypes.iter_mut().find(|n| n.id == pn.id),
-            ) {
-                if child_hir.binder.is_none() {
-                    child_hir.binder = allocated_binder;
-                }
-                extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-                extend_unique_ids(&mut child_hir.functions, &orig_hir.functions);
-                extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-            }
-        }
-    }
-}
-
-fn refine_traits(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod: usize,
-    ancestor_mods: &[usize],
-) {
-    let parent_traits = inherited_by_key(
-        &pending.traits,
-        ancestor_mods,
-        |t| t.mod_idx,
-        |t| Some((t.decl.name.name.clone(), t.clone())),
-    );
-    for pt in &mut pending.traits {
-        if pt.mod_idx == child_mod
-            && pt.decl.is_refining
-            && let Some(orig) = parent_traits.get(&pt.decl.name.name)
-        {
-            if pt.type_param_map.is_empty() && !orig.type_param_map.is_empty() {
-                let tps = ctx
-                    .trait_decl(orig.id)
-                    .map_or_else(Vec::new, |t| t.type_params.clone());
-                pt.type_param_map = orig.type_param_map.clone();
-                if let Some(tr) = ctx.program.traits.iter_mut().find(|t| t.id == pt.id) {
-                    tr.type_params = tps;
-                }
-            }
-            ctx.program.refined_type_parents.insert(pt.id, orig.id);
-            inherit_fields(&mut pt.fields, &orig.fields);
-            if pt.decl.extends.is_empty() {
-                pt.decl.extends = orig.decl.extends.clone();
-            }
-            if let (Some(orig_hir), Some(child_hir)) = (
-                ctx.trait_decl(orig.id).cloned(),
-                ctx.program.traits.iter_mut().find(|t| t.id == pt.id),
-            ) {
-                extend_unique_ids(&mut child_hir.consts, &orig_hir.consts);
-                extend_unique_ids(&mut child_hir.functions, &orig_hir.functions);
-                extend_unique_ids(&mut child_hir.methods, &orig_hir.methods);
-            }
-        }
-    }
-}
-
-fn find_child_type_by_name(pending: &PendingUnits, child_mod: usize, pname: &str) -> Option<DefId> {
-    pending
-        .opaques
-        .iter()
-        .find(|po| po.mod_idx == child_mod && po.decl.name.name == pname)
-        .map(|po| po.id)
-        .or_else(|| {
-            pending
-                .datatypes
-                .iter()
-                .find(|pd| pd.mod_idx == child_mod && pd.decl.name.name == pname)
-                .map(|pd| pd.id)
-        })
-        .or_else(|| {
-            pending
-                .newtypes
-                .iter()
-                .find(|pn| pn.mod_idx == child_mod && pn.decl.name.name == pname)
-                .map(|pn| pn.id)
-        })
-        .or_else(|| {
-            pending
-                .classes
-                .iter()
-                .find(|pc| pc.mod_idx == child_mod && pc.decl.name.name == pname)
-                .map(|pc| pc.id)
-        })
-        .or_else(|| {
-            pending
-                .traits
-                .iter()
-                .find(|pt| pt.mod_idx == child_mod && pt.decl.name.name == pname)
-                .map(|pt| pt.id)
-        })
-}
-
-fn owner_member_slices(ctx: &ResolverCtx, owner: DefId) -> (&[DefId], &[DefId], &[DefId]) {
-    ctx.opaque(owner)
-        .map(|o| {
-            (
-                o.consts.as_slice(),
-                o.functions.as_slice(),
-                o.methods.as_slice(),
-            )
-        })
-        .or_else(|| {
-            ctx.datatype(owner).map(|d| {
-                (
-                    d.consts.as_slice(),
-                    d.functions.as_slice(),
-                    d.methods.as_slice(),
-                )
-            })
-        })
-        .or_else(|| {
-            ctx.newtype(owner).map(|n| {
-                (
-                    n.consts.as_slice(),
-                    n.functions.as_slice(),
-                    n.methods.as_slice(),
-                )
-            })
-        })
-        .or_else(|| {
-            ctx.class_decl(owner).map(|c| {
-                (
-                    c.consts.as_slice(),
-                    c.functions.as_slice(),
-                    c.methods.as_slice(),
-                )
-            })
-        })
-        .or_else(|| {
-            ctx.trait_decl(owner).map(|t| {
-                (
-                    t.consts.as_slice(),
-                    t.functions.as_slice(),
-                    t.methods.as_slice(),
-                )
-            })
-        })
-        .unwrap_or((&[], &[], &[]))
-}
-
 type MemberLists<'a> = (&'a mut Vec<DefId>, &'a mut Vec<DefId>, &'a mut Vec<DefId>);
 
 /// The `(consts, functions, methods)` lists of the type declaration `owner`.
@@ -2209,672 +1260,20 @@ fn owner_members_mut(ctx: &mut ResolverCtx, owner: DefId) -> Option<MemberLists<
     Some((&mut h.consts, &mut h.functions, &mut h.methods))
 }
 
-fn append_owner_members(
-    ctx: &mut ResolverCtx,
-    owner: DefId,
-    consts: &[DefId],
-    fns: &[DefId],
-    methods: &[DefId],
-) {
-    if let Some((owner_consts, owner_fns, owner_methods)) = owner_members_mut(ctx, owner) {
-        extend_unique_ids(owner_consts, consts);
-        extend_unique_ids(owner_fns, fns);
-        extend_unique_ids(owner_methods, methods);
-    }
-}
-
-/// The `candidates` whose names none of `existing` already takes.
-fn ids_with_new_names<'a>(
-    candidates: &[DefId],
-    existing: &[DefId],
-    name_of: impl Fn(DefId) -> Option<&'a str>,
-) -> Vec<DefId> {
-    let taken: HashSet<&str> = existing.iter().filter_map(|&id| name_of(id)).collect();
-    candidates
-        .iter()
-        .copied()
-        .filter(|&id| name_of(id).is_some_and(|name| !taken.contains(name)))
-        .collect()
-}
-
-fn refine_opaque_implementations(
-    ctx: &mut ResolverCtx,
-    pending: &PendingUnits,
-    child_mod: usize,
-    parent_mod: usize,
-) {
-    let parent_opaques: Vec<(String, DefId)> = pending
-        .opaques
-        .iter()
-        .filter(|po| po.mod_idx == parent_mod)
-        .map(|po| (po.decl.name.name.clone(), po.id))
-        .collect();
-    for (pname, orig_id) in parent_opaques {
-        let Some(orig_hir) = ctx.opaque(orig_id).cloned() else {
-            continue;
-        };
-        let Some(child_id) = find_child_type_by_name(pending, child_mod, &pname) else {
-            continue;
-        };
-        ctx.program.refined_type_parents.insert(child_id, orig_id);
-
-        let (cids, fids, mids) = owner_member_slices(ctx, child_id);
-        let scope: &ResolverCtx = ctx;
-        let new_consts = ids_with_new_names(&orig_hir.consts, cids, |id| {
-            scope.const_decl(id).map(|c| c.name.as_str())
-        });
-        let new_fns = ids_with_new_names(&orig_hir.functions, fids, |id| {
-            scope.function(id).map(|f| f.name.as_str())
-        });
-        let new_methods = ids_with_new_names(&orig_hir.methods, mids, |id| {
-            scope.method(id).map(|m| m.name.as_str())
-        });
-        append_owner_members(ctx, child_id, &new_consts, &new_fns, &new_methods);
-    }
-}
-
-/// The module has its own declaration of a type of the module that it refines. The other types of
-/// that module still use the old declaration, so a copy of a member would mix the two.
-fn replaces_type(ctx: &ResolverCtx, child_mod: usize, parent_mod: usize) -> bool {
-    let child = &ctx.modules[child_mod].types;
-    ctx.modules[parent_mod]
-        .types
-        .iter()
-        .any(|(name, def)| child.get(name).is_some_and(|own| own != def))
-}
-
-/// The module gives a value to a const, or a body to a function, of a module that it refines. The
-/// members that it inherits must then use this definition, so they need their own copy.
-fn defines_inherited_member(
-    pending: &PendingUnits,
-    child_mod: usize,
-    ancestor_mods: &[usize],
-) -> bool {
-    let module_members = |of: &dyn Fn(usize) -> bool| -> HashSet<&str> {
-        let consts = pending
-            .consts
-            .iter()
-            .filter(|c| c.enclosing_type.is_none() && of(c.mod_idx))
-            .map(|c| c.decl.name.name.as_str());
-        let functions = pending
-            .functions
-            .iter()
-            .filter(|f| f.enclosing_datatype.is_none() && of(f.mod_idx))
-            .map(|f| f.decl.name.name.as_str());
-        consts.chain(functions).collect()
+/// The span of a loop that leaves out its guard or its body with `...`.
+#[must_use]
+pub fn while_template(stmt: &bayleaf_syntax::Stmt) -> Option<Span> {
+    let bayleaf_syntax::Stmt::While {
+        cond, body, span, ..
+    } = stmt
+    else {
+        return None;
     };
-    let inherited = module_members(&|m| ancestor_mods.contains(&m));
-    !module_members(&|m| m == child_mod).is_disjoint(&inherited)
-}
-
-fn clone_inherited_module_members(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod_idx: usize,
-    ancestor_mods: &[usize],
-) {
-    let child_mod_path = ctx.modules[child_mod_idx].path.clone();
-    clone_inherited_module_consts(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
-    clone_inherited_module_functions(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
-    clone_inherited_module_methods(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
-}
-
-fn clone_inherited_module_consts(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod_idx: usize,
-    ancestor_mods: &[usize],
-    child_mod_path: &[String],
-) {
-    let existing: HashSet<String> = pending
-        .consts
-        .iter()
-        .filter(|c| c.mod_idx == child_mod_idx && c.enclosing_type.is_none())
-        .map(|c| c.decl.name.name.clone())
-        .collect();
-    let inherited = inherited_by_key(
-        &pending.consts,
-        ancestor_mods,
-        |c| c.mod_idx,
-        |c| {
-            let name = &c.decl.name.name;
-            (c.enclosing_type.is_none() && !existing.contains(name))
-                .then(|| (name.clone(), c.clone()))
-        },
-    );
-    for original in in_source_order(inherited, |c| c.id) {
-        let Some(hir) = ctx.const_decl(original.id).cloned() else {
-            continue;
-        };
-        let id = ctx.alloc_def();
-        let name = hir.name.clone();
-        ctx.push_const(ConstHir {
-            id,
-            module_path: child_mod_path.to_vec(),
-            boogie_name: make_boogie_name(child_mod_path, None, &name),
-            ..hir
-        });
-        pending.consts.push(PendingConst {
-            id,
-            mod_idx: child_mod_idx,
-            ..original
-        });
-        ctx.modules[child_mod_idx]
-            .values
-            .insert(name, ValueDef::Const(id));
-    }
-}
-
-fn clone_inherited_module_functions(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod_idx: usize,
-    ancestor_mods: &[usize],
-    child_mod_path: &[String],
-) {
-    let existing_fn_names: HashSet<String> = pending
-        .functions
-        .iter()
-        .filter(|pf| pf.mod_idx == child_mod_idx && pf.enclosing_datatype.is_none())
-        .map(|pf| pf.decl.name.name.clone())
-        .collect();
-    let anc_fns = inherited_by_key(
-        &pending.functions,
-        ancestor_mods,
-        |pf| pf.mod_idx,
-        |pf| {
-            let name = &pf.decl.name.name;
-            (pf.enclosing_datatype.is_none() && !existing_fn_names.contains(name))
-                .then(|| (name.clone(), pf.clone()))
-        },
-    );
-    for orig_pf in in_source_order(anc_fns, |m| m.id) {
-        let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
-            continue;
-        };
-        let new_id = ctx.alloc_def();
-        let mut cloned_decl = orig_pf.decl;
-        cloned_decl.is_refining = false;
-        let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
-        let name = orig_f_hir.name.clone();
-        let boogie_name = make_boogie_name(child_mod_path, None, &name);
-        ctx.push_function(FunctionHir {
-            id: new_id,
-            module_path: child_mod_path.to_vec(),
-            full_name: name.clone(),
-            boogie_name,
-            enclosing_datatype: None,
-            type_params: tp_hirs,
-            // As in Dafny, the proof in the refined module is sufficient.
-            verify_disabled: true,
-            ..unresolved_function_copy(orig_f_hir)
-        });
-        pending.functions.push(PendingFunction {
-            id: new_id,
-            mod_idx: child_mod_idx,
-            enclosing_datatype: None,
-            type_param_map: tp_map,
-            decl: cloned_decl,
-        });
-        ctx.modules[child_mod_idx]
-            .values
-            .insert(name, ValueDef::Function(new_id));
-    }
-}
-
-fn clone_inherited_module_methods(
-    ctx: &mut ResolverCtx,
-    pending: &mut PendingUnits,
-    child_mod_idx: usize,
-    ancestor_mods: &[usize],
-    child_mod_path: &[String],
-) {
-    let existing_m_names: HashSet<String> = pending
-        .methods
-        .iter()
-        .filter(|pm| pm.mod_idx == child_mod_idx && pm.enclosing_datatype.is_none())
-        .filter_map(|pm| pm.decl.name.as_ref().map(|n| n.name.clone()))
-        .collect();
-    let anc_methods = inherited_by_key(
-        &pending.methods,
-        ancestor_mods,
-        |pm| pm.mod_idx,
-        |pm| {
-            let name = &pm.decl.name.as_ref()?.name;
-            (pm.enclosing_datatype.is_none() && !existing_m_names.contains(name))
-                .then(|| (name.clone(), pm.clone()))
-        },
-    );
-    for orig_pm in in_source_order(anc_methods, |m| m.id) {
-        let Some(orig_m_hir) = ctx.method(orig_pm.id).cloned() else {
-            continue;
-        };
-        let new_id = ctx.alloc_def();
-        let mut cloned_decl = orig_pm.decl;
-        cloned_decl.is_refining = false;
-        let (tp_hirs, tp_map) = build_type_params(ctx, &cloned_decl.type_params);
-        let name = orig_m_hir.name.clone();
-        let boogie_name = make_boogie_name(child_mod_path, None, &name);
-        ctx.push_method(MethodHir {
-            id: new_id,
-            module_path: child_mod_path.to_vec(),
-            full_name: name.clone(),
-            boogie_name,
-            enclosing_datatype: None,
-            is_recursive: false,
-            scc_id: None,
-            induction_vars: Vec::new(),
-            type_params: tp_hirs,
-            k_param: None,
-            this_param: None,
-            params: Vec::new(),
-            returns: Vec::new(),
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            reads: Vec::new(),
-            has_explicit_reads: false,
-            reads_star: false,
-            modifies: Vec::new(),
-            decreases: Vec::new(),
-            has_explicit_decreases: false,
-            body: None,
-            refined_own_body_span: None,
-            verify_disabled: true,
-            ..orig_m_hir
-        });
-        pending.methods.push(PendingMethod {
-            id: new_id,
-            mod_idx: child_mod_idx,
-            enclosing_datatype: None,
-            type_param_map: tp_map,
-            decl: cloned_decl,
-        });
-        ctx.modules[child_mod_idx]
-            .values
-            .insert(name, ValueDef::Method(new_id));
-    }
-}
-
-fn merge_refined_specs(
-    parent_specs: &[bayleaf_syntax::SpecClause],
-    child_specs: &[bayleaf_syntax::SpecClause],
-) -> Vec<bayleaf_syntax::SpecClause> {
-    let child_has_decreases = child_specs
-        .iter()
-        .any(|s| matches!(s, bayleaf_syntax::SpecClause::Decreases { .. }));
-    let mut merged: Vec<bayleaf_syntax::SpecClause> = parent_specs
-        .iter()
-        .filter(|s| {
-            !(child_has_decreases
-                && matches!(
-                    s,
-                    bayleaf_syntax::SpecClause::Decreases { items, .. }
-                        if items
-                            .iter()
-                            .any(|item| matches!(item, bayleaf_syntax::DecreasesItem::Star(_)))
-                ))
-        })
-        .cloned()
-        .collect();
-    merged.extend(child_specs.iter().cloned());
-    merged
-}
-
-fn is_assert_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
-    matches!(
-        stmt,
-        bayleaf_syntax::Stmt::Assert {
-            expr: bayleaf_syntax::Expr::Wildcard(_),
-            ..
-        }
-    )
-}
-
-fn is_assume_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
-    matches!(
-        stmt,
-        bayleaf_syntax::Stmt::Assume {
-            expr: bayleaf_syntax::Expr::Wildcard(_),
-            ..
-        }
-    )
-}
-
-fn is_modify_skeleton(frames: &[bayleaf_syntax::FrameExpr]) -> bool {
-    matches!(
-        frames,
-        [bayleaf_syntax::FrameExpr::Expr(
-            bayleaf_syntax::Expr::Wildcard(_)
-        )]
-    )
-}
-
-fn stmt_has_skeleton(stmt: &bayleaf_syntax::Stmt) -> bool {
-    if is_assert_skeleton(stmt) || is_assume_skeleton(stmt) {
-        return true;
-    }
-    match stmt {
-        bayleaf_syntax::Stmt::Skeleton(_) | bayleaf_syntax::Stmt::New(_) => true,
-        bayleaf_syntax::Stmt::Block(b) => block_has_skeleton(b),
-        bayleaf_syntax::Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            matches!(cond, Some(bayleaf_syntax::Expr::Wildcard(_)))
-                || block_has_skeleton(then_branch)
-                || else_branch.as_deref().is_some_and(stmt_has_skeleton)
-        }
-        bayleaf_syntax::Stmt::IfCase { cases, .. } => cases
-            .iter()
-            .any(|(_, _, body, _)| body.iter().any(stmt_has_skeleton)),
-        bayleaf_syntax::Stmt::While { body, .. } | bayleaf_syntax::Stmt::For { body, .. } => {
-            body.as_ref().is_some_and(block_has_skeleton)
-        }
-        bayleaf_syntax::Stmt::Modify { frames, body, .. } => {
-            is_modify_skeleton(frames) || body.as_ref().is_some_and(block_has_skeleton)
-        }
-        _ => false,
-    }
-}
-
-fn block_has_skeleton(blk: &bayleaf_syntax::BlockStmt) -> bool {
-    blk.stmts.iter().any(stmt_has_skeleton)
-}
-
-fn merge_skeleton_stmt(child: &mut bayleaf_syntax::Stmt, parent: &bayleaf_syntax::Stmt) {
-    match (child, parent) {
-        (bayleaf_syntax::Stmt::Block(cb), bayleaf_syntax::Stmt::Block(pb)) => {
-            merge_skeleton_block(cb, pb);
-        }
-        (
-            bayleaf_syntax::Stmt::If {
-                cond: cc,
-                then_branch: ct,
-                else_branch: ce,
-                ..
-            },
-            bayleaf_syntax::Stmt::If {
-                cond: pc,
-                then_branch: pt,
-                else_branch: pe,
-                ..
-            },
-        ) => {
-            if cc.is_none() || matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
-                cc.clone_from(pc);
-            }
-            merge_skeleton_block(ct, pt);
-            if let (Some(ce_s), Some(pe_s)) = (ce.as_deref_mut(), pe.as_deref()) {
-                merge_skeleton_stmt(ce_s, pe_s);
-            } else if ce.is_none() {
-                ce.clone_from(pe);
-            }
-        }
-        (
-            bayleaf_syntax::Stmt::While {
-                cond: cc,
-                specs: cs,
-                body: cb,
-                ..
-            },
-            bayleaf_syntax::Stmt::While {
-                cond: pc,
-                specs: ps,
-                body: pb,
-                ..
-            },
-        ) => {
-            if cc.is_none() || matches!(cc, Some(bayleaf_syntax::Expr::Wildcard(_))) {
-                cc.clone_from(pc);
-            }
-            *cs = merge_refined_specs(ps, cs);
-            if let (Some(cb_blk), Some(pb_blk)) = (cb.as_mut(), pb.as_ref()) {
-                merge_skeleton_block(cb_blk, pb_blk);
-            } else if cb.is_none() {
-                cb.clone_from(pb);
-            }
-        }
-        (
-            bayleaf_syntax::Stmt::Modify {
-                frames: cf,
-                body: cb,
-                ..
-            },
-            bayleaf_syntax::Stmt::Modify {
-                frames: pf,
-                body: pb,
-                ..
-            },
-        ) => {
-            if is_modify_skeleton(cf) {
-                cf.clone_from(pf);
-            }
-            if let (Some(cb), Some(pb)) = (cb.as_mut(), pb.as_ref()) {
-                merge_skeleton_block(cb, pb);
-            } else if cb.is_none() {
-                cb.clone_from(pb);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn is_control_match(a: &bayleaf_syntax::Stmt, b: &bayleaf_syntax::Stmt) -> bool {
-    matches!(
-        (a, b),
-        (
-            bayleaf_syntax::Stmt::If { .. },
-            bayleaf_syntax::Stmt::If { .. }
-        ) | (
-            bayleaf_syntax::Stmt::IfCase { .. },
-            bayleaf_syntax::Stmt::IfCase { .. }
-        ) | (
-            bayleaf_syntax::Stmt::While { .. },
-            bayleaf_syntax::Stmt::While { .. }
-        ) | (
-            bayleaf_syntax::Stmt::For { .. },
-            bayleaf_syntax::Stmt::For { .. }
-        ) | (
-            bayleaf_syntax::Stmt::Modify { .. },
-            bayleaf_syntax::Stmt::Modify { .. }
-        )
-    )
-}
-
-fn collect_ast_var_decl_names(stmts: &[bayleaf_syntax::Stmt], out: &mut HashSet<String>) {
-    for stmt in stmts {
-        match stmt {
-            bayleaf_syntax::Stmt::Block(b)
-            | bayleaf_syntax::Stmt::Opaque { body: b, .. }
-            | bayleaf_syntax::Stmt::While { body: Some(b), .. }
-            | bayleaf_syntax::Stmt::For { body: Some(b), .. }
-            | bayleaf_syntax::Stmt::Modify { body: Some(b), .. } => {
-                collect_ast_var_decl_names(&b.stmts, out);
-            }
-            bayleaf_syntax::Stmt::VarDecl { vars, .. } => {
-                for v in vars {
-                    out.insert(v.name.name.clone());
-                }
-            }
-            bayleaf_syntax::Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_ast_var_decl_names(&then_branch.stmts, out);
-                if let Some(eb) = else_branch {
-                    collect_ast_var_decl_names(std::slice::from_ref(eb.as_ref()), out);
-                }
-            }
-            bayleaf_syntax::Stmt::IfCase { cases, .. } => {
-                for (_, _, b, _) in cases {
-                    collect_ast_var_decl_names(b, out);
-                }
-            }
-            bayleaf_syntax::Stmt::Match { cases, .. } => {
-                for c in cases {
-                    collect_ast_var_decl_names(&c.body, out);
-                }
-            }
-            bayleaf_syntax::Stmt::Label { stmt, .. } => {
-                collect_ast_var_decl_names(std::slice::from_ref(stmt.as_ref()), out);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn merge_skeleton_block(child: &mut bayleaf_syntax::BlockStmt, parent: &bayleaf_syntax::BlockStmt) {
-    if let Some(c_new) = child
-        .stmts
-        .iter()
-        .position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
-        && let Some(p_new) = parent
-            .stmts
-            .iter()
-            .position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
-    {
-        let p_pre = &parent.stmts[..p_new];
-        let p_post = &parent.stmts[p_new + 1..];
-        let c_pre = &child.stmts[..c_new];
-        let c_post = &child.stmts[c_new + 1..];
-        let new_stmt = child.stmts[c_new].clone();
-        let merged_pre = if c_pre.iter().any(stmt_has_skeleton) {
-            merge_skeleton_stmts(c_pre, p_pre)
-        } else {
-            let mut v = p_pre.to_vec();
-            v.extend(c_pre.iter().cloned());
-            v
-        };
-        let merged_post = merge_skeleton_stmts(c_post, p_post);
-        let mut out = merged_pre;
-        out.push(new_stmt);
-        out.extend(merged_post);
-        child.stmts = out;
-        return;
-    }
-    child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts);
-}
-
-fn copy_parent_stmts_until(
-    parent_stmts: &[bayleaf_syntax::Stmt],
-    p_idx: &mut usize,
-    end: usize,
-    out: &mut Vec<bayleaf_syntax::Stmt>,
-) {
-    while *p_idx < end {
-        let ps = &parent_stmts[*p_idx];
-        if !matches!(ps, bayleaf_syntax::Stmt::Skeleton(_)) {
-            out.push(ps.clone());
-        }
-        *p_idx += 1;
-    }
-}
-
-fn merge_skeleton_stmts(
-    child_stmts: &[bayleaf_syntax::Stmt],
-    parent_stmts: &[bayleaf_syntax::Stmt],
-) -> Vec<bayleaf_syntax::Stmt> {
-    let mut out = Vec::with_capacity(child_stmts.len() + parent_stmts.len());
-    let mut p_idx = 0_usize;
-    let p_len = parent_stmts.len();
-    for (idx, mut stmt) in child_stmts.iter().cloned().enumerate() {
-        if matches!(stmt, bayleaf_syntax::Stmt::Skeleton(_)) {
-            let next_non_skel = child_stmts.get(idx + 1..).and_then(|rest| {
-                rest.iter()
-                    .find(|s| !matches!(s, bayleaf_syntax::Stmt::Skeleton(_)))
-            });
-            let stop_at = next_non_skel.and_then(|next| {
-                if is_assert_skeleton(next) {
-                    (p_idx..p_len).find(|&j| {
-                        matches!(
-                            parent_stmts[j],
-                            bayleaf_syntax::Stmt::Assume { .. }
-                                | bayleaf_syntax::Stmt::Assert { .. }
-                        )
-                    })
-                } else if is_assume_skeleton(next) {
-                    (p_idx..p_len)
-                        .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
-                } else if stmt_has_skeleton(next) {
-                    (p_idx..p_len).find(|&j| is_control_match(next, &parent_stmts[j]))
-                } else {
-                    None
-                }
-            });
-            copy_parent_stmts_until(parent_stmts, &mut p_idx, stop_at.unwrap_or(p_len), &mut out);
-            continue;
-        }
-        if let bayleaf_syntax::Stmt::Assert {
-            attrs,
-            label,
-            expr: bayleaf_syntax::Expr::Wildcard(_),
-            by_block,
-            span,
-        } = &stmt
-        {
-            if let Some(pos) = (p_idx..p_len).find(|&j| {
-                matches!(
-                    parent_stmts[j],
-                    bayleaf_syntax::Stmt::Assume { .. } | bayleaf_syntax::Stmt::Assert { .. }
-                )
-            }) {
-                copy_parent_stmts_until(parent_stmts, &mut p_idx, pos, &mut out);
-                let p_expr = match &parent_stmts[pos] {
-                    bayleaf_syntax::Stmt::Assume { expr: p_expr, .. }
-                    | bayleaf_syntax::Stmt::Assert { expr: p_expr, .. } => Some(p_expr),
-                    _ => None,
-                };
-                if let Some(p_expr) = p_expr {
-                    out.push(bayleaf_syntax::Stmt::Assert {
-                        attrs: attrs.clone(),
-                        label: label.clone(),
-                        expr: p_expr.clone(),
-                        by_block: by_block.clone(),
-                        span: *span,
-                    });
-                    p_idx = pos + 1;
-                    continue;
-                }
-            }
-            out.push(stmt);
-            continue;
-        }
-        if let bayleaf_syntax::Stmt::Assume {
-            attrs,
-            expr: bayleaf_syntax::Expr::Wildcard(_),
-            span,
-        } = &stmt
-        {
-            if let Some(pos) = (p_idx..p_len)
-                .find(|&j| matches!(parent_stmts[j], bayleaf_syntax::Stmt::Assume { .. }))
-            {
-                copy_parent_stmts_until(parent_stmts, &mut p_idx, pos, &mut out);
-                if let bayleaf_syntax::Stmt::Assume { expr: p_expr, .. } = &parent_stmts[pos] {
-                    out.push(bayleaf_syntax::Stmt::Assume {
-                        attrs: attrs.clone(),
-                        expr: p_expr.clone(),
-                        span: *span,
-                    });
-                    p_idx = pos + 1;
-                    continue;
-                }
-            }
-            out.push(stmt);
-            continue;
-        }
-        if stmt_has_skeleton(&stmt)
-            && let Some(pos) = (p_idx..p_len).find(|&j| is_control_match(&stmt, &parent_stmts[j]))
-        {
-            merge_skeleton_stmt(&mut stmt, &parent_stmts[pos]);
-            p_idx = pos + 1;
-        }
-        out.push(stmt);
-    }
-    copy_parent_stmts_until(parent_stmts, &mut p_idx, p_len, &mut out);
-    out
+    // The parser puts the location of the loop into a body `...`.
+    let is_dots = |s: &bayleaf_syntax::Stmt| matches!(s, bayleaf_syntax::Stmt::Skeleton(at) if at.start == span.start);
+    (matches!(cond, Some(bayleaf_syntax::Expr::Wildcard(_)))
+        || (body.as_ref()).is_some_and(|b| b.stmts.iter().any(is_dots)))
+    .then_some(*span)
 }
 
 pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut PendingUnits) {
@@ -2894,7 +1293,6 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
         }
     }
 
-    check_import_cycles(ctx, &imports);
     validate_all_exports(ctx, pending);
 }
 
@@ -3008,17 +1406,9 @@ fn report_unresolved_imports(
         if !resolved_flags[idx] {
             let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
             let missing_pos = find_first_missing_segment(ctx, *lookup_mod, &target_segs);
-            let seg = target_segs
-                .get(missing_pos.saturating_sub(1))
-                .cloned()
-                .unwrap_or_default();
-            ctx.error(
-                imp.span,
-                format!(
-                    "module {seg} does not exist (position {missing_pos} in path {})",
-                    target_segs.join(".")
-                ),
-            );
+            let position = missing_pos.saturating_sub(1);
+            let at = imp.target.get(position).map_or(imp.span, |part| part.span);
+            ctx.error(at, missing_module(&imp.target, position));
         }
     }
 }
@@ -3056,7 +1446,11 @@ fn apply_abstract_import_isolations(
     }
 }
 
-fn find_first_missing_segment(ctx: &ResolverCtx, mod_idx: usize, segs: &[String]) -> usize {
+pub(crate) fn find_first_missing_segment(
+    ctx: &ResolverCtx,
+    mod_idx: usize,
+    segs: &[String],
+) -> usize {
     for len in 1..=segs.len() {
         if let Some(prefix) = segs.get(..len)
             && ctx.lookup_module_path(mod_idx, prefix).is_none()
@@ -3065,45 +1459,6 @@ fn find_first_missing_segment(ctx: &ResolverCtx, mod_idx: usize, segs: &[String]
         }
     }
     segs.len().max(1)
-}
-
-fn check_import_cycles(ctx: &mut ResolverCtx, imports: &[(usize, usize, ImportDecl)]) {
-    let mut adj: BTreeMap<usize, Vec<(usize, Span)>> = BTreeMap::new();
-    for (dest_mod, lookup_mod, imp) in imports {
-        let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
-        if let Some(target_idx) = ctx.lookup_module_path(*lookup_mod, &target_segs) {
-            adj.entry(*dest_mod)
-                .or_default()
-                .push((target_idx, imp.span));
-        }
-    }
-    let mut state: HashMap<usize, u8> = HashMap::new();
-    for &start in adj.keys() {
-        detect_import_cycle_dfs(ctx, start, &adj, &mut state);
-    }
-}
-
-fn detect_import_cycle_dfs(
-    ctx: &mut ResolverCtx,
-    node: usize,
-    adj: &BTreeMap<usize, Vec<(usize, Span)>>,
-    state: &mut HashMap<usize, u8>,
-) {
-    if state.get(&node).copied() == Some(2) {
-        return;
-    }
-    state.insert(node, 1);
-    if let Some(neighbors) = adj.get(&node) {
-        for &(next, sp) in neighbors {
-            if state.get(&next).copied() == Some(1) {
-                let name = ctx.modules[next].path.join(".");
-                ctx.error(sp, format!("module import cycle involving '{name}'"));
-            } else if !state.contains_key(&next) {
-                detect_import_cycle_dfs(ctx, next, adj, state);
-            }
-        }
-    }
-    state.insert(node, 2);
 }
 
 pub fn refresh_cached_export_views(ctx: &mut ResolverCtx) {
@@ -3460,7 +1815,7 @@ fn collect_active_export_indices(
         if active_indices.is_empty()
             && !exports.is_empty()
             && let Some(sp) = imp_span
-            && !ctx.included_files.contains(&sp.file)
+            && !ctx.included_files.contains(&sp.file.source())
         {
             ctx.error(
                 sp,
@@ -3853,7 +2208,7 @@ fn validate_all_exports(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         validate_single_export(ctx, pending, *mod_idx, exp, &mut errors);
     }
     for (sp, msg) in errors {
-        ctx.error(sp, msg);
+        ctx.late_error(sp, msg);
     }
 }
 
@@ -3907,7 +2262,7 @@ fn validate_single_export(
         }
     }
 
-    if !ctx.included_files.contains(&exp.span.file) {
+    if !ctx.included_files.contains(&exp.span.file.source()) {
         check_export_self_contained(ctx, pending, mod_idx, exp, &mod_name, errors);
     }
 }
@@ -4148,13 +2503,6 @@ pub fn resolve_type_synonyms_and_subsets(ctx: &mut ResolverCtx, pending: &Pendin
         refresh_cached_export_views(ctx);
     }
 
-    let child_own_type_names = collect_child_own_type_names(pending);
-    for _rpass in 0..3 {
-        resync_refined_module_types(ctx, pending, &syn_params, &child_own_type_names);
-        sync_revealed_synonym_substs(ctx);
-        refresh_cached_export_views(ctx);
-    }
-
     resolve_datatype_ctors_and_extends(ctx, pending);
 
     let synonyms = pending.types.iter().map(|t| (t.id, &t.decl));
@@ -4244,7 +2592,8 @@ fn resolve_type_synonyms_pass(
             }
         }
     }
-    record_refined_opaque_tys(ctx, pending);
+    record_replaced_types(ctx, pending);
+    record_synonyms(ctx);
 }
 
 /// Keep `ty` for `id` only while every recorded type for that `id` agrees.
@@ -4278,50 +2627,25 @@ fn concrete_named_ty(ctx: &ResolverCtx, td: &TypeDef) -> Option<Ty> {
     }
 }
 
-fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
-    let mut refiners_of: HashMap<usize, usize> = HashMap::new();
-    for &(_child_mod, parent_mod) in &pending.resolved_refinements {
-        *refiners_of.entry(parent_mod).or_insert(0) += 1;
-    }
-    let mut multi_refined_opaques: HashSet<DefId> = HashSet::new();
-    let mut refined: HashMap<DefId, Option<Ty>> = HashMap::new();
-    for &(child_mod, parent_mod) in &pending.resolved_refinements {
-        for po in &pending.opaques {
-            if po.mod_idx != parent_mod {
-                continue;
-            }
-            if refiners_of.get(&parent_mod).copied().unwrap_or(0) > 1 {
-                multi_refined_opaques.insert(po.id);
-                refined.insert(po.id, None);
-                continue;
-            }
-            let Some(td) = ctx.modules[child_mod].types.get(&po.decl.name.name) else {
-                continue;
-            };
-            let rhs_opt = match td {
+/// Finds the types that a replacement gives to the abstract types of a replaceable module. Only
+/// compiled code uses them.
+fn record_replaced_types(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+    for po in &pending.opaques {
+        let concrete = (pending.replacements.get(&po.mod_idx))
+            .and_then(|&module| ctx.modules[module].types.get(&po.decl.name.name))
+            .and_then(|definition| match definition {
                 TypeDef::Synonym { rhs, .. } => {
-                    if matches!(rhs, Ty::Opaque { id, .. } if *id == po.id)
-                        || matches!(rhs, Ty::Proxy(_) | Ty::Error)
-                    {
-                        continue;
-                    }
-                    Some(rhs.clone())
+                    Some(rhs.clone()).filter(|rhs| !matches!(rhs, Ty::Proxy(_) | Ty::Error))
                 }
-                TypeDef::Opaque(oid) if *oid == po.id => continue,
                 other => concrete_named_ty(ctx, other),
-            };
-            let Some(rhs) = rhs_opt else {
-                refined.insert(po.id, None);
-                continue;
-            };
-            record_unique(&mut refined, po.id, &rhs);
+            });
+        if let Some(concrete) = concrete {
+            ctx.program.refined_opaque_tys.insert(po.id, concrete);
         }
     }
-    for (orig_id, concrete) in refined {
-        if let Some(rhs) = concrete {
-            ctx.program.refined_opaque_tys.insert(orig_id, rhs);
-        }
-    }
+}
+
+fn record_synonyms(ctx: &mut ResolverCtx) {
     let mut syn_map: HashMap<DefId, Option<Ty>> = HashMap::new();
     for m in &ctx.modules {
         for td in m.types.values() {
@@ -4334,192 +2658,9 @@ fn record_refined_opaque_tys(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         }
     }
     for (id, rhs) in syn_map {
-        if !multi_refined_opaques.contains(&id)
-            && let Some(ty) = rhs
-        {
+        if let Some(ty) = rhs {
             ctx.program.synonym_tys.insert(id, ty);
         }
-    }
-}
-
-fn collect_child_own_type_names(pending: &PendingUnits) -> HashSet<(usize, String)> {
-    pending
-        .types
-        .iter()
-        .map(|pt| (pt.mod_idx, pt.decl.name.name.clone()))
-        .chain(
-            pending
-                .subsets
-                .iter()
-                .map(|ps| (ps.mod_idx, ps.decl.name.name.clone())),
-        )
-        .chain(
-            pending
-                .newtypes
-                .iter()
-                .map(|pn| (pn.mod_idx, pn.decl.name.name.clone())),
-        )
-        .chain(
-            pending
-                .datatypes
-                .iter()
-                .map(|pd| (pd.mod_idx, pd.decl.name.name.clone())),
-        )
-        .chain(
-            pending
-                .opaques
-                .iter()
-                .map(|po| (po.mod_idx, po.decl.name.name.clone())),
-        )
-        .chain(
-            pending
-                .classes
-                .iter()
-                .map(|pc| (pc.mod_idx, pc.decl.name.name.clone())),
-        )
-        .chain(
-            pending
-                .traits
-                .iter()
-                .map(|pt| (pt.mod_idx, pt.decl.name.name.clone())),
-        )
-        .collect()
-}
-
-fn record_refined_opaque_subst(
-    ctx: &mut ResolverCtx,
-    child_mod: usize,
-    opaque_id: DefId,
-    concrete_td: &TypeDef,
-) {
-    let ty = match concrete_td {
-        TypeDef::Synonym { params, rhs, .. } if !params.is_empty() => {
-            let tp_ids = params.iter().map(|tp| tp.id).collect();
-            let list = &mut ctx.modules[child_mod].param_opaque_subst;
-            add_missing_param_subst(list, opaque_id, tp_ids, rhs.clone());
-            return;
-        }
-        TypeDef::Synonym { rhs, .. } => Some(rhs.clone()),
-        other => concrete_named_ty(ctx, other),
-    };
-    if let Some(ty) = ty {
-        add_missing_subst(&mut ctx.modules[child_mod].opaque_subst, opaque_id, ty);
-    }
-}
-
-fn add_missing_subst(list: &mut Vec<(DefId, Ty)>, oid: DefId, ty: Ty) {
-    if !list.iter().any(|(id, _)| *id == oid) {
-        list.push((oid, ty));
-    }
-}
-
-fn add_missing_param_subst(
-    list: &mut Vec<(DefId, Vec<u32>, Ty)>,
-    oid: DefId,
-    tp_ids: Vec<u32>,
-    ty: Ty,
-) {
-    if !list.iter().any(|(id, _, _)| *id == oid) {
-        list.push((oid, tp_ids, ty));
-    }
-}
-
-/// Add the substitutions for opaque types that `scope` does not already define.
-fn merge_missing_substs(
-    scope: &mut ModuleScope,
-    substs: Vec<(DefId, Ty)>,
-    param_substs: Vec<(DefId, Vec<u32>, Ty)>,
-) {
-    for (oid, ty) in substs {
-        add_missing_subst(&mut scope.opaque_subst, oid, ty);
-    }
-    for (oid, tp_ids, ty) in param_substs {
-        add_missing_param_subst(&mut scope.param_opaque_subst, oid, tp_ids, ty);
-    }
-}
-
-fn resync_refined_module_types(
-    ctx: &mut ResolverCtx,
-    pending: &PendingUnits,
-    syn_params: &SynonymTypeParamMap,
-    child_own_type_names: &HashSet<(usize, String)>,
-) {
-    for &(child_mod, parent_mod) in &pending.resolved_refinements {
-        for po in &pending.opaques {
-            if po.mod_idx == parent_mod
-                && let Some(concrete_td) = ctx.modules[child_mod]
-                    .types
-                    .get(&po.decl.name.name)
-                    .cloned()
-            {
-                record_refined_opaque_subst(ctx, child_mod, po.id, &concrete_td);
-            }
-        }
-        for pt in &pending.types {
-            if pt.mod_idx == parent_mod
-                && !child_own_type_names.contains(&(child_mod, pt.decl.name.name.clone()))
-                && let Some(TypeSynonymRhs::Synonym(rhs_te)) = &pt.decl.rhs
-                && let Some((tp_hirs, tp_map)) = syn_params.get(&pt.id)
-            {
-                let mut rhs = resolve_type_expr(ctx, child_mod, tp_map, rhs_te);
-                let subst = ctx.modules[child_mod].opaque_subst.clone();
-                rhs = rhs.substitute_opaques(&subst);
-                ctx.modules[child_mod].types.insert(
-                    pt.decl.name.name.clone(),
-                    TypeDef::Synonym {
-                        id: pt.id,
-                        params: tp_hirs.clone(),
-                        rhs,
-                    },
-                );
-            }
-        }
-        let parent_types = ctx.modules[parent_mod].types.clone();
-        for (k, v) in parent_types {
-            if !child_own_type_names.contains(&(child_mod, k.clone()))
-                && !matches!(v, TypeDef::Synonym { .. })
-            {
-                ctx.modules[child_mod].types.insert(k, v);
-            }
-        }
-        let parent_subst = ctx.modules[parent_mod].opaque_subst.clone();
-        let parent_param_subst = ctx.modules[parent_mod].param_opaque_subst.clone();
-        merge_missing_substs(
-            &mut ctx.modules[child_mod],
-            parent_subst,
-            parent_param_subst,
-        );
-    }
-    inherit_refined_import_substs(ctx, pending);
-}
-
-fn inherit_refined_import_substs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
-    for &(child_mod, parent_mod) in &pending.resolved_refinements {
-        let mut inherited = Vec::new();
-        let mut inherited_param = Vec::new();
-        let mut alias_keys: Vec<(&String, &usize)> = ctx.modules[child_mod]
-            .alias_imports
-            .iter()
-            .filter(|(alias_name, _)| {
-                ctx.modules[parent_mod]
-                    .alias_imports
-                    .contains_key(*alias_name)
-            })
-            .collect();
-        alias_keys.sort_by_key(|(a, _)| *a);
-        let sources: Vec<usize> = ctx.modules[child_mod]
-            .opened_imports
-            .iter()
-            .copied()
-            .chain(alias_keys.into_iter().map(|(_, &src)| src))
-            .collect();
-        for src in sources {
-            if let Some(m) = ctx.modules.get(src) {
-                inherited.extend(m.opaque_subst.iter().cloned());
-                inherited_param.extend(m.param_opaque_subst.iter().cloned());
-            }
-        }
-        merge_missing_substs(&mut ctx.modules[child_mod], inherited, inherited_param);
     }
 }
 
@@ -4545,6 +2686,7 @@ fn resolve_datatype_ctors_and_extends(ctx: &mut ResolverCtx, pending: &PendingUn
                     name,
                     ty,
                     is_ghost: c.is_ghost || p.is_ghost,
+                    is_declared_ghost: p.is_ghost,
                     default: None,
                     span: p.span,
                 });
@@ -4702,7 +2844,7 @@ fn validate_function_params(ctx: &mut ResolverCtx, f: &FunctionDecl) {
     let mut seen_params = HashSet::new();
     for p in &f.params {
         if p.is_older && !is_pred {
-            ctx.error(
+            ctx.late_error(
                 p.span,
                 "only predicates and two-state predicates are allowed 'older' parameters",
             );
@@ -4846,7 +2988,7 @@ fn validate_method_decl_header(
     let mut seen_params = HashSet::new();
     for p in m.params.iter().chain(m.returns.iter()) {
         if p.is_older {
-            ctx.error(
+            ctx.late_error(
                 p.span,
                 "only predicates and two-state predicates are allowed 'older' parameters",
             );
@@ -4953,8 +3095,11 @@ fn register_method(
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
-        refined_own_body_span: None,
         file_id,
+        body_start: m
+            .body
+            .as_ref()
+            .map(|b| Span::new(b.span.file, b.span.start, b.span.start + 1)),
         is_included,
         span: m.span,
     });
@@ -5334,7 +3479,7 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     pf.mod_idx,
                     &mut combined_tp,
                     allow_implicit.then_some(&mut extra_tps),
-                    &ordered_tps,
+                    Some(&ordered_tps),
                     t,
                 ),
                 None => ctx.unifier.fresh_proxy(),
@@ -5361,7 +3506,7 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 pf.mod_idx,
                 &mut combined_tp,
                 allow_implicit.then_some(&mut extra_tps),
-                &ordered_tps,
+                Some(&ordered_tps),
                 t,
             ),
             _ => Ty::Bool,
@@ -5400,7 +3545,7 @@ fn resolve_method_param_list(
     mod_idx: usize,
     combined_tp: &mut HashMap<String, u32>,
     mut extra_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
     decls: &[bayleaf_syntax::Param],
     is_input: bool,
 ) -> Vec<VarDeclHir> {
@@ -5450,7 +3595,7 @@ fn populate_method_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             pm.mod_idx,
             &mut combined_tp,
             allow_implicit.then_some(&mut extra_tps),
-            &ordered_tps,
+            Some(&ordered_tps),
             &pm.decl.params,
             true,
         );
@@ -5459,7 +3604,7 @@ fn populate_method_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             pm.mod_idx,
             &mut combined_tp,
             allow_implicit.then_some(&mut extra_tps),
-            &ordered_tps,
+            Some(&ordered_tps),
             &pm.decl.returns,
             false,
         );
@@ -5525,10 +3670,14 @@ pub fn check_extends_and_overrides(
         check_type_trait_overrides(ctx, span, extends, functions, methods, &mut errors);
     }
 
-    check_variance_constraints(ctx, pending, &mut errors);
-
     for (sp, msg) in errors {
         ctx.error(sp, msg);
+    }
+
+    let mut variance_errors = Vec::new();
+    check_variance_constraints(ctx, pending, &mut variance_errors);
+    for (sp, msg) in variance_errors {
+        ctx.late_error(sp, msg);
     }
 }
 
@@ -5567,7 +3716,7 @@ fn check_trait_cycles_and_revealed_extends(
     }
 
     for pt in &pending.traits {
-        if ctx.included_files.contains(&pt.decl.span.file) {
+        if ctx.included_files.contains(&pt.decl.span.file.source()) {
             continue;
         }
         let Some(tr) = ctx.trait_decl(pt.id) else {
@@ -5610,7 +3759,7 @@ fn check_type_trait_overrides(
     methods: &[DefId],
     errors: &mut Vec<(Span, String)>,
 ) {
-    if ctx.included_files.contains(&span.file) {
+    if ctx.included_files.contains(&span.file.source()) {
         return;
     }
     for ext in extends {
@@ -5819,7 +3968,7 @@ fn check_variance_constraints(
                 }
             }
         }
-        if !ctx.included_files.contains(&pd.decl.span.file)
+        if !ctx.included_files.contains(&pd.decl.span.file.source())
             && let Some(hir) = ctx.datatype(pd.id)
         {
             check_extends_variance(
@@ -5832,7 +3981,7 @@ fn check_variance_constraints(
         }
     }
     for po in &pending.opaques {
-        if !ctx.included_files.contains(&po.decl.span.file)
+        if !ctx.included_files.contains(&po.decl.span.file.source())
             && let Some(hir) = ctx.opaque(po.id)
         {
             check_extends_variance(
@@ -5845,7 +3994,7 @@ fn check_variance_constraints(
         }
     }
     for pc in &pending.classes {
-        if !ctx.included_files.contains(&pc.decl.span.file)
+        if !ctx.included_files.contains(&pc.decl.span.file.source())
             && let Some(hir) = ctx.class_decl(pc.id)
         {
             check_extends_variance(
@@ -5858,7 +4007,7 @@ fn check_variance_constraints(
         }
     }
     for pt in &pending.traits {
-        if !ctx.included_files.contains(&pt.decl.span.file)
+        if !ctx.included_files.contains(&pt.decl.span.file.source())
             && let Some(hir) = ctx.trait_decl(pt.id)
         {
             check_extends_variance(
@@ -6101,7 +4250,20 @@ pub fn resolve_type_expr<S: BuildHasher>(
 ) -> Ty {
     let mut tp_copy: HashMap<String, u32> =
         type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, &[], te)
+    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, Some(&[]), te)
+}
+
+/// Resolves a type in a body or a specification. There, omitted type arguments are inferred. In
+/// a declaration they are the type parameters of the declaration.
+pub fn resolve_local_type_expr<S: BuildHasher>(
+    ctx: &mut ResolverCtx,
+    mod_idx: usize,
+    type_params: &HashMap<String, u32, S>,
+    te: &TypeExpr,
+) -> Ty {
+    let mut type_params: HashMap<String, u32> =
+        type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    resolve_type_expr_impl(ctx, mod_idx, &mut type_params, None, None, te)
 }
 
 fn fill_omitted_named_args(
@@ -6110,9 +4272,13 @@ fn fill_omitted_named_args(
     resolved_args: &mut Vec<Ty>,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
 ) {
     for (arg_idx, tp) in expected_tps.iter().enumerate().skip(resolved_args.len()) {
+        let Some(ordered_tps) = ordered_tps else {
+            resolved_args.push(ctx.unifier.fresh_proxy());
+            continue;
+        };
         if let Some(&id) = type_params.get(&tp.name) {
             resolved_args.push(Ty::TypeParam {
                 id,
@@ -6165,7 +4331,7 @@ fn resolve_primitive_type(ctx: &mut ResolverCtx, name: &str, span: Span) -> Ty {
         .unwrap_or_else(|| {
             if ctx.report_unresolved_types
                 && span != Span::dummy()
-                && !ctx.included_files.contains(&span.file)
+                && !ctx.included_files.contains(&span.file.source())
             {
                 ctx.error(
                     span,
@@ -6219,7 +4385,7 @@ fn resolve_ref_type_def(
     nullable: bool,
     type_params: &mut HashMap<String, u32>,
     implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
 ) -> Ty {
     match td {
         TypeDef::Newtype { id, name, base } => {
@@ -6296,7 +4462,7 @@ fn resolve_named_type_def(
     nullable: bool,
     type_params: &mut HashMap<String, u32>,
     implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
 ) -> Ty {
     match td {
         TypeDef::Datatype(id) => {
@@ -6392,7 +4558,7 @@ fn resolve_named_type_expr(
     mod_idx: usize,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
     path: &[bayleaf_syntax::Ident],
     args: &[TypeExpr],
     span: Span,
@@ -6436,7 +4602,7 @@ fn resolve_named_type_expr(
         if !is_synth_tp
             && ctx.report_unresolved_types
             && span != Span::dummy()
-            && !ctx.included_files.contains(&span.file)
+            && !ctx.included_files.contains(&span.file.source())
         {
             ctx.error(
                 span,
@@ -6466,7 +4632,7 @@ fn resolve_type_expr_impl(
     mod_idx: usize,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
-    ordered_tps: &[(String, u32)],
+    ordered_tps: Option<&[(String, u32)]>,
     te: &TypeExpr,
 ) -> Ty {
     match te {

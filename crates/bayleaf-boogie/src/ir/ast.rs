@@ -193,6 +193,8 @@ pub struct AssertMeta {
     pub kind: &'static str,
     pub is_split_here: bool,
     pub is_focus: bool,
+    /// Whether the check stays when the code comes from a refined module.
+    pub is_forced: bool,
 }
 
 impl AssertMeta {
@@ -229,6 +231,60 @@ pub enum BoogieCmd {
     Continue(Option<String>),
     ContinueTarget,
     Label(String, Box<Self>),
+}
+
+impl BoogieCmd {
+    /// Calls `visit` for this command and for each command in it.
+    fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
+        visit(self);
+        match self {
+            Self::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                for cmd in then_cmds.iter_mut().chain(else_cmds) {
+                    cmd.visit_mut(visit);
+                }
+            }
+            Self::Block(cmds) | Self::LoopScope { body: cmds, .. } => {
+                for cmd in cmds {
+                    cmd.visit_mut(visit);
+                }
+            }
+            Self::Label(_, cmd) => cmd.visit_mut(visit),
+            Self::Assert(..)
+            | Self::Assume(_)
+            | Self::Assign(_)
+            | Self::Havoc(_)
+            | Self::Return
+            | Self::Break(_)
+            | Self::Continue(_)
+            | Self::ContinueTarget => {}
+        }
+    }
+
+    /// Assumes the conditions of inherited code. The verification of the refined module proves them.
+    pub fn assume_inherited(&mut self) {
+        self.visit_mut(&mut |cmd| {
+            if let Self::Assert(meta, condition) = cmd
+                && meta.span.is_copy()
+                && !meta.is_forced
+            {
+                let condition = std::mem::replace(condition, BoogieExpr::BoolLit(true));
+                *cmd = Self::Assume(condition);
+            }
+        });
+    }
+
+    /// Keeps the checks also if their location is in inherited code.
+    pub fn force_checks(&mut self) {
+        self.visit_mut(&mut |cmd| {
+            if let Self::Assert(meta, _) = cmd {
+                meta.is_forced = true;
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

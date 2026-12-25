@@ -1,12 +1,16 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use bayleaf_core::{FileId, Span};
 use bayleaf_resolve::hir::{
     ConstHir, DatatypeCtorHir, DatatypeFieldHir, FunctionHir, MethodHir, TypedAssignLhs,
     TypedAssignRhs, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
-    VarDeclHir,
+    TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
+use bayleaf_syntax::BinOp;
 
+use crate::compile_errors::{Pass, Refusal};
 use crate::dast::{
     CompiledProgram, const_is_compiled, func_is_compiled, method_is_compiled, qual_type_name,
     sanitize_ident,
@@ -112,6 +116,70 @@ pub const RUST_RESERVED: &[&str] = &[
     "dafny_Main",
     "DafnyFn",
     "DafnyClassName",
+    "Add",
+    "Any",
+    "AsMut",
+    "AsRef",
+    "DAFNY_OPTIMIZE_WRAPPERS",
+    "DAFNY_UNICODE_CHAR",
+    "DafnyBigInt",
+    "DafnyCo",
+    "DafnyCoState",
+    "DafnyDyn",
+    "DafnyFmtRaw",
+    "DafnyInt",
+    "DafnyMdArray",
+    "DafnyObject",
+    "DafnyRefDyn",
+    "DafnyTables",
+    "DafnyValDyn",
+    "Debug",
+    "Display",
+    "Div",
+    "DoubleEndedIterator",
+    "Drop",
+    "ExactSizeIterator",
+    "Extend",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "From",
+    "FromIterator",
+    "HashSet",
+    "Into",
+    "IntoIterator",
+    "Iterator",
+    "Mul",
+    "Send",
+    "Sized",
+    "Sub",
+    "Sync",
+    "ToOwned",
+    "ToString",
+    "TryFrom",
+    "TryInto",
+    "Unpin",
+    "alloc",
+    "core",
+    "dafny_coerce_any",
+    "dafny_default_val",
+    "dafny_no_tables",
+    "drop",
+    "f32",
+    "fmt",
+    "i16",
+    "i32",
+    "i64",
+    "i8",
+    "isize",
+    "std",
+    "str",
+    "u16",
+    "u32",
+    "u64",
+    "u8",
+    "write_dafny_char_escaped",
+    "dafny_entry",
 ];
 
 pub const GO_RESERVED: &[&str] = &[
@@ -193,10 +261,91 @@ pub const GO_RESERVED: &[&str] = &[
     "dafnyDiv",
     "dafnyMod",
     "dafnyPrint",
-    "dafnyExpect",
     "dafnyEq",
     "dafnySeqPrefix",
     "DafnyMain",
+    "DafnyAdd",
+    "DafnyArray",
+    "DafnyAsReal",
+    "DafnyAsStr",
+    "DafnyBigInt",
+    "DafnyBigIntHex",
+    "DafnyBool",
+    "DafnyBvMask",
+    "DafnyBvRotl",
+    "DafnyBvRotr",
+    "DafnyCatchHalt",
+    "DafnyChar",
+    "DafnyCharCode",
+    "DafnyCmp",
+    "DafnyDisjoint",
+    "DafnyDiv",
+    "DafnyDt",
+    "DafnyEq",
+    "DafnyEscapeChar",
+    "DafnyExit",
+    "DafnyFn",
+    "DafnyForce",
+    "DafnyHalt",
+    "DafnyHas",
+    "DafnyInt",
+    "DafnyIsIntLike",
+    "DafnyIsTypeObj",
+    "DafnyIter",
+    "DafnyIterColl",
+    "DafnyLazy",
+    "DafnyLen",
+    "DafnyLess",
+    "DafnyMainArgs",
+    "DafnyMap",
+    "DafnyMapFromPairs",
+    "DafnyMod",
+    "DafnyModNative",
+    "DafnyMul",
+    "DafnyMultiSet",
+    "DafnyMultiSetFromItems",
+    "DafnyMultiSetFromIter",
+    "DafnyNewIter",
+    "DafnyNewTuple",
+    "DafnyObject",
+    "DafnyPair",
+    "DafnyPrint",
+    "DafnyPrintStr",
+    "DafnyReal",
+    "DafnyRealFromStr",
+    "DafnySeq",
+    "DafnySeqAt",
+    "DafnySeqFromItems",
+    "DafnySeqPrefix",
+    "DafnySeqSlice",
+    "DafnySeqUpdate",
+    "DafnySet",
+    "DafnySetFromItems",
+    "DafnyStr",
+    "DafnyStrFromSeq",
+    "DafnyStrFromString",
+    "DafnyStrFromUnits",
+    "DafnyStrRaw",
+    "DafnySub",
+    "DafnyToString",
+    "DafnyTry",
+    "IDafnyTyped",
+    "NewDafnyArrayEmpty",
+    "NewDafnyFn",
+    "NewDafnyLazy",
+    "NewDafnyMap",
+    "NewDafnyMultiSet",
+    "NewDafnyReal",
+    "NewDafnySet",
+    "_optimizeWrappers",
+    "_unicodeChar",
+    "big",
+    "dafnyAddCount",
+    "dafnyPut",
+    "init",
+    "strings",
+    "utf16",
+    "dafnyUnwrap",
 ];
 
 pub const JAVA_RESERVED: &[&str] = &[
@@ -284,7 +433,6 @@ pub const JAVA_RESERVED: &[&str] = &[
     "_dafnyPrint",
     "_dafnyDiv",
     "_dafnyMod",
-    "_dafnyExpect",
     "_dafnySeqPrefix",
     "_dafnySeqConcat",
     "_dafnySeqSlice",
@@ -296,6 +444,101 @@ pub const JAVA_RESERVED: &[&str] = &[
     "_dafnyMapDiff",
     "_dafnyMapUpdate",
     "dafnyMain",
+    "Byte",
+    "CharSequence",
+    "Class",
+    "Comparable",
+    "DafnyAdd",
+    "DafnyArray",
+    "DafnyAsReal",
+    "DafnyAsStr",
+    "DafnyBool",
+    "DafnyBvMask",
+    "DafnyBvRotl",
+    "DafnyBvRotr",
+    "DafnyCall",
+    "DafnyChar",
+    "DafnyCharCode",
+    "DafnyCharIter",
+    "DafnyCmp",
+    "DafnyDisjoint",
+    "DafnyDiv",
+    "DafnyDt",
+    "DafnyEq",
+    "DafnyFn",
+    "DafnyForce",
+    "DafnyHalt",
+    "DafnyHas",
+    "DafnyHash",
+    "DafnyHashFields",
+    "DafnyHashOrder",
+    "DafnyHashPairs",
+    "DafnyInt",
+    "DafnyUnsigned",
+    "DafnySameReals",
+    "DafnyKeyEq",
+    "DafnyIntAll",
+    "DafnyIntDown",
+    "DafnyIntUp",
+    "DafnyIsTypeObj",
+    "DafnyIterColl",
+    "DafnyLazy",
+    "DafnyLen",
+    "DafnyLess",
+    "DafnyMain",
+    "DafnyMainArgs",
+    "DafnyMap",
+    "DafnyMod",
+    "DafnyMul",
+    "DafnyPair",
+    "DafnyPrint",
+    "DafnyPrintStr",
+    "DafnyReal",
+    "DafnyRunMain",
+    "DafnySeq",
+    "DafnySeqAt",
+    "DafnySeqPrefix",
+    "DafnySeqSlice",
+    "DafnySeqUpdate",
+    "DafnySet",
+    "DafnyStr",
+    "DafnyStrRaw",
+    "DafnySub",
+    "DafnyThunk",
+    "DafnyToString",
+    "Error",
+    "Exception",
+    "Float",
+    "FunctionalInterface",
+    "HashKey",
+    "HashMap",
+    "HashSet",
+    "IDafnyTyped",
+    "Integer",
+    "Iterable",
+    "Iterator",
+    "Long",
+    "Number",
+    "Override",
+    "Runnable",
+    "RuntimeException",
+    "Short",
+    "StringBuilder",
+    "Thread",
+    "Void",
+    "_optimizeWrappers",
+    "_unicodeChar",
+    "clone",
+    "equals",
+    "finalize",
+    "getClass",
+    "hashCode",
+    "notify",
+    "notifyAll",
+    "toString",
+    "wait",
+    "_dafnyUnwrap",
+    "DafnyIsText",
 ];
 
 pub const CS_RESERVED: &[&str] = &[
@@ -402,11 +645,99 @@ pub const CS_RESERVED: &[&str] = &[
     "DafnyPrint",
     "DafnyDiv",
     "DafnyMod",
-    "DafnyExpect",
+    "DafnyHalt",
+    "DafnyCatchHalt",
+    "DafnyRunMain",
+    "DafnyMainArgs",
+    "DafnyTry",
     "DafnyEq",
     "DafnySeqPrefix",
     "DafnyMain",
     "Main",
+    "Action",
+    "Array",
+    "Attribute",
+    "Call",
+    "Code",
+    "Codes",
+    "Convert",
+    "DafnyAdd",
+    "DafnyArray",
+    "DafnyAsReal",
+    "DafnyAsStr",
+    "DafnyBool",
+    "DafnyBvMask",
+    "DafnyBvRotl",
+    "DafnyBvRotr",
+    "DafnyChar",
+    "DafnyCharCode",
+    "DafnyCharIter",
+    "DafnyCmp",
+    "DafnyDisjoint",
+    "DafnyDt",
+    "DafnyFn",
+    "DafnyForce",
+    "DafnyHas",
+    "DafnyHash",
+    "DafnyHashFields",
+    "DafnyHashOrder",
+    "DafnyHashPairs",
+    "DafnyInt",
+    "DafnySameReals",
+    "DafnyKeyEq",
+    "DafnyIntAll",
+    "DafnyIntDown",
+    "DafnyIntUp",
+    "DafnyIsTypeObj",
+    "DafnyIterColl",
+    "DafnyLazy",
+    "DafnyLen",
+    "DafnyLess",
+    "DafnyMap",
+    "DafnyMul",
+    "DafnyPrintStr",
+    "DafnyReal",
+    "DafnySeq",
+    "DafnySeqAt",
+    "DafnySeqSlice",
+    "DafnySeqUpdate",
+    "DafnySet",
+    "DafnyStrRaw",
+    "DafnySub",
+    "DafnyToString",
+    "Data",
+    "Den",
+    "Dims",
+    "Display",
+    "Elems",
+    "Entries",
+    "Environment",
+    "Equals",
+    "Finalize",
+    "Func",
+    "Function",
+    "GetHashCode",
+    "GetType",
+    "IDafnyTyped",
+    "IEnumerable",
+    "IEnumerator",
+    "Key",
+    "KeyValuePair",
+    "MemberwiseClone",
+    "Num",
+    "Object",
+    "Pairs",
+    "Random",
+    "ReferenceEquals",
+    "String",
+    "StringBuilder",
+    "System",
+    "ToString",
+    "Tuple",
+    "Type",
+    "_optimizeWrappers",
+    "_unicodeChar",
+    "_dafnyUnwrap",
 ];
 
 pub const JS_RESERVED: &[&str] = &[
@@ -493,6 +824,113 @@ pub const JS_RESERVED: &[&str] = &[
     "Symbol",
     "Function",
     "constructor",
+    "HaltException",
+    "Infinity",
+    "MainArgs",
+    "NaN",
+    "Proxy",
+    "RangeError",
+    "Reflect",
+    "RegExp",
+    "TypeError",
+    "WeakMap",
+    "ZERO",
+    "__proto__",
+    "exports",
+    "globalThis",
+    "hasOwnProperty",
+    "module",
+    "prototype",
+    "require",
+    "toString",
+    "valueOf",
+];
+
+/// The words that Dafny renames in Python and that can be the name of a Dafny constant.
+pub const DAFNY_PY_RENAMED: &[&str] = &[
+    "False",
+    "None",
+    "True",
+    "abs",
+    "aiter",
+    "all",
+    "and",
+    "anext",
+    "any",
+    "ascii",
+    "async",
+    "await",
+    "bin",
+    "breakpoint",
+    "bytearray",
+    "bytes",
+    "callable",
+    "chr",
+    "classmethod",
+    "compile",
+    "complex",
+    "def",
+    "del",
+    "delattr",
+    "dict",
+    "dir",
+    "divmod",
+    "elif",
+    "enumerate",
+    "eval",
+    "except",
+    "exec",
+    "filter",
+    "finally",
+    "float",
+    "format",
+    "from",
+    "frozenset",
+    "getattr",
+    "global",
+    "globals",
+    "hasattr",
+    "hash",
+    "help",
+    "hex",
+    "id",
+    "input",
+    "isinstance",
+    "issubclass",
+    "lambda",
+    "len",
+    "list",
+    "locals",
+    "max",
+    "memoryview",
+    "min",
+    "next",
+    "nonlocal",
+    "not",
+    "oct",
+    "open",
+    "or",
+    "ord",
+    "pass",
+    "pow",
+    "property",
+    "raise",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "setattr",
+    "slice",
+    "sorted",
+    "staticmethod",
+    "str",
+    "sum",
+    "super",
+    "try",
+    "tuple",
+    "vars",
+    "with",
+    "zip",
 ];
 
 pub const PY_RESERVED: &[&str] = &[
@@ -505,6 +943,7 @@ pub const PY_RESERVED: &[&str] = &[
     "async",
     "await",
     "break",
+    "self",
     "class",
     "continue",
     "def",
@@ -563,7 +1002,10 @@ pub const PY_RESERVED: &[&str] = &[
     "_dafny_print",
     "_dafny_div",
     "_dafny_mod",
+    "_DafnyHalt",
     "_dafny_expect",
+    "_dafny_main_arg",
+    "_dafny_run_main",
     "_dafny_seq_update",
     "_dafny_seq_prefix",
     "_dafny_map_update",
@@ -648,6 +1090,8 @@ pub struct LoopFrame {
     pub continue_label: String,
     pub is_loop: bool,
     pub is_rust_for_step: bool,
+    /// Set when a `break` or `continue` names this frame, so a target can omit unused labels.
+    pub is_targeted: bool,
 }
 
 /// Shared code generation context across all 6 target backends.
@@ -666,6 +1110,12 @@ pub struct CodegenCtx<'a> {
     pub tp_subst: HashMap<u32, Ty>,
     pub tmp_counter: usize,
     pub writer: CodeWriter,
+    /// The declaration or the statement that the generator emits now.
+    pub at: Cell<Span>,
+    /// Whether the declaration has a type that the target does not support.
+    pub type_refused: Cell<bool>,
+    /// The constructs that Dafny does not compile to the target.
+    pub refusals: RefCell<Vec<Refusal>>,
     fn_prefix: &'static str,
     method_prefix: &'static str,
     const_prefix: &'static str,
@@ -677,12 +1127,28 @@ impl<'a> CodegenCtx<'a> {
         let mut top_used = HashSet::new();
         let mut member_used: HashMap<DefId, HashSet<String>> = HashMap::new();
 
-        let type_names = collect_type_names(cp, cfg.reserved, &mut top_used);
-        let const_names = collect_const_names(cp, &type_names, cfg.reserved, &mut top_used);
-        let fn_names = collect_fn_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
-        let method_names =
+        let mut type_names = collect_type_names(cp, cfg.reserved, &mut top_used);
+        let mut const_names = collect_const_names(cp, &type_names, cfg.reserved, &mut top_used);
+        let mut fn_names = collect_fn_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
+        let mut method_names =
             collect_method_names(cp, &type_names, cfg, &mut top_used, &mut member_used);
-        let reachable = compute_reachable_included(cp);
+        let mut reachable = compute_reachable_included(cp);
+        // The code of a replaced module is that of its replacement.
+        for (from, to) in &cp.program.replaced_defs {
+            for names in [
+                &mut type_names,
+                &mut const_names,
+                &mut fn_names,
+                &mut method_names,
+            ] {
+                if let Some(name) = names.get(to).cloned() {
+                    names.insert(*from, name);
+                }
+            }
+            if reachable.remove(from) {
+                reachable.insert(*to);
+            }
+        }
 
         Self {
             cp,
@@ -698,6 +1164,9 @@ impl<'a> CodegenCtx<'a> {
             proxy_type_params: HashMap::new(),
             tp_subst: HashMap::new(),
             tmp_counter: 0,
+            at: Cell::new(Span::new(FileId(0), 0, 0)),
+            type_refused: Cell::new(false),
+            refusals: RefCell::new(Vec::new()),
             writer: CodeWriter::new(cfg.indent_unit, 8192),
             fn_prefix: cfg.fn_prefix,
             method_prefix: cfg.method_prefix,
@@ -791,58 +1260,111 @@ impl<'a> CodegenCtx<'a> {
             .unwrap_or_else(|| format!("{}{}", self.const_prefix, id.0))
     }
 
+    /// Records a construct that Dafny refuses. The generator continues, because Dafny can find another
+    /// error first.
+    pub fn refuse(&self, pass: Pass, at: Span, message: String) {
+        self.refusals
+            .borrow_mut()
+            .push(Refusal { pass, at, message });
+    }
+
+    /// Starts a declaration.
+    pub fn enter(&self, at: Span) {
+        self.at.set(at);
+        self.type_refused.set(false);
+    }
+
     #[must_use]
     pub fn is_const_emitted(&self, c: &ConstHir) -> bool {
-        const_is_compiled(c) && (!c.is_included || self.reachable.contains(&c.id))
+        const_is_compiled(c)
+            && (self.cp.is_always_emitted(c.id, c.is_included) || self.reachable.contains(&c.id))
     }
 
     #[must_use]
     pub fn is_fn_emitted(&self, f: &FunctionHir) -> bool {
-        func_is_compiled(f) && (!f.is_included || self.reachable.contains(&f.id))
+        func_is_compiled(f)
+            && (self.cp.is_always_emitted(f.id, f.is_included) || self.reachable.contains(&f.id))
     }
 
     #[must_use]
     pub fn is_method_emitted(&self, m: &MethodHir) -> bool {
-        method_is_compiled(m) && (!m.is_included || self.reachable.contains(&m.id))
+        method_is_compiled(m)
+            && (self.cp.is_always_emitted(m.id, m.is_included) || self.reachable.contains(&m.id))
     }
 
     pub fn register_pattern_aliases(&mut self, pat: &TypedPattern) {
         collect_or_aliases(pat, &mut self.local_aliases);
     }
 
-    #[must_use]
-    pub fn resolve_break_target(&self, label: Option<&str>, count: usize) -> Option<&LoopFrame> {
-        if let Some(lbl) = label {
-            self.loop_stack
-                .iter()
-                .rev()
-                .find(|frame| frame.dafny_label.as_deref() == Some(lbl))
-        } else {
-            let steps = count.max(1);
-            let idx = self.loop_stack.len().checked_sub(steps)?;
-            self.loop_stack.get(idx)
-        }
+    /// Resolve the frame that a `break` leaves. Only a labelled `break` can leave a non-loop block.
+    pub fn resolve_break_target(
+        &mut self,
+        label: Option<&str>,
+        count: usize,
+    ) -> Option<&LoopFrame> {
+        self.resolve_exit_target(label, count, false)
     }
 
-    #[must_use]
-    pub fn resolve_continue_target(&self, label: Option<&str>, count: usize) -> Option<&LoopFrame> {
-        label.map_or_else(
-            || {
-                let steps = count.max(1);
-                self.loop_stack
-                    .iter()
-                    .rev()
-                    .filter(|frame| frame.is_loop)
-                    .nth(steps - 1)
-            },
-            |lbl| {
-                self.loop_stack
-                    .iter()
-                    .rev()
-                    .find(|frame| frame.is_loop && frame.dafny_label.as_deref() == Some(lbl))
-            },
-        )
+    /// Resolve the loop that a `continue` resumes.
+    pub fn resolve_continue_target(
+        &mut self,
+        label: Option<&str>,
+        count: usize,
+    ) -> Option<&LoopFrame> {
+        self.resolve_exit_target(label, count, true)
     }
+
+    fn resolve_exit_target(
+        &mut self,
+        label: Option<&str>,
+        count: usize,
+        is_continue: bool,
+    ) -> Option<&LoopFrame> {
+        let mut frames = self.loop_stack.iter_mut().rev();
+        let frame = match label {
+            Some(lbl) => frames.find(|frame| {
+                frame.dafny_label.as_deref() == Some(lbl) && (frame.is_loop || !is_continue)
+            }),
+            None => frames
+                .filter(|frame| frame.is_loop)
+                .nth(count.saturating_sub(1)),
+        }?;
+        frame.is_targeted = true;
+        Some(frame)
+    }
+
+    /// Whether an unlabelled `break` or `continue` of the target language reaches the innermost
+    /// Dafny loop, with no labelled block between them.
+    #[must_use]
+    pub fn innermost_frame_is_loop(&self) -> bool {
+        self.loop_stack.last().is_some_and(|frame| frame.is_loop)
+    }
+}
+
+/// A real literal without separators and exponent: `1.5e2` is `150.0`.
+#[must_use]
+pub fn decimal_digits(literal: &str) -> String {
+    let literal = literal.replace('_', "");
+    let Some((mantissa, exponent)) = literal.split_once(['e', 'E']) else {
+        return literal;
+    };
+    let Ok(exponent) = exponent.parse::<i64>() else {
+        return literal;
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let zeros = |n: i64| "0".repeat(usize::try_from(n).unwrap_or(0));
+    let digit_count = i64::try_from(digits.len()).unwrap_or(i64::MAX);
+    let point = i64::try_from(whole.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(exponent);
+    if point <= 0 {
+        return format!("0.{}{digits}", zeros(-point));
+    }
+    let digits = format!("{digits}{}", zeros(point - digit_count));
+    let (whole, fraction) = digits.split_at(usize::try_from(point).unwrap_or(digits.len()));
+    let fraction = if fraction.is_empty() { "0" } else { fraction };
+    format!("{whole}.{fraction}")
 }
 
 /// Produce a collision-free identifier in `used`, keeping `sanitize_ident(raw, reserved)` when free.
@@ -1032,6 +1554,42 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
         TypedStmtKind::Block(stmts) => stmts.iter().all(|s| is_ghost_stmt_in(cp, s)),
         TypedStmtKind::Label { stmt: inner, .. } => is_ghost_stmt_in(cp, inner),
         _ => false,
+    }
+}
+
+/// If Dafny uses `e` again after a call instead of saving its value before the call.
+///
+/// This is so for a local variable, also when the call assigns that variable: in `i, a[i] := M();`
+/// the index is the new value of `i`.
+#[must_use]
+pub fn is_stable_expr(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::Local(..)
+        | TypedExprKind::This
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::IntLit(_)
+        | TypedExprKind::RealLit(_)
+        | TypedExprKind::CharLit(..)
+        | TypedExprKind::StringLit(..)
+        | TypedExprKind::Null
+        | TypedExprKind::ConstRef(_, _, None, _) => true,
+        TypedExprKind::ConstRef(_, _, Some(receiver), _)
+        | TypedExprKind::ArrayLength { receiver, .. }
+        | TypedExprKind::MapMember { receiver, .. }
+        | TypedExprKind::RealFloor(receiver) => is_stable_expr(receiver),
+        _ => false,
+    }
+}
+
+/// Operands that operand `idx + 1` of a chain is compared with; operand 0 is the first one.
+///
+/// `a < b < c` compares neighbours, but `a !! b !! c` means that all the sets are pairwise disjoint.
+#[must_use]
+pub fn chain_lefts(op: BinOp, idx: usize) -> std::ops::Range<usize> {
+    if op == BinOp::Disjoint {
+        0..idx + 1
+    } else {
+        idx..idx + 1
     }
 }
 
@@ -1230,17 +1788,17 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
     let mut queue = VecDeque::new();
 
     for c in &cp.program.consts {
-        if !c.is_included && const_is_compiled(c) {
+        if cp.is_always_emitted(c.id, c.is_included) && const_is_compiled(c) {
             queue.push_back(c.id);
         }
     }
     for f in &cp.program.functions {
-        if !f.is_included && func_is_compiled(f) {
+        if cp.is_always_emitted(f.id, f.is_included) && func_is_compiled(f) {
             queue.push_back(f.id);
         }
     }
     for m in &cp.program.methods {
-        if !m.is_included && method_is_compiled(m) {
+        if cp.is_always_emitted(m.id, m.is_included) && method_is_compiled(m) {
             queue.push_back(m.id);
         }
     }
@@ -1251,36 +1809,65 @@ pub fn compute_reachable_included(cp: &CompiledProgram<'_>) -> HashSet<DefId> {
         queue.push_back(tm.id);
     }
 
+    // Types are emitted without a reachability check, so the code that belongs to a type (iterator
+    // bodies, instance constants, witnesses and constraints) is always a root.
     for cls in &cp.program.classes {
         if let Some(body) = &cls.iterator_body {
             collect_stmt_slice_refs(body, &mut queue);
         }
     }
+    for c in &cp.program.consts {
+        if c.enclosing_type.is_some() && !c.is_static && const_is_compiled(c) {
+            queue.push_back(c.id);
+        }
+    }
+    for sub in &cp.program.subsets {
+        collect_expr_refs(&sub.constraint, &mut queue);
+        if let TypedWitness::Expr(w) = &sub.witness {
+            collect_expr_refs(w, &mut queue);
+        }
+    }
+    for nt in &cp.program.newtypes {
+        if let Some(constraint) = &nt.constraint {
+            collect_expr_refs(constraint, &mut queue);
+        }
+        if let TypedWitness::Expr(w) = &nt.witness {
+            collect_expr_refs(w, &mut queue);
+        }
+    }
     while let Some(id) = queue.pop_front() {
-        if !visited.insert(id) {
-            continue;
-        }
-        if let Some(c) = cp.consts.get(&id)
-            && let Some(init) = &c.init
-        {
-            collect_expr_refs(init, &mut queue);
-        }
-        if let Some(f) = cp.functions.get(&id) {
-            if let Some(body) = &f.body {
-                collect_expr_refs(body, &mut queue);
-            }
-            if let Some(stmts) = &f.by_method {
-                collect_stmt_slice_refs(stmts, &mut queue);
-            }
-        }
-        if let Some(m) = cp.methods.get(&id)
-            && let Some(body) = &m.body
-        {
-            collect_stmt_slice_refs(body, &mut queue);
+        if visited.insert(id) {
+            collect_def_refs(cp, id, &mut queue);
         }
     }
 
     visited
+}
+
+/// Collects the declarations that the code of `id` can use, including the overrides that a call to
+/// a trait member can dispatch to.
+pub(crate) fn collect_def_refs(cp: &CompiledProgram<'_>, id: DefId, out: &mut VecDeque<DefId>) {
+    if let Some(c) = cp.consts.get(&id)
+        && let Some(init) = &c.init
+    {
+        collect_expr_refs(init, out);
+    }
+    if let Some(f) = cp.functions.get(&id) {
+        if let Some(body) = &f.body {
+            collect_expr_refs(body, out);
+        }
+        if let Some(stmts) = &f.by_method {
+            collect_stmt_slice_refs(stmts, out);
+        }
+    }
+    if let Some(m) = cp.methods.get(&id)
+        && let Some(body) = &m.body
+    {
+        collect_stmt_slice_refs(body, out);
+    }
+    if let Some(overrides) = cp.overrides.get(&id) {
+        out.extend(overrides);
+    }
 }
 
 fn collect_stmt_refs(stmt: &TypedStmt, out: &mut VecDeque<DefId>) {
@@ -1471,7 +2058,7 @@ fn collect_pattern_refs(pat: &TypedPattern, out: &mut VecDeque<DefId>) {
     }
 }
 
-fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
+pub(crate) fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
     match &expr.kind {
         TypedExprKind::ConstRef(id, _, r, _) => {
             out.push_back(*id);
@@ -1734,6 +2321,8 @@ pub fn compute_abstract_bodyless_callers(cp: &CompiledProgram<'_>) -> HashSet<De
             dead.insert(m.id);
         }
     }
+    // The code of a replaced module is that of its replacement.
+    dead.retain(|id| !cp.program.replaced_defs.contains_key(id));
     if dead.is_empty() {
         return dead;
     }

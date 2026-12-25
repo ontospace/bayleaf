@@ -16,9 +16,12 @@ Try Dafny `4.11.0` directly in your browser (100% client-side WebAssembly, no se
 - Lazy-loaded 6-target translation (`rs`, `js`, `py`, `go`, `cs`, `java`) and sandboxed JS execution (`Main()` and `{:test}`)
 - Compressed URL-hash permalinks (`#v1=...`)
 
-Run locally:
+Run locally (needs Node.js 22; `wasm-opt` from binaryen is optional and makes the modules smaller):
 
 ```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+(cd playground && npm ci)
 just playground-wasm
 just playground-dev
 ```
@@ -99,7 +102,7 @@ To override the bundled solver with a custom Z3 executable, pass `--solver-path 
 bayleaf --version
 bayleaf resolve path/to/file.dfy
 bayleaf verify path/to/file.dfy
-bayleaf run -t rs path/to/file.dfy
+bayleaf run -t rs --enforce-determinism path/to/file.dfy
 ```
 
 To use `bayleaf` as a transparent drop-in `dafny` replacement, symlink `dafny -> bayleaf` on your `PATH`.
@@ -151,7 +154,7 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 - Verified against the pinned upstream Dafny `4.11.0` LitTest suite:
   - Parse and resolve: `1769/1769` (`100.0%`, `355` negative cases matched)
   - Verify: `721/721` (`100.0%`, `0` SMT-LIB errors)
-  - Compile and execute: `45/45` (`100.0%`) on every target (`rs`, `js`, `py`, `go`, `cs`, `java`)
+  - Compile and execute: `45/45` on `js`, `go`, `cs`, and `java`; `44/44` on `py`; `42/44` on `rs`. A test that Dafny refuses for a target passes if `bayleaf` refuses it with the same exit code; for features that Dafny does not support, the first error must also be the same. The `2` open Rust cases (`ForLoops-Compilation` and `StaticMembersOfGenericTypes`) are programs that Dafny refuses because of `--enforce-determinism`
   - Mutation soundness: `12/12` broken proofs rejected with exit code `4`, `0` false accepts
 
 ## Benchmarks
@@ -178,7 +181,7 @@ cargo build --release --workspace
 
 ## Architecture
 
-`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 `unsat` cache.
+`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 cache of proof results.
 
 ```mermaid
 flowchart LR

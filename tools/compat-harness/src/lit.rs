@@ -492,6 +492,132 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     }
 }
 
+/// The `comp` tests that Dafny 4.11.0 refuses for Rust with exit code 2, because Rust needs
+/// `--enforce-determinism`. From `dafny translate rs --enforce-determinism` on each test.
+const RS_NOT_DETERMINISTIC: &[&str] = &[
+    "Arrays.dfy",
+    "AutoInit.dfy",
+    "BranchCoverage.dfy",
+    "ByMethodCompilation.dfy",
+    "Calls.dfy",
+    "Class.dfy",
+    "Collections.dfy",
+    "Comprehensions.dfy",
+    "ComprehensionsNewSyntax.dfy",
+    "CovariantCollections.dfy",
+    "CoverageReport.dfy",
+    "Datatype.dfy",
+    "DefaultParameters-Compile.dfy",
+    "ErasableTypeWrappers.dfy",
+    "ExternDLL.dfy",
+    "ForLoops-Compilation.dfy",
+    "GeneralNewtypes.dfy",
+    "Iterators.dfy",
+    "JsModule.dfy",
+    "MainMethod.dfy",
+    "Poly.dfy",
+    "StaticMembersOfGenericTypes.dfy",
+    "TailRecursion.dfy",
+    "TypeParams.dfy",
+    "Uninitialized.dfy",
+    "elseWithHavocStatement.dfy",
+];
+
+/// The `comp` tests that Dafny's C# and Java backends do not support, with Dafny's first error. The
+/// exit code is 3.
+const CS_JAVA_NOT_SUPPORTED: &[(&str, &str)] = &[
+    (
+        "BuiltIns_Unsupported.dfy",
+        "(5,15): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments",
+    ),
+    (
+        "TupleMaximumSize.dfy",
+        "(4,11): Error: Feature not supported for this compilation target: Tuples with more than 20 arguments",
+    ),
+];
+
+/// The `comp` tests that Dafny's Rust backend does not support, with Dafny's first error. The exit
+/// code is 3. For the tests with `--relax-definite-assignment`, the error is that of Dafny without
+/// this option, because Dafny does not permit it together with `--enforce-determinism`.
+const RS_NOT_SUPPORTED: &[(&str, &str)] = &[
+    (
+        "AsIs-Compile.dfy",
+        "(4,38): Error: Unsupported Invalid Operation: Creation of object of type M requires a constructor",
+    ),
+    (
+        "AsIs-Compile-Expanded.dfy",
+        "(18,10): Error: Feature not supported for this compilation target: Type test expressions (`x is T`). To continue despite this issue, you can compile with the option --emit-uncompilable-code",
+    ),
+    (
+        "BuiltIns_Unsupported.dfy",
+        "(0,-1): Error: Unsupported Invalid Operation: Unsupported: Creation of arrays of more than 16 dimensions",
+    ),
+    (
+        "CompileWithArgumentsFail.dfy",
+        "(5,7): Error: This method 'Main' is not permitted as a main method (the method's non-ghost argument type should be an seq<string>, got int).",
+    ),
+    (
+        "CompileWithArgumentsFail2.dfy",
+        "(5,7): Error: This method 'Main' is not permitted as a main method (the method has two or more non-ghost parameters).",
+    ),
+    (
+        "DowncastClone.dfy",
+        "(5,17): Error: Unsupported Invalid Operation: Contravariance",
+    ),
+    (
+        "ExternCopyFromTrait.dfy",
+        "(80,22): Error: Unsupported Invalid Operation: Creation of object of type AC0 requires a constructor",
+    ),
+    (
+        "Forall.dfy",
+        "(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code",
+    ),
+    (
+        "ForallNewSyntax.dfy",
+        "(0,-1): Error: Feature not supported for this compilation target: `forall` statements that cannot be sequentialized. To continue despite this issue, you can compile with the option --emit-uncompilable-code",
+    ),
+    (
+        "MoreAutoInit.dfy",
+        "(254,8): Error: Unsupported Invalid Operation: <i>Create Getter Setter</i>",
+    ),
+    (
+        "TypeDescriptors.dfy",
+        "(34,11): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>",
+    ),
+    (
+        "UnicodeStrings.dfy",
+        "(0,-1): Error: Unsupported Invalid Operation: <i>EmitCharBoundedPool</i>",
+    ),
+    (
+        "Variance.dfy",
+        "(33,15): Error: Unsupported Invalid Operation: Contravariance",
+    ),
+    // Dafny's first error is `(227,29)`, for `.Floor`. `bayleaf` accepts that and has a later error.
+    ("Numbers.dfy", ""),
+];
+
+/// The exit code and the first error of Dafny, if it refuses the `comp` test at `path` for
+/// `target`. The error is empty if only the exit code counts.
+fn dafny_refusal(path: &Path, target: &str) -> Option<(i32, &'static str)> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    // Dafny's Java backend has no iterators.
+    if target == "java" && name == "Iterators.dfy" {
+        return Some((3, ""));
+    }
+    if target == "rs" && RS_NOT_DETERMINISTIC.contains(&name) {
+        return Some((2, ""));
+    }
+    let refused = match target {
+        "rs" => RS_NOT_SUPPORTED,
+        "cs" | "java" => CS_JAVA_NOT_SUPPORTED,
+        _ => return None,
+    };
+    refused
+        .iter()
+        .find(|(test, _)| *test == name)
+        .map(|(_, error)| (3, *error))
+}
+
 fn comp_case_matches(
     bayleaf: &Path,
     path: &Path,
@@ -505,12 +631,20 @@ fn comp_case_matches(
         "--target".to_owned(),
         target.to_owned(),
     ];
+    if target == "rs" {
+        full_flags.push("--enforce-determinism".to_owned());
+    }
     full_flags.extend_from_slice(flags);
     let Ok(out) =
         run_bayleaf_with_timeout(bayleaf, "run", &full_flags, path, Duration::from_secs(60))
     else {
         return false;
     };
+    if let Some((code, error)) = dafny_refusal(path, target) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first = stdout.lines().find(|l| l.contains("): Error: "));
+        return out.status.code() == Some(code) && first.is_some_and(|l| l.ends_with(error));
+    }
     if !out.status.success() {
         return false;
     }
@@ -573,7 +707,12 @@ pub fn run_comp_lit(
         let target = target.as_str();
         let mut passed = 0_usize;
         let mut failed_names = Vec::new();
+        let mut total = 0_usize;
         for (path, expect_raw, flags, run_lines) in &cases {
+            if leaves_out(run_lines, target) {
+                continue;
+            }
+            total += 1;
             let expected = normalize_comp_expect_for_target(expect_raw, run_lines, target);
             let target_expect_path = PathBuf::from(format!("{}.{target}.expect", path.display()));
             let alt_expected = fs::read_to_string(&target_expect_path)
@@ -597,7 +736,7 @@ pub fn run_comp_lit(
                 failed_names.push(name);
             }
         }
-        let total = cases.len();
+        let skipped = skipped + cases.len() - total;
         println!(
             "Upstream Dafny 4.11.0 LitTest comp ({target}) parity: {passed}/{total} passed ({skipped} extern/multi-file/error tests skipped)"
         );
@@ -613,8 +752,9 @@ pub fn run_comp_lit(
     }
 }
 
-fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &str) -> String {
-    let run_targets: Vec<Option<String>> = run_lines
+/// The target of each `%run` line.
+fn listed_targets(run_lines: &[String]) -> Vec<Option<String>> {
+    run_lines
         .iter()
         .filter(|l| l.contains("%run"))
         .map(|l| {
@@ -623,7 +763,20 @@ fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &st
                 .find(|w| w[0] == "--target" || w[0] == "-t")
                 .map(|w| w[1].trim_matches('"').to_owned())
         })
-        .collect();
+        .collect()
+}
+
+/// Whether the test names its targets, but not `target`. Dafny's output differs there: Python, for
+/// example, prints a set of strings in a new order in each run.
+fn leaves_out(run_lines: &[String], target: &str) -> bool {
+    let listed = listed_targets(run_lines);
+    listed.len() > 1
+        && listed.iter().all(Option::is_some)
+        && !listed.iter().any(|t| t.as_deref() == Some(target))
+}
+
+fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &str) -> String {
+    let run_targets = listed_targets(run_lines);
     let multi_target = run_targets.len() > 1 && run_lines.iter().any(|l| l.contains(">>"));
     if multi_target {
         let normalized = raw.replace("\r\n", "\n");
@@ -732,6 +885,14 @@ fn requires_external_artifact(line: &str) -> bool {
         })
 }
 
+/// Whether upstream runs the test on no system, so that nothing checks its expected output.
+/// Dafny 4.11.0 rejects both programs with this mark.
+fn is_disabled_everywhere(text: &str) -> bool {
+    (text.lines().take(40))
+        .filter_map(|line| line.trim().strip_prefix("// UNSUPPORTED:"))
+        .any(|systems| systems.contains("windows") && systems.contains("posix"))
+}
+
 pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     let all_runs: Vec<&str> = text
         .lines()
@@ -748,7 +909,10 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     let no_dafny_run = !all_runs.is_empty() && dafny_runs.is_empty();
     let only_format_runs =
         !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l));
-    if no_dafny_run || only_format_runs || dafny_runs.iter().any(|l| requires_external_artifact(l))
+    if no_dafny_run
+        || only_format_runs
+        || is_disabled_everywhere(text)
+        || dafny_runs.iter().any(|l| requires_external_artifact(l))
     {
         return LitRunAnalysis {
             skip: true,
@@ -950,5 +1114,24 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
             flags.push(tok.to_owned());
         }
         idx += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::analyze_lit_runs;
+
+    #[test]
+    fn skips_a_test_only_if_upstream_disabled_it_everywhere() {
+        let run = "// RUN: %verify \"%s\" > \"%t\"\n";
+        for (mark, skip) in [
+            ("", false),
+            ("// UNSUPPORTED: windows\n", false),
+            ("// UNSUPPORTED: windows, macosx\n", false),
+            ("// UNSUPPORTED: windows,posix\n", true),
+        ] {
+            let analysis = analyze_lit_runs(&format!("{mark}{run}"), false);
+            assert_eq!(analysis.skip, skip, "{mark}");
+        }
     }
 }

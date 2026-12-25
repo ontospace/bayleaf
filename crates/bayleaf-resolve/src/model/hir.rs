@@ -52,6 +52,8 @@ pub struct ClassHir {
     pub iterator_body: Option<Vec<TypedStmt>>,
     pub iterator_yields: Vec<String>,
     pub yield_ensures: Vec<SpecClauseHir>,
+    pub iterator_reads: Vec<TypedExpr>,
+    pub iterator_decreases: Vec<TypedExpr>,
     pub span: Span,
 }
 
@@ -76,6 +78,25 @@ pub enum TypedWitness {
     Default,
     Star,
     Expr(TypedExpr),
+    /// `ghost witness`: the type is not empty, but compiled code cannot use the value.
+    Ghost(TypedExpr),
+}
+
+impl TypedWitness {
+    #[must_use]
+    pub const fn expr(&self) -> Option<&TypedExpr> {
+        match self {
+            Self::Expr(e) | Self::Ghost(e) => Some(e),
+            Self::Default | Self::Star => None,
+        }
+    }
+
+    pub const fn expr_mut(&mut self) -> Option<&mut TypedExpr> {
+        match self {
+            Self::Expr(e) | Self::Ghost(e) => Some(e),
+            Self::Default | Self::Star => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +123,9 @@ pub struct DatatypeFieldHir {
     pub id: LocalId,
     pub name: String,
     pub ty: Ty,
+    /// Declared `ghost`, or a field of a ghost constructor.
     pub is_ghost: bool,
+    pub is_declared_ghost: bool,
     pub default: Option<Box<TypedExpr>>,
     pub span: Span,
 }
@@ -289,7 +312,8 @@ pub struct MethodHir {
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<Vec<TypedStmt>>,
-    pub refined_own_body_span: Option<Span>,
+    /// The opening brace of the body. Dafny reports there what is wrong at the end of the body.
+    pub body_start: Option<Span>,
     pub file_id: FileId,
     pub is_included: bool,
     pub span: Span,
@@ -805,7 +829,17 @@ pub struct ResolvedProgram {
     pub methods: Vec<MethodHir>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
-    pub refined_type_parents: std::collections::HashMap<DefId, DefId>,
+    /// The name of the refining module that each copy of declarations is for. The copy 1 is the first.
+    pub refining_modules: Vec<Span>,
+    /// The path of the module of each copy.
+    pub refining_module_paths: Vec<Vec<String>>,
+    /// The declarations of each refining module after the merge with those of the refined module.
+    pub refined_modules: std::collections::HashMap<Span, Vec<bayleaf_syntax::TopDecl>>,
+    /// The modules that another module replaces.
+    pub replaced_modules: std::collections::HashSet<Vec<String>>,
+    /// The declaration that compiled code uses in place of one in a replaced module.
+    pub replaced_defs: std::collections::HashMap<DefId, DefId>,
+    /// The types that a replacement gives to the abstract types of a replaceable module.
     pub refined_opaque_tys: std::collections::HashMap<DefId, Ty>,
     pub synonym_tys: std::collections::HashMap<DefId, Ty>,
     /// The synonyms and subset types that declare a type characteristic. A module that sees such a

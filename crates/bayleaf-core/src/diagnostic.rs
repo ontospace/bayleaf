@@ -63,6 +63,23 @@ impl Diagnostic {
         self
     }
 
+    /// Adds the refining module that has the inherited text. `modules` has the module of each copy.
+    #[must_use]
+    pub fn with_refining_module(self, modules: &[Span]) -> Self {
+        let spans = std::iter::once(self.span).chain(self.related.iter().map(|r| r.span));
+        let module = (spans.map(|span| span.file.copy()))
+            .find(|&copy| copy != 0)
+            .and_then(|copy| {
+                modules
+                    .get(usize::try_from(copy).ok()?.checked_sub(1)?)
+                    .copied()
+            });
+        match module {
+            Some(module) => self.with_related(module, "refining module"),
+            None => self,
+        }
+    }
+
     /// Format a diagnostic using Dafny 4.11.0's exact diagnostic + snippet layout.
     #[must_use]
     pub fn render(&self, sources: &SourceMap, use_basename: bool, show_snippets: bool) -> String {

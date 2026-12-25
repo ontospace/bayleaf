@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.5.0] - 2026-12-23
+
+- Added `bayleaf-prover`, a pure-Rust fast-path prover. An independent checker verifies each proof before the result is used, and Z3 solves every VC that the prover cannot prove.
+- Added a three-level cache: whole-program results, per-member results with dependency tracking, and a structural VC cache that stores `unsat` and deterministic `sat` results.
+- Cold verification builds Z3 ASTs directly instead of SMT-LIB2 text, falls back to SMT-LIB2 when necessary, shares preambles between VCs, and prunes declarations with bitsets.
+- Added `compileToVcsSession` to `@ontoapp/bayleaf`: a shared preamble, one delta per VC, and an optional member filter.
+- Added the `BAYLEAF_PROFILE=1` environment variable, which writes one JSON line of pipeline timings to stderr.
+
+## [0.4.0] - 2026-12-22
+
+- Added `compileToVcsBatched` to `@ontoapp/bayleaf`: disjunctive VC batches with per-VC fallback queries.
+- Added support for `hide`, `reveal`, isolated `call by { ... }` blocks, and `--default-function-opacity autoRevealDependencies`.
+- Fixed SMT-LIB2 encoding errors for refined opaque types, exported synonym types, boxed references, and captured old or labeled heaps.
+- Completed the multiset theory (disjointness, difference, intersection) and added runtime type tags for parameterized classes and arrays.
+- Fixed slow or timed-out proofs: double solver runs on failed VCs, trigger loops in `least` and `greatest` predicates, mixed-width bit-vector shifts, and conversions from wide bit-vectors to `char`.
+- The `compat-harness --verify-lit` run now covers 19 upstream suites (`809` tests).
+
+## [0.3.2] - 2026-12-22
+
+- `assume` without `{:axiom}` now gives the Dafny warning and exits with code `2`, unless `--allow-warnings` or `--allow-axioms` is set.
+- Reserved the keywords `assigned`, `colemma`, `copredicate`, `inductive`, `nameonly`, and `replaces`, and rejected declared names that start with `_`, as Dafny does.
+- Fixed datatype update checks, ordering operand rules, cardinality on types that are not finite collections, and definite assignment in `assume`.
+- Fixed a trigger loop on recursive datatypes, slow checks of large `seq` literals, and the time budget for each VC with in-process Z3.
+- WASM diagnostics include a `severity` field.
+
+## [0.3.1] - 2026-12-21
+
+- Added `@ontoapp/bayleaf`, an npm package with a WebAssembly build for Cloudflare Workers, browsers, Bun, and Node.
+- Added the `--log-format json` verification log with assertion spans and counterexample bindings; `json;LogFileName=-` writes it to stdout.
+- Added prebuilt binaries for `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu`.
+
 ## [0.3.0] - 2026-12-21
 
 - Cold verification is `2.17x` faster than `v0.2.0` (`28.9x` faster than Dafny `4.11.0`, `0.478 s` vs `13.796 s`; `74.6x` warm at `0.185 s`; `35.6x` resolve at `0.158 s`; `16.0x` CLI cold start at `7.3 ms`).
@@ -7,6 +38,13 @@
 - Fixed datatype constructor/destructor name collisions, exact self-result calls in function `ensures` falsely marking functions recursive, opaque `reveal_` constants pulling uncalled axioms into `CheckWellformed`, stale char-index cast types, and `arith.solver=6` fallback for incomplete real arithmetic.
 - Verified `100.0%` parity against upstream Dafny `4.11.0` LitTests (`1769/1769` parse/resolve, `721/721` verify with `0` errors, `45/45` compile/execute on all 6 targets `rs`/`js`/`py`/`go`/`cs`/`java`, `12/12` mutation checks with `0` false accepts, `5/5` CLI smoke checks), plus `575/575` real-world LemmaScript proofs with zero external Z3 or .NET dependencies.
 - Added LemmaScript `PATH` override documentation (global symlink, per-command shim, and GitHub Actions workflow) to `README.md`.
+
+## [0.2.0] - 2026-12-19
+
+- Z3 is bundled in the binary and runs in-process, so no external Z3 installation is necessary.
+- Verification reached `721/721` upstream LitTest parity.
+- The Python, C#, Java, and Go backends reached `45/45` upstream LitTest `comp` parity.
+- Improved related-location and timeout diagnostics to match Dafny.
 
 ## [0.1.0] - 2026-12-18
 

@@ -70,6 +70,7 @@ mod tests {
                 kind: "assertion",
                 is_split_here: false,
                 is_focus: false,
+                is_forced: false,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
         };
@@ -92,6 +93,7 @@ mod tests {
                 kind: "assertion",
                 is_split_here: false,
                 is_focus: false,
+                is_forced: false,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
         };

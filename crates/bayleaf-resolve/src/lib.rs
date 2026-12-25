@@ -14,7 +14,7 @@ pub use model::{datatypes, hir, scope, types, unify};
 use passes::decl_resolve::{
     PendingUnits, check_extends_and_overrides, compute_recursion_sccs, populate_export_member_sigs,
     populate_signatures, refresh_cached_export_views, register_declarations,
-    resolve_all_imports_and_exports, resolve_refinements, resolve_type_synonyms_and_subsets,
+    resolve_all_imports_and_exports, resolve_type_synonyms_and_subsets,
 };
 use passes::stmt_resolve::resolve_all_bodies;
 pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
@@ -27,8 +27,16 @@ pub fn resolve_units(
     units: &[LoadedUnit],
     opts: &DafnyOptions,
 ) -> Result<ResolvedProgram, Vec<Diagnostic>> {
+    if let Some(unit) = units.iter().find(|u| u.file_id.copy() != 0) {
+        let at = Span::new(unit.file_id.source(), 0, 0);
+        return Err(vec![Diagnostic::error(
+            at,
+            "the program has too many files",
+        )]);
+    }
     let mut ctx = ResolverCtx::new();
     ctx.type_system_refresh = opts.type_system_refresh;
+    ctx.general_newtypes = opts.general_newtypes;
     ctx.referrers = opts.referrers;
     ctx.allow_axioms = opts.allow_axioms;
     let mut pending = PendingUnits::new();
@@ -50,9 +58,12 @@ pub fn resolve_units(
         );
     }
 
-    resolve_refinements(&mut ctx, &mut pending, false);
+    let errors = passes::module_dependencies::check_module_dependencies(&ctx, units);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    passes::refine_modules::resolve_refinements(&mut ctx, &mut pending, units, opts);
     resolve_all_imports_and_exports(&mut ctx, &mut pending);
-    resolve_refinements(&mut ctx, &mut pending, true);
     resolve_type_synonyms_and_subsets(&mut ctx, &pending);
     refresh_cached_export_views(&mut ctx);
     populate_signatures(&mut ctx, &pending);
@@ -64,15 +75,27 @@ pub fn resolve_units(
     compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
+    passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
+    passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
     crate::validate::validate_program(&mut ctx, &pending, opts);
+    if ctx.diagnostics.is_empty() {
+        passes::refine_modules::check_replacements(&mut ctx, &pending);
+    }
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
-    ctx.program.warnings = ctx.warnings;
+    let modules = &ctx.program.refining_modules;
+    let locate = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
+        (diagnostics.into_iter())
+            .map(|d| d.with_refining_module(modules))
+            .collect()
+    };
+    let (warnings, errors) = (locate(ctx.warnings), locate(ctx.diagnostics));
+    ctx.program.warnings = warnings;
 
-    if !ctx.diagnostics.is_empty() {
-        return Err(ctx.diagnostics);
+    if !errors.is_empty() {
+        return Err(errors);
     }
 
     Ok(ctx.program)
@@ -93,7 +116,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.ty(&mut s.base);
         fin.ty(&mut s.binder.ty);
         fin.expr(&mut s.constraint);
-        if let TypedWitness::Expr(w) = &mut s.witness {
+        if let Some(w) = s.witness.expr_mut() {
             fin.expr(w);
         }
     }
@@ -102,7 +125,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.tys(&mut n.extends);
         fin.vars(&mut n.binder);
         fin.exprs(&mut n.constraint);
-        if let TypedWitness::Expr(w) = &mut n.witness {
+        if let Some(w) = n.witness.expr_mut() {
             fin.expr(w);
         }
     }
@@ -110,6 +133,8 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.tys(&mut c.extends);
         fin.tys(c.fields.iter_mut().map(|f| &mut f.ty));
         fin.stmts(c.iterator_body.iter_mut().flatten());
+        fin.exprs(c.yield_ensures.iter_mut().map(|s| &mut s.expr));
+        fin.exprs(c.iterator_reads.iter_mut().chain(&mut c.iterator_decreases));
     }
     for t in &mut ctx.program.traits {
         fin.tys(&mut t.extends);
@@ -161,20 +186,6 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
     }
 }
 
-fn collect_proxy_ids(ty: &Ty, out: &mut HashSet<u32>) {
-    match ty {
-        Ty::Proxy(id) => {
-            out.insert(*id);
-        }
-        _ => {
-            let _ = ty.map_children(&mut |c| {
-                collect_proxy_ids(c, out);
-                c.clone()
-            });
-        }
-    }
-}
-
 fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
     match ty {
         Ty::Proxy(id) if !keep.contains(id) => Ty::Int,
@@ -222,7 +233,7 @@ impl<'u> Finalizer<'u> {
     ) -> Self {
         let mut keep = HashSet::new();
         for p in params {
-            collect_proxy_ids(&unifier.resolve(&p.ty), &mut keep);
+            unifier.resolve(&p.ty).collect_proxy_ids(&mut keep);
         }
         Self {
             unifier,

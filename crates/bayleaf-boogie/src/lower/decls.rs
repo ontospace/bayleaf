@@ -167,13 +167,7 @@ impl<'a> ReachBuilder<'a> {
                 }
             }
             Ty::Opaque { id, name, args } => {
-                if let Some(under) = self
-                    .prog
-                    .refined_opaque_tys
-                    .get(id)
-                    .or_else(|| self.prog.synonym_tys.get(id))
-                    .cloned()
-                {
+                if let Some(under) = self.prog.synonym_tys.get(id).cloned() {
                     if matches!(under, Ty::Opaque { id: nid, .. } if nid == *id) {
                         self.defs.opaque_names.insert(name.clone());
                     } else {
@@ -825,51 +819,55 @@ impl<'a> ReachBuilder<'a> {
         }
     }
 
+    fn is_verified(&self, at: bayleaf_core::Span) -> bool {
+        !at.is_copy()
+            && (self.verify_included || !self.prog.included_files.contains(&at.file.source()))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn run(mut self) -> ReachableDefs {
-        let inc_files = &self.prog.included_files;
         for f in &self.prog.functions {
-            if self.verify_included || !f.is_included {
+            if !f.span.is_copy() && (self.verify_included || !f.is_included) {
                 self.enqueue_def(f.id);
             }
         }
         for m in &self.prog.methods {
-            if self.verify_included || !m.is_included {
+            if !m.span.is_copy() && (self.verify_included || !m.is_included) {
                 self.enqueue_def(m.id);
             }
         }
         for c in &self.prog.consts {
-            if self.verify_included || !c.is_included {
+            if !c.span.is_copy() && (self.verify_included || !c.is_included) {
                 self.enqueue_def(c.id);
             }
         }
         for d in &self.prog.datatypes {
-            if self.verify_included || !inc_files.contains(&d.span.file) {
+            if self.is_verified(d.span) {
                 self.enqueue_def(d.id);
             }
         }
         for s in &self.prog.subsets {
-            if self.verify_included || !inc_files.contains(&s.span.file) {
+            if self.is_verified(s.span) {
                 self.enqueue_def(s.id);
             }
         }
         for o in &self.prog.opaques {
-            if self.verify_included || !inc_files.contains(&o.span.file) {
+            if self.is_verified(o.span) {
                 self.enqueue_def(o.id);
             }
         }
         for n in &self.prog.newtypes {
-            if self.verify_included || !inc_files.contains(&n.span.file) {
+            if self.is_verified(n.span) {
                 self.enqueue_def(n.id);
             }
         }
         for c in &self.prog.classes {
-            if self.verify_included || !inc_files.contains(&c.span.file) {
+            if self.is_verified(c.span) {
                 self.enqueue_def(c.id);
             }
         }
         for t in &self.prog.traits {
-            if self.verify_included || !inc_files.contains(&t.span.file) {
+            if self.is_verified(t.span) {
                 self.enqueue_def(t.id);
             }
         }
@@ -965,7 +963,7 @@ impl<'a> ReachBuilder<'a> {
                     let s = &self.prog.subsets[idx];
                     self.visit_ty(&s.base);
                     self.visit_expr(&s.constraint);
-                    if let bayleaf_resolve::TypedWitness::Expr(w) = &s.witness {
+                    if let Some(w) = s.witness.expr() {
                         self.visit_expr(w);
                     }
                 }
@@ -984,7 +982,7 @@ impl<'a> ReachBuilder<'a> {
                     if let Some(c) = &n.constraint {
                         self.visit_expr(c);
                     }
-                    if let bayleaf_resolve::TypedWitness::Expr(w) = &n.witness {
+                    if let Some(w) = n.witness.expr() {
                         self.visit_expr(w);
                     }
                 }
@@ -3479,14 +3477,15 @@ fn emit_witness_wf_proc(
     span: bayleaf_core::Span,
 ) {
     ctx.has_call = false;
-    let is_included = ctx.prog.program.included_files.contains(&file_id);
+    let is_included = ctx.prog.program.included_files.contains(&file_id.source());
     if is_included && !ctx.opts.verify_included_files {
         return;
     }
     let mut cmds = Vec::new();
     match witness {
         bayleaf_resolve::TypedWitness::Star => return,
-        bayleaf_resolve::TypedWitness::Expr(w_expr) => {
+        bayleaf_resolve::TypedWitness::Expr(w_expr)
+        | bayleaf_resolve::TypedWitness::Ghost(w_expr) => {
             let env = HashMap::new();
             let mut wf_guards = Vec::new();
             wf_expr(ctx, w_expr, &env, None, &mut wf_guards);
@@ -3521,7 +3520,7 @@ fn emit_witness_wf_proc(
     if cmds.is_empty() {
         return;
     }
-    ctx.procs.push(BoogieProc {
+    ctx.push_proc(BoogieProc {
         name: format!("CheckWellformed$${boogie_prefix}"),
         verbose_name: format!("{display_name} (well-formedness)"),
         member_name: display_name.to_owned(),
@@ -3669,7 +3668,7 @@ fn emit_const_wf_proc(
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
     emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
     if ctx.has_call || cmds.iter().any(super::stmt::cmd_has_assert) {
-        ctx.procs.push(BoogieProc {
+        ctx.push_proc(BoogieProc {
             name: format!("CheckWellformed$${}", c.boogie_name),
             verbose_name: format!("{} (well-formedness)", c.name),
             member_name: c.name.clone(),
@@ -4929,7 +4928,10 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         emit_trait_dispatch_bridge(ctx, f);
 
         // Well-formedness check procedure
-        if !f.verify_disabled && (!f.is_included || ctx.opts.verify_included_files) {
+        if !f.span.is_copy()
+            && !f.verify_disabled
+            && (!f.is_included || ctx.opts.verify_included_files)
+        {
             emit_proc_wf(ctx, f);
         }
 

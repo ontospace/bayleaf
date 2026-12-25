@@ -1,32 +1,40 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use bayleaf_core::Span;
 use bayleaf_resolve::hir::{
-    ClassHir, ConstHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MapMemberKind, MethodHir,
-    NewtypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
-    TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
-    VarDeclHir,
+    ClassHir, ConstHir, DatatypeCtorHir, DatatypeFieldHir, DatatypeHir, FunctionHir, MapMemberKind,
+    MethodHir, NewtypeHir, TraitHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr,
+    TypedExprKind, TypedMatchCaseExpr, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    TypedWitness, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED,
-    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
-    exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
+    CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED, chain_lefts,
+    compute_abstract_bodyless_callers, decimal_digits, exec_call_args, exec_ctor_args,
+    exec_let_bindings, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
+    is_ghost_stmt_in, is_stable_expr,
 };
+use crate::compile_errors::{Pass, Refusal, keyword};
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_transitive_traits,
+    BinderDomain, CompiledProgram, SearchLimit, SearchSyntax, arrow_depth,
+    binders_type_constraints, choose_grounding_ctor, collect_conjuncts, collect_free_locals,
+    collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
     enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
-    expr_mentions_any_local, expr_uses_this, extract_binder_domain, func_is_callable,
-    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, quantifier_domain_parts,
-    sanitize_ident, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
-    unwrap_single_assign,
+    expr_uses_this, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
+    is_compiled_noop, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
+    owner_type_params, quantifier_domain_parts, sanitize_ident, search_needs_limit,
+    split_binder_guards, split_type_guards, stmts_have_tail_self_call, tail_call_rewrite_args,
+    tail_fn_assign_call, unwrap_single_assign,
 };
+use crate::forall_order::forall_assignment;
+use crate::rust_refusals::is_ghost_witness;
+use crate::target_limits::{feature_error, index_bracket, object_without_constructor, origin_of};
+use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const RUST_CFG: NamingConfig = NamingConfig {
     reserved: RUST_RESERVED,
@@ -66,8 +74,18 @@ pub(crate) struct RustGen<'a> {
     pub(crate) abstract_dead: HashSet<DefId>,
     pub(crate) type_param_defaults: HashMap<u32, String>,
     pub(crate) in_scope_type_params: HashSet<String>,
+    /// The expression for `this`.
     pub(crate) this_override: Option<String>,
+    /// Values of a type parameter change to and from `DafnyObject`, not only by name.
+    pub(crate) erases_type_params: bool,
     tail_target: Option<RustTailTarget>,
+}
+
+impl RustGen<'_> {
+    /// Tells if `this` is the trait object in the copy of a trait member for a type.
+    fn this_is_trait(&self) -> bool {
+        self.this_override.as_deref() == Some("_trait_this.clone()")
+    }
 }
 
 const RUST_PRELUDE: &str = r#"#![allow(unused, non_snake_case, non_camel_case_types, dead_code, unreachable_code, clippy::all)]
@@ -76,7 +94,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::{Add, Div, Mul, Rem, Sub};
+use std::ops::{Add, Div, Mul, Sub};
 use std::rc::Rc;
 
 trait DafnyPrint {
@@ -91,11 +109,13 @@ trait DafnyPrint {
 impl DafnyPrint for bool {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
 }
-impl DafnyPrint for i128 {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
-}
-impl DafnyPrint for u128 {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
+impl DafnyPrint for DafnyInt {
+    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self, self.wide()) {
+            (Self::B(b), _) => f.write_str(&b.to_dec()),
+            (_, v) => write!(f, "{}", v.unwrap_or(0)),
+        }
+    }
 }
 impl DafnyPrint for usize {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self}") }
@@ -136,16 +156,6 @@ fn dafny_default_val<T: Clone + Default + DafnyPrint + 'static>() -> T {
         }
     }
     T::default()
-}
-struct DafnyEscapedStr<'a>(&'a [char]);
-impl DafnyPrint for DafnyEscapedStr<'_> {
-    fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("\"")?;
-        for &ch in self.0 {
-            write_dafny_char_escaped(ch, f)?;
-        }
-        f.write_str("\"")
-    }
 }
 enum DafnyCoState<T> {
     Pending(Rc<dyn Fn() -> T>),
@@ -191,29 +201,26 @@ impl<T: Default> Default for DafnyCo<T> {
 impl<T: Clone + DafnyPrint + 'static> DafnyPrint for DafnyCo<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.force().fmt_dafny(f) }
 }
-impl<T: DafnyPrint> DafnyPrint for Box<T> {
+impl<T: DafnyPrint> DafnyPrint for Rc<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { (**self).fmt_dafny(f) }
 }
 impl<T: DafnyPrint> DafnyPrint for Vec<T> {
+    // Dafny's Rust runtime prints a string without quotes also inside another value.
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[")?;
-        for (i, item) in self.iter().enumerate() {
-            if i > 0 { write!(f, ", ")?; }
-            item.fmt_dafny(f)?;
-        }
-        write!(f, "]")
-    }
-    fn fmt_dafny_raw(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if T::dafny_is_char() {
             for item in self {
                 if let std::option::Option::Some(ch) = item.dafny_as_char() {
                     write!(f, "{ch}")?;
                 }
             }
-            Ok(())
-        } else {
-            self.fmt_dafny(f)
+            return Ok(());
         }
+        write!(f, "[")?;
+        for (i, item) in self.iter().enumerate() {
+            if i > 0 { write!(f, ", ")?; }
+            item.fmt_dafny(f)?;
+        }
+        write!(f, "]")
     }
 }
 impl<T: DafnyPrint> DafnyPrint for BTreeSet<T> {
@@ -298,7 +305,7 @@ impl<'a, T: DafnyPrint> fmt::Display for DafnyFmtRaw<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt_dafny_raw(f) }
 }
 
-const DAFNY_BIG_BASE: u64 = 1_000_000_000;
+// Magnitude in base 2^32, least significant limb first, without leading zero limbs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct DafnyBigInt {
     neg: bool,
@@ -306,6 +313,7 @@ struct DafnyBigInt {
 }
 impl DafnyBigInt {
     fn is_zero(&self) -> bool { self.d.is_empty() }
+    fn is_one(&self) -> bool { !self.neg && self.d == [1] }
     fn norm(mut self) -> Self {
         while self.d.last() == Some(&0) { self.d.pop(); }
         if self.d.is_empty() { self.neg = false; }
@@ -314,26 +322,46 @@ impl DafnyBigInt {
     fn abs(&self) -> Self { Self { neg: false, d: self.d.clone() } }
     fn neg(mut self) -> Self { if !self.d.is_empty() { self.neg = !self.neg; } self }
     fn from_i128(v: i128) -> Self {
-        let neg = v < 0;
         let mut a = v.unsigned_abs();
-        let mut d = Vec::new();
+        let mut d = Vec::with_capacity(4);
         while a > 0 {
-            d.push((a % 1_000_000_000) as u32);
-            a /= 1_000_000_000;
+            d.push(a as u32);
+            a >>= 32;
         }
-        Self { neg, d }.norm()
+        Self { neg: v < 0, d }
+    }
+    fn to_i128(&self) -> std::option::Option<i128> {
+        if self.d.len() > 4 { return std::option::Option::None; }
+        let a = self.d.iter().rev().fold(0_u128, |acc, &l| (acc << 32) | l as u128);
+        if self.neg {
+            if a <= 1_u128 << 127 { std::option::Option::Some((a as i128).wrapping_neg()) } else { std::option::Option::None }
+        } else {
+            i128::try_from(a).ok()
+        }
+    }
+    fn mul_add_small(&mut self, m: u32, a: u32) {
+        let mut carry = a as u64;
+        for l in &mut self.d {
+            let cur = *l as u64 * m as u64 + carry;
+            *l = cur as u32;
+            carry = cur >> 32;
+        }
+        if carry > 0 { self.d.push(carry as u32); }
     }
     fn from_dec(neg: bool, s: &str) -> Self {
-        let t = s.trim_start_matches('0');
-        if t.is_empty() { return Self::default(); }
-        let mut d = Vec::new();
-        let mut end = t.len();
-        while end > 0 {
-            let start = end.saturating_sub(9);
-            d.push(t[start..end].parse::<u32>().unwrap_or(0));
-            end = start;
+        let mut out = Self::default();
+        let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
+        for chunk in digits.chunks(9) {
+            let v = chunk.iter().fold(0_u32, |acc, &x| acc * 10 + x);
+            out.mul_add_small(10_u32.pow(chunk.len() as u32), v);
         }
-        Self { neg, d }.norm()
+        out.neg = neg;
+        out.norm()
+    }
+    fn from_hex(s: &str) -> Self {
+        let mut out = Self::default();
+        for x in s.chars().filter_map(|c| c.to_digit(16)) { out.mul_add_small(16, x); }
+        out.norm()
     }
     fn abs_cmp(&self, o: &Self) -> Ordering {
         self.d.len().cmp(&o.d.len()).then_with(|| self.d.iter().rev().cmp(o.d.iter().rev()))
@@ -344,8 +372,8 @@ impl DafnyBigInt {
         let mut carry = 0_u64;
         for i in 0..n {
             let sum = carry + a.get(i).copied().unwrap_or(0) as u64 + b.get(i).copied().unwrap_or(0) as u64;
-            out.push((sum % DAFNY_BIG_BASE) as u32);
-            carry = sum / DAFNY_BIG_BASE;
+            out.push(sum as u32);
+            carry = sum >> 32;
         }
         if carry > 0 { out.push(carry as u32); }
         out
@@ -355,7 +383,7 @@ impl DafnyBigInt {
         let mut borrow = 0_i64;
         for i in 0..a.len() {
             let mut diff = a[i] as i64 - b.get(i).copied().unwrap_or(0) as i64 - borrow;
-            if diff < 0 { diff += DAFNY_BIG_BASE as i64; borrow = 1; } else { borrow = 0; }
+            if diff < 0 { diff += 1 << 32; borrow = 1; } else { borrow = 0; }
             out.push(diff as u32);
         }
         out
@@ -372,79 +400,139 @@ impl DafnyBigInt {
         }
     }
     fn sub(&self, o: &Self) -> Self { self.add(&o.clone().neg()) }
-    fn mul_u64(&self, m: u64) -> Self {
-        if m == 0 || self.is_zero() { return Self::default(); }
-        let mut out = Vec::with_capacity(self.d.len() + 2);
-        let mut carry = 0_u64;
-        for &l in &self.d {
-            let cur = l as u64 * m + carry;
-            out.push((cur % DAFNY_BIG_BASE) as u32);
-            carry = cur / DAFNY_BIG_BASE;
-        }
-        while carry > 0 { out.push((carry % DAFNY_BIG_BASE) as u32); carry /= DAFNY_BIG_BASE; }
-        Self { neg: self.neg, d: out }.norm()
-    }
     fn mul(&self, o: &Self) -> Self {
         if self.is_zero() || o.is_zero() { return Self::default(); }
-        let mut acc = vec![0_u128; self.d.len() + o.d.len()];
+        let mut d = vec![0_u32; self.d.len() + o.d.len()];
         for (i, &a) in self.d.iter().enumerate() {
+            let mut carry = 0_u64;
             for (j, &b) in o.d.iter().enumerate() {
-                acc[i + j] += a as u128 * b as u128;
+                let cur = a as u64 * b as u64 + d[i + j] as u64 + carry;
+                d[i + j] = cur as u32;
+                carry = cur >> 32;
             }
+            d[i + o.d.len()] = carry as u32;
         }
-        let mut d = Vec::with_capacity(acc.len() + 1);
-        let mut carry = 0_u128;
-        for v in acc {
-            let cur = v + carry;
-            d.push((cur % DAFNY_BIG_BASE as u128) as u32);
-            carry = cur / DAFNY_BIG_BASE as u128;
-        }
-        while carry > 0 { d.push((carry % DAFNY_BIG_BASE as u128) as u32); carry /= DAFNY_BIG_BASE as u128; }
         Self { neg: self.neg != o.neg, d }.norm()
     }
     fn div_u32(&self, m: u32) -> (Self, u32) {
         let mut q = vec![0_u32; self.d.len()];
         let mut rem = 0_u64;
         for (i, &l) in self.d.iter().enumerate().rev() {
-            let cur = rem * DAFNY_BIG_BASE + l as u64;
+            let cur = (rem << 32) | l as u64;
             q[i] = (cur / m as u64) as u32;
             rem = cur % m as u64;
         }
         (Self { neg: self.neg, d: q }.norm(), rem as u32)
     }
+    // Quotient and remainder of two numbers that are not negative (Knuth, algorithm D).
     fn div_rem_pos(a: &Self, b: &Self) -> (Self, Self) {
+        assert!(!b.is_zero(), "attempt to divide by zero");
         if a.abs_cmp(b) == Ordering::Less { return (Self::default(), a.clone()); }
-        let mut q = vec![0_u32; a.d.len()];
-        let mut r = Self::default();
-        for i in (0..a.d.len()).rev() {
-            if !r.is_zero() || a.d[i] != 0 { r.d.insert(0, a.d[i]); }
-            let mut lo = 0_u64;
-            let mut hi = DAFNY_BIG_BASE - 1;
-            let mut best = 0_u32;
-            while lo <= hi {
-                let mid = (lo + hi) / 2;
-                if b.mul_u64(mid).abs_cmp(&r) != Ordering::Greater {
-                    best = mid as u32;
-                    lo = mid + 1;
-                } else if mid == 0 { break; } else { hi = mid - 1; }
-            }
-            if best > 0 { r = r.sub(&b.mul_u64(best as u64)); }
-            q[i] = best;
+        if b.d.len() == 1 {
+            let (q, r) = a.div_u32(b.d[0]);
+            return (q, Self { neg: false, d: vec![r] }.norm());
         }
-        (Self { neg: false, d: q }.norm(), r)
+        let n = b.d.len();
+        let sh = b.d[n - 1].leading_zeros();
+        let v = b.shl(sh as usize).d;
+        let mut u = a.shl(sh as usize).d;
+        if u.len() == a.d.len() { u.push(0); }
+        let m = u.len() - n - 1;
+        let mut q = vec![0_u32; m + 1];
+        for j in (0..=m).rev() {
+            let num = ((u[j + n] as u64) << 32) | u[j + n - 1] as u64;
+            let mut qhat = num / v[n - 1] as u64;
+            let mut rhat = num % v[n - 1] as u64;
+            while qhat >> 32 != 0 || qhat * v[n - 2] as u64 > ((rhat << 32) | u[j + n - 2] as u64) {
+                qhat -= 1;
+                rhat += v[n - 1] as u64;
+                if rhat >> 32 != 0 { break; }
+            }
+            let mut borrow = 0_i64;
+            let mut carry = 0_u64;
+            for i in 0..n {
+                let p = qhat * v[i] as u64 + carry;
+                carry = p >> 32;
+                let t = u[i + j] as i64 - borrow - (p as u32) as i64;
+                u[i + j] = t as u32;
+                borrow = i64::from(t < 0);
+            }
+            let t = u[j + n] as i64 - borrow - carry as i64;
+            u[j + n] = t as u32;
+            if t < 0 {
+                qhat -= 1;
+                let mut c = 0_u64;
+                for i in 0..n {
+                    let s = u[i + j] as u64 + v[i] as u64 + c;
+                    u[i + j] = s as u32;
+                    c = s >> 32;
+                }
+                u[j + n] = u[j + n].wrapping_add(c as u32);
+            }
+            q[j] = qhat as u32;
+        }
+        (Self { neg: false, d: q }.norm(), Self { neg: false, d: u }.norm().shr(sh as usize))
+    }
+    // Euclidean quotient and remainder: the remainder is never negative.
+    fn div_rem_euclid(&self, o: &Self) -> (Self, Self) {
+        let (q, r) = Self::div_rem_pos(&self.abs(), &o.abs());
+        let q = if self.neg == o.neg { q } else { q.neg() };
+        if !self.neg || r.is_zero() { return (q, r); }
+        let one = Self::from_i128(1);
+        let q = if o.neg { q.add(&one) } else { q.sub(&one) };
+        (q, o.abs().sub(&r))
+    }
+    fn gcd(&self, o: &Self) -> Self {
+        let (mut a, mut b) = (self.abs(), o.abs());
+        while !b.is_zero() {
+            let r = Self::div_rem_pos(&a, &b).1;
+            a = b;
+            b = r;
+        }
+        a
+    }
+    fn shl(&self, n: usize) -> Self {
+        if self.is_zero() { return Self::default(); }
+        let (limbs, bits) = (n / 32, n % 32);
+        let mut d = vec![0_u32; limbs];
+        let mut carry = 0_u32;
+        for &l in &self.d {
+            let cur = (l as u64) << bits;
+            d.push(cur as u32 | carry);
+            carry = (cur >> 32) as u32;
+        }
+        d.push(carry);
+        Self { neg: self.neg, d }.norm()
+    }
+    // Shift of a number that is not negative.
+    fn shr(&self, n: usize) -> Self {
+        let (limbs, bits) = (n / 32, n % 32);
+        let mut d = Vec::with_capacity(self.d.len());
+        for i in limbs..self.d.len() {
+            let hi = self.d.get(i + 1).copied().unwrap_or(0) as u64;
+            d.push((((hi << 32) | self.d[i] as u64) >> bits) as u32);
+        }
+        Self { neg: false, d }.norm()
+    }
+    fn bitop(&self, o: &Self, f: fn(u32, u32) -> u32) -> Self {
+        let n = self.d.len().max(o.d.len());
+        let at = |v: &Self, i: usize| v.d.get(i).copied().unwrap_or(0);
+        Self { neg: false, d: (0..n).map(|i| f(at(self, i), at(o, i))).collect() }.norm()
     }
     fn to_dec(&self) -> String {
         if self.is_zero() { return "0".to_owned(); }
+        let mut parts = Vec::new();
+        let mut cur = self.abs();
+        while !cur.is_zero() {
+            let (q, r) = cur.div_u32(1_000_000_000);
+            parts.push(r);
+            cur = q;
+        }
         let mut s = if self.neg { "-".to_owned() } else { String::new() };
-        for (idx, &l) in self.d.iter().rev().enumerate() {
+        for (idx, l) in parts.iter().rev().enumerate() {
             if idx == 0 { s.push_str(&l.to_string()); } else { s.push_str(&format!("{l:09}")); }
         }
         s
-    }
-    fn to_u128(&self) -> u128 {
-        let mut acc = 0_u128;
-        for &l in self.d.iter().rev() { acc = acc.saturating_mul(1_000_000_000).saturating_add(l as u128); }
-        acc
     }
 }
 impl PartialOrd for DafnyBigInt {
@@ -457,53 +545,276 @@ impl Ord for DafnyBigInt {
     }
 }
 
-#[derive(Clone, Debug)]
-struct DafnyReal { num: DafnyBigInt, den: DafnyBigInt }
-impl Default for DafnyReal {
-    fn default() -> Self { Self::from_i128(0) }
+// An integer of any size. `S` holds each value that fits in an `i64`, `M` each other value that
+// fits in an `i128`, and `B` only the values that do not fit in an `i128`. The enum must stay
+// small, because most values are in `S`.
+#[derive(Debug)]
+enum DafnyInt {
+    S(i64),
+    M(Box<i128>),
+    B(Rc<DafnyBigInt>),
 }
-impl DafnyReal {
-    fn new(mut num: DafnyBigInt, mut den: DafnyBigInt) -> Self {
-        if den.neg { num = num.neg(); den = den.neg(); }
-        Self { num, den }
+impl Clone for DafnyInt {
+    #[inline(always)]
+    fn clone(&self) -> Self { if let Self::S(v) = self { Self::S(*v) } else { self.clone_slow() } }
+}
+impl DafnyInt {
+    #[cold]
+    #[inline(never)]
+    fn clone_slow(&self) -> Self {
+        match self {
+            Self::S(v) => Self::S(*v),
+            Self::M(v) => Self::M(v.clone()),
+            Self::B(v) => Self::B(v.clone()),
+        }
     }
+    #[cold]
+    #[inline(never)]
+    fn medium(v: i128) -> Self { Self::M(Box::new(v)) }
+    #[inline(always)]
     fn from_i128(v: i128) -> Self {
-        Self { num: DafnyBigInt::from_i128(v), den: DafnyBigInt::from_i128(1) }
+        if v as i64 as i128 == v { Self::S(v as i64) } else { Self::medium(v) }
     }
-    fn from_str(s: &str) -> Self {
-        let clean: String = s.chars().filter(|&c| c != '_').collect();
-        let (neg, body) = clean.strip_prefix('-').map_or((false, clean.as_str()), |r| (true, r));
-        let (ip, fp_raw) = body.split_once('.').unwrap_or((body, ""));
-        let fp = fp_raw.trim_end_matches('0');
-        let digits = format!("{}{}", if ip.is_empty() { "0" } else { ip }, fp);
-        let num = DafnyBigInt::from_dec(neg, &digits);
-        let mut den_s = String::with_capacity(fp.len() + 1);
-        den_s.push('1');
-        for _ in 0..fp.len() { den_s.push('0'); }
-        Self { num, den: DafnyBigInt::from_dec(false, &den_s) }
+    #[inline(always)]
+    fn wide(&self) -> std::option::Option<i128> {
+        match self {
+            Self::S(v) => std::option::Option::Some(*v as i128),
+            Self::M(v) => std::option::Option::Some(**v),
+            Self::B(_) => std::option::Option::None,
+        }
     }
-    fn norm(self) -> Self { if self.num.is_zero() { Self::default() } else { self } }
-    fn is_integer(&self) -> bool {
-        if self.num.is_zero() { return true; }
-        let (_, r) = DafnyBigInt::div_rem_pos(&self.num.abs(), &self.den.abs());
-        r.is_zero()
+    fn from_big(v: DafnyBigInt) -> Self {
+        match v.to_i128() {
+            std::option::Option::Some(s) => Self::from_i128(s),
+            std::option::Option::None => Self::B(Rc::new(v)),
+        }
     }
-    fn floor_i128(&self) -> i128 {
-        let (q, r) = DafnyBigInt::div_rem_pos(&self.num.abs(), &self.den.abs());
-        let neg = self.num.neg != self.den.neg;
-        if neg {
-            let v = q.to_u128();
-            let adj = if r.is_zero() { v } else { v + 1 };
-            -(adj as i128)
-        } else {
-            q.to_u128() as i128
+    fn dec(s: &str) -> Self { Self::from_big(DafnyBigInt::from_dec(false, s)) }
+    fn hex(s: &str) -> Self { Self::from_big(DafnyBigInt::from_hex(s)) }
+    #[inline(always)]
+    fn len_of(n: usize) -> Self { Self::S(n as i64) }
+    fn pow2(w: usize) -> Self {
+        if w < 127 { Self::from_i128(1 << w) } else { Self::from_big(DafnyBigInt::from_i128(1).shl(w)) }
+    }
+    fn to_big(&self) -> DafnyBigInt {
+        match (self, self.wide()) {
+            (_, std::option::Option::Some(v)) => DafnyBigInt::from_i128(v),
+            (Self::B(b), _) => (**b).clone(),
+            _ => unreachable!(),
+        }
+    }
+    fn is_neg(&self) -> bool {
+        match self {
+            Self::S(v) => *v < 0,
+            Self::M(v) => **v < 0,
+            Self::B(b) => b.neg,
+        }
+    }
+    #[inline(always)]
+    fn div_euclid(self, o: Self) -> Self {
+        if let (Self::S(a), Self::S(b)) = (&self, &o) {
+            if *b > 0 { return Self::S(a.div_euclid(*b)); }
+        }
+        self.div_slow(o)
+    }
+    #[inline(always)]
+    fn rem_euclid(self, o: Self) -> Self {
+        if let (Self::S(a), Self::S(b)) = (&self, &o) {
+            if *b > 0 { return Self::S(a.rem_euclid(*b)); }
+        }
+        self.rem_slow(o)
+    }
+    #[inline(never)]
+    fn div_slow(self, o: Self) -> Self {
+        if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+            assert!(b != 0, "attempt to divide by zero");
+            if let std::option::Option::Some(q) = a.checked_div_euclid(b) { return Self::from_i128(q); }
+        }
+        Self::from_big(self.to_big().div_rem_euclid(&o.to_big()).0)
+    }
+    #[inline(never)]
+    fn rem_slow(self, o: Self) -> Self {
+        if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+            assert!(b != 0, "attempt to calculate the remainder with a divisor of zero");
+            return Self::from_i128(a.checked_rem_euclid(b).unwrap_or(0));
+        }
+        Self::from_big(self.to_big().div_rem_euclid(&o.to_big()).1)
+    }
+    #[inline(never)]
+    fn cmp_slow(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (Self::B(a), Self::B(b)) => a.cmp(b),
+            (_, Self::B(b)) => if b.neg { Ordering::Greater } else { Ordering::Less },
+            (Self::B(a), _) => if a.neg { Ordering::Less } else { Ordering::Greater },
+            _ => self.wide().cmp(&o.wide()),
+        }
+    }
+    // The value modulo 2^w.
+    #[inline(always)]
+    fn bv(self, w: usize) -> Self {
+        if let (Self::S(v), true) = (&self, w < 63) { return Self::S(v & ((1 << w) - 1)); }
+        self.bv_slow(w)
+    }
+    #[inline(never)]
+    fn bv_slow(self, w: usize) -> Self {
+        if let std::option::Option::Some(v) = self.wide() {
+            if w < 127 { return Self::from_i128(v & ((1 << w) - 1)); }
+            if v >= 0 { return self; }
+        }
+        self.rem_euclid(Self::pow2(w))
+    }
+    fn bv_not(self, w: usize) -> Self { Self::pow2(w) - Self::S(1) - self }
+    fn bv_shl(self, n: Self, w: usize) -> Self {
+        let n = usize::try_from(n).unwrap_or(w);
+        if n >= w { return Self::S(0); }
+        if let (std::option::Option::Some(v), true) = (self.wide(), w < 127) {
+            return Self::from_i128((v << n) & ((1 << w) - 1));
+        }
+        Self::from_big(self.to_big().shl(n)).bv(w)
+    }
+    fn bv_shr(self, n: Self) -> Self {
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
+        match (&self, self.wide()) {
+            (_, std::option::Option::Some(v)) => Self::from_i128(if n < 128 { v >> n } else { 0 }),
+            (Self::B(b), _) => Self::from_big(b.shr(n)),
+            _ => unreachable!(),
         }
     }
 }
-impl PartialEq for DafnyReal {
-    fn eq(&self, other: &Self) -> bool { self.num.mul(&other.den) == other.num.mul(&self.den) }
+#[inline(always)]
+fn dafny_div(a: DafnyInt, b: DafnyInt) -> DafnyInt { a.div_euclid(b) }
+#[inline(always)]
+fn dafny_mod(a: DafnyInt, b: DafnyInt) -> DafnyInt { a.rem_euclid(b) }
+impl Default for DafnyInt {
+    #[inline(always)]
+    fn default() -> Self { Self::S(0) }
 }
-impl Eq for DafnyReal {}
+impl PartialEq for DafnyInt {
+    #[inline(always)]
+    fn eq(&self, o: &Self) -> bool {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a == b } else { self.cmp_slow(o) == Ordering::Equal }
+    }
+}
+impl Eq for DafnyInt {}
+impl PartialOrd for DafnyInt {
+    #[inline(always)]
+    fn partial_cmp(&self, o: &Self) -> std::option::Option<Ordering> { std::option::Option::Some(self.cmp(o)) }
+    #[inline(always)]
+    fn lt(&self, o: &Self) -> bool {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a < b } else { self.cmp_slow(o).is_lt() }
+    }
+    #[inline(always)]
+    fn le(&self, o: &Self) -> bool {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a <= b } else { self.cmp_slow(o).is_le() }
+    }
+    #[inline(always)]
+    fn gt(&self, o: &Self) -> bool { o < self }
+    #[inline(always)]
+    fn ge(&self, o: &Self) -> bool { o <= self }
+}
+impl Ord for DafnyInt {
+    #[inline(always)]
+    fn cmp(&self, o: &Self) -> Ordering {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a.cmp(b) } else { self.cmp_slow(o) }
+    }
+}
+macro_rules! impl_dafny_int_arith {
+    ($($tr:ident, $f:ident, $checked:ident, $slow:ident);+) => {
+        $(impl DafnyInt {
+            #[inline(never)]
+            fn $slow(self, o: Self) -> Self {
+                if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+                    if let std::option::Option::Some(r) = a.$checked(b) { return Self::from_i128(r); }
+                }
+                Self::from_big(DafnyBigInt::$f(&self.to_big(), &o.to_big()))
+            }
+        }
+        impl std::ops::$tr for DafnyInt {
+            type Output = Self;
+            #[inline(always)]
+            fn $f(self, o: Self) -> Self {
+                if let (Self::S(a), Self::S(b)) = (&self, &o) {
+                    if let std::option::Option::Some(r) = a.$checked(*b) { return Self::S(r); }
+                }
+                self.$slow(o)
+            }
+        })+
+    };
+}
+impl_dafny_int_arith!(Add, add, checked_add, add_slow; Sub, sub, checked_sub, sub_slow; Mul, mul, checked_mul, mul_slow);
+macro_rules! impl_dafny_int_bits {
+    ($($tr:ident, $f:ident, $op:tt);+) => {
+        $(impl std::ops::$tr for DafnyInt {
+            type Output = Self;
+            #[inline(always)]
+            fn $f(self, o: Self) -> Self {
+                if let (Self::S(a), Self::S(b)) = (&self, &o) { return Self::S(a $op b); }
+                if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+                    return Self::from_i128(a $op b);
+                }
+                Self::from_big(self.to_big().bitop(&o.to_big(), |a, b| a $op b))
+            }
+        })+
+    };
+}
+impl_dafny_int_bits!(BitAnd, bitand, &; BitOr, bitor, |; BitXor, bitxor, ^);
+impl std::ops::Neg for DafnyInt {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self { Self::S(0) - self }
+}
+impl std::ops::AddAssign for DafnyInt {
+    #[inline(always)]
+    fn add_assign(&mut self, o: Self) { *self = std::mem::take(self) + o; }
+}
+impl std::ops::SubAssign for DafnyInt {
+    #[inline(always)]
+    fn sub_assign(&mut self, o: Self) { *self = std::mem::take(self) - o; }
+}
+impl TryFrom<DafnyInt> for usize {
+    type Error = ();
+    #[inline(always)]
+    fn try_from(v: DafnyInt) -> std::result::Result<Self, ()> {
+        if let DafnyInt::S(s) = v { return Self::try_from(s).map_err(|_| ()); }
+        v.wide().and_then(|w| Self::try_from(w).ok()).ok_or(())
+    }
+}
+impl TryFrom<DafnyInt> for u32 {
+    type Error = ();
+    #[inline(always)]
+    fn try_from(v: DafnyInt) -> std::result::Result<Self, ()> {
+        if let DafnyInt::S(s) = v { Self::try_from(s).map_err(|_| ()) } else { std::result::Result::Err(()) }
+    }
+}
+
+// A rational number in lowest terms with a positive denominator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DafnyReal { num: DafnyBigInt, den: DafnyBigInt }
+impl Default for DafnyReal {
+    fn default() -> Self { Self::from_int(DafnyInt::S(0)) }
+}
+impl DafnyReal {
+    fn new(mut num: DafnyBigInt, mut den: DafnyBigInt) -> Self {
+        assert!(!den.is_zero(), "attempt to divide by zero");
+        if den.neg { num = num.neg(); den = den.neg(); }
+        if den.is_one() { return Self { num, den }; }
+        let g = num.gcd(&den);
+        if g.is_one() { return Self { num, den }; }
+        let q = DafnyBigInt::div_rem_pos(&num.abs(), &g).0;
+        Self { num: if num.neg { q.neg() } else { q }, den: DafnyBigInt::div_rem_pos(&den, &g).0 }
+    }
+    fn from_int(v: DafnyInt) -> Self {
+        Self { num: v.to_big(), den: DafnyBigInt::from_i128(1) }
+    }
+    fn pow10(n: usize) -> DafnyBigInt { DafnyBigInt::from_dec(false, &format!("1{}", "0".repeat(n))) }
+    fn from_str(s: &str) -> Self {
+        let clean: String = s.chars().filter(|&c| c != '_').collect();
+        let (ip, fp) = clean.split_once('.').unwrap_or((clean.as_str(), ""));
+        Self::new(DafnyBigInt::from_dec(false, &format!("{ip}{fp}")), Self::pow10(fp.len()))
+    }
+    fn is_integer(&self) -> bool { self.den.is_one() }
+    fn floor(&self) -> DafnyInt { DafnyInt::from_big(self.num.div_rem_euclid(&self.den).0) }
+}
 impl PartialOrd for DafnyReal {
     fn partial_cmp(&self, other: &Self) -> std::option::Option<Ordering> { std::option::Option::Some(self.cmp(other)) }
 }
@@ -513,17 +824,12 @@ impl Ord for DafnyReal {
 impl Add for DafnyReal {
     type Output = Self;
     fn add(self, r: Self) -> Self {
-        if self.den == r.den { return Self::new(self.num.add(&r.num), self.den); }
-        let (q1, rem1) = DafnyBigInt::div_rem_pos(&r.den, &self.den);
-        if rem1.is_zero() { return Self::new(self.num.mul(&q1).add(&r.num), r.den); }
-        let (q2, rem2) = DafnyBigInt::div_rem_pos(&self.den, &r.den);
-        if rem2.is_zero() { return Self::new(self.num.add(&r.num.mul(&q2)), self.den); }
         Self::new(self.num.mul(&r.den).add(&r.num.mul(&self.den)), self.den.mul(&r.den))
     }
 }
 impl Sub for DafnyReal {
     type Output = Self;
-    fn sub(self, r: Self) -> Self { self.add(Self::new(r.num.neg(), r.den)) }
+    fn sub(self, r: Self) -> Self { self + -r }
 }
 impl Mul for DafnyReal {
     type Output = Self;
@@ -533,38 +839,29 @@ impl Div for DafnyReal {
     type Output = Self;
     fn div(self, r: Self) -> Self { Self::new(self.num.mul(&r.den), self.den.mul(&r.num)) }
 }
-impl Rem for DafnyReal { type Output = Self; fn rem(self, _r: Self) -> Self { self } }
 impl std::ops::Neg for DafnyReal {
     type Output = Self;
-    fn neg(self) -> Self { Self::new(self.num.neg(), self.den) }
+    fn neg(self) -> Self { Self { num: self.num.neg(), den: self.den } }
 }
 impl DafnyPrint for DafnyReal {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.num.is_zero() { return f.write_str("0.0"); }
-        let one = DafnyBigInt::from_i128(1);
-        if self.den == one { return write!(f, "{}.0", self.num.to_dec()); }
+        if self.den.is_one() { return write!(f, "{}.0", self.num.to_dec()); }
         let mut d = self.den.clone();
-        let (mut p2, mut p5) = (0_usize, 0_usize);
-        loop {
-            let (q, r) = d.div_u32(2);
-            if r == 0 { d = q; p2 += 1; } else { break; }
-        }
-        loop {
-            let (q, r) = d.div_u32(5);
-            if r == 0 { d = q; p5 += 1; } else { break; }
-        }
-        if d != one {
+        let mut strip = |p: u32| {
+            let mut n = 0_usize;
+            loop {
+                let (q, r) = d.div_u32(p);
+                if r != 0 { return n; }
+                d = q;
+                n += 1;
+            }
+        };
+        let k = strip(2).max(strip(5));
+        if !d.is_one() {
             return write!(f, "({}.0 / {}.0)", self.num.to_dec(), self.den.to_dec());
         }
-        let k = p2.max(p5);
-        let mut scaled = self.num.abs();
-        for _ in 0..(k - p2) { scaled = scaled.mul_u64(2); }
-        for _ in 0..(k - p5) { scaled = scaled.mul_u64(5); }
-        let mut dec = scaled.to_dec();
-        if dec.len() <= k {
-            let zeros = "0".repeat(k + 1 - dec.len());
-            dec = format!("{zeros}{dec}");
-        }
+        let scaled = DafnyBigInt::div_rem_pos(&self.num.abs().mul(&Self::pow10(k)), &self.den).0;
+        let dec = format!("{:0>w$}", scaled.to_dec(), w = k + 1);
         let cut = dec.len() - k;
         let sign = if self.num.neg { "-" } else { "" };
         write!(f, "{sign}{}.{}", &dec[..cut], &dec[cut..])
@@ -581,15 +878,15 @@ impl<T: 'static> DafnyClassName for Vec<T> {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct DafnyMdArray<T> {
-    dims: Vec<i128>,
+    dims: Vec<DafnyInt>,
     data: Vec<T>,
 }
 impl<T> DafnyMdArray<T> {
-    fn index(&self, idxs: &[i128]) -> usize {
+    fn index(&self, idxs: &[DafnyInt]) -> usize {
         let mut off = 0_usize;
         for (i, d) in idxs.iter().zip(self.dims.iter()) {
-            off = off * usize::try_from(*d).unwrap_or(0)
-                + usize::try_from(*i).expect("array index");
+            off = off * usize::try_from(d.clone()).unwrap_or(0)
+                + usize::try_from(i.clone()).expect("array index");
         }
         off
     }
@@ -692,62 +989,43 @@ impl<F: ?Sized> Default for DafnyFn<F> {
     fn default() -> Self { Self::null() }
 }
 
+// The multiplicity of each element, which is always positive.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct DafnyMultiSet<T: Ord + Clone>(BTreeMap<T, i128>);
+struct DafnyMultiSet<T: Ord + Clone>(BTreeMap<T, DafnyInt>);
 impl<T: Ord + Clone> DafnyMultiSet<T> {
     fn new() -> Self { Self(BTreeMap::new()) }
     fn from_vec(v: Vec<T>) -> Self {
         let mut m = BTreeMap::new();
-        for x in v { *m.entry(x).or_insert(0) += 1; }
+        for x in v { *m.entry(x).or_insert(DafnyInt::S(0)) += DafnyInt::S(1); }
         Self(m)
     }
-    fn from_set(s: BTreeSet<T>) -> Self {
-        let mut m = BTreeMap::new();
-        for x in s { m.insert(x, 1); }
-        Self(m)
-    }
-    fn len(&self) -> i128 { self.0.values().sum() }
-    fn contains(&self, k: &T) -> bool { self.0.get(k).copied().unwrap_or(0) > 0 }
-    fn count(&self, k: &T) -> i128 { self.0.get(k).copied().unwrap_or(0) }
-    fn update(mut self, k: T, cnt: i128) -> Self {
-        if cnt <= 0 { self.0.remove(&k); } else { self.0.insert(k, cnt); }
-        self
-    }
+    fn from_set(s: BTreeSet<T>) -> Self { Self(s.into_iter().map(|x| (x, DafnyInt::S(1))).collect()) }
+    fn len(&self) -> DafnyInt { self.0.values().cloned().fold(DafnyInt::S(0), |a, b| a + b) }
+    fn contains(&self, k: &T) -> bool { self.0.contains_key(k) }
+    fn count(&self, k: &T) -> DafnyInt { self.0.get(k).cloned().unwrap_or_default() }
     fn union(&self, other: &Self) -> Self {
         let mut m = self.0.clone();
-        for (k, v) in &other.0 { *m.entry(k.clone()).or_insert(0) += v; }
+        for (k, v) in &other.0 { *m.entry(k.clone()).or_default() += v.clone(); }
         Self(m)
     }
     fn inter(&self, other: &Self) -> Self {
-        let mut m = BTreeMap::new();
-        for (k, &v) in &self.0 {
-            let mn = v.min(other.count(k));
-            if mn > 0 { m.insert(k.clone(), mn); }
-        }
-        Self(m)
+        let common = self.0.iter().filter(|(k, _)| other.contains(k));
+        Self(common.map(|(k, v)| (k.clone(), v.clone().min(other.count(k)))).collect())
     }
     fn diff(&self, other: &Self) -> Self {
-        let mut m = BTreeMap::new();
-        for (k, &v) in &self.0 {
-            let rem = v - other.count(k);
-            if rem > 0 { m.insert(k.clone(), rem); }
-        }
-        Self(m)
+        let rest = self.0.iter().map(|(k, v)| (k.clone(), v.clone() - other.count(k)));
+        Self(rest.filter(|(_, n)| *n > DafnyInt::S(0)).collect())
     }
-    fn is_disjoint(&self, other: &Self) -> bool {
-        self.0.iter().all(|(k, &cnt)| cnt == 0 || other.count(k) == 0)
-    }
+    fn is_disjoint(&self, other: &Self) -> bool { self.0.keys().all(|k| !other.contains(k)) }
     fn is_submultiset(&self, other: &Self) -> bool {
-        self.0.iter().all(|(k, &v)| v <= other.count(k))
+        self.0.iter().all(|(k, v)| *v <= other.count(k))
     }
     fn is_proper_submultiset(&self, other: &Self) -> bool {
         self.len() < other.len() && self.is_submultiset(other)
     }
     fn map_keys<U: Ord + Clone>(&self, f: impl Fn(&T) -> U) -> DafnyMultiSet<U> {
         let mut m = BTreeMap::new();
-        for (k, &cnt) in &self.0 {
-            if cnt > 0 { *m.entry(f(k)).or_insert(0) += cnt; }
-        }
+        for (k, cnt) in &self.0 { *m.entry(f(k)).or_insert(DafnyInt::S(0)) += cnt.clone(); }
         DafnyMultiSet(m)
     }
 }
@@ -755,30 +1033,29 @@ impl<T: Ord + Clone + DafnyPrint> DafnyPrint for DafnyMultiSet<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "multiset{{")?;
         let mut first = true;
-        for (k, &cnt) in &self.0 {
-            for _ in 0..cnt {
+        for (k, cnt) in &self.0 {
+            let mut n = DafnyInt::S(0);
+            while n < *cnt {
                 if !first { write!(f, ", ")?; }
                 first = false;
                 k.fmt_dafny(f)?;
+                n += DafnyInt::S(1);
             }
         }
         write!(f, "}}")
     }
 }
 
-fn dafny_div(a: i128, b: i128) -> i128 { a.div_euclid(b) }
-fn dafny_mod(a: i128, b: i128) -> i128 { a.rem_euclid(b) }
-
 fn dafny_seq_concat<T: Clone>(mut a: Vec<T>, b: Vec<T>) -> Vec<T> {
     a.extend(b);
     a
 }
-fn dafny_seq_slice<T: Clone>(v: &[T], start: i128, end: i128) -> Vec<T> {
-    let s = usize::try_from(start.max(0)).unwrap_or(0).min(v.len());
-    let e = usize::try_from(end.max(0)).unwrap_or(v.len()).min(v.len());
-    if e < s { Vec::new() } else { v[s..e].to_vec() }
+fn dafny_seq_slice<T: Clone>(v: &[T], start: DafnyInt, end: std::option::Option<DafnyInt>) -> Vec<T> {
+    let s = usize::try_from(start).expect("slice start");
+    let e = end.map_or(v.len(), |e| usize::try_from(e).expect("slice end"));
+    v[s..e].to_vec()
 }
-fn dafny_seq_update<T: Clone>(mut v: Vec<T>, idx: i128, val: T) -> Vec<T> {
+fn dafny_seq_update<T: Clone>(mut v: Vec<T>, idx: DafnyInt, val: T) -> Vec<T> {
     let i = usize::try_from(idx).expect("seq index out of bounds");
     v[i] = val;
     v
@@ -810,20 +1087,50 @@ fn dafny_map_update<K: Ord + Clone, V: Clone>(mut m: BTreeMap<K, V>, k: K, v: V)
 ///
 /// # Errors
 /// Returns an error if an unsupported target construct is encountered.
-pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String, String> {
-    let mut g = RustGen {
-        ctx: CodegenCtx::new(cp, RUST_CFG),
-        unicode_char: opts.unicode_char,
-        impl_kind: ImplKind::None,
-        owner_def_id: None,
-        ghost_locals: HashSet::new(),
-        hoisted_locals: HashMap::new(),
-        abstract_dead: compute_abstract_bodyless_callers(cp),
-        type_param_defaults: HashMap::new(),
-        in_scope_type_params: HashSet::new(),
-        this_override: None,
-        tail_target: None,
-    };
+pub fn emit_rust(
+    cp: &CompiledProgram<'_>,
+    opts: &CodegenOptions,
+    refusals: &mut Vec<Refusal>,
+) -> Result<String, String> {
+    let mut g = new_rust_gen(cp, opts);
+    let generated = emit_program(&mut g, opts);
+    refusals.append(&mut g.ctx.refusals.borrow_mut());
+    // Dafny also compiles the parts of included files that the program does not use.
+    let functions = cp
+        .program
+        .functions
+        .iter()
+        .filter(|f| f.is_included)
+        .map(|f| f.id);
+    let methods = cp
+        .program
+        .methods
+        .iter()
+        .filter(|m| m.is_included)
+        .map(|m| m.id);
+    let consts = cp
+        .program
+        .consts
+        .iter()
+        .filter(|c| c.is_included)
+        .map(|c| c.id);
+    let included: HashSet<DefId> = functions
+        .chain(methods)
+        .chain(consts)
+        .filter(|id| !cp.uncompiled.contains(id))
+        .collect();
+    if generated.is_ok() && !included.is_subset(&g.ctx.reachable) {
+        let mut all = new_rust_gen(cp, opts);
+        all.ctx.reachable.extend(included);
+        // This code is only for the search, so an error in it does not count.
+        let _ = emit_program(&mut all, opts);
+        *refusals = all.ctx.refusals.take();
+    }
+    generated
+}
+
+fn emit_program(g: &mut RustGen<'_>, opts: &CodegenOptions) -> Result<String, String> {
+    let cp = g.ctx.cp;
     g.ctx.writer.push_str(RUST_PRELUDE);
     g.ctx.writer.push_str(crate::rust_poly::RUST_POLY_PRELUDE);
     g.ctx.blank();
@@ -836,75 +1143,129 @@ pub fn emit_rust(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<Stri
         opts.unicode_char
     ));
 
-    for dt in &cp.program.datatypes {
-        emit_datatype(&mut g, dt)?;
+    for dt in (cp.program.datatypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
+        g.ctx.enter(dt.span);
+        g.ctx.check_datatype_conversion(dt);
+        emit_datatype(g, dt)?;
     }
-    for tr in &cp.program.traits {
-        emit_trait(&mut g, tr)?;
+    for tr in (cp.program.traits.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
+        g.ctx.enter(tr.span);
+        emit_trait(g, tr)?;
     }
-    for nt in &cp.program.newtypes {
-        emit_newtype(&mut g, nt)?;
+    for nt in (cp.program.newtypes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
+        g.ctx.enter(nt.span);
+        check_newtype(g, nt);
+        emit_newtype(g, nt)?;
     }
-    for cls in &cp.program.classes {
-        emit_class(&mut g, cls)?;
+    for cls in (cp.program.classes.iter()).filter(|t| cp.has_types_of(&t.module_path)) {
+        g.ctx.enter(cls.span);
+        emit_class(g, cls)?;
     }
     for c in order_emitted_top_consts(cp, &g.ctx.reachable) {
         if !g.abstract_dead.contains(&c.id) {
-            emit_const(&mut g, c)?;
+            emit_const(g, c)?;
         }
     }
-    for f in &cp.program.functions {
+    emit_module_members(g)?;
+    emit_rust_entry(g, opts)?;
+    Ok(std::mem::replace(&mut g.ctx.writer, CodeWriter::new("", 0)).finish())
+}
+
+/// Emits the functions and methods that are not members of a type. After an error, this continues,
+/// because Dafny can refuse a later member. The result is the first error.
+fn emit_module_members(g: &mut RustGen<'_>) -> Result<(), String> {
+    let mut result = Ok(());
+    for f in &g.ctx.cp.program.functions {
         if f.enclosing_datatype.is_none()
             && g.ctx.is_fn_emitted(f)
             && !g.abstract_dead.contains(&f.id)
         {
-            emit_function(&mut g, f, ImplKind::None)?;
+            let emitted = emit_function(g, f, ImplKind::None);
+            result = result.and(emitted);
         }
     }
-    for m in &cp.program.methods {
+    for m in &g.ctx.cp.program.methods {
         if m.enclosing_datatype.is_none()
             && g.ctx.is_method_emitted(m)
             && !g.abstract_dead.contains(&m.id)
         {
-            emit_method(&mut g, m, ImplKind::None)?;
+            let emitted = emit_method(g, m, ImplKind::None);
+            result = result.and(emitted);
         }
     }
-
-    emit_rust_entry(&mut g, opts);
-    Ok(g.ctx.writer.finish())
+    result
 }
 
-fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) {
-    if opts.test_mode {
-        g.ctx.line("fn main() {");
-        g.ctx.indent();
-        g.ctx.line("let mut passed = 0_usize;");
-        g.ctx.line("let mut failed = 0_usize;");
-        for tm in g.ctx.cp.test_methods.clone() {
-            let fn_ident = g.ctx.method_name(tm.id);
-            let label = escape_string_lit(&tm.full_name, true);
-            g.ctx.line(&format!(
-                "match std::panic::catch_unwind(|| {fn_ident}()) {{"
-            ));
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "std::result::Result::Ok(_) => {{ println!(\"PASS {{}}\", \"{label}\"); passed += 1; }}"
-            ));
-            g.ctx.line(&format!(
-                "std::result::Result::Err(_) => {{ println!(\"FAIL {{}}\", \"{label}\"); failed += 1; }}"
-            ));
-            g.ctx.dedent();
-            g.ctx.line("}");
-        }
-        g.ctx
-            .line("println!(\"Test summary: {passed} passed, {failed} failed\");");
-        g.ctx.line("if failed > 0 { std::process::exit(1); }");
-        g.ctx.dedent();
-        g.ctx.line("}");
-        return;
+fn new_rust_gen<'a>(cp: &'a CompiledProgram<'a>, opts: &CodegenOptions) -> RustGen<'a> {
+    RustGen {
+        ctx: CodegenCtx::new(cp, RUST_CFG),
+        unicode_char: opts.unicode_char,
+        impl_kind: ImplKind::None,
+        owner_def_id: None,
+        ghost_locals: HashSet::new(),
+        hoisted_locals: HashMap::new(),
+        abstract_dead: compute_abstract_bodyless_callers(cp),
+        type_param_defaults: HashMap::new(),
+        in_scope_type_params: HashSet::new(),
+        this_override: None,
+        erases_type_params: false,
+        tail_target: None,
+    }
+}
+
+/// A new local named `name` with the type of `expr`.
+fn expect_operand(g: &mut RustGen<'_>, name: &str, expr: &TypedExpr) -> TypedExpr {
+    let id = LocalId(
+        (g.ctx.cp.program.next_local_id)
+            .saturating_add(u32::try_from(g.ctx.tmp_counter).unwrap_or(0))
+            .saturating_add(1),
+    );
+    g.ctx.tmp_counter += 1;
+    g.ctx.locals.insert(id, name.to_owned());
+    TypedExpr {
+        kind: TypedExprKind::Local(id, name.to_owned()),
+        ty: expr.ty.clone(),
+        span: expr.span,
+    }
+}
+
+impl<'a> TestTarget<'a> for RustGen<'a> {
+    const SYNTAX: TestSyntax = TestSyntax {
+        begin: r"let mut _success = true;",
+        try_open: r"{",
+        catch: &[r"}"],
+        if_open: (r"if ", r" {"),
+        if_else: r"} else {",
+        if_close: r"}",
+        fail: r"_success = false;",
+        finish: (r#"if !_success { panic!("Halt"); } // "#, r""),
+    };
+
+    fn ctx(&mut self) -> &mut CodegenCtx<'a> {
+        &mut self.ctx
     }
 
-    g.ctx.line("fn main() {");
+    fn emit_stmts(&mut self, stmts: &[TypedStmt]) -> Result<(), String> {
+        emit_method_stmt_seq(self, stmts, &[], false)
+    }
+
+    fn emit_expr(&mut self, e: &TypedExpr) -> Result<String, String> {
+        rust_expr(self, e)
+    }
+}
+
+fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
+    if opts.test_mode {
+        g.ctx.line("fn dafny_entry() {");
+        g.ctx.indent();
+        emit_tests(g)?;
+        g.ctx.dedent();
+        g.ctx.line("}");
+        emit_rust_start(g);
+        return Ok(());
+    }
+
+    g.ctx.line("fn dafny_entry() {");
     g.ctx.indent();
     if let Some(main_m) = g.ctx.cp.main_method {
         let m_ident = g.ctx.method_name(main_m.id);
@@ -914,6 +1275,19 @@ fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) {
             ""
         };
         if let Some(oid) = main_m.enclosing_datatype {
+            // After an error of the main method, Dafny has none.
+            if (!main_m.is_static || !crate::dast::owner_type_params(g.ctx.cp, oid).is_empty())
+                && opts.outline.main_errors(g.ctx.cp).is_empty()
+            {
+                // Dafny finds this after the body of the method.
+                g.ctx.enter(Span::new(
+                    main_m.span.file,
+                    main_m.span.end,
+                    main_m.span.end,
+                ));
+                let operation = "<i>create static main</i>";
+                g.ctx.refuse_operation(Pass::First, operation);
+            }
             let tname = g.ctx.ty_name(oid);
             if main_m.is_static {
                 g.ctx.line(&format!("{tname}::{m_ident}({arg});"));
@@ -935,6 +1309,21 @@ fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) {
             g.ctx.line(&format!("{m_ident}({arg});"));
         }
     }
+    g.ctx.dedent();
+    g.ctx.line("}");
+    emit_rust_start(g);
+    Ok(())
+}
+
+/// Starts the program on a thread with a large stack: Dafny programs recurse deeply, and the main
+/// thread has only a few megabytes. The system gives the memory only when the program uses it.
+fn emit_rust_start(g: &mut RustGen<'_>) {
+    g.ctx.line("fn main() {");
+    g.ctx.indent();
+    g.ctx.line("let entry = std::thread::Builder::new().name(\"main\".to_owned()).stack_size(1 << 30).spawn(dafny_entry);");
+    g.ctx.line(
+        "if entry.expect(\"start the main thread\").join().is_err() { std::process::exit(101); }",
+    );
     g.ctx.dedent();
     g.ctx.line("}");
 }
@@ -1006,7 +1395,7 @@ fn emit_datatype(g: &mut RustGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
                 .map(|p| {
                     let fty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
                     let wrapped = if is_boxed_field(g.ctx.cp, dt.id, &p.ty) {
-                        format!("Box<{fty}>")
+                        format!("Rc<{fty}>")
                     } else {
                         fty
                     };
@@ -1115,7 +1504,7 @@ fn emit_datatype_print(
             .iter()
             .map(|p| sanitize_ident(&p.name, RUST_RESERVED))
             .collect();
-        let raw_cname = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), true);
+        let raw_cname = escape_string_lit(&dt_ctor_display_name(dt, ctor), true);
         if non_ghost.is_empty() {
             g.ctx.line(&format!(
                 "Self::{cname} => _dafny_fmt.write_str(\"{raw_cname}\"),"
@@ -1124,33 +1513,17 @@ fn emit_datatype_print(
             g.ctx.line(&format!(
                 "Self::{cname} {{ .. }} => _dafny_fmt.write_str(\"{raw_cname}\"),"
             ));
-        } else if is_erasable_wrapper_dt(g.ctx.cp, dt) {
-            let pat = non_ghost.join(", ");
-            g.ctx.line(&format!(
-                "Self::{cname} {{ {pat} }} => {}.fmt_dafny(_dafny_fmt),",
-                non_ghost[0]
-            ));
         } else {
             let pat = non_ghost.join(", ");
             g.ctx.line(&format!("Self::{cname} {{ {pat} }} => {{"));
             g.ctx.indent();
             g.ctx
                 .line(&format!("_dafny_fmt.write_str(\"{raw_cname}(\")?;"));
-            for (idx, (field, param)) in non_ghost.iter().zip(non_ghost_params.iter()).enumerate() {
+            for (idx, field) in non_ghost.iter().enumerate() {
                 if idx > 0 {
                     g.ctx.line("_dafny_fmt.write_str(\", \")?;");
                 }
-                let is_str = matches!(
-                    g.ctx.cp.unwrap_ty(&param.ty),
-                    Ty::Seq(inner) if matches!(g.ctx.cp.unwrap_ty(inner), Ty::Char)
-                );
-                if is_str {
-                    g.ctx.line(&format!(
-                        "DafnyEscapedStr(&{field}).fmt_dafny(_dafny_fmt)?;"
-                    ));
-                } else {
-                    g.ctx.line(&format!("{field}.fmt_dafny(_dafny_fmt)?;"));
-                }
+                g.ctx.line(&format!("{field}.fmt_dafny(_dafny_fmt)?;"));
             }
             g.ctx.line("_dafny_fmt.write_str(\")\")");
             g.ctx.dedent();
@@ -1164,41 +1537,38 @@ fn emit_datatype_print(
     g.ctx.line("}");
     g.ctx.dedent();
     g.ctx.line("}");
-    emit_erasable_wrapper_raw_print(g, dt);
     g.ctx.dedent();
     g.ctx.line("}");
 }
 
-fn emit_erasable_wrapper_raw_print(g: &mut RustGen<'_>, dt: &DatatypeHir) {
-    if is_erasable_wrapper_dt(g.ctx.cp, dt)
-        && let Some(ctor) = dt.ctors.iter().find(|c| !c.is_ghost)
-    {
-        let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
-        let non_ghost: Vec<String> = ctor
-            .params
-            .iter()
-            .filter(|p| !p.is_ghost)
-            .map(|p| sanitize_ident(&p.name, RUST_RESERVED))
-            .collect();
-        if !non_ghost.is_empty() {
-            let pat = non_ghost.join(", ");
-            g.ctx.line(
-                "fn fmt_dafny_raw(&self, _dafny_fmt: &mut fmt::Formatter<'_>) -> fmt::Result {",
-            );
-            g.ctx.indent();
-            g.ctx.line("match self {");
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "Self::{cname} {{ {pat} }} => {}.fmt_dafny_raw(_dafny_fmt),",
-                non_ghost[0]
-            ));
-            g.ctx.line("_ => self.fmt_dafny(_dafny_fmt),");
-            g.ctx.dedent();
-            g.ctx.line("}");
-            g.ctx.dedent();
-            g.ctx.line("}");
+/// The constructor of the default value of `dt`.
+///
+/// If Dafny uses a ghost constructor, no program reads the default value, but Rust still builds it
+/// for each variable. The first constructor with a finite default value is correct then.
+fn rust_default_ctor<'a>(
+    cp: &CompiledProgram<'a>,
+    dt: &'a DatatypeHir,
+    active: &mut HashSet<DefId>,
+) -> Option<&'a DatatypeCtorHir> {
+    fn is_finite(cp: &CompiledProgram<'_>, ty: &Ty, active: &mut HashSet<DefId>) -> bool {
+        match cp.unwrap_ty(ty) {
+            Ty::Datatype { id, .. } => (cp.datatypes.get(id).copied())
+                .is_none_or(|dt| rust_default_ctor(cp, dt, active).is_some()),
+            Ty::Tuple(elems) => elems.iter().all(|e| is_finite(cp, e, active)),
+            _ => true,
         }
     }
+    if let Some(ctor) = choose_grounding_ctor(cp, dt) {
+        return Some(ctor);
+    }
+    if !active.insert(dt.id) {
+        return None;
+    }
+    let found = dt.ctors.iter().find(|c| {
+        !c.is_ghost && (c.params.iter()).all(|p| p.is_ghost || is_finite(cp, &p.ty, active))
+    });
+    active.remove(&dt.id);
+    found
 }
 
 fn emit_datatype_default(
@@ -1215,7 +1585,7 @@ fn emit_datatype_default(
     g.ctx.indent();
     g.ctx.line("fn default() -> Self {");
     g.ctx.indent();
-    let chosen = choose_grounding_ctor(g.ctx.cp, dt);
+    let chosen = rust_default_ctor(g.ctx.cp, dt, &mut HashSet::new());
     if let Some(ctor) = chosen {
         let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
         let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
@@ -1227,7 +1597,7 @@ fn emit_datatype_default(
                 let fname = sanitize_ident(&p.name, RUST_RESERVED);
                 let def = rust_default(g, &p.ty)?;
                 let val = if is_boxed_field(g.ctx.cp, dt.id, &p.ty) {
-                    format!("Box::new({def})")
+                    format!("Rc::new({def})")
                 } else {
                     def
                 };
@@ -1314,6 +1684,7 @@ fn emit_datatype_impl(
     tp_use: &str,
 ) -> Result<(), String> {
     crate::rust_poly::emit_datatype_convert(g, dt, name, tp_use);
+    crate::rust_tables::emit_tables(g, dt.id, name);
     let inst_consts: Vec<&ConstHir> = g
         .ctx
         .cp
@@ -1327,8 +1698,9 @@ fn emit_datatype_impl(
                 && is_instance_ref_const(g.ctx.cp, c.id).is_some()
         })
         .collect();
+    let trait_consts = collect_inherited_consts(g.ctx.cp, dt.id, &[]);
     let (funcs, methods) = collect_value_type_members(g, dt.id, &dt.functions, &dt.methods);
-    if funcs.is_empty() && methods.is_empty() && inst_consts.is_empty() {
+    if funcs.is_empty() && methods.is_empty() && inst_consts.is_empty() && trait_consts.is_empty() {
         return Ok(());
     }
     let prev_tps = g.in_scope_type_params.clone();
@@ -1361,6 +1733,23 @@ fn emit_datatype_impl(
             g.ctx
                 .line(&format!("fn {fname}(&self) -> {cty} {{ {} }}", val?));
         }
+        for (c, tr, tr_args) in trait_consts {
+            let subst = crate::rust_poly::trait_tp_subst_map(tr, &tr_args);
+            let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
+            let prev_impl = std::mem::replace(&mut g.impl_kind, ImplKind::Datatype);
+            let prev_this = g.this_override.replace("self.clone()".to_owned());
+            let fname = sanitize_ident(&c.name, RUST_RESERVED);
+            let cty = rust_ty(g.ctx.cp, &g.ctx, &c.ty);
+            let val = match &c.init {
+                Some(e) => rust_expr(g, e),
+                None => rust_default(g, &c.ty),
+            };
+            g.ctx.tp_subst = prev_subst;
+            g.impl_kind = prev_impl;
+            g.this_override = prev_this;
+            g.ctx
+                .line(&format!("fn _get_{fname}(&self) -> {cty} {{ {} }}", val?));
+        }
         for (f, subst) in funcs {
             let prev_subst = std::mem::replace(&mut g.ctx.tp_subst, subst);
             let r = emit_function(g, f, ImplKind::Datatype);
@@ -1384,6 +1773,30 @@ fn emit_datatype_impl(
 
 fn emit_trait(g: &mut RustGen<'_>, tr: &TraitHir) -> Result<(), String> {
     crate::rust_poly::emit_trait_wrapper_and_impl(g, tr)
+}
+
+/// Dafny compiles the constraint and the witness of a newtype, even if the program does not use
+/// them.
+fn check_newtype(g: &mut RustGen<'_>, nt: &NewtypeHir) {
+    if let TypedWitness::Expr(witness) = &nt.witness
+        && !is_ghost_witness(g.ctx.cp, witness)
+    {
+        // This code is only for the search, so an error in it does not count.
+        let _ = rust_expr(g, witness);
+    }
+    let known = g.ctx.refusals.borrow().len();
+    let is_compiled = nt.constraint.as_ref().is_none_or(|constraint| {
+        if let Some(binder) = &nt.binder {
+            g.ctx.locals.insert(binder.id, binder.name.clone());
+        }
+        crate::dast::expr_is_compilable(g.ctx.cp, constraint) && rust_expr(g, constraint).is_ok()
+    });
+    let mut in_constraint = g.ctx.refusals.borrow_mut().split_off(known);
+    if !is_compiled {
+        in_constraint.clear();
+    }
+    g.ctx.check_newtype_base(nt, is_compiled);
+    g.ctx.refusals.borrow_mut().append(&mut in_constraint);
 }
 
 fn emit_newtype(g: &mut RustGen<'_>, nt: &NewtypeHir) -> Result<(), String> {
@@ -1433,9 +1846,6 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
     let name = g.ctx.ty_name(cls.id);
     let tp_unbounded = fmt_type_params_decl(&cls.type_params, ": Clone + 'static");
     let tp_use = fmt_type_params_use(&cls.type_params);
-    if cls.is_iterator {
-        return crate::rust_poly::emit_rust_iterator_class(g, cls, &name, &tp_unbounded, &tp_use);
-    }
     let traits = collect_transitive_traits(g.ctx.cp, cls.id, &[]);
     let mut seen_fields = HashSet::new();
     let mut fields: Vec<(String, Ty)> = Vec::new();
@@ -1512,6 +1922,7 @@ fn emit_class(g: &mut RustGen<'_>, cls: &ClassHir) -> Result<(), String> {
         "impl{tp_unbounded} DafnyClassName for {name}{tp_use} {{ fn dafny_class_name() -> &'static str {{ \"{display_esc}\" }} fn dafny_type_tags() -> &'static [&'static str] {{ {tags_lit} }} }}"
     ));
     emit_class_impl(g, cls, &[], &name, &tp_use)?;
+    crate::rust_tables::emit_tables(g, cls.id, &name);
     g.ctx.blank();
     Ok(())
 }
@@ -1612,6 +2023,11 @@ fn emit_class_computed_const(
     let prev_this = g.this_override.take();
     g.impl_kind = ImplKind::Class;
     g.this_override = Some("_dafny_this.clone()".to_owned());
+    g.ctx.line(&format!(
+        "fn _get_{fname}(_dafny_this: DafnyRef<Self>) -> {cty} {{"
+    ));
+    g.ctx.indent();
+    crate::rust_poly::emit_inherited_trait_this_binding(g, c.enclosing_type, false);
     let val = (|| -> Result<String, String> {
         let raw = rust_expr(g, init)?;
         crate::rust_poly::rust_coerce(g, &raw, &init.ty, &c.ty)
@@ -1619,10 +2035,9 @@ fn emit_class_computed_const(
     g.impl_kind = prev_impl;
     g.this_override = prev_this;
     g.ctx.tp_subst = prev_subst;
-    g.ctx.line(&format!(
-        "fn _get_{fname}(_dafny_this: DafnyRef<Self>) -> {cty} {{ {} }}",
-        val?
-    ));
+    g.ctx.line(&val?);
+    g.ctx.dedent();
+    g.ctx.line("}");
     Ok(())
 }
 
@@ -1724,6 +2139,7 @@ fn emit_class_impl(
 }
 
 fn emit_const(g: &mut RustGen<'_>, c: &ConstHir) -> Result<(), String> {
+    g.ctx.enter(c.span);
     let name = g.ctx.const_name(c.id);
     if c.is_static
         && let Some(eid) = c.enclosing_type
@@ -1898,6 +2314,13 @@ pub(crate) fn emit_function_ex(
     owner_kind: ImplKind,
     newtype_base_ty: Option<&str>,
 ) -> Result<(), String> {
+    g.ctx.enter(f.span);
+    let result = f.return_var.iter();
+    for p in f.params.iter().filter(|p| !p.is_ghost).chain(result) {
+        g.ctx.at.set(p.span);
+        g.ctx.check_rust_type(g.ctx.cp.unwrap_ty(&p.ty));
+    }
+    g.ctx.at.set(f.span);
     g.ctx.locals.clear();
     g.ctx.local_aliases.clear();
     let prev_impl = g.impl_kind;
@@ -2052,6 +2475,12 @@ pub(crate) fn emit_method_ex(
     owner_kind: ImplKind,
     newtype_base_ty: Option<&str>,
 ) -> Result<(), String> {
+    g.ctx.enter(m.span);
+    for p in m.params.iter().chain(&m.returns).filter(|p| !p.is_ghost) {
+        g.ctx.at.set(p.span);
+        g.ctx.check_rust_type(g.ctx.cp.unwrap_ty(&p.ty));
+    }
+    g.ctx.at.set(m.span);
     g.ctx.locals.clear();
     g.ctx.local_aliases.clear();
     let prev_impl = g.impl_kind;
@@ -2208,6 +2637,7 @@ fn emit_stmt_impl(
     if is_ghost_stmt_in(g.ctx.cp, stmt) || is_compiled_noop(g.ctx.cp, &g.ghost_locals, stmt) {
         return Ok(());
     }
+    g.ctx.at.set(stmt.span);
     if let Some(outer_lbl) = dafny_label.as_ref()
         && !matches!(
             stmt.kind,
@@ -2221,6 +2651,7 @@ fn emit_stmt_impl(
             continue_label: String::new(),
             is_loop: false,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         g.ctx.line(&format!("{rust_lbl}: {{"));
         g.ctx.indent();
@@ -2304,13 +2735,33 @@ fn emit_stmt_tail(
 ) -> Result<(), String> {
     match &stmt.kind {
         TypedStmtKind::Expect { expr, msg } => {
-            let es = rust_expr(g, expr)?;
-            let ms = match msg.as_ref() {
-                None => "\"expectation violation\"".to_owned(),
-                Some(m) => format!("format!(\"{{}}\", DafnyFmtRaw(&({})))", rust_expr(g, m)?),
-            };
-            g.ctx
-                .line(&format!("if !({es}) {{ panic!(\"{{}}\", {ms}); }}"));
+            // Dafny's Rust code ignores the message and prints the operands of an equality.
+            let _ = msg;
+            if let TypedExprKind::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = &expr.kind
+            {
+                let ls = rust_expr(g, left)?;
+                let rs = rust_expr(g, right)?;
+                let (e0, e1) = (g.ctx.fresh_tmp("_e0"), g.ctx.fresh_tmp("_e1"));
+                let as_locals = TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: BinOp::Eq,
+                        left: Box::new(expect_operand(g, &e0, left)),
+                        right: Box::new(expect_operand(g, &e1, right)),
+                    },
+                    ty: expr.ty.clone(),
+                    span: expr.span,
+                };
+                let es = rust_expr(g, &as_locals)?;
+                g.ctx.line(&format!("let {e0} = {ls}; let {e1} = {rs};"));
+                g.ctx.line(&format!("if !({es}) {{ print!(\"\\nLeft:\\n{{}}\\nRight:\\n{{}}\", DafnyFmtRaw(&({e0})), DafnyFmtRaw(&({e1}))); panic!(\"Halt\"); }}"));
+            } else {
+                let es = rust_expr(g, expr)?;
+                g.ctx.line(&format!("if !({es}) {{ panic!(\"Halt\"); }}"));
+            }
             Ok(())
         }
         TypedStmtKind::Return { values } => emit_return_stmt(g, values, all_returns),
@@ -2368,6 +2819,13 @@ fn emit_stmt_tail(
             .iter()
             .all(|s| is_compiled_noop(g.ctx.cp, &g.ghost_locals, s)) =>
         {
+            // For larger arrays, `compile_errors` has the error.
+            if let Some(assignment) = forall_assignment(binders, range.as_ref(), stmts)
+                && assignment.array_with_dims_over(6).is_none()
+                && !assignment.is_sequential(g.ctx.cp)
+            {
+                g.ctx.refuse_forall(g.ctx.at.get());
+            }
             emit_rust_forall(g, binders, range.as_ref(), stmts, all_returns)
         }
         _ => Ok(()),
@@ -2389,6 +2847,7 @@ fn emit_block_stmt(
             continue_label: String::new(),
             is_loop: false,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         g.ctx.line(&format!("{rust_lbl}: {{"));
         g.ctx.indent();
@@ -2402,6 +2861,12 @@ fn emit_block_stmt(
     }
 }
 
+/// Condition of an `if` or `while` guard. Dafny compiles `while *` to a loop that never runs, and
+/// `if *` to its `then` branch only when there is an `else` branch, so `*` has the value `star`.
+fn rust_guard(g: &mut RustGen<'_>, cond: Option<&TypedExpr>, star: bool) -> Result<String, String> {
+    cond.map_or_else(|| Ok(star.to_string()), |c| rust_expr(g, c))
+}
+
 fn emit_if_stmt(
     g: &mut RustGen<'_>,
     cond: Option<&TypedExpr>,
@@ -2410,10 +2875,7 @@ fn emit_if_stmt(
     all_returns: &[VarDeclHir],
     in_tail: bool,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => rust_expr(g, c)?,
-    };
+    let cs = rust_guard(g, cond, else_branch.is_some())?;
     g.ctx.line(&format!("if {cs} {{"));
     g.ctx.indent();
     emit_method_stmt_seq(g, then_branch, all_returns, in_tail)?;
@@ -2455,10 +2917,7 @@ fn emit_while_stmt(
     all_returns: &[VarDeclHir],
     dafny_label: Option<String>,
 ) -> Result<(), String> {
-    let cs = match cond {
-        None => "true".to_owned(),
-        Some(c) => rust_expr(g, c)?,
-    };
+    let cs = rust_guard(g, cond, false)?;
     let loop_lbl = g.ctx.fresh_tmp("'_loop");
     g.ctx.loop_stack.push(LoopFrame {
         dafny_label,
@@ -2466,6 +2925,7 @@ fn emit_while_stmt(
         continue_label: loop_lbl.clone(),
         is_loop: true,
         is_rust_for_step: false,
+        is_targeted: false,
     });
     g.ctx.line(&format!("{loop_lbl}: while {cs} {{"));
     g.ctx.indent();
@@ -2494,12 +2954,12 @@ fn emit_for_stmt(
     let ss = rust_expr(g, spec.start)?;
     let loop_lbl = g.ctx.fresh_tmp("'_for");
     let step_lbl = g.ctx.fresh_tmp("'_step");
-    g.ctx.line(&format!("let mut {vname}: i128 = {ss};"));
+    g.ctx.line(&format!("let mut {vname}: DafnyInt = {ss};"));
     let limit_var = match spec.end {
         Some(end_e) => {
             let es = rust_expr(g, end_e)?;
             let lv = g.ctx.fresh_tmp("_for_end");
-            g.ctx.line(&format!("let {lv}: i128 = {es};"));
+            g.ctx.line(&format!("let {lv}: DafnyInt = {es};"));
             Some(lv)
         }
         None => None,
@@ -2511,6 +2971,7 @@ fn emit_for_stmt(
             continue_label: step_lbl.clone(),
             is_loop: true,
             is_rust_for_step: true,
+            is_targeted: false,
         });
         if let Some(lv) = &limit_var {
             g.ctx.line(&format!("{loop_lbl}: while {vname} < {lv} {{"));
@@ -2525,7 +2986,7 @@ fn emit_for_stmt(
             .map_or(Ok(()), |b| emit_method_stmt_seq(g, b, all_returns, false));
         g.ctx.dedent();
         g.ctx.line("}");
-        g.ctx.line(&format!("{vname} += 1;"));
+        g.ctx.line(&format!("{vname} += DafnyInt::S(1);"));
         g.ctx.dedent();
         g.ctx.line("}");
         g.ctx.loop_stack.pop();
@@ -2537,6 +2998,7 @@ fn emit_for_stmt(
             continue_label: loop_lbl.clone(),
             is_loop: true,
             is_rust_for_step: false,
+            is_targeted: false,
         });
         if let Some(lv) = &limit_var {
             g.ctx.line(&format!("{loop_lbl}: while {vname} > {lv} {{"));
@@ -2544,7 +3006,7 @@ fn emit_for_stmt(
             g.ctx.line(&format!("{loop_lbl}: loop {{"));
         }
         g.ctx.indent();
-        g.ctx.line(&format!("{vname} -= 1;"));
+        g.ctx.line(&format!("{vname} -= DafnyInt::S(1);"));
         let res = spec
             .body
             .map_or(Ok(()), |b| emit_method_stmt_seq(g, b, all_returns, false));
@@ -2643,12 +3105,14 @@ const fn is_catch_all(pattern: &TypedPattern) -> bool {
     matches!(pattern, TypedPattern::Wildcard(_, _) | TypedPattern::Var(_))
 }
 
-fn pattern_has_boxed_subpat(cp: &CompiledProgram<'_>, pat: &TypedPattern) -> bool {
+/// Whether a Rust `match` cannot express `pat`: it tests a literal, or looks into a box or a lazy value.
+fn pattern_needs_guards(cp: &CompiledProgram<'_>, pat: &TypedPattern) -> bool {
     match pat {
-        TypedPattern::Wildcard(_, _) | TypedPattern::Var(_) | TypedPattern::Lit(_) => false,
-        TypedPattern::Tuple { elems, .. } => elems.iter().any(|e| pattern_has_boxed_subpat(cp, e)),
+        TypedPattern::Wildcard(_, _) | TypedPattern::Var(_) => false,
+        TypedPattern::Lit(_) => true,
+        TypedPattern::Tuple { elems, .. } => elems.iter().any(|e| pattern_needs_guards(cp, e)),
         TypedPattern::Or { left, right, .. } => {
-            pattern_has_boxed_subpat(cp, left) || pattern_has_boxed_subpat(cp, right)
+            pattern_needs_guards(cp, left) || pattern_needs_guards(cp, right)
         }
         TypedPattern::Ctor {
             datatype,
@@ -2674,7 +3138,7 @@ fn pattern_has_boxed_subpat(cp: &CompiledProgram<'_>, pat: &TypedPattern) -> boo
                 .any(|(f, p)| {
                     (!matches!(p, TypedPattern::Wildcard(_, _))
                         && is_boxed_field(cp, *datatype, &f.ty))
-                        || pattern_has_boxed_subpat(cp, p)
+                        || pattern_needs_guards(cp, p)
                 })
         }
     }
@@ -2688,10 +3152,10 @@ fn emit_match_stmt(
     in_tail: bool,
 ) -> Result<(), String> {
     let sc = rust_expr(g, scrutinee)?;
-    let needs_unbox = cases
+    let needs_guards = cases
         .iter()
-        .any(|c| pattern_has_boxed_subpat(g.ctx.cp, &c.pattern));
-    if !needs_unbox {
+        .any(|c| pattern_needs_guards(g.ctx.cp, &c.pattern));
+    if !needs_guards {
         let sc_match = rust_match_scrutinee(g.ctx.cp, &scrutinee.ty, sc);
         g.ctx.line(&format!("match {sc_match} {{"));
         g.ctx.indent();
@@ -2813,7 +3277,11 @@ fn emit_rust_pattern_guard(
                     let tmp = g.ctx.fresh_tmp("_pf");
                     field_binds.push(format!("{fname}: {tmp}"));
                     let boxed = is_boxed_field(g.ctx.cp, *datatype, &f.ty);
-                    let access = if boxed { format!("(**{tmp})") } else { tmp };
+                    let access = if boxed {
+                        format!("(**{tmp})")
+                    } else {
+                        format!("(*{tmp})")
+                    };
                     sub_checks.push((access, subpat));
                 }
             }
@@ -2899,6 +3367,10 @@ fn emit_var_decl(
     if exec_vars.is_empty() {
         return Ok(());
     }
+    for v in &exec_vars {
+        g.ctx.at.set(v.span);
+        g.ctx.check_rust_type(g.ctx.cp.unwrap_ty(&v.ty));
+    }
     match init {
         Some(TypedVarInit::Assign(rhss)) => {
             if let Some(pairs) = exec_var_decl_inits(vars, rhss) {
@@ -2956,6 +3428,14 @@ fn emit_assign(
         .zip(rhs.iter())
         .filter(|(l, _)| !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l))
         .collect();
+    // A constructor on the right side can change the heap that a receiver reads: see
+    // `emit_method_call_outs`.
+    let mut targets = Vec::with_capacity(pairs.len());
+    if let ([TypedAssignLhs::Field { receiver, .. }], [(l, _)]) = (lhs, pairs.as_slice())
+        && !is_stable_expr(receiver)
+    {
+        targets.push(prepare_rust_lhs_target(g, l)?);
+    }
     let mut vals = Vec::with_capacity(pairs.len());
     for (idx, (l, r)) in pairs.iter().enumerate() {
         let tmp = g.ctx.fresh_tmp(&format!("_rhs_{idx}"));
@@ -2963,9 +3443,10 @@ fn emit_assign(
         g.ctx.line(&format!("let {tmp} = {rs};"));
         vals.push(tmp);
     }
-    let mut targets = Vec::with_capacity(pairs.len());
-    for (l, _) in &pairs {
-        targets.push(prepare_rust_lhs_target(g, l)?);
+    if targets.is_empty() {
+        for (l, _) in &pairs {
+            targets.push(prepare_rust_lhs_target(g, l)?);
+        }
     }
     for (target, val) in targets.into_iter().zip(vals.iter()) {
         write_rust_lhs_target(g, target, val);
@@ -2976,10 +3457,6 @@ fn emit_assign(
 enum PreparedRustLhs {
     Local(String),
     Field {
-        recv: String,
-        field: String,
-    },
-    TraitField {
         recv: String,
         field: String,
     },
@@ -3009,23 +3486,16 @@ fn prepare_rust_lhs_target(
             receiver, field, ..
         } => {
             let fname = sanitize_ident(field, RUST_RESERVED);
-            let is_trait_recv = matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Trait { .. });
-            let recv = if !is_trait_recv
-                && matches!(receiver.kind, TypedExprKind::This)
-                && g.impl_kind == ImplKind::Class
-            {
-                "_dafny_this".to_owned()
-            } else {
-                let rs = rust_expr(g, receiver)?;
-                let r_tmp = g.ctx.fresh_tmp("_lhs_r");
-                g.ctx.line(&format!("let {r_tmp} = {rs};"));
-                r_tmp
-            };
-            if is_trait_recv {
-                Ok(PreparedRustLhs::TraitField { recv, field: fname })
-            } else {
-                Ok(PreparedRustLhs::Field { recv, field: fname })
-            }
+            let recv =
+                if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
+                    "_dafny_this".to_owned()
+                } else {
+                    let rs = rust_expr(g, receiver)?;
+                    let r_tmp = g.ctx.fresh_tmp("_lhs_r");
+                    g.ctx.line(&format!("let {r_tmp} = {rs};"));
+                    r_tmp
+                };
+            Ok(PreparedRustLhs::Field { recv, field: fname })
         }
         TypedAssignLhs::Index {
             receiver, indices, ..
@@ -3035,6 +3505,10 @@ fn prepare_rust_lhs_target(
                     g.ctx.cp.unwrap_ty(&receiver.ty),
                     Ty::Array { dims, .. } if *dims >= 2
                 );
+            if let Ty::Array { dims, .. } = g.ctx.cp.unwrap_ty(&receiver.ty) {
+                let at = index_bracket(g.ctx.cp, receiver, g.ctx.at.get());
+                g.ctx.check_array_assignment(*dims, at);
+            }
             let rs = rust_expr(g, receiver)?;
             let arr_tmp = g.ctx.fresh_tmp("_arr");
             g.ctx.line(&format!("let {arr_tmp} = {rs};"));
@@ -3077,9 +3551,6 @@ fn write_rust_lhs_target(g: &mut RustGen<'_>, target: PreparedRustLhs, val: &str
             g.ctx.line(&format!("let {tmp} = {val};"));
             g.ctx.line(&format!("{recv}.borrow_mut().{field} = {tmp};"));
         }
-        PreparedRustLhs::TraitField { recv, field } => {
-            g.ctx.line(&format!("{recv}._set_{field}({val});"));
-        }
         PreparedRustLhs::Index { arr, idx, is_md } => {
             let tmp = g.ctx.fresh_tmp("_lhs_v");
             g.ctx.line(&format!("let {tmp} = {val};"));
@@ -3091,16 +3562,6 @@ fn write_rust_lhs_target(g: &mut RustGen<'_>, target: PreparedRustLhs, val: &str
             }
         }
     }
-}
-
-fn emit_single_lhs_assign(
-    g: &mut RustGen<'_>,
-    lhs: &TypedAssignLhs,
-    val: &str,
-) -> Result<(), String> {
-    let target = prepare_rust_lhs_target(g, lhs)?;
-    write_rust_lhs_target(g, target, val);
-    Ok(())
 }
 
 fn emit_method_call_outs(
@@ -3120,7 +3581,16 @@ fn emit_method_call_outs(
             continue;
         }
         if !is_ghost_lhs(g.ctx.cp, &g.ghost_locals, l) {
-            assigns.push((slot, l));
+            // The call can change the heap that a receiver reads. Dafny's Rust backend saves the
+            // object of a field before the call, but it reads an array and its indices after the
+            // call, unlike the other backends.
+            let target = match l {
+                TypedAssignLhs::Field { receiver, .. } if !is_stable_expr(receiver) => {
+                    Some(prepare_rust_lhs_target(g, l)?)
+                }
+                _ => None,
+            };
+            assigns.push((slot, l, target));
         }
         slot += 1;
     }
@@ -3128,28 +3598,26 @@ fn emit_method_call_outs(
         m_hir.map_or_default(|m| m.returns.iter().filter(|r| !r.is_ghost).collect());
     if total_ret_slots == 0 || assigns.is_empty() {
         g.ctx.line(&format!("{call_expr};"));
-    } else if total_ret_slots == 1 {
-        let tmp = g.ctx.fresh_tmp("_call");
-        g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        let val_s = if let Some(rt) = exec_m_rets.first() {
-            let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
-            crate::rust_poly::rust_coerce(g, &tmp, &from_t, assigns[0].1.ty())?
-        } else {
-            tmp.clone()
-        };
-        emit_single_lhs_assign(g, assigns[0].1, &val_s)?;
     } else {
         let tmp = g.ctx.fresh_tmp("_call");
         g.ctx.line(&format!("let {tmp} = {call_expr};"));
-        for (s_idx, l) in assigns {
-            let elem = format!("{tmp}.{s_idx}");
+        for (s_idx, l, target) in assigns {
+            let elem = if total_ret_slots == 1 {
+                tmp.clone()
+            } else {
+                format!("{tmp}.{s_idx}")
+            };
             let val_s = if let Some(rt) = exec_m_rets.get(s_idx) {
                 let from_t = crate::dast::subst_ty_params(&rt.ty, tp_map);
                 crate::rust_poly::rust_coerce(g, &elem, &from_t, l.ty())?
             } else {
                 elem
             };
-            emit_single_lhs_assign(g, l, &val_s)?;
+            let target = match target {
+                Some(target) => target,
+                None => prepare_rust_lhs_target(g, l)?,
+            };
+            write_rust_lhs_target(g, target, &val_s);
         }
     }
     Ok(())
@@ -3237,6 +3705,7 @@ fn emit_method_call(
 }
 
 pub(crate) fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -> String {
+    ctx.check_rust_type(cp.unwrap_ty(ty));
     match cp.unwrap_ty(ty) {
         Ty::Bool => "bool".to_owned(),
         Ty::Real => "DafnyReal".to_owned(),
@@ -3306,8 +3775,8 @@ pub(crate) fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -
             .proxy_type_params
             .get(id)
             .cloned()
-            .unwrap_or_else(|| "i128".to_owned()),
-        _ => "i128".to_owned(),
+            .unwrap_or_else(|| "DafnyInt".to_owned()),
+        _ => "DafnyInt".to_owned(),
     }
 }
 
@@ -3340,7 +3809,7 @@ pub(crate) fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, Strin
     }
     match cp.unwrap_ty(eff_ty) {
         Ty::Bool => Ok("false".to_owned()),
-        Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("0_i128".to_owned()),
+        Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("DafnyInt::S(0)".to_owned()),
         Ty::Real => Ok("DafnyReal::default()".to_owned()),
         Ty::Char => Ok("'D'".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
@@ -3421,7 +3890,7 @@ fn rust_default_datatype(
     if dt.is_codatatype || args.is_empty() || dt.type_params.is_empty() {
         return Ok(None);
     }
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = rust_default_ctor(cp, dt, &mut HashSet::new()) else {
         return Ok(None);
     };
     let dt_name = g.ctx.ty_name(id);
@@ -3442,7 +3911,7 @@ fn rust_default_datatype(
         let fty = crate::dast::subst_ty_params(&p.ty, &dt_map);
         let def = rust_default(g, &fty)?;
         let val = if is_boxed_field(cp, dt.id, &p.ty) {
-            format!("Box::new({def})")
+            format!("Rc::new({def})")
         } else {
             def
         };
@@ -3469,7 +3938,7 @@ fn rust_default_array(
         format!("DafnyRef::new(Vec::<{ety}>::new())")
     } else {
         format!(
-            "DafnyRef::new(DafnyMdArray::<{ety}> {{ dims: vec![0; {dims}], data: Vec::new() }})"
+            "DafnyRef::new(DafnyMdArray::<{ety}> {{ dims: vec![DafnyInt::S(0); {dims}], data: Vec::new() }})"
         )
     }
 }
@@ -3478,7 +3947,7 @@ fn rust_pattern(g: &mut RustGen<'_>, pat: &TypedPattern) -> Result<String, Strin
     match pat {
         TypedPattern::Wildcard(_, _) => Ok("_".to_owned()),
         TypedPattern::Var(v) => Ok(g.ctx.local_name(v)),
-        TypedPattern::Lit(e) => rust_expr(g, e),
+        TypedPattern::Lit(_) => Err("a literal pattern needs a guard in Rust codegen".to_owned()),
         TypedPattern::Ctor {
             datatype,
             ctor_idx,
@@ -3567,10 +4036,7 @@ pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
         TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(rust_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "DafnyReal::from_str(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal::from_str(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, _) => Ok(format!("'{}'", escape_char_lit(s, true))),
         TypedExprKind::StringLit(s, _) => Ok(format!(
             "\"{}\".chars().collect::<Vec<char>>()",
@@ -3613,10 +4079,26 @@ pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             let ins = rust_expr(g, inner)?;
             match g.ctx.cp.unwrap_ty(&inner.ty) {
                 Ty::MultiSet(_) => Ok(format!("{ins}.len()")),
-                _ => Ok(format!("({ins}.len() as i128)")),
+                _ => Ok(format!("DafnyInt::len_of({ins}.len())")),
             }
         }
         TypedExprKind::Unary { op, expr: inner } => rust_unary_expr(g, *op, inner, &expr.ty),
+        TypedExprKind::Binary {
+            op: BinOp::BvRotateLeft | BinOp::BvRotateRight,
+            left,
+            ..
+        } => {
+            let name = "Bitvector RotateLeft/RotateRight functions";
+            // Dafny refuses the outer rotation of `b.RotateLeft(1).RotateRight(2)` first.
+            let at = origin_of(g.ctx.cp, left);
+            let mut first = &**left;
+            while let TypedExprKind::Binary { left, .. } = &first.kind {
+                first = left;
+            }
+            let message = feature_error(g.ctx.cp, crate::Target::Rs, Some(at), name);
+            g.ctx.refuse(Pass::First, first.span, message);
+            Ok(String::new())
+        }
         TypedExprKind::Binary { op, left, right } => {
             rust_binary_expr(g, *op, left, right, &expr.ty)
         }
@@ -3661,13 +4143,19 @@ fn rust_const_ref_expr(
             .is_some_and(|eid| g.ctx.cp.datatypes.contains_key(&eid));
         if is_dt {
             match receiver {
-                None => Ok(format!("self.{fname}()")),
+                None => Ok(format!("{}.{fname}()", g.self_name())),
                 Some(rec) => Ok(format!("({}).{fname}()", rust_expr(g, rec)?)),
             }
         } else if let Some(rec) = receiver {
-            let is_this_cls =
-                matches!(rec.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class;
-            if !is_this_cls && matches!(g.ctx.cp.unwrap_ty(&rec.ty), Ty::Trait { .. }) {
+            let is_this_cls = matches!(rec.kind, TypedExprKind::This)
+                && g.impl_kind == ImplKind::Class
+                && !g.this_is_trait();
+            if !is_this_cls
+                && matches!(
+                    g.ctx.cp.unwrap_ty(&rec.ty),
+                    Ty::Trait { .. } | Ty::Datatype { .. }
+                )
+            {
                 let raw = format!("({})._get_{fname}()", rust_expr(g, rec)?);
                 let tp_map = crate::rust_poly::build_tp_subst_map(
                     g.ctx.cp,
@@ -3695,6 +4183,8 @@ fn rust_const_ref_expr(
             } else {
                 Ok(format!("({}).borrow().{fname}.clone()", rust_expr(g, rec)?))
             }
+        } else if g.this_is_trait() {
+            Ok(format!("_trait_this._get_{fname}()"))
         } else if g.impl_kind == ImplKind::Class {
             let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
             if c.init.is_some() {
@@ -3706,7 +4196,7 @@ fn rust_const_ref_expr(
             && c.enclosing_type
                 .is_some_and(|eid| g.ctx.cp.traits.contains_key(&eid))
         {
-            Ok(format!("self._get_{fname}()"))
+            Ok(format!("{}._get_{fname}()", g.self_name()))
         } else {
             Err("instance constant reference outside class".to_owned())
         }
@@ -3750,25 +4240,16 @@ fn rust_unary_expr(
     expr_ty: &Ty,
 ) -> Result<String, String> {
     let inner_ty = g.ctx.cp.unwrap_ty(&inner.ty);
-    if op == UnOp::Neg
-        && !matches!(inner_ty, Ty::BitVec(_))
-        && let TypedExprKind::IntLit(lit_s) = &inner.kind
-        && parse_rust_int_u128(lit_s) == std::option::Option::Some(1_u128 << 127)
-    {
-        return Ok("i128::MIN".to_owned());
-    }
     let s = rust_expr(g, inner)?;
     match op {
-        UnOp::Neg if matches!(inner_ty, Ty::BitVec(_)) => Ok(rust_mask_bv(
-            &format!("({s}).wrapping_neg()"),
-            expr_ty,
-            g.ctx.cp,
-        )),
-        UnOp::Neg => Ok(format!("-({s})")),
-        UnOp::Not | UnOp::BitNot if matches!(inner_ty, Ty::BitVec(_)) => {
-            Ok(rust_mask_bv(&format!("!({s})"), expr_ty, g.ctx.cp))
+        UnOp::Neg if matches!(inner_ty, Ty::BitVec(_)) => {
+            Ok(rust_mask_bv(&format!("-({s})"), expr_ty, g.ctx.cp))
         }
-        UnOp::Not | UnOp::BitNot => Ok(format!("!({s})")),
+        UnOp::Neg => Ok(format!("-({s})")),
+        UnOp::Not | UnOp::BitNot => match inner_ty {
+            Ty::BitVec(w) => Ok(format!("({s}).bv_not({w})")),
+            _ => Ok(format!("!({s})")),
+        },
     }
 }
 
@@ -3778,6 +4259,7 @@ fn rust_unsupported_expr(g: &mut RustGen<'_>, kind: &TypedExprKind) -> Result<St
             expr: inner,
             target,
         } => {
+            g.ctx.check_type_test(inner, target);
             let ins = rust_expr(g, inner)?;
             crate::rust_poly::rust_is_type_expr(g, &ins, &inner.ty, target)
         }
@@ -3802,6 +4284,61 @@ fn rust_if_expr(
     Ok(format!("if {cs} {{ {ts} }} else {{ {es} }}"))
 }
 
+fn rust_lambda_expr(
+    g: &mut RustGen<'_>,
+    params: &[VarDeclHir],
+    body: &TypedExpr,
+    ty: &Ty,
+) -> Result<String, String> {
+    let non_ghost: Vec<&VarDeclHir> = params.iter().filter(|p| !p.is_ghost).collect();
+    let ptys: Vec<String> = non_ghost
+        .iter()
+        .map(|p| rust_ty(g.ctx.cp, &g.ctx, &p.ty))
+        .collect();
+    let ps: Vec<String> = non_ghost
+        .iter()
+        .map(|p| {
+            format!(
+                "{}: {}",
+                g.ctx.local_name(p),
+                rust_ty(g.ctx.cp, &g.ctx, &p.ty)
+            )
+        })
+        .collect();
+    let rty = match g.ctx.cp.unwrap_ty(ty) {
+        Ty::Arrow { ret, .. } => rust_ty(g.ctx.cp, &g.ctx, ret),
+        _ => rust_ty(g.ctx.cp, &g.ctx, &body.ty),
+    };
+    let mut bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
+    bound_ids.extend(g.ghost_locals.iter().copied());
+    let mut clones = Vec::new();
+    let captured = if expr_uses_this(body) {
+        g.capture_this()
+    } else {
+        None
+    };
+    clones.extend(captured.iter().map(|(stmt, _)| stmt.clone()));
+    for (fid, fname) in collect_free_locals(body, &bound_ids) {
+        let lname = g.ctx.lookup_local(fid, &fname);
+        clones.push(format!("let {lname} = {lname}.clone();"));
+    }
+    let b = rust_expr(g, body);
+    if let Some((_, prev)) = captured {
+        g.this_override = prev;
+    }
+    let b = b?;
+    let fn_expr = format!(
+        "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {b}))",
+        ptys.join(", "),
+        ps.join(", ")
+    );
+    if clones.is_empty() {
+        Ok(fn_expr)
+    } else {
+        Ok(format!("{{ {} {fn_expr} }}", clones.join(" ")))
+    }
+}
+
 fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::If {
@@ -3817,48 +4354,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             ..
         } => rust_let_expr(g, *is_such_that, vars, rhs, body),
         TypedExprKind::Match { scrutinee, cases } => rust_match_expr(g, scrutinee, cases, &expr.ty),
-        TypedExprKind::Lambda { params, body, .. } => {
-            let non_ghost: Vec<&VarDeclHir> = params.iter().filter(|p| !p.is_ghost).collect();
-            let ptys: Vec<String> = non_ghost
-                .iter()
-                .map(|p| rust_ty(g.ctx.cp, &g.ctx, &p.ty))
-                .collect();
-            let ps: Vec<String> = non_ghost
-                .iter()
-                .map(|p| {
-                    format!(
-                        "{}: {}",
-                        g.ctx.local_name(p),
-                        rust_ty(g.ctx.cp, &g.ctx, &p.ty)
-                    )
-                })
-                .collect();
-            let rty = match g.ctx.cp.unwrap_ty(&expr.ty) {
-                Ty::Arrow { ret, .. } => rust_ty(g.ctx.cp, &g.ctx, ret),
-                _ => rust_ty(g.ctx.cp, &g.ctx, &body.ty),
-            };
-            let mut bound_ids: HashSet<LocalId> = params.iter().map(|p| p.id).collect();
-            bound_ids.extend(g.ghost_locals.iter().copied());
-            let mut clones = Vec::new();
-            if g.impl_kind == ImplKind::Class {
-                clones.push("let _dafny_this = _dafny_this.clone();".to_owned());
-            }
-            for (fid, fname) in collect_free_locals(body, &bound_ids) {
-                let lname = g.ctx.lookup_local(fid, &fname);
-                clones.push(format!("let {lname} = {lname}.clone();"));
-            }
-            let b = rust_expr(g, body)?;
-            let fn_expr = format!(
-                "DafnyFn::<dyn Fn({}) -> {rty}>::new(Rc::new(move |{}| {b}))",
-                ptys.join(", "),
-                ps.join(", ")
-            );
-            if clones.is_empty() {
-                Ok(fn_expr)
-            } else {
-                Ok(format!("{{ {} {fn_expr} }}", clones.join(" ")))
-            }
-        }
+        TypedExprKind::Lambda { params, body, .. } => rust_lambda_expr(g, params, body, &expr.ty),
         TypedExprKind::StmtExpr { stmt, expr: inner } => {
             if is_ghost_stmt_in(g.ctx.cp, stmt) {
                 let s = rust_expr(g, inner)?;
@@ -3881,7 +4377,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             range,
             body,
             ..
-        } => rust_quantifier(g, *kind, binders, range.as_deref(), body),
+        } => rust_quantifier(g, expr.span, (*kind, binders), range.as_deref(), body),
         TypedExprKind::SetComprehension {
             kind,
             binders,
@@ -3891,6 +4387,7 @@ fn rust_control_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, St
             ..
         } => rust_comprehension(
             g,
+            expr.span,
             *kind,
             binders,
             range.as_deref(),
@@ -3921,7 +4418,7 @@ fn rust_set_display(
         }
         let elem_ty = match g.ctx.cp.unwrap_ty(ty) {
             Ty::Set(inner) | Ty::ISet(inner) => rust_ty(g.ctx.cp, &g.ctx, inner),
-            _ => "i128".to_owned(),
+            _ => "DafnyInt".to_owned(),
         };
         Ok(format!("BTreeSet::<{elem_ty}>::new()"))
     } else {
@@ -3942,7 +4439,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             if elems.is_empty() {
                 let elem_ty = match g.ctx.cp.unwrap_ty(&expr.ty) {
                     Ty::Seq(inner) => rust_ty(g.ctx.cp, &g.ctx, inner),
-                    _ => "i128".to_owned(),
+                    _ => "DafnyInt".to_owned(),
                 };
                 Ok(format!("Vec::<{elem_ty}>::new()"))
             } else {
@@ -3960,7 +4457,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
             let ls = rust_expr(g, len)?;
             let is = rust_expr(g, init)?;
             Ok(format!(
-                "{{ let _n = usize::try_from({ls}).unwrap_or(0); let _f = {is}; (0.._n).map(|_i| _f(_i as i128)).collect::<Vec<_>>() }}"
+                "{{ let _n = usize::try_from({ls}).unwrap_or(0); let _f = {is}; (0.._n).map(|_i| _f(DafnyInt::len_of(_i))).collect::<Vec<_>>() }}"
             ))
         }
         TypedExprKind::SetDisplay { is_iset, elems } => {
@@ -3978,7 +4475,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                 } else {
                     let elem_ty = match g.ctx.cp.unwrap_ty(&expr.ty) {
                         Ty::MultiSet(inner) => rust_ty(g.ctx.cp, &g.ctx, inner),
-                        _ => "i128".to_owned(),
+                        _ => "DafnyInt".to_owned(),
                     };
                     Ok(format!("DafnyMultiSet::<{elem_ty}>::new()"))
                 }
@@ -4010,7 +4507,7 @@ fn rust_collection_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
                     Ty::Map(k, v) | Ty::IMap(k, v) => {
                         (rust_ty(g.ctx.cp, &g.ctx, k), rust_ty(g.ctx.cp, &g.ctx, v))
                     }
-                    _ => ("i128".to_owned(), "i128".to_owned()),
+                    _ => ("DafnyInt".to_owned(), "DafnyInt".to_owned()),
                 };
                 Ok(format!("BTreeMap::<{kt}, {vt}>::new()"))
             } else {
@@ -4058,53 +4555,53 @@ fn rust_chained_rel(
         )?;
         return rust_binary_parts(g.ctx.cp, ops[0].0, &ls, &lty, &rs, &rty);
     }
-    let mut binds = Vec::with_capacity(ops.len());
+    // Nested blocks evaluate each operand once, and only after the comparisons before it succeed.
     let first_tmp = g.ctx.fresh_tmp("_cr");
     let first_s = rust_expr(g, first)?;
-    binds.push(format!("let {first_tmp} = {first_s};"));
-    let mut prev_var = first_tmp;
-    let mut prev_ty = &first.ty;
-    let mut checks = Vec::with_capacity(ops.len());
+    let mut head = format!("{{ let {first_tmp} = {first_s}; ");
+    let mut tail = " }".to_owned();
+    let mut operands = vec![(first_tmp, &first.ty)];
     for (idx, (op, rhs)) in ops.iter().enumerate() {
-        if idx + 1 < ops.len() {
+        let is_last = idx + 1 == ops.len();
+        let lefts = chain_lefts(*op, idx);
+        let mut operand = rust_expr(g, rhs)?;
+        let is_bound = !is_last || lefts.len() > 1;
+        if is_bound {
             let tmp = g.ctx.fresh_tmp("_cr");
-            let rs = rust_expr(g, rhs)?;
-            binds.push(format!("let {tmp} = {rs};"));
+            if idx > 0 {
+                head.push_str("{ ");
+                tail.push_str(" }");
+            }
+            let _ = write!(head, "let {tmp} = {operand}; ");
+            operand = tmp;
+        }
+        for left in lefts {
+            let (ls, lty) = &operands[left];
+            let rs = if is_bound {
+                format!("{operand}.clone()")
+            } else {
+                operand.clone()
+            };
             let (ls_c, lty_c, rs_c, rty_c) = crate::rust_poly::coerce_binary_operands(
                 g,
                 *op,
-                &format!("{prev_var}.clone()"),
-                prev_ty,
-                &format!("{tmp}.clone()"),
-                &rhs.ty,
-            )?;
-            checks.push(format!(
-                "({})",
-                rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?
-            ));
-            prev_var = tmp;
-            prev_ty = &rhs.ty;
-        } else {
-            let rs = rust_expr(g, rhs)?;
-            let (ls_c, lty_c, rs_c, rty_c) = crate::rust_poly::coerce_binary_operands(
-                g,
-                *op,
-                &format!("{prev_var}.clone()"),
-                prev_ty,
+                &format!("{ls}.clone()"),
+                lty,
                 &rs,
                 &rhs.ty,
             )?;
-            checks.push(format!(
-                "({})",
-                rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?
-            ));
+            let cmp = rust_binary_parts(g.ctx.cp, *op, &ls_c, &lty_c, &rs_c, &rty_c)?;
+            let and = if is_last && left == idx { "" } else { " && " };
+            let _ = write!(head, "({cmp}){and}");
         }
+        operands.push((operand, &rhs.ty));
     }
-    Ok(format!("{{ {} {} }}", binds.join(" "), checks.join(" && ")))
+    Ok(head + &tail)
 }
 
 fn rust_cast_expr(g: &mut RustGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String, String> {
     let ins = rust_expr(g, inner)?;
+    g.ctx.check_cast(&inner.ty, to);
     rust_cast_str(g, &ins, &inner.ty, to)
 }
 
@@ -4117,24 +4614,24 @@ pub(crate) fn rust_cast_str(
     let to_u = g.ctx.cp.unwrap_ty(to);
     match (g.ctx.cp.unwrap_ty(from_ty), to_u) {
         (Ty::Char, Ty::BitVec(_)) => Ok(rust_mask_bv(
-            &format!("({ins} as u32 as i128)"),
+            &format!("DafnyInt::S(({ins}) as u32 as i64)"),
             to,
             g.ctx.cp,
         )),
-        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("({ins} as u32 as i128)")),
+        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("DafnyInt::S(({ins}) as u32 as i64)")),
         (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::Char) => Ok(format!(
             "char::from_u32(u32::try_from({ins}).unwrap_or(0)).unwrap_or('\\0')"
         )),
-        (Ty::Char, Ty::Real) => Ok(format!("DafnyReal::from_i128(({ins}) as u32 as i128)")),
+        (Ty::Char, Ty::Real) => Ok(format!(
+            "DafnyReal::from_int(DafnyInt::S(({ins}) as u32 as i64))"
+        )),
         (Ty::Real, Ty::Real) => Ok(ins.to_owned()),
         (Ty::Real, Ty::Char) => Ok(format!(
-            "char::from_u32(u32::try_from(({ins}).floor_i128()).unwrap_or(0)).unwrap_or('\\0')"
+            "char::from_u32(u32::try_from(({ins}).floor()).unwrap_or(0)).unwrap_or('\\0')"
         )),
-        (_, Ty::Real) => Ok(format!("DafnyReal::from_i128({ins})")),
-        (Ty::Real, Ty::BitVec(_)) => {
-            Ok(rust_mask_bv(&format!("({ins}).floor_i128()"), to, g.ctx.cp))
-        }
-        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("({ins}).floor_i128()")),
+        (_, Ty::Real) => Ok(format!("DafnyReal::from_int({ins})")),
+        (Ty::Real, Ty::BitVec(_)) => Ok(rust_mask_bv(&format!("({ins}).floor()"), to, g.ctx.cp)),
+        (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("({ins}).floor()")),
         (_, Ty::BitVec(_)) => Ok(rust_mask_bv(ins, to, g.ctx.cp)),
         _ => crate::rust_poly::rust_coerce(g, ins, from_ty, to),
     }
@@ -4150,7 +4647,7 @@ fn rust_ctor_field_bind(
     let raw = rust_expr(g, arg)?;
     let val = crate::rust_poly::coerce_subst(g, &raw, &arg.ty, &field.ty, tp_map)?;
     let wrapped = if is_boxed_field(g.ctx.cp, datatype, &field.ty) {
-        format!("Box::new({val})")
+        format!("Rc::new({val})")
     } else {
         val
     };
@@ -4198,16 +4695,12 @@ fn rust_datatype_ctor(
     }
     let mut clones = Vec::new();
     let mut seen_locals = HashSet::new();
-    let uses_this = zipped.iter().any(|(_, a)| expr_uses_this(a));
-    let mut saved_this = None;
-    if uses_this {
-        if g.impl_kind == ImplKind::Class {
-            clones.push("let _dafny_this = _dafny_this.clone();".to_owned());
-        } else if g.this_override.as_deref() == Some("self") {
-            clones.push("let _dafny_co_self = self.clone();".to_owned());
-            saved_this = g.this_override.replace("_dafny_co_self".to_owned());
-        }
-    }
+    let captured = if zipped.iter().any(|(_, a)| expr_uses_this(a)) {
+        g.capture_this()
+    } else {
+        None
+    };
+    clones.extend(captured.iter().map(|(stmt, _)| stmt.clone()));
     for (_, a) in &zipped {
         for (fid, fname) in collect_free_locals(a, &g.ghost_locals) {
             if seen_locals.insert(fid) {
@@ -4220,8 +4713,8 @@ fn rust_datatype_ctor(
         .into_iter()
         .map(|(p, a)| rust_ctor_field_bind(g, datatype, p, a, &tp_map))
         .collect();
-    if let Some(prev) = saved_this {
-        g.this_override = Some(prev);
+    if let Some((_, prev)) = captured {
+        g.this_override = prev;
     }
     let binds = binds_res?;
     Ok(format!(
@@ -4307,7 +4800,7 @@ fn rust_datatype_destructor(
         {
             let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
             let ret_expr = if is_boxed_field(g.ctx.cp, datatype, &fld.ty) {
-                format!("*{f_ident}")
+                format!("std::rc::Rc::unwrap_or_clone({f_ident})")
             } else {
                 f_ident.clone()
             };
@@ -4379,7 +4872,7 @@ fn rust_datatype_update(
                     || f.clone(),
                     |val| {
                         if is_boxed_field(g.ctx.cp, datatype, &p.ty) {
-                            format!("{f}: Box::new({val})")
+                            format!("{f}: Rc::new({val})")
                         } else {
                             format!("{f}: {val}")
                         }
@@ -4422,12 +4915,15 @@ fn rust_field_read_expr(
         let rs = rust_expr(g, receiver)?;
         match field {
             "IsNat" => Ok("true".to_owned()),
-            "IsLimit" => Ok(format!("(({rs}) == 0_i128)")),
-            "IsSucc" => Ok(format!("(({rs}) > 0_i128)")),
+            "IsLimit" => Ok(format!("(({rs}) == DafnyInt::S(0))")),
+            "IsSucc" => Ok(format!("(({rs}) > DafnyInt::S(0))")),
             "Offset" => Ok(format!("({rs})")),
             _ => Err(format!("unknown ORDINAL member `{field}` in Rust codegen")),
         }
-    } else if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Class {
+    } else if matches!(receiver.kind, TypedExprKind::This)
+        && g.impl_kind == ImplKind::Class
+        && !g.this_is_trait()
+    {
         let fname = sanitize_ident(field, RUST_RESERVED);
         let this_ref = g.this_override.as_deref().unwrap_or("_dafny_this.clone()");
         if g.owner_def_id
@@ -4460,7 +4956,7 @@ fn rust_field_read_expr(
     } else {
         let fname = sanitize_ident(field, RUST_RESERVED);
         if matches!(receiver.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
-            Ok(format!("self._get_{fname}()"))
+            Ok(format!("{}._get_{fname}()", g.self_name()))
         } else if let Ty::Class { id: cls_id, .. } = g.ctx.cp.unwrap_ty(&receiver.ty)
             && crate::rust_poly::cls_has_computed_const(g.ctx.cp, *cls_id, field)
         {
@@ -4514,13 +5010,13 @@ fn rust_call_and_heap_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<Stri
         } => rust_field_read_expr(g, receiver, *owner, field, &expr.ty),
         TypedExprKind::ArrayLength { receiver, dim } => {
             let rs = rust_expr(g, receiver)?;
-            if matches!(
-                g.ctx.cp.unwrap_ty(&receiver.ty),
-                Ty::Array { dims, .. } if *dims >= 2
-            ) {
-                Ok(format!("({rs}.borrow().dims[{dim}])"))
+            if let Ty::Array { dims, .. } = g.ctx.cp.unwrap_ty(&receiver.ty)
+                && *dims >= 2
+            {
+                g.ctx.check_array_length(*dims);
+                Ok(format!("({rs}.borrow().dims[{dim}].clone())"))
             } else {
-                Ok(format!("({rs}.borrow().len() as i128)"))
+                Ok(format!("DafnyInt::len_of({rs}.borrow().len())"))
             }
         }
         TypedExprKind::NewObject { .. } | TypedExprKind::NewArray { .. } => {
@@ -4644,7 +5140,11 @@ fn rust_fn_call_expr(
             full_args.extend(cargs);
             Ok(format!("Self::{fname}{targs}({})", full_args.join(", ")))
         } else {
-            Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
+            Ok(format!(
+                "{}.{fname}{targs}({})",
+                g.self_name(),
+                cargs.join(", ")
+            ))
         }
     } else if let Some(oid) = owner_id {
         let enc_targs = crate::rust_poly::format_enclosing_turbofish(g, oid, receiver, &pat_pairs);
@@ -4685,7 +5185,11 @@ fn rust_instance_fn_call(
         );
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
-            Ok(format!("self.{fname}{targs}({})", cargs.join(", ")))
+            Ok(format!(
+                "{}.{fname}{targs}({})",
+                g.self_name(),
+                cargs.join(", ")
+            ))
         } else {
             Ok(format!(
                 "({}).{fname}{targs}({})",
@@ -4738,6 +5242,11 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             let Some(cid) = class_id else {
                 return Ok("DafnyObject::plain()".to_owned());
             };
+            if ctor_id.is_none() {
+                let message = object_without_constructor(g.ctx.cp, expr.span, &expr.ty);
+                g.ctx.refuse(Pass::First, expr.span, message);
+                return Ok(String::new());
+            }
             let cname = g.ctx.ty_name(*cid);
             let cls_hir = g.ctx.cp.classes.get(cid).copied();
             let cls_tps = cls_hir.map_or(0, |c| c.type_params.len());
@@ -4802,7 +5311,10 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             dims,
             init,
             ..
-        } => rust_new_array_expr(g, elem_ty, dims, init.as_deref()),
+        } => {
+            g.ctx.check_new_array(dims.len());
+            rust_new_array_expr(g, elem_ty, dims, init.as_deref())
+        }
         _ => Err("internal error in rust_new_obj_or_array_expr".to_owned()),
     }
 }
@@ -4828,7 +5340,7 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 ));
             }
             let idx0 = match indices.first() {
-                None => "0_i128".to_owned(),
+                None => "DafnyInt::S(0)".to_owned(),
                 Some(i) => rust_expr(g, i)?,
             };
             match g.ctx.cp.unwrap_ty(&receiver.ty) {
@@ -4873,12 +5385,12 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
             end,
         } => {
             let ss = match start.as_ref() {
-                None => "0_i128".to_owned(),
+                None => "DafnyInt::S(0)".to_owned(),
                 Some(s) => rust_expr(g, s)?,
             };
             let es = match end.as_ref() {
-                None => "i128::MAX".to_owned(),
-                Some(e) => rust_expr(g, e)?,
+                None => "std::option::Option::None".to_owned(),
+                Some(e) => format!("std::option::Option::Some({})", rust_expr(g, e)?),
             };
             let r_s = rust_expr(g, receiver)?;
             if matches!(g.ctx.cp.unwrap_ty(&receiver.ty), Ty::Array { .. }) {
@@ -4902,7 +5414,7 @@ fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 MapMemberKind::Items => Ok(format!("{rs}.into_iter().collect::<BTreeSet<_>>()")),
             }
         }
-        TypedExprKind::RealFloor(inner) => Ok(format!("({}).floor_i128()", rust_expr(g, inner)?)),
+        TypedExprKind::RealFloor(inner) => Ok(format!("({}).floor()", rust_expr(g, inner)?)),
         _ => Err("internal error in rust_index_and_member_expr".to_owned()),
     }
 }
@@ -4914,10 +5426,10 @@ fn rust_match_expr(
     expr_ty: &Ty,
 ) -> Result<String, String> {
     let sc = rust_expr(g, scrutinee)?;
-    let needs_unbox = cases
+    let needs_guards = cases
         .iter()
-        .any(|c| pattern_has_boxed_subpat(g.ctx.cp, &c.pattern));
-    if !needs_unbox {
+        .any(|c| pattern_needs_guards(g.ctx.cp, &c.pattern));
+    if !needs_guards {
         let sc_match = rust_match_scrutinee(g.ctx.cp, &scrutinee.ty, sc);
         let mut arms = Vec::with_capacity(cases.len() + 1);
         let mut has_wildcard = false;
@@ -5005,9 +5517,11 @@ fn rust_index_update_expr(
             let vs = crate::rust_poly::rust_coerce(g, &vs, &value.ty, v)?;
             Ok(format!("dafny_map_update({rs}, {is}, {vs})"))
         }
-        Ty::MultiSet(e) => {
-            let is = crate::rust_poly::rust_coerce(g, &is, &index.ty, e)?;
-            Ok(format!("{rs}.update({is}, {vs})"))
+        Ty::MultiSet(_) => {
+            let operation = format!("<i>EmitIndexCollectionUpdate for {}</i>", receiver.ty);
+            g.ctx
+                .refuse_operation_at(origin_of(g.ctx.cp, receiver), &operation);
+            Ok(String::new())
         }
         Ty::Seq(e) => {
             let vs = crate::rust_poly::rust_coerce(g, &vs, &value.ty, e)?;
@@ -5029,7 +5543,7 @@ fn rust_binary_parts(
     let rty = cp.unwrap_ty(rty_raw);
     match op {
         BinOp::Implies => Ok(format!("(!({ls}) || ({rs}))")),
-        BinOp::Explies => Ok(format!("(({ls}) || !({rs}))")),
+        BinOp::Explies => Ok(format!("(!({rs}) || ({ls}))")),
         BinOp::And => Ok(format!("(({ls}) && ({rs}))")),
         BinOp::Or => Ok(format!("(({ls}) || ({rs}))")),
         BinOp::Equiv | BinOp::Eq => Ok(format!("(({ls}) == ({rs}))")),
@@ -5058,11 +5572,7 @@ fn rust_binary_parts(
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("dafny_set_union({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("({ls}.union(&{rs}))")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("dafny_map_union({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(rust_mask_bv(
-                &format!("({ls}).wrapping_add({rs})"),
-                lty_raw,
-                cp,
-            )),
+            Ty::BitVec(_) => Ok(rust_mask_bv(&format!("({ls}) + ({rs})"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) + ({rs}))")),
         },
         BinOp::Sub => match lty {
@@ -5072,21 +5582,13 @@ fn rust_binary_parts(
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("dafny_set_diff(&({ls}), &({rs}))")),
             Ty::MultiSet(_) => Ok(format!("({ls}.diff(&{rs}))")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("dafny_map_diff({ls}, {rs})")),
-            Ty::BitVec(_) => Ok(rust_mask_bv(
-                &format!("({ls}).wrapping_sub({rs})"),
-                lty_raw,
-                cp,
-            )),
+            Ty::BitVec(_) => Ok(rust_mask_bv(&format!("({ls}) - ({rs})"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) - ({rs}))")),
         },
         BinOp::Mul => match lty {
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("dafny_set_inter(&({ls}), &({rs}))")),
             Ty::MultiSet(_) => Ok(format!("({ls}.inter(&{rs}))")),
-            Ty::BitVec(_) => Ok(rust_mask_bv(
-                &format!("({ls}).wrapping_mul({rs})"),
-                lty_raw,
-                cp,
-            )),
+            Ty::BitVec(_) => Ok(rust_mask_bv(&format!("({ls}) * ({rs})"), lty_raw, cp)),
             _ => Ok(format!("(({ls}) * ({rs}))")),
         },
         BinOp::Div => match lty {
@@ -5094,50 +5596,25 @@ fn rust_binary_parts(
             _ => Ok(format!("dafny_div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("dafny_mod({ls}, {rs})")),
-        BinOp::ShiftLeft => {
-            if matches!(lty, Ty::BitVec(_)) {
-                Ok(rust_mask_bv(
-                    &format!("({ls}).wrapping_shl(u32::try_from({rs}).unwrap_or(0))"),
-                    lty_raw,
-                    cp,
-                ))
-            } else {
-                Ok(format!("(({ls}) << ({rs}))"))
-            }
+        BinOp::ShiftLeft | BinOp::ShiftRight => {
+            let Ty::BitVec(w) = lty else {
+                return Err("shift of a value that is not a bit-vector in Rust codegen".to_owned());
+            };
+            Ok(match op {
+                BinOp::ShiftLeft => format!("({ls}).bv_shl({rs}, {w})"),
+                _ => format!("({ls}).bv_shr({rs})"),
+            })
         }
-        BinOp::ShiftRight => Ok(format!("(({ls}) >> ({rs}))")),
-        BinOp::BvRotateLeft | BinOp::BvRotateRight => Ok(rust_bv_rotate(op, lty_raw, ls, rs, cp)),
         BinOp::BitAnd => Ok(format!("(({ls}) & ({rs}))")),
         BinOp::BitOr => Ok(format!("(({ls}) | ({rs}))")),
         BinOp::BitXor => Ok(format!("(({ls}) ^ ({rs}))")),
+        BinOp::BvRotateLeft | BinOp::BvRotateRight => {
+            Err("internal error in rust_binary_parts".to_owned())
+        }
         BinOp::DecreasesTo | BinOp::NonincreasesTo => Err(
             "decreases relation operator is not supported in executable Rust codegen".to_owned(),
         ),
     }
-}
-
-fn rust_bv_rotate(op: BinOp, ty: &Ty, ls: &str, rs: &str, cp: &CompiledProgram<'_>) -> String {
-    let Ty::BitVec(w) = cp.unwrap_ty(ty) else {
-        return format!("({ls})");
-    };
-    let w = *w;
-    if w == 0 {
-        return "0_i128".to_owned();
-    }
-    let w_eff = w.min(128);
-    let mask = if w_eff == 128 {
-        "u128::MAX".to_owned()
-    } else {
-        format!("((1_u128 << {w_eff}) - 1)")
-    };
-    let rot = if op == BinOp::BvRotateLeft {
-        format!("((_v << _s) | (_v >> ({w_eff} - _s)))")
-    } else {
-        format!("((_v >> _s) | (_v << ({w_eff} - _s)))")
-    };
-    format!(
-        "{{ let _m: u128 = {mask}; let _v: u128 = (({ls}) as u128) & _m; let _s: u32 = u32::try_from(({rs}).rem_euclid({w}_i128)).unwrap_or(0) % {w_eff}; if _s == 0 {{ _v as i128 }} else {{ ({rot} & _m) as i128 }} }}"
-    )
 }
 
 fn rust_cmp_binary(op: BinOp, lty: &Ty, ls: &str, rs: &str) -> Result<String, String> {
@@ -5212,6 +5689,20 @@ fn emit_rust_tail_continue(
     Ok(())
 }
 
+/// The element that `call` of the function `init` gives. The function can have another result type
+/// than the elements: that of `_ => null` is `object?`.
+fn init_elem(
+    g: &mut RustGen<'_>,
+    call: &str,
+    init: &TypedExpr,
+    elem_ty: &Ty,
+) -> Result<String, String> {
+    match g.ctx.cp.unwrap_ty(&init.ty) {
+        Ty::Arrow { ret, .. } => crate::rust_poly::rust_coerce(g, call, &ret.clone(), elem_ty),
+        _ => Ok(call.to_owned()),
+    }
+}
+
 fn rust_new_array_expr(
     g: &mut RustGen<'_>,
     elem_ty: &Ty,
@@ -5232,8 +5723,9 @@ fn rust_new_array_expr(
             }
             Some(e) if matches!(g.ctx.cp.unwrap_ty(&e.ty), Ty::Arrow { .. }) => {
                 let f_s = rust_expr(g, e)?;
+                let elem = init_elem(g, "_f(DafnyInt::len_of(_i))", e, elem_ty)?;
                 Ok(format!(
-                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| _f(_i as i128)).collect::<Vec<_>>() }})"
+                    "DafnyRef::new({{ let _n = usize::try_from({d0}).unwrap_or(0); let _f = {f_s}; (0.._n).map(|_i| {elem}).collect::<Vec<_>>() }})"
                 ))
             }
             _ => {
@@ -5250,7 +5742,7 @@ fn rust_new_array_expr(
     for (i, d) in dims.iter().enumerate() {
         let dv = g.ctx.fresh_tmp(&format!("_d{i}"));
         let ds = rust_expr(g, d)?;
-        let _ = write!(dim_binds, "let {dv}: i128 = {ds}; ");
+        let _ = write!(dim_binds, "let {dv}: DafnyInt = {ds}; ");
         dim_vars.push(dv);
         idx_vars.push(g.ctx.fresh_tmp(&format!("_i{i}")));
     }
@@ -5265,25 +5757,33 @@ fn rust_new_array_expr(
         );
         let mut loop_head = String::new();
         for (dv, iv) in dim_vars.iter().zip(idx_vars.iter()) {
-            let _ = write!(loop_head, "for {iv} in 0..{dv} {{ ");
+            let _ = write!(
+                loop_head,
+                "for {iv} in 0..usize::try_from({dv}.clone()).unwrap_or(0) {{ "
+            );
         }
-        let call_args: Vec<String> = idx_vars.clone();
+        let call_args: Vec<String> = (idx_vars.iter())
+            .map(|v| format!("DafnyInt::len_of({v})"))
+            .collect();
         let closes = "}".repeat(dim_vars.len());
-        format!(
-            "{loop_head}_data.push({f_tmp}({})); {closes} _data",
-            call_args.join(", ")
-        )
+        let call = format!("{f_tmp}({})", call_args.join(", "));
+        let elem = init_elem(g, &call, e, elem_ty)?;
+        format!("{loop_head}_data.push({elem}); {closes} _data")
     } else {
         let val = rust_default(g, elem_ty)?;
         let prods: Vec<String> = dim_vars
             .iter()
-            .map(|d| format!("usize::try_from({d}).unwrap_or(0)"))
+            .map(|d| format!("usize::try_from({d}.clone()).unwrap_or(0)"))
             .collect();
         format!("vec![{val}; {}]", prods.join(" * "))
     };
     Ok(format!(
         "DafnyRef::new({{ {dim_binds}DafnyMdArray {{ dims: vec![{}], data: {{ {data_expr} }} }} }})",
-        dim_vars.join(", ")
+        dim_vars
+            .iter()
+            .map(|d| format!("{d}.clone()"))
+            .collect::<Vec<_>>()
+            .join(", ")
     ))
 }
 
@@ -5509,10 +6009,10 @@ fn emit_rust_tail_match_expr(
     tt: &RustTailTarget,
 ) -> Result<(), String> {
     let sc = rust_expr(g, scrutinee)?;
-    let needs_unbox = cases
+    let needs_guards = cases
         .iter()
-        .any(|c| pattern_has_boxed_subpat(g.ctx.cp, &c.pattern));
-    if !needs_unbox {
+        .any(|c| pattern_needs_guards(g.ctx.cp, &c.pattern));
+    if !needs_guards {
         g.ctx.line(&format!("match ({sc}) {{"));
         g.ctx.indent();
         let mut has_wildcard = false;
@@ -5568,14 +6068,14 @@ fn emit_rust_int_domain_step(
             let start_s = if *lo_inc {
                 lo_s
             } else {
-                format!("(({lo_s}) + 1)")
+                format!("(({lo_s}) + DafnyInt::S(1))")
             };
             let hi_s = rust_expr(g, hi)?;
             let hi_var = g.ctx.fresh_tmp("_hi");
             let first_var = g.ctx.fresh_tmp("_f");
             let cmp = if *hi_inc { "<=" } else { "<" };
             opens.push(format!(
-                "let {hi_var}: i128 = {hi_s}; let mut {cand_var}: i128 = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += 1; }} if !({cand_var} {cmp} {hi_var}) {{ break; }}"
+                "let {hi_var}: DafnyInt = {hi_s}; let mut {cand_var}: DafnyInt = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += DafnyInt::S(1); }} if !({cand_var} {cmp} {hi_var}) {{ break; }}"
             ));
             Ok(Some(1))
         }
@@ -5584,11 +6084,11 @@ fn emit_rust_int_domain_step(
             let start_s = if *lo_inc {
                 lo_s
             } else {
-                format!("(({lo_s}) + 1)")
+                format!("(({lo_s}) + DafnyInt::S(1))")
             };
             let first_var = g.ctx.fresh_tmp("_f");
             opens.push(format!(
-                "let mut {cand_var}: i128 = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += 1; }}"
+                "let mut {cand_var}: DafnyInt = {start_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += DafnyInt::S(1); }}"
             ));
             Ok(Some(1))
         }
@@ -5597,18 +6097,18 @@ fn emit_rust_int_domain_step(
             let end_s = if *hi_inc {
                 hi_s
             } else {
-                format!("(({hi_s}) - 1)")
+                format!("(({hi_s}) - DafnyInt::S(1))")
             };
             let first_var = g.ctx.fresh_tmp("_f");
             opens.push(format!(
-                "let mut {cand_var}: i128 = {end_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} -= 1; }}"
+                "let mut {cand_var}: DafnyInt = {end_s}; let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} -= DafnyInt::S(1); }}"
             ));
             Ok(Some(1))
         }
         BinderDomain::IntUnbounded => {
             let step_var = g.ctx.fresh_tmp("_step");
             opens.push(format!(
-                "let mut {step_var}: i128 = 0; let mut {cand_var}: i128 = 0; loop {{ if {step_var} > 0 {{ {cand_var} = if ({step_var} & 1) == 0 {{ -({step_var} >> 1) }} else {{ ({step_var} + 1) >> 1 }}; }} {step_var} += 1;"
+                "let mut {step_var}: i64 = 0; let mut {cand_var} = DafnyInt::S(0); loop {{ if {step_var} > 0 {{ {cand_var} = DafnyInt::S(if ({step_var} & 1) == 0 {{ -({step_var} >> 1) }} else {{ ({step_var} + 1) >> 1 }}); }} {step_var} += 1;"
             ));
             Ok(Some(1))
         }
@@ -5618,13 +6118,17 @@ fn emit_rust_int_domain_step(
 
 fn emit_rust_domain_collection_step(
     g: &mut RustGen<'_>,
+    at: Span,
     coll: &TypedExpr,
     cand_var: &str,
     bty: &Ty,
     opens: &mut Vec<String>,
 ) -> Result<Option<usize>, String> {
-    let cs = rust_expr(g, coll)?;
     let elem_ty = crate::rust_poly::domain_collection_elem_ty(g.ctx.cp, &coll.ty);
+    if let Some(elem_ty) = &elem_ty {
+        g.ctx.check_elements(at, elem_ty, bty);
+    }
+    let cs = rust_expr(g, coll)?;
     let needs_filter = elem_ty.as_ref().is_some_and(|et| {
         crate::rust_poly::domain_needs_guard_or_coerce(g.ctx.cp, &g.ctx, et, bty)
     });
@@ -5641,7 +6145,7 @@ fn emit_rust_domain_collection_step(
         Ty::MultiSet(_) => {
             let cnt = g.ctx.fresh_tmp("_cnt");
             opens.push(format!(
-                "for ({loop_var}, {cnt}) in ({cs}).0 {{ if {cnt} > 0 {{"
+                "for ({loop_var}, {cnt}) in ({cs}).0 {{ if {cnt} > DafnyInt::S(0) {{"
             ));
             2
         }
@@ -5663,6 +6167,7 @@ fn emit_rust_domain_collection_step(
 
 fn emit_rust_domain_step(
     g: &mut RustGen<'_>,
+    at: Span,
     dom: &BinderDomain<'_>,
     cand_var: &str,
     bty: &Ty,
@@ -5670,42 +6175,45 @@ fn emit_rust_domain_step(
 ) -> Result<Option<usize>, String> {
     match dom {
         BinderDomain::Collection(coll) => {
-            emit_rust_domain_collection_step(g, coll, cand_var, bty, opens)
+            emit_rust_domain_collection_step(g, at, coll, cand_var, bty, opens)
         }
-        BinderDomain::Subsets { superset, strict } => {
-            let ss = rust_expr(g, superset)?;
-            let sup_v = g.ctx.fresh_tmp("_sup");
-            let mask_v = g.ctx.fresh_tmp("_mask");
-            let lim_v = g.ctx.fresh_tmp("_lim");
-            opens.push(format!(
-                "let {sup_v}: Vec<_> = ({ss}).into_iter().collect(); let {lim_v}: u128 = 1_u128.checked_shl(u32::try_from({sup_v}.len()).unwrap_or(128)).unwrap_or(u128::MAX); for {mask_v} in 0_u128..{lim_v} {{"
-            ));
-            if *strict {
-                opens.push(format!("if {mask_v} + 1 == {lim_v} {{ continue; }}"));
-            }
-            opens.push(format!(
-                "let {cand_var}: BTreeSet<_> = {sup_v}.iter().enumerate().filter(|(bi, _)| (({mask_v} >> *bi) & 1) != 0).map(|(_, x)| x.clone()).collect();"
-            ));
+        BinderDomain::Subsets { superset, .. } => {
+            let operation = "<i>EmitSubSetBoundedPool</i>";
+            g.ctx
+                .refuse_operation_at(origin_of(g.ctx.cp, superset), operation);
+            opens.push("{".to_owned());
             Ok(Some(1))
         }
-        BinderDomain::IntRange { .. }
-        | BinderDomain::IntFrom { .. }
-        | BinderDomain::IntUpTo { .. }
-        | BinderDomain::IntUnbounded => emit_rust_int_domain_step(g, dom, cand_var, opens),
+        BinderDomain::IntRange { .. } => emit_rust_int_domain_step(g, dom, cand_var, opens),
+        BinderDomain::IntFrom { .. } | BinderDomain::IntUpTo { .. } => {
+            g.ctx.refuse_operation(Pass::First, "<i>EmitNull</i>");
+            emit_rust_int_domain_step(g, dom, cand_var, opens)
+        }
+        BinderDomain::IntUnbounded => {
+            let operation = "<i>EmitWiggleWaggleBoundedPool</i>";
+            g.ctx.refuse_operation(Pass::First, operation);
+            emit_rust_int_domain_step(g, dom, cand_var, opens)
+        }
+        BinderDomain::Exact(value) => {
+            let vs = rust_expr(g, value)?;
+            opens.push(format!("for {cand_var} in [{vs}] {{"));
+            Ok(Some(1))
+        }
         BinderDomain::Bool => {
             opens.push(format!("for {cand_var} in [false, true] {{"));
             Ok(Some(1))
         }
         BinderDomain::Char => {
-            opens.push(format!(
-                "for {cand_var} in ('\\0'..='\\u{{D7FF}}').chain('\\u{{E000}}'..='\\u{{10FFFF}}') {{"
-            ));
+            let operation = "<i>EmitCharBoundedPool</i>";
+            g.ctx.refuse_operation(Pass::First, operation);
+            opens.push("{".to_owned());
             Ok(Some(1))
         }
         BinderDomain::BitVec(w) => {
             let lim = g.ctx.fresh_tmp("_bv_lim");
+            let first_var = g.ctx.fresh_tmp("_f");
             opens.push(format!(
-                "let {lim}: i128 = 1_i128.checked_shl({w}).unwrap_or(i128::MAX); for {cand_var} in 0_i128..{lim} {{"
+                "let {lim} = DafnyInt::pow2({w}); let mut {cand_var} = DafnyInt::S(0); let mut {first_var} = true; loop {{ if {first_var} {{ {first_var} = false; }} else {{ {cand_var} += DafnyInt::S(1); }} if !({cand_var} < {lim}) {{ break; }}"
             ));
             Ok(Some(1))
         }
@@ -5745,23 +6253,35 @@ fn emit_rust_domain_step(
     }
 }
 
+const RUST_SEARCH: SearchSyntax = SearchSyntax {
+    start: "for $l in (0..).map(|n| 5_u64 << n) {",
+    count: "let mut $c = $l;",
+    check: "if $c == 0 { break; } $c -= 1;",
+};
+
 type RustDomainBodyFn<'a> = dyn FnMut(&mut RustGen<'_>, &[String]) -> Result<String, String> + 'a;
 
 fn emit_rust_domain_loops(
     g: &mut RustGen<'_>,
+    // The locations of the variables in Dafny's messages, or one location for all.
+    locations: &[Span],
     binders: &[(LocalId, String, Ty)],
     init_conjuncts: Vec<&TypedExpr>,
     assign_existing: bool,
     inner_body: &mut RustDomainBodyFn<'_>,
 ) -> Result<Option<String>, String> {
-    let extra: Vec<TypedExpr> = binders
-        .iter()
-        .flat_map(|(id, name, ty)| binder_type_constraints(g.ctx.cp, *id, name, ty))
-        .collect();
+    let extra = binders_type_constraints(g.ctx.cp, binders)?;
     let mut rem = init_conjuncts;
     rem.extend(extra.iter());
     let mut opens: Vec<String> = Vec::new();
-    let mut closes: usize = 0;
+    let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
+        .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &RUST_SEARCH, &mut opens));
+    let mut closes = usize::from(limit.is_some());
+
+    if limit.is_some() {
+        g.ctx.refuse_feature("`for` loops");
+        SearchLimit::order_conjuncts(&mut rem, &extra);
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();
@@ -5777,23 +6297,26 @@ fn emit_rust_domain_loops(
         } else {
             bname.clone()
         };
-        let Some(added) = emit_rust_domain_step(g, &dom, &cand_var, bty, &mut opens)? else {
+        let loop_start = opens.len();
+        let at = locations.get(idx).or_else(|| locations.first());
+        let at = at.copied().unwrap_or_else(|| g.ctx.at.get());
+        let Some(added) = emit_rust_domain_step(g, at, &dom, &cand_var, bty, &mut opens)? else {
             return Ok(None);
         };
         closes += added;
         if assign_existing {
-            opens.push(format!("{bname} = {cand_var};"));
+            opens.push(format!("{bname} = {cand_var}.clone();"));
         }
-        let mut early = Vec::new();
-        let mut later = Vec::new();
-        for c in next_rem {
-            if expr_mentions_any_local(c, &later_unbound) {
-                later.push(c);
-            } else {
-                early.push(c);
+        let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
+        if let Some(limit) = &limit {
+            let (types, others) = split_type_guards(early, &extra);
+            for e in types {
+                opens.push(format!("if !({}) {{ continue; }}", rust_expr(g, e)?));
             }
+            limit.count(&g.ctx.fresh_tmp("_count"), loop_start, &mut opens);
+            early = others;
         }
-        if !early.is_empty() && idx + 1 < binders.len() {
+        if idx + 1 < binders.len() {
             for e in early {
                 opens.push(format!("if !({}) {{ continue; }}", rust_expr(g, e)?));
             }
@@ -5848,13 +6371,18 @@ fn rust_let_expr(
         let mut conjs = Vec::new();
         collect_conjuncts(pred, &mut conjs);
         let lbl = g.ctx.fresh_tmp("'_st");
-        let Some(loops) = emit_rust_domain_loops(g, &exec_vars, conjs, true, &mut |_g, rem| {
-            if rem.is_empty() {
-                Ok(format!("break {lbl};"))
-            } else {
-                Ok(format!("if {} {{ break {lbl}; }}", rem.join(" && ")))
-            }
-        })?
+        let locations: Vec<Span> = (vars.iter())
+            .filter(|v| !v.is_ghost)
+            .map(|v| keyword(v.span, &v.name))
+            .collect();
+        let Some(loops) =
+            emit_rust_domain_loops(g, &locations, &exec_vars, conjs, true, &mut |_g, rem| {
+                if rem.is_empty() {
+                    Ok(format!("break {lbl};"))
+                } else {
+                    Ok(format!("if {} {{ break {lbl}; }}", rem.join(" && ")))
+                }
+            })?
         else {
             return Err(
                 "executable let-such-that (`:|`) with unbounded domain is not supported in Rust codegen"
@@ -5870,6 +6398,7 @@ fn rust_let_expr(
 
 fn rust_comprehension(
     g: &mut RustGen<'_>,
+    span: Span,
     kind: CompKind,
     binders: &[VarDeclHir],
     range: Option<&TypedExpr>,
@@ -5907,26 +6436,32 @@ fn rust_comprehension(
             format!("({})", names.join(", "))
         }
     };
-    let Some(loops) = emit_rust_domain_loops(g, &exec_binders, conjs, false, &mut |g, rem| {
-        let item_push = if is_map {
-            let k = match term {
-                Some(t) => rust_expr(g, t)?,
-                None => binder_key(),
+    // Dafny gives the location of the first variable for a map.
+    let locations = match binders {
+        [first, ..] if is_map => [keyword(first.span, &first.name)],
+        _ => [keyword(span, "set")],
+    };
+    let Some(loops) =
+        emit_rust_domain_loops(g, &locations, &exec_binders, conjs, false, &mut |g, rem| {
+            let item_push = if is_map {
+                let k = match term {
+                    Some(t) => rust_expr(g, t)?,
+                    None => binder_key(),
+                };
+                let v = match map_val {
+                    Some(e) => rust_expr(g, e)?,
+                    None => "Default::default()".to_owned(),
+                };
+                format!("_acc.insert({k}, {v});")
+            } else {
+                let elem = match term {
+                    Some(t) => rust_expr(g, t)?,
+                    None => binder_key(),
+                };
+                format!("_acc.insert({elem});")
             };
-            let v = match map_val {
-                Some(e) => rust_expr(g, e)?,
-                None => "Default::default()".to_owned(),
-            };
-            format!("_acc.insert({k}, {v});")
-        } else {
-            let elem = match term {
-                Some(t) => rust_expr(g, t)?,
-                None => binder_key(),
-            };
-            format!("_acc.insert({elem});")
-        };
-        Ok(wrap_rust_rem_guard(rem, &item_push))
-    })?
+            Ok(wrap_rust_rem_guard(rem, &item_push))
+        })?
     else {
         return Err("unbounded set/map comprehension is not supported in Rust codegen".to_owned());
     };
@@ -5935,8 +6470,8 @@ fn rust_comprehension(
 
 fn rust_quantifier(
     g: &mut RustGen<'_>,
-    kind: QuantKind,
-    binders: &[VarDeclHir],
+    span: Span,
+    (kind, binders): (QuantKind, &[VarDeclHir]),
     range: Option<&TypedExpr>,
     body: &TypedExpr,
 ) -> Result<String, String> {
@@ -5950,7 +6485,7 @@ fn rust_quantifier(
     if let Some(coll) = empty_collection_quantifier(kind, binders, range, body) {
         let cs = rust_expr(g, coll)?;
         return match g.ctx.cp.unwrap_ty(&coll.ty) {
-            Ty::MultiSet(_) => Ok(format!("({cs}.len() == 0_i128)")),
+            Ty::MultiSet(_) => Ok(format!("({cs}.len() == DafnyInt::S(0))")),
             _ => Ok(format!("{cs}.is_empty()")),
         };
     }
@@ -5961,36 +6496,42 @@ fn rust_quantifier(
     let (conjs, check_expr) = quantifier_domain_parts(kind, range, body);
     let lbl = g.ctx.fresh_tmp("'_q");
     let res_var = g.ctx.fresh_tmp("_qr");
-    let Some(loops) = emit_rust_domain_loops(g, &exec_binders, conjs, false, &mut |g, rem| {
-        let mut parts = rem.to_vec();
-        match (kind, check_expr) {
-            (QuantKind::Forall, Some(b)) => {
-                let bs = rust_expr(g, b)?;
-                if parts.is_empty() {
-                    Ok(format!("if !({bs}) {{ {res_var} = false; break {lbl}; }}"))
-                } else {
-                    Ok(format!(
-                        "if ({}) && !({bs}) {{ {res_var} = false; break {lbl}; }}",
-                        parts.join(" && ")
-                    ))
+    let word = match kind {
+        QuantKind::Forall => "forall",
+        QuantKind::Exists => "exists",
+    };
+    let locations = [keyword(span, word)];
+    let Some(loops) =
+        emit_rust_domain_loops(g, &locations, &exec_binders, conjs, false, &mut |g, rem| {
+            let mut parts = rem.to_vec();
+            match (kind, check_expr) {
+                (QuantKind::Forall, Some(b)) => {
+                    let bs = rust_expr(g, b)?;
+                    if parts.is_empty() {
+                        Ok(format!("if !({bs}) {{ {res_var} = false; break {lbl}; }}"))
+                    } else {
+                        Ok(format!(
+                            "if ({}) && !({bs}) {{ {res_var} = false; break {lbl}; }}",
+                            parts.join(" && ")
+                        ))
+                    }
                 }
+                (QuantKind::Exists, ce) => {
+                    if let Some(b) = ce {
+                        parts.push(format!("({})", rust_expr(g, b)?));
+                    }
+                    if parts.is_empty() {
+                        Ok(format!("{res_var} = true; break {lbl};"))
+                    } else {
+                        Ok(format!(
+                            "if {} {{ {res_var} = true; break {lbl}; }}",
+                            parts.join(" && ")
+                        ))
+                    }
+                }
+                _ => Ok(String::new()),
             }
-            (QuantKind::Exists, ce) => {
-                if let Some(b) = ce {
-                    parts.push(format!("({})", rust_expr(g, b)?));
-                }
-                if parts.is_empty() {
-                    Ok(format!("{res_var} = true; break {lbl};"))
-                } else {
-                    Ok(format!(
-                        "if {} {{ {res_var} = true; break {lbl}; }}",
-                        parts.join(" && ")
-                    ))
-                }
-            }
-            _ => Ok(String::new()),
-        }
-    })?
+        })?
     else {
         return Err("unbounded quantifier expression is not supported in Rust codegen".to_owned());
     };
@@ -5999,17 +6540,10 @@ fn rust_quantifier(
     ))
 }
 
+/// Brings the integer `expr_s` into the range of the bit-vector type `ty`.
 fn rust_mask_bv(expr_s: &str, ty: &Ty, cp: &CompiledProgram<'_>) -> String {
     if let Ty::BitVec(w) = cp.unwrap_ty(ty) {
-        if *w == 0 {
-            "0_i128".to_owned()
-        } else if *w < 127 {
-            format!("(({expr_s}) & ((1_i128 << {w}) - 1))")
-        } else if *w == 127 {
-            format!("(({expr_s}) & i128::MAX)")
-        } else {
-            expr_s.to_owned()
-        }
+        format!("({expr_s}).bv({w})")
     } else {
         expr_s.to_owned()
     }
@@ -6157,7 +6691,7 @@ fn turbofish_suffix_force(g: &RustGen<'_>, expected_arity: usize, type_args: &[T
             if ty_safe_for_turbofish(g.ctx.cp, t, &g.in_scope_type_params) {
                 rust_ty(g.ctx.cp, &g.ctx, t)
             } else {
-                "i128".to_owned()
+                "DafnyInt".to_owned()
             }
         })
         .collect();
@@ -6188,7 +6722,7 @@ fn emit_rust_such_that_multi(
     let mut conjs = Vec::new();
     collect_conjuncts(pred, &mut conjs);
     let lbl = g.ctx.fresh_tmp("'_st");
-    let Some(loops) = emit_rust_domain_loops(g, vars, conjs, true, &mut |_g, rem| {
+    let Some(loops) = emit_rust_domain_loops(g, &[], vars, conjs, true, &mut |_g, rem| {
         if rem.is_empty() {
             Ok(format!("break {lbl};"))
         } else {
@@ -6294,7 +6828,8 @@ fn rust_fn_value(
             ))
         } else {
             Ok(format!(
-                "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
+                "{{ let _r = {}.clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| _r.{fname}{targs}({}))) }}",
+                g.self_name(),
                 cargs.join(", ")
             ))
         }
@@ -6330,6 +6865,34 @@ fn rust_fn_value(
     }
 }
 
+/// The name of the copy of `self` in a closure.
+const CLOSURE_SELF: &str = "_dafny_self";
+
+impl RustGen<'_> {
+    /// The variable that holds `this` in the methods of a datatype or a trait.
+    fn self_name(&self) -> &'static str {
+        if (self.this_override.as_deref()).is_some_and(|t| t.starts_with(CLOSURE_SELF)) {
+            CLOSURE_SELF
+        } else {
+            "self"
+        }
+    }
+
+    /// Copies `this` for a closure, which can live longer than the call that makes it. Returns the
+    /// statement that makes the copy and the value of `this_override` to restore.
+    fn capture_this(&mut self) -> Option<(String, Option<String>)> {
+        if self.impl_kind == ImplKind::Class && !self.this_is_trait() {
+            let stmt = "let _dafny_this = _dafny_this.clone();".to_owned();
+            return Some((stmt, self.this_override.clone()));
+        }
+        let this = self.this_override.clone()?;
+        let var = this.strip_suffix(".clone()")?;
+        let copy = if var == "self" { CLOSURE_SELF } else { var };
+        let prev = self.this_override.replace(format!("{copy}.clone()"));
+        Some((format!("let {copy} = {this};"), prev))
+    }
+}
+
 struct FnValueCtx<'a> {
     fname: &'a str,
     targs: &'a str,
@@ -6360,7 +6923,8 @@ fn rust_fn_value_recv(
     if is_dt {
         if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
             return Ok(format!(
-                "DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| self.{fname}{targs}({})))",
+                "{{ let _r = {}.clone(); DafnyFn::<{sig}>::new(Rc::new(move |{pbinds_s}| _r.{fname}{targs}({}))) }}",
+                g.self_name(),
                 cargs.join(", ")
             ));
         }
@@ -6388,17 +6952,6 @@ fn rust_fn_value_recv(
     } else {
         Err("cannot resolve class target for function value".to_owned())
     }
-}
-
-fn parse_rust_int_u128(s: &str) -> std::option::Option<u128> {
-    let clean: String = s.chars().filter(|&c| c != '_').collect();
-    clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-        .map_or_else(
-            || clean.parse::<u128>().ok(),
-            |hex| u128::from_str_radix(hex, 16).ok(),
-        )
 }
 
 struct MethodCallTarget<'a> {
@@ -6447,7 +7000,11 @@ fn format_method_call_expr(
             );
         if is_dt {
             if matches!(recv.kind, TypedExprKind::This) && g.impl_kind == ImplKind::Datatype {
-                return Ok(format!("self.{mname}{targs}({})", compiled_args.join(", ")));
+                return Ok(format!(
+                    "{}.{mname}{targs}({})",
+                    g.self_name(),
+                    compiled_args.join(", ")
+                ));
             }
             let recv_var = g.ctx.fresh_tmp("_recv");
             let r_s = rust_expr(g, recv)?;
@@ -6486,7 +7043,11 @@ fn format_method_call_expr(
             full_args.extend(compiled_args);
             Ok(format!("Self::{mname}{targs}({})", full_args.join(", ")))
         } else {
-            Ok(format!("self.{mname}{targs}({})", compiled_args.join(", ")))
+            Ok(format!(
+                "{}.{mname}{targs}({})",
+                g.self_name(),
+                compiled_args.join(", ")
+            ))
         }
     } else if let Some(oid) = owner_id {
         let oname = g.ctx.ty_name(oid);
@@ -6501,12 +7062,17 @@ fn format_method_call_expr(
 }
 
 fn rust_int_lit(s: &str) -> String {
-    if let std::option::Option::Some(v) = parse_rust_int_u128(s)
-        && v > i128::MAX as u128
-    {
-        return format!("({v}_u128 as i128)");
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    let hex = (clean.strip_prefix("0x")).or_else(|| clean.strip_prefix("0X"));
+    let small = hex.map_or_else(
+        || clean.parse::<i64>().ok(),
+        |h| i64::from_str_radix(h, 16).ok(),
+    );
+    match (small, hex) {
+        (Some(v), _) => format!("DafnyInt::S({v})"),
+        (None, Some(h)) => format!("DafnyInt::hex(\"{h}\")"),
+        (None, None) => format!("DafnyInt::dec(\"{clean}\")"),
     }
-    format!("{s}_i128")
 }
 
 fn wrap_rust_rem_guard(rem: &[String], stmt_s: &str) -> String {
@@ -6519,6 +7085,7 @@ fn wrap_rust_rem_guard(rem: &[String], stmt_s: &str) -> String {
 
 fn emit_rust_forall_index_assign(
     g: &mut RustGen<'_>,
+    locations: &[Span],
     binder_info: &[(LocalId, String, Ty)],
     conjs: Vec<&TypedExpr>,
     receiver: &TypedExpr,
@@ -6531,30 +7098,37 @@ fn emit_rust_forall_index_assign(
             g.ctx.cp.unwrap_ty(&receiver.ty),
             Ty::Array { dims, .. } if *dims >= 2
         );
-    let Some(loops) = emit_rust_domain_loops(g, binder_info, conjs, false, &mut |g, rem| {
-        let rs = rust_expr(g, receiver)?;
-        let idx_expr = if is_md {
-            let mut idxs_s = Vec::with_capacity(indices.len());
-            for ix in indices {
-                idxs_s.push(rust_expr(g, ix)?);
-            }
-            format!(
-                "{{ let _r_fa = ({rs}).clone(); let _idx_fa = _r_fa.borrow().index(&[{}]); _idx_fa }}",
-                idxs_s.join(", ")
-            )
-        } else {
-            match indices.first() {
-                None => "0_usize".to_owned(),
-                Some(i) => format!(
-                    "usize::try_from({}).expect(\"array index\")",
-                    rust_expr(g, i)?
-                ),
-            }
-        };
-        let vs = rust_expr(g, rhs_e)?;
-        let push = format!("{fa}.push((({rs}).clone(), {idx_expr}, {vs}));");
-        Ok(wrap_rust_rem_guard(rem, &push))
-    })?
+    let Some(loops) = emit_rust_domain_loops(
+        g,
+        locations,
+        binder_info,
+        conjs,
+        false,
+        &mut |g, rem| {
+            let rs = rust_expr(g, receiver)?;
+            let idx_expr = if is_md {
+                let mut idxs_s = Vec::with_capacity(indices.len());
+                for ix in indices {
+                    idxs_s.push(rust_expr(g, ix)?);
+                }
+                format!(
+                    "{{ let _r_fa = ({rs}).clone(); let _idx_fa = _r_fa.borrow().index(&[{}]); _idx_fa }}",
+                    idxs_s.join(", ")
+                )
+            } else {
+                match indices.first() {
+                    None => "0_usize".to_owned(),
+                    Some(i) => format!(
+                        "usize::try_from({}).expect(\"array index\")",
+                        rust_expr(g, i)?
+                    ),
+                }
+            };
+            let vs = rust_expr(g, rhs_e)?;
+            let push = format!("{fa}.push((({rs}).clone(), {idx_expr}, {vs}));");
+            Ok(wrap_rust_rem_guard(rem, &push))
+        },
+    )?
     else {
         return Err("unbounded `forall` statement is not supported in Rust codegen".to_owned());
     };
@@ -6584,6 +7158,11 @@ fn emit_rust_forall(
         .map(|b| (b.id, g.ctx.local_name(b), b.ty.clone()))
         .collect();
     let mut conjs = Vec::new();
+    let location = range.map(|r| match (&r.kind, origin_of(g.ctx.cp, r)) {
+        (TypedExprKind::Binary { op: BinOp::In, .. }, at) => keyword(at, "in"),
+        (_, at) => at,
+    });
+    let locations: Vec<Span> = location.into_iter().collect();
     if let Some(r) = range {
         collect_conjuncts(r, &mut conjs);
     }
@@ -6597,13 +7176,19 @@ fn emit_rust_forall(
                 receiver, field, ..
             } => {
                 let fa = g.ctx.fresh_tmp("_fa");
-                let Some(loops) =
-                    emit_rust_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
+                let Some(loops) = emit_rust_domain_loops(
+                    g,
+                    &locations,
+                    &binder_info,
+                    conjs,
+                    false,
+                    &mut |g, rem| {
                         let rs = rust_expr(g, receiver)?;
                         let vs = rust_expr(g, rhs_e)?;
                         let push = format!("{fa}.push((({rs}).clone(), {vs}));");
                         Ok(wrap_rust_rem_guard(rem, &push))
-                    })?
+                    },
+                )?
                 else {
                     return Err(
                         "unbounded `forall` statement is not supported in Rust codegen".to_owned(),
@@ -6622,6 +7207,7 @@ fn emit_rust_forall(
             } => {
                 return emit_rust_forall_index_assign(
                     g,
+                    &locations,
                     &binder_info,
                     conjs,
                     receiver,
@@ -6632,14 +7218,15 @@ fn emit_rust_forall(
             TypedAssignLhs::Local(..) => {}
         }
     }
-    let Some(loops) = emit_rust_domain_loops(g, &binder_info, conjs, false, &mut |g, rem| {
-        let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("    ", 256));
-        let res = emit_method_stmt_seq(g, body, all_returns, false);
-        let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
-        res?;
-        let body_s = body_writer.finish();
-        Ok(wrap_rust_rem_guard(rem, body_s.trim()))
-    })?
+    let Some(loops) =
+        emit_rust_domain_loops(g, &locations, &binder_info, conjs, false, &mut |g, rem| {
+            let saved = std::mem::replace(&mut g.ctx.writer, CodeWriter::new("    ", 256));
+            let res = emit_method_stmt_seq(g, body, all_returns, false);
+            let body_writer = std::mem::replace(&mut g.ctx.writer, saved);
+            res?;
+            let body_s = body_writer.finish();
+            Ok(wrap_rust_rem_guard(rem, body_s.trim()))
+        })?
     else {
         return Err("unbounded `forall` statement is not supported in Rust codegen".to_owned());
     };

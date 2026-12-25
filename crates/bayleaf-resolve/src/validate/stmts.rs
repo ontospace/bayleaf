@@ -8,12 +8,27 @@ use crate::model::hir::{
     TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedStmt,
     TypedStmtKind, TypedVarInit,
 };
-use crate::model::scope::{RefinedMethodInfo, ResolverCtx};
+use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
-use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::decl_resolve::{PendingUnits, while_template};
 
 use super::meta::{ValidationMeta, attr_is_true_flag, has_attr, is_inc};
 use super::visitor::{HirVisitor, walk_stmt};
+
+/// Whether Dafny finds this error before it checks which fields and constants need a value.
+pub(super) fn precedes_initial_values(message: &str) -> bool {
+    [
+        "break label is undefined",
+        "continue label ",
+        "label shadows a dominating label",
+        "a non-labeled 'break'",
+        "a non-labeled 'continue'",
+        "a 'break' statement is allowed only",
+        "a 'continue' statement is allowed only",
+    ]
+    .iter()
+    .any(|start| message.starts_with(start))
+}
 
 pub(super) fn validate_statements(
     ctx: &ResolverCtx,
@@ -28,7 +43,6 @@ pub(super) fn validate_statements(
     check_ast_flow_and_tests(pending, opts, diags);
     check_tail_recursion(ctx, pending, diags);
     validate_skeleton_and_loop_decreases(ctx, pending, diags);
-    validate_refinement_modifications(ctx, diags);
 }
 
 struct BodyContext {
@@ -1427,6 +1441,13 @@ fn validate_skeleton_and_loop_decreases(
     pending: &PendingUnits,
     diags: &mut Vec<(Span, String)>,
 ) {
+    for it in &pending.iterators {
+        if !is_inc(pending, it.decl.span)
+            && let Some(body) = &it.decl.body
+        {
+            check_unmerged_skeletons(&body.stmts, diags);
+        }
+    }
     for pm in &pending.methods {
         if !is_inc(pending, pm.decl.span)
             && !pm.decl.is_refining
@@ -1466,6 +1487,13 @@ fn validate_skeleton_and_loop_decreases(
 
 fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
     for s in stmts {
+        if let Some(at) = while_template(s) {
+            diags.push((
+                at,
+                "skeleton statements are allowed only in refining methods".to_owned(),
+            ));
+            continue;
+        }
         match s {
             Stmt::Skeleton(sp) => {
                 diags.push((
@@ -1536,135 +1564,6 @@ fn check_loop_decreases(stmts: &[TypedStmt], may_diverge: bool, diags: &mut Vec<
         }
     }
     let mut checker = LoopDecreasesChecker { may_diverge, diags };
-    for s in stmts {
-        checker.visit_stmt(s);
-    }
-}
-
-fn validate_refinement_modifications(ctx: &ResolverCtx, diags: &mut Vec<(Span, String)>) {
-    if ctx.refined_method_info.is_empty() {
-        return;
-    }
-    for m in &ctx.program.methods {
-        let Some(info) = ctx.refined_method_info.get(&m.id) else {
-            continue;
-        };
-        let Some(body) = &m.body else {
-            continue;
-        };
-        check_refinement_stmts(ctx, info, body, diags);
-    }
-}
-
-fn span_within(inner: Span, outer: Span) -> bool {
-    inner.file == outer.file && inner.start >= outer.start && inner.end <= outer.end
-}
-
-fn check_refinement_lhs(
-    info: &RefinedMethodInfo,
-    lhs: &[TypedAssignLhs],
-    diags: &mut Vec<(Span, String)>,
-) {
-    for l in lhs {
-        match l {
-            TypedAssignLhs::Local(_, name, _, sp) => {
-                if info.parent_vars.contains(name) {
-                    diags.push((
-                        *sp,
-                        format!(
-                            "refinement method cannot assign to variable defined in parent module ('{name}')"
-                        ),
-                    ));
-                }
-            }
-            TypedAssignLhs::Field {
-                receiver,
-                field,
-                span,
-                ..
-            } => {
-                if matches!(receiver.kind, TypedExprKind::This)
-                    && info.parent_fields.contains(field)
-                {
-                    diags.push((
-                        *span,
-                        format!(
-                            "refinement method cannot assign to a field defined in parent module ('{field}')"
-                        ),
-                    ));
-                }
-            }
-            TypedAssignLhs::Index { span, .. } => {
-                diags.push((
-                    *span,
-                    "new assignments in a refinement method can only assign to state that the module defines (which never includes array elements)".to_owned(),
-                ));
-            }
-        }
-    }
-}
-
-fn check_refinement_rhs_side_effects(
-    ctx: &ResolverCtx,
-    rhs: &[TypedAssignRhs],
-    diags: &mut Vec<(Span, String)>,
-) {
-    for r in rhs {
-        if let TypedAssignRhs::Expr(e) = r
-            && let TypedExprKind::NewObject {
-                ctor_id: Some(cid), ..
-            } = &e.kind
-            && let Some(ctor) = ctx.method(*cid)
-            && ctor
-                .modifies
-                .iter()
-                .any(|me| !matches!(me.kind, TypedExprKind::This))
-        {
-            diags.push((
-                e.span,
-                "assignment RHS in refinement method is not allowed to affect previously defined state"
-                    .to_owned(),
-            ));
-        }
-    }
-}
-
-fn check_refinement_stmts(
-    ctx: &ResolverCtx,
-    info: &RefinedMethodInfo,
-    stmts: &[TypedStmt],
-    diags: &mut Vec<(Span, String)>,
-) {
-    struct RefinementChecker<'a> {
-        ctx: &'a ResolverCtx,
-        info: &'a RefinedMethodInfo,
-        diags: &'a mut Vec<(Span, String)>,
-    }
-    impl HirVisitor for RefinementChecker<'_> {
-        fn visit_stmt(&mut self, stmt: &TypedStmt) {
-            let in_child = span_within(stmt.span, self.info.child_own_body_span);
-            if in_child {
-                match &stmt.kind {
-                    TypedStmtKind::Assign { lhs, rhs } => {
-                        check_refinement_lhs(self.info, lhs, self.diags);
-                        check_refinement_rhs_side_effects(self.ctx, rhs, self.diags);
-                    }
-                    TypedStmtKind::VarDecl {
-                        init: Some(TypedVarInit::Assign(rhs)),
-                        ..
-                    } => {
-                        check_refinement_rhs_side_effects(self.ctx, rhs, self.diags);
-                    }
-                    TypedStmtKind::MethodCall { outs, .. } => {
-                        check_refinement_lhs(self.info, outs, self.diags);
-                    }
-                    _ => {}
-                }
-            }
-            walk_stmt(self, stmt);
-        }
-    }
-    let mut checker = RefinementChecker { ctx, info, diags };
     for s in stmts {
         checker.visit_stmt(s);
     }

@@ -1,17 +1,19 @@
 use std::collections::HashSet;
 
 use bayleaf_core::Span;
-use bayleaf_syntax::{BinOp, CompKind, Expr, Ident, Pattern, QuantKind, TypeExpr, UnOp};
+use bayleaf_syntax::{
+    ArrowKind, BinOp, CompKind, Expr, FrameExpr, Ident, Pattern, QuantKind, TypeExpr, UnOp,
+};
 
 use crate::model::hir::{
     MapMemberKind, ResolvedProgram, TypeParamHir, TypedExpr, TypedExprKind, TypedMatchCaseExpr,
     TypedPattern, VarDeclHir,
 };
 use crate::model::scope::{
-    DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty};
-use crate::passes::decl_resolve::resolve_type_expr;
+use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::stmt_resolve::ty_has_proxy;
 
 fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
@@ -26,6 +28,18 @@ fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     } else {
         t.substitute_param_opaques(&m.param_opaque_subst)
     }
+}
+
+/// Resolves a type that did not unify with another one. A number of an unknown type is an `int` then.
+#[must_use]
+pub fn resolve_failed_ty(unifier: &crate::model::unify::TypeUnifier, ty: &Ty) -> Ty {
+    fn default_numbers(unifier: &crate::model::unify::TypeUnifier, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Proxy(id) if unifier.is_numeric_proxy(*id) => Ty::Int,
+            _ => ty.map_children(&mut |child| default_numbers(unifier, child)),
+        }
+    }
+    default_numbers(unifier, &unifier.resolve(ty))
 }
 
 pub fn resolve_expr(
@@ -49,8 +63,8 @@ pub fn resolve_expr(
             exp
         };
         if !ctx.unifier.unify(&resolved.ty, exp_subst) {
-            let got = ctx.unifier.resolve(&resolved.ty);
-            let want = ctx.unifier.resolve(exp_subst);
+            let got = resolve_failed_ty(&ctx.unifier, &resolved.ty);
+            let want = resolve_failed_ty(&ctx.unifier, exp_subst);
             if !matches!(got, Ty::Error | Ty::Proxy(_))
                 && !matches!(want, Ty::Error | Ty::Proxy(_))
                 && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
@@ -59,6 +73,10 @@ pub fn resolve_expr(
                     resolved.span,
                     format!("type mismatch: expected '{want}', got '{got}'"),
                 );
+                if ctx.unifier.resolve(exp_subst) != want {
+                    // The caller compares the types again.
+                    resolved.ty = Ty::Error;
+                }
             }
         }
     }
@@ -161,20 +179,6 @@ fn type_args_compatible(
             })
 }
 
-fn same_refined_def(program: &ResolvedProgram, a: DefId, b: DefId) -> bool {
-    let refines = |mut cur: DefId, ancestor: DefId| {
-        for _ in 0..8 {
-            match program.refined_type_parents.get(&cur) {
-                Some(&p) if p == ancestor => return true,
-                Some(&p) => cur = p,
-                None => break,
-            }
-        }
-        false
-    };
-    a == b || refines(a, b) || refines(b, a)
-}
-
 fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Option<bool> {
     let res = match (got, want) {
         (Ty::Seq(a), Ty::Seq(b))
@@ -195,7 +199,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
             Ty::Datatype {
                 id: id2, args: a2, ..
             },
-        ) if same_refined_def(program, *id1, *id2) && a1.len() == a2.len() => {
+        ) if id1 == id2 && a1.len() == a2.len() => {
             let tps = program
                 .datatypes
                 .iter()
@@ -227,7 +231,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
                 id: id2, args: a2, ..
             },
         ) => {
-            if !same_refined_def(program, *id1, *id2) {
+            if id1 != id2 {
                 return Some(false);
             }
             let tps = program
@@ -244,7 +248,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
             Ty::Trait {
                 id: id2, args: a2, ..
             },
-        ) if same_refined_def(program, *id1, *id2) => {
+        ) if id1 == id2 => {
             let tps = program
                 .traits
                 .iter()
@@ -252,11 +256,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
                 .map_or(&[][..], |t| t.type_params.as_slice());
             type_args_compatible(program, tps, a1, a2)
         }
-        (Ty::Newtype { id: id1, .. }, Ty::Newtype { id: id2, .. })
-            if same_refined_def(program, *id1, *id2) =>
-        {
-            true
-        }
+        (Ty::Newtype { id: id1, .. }, Ty::Newtype { id: id2, .. }) if id1 == id2 => true,
         (
             Ty::Array {
                 dims: d1, elem: e1, ..
@@ -490,6 +490,116 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
     }
 }
 
+/// The type of a local variable that has type `first` and gets a value of type `later`, or `None` if
+/// no type has both values.
+#[must_use]
+pub fn join_types(program: &ResolvedProgram, first: &Ty, later: &Ty) -> Option<Ty> {
+    let join = |a: &Ty, b: &Ty| join_types(program, a, b).map(Box::new);
+    let join_all = |a: &[Ty], b: &[Ty]| -> Option<Vec<Ty>> {
+        (a.iter().zip(b))
+            .map(|(a, b)| join_types(program, a, b))
+            .collect()
+    };
+    if first == later {
+        return Some(first.clone());
+    }
+    match (first.unwrap_subset_base(), later.unwrap_subset_base()) {
+        (Ty::Proxy(_) | Ty::Error, _) => Some(later.clone()),
+        (_, Ty::Proxy(_) | Ty::Error) => Some(first.clone()),
+        (Ty::Seq(a), Ty::Seq(b)) => join(a, b).map(Ty::Seq),
+        (Ty::Set(a), Ty::Set(b)) => join(a, b).map(Ty::Set),
+        (Ty::ISet(a), Ty::ISet(b)) => join(a, b).map(Ty::ISet),
+        (Ty::MultiSet(a), Ty::MultiSet(b)) => join(a, b).map(Ty::MultiSet),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => Some(Ty::Map(join(k1, k2)?, join(v1, v2)?)),
+        (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => Some(Ty::IMap(join(k1, k2)?, join(v1, v2)?)),
+        (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => join_all(a, b).map(Ty::Tuple),
+        (
+            Ty::Datatype { id, name, args },
+            Ty::Datatype {
+                id: later_id,
+                args: later_args,
+                ..
+            },
+        ) if id == later_id && args.len() == later_args.len() => Some(Ty::Datatype {
+            id: *id,
+            name: name.clone(),
+            args: join_all(args, later_args)?,
+        }),
+        (
+            Ty::Arrow { kind, params, ret },
+            Ty::Arrow {
+                kind: later_kind,
+                params: later_params,
+                ret: later_ret,
+            },
+        ) if params.len() == later_params.len() => {
+            let accepted_by_both = |(a, b): (&Ty, &Ty)| {
+                if a == b || is_assignable_subtype(program, a, b) {
+                    Some(a.clone())
+                } else {
+                    is_assignable_subtype(program, b, a).then(|| b.clone())
+                }
+            };
+            Some(Ty::Arrow {
+                kind: more_general_arrow(*kind, *later_kind),
+                params: (params.iter().zip(later_params))
+                    .map(accepted_by_both)
+                    .collect::<Option<_>>()?,
+                ret: join(ret, later_ret)?,
+            })
+        }
+        // These types are not variant, so other arguments give an unrelated type.
+        (
+            Ty::Class { id, args, .. },
+            Ty::Class {
+                id: later_id,
+                args: later_args,
+                ..
+            },
+        ) if id == later_id
+            && args
+                .iter()
+                .zip(later_args)
+                .any(|(a, b)| are_unrelated(a, b)) =>
+        {
+            None
+        }
+        (
+            Ty::Array { dims, elem, .. },
+            Ty::Array {
+                dims: later_dims,
+                elem: later_elem,
+                ..
+            },
+        ) if dims == later_dims && are_unrelated(elem, later_elem) => None,
+        _ if is_assignable_subtype(program, later, first) => Some(first.clone()),
+        _ => common_supertype(program, first, later).or_else(|| {
+            let is_reference = |ty: &Ty| matches!(ty, Ty::Class { .. } | Ty::Trait { .. });
+            (is_reference(first) && is_reference(later)).then(|| Ty::Object {
+                nullable: is_nullable_ref(first) || is_nullable_ref(later),
+            })
+        }),
+    }
+}
+
+fn are_unrelated(a: &Ty, b: &Ty) -> bool {
+    a != b && !mentions_proxy(a) && !mentions_proxy(b)
+}
+
+fn mentions_proxy(ty: &Ty) -> bool {
+    let mut proxies = HashSet::new();
+    ty.collect_proxy_ids(&mut proxies);
+    !proxies.is_empty()
+}
+
+const fn more_general_arrow(a: ArrowKind, b: ArrowKind) -> ArrowKind {
+    match (a, b) {
+        (ArrowKind::Total, _) | (_, ArrowKind::Total) => ArrowKind::Total,
+        (ArrowKind::Partial, _) | (_, ArrowKind::Partial) => ArrowKind::Partial,
+        (ArrowKind::Pure, ArrowKind::Pure) => ArrowKind::Pure,
+    }
+}
+
 fn coerce_int_lit_ty(expected: Option<&Ty>, unifier: &mut crate::model::unify::TypeUnifier) -> Ty {
     match expected.map(|t| unifier.resolve(t)) {
         Some(Ty::Proxy(_)) | None => unifier.fresh_int_proxy(),
@@ -567,7 +677,7 @@ const fn plain_var(id: LocalId, name: String, ty: Ty, is_ghost: bool, span: Span
 fn resolve_type_args(ctx: &mut ResolverCtx, scope: &LocalScope, type_args: &[TypeExpr]) -> Vec<Ty> {
     type_args
         .iter()
-        .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+        .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
         .collect()
 }
 
@@ -849,31 +959,219 @@ fn resolve_access_or_cast_expr(
 
 fn resolve_as_or_is_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, expr: &Expr) -> TypedExpr {
     match expr {
-        Expr::As { expr, ty, span } => {
-            let target = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
+        Expr::As {
+            expr, ty, op_span, ..
+        } => {
+            let target = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
             let r = resolve_expr(ctx, scope, expr, None);
+            infer_cast_types(ctx, &r.ty, &target, false);
             TypedExpr {
                 kind: TypedExprKind::Cast {
                     expr: Box::new(r),
                     to: target.clone(),
                 },
                 ty: target,
-                span: *span,
+                span: *op_span,
             }
         }
-        Expr::Is { expr, ty, span } => {
-            let target = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
-            let r = resolve_expr(ctx, scope, expr, None);
+        Expr::Is {
+            expr, ty, op_span, ..
+        } => {
+            let target = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
+            let mut r = resolve_expr(ctx, scope, expr, None);
+            adapt_lambda_type(&mut r);
+            if !ctx.type_system_refresh {
+                adapt_literal_type(&mut r, &target);
+                if matches!(r.kind, TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id))
+                    && ctx.unifier.resolve(&r.ty) == Ty::Real
+                    && *target.unwrap_newtype_and_subset_base() == Ty::Real
+                {
+                    ctx.inferred_real_tests.insert(*op_span);
+                }
+            }
+            infer_cast_types(ctx, &r.ty, &target, true);
             TypedExpr {
                 kind: TypedExprKind::IsType {
                     expr: Box::new(r),
                     target,
                 },
                 ty: Ty::Bool,
-                span: *span,
+                span: *op_span,
             }
         }
         _ => err_expr(Span::dummy()),
+    }
+}
+
+/// The type that a lambda expression has without the types around it.
+fn adapt_lambda_type(e: &mut TypedExpr) {
+    if let TypedExprKind::Lambda {
+        reads,
+        reads_star: false,
+        requires,
+        ..
+    } = &e.kind
+        && reads.is_empty()
+        && let Ty::Arrow { kind, .. } = &mut e.ty
+    {
+        *kind = if requires.is_empty() {
+            bayleaf_syntax::ArrowKind::Pure
+        } else {
+            bayleaf_syntax::ArrowKind::Partial
+        };
+    }
+}
+
+/// Gives the operand `e` of `e is to` the type that the old resolver infers for `null`, a real
+/// number and `|s|`.
+fn adapt_literal_type(e: &mut TypedExpr, to: &Ty) {
+    if matches!(e.kind, TypedExprKind::Cardinality(_)) && e.ty == Ty::Nat {
+        e.ty = Ty::Int;
+        return;
+    }
+    let mut target = to.unwrap_subset_base().clone();
+    let is_adapted = match (&e.kind, &mut target) {
+        (
+            TypedExprKind::Null,
+            Ty::Class { nullable, .. } | Ty::Trait { nullable, .. } | Ty::Array { nullable, .. },
+        ) => {
+            *nullable = true;
+            true
+        }
+        (TypedExprKind::RealLit(_), Ty::Newtype { .. }) => {
+            *target.unwrap_newtype_and_subset_base() == Ty::Real
+        }
+        _ => false,
+    };
+    if is_adapted {
+        e.ty = target;
+    }
+}
+
+/// Infers the types in `e as target` and `e is target`, and again when all bodies are resolved,
+/// because the type of `e` can come from a later statement.
+fn infer_cast_types(ctx: &mut ResolverCtx, operand: &Ty, target: &Ty, is_test: bool) {
+    let cast = CastTypes {
+        operand: operand.clone(),
+        target: target.clone(),
+        is_test,
+    };
+    infer_types_of_cast(ctx, &cast);
+    ctx.casts.push(cast);
+}
+
+/// Infers the types of casts that were not known when the cast was resolved.
+pub fn infer_remaining_cast_types(ctx: &mut ResolverCtx) {
+    for cast in std::mem::take(&mut ctx.casts) {
+        infer_types_of_cast(ctx, &cast);
+        // The old resolver gives an operand without a type the type of the test.
+        if cast.is_test
+            && !ctx.type_system_refresh
+            && let operand @ Ty::Proxy(_) = ctx.unifier.resolve(&cast.operand)
+        {
+            let target = match cast.target.unwrap_subset_base() {
+                Ty::Nat => &Ty::Int,
+                target => target,
+            };
+            ctx.unifier.unify(&operand, target);
+        }
+    }
+}
+
+fn infer_types_of_cast(ctx: &mut ResolverCtx, cast: &CastTypes) {
+    let mut proxies = HashSet::new();
+    if cast.is_test && ctx.type_system_refresh {
+        // The new resolver wants all type arguments in a test.
+        ctx.unifier
+            .resolve(&cast.target)
+            .collect_proxy_ids(&mut proxies);
+        if !proxies.is_empty() {
+            return;
+        }
+    } else {
+        infer_omitted_type_args(ctx, &cast.operand, &cast.target, ctx.type_system_refresh);
+    }
+    let operand = ctx.unifier.resolve(&cast.operand);
+    if matches!(operand, Ty::Proxy(_)) {
+        // The old resolver gives a number the type of the test, but not one with a constraint.
+        let base = cast.target.unwrap_subset_base();
+        if cast.is_test
+            && !ctx.type_system_refresh
+            && matches!(base, Ty::BitVec(_) | Ty::Ordinal | Ty::Newtype { .. })
+        {
+            ctx.unifier.unify(&operand, base);
+        }
+        return;
+    }
+    operand.collect_proxy_ids(&mut proxies);
+    // For the new resolver, a number in a collection is an `int`.
+    if !ctx.type_system_refresh || !proxies.iter().any(|id| ctx.unifier.is_numeric_proxy(*id)) {
+        infer_omitted_type_args(ctx, &cast.target, &operand, true);
+    }
+}
+
+/// Takes the parts of the type `to` that are not known from the type `from`, where one of the two
+/// is a parent of the other. `to` can be a child of `from` only with `from_parent`.
+fn infer_omitted_type_args(ctx: &mut ResolverCtx, from: &Ty, to: &Ty, from_parent: bool) {
+    let (from, to) = (ctx.unifier.resolve(from), ctx.unifier.resolve(to));
+    let to = to.unwrap_subset_base();
+    let mut proxies = HashSet::new();
+    to.collect_proxy_ids(&mut proxies);
+    if proxies.is_empty() {
+        return;
+    }
+    let decl = |ty: &Ty| match ty {
+        Ty::Class { id, args, .. }
+        | Ty::Trait { id, args, .. }
+        | Ty::Datatype { id, args, .. }
+        | Ty::Opaque { id, args, .. } => Some((*id, args.clone())),
+        _ => None,
+    };
+    let from = from.unwrap_subset_base();
+    if let Ty::TypeParam { id, .. } = from
+        && *from != *to
+    {
+        let bounds = ctx.program.type_param_bounds.get(id).cloned();
+        for bound in bounds.iter().flatten() {
+            infer_omitted_type_args(ctx, bound, to, from_parent);
+        }
+    }
+    let pairs: Vec<(Ty, Ty)> = if let Some((id, to_args)) = decl(to) {
+        if let Some(args) = project_owner_type_args(ctx, from, id) {
+            args.into_iter().zip(to_args).collect()
+        } else if from_parent
+            && let Some((id, from_args)) = decl(from)
+            && let Some(args) = project_owner_type_args(ctx, to, id)
+        {
+            from_args.into_iter().zip(args).collect()
+        } else {
+            return;
+        }
+    } else if std::mem::discriminant(from) == std::mem::discriminant(to) {
+        let children = |ty: &Ty| {
+            let mut children = Vec::new();
+            ty.for_each_child(&mut |child| children.push(child.clone()));
+            children
+        };
+        for (from, to) in children(from).iter().zip(&children(to)) {
+            infer_omitted_type_args(ctx, from, to, from_parent);
+        }
+        return;
+    } else if let Ty::Newtype { base, .. } = to {
+        // The type arguments of a newtype are in its base.
+        infer_omitted_type_args(ctx, from, base, from_parent);
+        return;
+    } else if let Ty::Newtype { base, .. } = from {
+        infer_omitted_type_args(ctx, base, to, from_parent);
+        return;
+    } else {
+        if matches!(to, Ty::Proxy(_)) && !matches!(from, Ty::Proxy(_)) {
+            ctx.unifier.unify(from, to);
+        }
+        return;
+    };
+    for (from, to) in pairs {
+        ctx.unifier.unify(&from, &to);
     }
 }
 
@@ -1074,6 +1372,80 @@ fn resolve_spec_expr(
     }
 }
 
+/// Dafny gives the position of the parentheses for a lambda in a frame.
+/// A frame of a `reads`, `modifies` or `unchanged`, or `None` for `*`.
+pub fn resolve_frame(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    frame: &FrameExpr,
+) -> Option<TypedExpr> {
+    let location = match frame {
+        FrameExpr::Star(_) => return None,
+        FrameExpr::Expr(e) => resolve_frame_expr(ctx, scope, e),
+        FrameExpr::Backtick(field) => {
+            let Some((ty, _)) = scope.this_binding.clone() else {
+                ctx.error(field.span, "'this' is not allowed in a 'static' context");
+                return None;
+            };
+            let this = TypedExpr {
+                kind: TypedExprKind::This,
+                ty,
+                span: field.span,
+            };
+            resolve_memloc_on_resolved_rec(ctx, scope, this, Some(field), &[], field.span)
+        }
+    };
+    // With `--referrers`, a constant is a location like a variable.
+    if let TypedExprKind::MemLoc {
+        receiver,
+        field: Some(field),
+        ..
+    } = &location.kind
+        && !ctx.referrers
+    {
+        let owner = receiver.as_ref().map_or_else(
+            || scope.this_binding.as_ref().map(|(ty, _)| ty.clone()),
+            |receiver| Some(objects_of_frame(ctx, &receiver.ty)),
+        );
+        let member = owner.and_then(|ty| match ty.unwrap_newtype_and_subset_base() {
+            Ty::Class { id, .. } | Ty::Trait { id, .. } => find_member(ctx, *id, field),
+            _ => None,
+        });
+        if matches!(member, Some(MemberKind::Constant)) {
+            let message = format!("expression is not allowed to refer to constant field {field}");
+            ctx.error(location.span, message);
+        }
+    }
+    Some(location)
+}
+
+/// The type of the objects in a frame: `receiver`, its elements, or the elements of its value if it
+/// is a function without parameters.
+fn objects_of_frame(ctx: &ResolverCtx, receiver: &Ty) -> Ty {
+    let ty = ctx.unifier.resolve(receiver);
+    let elements = |ty: &Ty| match ty.unwrap_newtype_and_subset_base() {
+        Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => {
+            Some(ctx.unifier.resolve(elem))
+        }
+        _ => None,
+    };
+    let of_function = match ty.unwrap_newtype_and_subset_base() {
+        Ty::Arrow { params, ret, .. } if params.is_empty() => elements(&ctx.unifier.resolve(ret)),
+        _ => None,
+    };
+    of_function.or_else(|| elements(&ty)).unwrap_or(ty)
+}
+
+fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -> TypedExpr {
+    let mut resolved = resolve_expr(ctx, scope, e, None);
+    if let Expr::Paren(inner, span) = e
+        && matches!(**inner, Expr::Lambda { .. })
+    {
+        resolved.span = *span;
+    }
+    resolved
+}
+
 fn resolve_atom_expr(
     ctx: &mut ResolverCtx,
     scope: &LocalScope,
@@ -1146,7 +1518,7 @@ fn resolve_atom_expr(
 }
 
 fn check_named_tuple_bindings(ctx: &mut ResolverCtx, elems: &[Expr], sp: Span) {
-    if ctx.included_files.contains(&sp.file) {
+    if ctx.included_files.contains(&sp.file.source()) {
         return;
     }
     let mut seen_indices = HashSet::new();
@@ -1572,10 +1944,27 @@ fn resolve_index_expr(
         Ty::Seq(inner) | Ty::Array { elem: inner, .. } => {
             for idx in indices {
                 let r_idx = resolve_expr(ctx, scope, idx, None);
+                let index_ty = resolve_failed_ty(&ctx.unifier, &r_idx.ty);
+                let is_index = matches!(
+                    index_ty.unwrap_newtype_and_subset_base(),
+                    Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Proxy(_) | Ty::Error
+                );
+                if !is_index && indices.len() == 1 {
+                    let message = if ctx.type_system_refresh {
+                        format!(
+                            "index expression must have an integer or bitvector type (got {index_ty})"
+                        )
+                    } else {
+                        format!("incorrect type for selection into {rec_ty} (got {index_ty})")
+                    };
+                    ctx.error(r_idx.span, message);
+                }
                 if !r_idx.ty.is_int_family()
                     && !matches!(r_idx.ty, Ty::Error | Ty::TypeParam { .. })
                 {
-                    let _ = ctx.unifier.unify(&r_idx.ty, &Ty::Int);
+                    // The index can still get another number type, such as a bitvector.
+                    let number = ctx.unifier.fresh_int_proxy();
+                    let _ = ctx.unifier.unify(&r_idx.ty, &number);
                 }
                 r_indices.push(r_idx);
             }
@@ -1945,7 +2334,7 @@ fn join_if_branch_tys(
     }
     if !matches!(lt, Ty::Error | Ty::Proxy(_))
         && !matches!(rt, Ty::Error | Ty::Proxy(_))
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             span,
@@ -2081,7 +2470,7 @@ fn resolve_let_var_ty(
     r_rhs: &[TypedExpr],
 ) -> Ty {
     match &bv.ty {
-        Some(te) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
+        Some(te) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
         None if !spec.is_such_that => {
             let base_rhs = |ridx: usize| -> Option<Ty> {
                 r_rhs.get(ridx).map(|e| {
@@ -2204,7 +2593,7 @@ fn resolve_let_expr(
                     .get(idx)
                     .filter(|bv| bv.destruct_path.is_none())
                     .and_then(|bv| bv.ty.as_ref())
-                    .map(|t| resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
+                    .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
             };
             r_rhs.push(resolve_expr(ctx, scope, r, ann.as_ref()));
         }
@@ -2522,7 +2911,7 @@ fn resolve_match_expr(
             r_scrut.kind,
             TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
         )
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             r_scrut.span,
@@ -2575,7 +2964,7 @@ fn resolve_lambda_expr(
     for p in params {
         let id = ctx.alloc_local();
         let ty = if let Some(te) = p.ty.as_ref() {
-            resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
+            resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
         } else {
             ctx.unifier.fresh_proxy()
         };
@@ -2602,21 +2991,8 @@ fn resolve_lambda_expr(
             }
             bayleaf_syntax::SpecClause::Reads { frames, .. } => {
                 for fr in frames {
-                    match fr {
-                        bayleaf_syntax::FrameExpr::Expr(e) => {
-                            reads.push(resolve_expr(ctx, scope, e, None));
-                        }
-                        bayleaf_syntax::FrameExpr::Star(_) => reads_star = true,
-                        bayleaf_syntax::FrameExpr::Backtick(id) => {
-                            if let Some((this_ty, _)) = &scope.this_binding {
-                                reads.push(TypedExpr {
-                                    kind: TypedExprKind::This,
-                                    ty: this_ty.clone(),
-                                    span: id.span,
-                                });
-                            }
-                        }
-                    }
+                    reads_star |= matches!(fr, FrameExpr::Star(_));
+                    reads.extend(resolve_frame(ctx, scope, fr));
                 }
             }
             _ => {}
@@ -2707,7 +3083,7 @@ fn resolve_prefix_eq_expr(
             lt.unwrap_subset_base(),
             Ty::Datatype { id, .. } if ctx.datatype(*id).is_some_and(|d| d.is_codatatype)
         );
-        if !is_codata && !ctx.included_files.contains(&span.file) {
+        if !is_codata && !ctx.included_files.contains(&span.file.source()) {
             ctx.error(
                 span,
                 format!("prefix equality can only be applied to codatatypes (got '{lt}')"),
@@ -2734,7 +3110,7 @@ fn new_array_elem_ty(
     expected: Option<&Ty>,
 ) -> Ty {
     match ty {
-        Some(t) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
+        Some(t) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t),
         None => match expected.map(|e| ctx.unifier.resolve(e)) {
             Some(Ty::Array { elem, .. }) => *elem,
             _ => ctx.unifier.fresh_proxy(),
@@ -2882,7 +3258,7 @@ fn resolve_new_object_ty(
             {
                 let prev = ctx.report_unresolved_types;
                 ctx.report_unresolved_types = false;
-                let attempt = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
+                let attempt = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
                 ctx.report_unresolved_types = prev;
                 if matches!(attempt, Ty::Error) {
                     stripped_ctor_name = path.last().map(|id| id.name.clone());
@@ -2891,12 +3267,12 @@ fn resolve_new_object_ty(
                         args: args.clone(),
                         span: *tspan,
                     };
-                    resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
+                    resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
                 } else {
                     attempt
                 }
             } else {
-                resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
+                resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t)
             };
             if let Ty::Class {
                 id,
@@ -3156,7 +3532,7 @@ fn resolve_ident_expr(
     if let Some(exp) = expected
         && let Ty::Datatype { id, args, .. } = ctx.unifier.resolve(exp)
         && (ctx.module_reveals_datatype(scope.mod_idx, id)
-            || ctx.included_files.contains(&span.file))
+            || ctx.included_files.contains(&span.file.source()))
         && let Some(dt) = ctx.datatype(id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == name)
         && dt.ctors[cidx].params.is_empty()
@@ -3681,7 +4057,7 @@ fn resolve_typedef_const_ty(
             .map_or_else(Vec::new, |ty| const_owner_args(ctx, &ty, c));
         return (c.ty.clone(), owner_args);
     }
-    if receiver_ta.is_empty() && !ctx.included_files.contains(&span.file) {
+    if receiver_ta.is_empty() && !ctx.included_files.contains(&span.file.source()) {
         let any_unmentioned = tps.iter().any(|tp| !ty_mentions_tp(&c.ty, tp.id));
         if any_unmentioned {
             ctx.error(
@@ -3741,7 +4117,7 @@ fn resolve_typedef_member(
 ) -> Option<TypedExpr> {
     if let Some(dt_id) = typedef_datatype_id(ctx, tdef)
         && (ctx.module_reveals_datatype(scope.mod_idx, dt_id)
-            || ctx.included_files.contains(&spec.span.file))
+            || ctx.included_files.contains(&spec.span.file.source()))
         && let Some(dt) = ctx.datatype(dt_id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == spec.member_name)
     {
@@ -3849,7 +4225,7 @@ fn report_unknown_module_member(
     let unknown = ctx.lookup_type_def(scope_mod, mod_path).is_none()
         && !ctx.modules[target_mod].submodules.contains_key(name)
         && !ctx.modules[target_mod].alias_imports.contains_key(name)
-        && !ctx.included_files.contains(&span.file);
+        && !ctx.included_files.contains(&span.file.source());
     if unknown {
         ctx.error(span, format!("unresolved identifier: {name}"));
     }
@@ -3925,7 +4301,8 @@ fn resolve_dt_member_on_rec(
     let Ty::Datatype { id, args, .. } = base_rec_ty else {
         return None;
     };
-    if !ctx.module_reveals_datatype(scope.mod_idx, *id) && !ctx.included_files.contains(&span.file)
+    if !ctx.module_reveals_datatype(scope.mod_idx, *id)
+        && !ctx.included_files.contains(&span.file.source())
     {
         return None;
     }
@@ -4273,6 +4650,102 @@ fn resolve_memloc_field(
     }
 }
 
+/// Checks that `field` in the frame of `span` is a field of the objects that the frame gives.
+fn check_frame_field(ctx: &mut ResolverCtx, receiver: &Ty, field: &Ident, span: Span) {
+    let object = objects_of_frame(ctx, receiver);
+    let name = &field.name;
+    match object.unwrap_newtype_and_subset_base() {
+        Ty::Class { id, .. } | Ty::Trait { id, .. } => match find_member(ctx, *id, name) {
+            Some(MemberKind::Field | MemberKind::Constant) => {}
+            Some(MemberKind::Callable) => {
+                let mut nullable = object.unwrap_newtype_and_subset_base().clone();
+                if let Ty::Class { nullable, .. } | Ty::Trait { nullable, .. } = &mut nullable {
+                    *nullable |= !ctx.type_system_refresh;
+                }
+                ctx.error(
+                    span,
+                    format!("member {name} in type {nullable} does not refer to a field"),
+                );
+            }
+            None => {
+                let owner = ctx.class_decl(*id).map(|class| ("class", &class.name));
+                let owner = owner.or_else(|| ctx.trait_decl(*id).map(|t| ("trait", &t.name)));
+                if let Some((kind, owner)) = owner {
+                    let message = format!("member '{name}' does not exist in {kind} '{owner}'");
+                    ctx.error(span, message);
+                }
+            }
+        },
+        Ty::Object { .. } => ctx.error(
+            span,
+            format!("member '{name}' does not exist in trait 'object'"),
+        ),
+        Ty::Array { .. } | Ty::Proxy(_) | Ty::Error => {}
+        // The check of the frame reports these types.
+        Ty::Datatype { .. } if ctx.type_system_refresh => {}
+        other if ctx.type_system_refresh => {
+            let kind = if matches!(other, Ty::TypeParam { .. }) {
+                "type parameter"
+            } else {
+                "type"
+            };
+            let message = format!("member '{name}' does not exist in {kind} '{other}'");
+            ctx.error(span, message);
+        }
+        _ => ctx.error(
+            span,
+            "type of the receiver is not fully determined at this program point",
+        ),
+    }
+}
+
+enum MemberKind {
+    Field,
+    Constant,
+    Callable,
+}
+
+/// The kind of the member `name` of a class or trait, or `None` if there is no such member.
+fn find_member(ctx: &ResolverCtx, owner: DefId, name: &str) -> Option<MemberKind> {
+    let (fields, consts, functions, methods, extends) = if let Some(class) = ctx.class_decl(owner) {
+        if class.is_iterator && name.starts_with('_') {
+            return Some(MemberKind::Field);
+        }
+        (
+            &class.fields,
+            &class.consts,
+            &class.functions,
+            &class.methods,
+            &class.extends,
+        )
+    } else {
+        let decl = ctx.trait_decl(owner)?;
+        (
+            &decl.fields,
+            &decl.consts,
+            &decl.functions,
+            &decl.methods,
+            &decl.extends,
+        )
+    };
+    let is_const = |id: &DefId| ctx.const_decl(*id).is_some_and(|c| c.name == name);
+    let is_function = |id: &DefId| ctx.function(*id).is_some_and(|f| f.name == name);
+    let is_method = |id: &DefId| ctx.method(*id).is_some_and(|m| m.name == name);
+    if fields.iter().any(|f| f.name == name) {
+        return Some(MemberKind::Field);
+    }
+    if consts.iter().any(is_const) {
+        return Some(MemberKind::Constant);
+    }
+    if functions.iter().any(is_function) || methods.iter().any(is_method) {
+        return Some(MemberKind::Callable);
+    }
+    (extends.iter()).find_map(|parent| match parent.unwrap_newtype_and_subset_base() {
+        Ty::Trait { id, .. } => find_member(ctx, *id, name),
+        _ => None,
+    })
+}
+
 fn resolve_memloc_on_resolved_rec(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4283,20 +4756,33 @@ fn resolve_memloc_on_resolved_rec(
 ) -> TypedExpr {
     let rec_ty = ctx.unifier.resolve(&r_rec.ty);
     if !ctx.referrers {
-        if let Some(fid) = field {
-            let object_ty = match rec_ty.unwrap_newtype_and_subset_base() {
-                Ty::Set(e) | Ty::ISet(e) | Ty::Seq(e) | Ty::MultiSet(e) => ctx.unifier.resolve(e),
-                _ => rec_ty.clone(),
-            };
-            if let Some(err) = check_frame_field(ctx, &object_ty, &fid.name) {
-                ctx.error(span, err);
-                return err_expr(span);
-            }
+        if let Some(field) = field {
+            check_frame_field(ctx, &rec_ty, field, span);
         }
         return TypedExpr {
             kind: TypedExprKind::MemLoc {
                 receiver: Some(Box::new(r_rec)),
                 field: field.map(|f| f.name.clone()),
+                indices: Vec::new(),
+            },
+            ty: rec_ty,
+            span,
+        };
+    }
+    if !ctx.type_system_refresh {
+        // Dafny gives the position of the name or of the bracket after the backtick.
+        let position = field.map_or_else(
+            || Span {
+                start: r_rec.span.end.saturating_add(1),
+                ..span
+            },
+            |field| field.span,
+        );
+        ctx.error(position, "Requires --type-system-refresh to resolve");
+        return TypedExpr {
+            kind: TypedExprKind::MemLoc {
+                receiver: Some(Box::new(r_rec)),
+                field: None,
                 indices: Vec::new(),
             },
             ty: rec_ty,
@@ -4349,35 +4835,6 @@ fn resolve_memloc_expr(
     }
     let r_rec = resolve_expr(ctx, scope, rec, None);
     resolve_memloc_on_resolved_rec(ctx, scope, r_rec, field, indices, span)
-}
-
-/// Checks the field in a frame expression ``x`f``: it must be a mutable field of `x`.
-pub(super) fn check_frame_field(ctx: &ResolverCtx, ty: &Ty, name: &str) -> Option<String> {
-    let (consts, extends) = match ty.unwrap_newtype_and_subset_base() {
-        Ty::Class { id, .. } => {
-            let c = ctx.class_decl(*id)?;
-            (&c.consts, &c.extends)
-        }
-        Ty::Trait { id, .. } => {
-            let t = ctx.trait_decl(*id)?;
-            (&t.consts, &t.extends)
-        }
-        Ty::Object { .. } => {
-            return Some(format!("member '{name}' does not exist in trait 'object'"));
-        }
-        _ => return None,
-    };
-    let const_error = || format!("expression is not allowed to refer to constant field {name}");
-    let mut consts = consts.iter().filter_map(|id| ctx.const_decl(*id));
-    if consts.any(|c| c.name == name) {
-        return Some(const_error());
-    }
-    let error = check_memloc_field_on_ty(ctx, ty, name);
-    let is_in_parent = |t: &Ty| check_frame_field(ctx, t, name) == Some(const_error());
-    if error.is_none() && extends.iter().any(is_in_parent) {
-        return Some(const_error());
-    }
-    error
 }
 
 fn check_memloc_field_on_ty(ctx: &ResolverCtx, ty: &Ty, name: &str) -> Option<String> {
@@ -6096,8 +6553,8 @@ fn resolve_positional_or_named_args_in_mod(
             if let Some(ref exp) = exp_opt
                 && !ctx.unifier.unify(&ra.ty, exp)
             {
-                let got = ctx.unifier.resolve(&ra.ty);
-                let want = ctx.unifier.resolve(exp);
+                let got = resolve_failed_ty(&ctx.unifier, &ra.ty);
+                let want = resolve_failed_ty(&ctx.unifier, exp);
                 if !matches!(got, Ty::Error | Ty::Proxy(_))
                     && !matches!(want, Ty::Error | Ty::Proxy(_))
                     && !is_assignable_subtype_opts(
@@ -6520,8 +6977,8 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
         | BinOp::Disjoint
             if !unify_bin_operands(ctx, lhs, rhs) =>
         {
-            let lt = ctx.unifier.resolve(lhs);
-            let rt = ctx.unifier.resolve(rhs);
+            let lt = resolve_failed_ty(&ctx.unifier, lhs);
+            let rt = resolve_failed_ty(&ctx.unifier, rhs);
             let real_newtype_cmp = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                 && matches!(
                     (lt.unwrap_subset_base(), rt.unwrap_subset_base()),
@@ -6565,8 +7022,8 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
 
 fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
     if !unify_bin_operands(ctx, lhs, rhs) {
-        let lt = ctx.unifier.resolve(lhs);
-        let rt = ctx.unifier.resolve(rhs);
+        let lt = resolve_failed_ty(&ctx.unifier, lhs);
+        let rt = resolve_failed_ty(&ctx.unifier, rhs);
         if let Some(sup) = common_supertype(&ctx.program, &lt, &rt) {
             return sup;
         }
@@ -7016,7 +7473,7 @@ pub fn resolve_bound_vars_with_domains(
             .as_ref()
             .map(|rd| collection_elem_ty(ctx, &rd.ty));
         let ty = match &bv.ty {
-            Some(te) => resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
+            Some(te) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
             None => dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
         };
         scope.insert(
@@ -7175,14 +7632,14 @@ fn resolve_tuple_pattern(
     if elems.len() == 1
         && !matches!(exp.unwrap_subset_base(), Ty::Tuple(ts) if ts.len() == 1)
         && !matches!(exp.unwrap_subset_base(), Ty::Proxy(_) | Ty::Error)
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(span, "parentheses are not allowed around a pattern");
     }
     if elems.len() > 1
         && let Ty::Tuple(ts) = exp.unwrap_subset_base()
         && ts.len() != elems.len()
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             span,
@@ -7224,7 +7681,7 @@ fn resolve_typed_pattern(
     pat_is_ghost: bool,
     span: Span,
 ) -> TypedPattern {
-    let explicit = resolve_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
+    let explicit = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
     let pre_got = ctx.unifier.resolve(exp);
     let pre_want = ctx.unifier.resolve(&explicit);
     if !ctx.type_system_refresh
@@ -7233,7 +7690,7 @@ fn resolve_typed_pattern(
             Ty::Object { .. } | Ty::Trait { .. }
         )
         && matches!(pre_want.unwrap_subset_base(), Ty::Class { .. })
-        && !ctx.included_files.contains(&span.file)
+        && !ctx.included_files.contains(&span.file.source())
     {
         ctx.error(
             span,
@@ -7245,7 +7702,7 @@ fn resolve_typed_pattern(
         if !matches!(got, Ty::Error | Ty::Proxy(_))
             && !matches!(want, Ty::Error | Ty::Proxy(_))
             && !is_assignable_subtype(&ctx.program, &got, &want)
-            && !ctx.included_files.contains(&span.file)
+            && !ctx.included_files.contains(&span.file.source())
         {
             ctx.error(
                 span,
@@ -7274,7 +7731,7 @@ fn resolve_ident_pattern(
         id: dt_id, args, ..
     } = exp.unwrap_subset_base()
         && (ctx.module_reveals_datatype(scope.mod_idx, *dt_id)
-            || ctx.included_files.contains(&ident.span.file))
+            || ctx.included_files.contains(&ident.span.file.source()))
         && let Some(dt) = ctx.datatype(*dt_id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ident.name)
     {
@@ -7299,7 +7756,7 @@ fn resolve_ident_pattern(
                 )
             },
         );
-        if !valid_init && !ctx.included_files.contains(&ident.span.file) {
+        if !valid_init && !ctx.included_files.contains(&ident.span.file.source()) {
             ctx.error(
                 ident.span,
                 format!("{} is not initialized as a constant literal", ident.name),
@@ -7388,7 +7845,7 @@ fn resolve_pattern_ctor(
         && (ctx.module_reveals_datatype(scope.mod_idx, *id)
             || path
                 .first()
-                .is_some_and(|p| ctx.included_files.contains(&p.span.file)))
+                .is_some_and(|p| ctx.included_files.contains(&p.span.file.source())))
         && let Some(dt) = ctx.datatype(*id)
         && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ctor_name)
     {
@@ -7404,7 +7861,7 @@ fn resolve_pattern_ctor(
             && (ctx.module_reveals_datatype(scope.mod_idx, dt_id)
                 || path
                     .first()
-                    .is_some_and(|p| ctx.included_files.contains(&p.span.file)))
+                    .is_some_and(|p| ctx.included_files.contains(&p.span.file.source())))
             && let Some(dt) = ctx.datatype(dt_id)
             && let Some(cidx) = dt.ctors.iter().position(|c| c.name == ctor_name)
             && (matches!(base_exp, Ty::Datatype { id, .. } if *id == dt_id)
