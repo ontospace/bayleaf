@@ -3861,8 +3861,11 @@ fn lower_rhs_with_alloc(
     }
 }
 
-fn stmts_mutate_heap(stmts: &[TypedStmt]) -> bool {
-    stmts.iter().any(stmt_mutates_heap)
+/// The frames of the loops without a body, by the position of the loop.
+type LoopFrames = HashMap<Span, bayleaf_resolve::LoopFrame>;
+
+fn stmts_mutate_heap(loops: &LoopFrames, stmts: &[TypedStmt]) -> bool {
+    stmts.iter().any(|s| stmt_mutates_heap(loops, s))
 }
 
 fn expr_allocates_heap(expr: &TypedExpr) -> bool {
@@ -3872,10 +3875,12 @@ fn expr_allocates_heap(expr: &TypedExpr) -> bool {
     )
 }
 
-fn stmt_mutates_heap(stmt: &TypedStmt) -> bool {
+fn stmt_mutates_heap(loops: &LoopFrames, stmt: &TypedStmt) -> bool {
     match &stmt.kind {
-        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => stmts_mutate_heap(xs),
-        TypedStmtKind::Label { stmt: inner, .. } => stmt_mutates_heap(inner),
+        TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
+            stmts_mutate_heap(loops, xs)
+        }
+        TypedStmtKind::Label { stmt: inner, .. } => stmt_mutates_heap(loops, inner),
         TypedStmtKind::VarDecl { init, .. } => {
             matches!(
                 init,
@@ -3905,17 +3910,28 @@ fn stmt_mutates_heap(stmt: &TypedStmt) -> bool {
             else_branch,
             ..
         } => {
-            stmts_mutate_heap(then_branch) || else_branch.as_deref().is_some_and(stmt_mutates_heap)
+            stmts_mutate_heap(loops, then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|s| stmt_mutates_heap(loops, s))
         }
-        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, b, _)| stmts_mutate_heap(b)),
+        TypedStmtKind::IfCase { cases } => {
+            cases.iter().any(|(_, b, _)| stmts_mutate_heap(loops, b))
+        }
         TypedStmtKind::While { modifies, body, .. } | TypedStmtKind::For { modifies, body, .. } => {
-            !modifies.is_empty() || body.as_deref().is_some_and(stmts_mutate_heap)
+            !modifies.is_empty()
+                || body.is_none() && loops.get(&stmt.span).is_some_and(|f| f.heap)
+                || body.as_deref().is_some_and(|b| stmts_mutate_heap(loops, b))
         }
-        TypedStmtKind::Forall { body, .. } => body.as_deref().is_some_and(stmts_mutate_heap),
-        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| stmts_mutate_heap(&c.body)),
-        TypedStmtKind::Assert { by_block, .. } => {
-            by_block.as_deref().is_some_and(stmts_mutate_heap)
+        TypedStmtKind::Forall { body, .. } => {
+            body.as_deref().is_some_and(|b| stmts_mutate_heap(loops, b))
         }
+        TypedStmtKind::Match { cases, .. } => {
+            cases.iter().any(|c| stmts_mutate_heap(loops, &c.body))
+        }
+        TypedStmtKind::Assert { by_block, .. } => by_block
+            .as_deref()
+            .is_some_and(|b| stmts_mutate_heap(loops, b)),
         TypedStmtKind::ExprStmt(_)
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
@@ -4479,7 +4495,8 @@ fn lower_var_decl_havoc(
     );
 }
 
-/// `x := *`. In Dafny, the tracker is set after the havoc, and only for a type with a default.
+/// `x := *`, where `x` is the only variable of the assignment or its type has no default. In
+/// Dafny, the tracker is set after the havoc, and only for a type with a default.
 fn havoc_assigned(pb: &ProcBuilder<'_, '_>, name: &str, ty: &Ty, out: &mut Vec<BoogieCmd>) {
     out.push(BoogieCmd::Havoc(vec![name.to_owned()]));
     pb.assume_type_if_assigned(name, ty, out);
@@ -6750,7 +6767,7 @@ fn lower_opaque_stmt(
     let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let mut mod_locals = BTreeSet::new();
     for s in body {
-        collect_modified_locals(s, &mut mod_locals);
+        collect_modified_locals(pb.ctx.bodyless_loops, s, &mut mod_locals);
     }
     let mut havoc_vars = Vec::new();
     let mut assume_vars = Vec::new();
@@ -6765,7 +6782,7 @@ fn lower_opaque_stmt(
     if !havoc_vars.is_empty() {
         out.push(BoogieCmd::Havoc(havoc_vars));
     }
-    if uses_heap && stmts_mutate_heap(body) {
+    if uses_heap && stmts_mutate_heap(pb.ctx.bodyless_loops, body) {
         let heap = pb.ctx.cur_heap.clone();
         let pre_h_e = BoogieExpr::var(pb.bind_local("opaque_h", BoogieSort::Heap, heap, out));
         out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
@@ -8520,7 +8537,7 @@ fn havoc_while_state(
                 .get(&spec.span)
                 .is_some_and(|f| f.heap)
         },
-        stmts_mutate_heap,
+        |stmts| stmts_mutate_heap(pb.ctx.bodyless_loops, stmts),
     );
     let loop_mutates_heap = caller_uses_heap && (!spec.modifies.is_empty() || changes_heap);
     if loop_mutates_heap {
@@ -8690,7 +8707,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
             let frame = pb.ctx.bodyless_loops.get(&spec.span);
             frame.into_iter().flat_map(|f| &f.locals).copied().collect()
         },
-        |stmts| collect_loop_carried_modified(stmts, &pb.loop_labels),
+        |stmts| collect_loop_carried_modified(pb.ctx.bodyless_loops, stmts, &pb.loop_labels),
     );
     let mut head = Vec::new();
     let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
@@ -8779,23 +8796,28 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
 
 /// The variables whose change in one iteration a later iteration can see. `outer` has the labels
 /// of the loops around this one.
-fn collect_loop_carried_modified(stmts: &[TypedStmt], outer: &[String]) -> BTreeSet<LocalId> {
+fn collect_loop_carried_modified(
+    loops: &LoopFrames,
+    stmts: &[TypedStmt],
+    outer: &[String],
+) -> BTreeSet<LocalId> {
     let mut top_cur = BTreeSet::new();
     let mut carried = BTreeSet::new();
-    if collect_loop_carried_seq(stmts, outer, &mut top_cur, &mut carried) {
+    if collect_loop_carried_seq(loops, stmts, outer, &mut top_cur, &mut carried) {
         carried.extend(top_cur);
     }
     carried
 }
 
 fn collect_loop_carried_seq(
+    loops: &LoopFrames,
     stmts: &[TypedStmt],
     outer: &[String],
     cur: &mut BTreeSet<LocalId>,
     out_carried: &mut BTreeSet<LocalId>,
 ) -> bool {
     for stmt in stmts {
-        if !collect_loop_carried_stmt(stmt, outer, cur, out_carried) {
+        if !collect_loop_carried_stmt(loops, stmt, outer, cur, out_carried) {
             return false;
         }
     }
@@ -8803,6 +8825,7 @@ fn collect_loop_carried_seq(
 }
 
 fn collect_loop_carried_branch(
+    loops: &LoopFrames,
     stmt: &TypedStmt,
     outer: &[String],
     cur: &mut BTreeSet<LocalId>,
@@ -8816,10 +8839,11 @@ fn collect_loop_carried_branch(
         } => {
             let mut then_cur = cur.clone();
             let mut else_cur = cur.clone();
-            let t_fall = collect_loop_carried_seq(then_branch, outer, &mut then_cur, out_carried);
-            let e_fall = else_branch
-                .as_ref()
-                .is_none_or(|el| collect_loop_carried_stmt(el, outer, &mut else_cur, out_carried));
+            let t_fall =
+                collect_loop_carried_seq(loops, then_branch, outer, &mut then_cur, out_carried);
+            let e_fall = else_branch.as_ref().is_none_or(|el| {
+                collect_loop_carried_stmt(loops, el, outer, &mut else_cur, out_carried)
+            });
             if t_fall {
                 cur.extend(then_cur);
             }
@@ -8833,7 +8857,7 @@ fn collect_loop_carried_branch(
             let mut any_fall = false;
             for (_, b, _) in cases {
                 let mut b_cur = orig.clone();
-                if collect_loop_carried_seq(b, outer, &mut b_cur, out_carried) {
+                if collect_loop_carried_seq(loops, b, outer, &mut b_cur, out_carried) {
                     any_fall = true;
                     cur.extend(b_cur);
                 }
@@ -8845,7 +8869,7 @@ fn collect_loop_carried_branch(
             let mut any_fall = false;
             for case in cases {
                 let mut c_cur = orig.clone();
-                if collect_loop_carried_seq(&case.body, outer, &mut c_cur, out_carried) {
+                if collect_loop_carried_seq(loops, &case.body, outer, &mut c_cur, out_carried) {
                     any_fall = true;
                     cur.extend(c_cur);
                 }
@@ -8857,6 +8881,7 @@ fn collect_loop_carried_branch(
 }
 
 fn collect_loop_carried_stmt(
+    loops: &LoopFrames,
     stmt: &TypedStmt,
     outer: &[String],
     cur: &mut BTreeSet<LocalId>,
@@ -8864,7 +8889,7 @@ fn collect_loop_carried_stmt(
 ) -> bool {
     match &stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
-            collect_loop_carried_seq(xs, outer, cur, out_carried)
+            collect_loop_carried_seq(loops, xs, outer, cur, out_carried)
         }
         TypedStmtKind::VarDecl { vars, .. } => {
             for v in vars {
@@ -8899,12 +8924,12 @@ fn collect_loop_carried_stmt(
             false
         }
         TypedStmtKind::If { .. } | TypedStmtKind::IfCase { .. } | TypedStmtKind::Match { .. } => {
-            collect_loop_carried_branch(stmt, outer, cur, out_carried)
+            collect_loop_carried_branch(loops, stmt, outer, cur, out_carried)
         }
         TypedStmtKind::While { body: Some(b), .. }
         | TypedStmtKind::Forall { body: Some(b), .. } => {
             for s in b {
-                collect_modified_locals(s, cur);
+                collect_modified_locals(loops, s, cur);
             }
             true
         }
@@ -8913,22 +8938,24 @@ fn collect_loop_carried_stmt(
         } => {
             cur.insert(var.id);
             for s in b {
-                collect_modified_locals(s, cur);
+                collect_modified_locals(loops, s, cur);
             }
             true
         }
         TypedStmtKind::Assert { by_block, .. } => by_block
             .as_deref()
-            .is_none_or(|b| collect_loop_carried_seq(b, outer, cur, out_carried)),
+            .is_none_or(|b| collect_loop_carried_seq(loops, b, outer, cur, out_carried)),
         // A `break` to this label goes on after the statement, so each change in it counts.
         TypedStmtKind::Label { stmt: inner, .. } => {
-            collect_loop_carried_stmt(inner, outer, cur, out_carried);
-            collect_modified_locals(inner, cur);
+            collect_loop_carried_stmt(loops, inner, outer, cur, out_carried);
+            collect_modified_locals(loops, inner, cur);
+            true
+        }
+        TypedStmtKind::While { body: None, .. } | TypedStmtKind::For { body: None, .. } => {
+            collect_modified_locals(loops, stmt, cur);
             true
         }
         TypedStmtKind::ExprStmt(_)
-        | TypedStmtKind::While { body: None, .. }
-        | TypedStmtKind::For { body: None, .. }
         | TypedStmtKind::Forall { body: None, .. }
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
@@ -8942,11 +8969,11 @@ fn collect_loop_carried_stmt(
     }
 }
 
-fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
+fn collect_modified_locals(loops: &LoopFrames, stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
     match &stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
             for s in xs {
-                collect_modified_locals(s, out);
+                collect_modified_locals(loops, s, out);
             }
         }
         TypedStmtKind::VarDecl { vars, .. } => {
@@ -8974,16 +9001,16 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
             ..
         } => {
             for s in then_branch {
-                collect_modified_locals(s, out);
+                collect_modified_locals(loops, s, out);
             }
             if let Some(el) = else_branch {
-                collect_modified_locals(el, out);
+                collect_modified_locals(loops, el, out);
             }
         }
         TypedStmtKind::IfCase { cases } => {
             for (_, b, _) in cases {
                 for s in b {
-                    collect_modified_locals(s, out);
+                    collect_modified_locals(loops, s, out);
                 }
             }
         }
@@ -8993,7 +9020,7 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
             by_block: Some(b), ..
         } => {
             for s in b {
-                collect_modified_locals(s, out);
+                collect_modified_locals(loops, s, out);
             }
         }
         TypedStmtKind::For {
@@ -9001,24 +9028,24 @@ fn collect_modified_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
         } => {
             out.insert(var.id);
             for s in b {
-                collect_modified_locals(s, out);
+                collect_modified_locals(loops, s, out);
             }
         }
-        TypedStmtKind::For {
-            var, body: None, ..
-        } => {
-            out.insert(var.id);
+        TypedStmtKind::While { body: None, .. } | TypedStmtKind::For { body: None, .. } => {
+            if let TypedStmtKind::For { var, .. } = &stmt.kind {
+                out.insert(var.id);
+            }
+            out.extend(loops.get(&stmt.span).into_iter().flat_map(|f| &f.locals));
         }
         TypedStmtKind::Match { cases, .. } => {
             for c in cases {
                 for s in &c.body {
-                    collect_modified_locals(s, out);
+                    collect_modified_locals(loops, s, out);
                 }
             }
         }
-        TypedStmtKind::Label { stmt: inner, .. } => collect_modified_locals(inner, out),
+        TypedStmtKind::Label { stmt: inner, .. } => collect_modified_locals(loops, inner, out),
         TypedStmtKind::ExprStmt(_)
-        | TypedStmtKind::While { body: None, .. }
         | TypedStmtKind::Forall { body: None, .. }
         | TypedStmtKind::Assert { by_block: None, .. }
         | TypedStmtKind::Assume { .. }

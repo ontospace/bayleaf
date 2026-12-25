@@ -649,3 +649,253 @@ fn locals_have_their_type_only_when_assigned() {
         ],
     );
 }
+
+/// A loop without a body changes its frame, also when an outer loop, a branch or a block contains it.
+#[test]
+fn loops_without_a_body_change_their_frame() {
+    same_as_dafny(
+        r#"class C { var x: int var y: int } type Ow = x: int | x > 3 witness * method Set(c: C) modifies c"#,
+        &[
+            (
+                4,
+                1,
+                r#"method A(n: nat) requires n > 2 ensures false { var j := 0; for i := 0 to n invariant i > 0 ==> j >= 5 { while j < 5 } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { while j < 5 } assert j == 0; }"#,
+            ),
+            (
+                4,
+                3,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { for k := j to 9 invariant j < 4 } assert j == 0; }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { for k := 0 to 9 invariant j < 4 } assert j == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; var k := 0; for i := 0 to n { while j < 5 } assert k == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, b: bool) { var j := 0; for i := 0 to n { if b { while j < 5 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, b: bool) { var j := 0; for i := 0 to n { if b { } else { while j < 5 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, b: bool) { var j := 0; for i := 0 to n { if { case b => while j < 5 case !b => } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, b: bool) { var j := 0; for i := 0 to n { match b { case true => while j < 5 case false => } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { label L: { while j < 5 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { label L: while j < 5 } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { { while j < 5 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { for m := 0 to 3 { while j < 5 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { var m := 0; while m < 3 { m := m + 1; while j < 5 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { while j < 5 break; } assert j == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat, b: bool) { var j := 0; while true { if b { while j < 5 return; } if !b { break; } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, b: bool) { var j := 0; for i := 0 to n { if b { while j < 5 break; } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { while c.x < 5 } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { while n < 5 modifies c } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { while n < 5 modifies {} } assert c.x == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { while n < 5 } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { while n < 5 invariant c.x == c.x } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; var j := 0; for i := 0 to n { if j == 0 { while c.x < 5 } } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { match n { case 0 => case _ => while c.x < 5 } } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { label L: { while c.x < 5 } } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C, d: C) modifies c { d.x := d.x; for i := 0 to n { while c.x < 5 } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat, c: C, d: C) requires c != d modifies c { var v := d.x; for i := 0 to n { while c.x < 5 } assert d.x == v; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; while c.x < 5 assert c.x == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n modifies {} { while c.x < 5 } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n modifies {} { while c.x < 5 modifies c } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) returns (r: int) { r := 0; for i := 0 to n { while r < 5 } assert r == 0; }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method A(n: nat) { var x: Ow; for i := 0 to n { while x < 5 } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var x: Ow := 4; for i := 0 to n { while x < 5 } assert x > 3; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { var k := 0; while k < 5 } assert j == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { forall k: int | k > j ensures k > 0 } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { ghost var k := 0; assert k == 0 by { while k < 5 } } assert j == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { j := 0; while j < 5 j := 0; } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; var g := 0; for i := 0 to n { while j < 5 decreases g } assert g == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { while * } assert j == 0; }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { while * invariant j == 0 } assert j == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { opaque ensures j == 0 { while j < 5 invariant j == 0 } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var j: int constructor (n: nat) ensures j == 0 { j := 0; new; for i := 0 to n { while j < 5 } } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"function F(n: nat): int { 3 } by method { var j := 0; for i := 0 to n { while j < 5 } assert j == 0; return 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"lemma A(n: nat) { var j := 0; for i := 0 to n { while j < 5 } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat) { var j := 0; for i := n downto 0 { while j < 5 } assert j == 0; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method A(n: nat) { var j := 0; for i := 0 to n { calc { 1; { while j < 5 } 1; } } assert j == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; for i := 0 to n { var k := 0; while k < 3 modifies c { k := k + 1; while k < 2 modifies c } } assert c.x == 0; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method A(n: nat, c: C) modifies c { c.x := 0; var k := 0; while k < 3 { k := k + 1; if k == 2 { Set(c); } } assert c.x == 0; }"#,
+            ),
+        ],
+    );
+}
