@@ -11,17 +11,18 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodegenCtx, LoopFrame, NamingConfig, PY_RESERVED, chain_lefts, exec_call_args, exec_ctor_args,
-    exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
-    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
+    CodegenCtx, DAFNY_PY_RENAMED, LoopFrame, NamingConfig, PY_RESERVED, chain_lefts,
+    decimal_digits, exec_call_args, exec_ctor_args, exec_let_bindings, exec_method_outs,
+    exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
+    is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
     collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
     enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
     func_is_callable, infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt,
-    is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts, owner_type_params,
+    is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
     stmts_have_tail_self_call, tail_fn_assign_call,
 };
 use crate::py_domain::{
@@ -424,6 +425,28 @@ fn emit_static_const_factories(
     }
     g.type_param_defaults = prev_td;
     Ok(())
+}
+
+/// Whether Dafny's Python code loses the value that a constructor gives to this constant.
+///
+/// If a class inherits a constant from a trait and its name is a Python word, the constructor
+/// writes one attribute and the getter reads another. The constant keeps its default value.
+fn is_lost_trait_const(cp: &CompiledProgram<'_>, receiver: &Ty, name: &str) -> bool {
+    let Ty::Class { id, .. } = cp.unwrap_ty(receiver) else {
+        return false;
+    };
+    let Some(class) = cp.classes.get(id) else {
+        return false;
+    };
+    let is_const_of = |id: DefId| {
+        let mut consts = cp.program.consts.iter();
+        consts.any(|c| c.enclosing_type == Some(id) && !c.is_static && c.name == name)
+    };
+    DAFNY_PY_RENAMED.contains(&name)
+        && !is_const_of(class.id)
+        && collect_class_traits(cp, class)
+            .iter()
+            .any(|t| is_const_of(t.id))
 }
 
 fn emit_trait(g: &mut PyGen<'_>, tr: &TraitHir) -> Result<(), String> {
@@ -1312,14 +1335,7 @@ fn emit_stmt_inner(
         TypedStmtKind::Print(args) => {
             let ps: Vec<String> = args
                 .iter()
-                .map(|a| {
-                    let s = py_expr(g, a)?;
-                    if is_char_seq(g.ctx.cp, &a.ty) {
-                        Ok(format!("_dafny_print_str({s})"))
-                    } else {
-                        Ok(s)
-                    }
-                })
+                .map(|a| print_arg(g, a))
                 .collect::<Result<_, String>>()?;
             g.ctx.line(&format!("_dafny_print({})", ps.join(", ")));
             Ok(())
@@ -1397,6 +1413,16 @@ fn emit_block_stmt(
     }
 }
 
+/// A value as `print` and a halt show it.
+fn print_arg(g: &mut PyGen<'_>, arg: &TypedExpr) -> Result<String, String> {
+    let s = py_expr(g, arg)?;
+    Ok(match print_form(g.ctx.cp, &arg.ty, true) {
+        PrintForm::Text => format!("_dafny_print_str({s})"),
+        PrintForm::MaybeCharacters => format!("_dafny_print_value({s})"),
+        PrintForm::Value => s,
+    })
+}
+
 fn py_expect_call(
     g: &mut PyGen<'_>,
     span: bayleaf_core::Span,
@@ -1405,7 +1431,7 @@ fn py_expect_call(
 ) -> Result<String, String> {
     let es = py_expr(g, expr)?;
     let ms = match msg {
-        Some(m) => py_expr(g, m)?,
+        Some(m) => print_arg(g, m)?,
         None => "\"expectation violation\"".to_owned(),
     };
     let at = py_quoted(&g.ctx.cp.halt_prefix(span));
@@ -1695,6 +1721,9 @@ fn prepare_py_lhs(
             receiver, field, ..
         } => {
             let r_tmp = hold_py(g, receiver, of_call, "_lr")?;
+            if is_lost_trait_const(g.ctx.cp, &receiver.ty, field) {
+                return Ok(PreparedPyLhs::Field(r_tmp, format!("_{field}_")));
+            }
             Ok(PreparedPyLhs::Field(r_tmp, py_ident(field)))
         }
         TypedAssignLhs::Index {
@@ -2087,10 +2116,7 @@ pub(crate) fn py_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, Str
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(if *b { "True" } else { "False" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_py_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "_dafny_real_from_str(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("_dafny_real_from_str(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => Ok(raw_unit.as_ref().map_or_else(
             || format!("_DafnyChar('{}')", escape_char_lit(s, false)),
             |u| format!("_DafnyChar(0x{u:04x})"),

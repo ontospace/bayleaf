@@ -38,6 +38,7 @@ fn options(target: Target, stem: &str) -> CodegenOptions {
         unicode_char: true,
         enforce_determinism: true,
         general_traits: GeneralTraits::Legacy,
+        module_order: Vec::new(),
     }
 }
 
@@ -66,8 +67,8 @@ fn all_targets() -> [Target; 6] {
 fn euclidean_div_mod_helpers_handle_negative_divisors() {
     let src = "method Main() { print -7 / -3, -7 % -3, 7 / -3, 7 % -3; }";
     let rs = compile_src(src, Target::Rs).expect("rs");
-    assert!(rs.contains("a.checked_div_euclid(*b)"), "{rs}");
-    assert!(rs.contains("a.checked_rem_euclid(*b)"), "{rs}");
+    assert!(rs.contains("a.checked_div_euclid(b)"), "{rs}");
+    assert!(rs.contains("a.checked_rem_euclid(b)"), "{rs}");
 
     let js = compile_src(src, Target::Js).expect("js");
     assert!(
@@ -547,10 +548,10 @@ method Main() {
 ";
     let rs = compile_src(src, Target::Rs).expect("rs");
     assert!(
-        rs.contains("Box<IntList>"),
+        rs.contains("Rc<IntList>"),
         "recursive field must be boxed:\n{rs}"
     );
-    assert!(rs.contains("Box::new("), "recursive ctor must box:\n{rs}");
+    assert!(rs.contains("Rc::new("), "recursive ctor must box:\n{rs}");
     assert!(
         rs.contains("impl Default for IntList"),
         "datatype must impl Default:\n{rs}"

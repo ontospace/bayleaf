@@ -1,0 +1,96 @@
+//! Values and orders that differ between a direct translation and Dafny 4.11.0.
+
+mod audit_support;
+
+use audit_support::{ALL, check, check_files};
+use bayleaf_core::ExitValue;
+
+#[test]
+fn real_literals_with_an_exponent() {
+    check(
+        ALL,
+        r#"const c := 2.5e-3
+method Main() { print 1e3, " ", 1.5e2 + 0.5, " ", 2e0 == 2.0, " ", 1_000.25e1, " ", 15e-1, " ", 1.25e-4, " ", c, " ", 0e5, " ", 1.0e0, " ", 12.345e2, " ", 1e20.Floor, "\n"; }
+"#,
+        "1000.0 150.5 true 10002.5 1.5 0.000125 0.0025 0.0 1.0 1234.5 100000000000000000000\n",
+    );
+}
+
+/// Dafny's Go code gives a wrong remainder for the minimum of a native type.
+#[test]
+fn go_modulo_of_the_native_minimum() {
+    let src = r#"newtype i8 = x: int | -128 <= x < 128
+newtype i16 = x: int | -0x8000 <= x < 0x8000
+newtype i32 = x: int | -0x8000_0000 <= x < 0x8000_0000
+newtype i64 = x: int | -0x8000_0000_0000_0000 <= x < 0x8000_0000_0000_0000
+newtype big = x: int | -200 <= x < 200
+method Main() {
+  var a: i8 := -128; var bs: seq<i8> := [1, 2, 3, -3, 100, -100, 127, -127, -128];
+  for i := 0 to |bs| { print a % bs[i], " ", ","; if bs[i] != -128 { print (-7 as i8) % bs[i], ";"; } }
+  var b: i16 := -0x8000; var m: i16 := 30000; print b % 3, " ", b % m, " ", b % -m, "\n";
+  var c: i32 := -0x8000_0000; var m3: i32 := 2000000000; print c % 3, " ", c % m3, "\n";
+  var d: i64 := -0x8000_0000_0000_0000; var m4: i64 := 9000000000000000000; print d % 3, " ", d % m4, " ", d % -7, "\n";
+  var e: big := -128; print e % 3, " ", (-7 as i8) % (-128 as i8), "\n";
+}
+"#;
+    check(
+        &["go"],
+        src,
+        "0 ,0;0 ,1;5 ,2;5 ,2;-128 ,93;-128 ,93;-128 ,120;-128 ,120;0 ,5 -32768 -32768\n5 -2147483648\n5 -9223372036854775808 8\n1 121\n",
+    );
+    check(
+        &["js", "py", "java", "cs"],
+        src,
+        "0 ,0;0 ,1;1 ,2;1 ,2;72 ,93;72 ,93;126 ,120;126 ,120;0 ,1 27232 27232\n1 1852516352\n1 8776627963145224192 6\n1 121\n",
+    );
+}
+
+/// Dafny's Python code loses the value of a trait constant whose name is a Python word.
+#[test]
+fn python_words_as_trait_constants() {
+    let src = r#"trait T { const id: int const len: int const range: int const lambda: int const normal: int const None: int const str: string const self: int const a_b: int const a': int var pass: int const list: seq<int> }
+class C extends T { const global: int constructor () { id := 1; len := 2; range := 3; lambda := 4; normal := 5; None := 6; str := "s"; self := 7; a_b := 8; a' := 9; pass := 10; list := [11]; global := 13; } }
+method Main() { var c := new C(); print c.id, " ", c.len, " ", c.range, " ", c.lambda, " ", c.normal, " ", c.None, " ", c.str, " ", c.self, " ", c.a_b, " ", c.a', " ", c.pass, " ", c.list, " ", c.global, "\n"; }
+"#;
+    check(&["py"], src, "0 0 0 0 5 0  7 8 9 10 [] 13\n");
+    check(&["js"], src, "1 2 3 4 5 6 s 7 8 9 10 [11] 13\n");
+}
+
+fn check_test_order(src: &str, names: &[&str]) {
+    let expected: String = (names.iter()).map(|n| format!("{n}: PASSED\n")).collect();
+    check_files(
+        "test",
+        &["js"],
+        &[],
+        &[("t.dfy", src)],
+        &[],
+        &expected,
+        ExitValue::Success,
+    );
+}
+
+/// A module comes after the modules in it and after the modules that it imports.
+#[test]
+fn order_of_tests() {
+    check_test_order(
+        r#"module A { import B method {:test} ta() { print B.x; } }
+module B { const x := 1 method {:test} tb() { } module C { method {:test} tc() { } } module D { import C method {:test} td() { } } module E { method {:test} te() { } } }
+module F { method {:test} tf() { } module G { method {:test} tg() { } module H { method {:test} th() { } } } }
+module I { import F.G method {:test} ti() { } }
+module J { module K { import L method {:test} tk() { } } module L { method {:test} tl() { } } method {:test} tj() { } }
+method {:test} tz() { }
+"#.replace("print B.x;", "").as_str(),
+        &["B.C.tc", "B.D.td", "B.E.te", "B.tb", "A.ta", "F.G.H.th", "F.G.tg", "F.tf", "I.ti", "J.L.tl", "J.K.tk", "J.tj", "tz"],
+    );
+    check_test_order(
+        r#"module X { module X1 { method {:test} x1() {} } import Y method {:test} x() {} module X2 { import X3 method {:test} x2() {} } module X3 { import R = Q method {:test} x3() {} } }
+module Y { method {:test} y() {} }
+module Q { method {:test} q() {} }
+module S { import T.U method {:test} s() {} }
+module T { module V { method {:test} tv() {} } module U { method {:test} tu() {} } }
+"#,
+        &[
+            "X.X1.x1", "Y.y", "Q.q", "X.X3.x3", "X.X2.x2", "X.x", "T.V.tv", "T.U.tu", "S.s",
+        ],
+    );
+}

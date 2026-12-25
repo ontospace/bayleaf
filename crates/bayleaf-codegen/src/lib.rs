@@ -10,12 +10,15 @@ mod java_domain;
 pub mod java_gen;
 mod java_runtime;
 pub mod js_gen;
+pub mod module_order;
+mod native_ints;
 mod py_domain;
 pub mod py_gen;
 mod py_runtime;
 pub mod rust_gen;
 mod rust_poly;
 mod rust_tables;
+mod tail_functions;
 mod target_limits;
 mod test_main;
 mod visit;
@@ -79,6 +82,8 @@ pub struct CodegenOptions {
     /// Dafny's Rust backend rejects each program without this option.
     pub enforce_determinism: bool,
     pub general_traits: GeneralTraits,
+    /// Dafny's order of the modules, for the order of tests. See [`module_order::module_order`].
+    pub module_order: Vec<Vec<String>>,
 }
 
 /// Generated source artifact(s) ready to write to disk.
@@ -108,11 +113,13 @@ pub fn compile_with_sources(
     opts: &CodegenOptions,
     sources: Option<SourceNames<'_>>,
 ) -> Result<GeneratedCode, String> {
+    let program = tail_functions::add_accumulators(program);
     let mut compiled = CompiledProgram::build_with_options(
-        program,
+        &program,
         &opts.test_filters,
         opts.optimize_erasable_datatype_wrappers,
         opts.general_traits,
+        &opts.module_order,
     );
     compiled.sources = sources;
     let file_stem = if opts.target == Target::Java {

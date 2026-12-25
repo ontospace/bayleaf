@@ -1342,22 +1342,24 @@ func DafnyToString(v any) string {
 	}
 }
 
-func DafnyStrRaw(v any) string {
+// The value in each erased wrapper around `v`.
+func dafnyUnwrap(v any) any {
 	v = DafnyForce(v)
 	for {
 		dt, ok := v.(DafnyDt)
 		if !ok || !dt.DafnyUnwrapped() {
-			break
+			return v
 		}
 		vals := dt.DafnyFieldValues()
 		if len(vals) != 1 {
-			break
+			return v
 		}
 		v = DafnyForce(vals[0])
 	}
-	if s, ok := v.(DafnyStr); ok {
-		return s.RawString()
-	}
+}
+
+func DafnyStrRaw(v any) string {
+	v = dafnyUnwrap(v)
 	if st, ok := v.(string); ok {
 		return st
 	}
@@ -1369,13 +1371,14 @@ func DafnyStrRaw(v any) string {
 	return DafnyToString(v)
 }
 
+// The text of a string, as a Go string.
 func DafnyPrintStr(v any) any {
-	v = DafnyForce(v)
-	if s, ok := v.(DafnyStr); ok {
-		return s
-	}
+	v = dafnyUnwrap(v)
 	if q, ok := v.(DafnySeq); ok {
-		return DafnyStrFromSeq(q.Elems)
+		v = DafnyStrFromSeq(q.Elems)
+	}
+	if s, ok := v.(DafnyStr); ok {
+		return s.RawString()
 	}
 	return v
 }
@@ -1538,6 +1541,26 @@ func DafnyMod(a any, b any) *big.Int {
 			return r.Sub(r, ib)
 		}
 		return r.Add(r, ib)
+	}
+	return r
+}
+
+// Dafny's own Go code negates the minimum of a native type, which has no effect, and so its result
+// for this value is not correct. This function gives the same result.
+func DafnyModNative(a any, b any, w int) *big.Int {
+	ia := DafnyInt(a)
+	limit := new(big.Int).Lsh(big.NewInt(1), uint(w-1))
+	if ia.Sign() >= 0 || ia.CmpAbs(limit) != 0 {
+		return DafnyMod(a, b)
+	}
+	ib := new(big.Int).Abs(DafnyInt(b))
+	r := new(big.Int).Rem(limit, ib)
+	if r.Sign() == 0 {
+		return r
+	}
+	r.Add(r, ib)
+	if r.Cmp(limit) >= 0 {
+		r.Sub(r, new(big.Int).Lsh(limit, 1))
 	}
 	return r
 }

@@ -12,18 +12,18 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 use crate::CodegenOptions;
 use crate::common::{
     CodeWriter, CodegenCtx, GO_RESERVED, LoopFrame, NamingConfig, chain_lefts,
-    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
-    exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
+    compute_abstract_bodyless_callers, decimal_digits, exec_call_args, exec_ctor_args,
+    exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
+    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
     collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
     enclosing_takes_tp_args, escape_string_lit, expr_has_tail_fn_call, func_is_callable,
     infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, stmts_have_tail_self_call,
-    tail_fn_assign_call,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
+    stmts_have_tail_self_call, tail_fn_assign_call,
 };
 use crate::go_domain::{
     emit_go_forall, emit_go_such_that_stmt, go_comprehension, go_let_such_that, go_quantifier,
@@ -31,6 +31,7 @@ use crate::go_domain::{
 use crate::go_runtime::{
     GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident, go_string_lit,
 };
+use crate::native_ints;
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
 const GO_CFG: NamingConfig = NamingConfig {
@@ -1815,11 +1816,11 @@ fn emit_stmt_misc(
             let es = format!("DafnyBool({})", go_expr(g, expr)?);
             let ms = match msg.as_ref() {
                 None => "\"expectation violation\"".to_owned(),
-                Some(m) => go_expr(g, m)?,
+                Some(m) => print_arg(g, m, false)?,
             };
             let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
             g.ctx.line(&format!(
-                "if !{es} {{ panic(DafnyHalt(\"{at}\" + DafnyStrRaw(DafnyPrintStr({ms})))) }}"
+                "if !{es} {{ panic(DafnyHalt(\"{at}\" + DafnyStrRaw({ms}))) }}"
             ));
             Ok(())
         }
@@ -1893,17 +1894,20 @@ fn emit_stmt_misc(
     }
 }
 
+/// A value as `print` shows it, or as a halt shows it.
+fn print_arg(g: &mut GoGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, String> {
+    let s = go_expr(g, arg)?;
+    if print_form(g.ctx.cp, &arg.ty, erase) == PrintForm::Text {
+        Ok(format!("DafnyPrintStr({s})"))
+    } else {
+        Ok(s)
+    }
+}
+
 fn emit_print_stmt(g: &mut GoGen<'_>, args: &[TypedExpr]) -> Result<(), String> {
     let ps: Vec<String> = args
         .iter()
-        .map(|a| {
-            let s = go_expr(g, a)?;
-            if is_string_ty(g.ctx.cp, &a.ty) {
-                Ok(format!("DafnyPrintStr({s})"))
-            } else {
-                Ok(s)
-            }
-        })
+        .map(|a| print_arg(g, a, true))
         .collect::<Result<_, String>>()?;
     g.ctx.line(&format!("DafnyPrint({})", ps.join(", ")));
     Ok(())
@@ -2600,10 +2604,7 @@ pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, Str
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_go_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "DafnyRealFromStr(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("DafnyRealFromStr(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)
@@ -3716,7 +3717,10 @@ fn go_binary_parts(
         BinOp::Sub => Ok(bv_mask(format!("DafnySub({ls}, {rs})"))),
         BinOp::Mul => Ok(bv_mask(format!("DafnyMul({ls}, {rs})"))),
         BinOp::Div => Ok(format!("DafnyDiv({ls}, {rs})")),
-        BinOp::Mod => Ok(format!("DafnyMod({ls}, {rs})")),
+        BinOp::Mod => Ok(match native_ints::signed_width_with_minimum(cp, lty_raw) {
+            Some(width) => format!("DafnyModNative({ls}, {rs}, {width})"),
+            None => format!("DafnyMod({ls}, {rs})"),
+        }),
         BinOp::ShiftLeft => Ok(bv_mask(format!(
             "new(big.Int).Lsh(DafnyInt({ls}), uint(DafnyInt({rs}).Int64()))"
         ))),

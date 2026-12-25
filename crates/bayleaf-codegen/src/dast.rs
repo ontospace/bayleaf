@@ -47,7 +47,7 @@ pub struct CompiledProgram<'a> {
 impl<'a> CompiledProgram<'a> {
     #[must_use]
     pub fn build(program: &'a ResolvedProgram, test_filters: &[String]) -> Self {
-        Self::build_with_options(program, test_filters, true, GeneralTraits::Legacy)
+        Self::build_with_options(program, test_filters, true, GeneralTraits::Legacy, &[])
     }
 
     #[must_use]
@@ -56,6 +56,7 @@ impl<'a> CompiledProgram<'a> {
         test_filters: &[String],
         optimize_erasable_datatype_wrappers: bool,
         general_traits: GeneralTraits,
+        module_order: &[Vec<String>],
     ) -> Self {
         let datatypes: HashMap<DefId, &'a DatatypeHir> =
             program.datatypes.iter().map(|d| (d.id, d)).collect();
@@ -101,7 +102,7 @@ impl<'a> CompiledProgram<'a> {
             })
             .collect();
         // Dafny compiles the default module last, and the members of a module before its types.
-        let mut modules: Vec<&[String]> = Vec::new();
+        let mut modules: Vec<&[String]> = module_order.iter().map(Vec::as_slice).collect();
         for m in &test_methods {
             if !modules.contains(&m.module_path.as_slice()) {
                 modules.push(&m.module_path);
@@ -457,6 +458,48 @@ pub fn is_ghost_lhs<S: std::hash::BuildHasher>(
             })
         }
         TypedAssignLhs::Index { .. } => false,
+    }
+}
+
+/// How Dafny shows a value in `print` or in the message of a halt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintForm {
+    /// The characters of a string.
+    Text,
+    /// A sequence of characters whose static type does not show it: `['a', 'b']`.
+    MaybeCharacters,
+    Value,
+}
+
+fn is_abstract(ty: &Ty) -> bool {
+    matches!(ty, Ty::TypeParam { .. } | Ty::Opaque { .. })
+}
+
+/// Dafny decides from the static type `ty`. With `erase`, a wrapper datatype has the type of its
+/// field; Dafny looks through wrappers in `print`, but only in some targets in a halt.
+#[must_use]
+pub fn print_form(cp: &CompiledProgram<'_>, ty: &Ty, erase: bool) -> PrintForm {
+    match cp.unwrap_ty(ty) {
+        Ty::Seq(elem) if matches!(cp.unwrap_ty(elem), Ty::Char) => PrintForm::Text,
+        Ty::Seq(elem) if is_abstract(cp.unwrap_ty(elem)) => PrintForm::MaybeCharacters,
+        ty if is_abstract(ty) => PrintForm::MaybeCharacters,
+        Ty::Datatype { id, args, .. } => {
+            let wrapper = (cp.datatypes.get(id)).filter(|dt| is_erasable_wrapper_dt(cp, dt));
+            let Some(wrapper) = wrapper else {
+                return PrintForm::Value;
+            };
+            let ctor = wrapper.ctors.iter().find(|c| !c.is_ghost);
+            let field = ctor.and_then(|c| c.params.iter().find(|p| !p.is_ghost));
+            match field {
+                Some(field) if erase => {
+                    let params = wrapper.type_params.iter().map(|tp| tp.id);
+                    let map: HashMap<u32, Ty> = params.zip(args.iter().cloned()).collect();
+                    print_form(cp, &subst_ty_params(&field.ty, &map), erase)
+                }
+                _ => PrintForm::MaybeCharacters,
+            }
+        }
+        _ => PrintForm::Value,
     }
 }
 

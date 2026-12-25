@@ -13,9 +13,9 @@ use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, QuantKind, UnOp};
 use crate::CodegenOptions;
 use crate::common::{
     CodeWriter, CodegenCtx, LoopFrame, NamingConfig, RUST_RESERVED, chain_lefts,
-    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
-    exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits, is_ghost_stmt_in,
-    is_stable_expr,
+    compute_abstract_bodyless_callers, decimal_digits, exec_call_args, exec_ctor_args,
+    exec_let_bindings, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
+    is_ghost_stmt_in, is_stable_expr,
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, arrow_depth, binders_type_constraints, choose_grounding_ctor,
@@ -23,10 +23,10 @@ use crate::dast::{
     collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
     empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
     expr_has_tail_fn_call, expr_uses_this, extract_binder_domain, func_is_callable,
-    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, quantifier_domain_parts,
-    sanitize_ident, split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args,
-    tail_fn_assign_call, unwrap_single_assign,
+    infer_enclosing_type_args, is_compiled_noop, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, quantifier_domain_parts, sanitize_ident,
+    split_binder_guards, stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call,
+    unwrap_single_assign,
 };
 use crate::target_limits::{
     MAX_RUST_BV_WIDTH, object_without_constructor, unsupported_feature, unsupported_operation,
@@ -109,9 +109,9 @@ impl DafnyPrint for bool {
 }
 impl DafnyPrint for DafnyInt {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::S(v) => write!(f, "{v}"),
-            Self::B(b) => f.write_str(&b.to_dec()),
+        match (self, self.wide()) {
+            (Self::B(b), _) => f.write_str(&b.to_dec()),
+            (_, v) => write!(f, "{}", v.unwrap_or(0)),
         }
     }
 }
@@ -199,7 +199,7 @@ impl<T: Default> Default for DafnyCo<T> {
 impl<T: Clone + DafnyPrint + 'static> DafnyPrint for DafnyCo<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.force().fmt_dafny(f) }
 }
-impl<T: DafnyPrint> DafnyPrint for Box<T> {
+impl<T: DafnyPrint> DafnyPrint for Rc<T> {
     fn fmt_dafny(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { (**self).fmt_dafny(f) }
 }
 impl<T: DafnyPrint> DafnyPrint for Vec<T> {
@@ -543,56 +543,104 @@ impl Ord for DafnyBigInt {
     }
 }
 
-// An integer of any size. `B` holds only the values that do not fit in an `i128`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// An integer of any size. `S` holds each value that fits in an `i64`, `M` each other value that
+// fits in an `i128`, and `B` only the values that do not fit in an `i128`.
+#[derive(Clone, Debug)]
 enum DafnyInt {
-    S(i128),
+    S(i64),
+    M([u64; 2]),
     B(Rc<DafnyBigInt>),
 }
 impl DafnyInt {
+    #[inline(always)]
+    fn from_i128(v: i128) -> Self {
+        if v as i64 as i128 == v { Self::S(v as i64) } else { Self::M([v as u64, (v >> 64) as u64]) }
+    }
+    #[inline(always)]
+    fn wide(&self) -> std::option::Option<i128> {
+        match self {
+            Self::S(v) => std::option::Option::Some(*v as i128),
+            Self::M([low, high]) => std::option::Option::Some(((*high as i64 as i128) << 64) | *low as i128),
+            Self::B(_) => std::option::Option::None,
+        }
+    }
     fn from_big(v: DafnyBigInt) -> Self {
         match v.to_i128() {
-            std::option::Option::Some(s) => Self::S(s),
+            std::option::Option::Some(s) => Self::from_i128(s),
             std::option::Option::None => Self::B(Rc::new(v)),
         }
     }
     fn dec(s: &str) -> Self { Self::from_big(DafnyBigInt::from_dec(false, s)) }
     fn hex(s: &str) -> Self { Self::from_big(DafnyBigInt::from_hex(s)) }
-    fn len_of(n: usize) -> Self { Self::S(n as i128) }
+    #[inline(always)]
+    fn len_of(n: usize) -> Self { Self::S(n as i64) }
     fn pow2(w: usize) -> Self {
-        if w < 127 { Self::S(1 << w) } else { Self::from_big(DafnyBigInt::from_i128(1).shl(w)) }
+        if w < 127 { Self::from_i128(1 << w) } else { Self::from_big(DafnyBigInt::from_i128(1).shl(w)) }
     }
     fn to_big(&self) -> DafnyBigInt {
-        match self {
-            Self::S(v) => DafnyBigInt::from_i128(*v),
-            Self::B(b) => (**b).clone(),
+        match (self, self.wide()) {
+            (_, std::option::Option::Some(v)) => DafnyBigInt::from_i128(v),
+            (Self::B(b), _) => (**b).clone(),
+            _ => unreachable!(),
         }
     }
     fn is_neg(&self) -> bool {
         match self {
             Self::S(v) => *v < 0,
+            Self::M([_, high]) => (*high as i64) < 0,
             Self::B(b) => b.neg,
         }
     }
+    #[inline(always)]
     fn div_euclid(self, o: Self) -> Self {
         if let (Self::S(a), Self::S(b)) = (&self, &o) {
-            assert!(*b != 0, "attempt to divide by zero");
-            if let std::option::Option::Some(q) = a.checked_div_euclid(*b) { return Self::S(q); }
+            if *b > 0 { return Self::S(a.div_euclid(*b)); }
+        }
+        self.div_slow(o)
+    }
+    #[inline(always)]
+    fn rem_euclid(self, o: Self) -> Self {
+        if let (Self::S(a), Self::S(b)) = (&self, &o) {
+            if *b > 0 { return Self::S(a.rem_euclid(*b)); }
+        }
+        self.rem_slow(o)
+    }
+    #[inline(never)]
+    fn div_slow(self, o: Self) -> Self {
+        if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+            assert!(b != 0, "attempt to divide by zero");
+            if let std::option::Option::Some(q) = a.checked_div_euclid(b) { return Self::from_i128(q); }
         }
         Self::from_big(self.to_big().div_rem_euclid(&o.to_big()).0)
     }
-    fn rem_euclid(self, o: Self) -> Self {
-        if let (Self::S(a), Self::S(b)) = (&self, &o) {
-            assert!(*b != 0, "attempt to calculate the remainder with a divisor of zero");
-            return Self::S(a.checked_rem_euclid(*b).unwrap_or(0));
+    #[inline(never)]
+    fn rem_slow(self, o: Self) -> Self {
+        if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+            assert!(b != 0, "attempt to calculate the remainder with a divisor of zero");
+            return Self::from_i128(a.checked_rem_euclid(b).unwrap_or(0));
         }
         Self::from_big(self.to_big().div_rem_euclid(&o.to_big()).1)
     }
+    #[inline(never)]
+    fn cmp_slow(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (Self::B(a), Self::B(b)) => a.cmp(b),
+            (_, Self::B(b)) => if b.neg { Ordering::Greater } else { Ordering::Less },
+            (Self::B(a), _) => if a.neg { Ordering::Less } else { Ordering::Greater },
+            _ => self.wide().cmp(&o.wide()),
+        }
+    }
     // The value modulo 2^w.
+    #[inline(always)]
     fn bv(self, w: usize) -> Self {
-        if let Self::S(v) = &self {
-            if w < 127 { return Self::S(v & ((1 << w) - 1)); }
-            if *v >= 0 { return self; }
+        if let (Self::S(v), true) = (&self, w < 63) { return Self::S(v & ((1 << w) - 1)); }
+        self.bv_slow(w)
+    }
+    #[inline(never)]
+    fn bv_slow(self, w: usize) -> Self {
+        if let std::option::Option::Some(v) = self.wide() {
+            if w < 127 { return Self::from_i128(v & ((1 << w) - 1)); }
+            if v >= 0 { return self; }
         }
         self.rem_euclid(Self::pow2(w))
     }
@@ -600,55 +648,91 @@ impl DafnyInt {
     fn bv_shl(self, n: Self, w: usize) -> Self {
         let n = usize::try_from(n).unwrap_or(w);
         if n >= w { return Self::S(0); }
-        if let (Self::S(v), true) = (&self, w < 127) { return Self::S((v << n) & ((1 << w) - 1)); }
+        if let (std::option::Option::Some(v), true) = (self.wide(), w < 127) {
+            return Self::from_i128((v << n) & ((1 << w) - 1));
+        }
         Self::from_big(self.to_big().shl(n)).bv(w)
     }
     fn bv_shr(self, n: Self) -> Self {
         let n = usize::try_from(n).unwrap_or(usize::MAX);
-        match &self {
-            Self::S(v) => Self::S(if n < 128 { v >> n } else { 0 }),
-            Self::B(b) => Self::from_big(b.shr(n)),
+        match (&self, self.wide()) {
+            (_, std::option::Option::Some(v)) => Self::from_i128(if n < 128 { v >> n } else { 0 }),
+            (Self::B(b), _) => Self::from_big(b.shr(n)),
+            _ => unreachable!(),
         }
     }
 }
+#[inline(always)]
 fn dafny_div(a: DafnyInt, b: DafnyInt) -> DafnyInt { a.div_euclid(b) }
+#[inline(always)]
 fn dafny_mod(a: DafnyInt, b: DafnyInt) -> DafnyInt { a.rem_euclid(b) }
 impl Default for DafnyInt {
+    #[inline(always)]
     fn default() -> Self { Self::S(0) }
 }
+impl PartialEq for DafnyInt {
+    #[inline(always)]
+    fn eq(&self, o: &Self) -> bool {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a == b } else { self.cmp_slow(o) == Ordering::Equal }
+    }
+}
+impl Eq for DafnyInt {}
 impl PartialOrd for DafnyInt {
+    #[inline(always)]
     fn partial_cmp(&self, o: &Self) -> std::option::Option<Ordering> { std::option::Option::Some(self.cmp(o)) }
+    #[inline(always)]
+    fn lt(&self, o: &Self) -> bool {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a < b } else { self.cmp_slow(o).is_lt() }
+    }
+    #[inline(always)]
+    fn le(&self, o: &Self) -> bool {
+        if let (Self::S(a), Self::S(b)) = (self, o) { a <= b } else { self.cmp_slow(o).is_le() }
+    }
+    #[inline(always)]
+    fn gt(&self, o: &Self) -> bool { o < self }
+    #[inline(always)]
+    fn ge(&self, o: &Self) -> bool { o <= self }
 }
 impl Ord for DafnyInt {
+    #[inline(always)]
     fn cmp(&self, o: &Self) -> Ordering {
-        match (self, o) {
-            (Self::S(a), Self::S(b)) => a.cmp(b),
-            (Self::B(a), Self::B(b)) => a.cmp(b),
-            (Self::S(_), Self::B(b)) => if b.neg { Ordering::Greater } else { Ordering::Less },
-            (Self::B(a), Self::S(_)) => if a.neg { Ordering::Less } else { Ordering::Greater },
-        }
+        if let (Self::S(a), Self::S(b)) = (self, o) { a.cmp(b) } else { self.cmp_slow(o) }
     }
 }
 macro_rules! impl_dafny_int_arith {
-    ($($tr:ident, $f:ident, $checked:ident);+) => {
-        $(impl std::ops::$tr for DafnyInt {
+    ($($tr:ident, $f:ident, $checked:ident, $slow:ident);+) => {
+        $(impl DafnyInt {
+            #[inline(never)]
+            fn $slow(self, o: Self) -> Self {
+                if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+                    if let std::option::Option::Some(r) = a.$checked(b) { return Self::from_i128(r); }
+                }
+                Self::from_big(DafnyBigInt::$f(&self.to_big(), &o.to_big()))
+            }
+        }
+        impl std::ops::$tr for DafnyInt {
             type Output = Self;
+            #[inline(always)]
             fn $f(self, o: Self) -> Self {
                 if let (Self::S(a), Self::S(b)) = (&self, &o) {
                     if let std::option::Option::Some(r) = a.$checked(*b) { return Self::S(r); }
                 }
-                Self::from_big(DafnyBigInt::$f(&self.to_big(), &o.to_big()))
+                self.$slow(o)
             }
         })+
     };
 }
-impl_dafny_int_arith!(Add, add, checked_add; Sub, sub, checked_sub; Mul, mul, checked_mul);
+impl_dafny_int_arith!(Add, add, checked_add, add_slow; Sub, sub, checked_sub, sub_slow; Mul, mul, checked_mul, mul_slow);
 macro_rules! impl_dafny_int_bits {
     ($($tr:ident, $f:ident, $op:tt);+) => {
         $(impl std::ops::$tr for DafnyInt {
             type Output = Self;
+            #[inline(always)]
             fn $f(self, o: Self) -> Self {
                 if let (Self::S(a), Self::S(b)) = (&self, &o) { return Self::S(a $op b); }
+                if let (std::option::Option::Some(a), std::option::Option::Some(b)) = (self.wide(), o.wide()) {
+                    return Self::from_i128(a $op b);
+                }
                 Self::from_big(self.to_big().bitop(&o.to_big(), |a, b| a $op b))
             }
         })+
@@ -657,22 +741,28 @@ macro_rules! impl_dafny_int_bits {
 impl_dafny_int_bits!(BitAnd, bitand, &; BitOr, bitor, |; BitXor, bitxor, ^);
 impl std::ops::Neg for DafnyInt {
     type Output = Self;
+    #[inline(always)]
     fn neg(self) -> Self { Self::S(0) - self }
 }
 impl std::ops::AddAssign for DafnyInt {
+    #[inline(always)]
     fn add_assign(&mut self, o: Self) { *self = std::mem::take(self) + o; }
 }
 impl std::ops::SubAssign for DafnyInt {
+    #[inline(always)]
     fn sub_assign(&mut self, o: Self) { *self = std::mem::take(self) - o; }
 }
 impl TryFrom<DafnyInt> for usize {
     type Error = ();
+    #[inline(always)]
     fn try_from(v: DafnyInt) -> std::result::Result<Self, ()> {
-        if let DafnyInt::S(s) = v { Self::try_from(s).map_err(|_| ()) } else { std::result::Result::Err(()) }
+        if let DafnyInt::S(s) = v { return Self::try_from(s).map_err(|_| ()); }
+        v.wide().and_then(|w| Self::try_from(w).ok()).ok_or(())
     }
 }
 impl TryFrom<DafnyInt> for u32 {
     type Error = ();
+    #[inline(always)]
     fn try_from(v: DafnyInt) -> std::result::Result<Self, ()> {
         if let DafnyInt::S(s) = v { Self::try_from(s).map_err(|_| ()) } else { std::result::Result::Err(()) }
     }
@@ -1106,15 +1196,16 @@ impl<'a> TestTarget<'a> for RustGen<'a> {
 
 fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
     if opts.test_mode {
-        g.ctx.line("fn main() {");
+        g.ctx.line("fn dafny_entry() {");
         g.ctx.indent();
         emit_tests(g)?;
         g.ctx.dedent();
         g.ctx.line("}");
+        emit_rust_start(g);
         return Ok(());
     }
 
-    g.ctx.line("fn main() {");
+    g.ctx.line("fn dafny_entry() {");
     g.ctx.indent();
     if let Some(main_m) = g.ctx.cp.main_method {
         let m_ident = g.ctx.method_name(main_m.id);
@@ -1147,7 +1238,21 @@ fn emit_rust_entry(g: &mut RustGen<'_>, opts: &CodegenOptions) -> Result<(), Str
     }
     g.ctx.dedent();
     g.ctx.line("}");
+    emit_rust_start(g);
     Ok(())
+}
+
+/// Starts the program on a thread with a large stack: Dafny programs recurse deeply, and the main
+/// thread has only a few megabytes. The system gives the memory only when the program uses it.
+fn emit_rust_start(g: &mut RustGen<'_>) {
+    g.ctx.line("fn main() {");
+    g.ctx.indent();
+    g.ctx.line("let entry = std::thread::Builder::new().name(\"main\".to_owned()).stack_size(1 << 30).spawn(dafny_entry);");
+    g.ctx.line(
+        "if entry.expect(\"start the main thread\").join().is_err() { std::process::exit(101); }",
+    );
+    g.ctx.dedent();
+    g.ctx.line("}");
 }
 
 fn ty_reaches_datatype(
@@ -1217,7 +1322,7 @@ fn emit_datatype(g: &mut RustGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
                 .map(|p| {
                     let fty = rust_ty(g.ctx.cp, &g.ctx, &p.ty);
                     let wrapped = if is_boxed_field(g.ctx.cp, dt.id, &p.ty) {
-                        format!("Box<{fty}>")
+                        format!("Rc<{fty}>")
                     } else {
                         fty
                     };
@@ -1335,12 +1440,6 @@ fn emit_datatype_print(
             g.ctx.line(&format!(
                 "Self::{cname} {{ .. }} => _dafny_fmt.write_str(\"{raw_cname}\"),"
             ));
-        } else if is_erasable_wrapper_dt(g.ctx.cp, dt) {
-            let pat = non_ghost.join(", ");
-            g.ctx.line(&format!(
-                "Self::{cname} {{ {pat} }} => {}.fmt_dafny(_dafny_fmt),",
-                non_ghost[0]
-            ));
         } else {
             let pat = non_ghost.join(", ");
             g.ctx.line(&format!("Self::{cname} {{ {pat} }} => {{"));
@@ -1365,41 +1464,8 @@ fn emit_datatype_print(
     g.ctx.line("}");
     g.ctx.dedent();
     g.ctx.line("}");
-    emit_erasable_wrapper_raw_print(g, dt);
     g.ctx.dedent();
     g.ctx.line("}");
-}
-
-fn emit_erasable_wrapper_raw_print(g: &mut RustGen<'_>, dt: &DatatypeHir) {
-    if is_erasable_wrapper_dt(g.ctx.cp, dt)
-        && let Some(ctor) = dt.ctors.iter().find(|c| !c.is_ghost)
-    {
-        let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
-        let non_ghost: Vec<String> = ctor
-            .params
-            .iter()
-            .filter(|p| !p.is_ghost)
-            .map(|p| sanitize_ident(&p.name, RUST_RESERVED))
-            .collect();
-        if !non_ghost.is_empty() {
-            let pat = non_ghost.join(", ");
-            g.ctx.line(
-                "fn fmt_dafny_raw(&self, _dafny_fmt: &mut fmt::Formatter<'_>) -> fmt::Result {",
-            );
-            g.ctx.indent();
-            g.ctx.line("match self {");
-            g.ctx.indent();
-            g.ctx.line(&format!(
-                "Self::{cname} {{ {pat} }} => {}.fmt_dafny_raw(_dafny_fmt),",
-                non_ghost[0]
-            ));
-            g.ctx.line("_ => self.fmt_dafny(_dafny_fmt),");
-            g.ctx.dedent();
-            g.ctx.line("}");
-            g.ctx.dedent();
-            g.ctx.line("}");
-        }
-    }
 }
 
 /// The constructor of the default value of `dt`.
@@ -1458,7 +1524,7 @@ fn emit_datatype_default(
                 let fname = sanitize_ident(&p.name, RUST_RESERVED);
                 let def = rust_default(g, &p.ty)?;
                 let val = if is_boxed_field(g.ctx.cp, dt.id, &p.ty) {
-                    format!("Box::new({def})")
+                    format!("Rc::new({def})")
                 } else {
                     def
                 };
@@ -3721,7 +3787,7 @@ fn rust_default_datatype(
         let fty = crate::dast::subst_ty_params(&p.ty, &dt_map);
         let def = rust_default(g, &fty)?;
         let val = if is_boxed_field(cp, dt.id, &p.ty) {
-            format!("Box::new({def})")
+            format!("Rc::new({def})")
         } else {
             def
         };
@@ -3845,10 +3911,7 @@ pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(rust_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "DafnyReal::from_str(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal::from_str(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, _) => Ok(format!("'{}'", escape_char_lit(s, true))),
         TypedExprKind::StringLit(s, _) => Ok(format!(
             "\"{}\".chars().collect::<Vec<char>>()",
@@ -4416,16 +4479,16 @@ pub(crate) fn rust_cast_str(
     let to_u = g.ctx.cp.unwrap_ty(to);
     match (g.ctx.cp.unwrap_ty(from_ty), to_u) {
         (Ty::Char, Ty::BitVec(_)) => Ok(rust_mask_bv(
-            &format!("DafnyInt::S(({ins}) as u32 as i128)"),
+            &format!("DafnyInt::S(({ins}) as u32 as i64)"),
             to,
             g.ctx.cp,
         )),
-        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("DafnyInt::S(({ins}) as u32 as i128)")),
+        (Ty::Char, Ty::Int | Ty::Nat) => Ok(format!("DafnyInt::S(({ins}) as u32 as i64)")),
         (Ty::Int | Ty::Nat | Ty::BitVec(_), Ty::Char) => Ok(format!(
             "char::from_u32(u32::try_from({ins}).unwrap_or(0)).unwrap_or('\\0')"
         )),
         (Ty::Char, Ty::Real) => Ok(format!(
-            "DafnyReal::from_int(DafnyInt::S(({ins}) as u32 as i128))"
+            "DafnyReal::from_int(DafnyInt::S(({ins}) as u32 as i64))"
         )),
         (Ty::Real, Ty::Real) => Ok(ins.to_owned()),
         (Ty::Real, Ty::Char) => Ok(format!(
@@ -4449,7 +4512,7 @@ fn rust_ctor_field_bind(
     let raw = rust_expr(g, arg)?;
     let val = crate::rust_poly::coerce_subst(g, &raw, &arg.ty, &field.ty, tp_map)?;
     let wrapped = if is_boxed_field(g.ctx.cp, datatype, &field.ty) {
-        format!("Box::new({val})")
+        format!("Rc::new({val})")
     } else {
         val
     };
@@ -4674,7 +4737,7 @@ fn rust_datatype_update(
                     || f.clone(),
                     |val| {
                         if is_boxed_field(g.ctx.cp, datatype, &p.ty) {
-                            format!("{f}: Box::new({val})")
+                            format!("{f}: Rc::new({val})")
                         } else {
                             format!("{f}: {val}")
                         }
@@ -5904,7 +5967,7 @@ fn emit_rust_int_domain_step(
         BinderDomain::IntUnbounded => {
             let step_var = g.ctx.fresh_tmp("_step");
             opens.push(format!(
-                "let mut {step_var}: i128 = 0; let mut {cand_var} = DafnyInt::S(0); loop {{ if {step_var} > 0 {{ {cand_var} = DafnyInt::S(if ({step_var} & 1) == 0 {{ -({step_var} >> 1) }} else {{ ({step_var} + 1) >> 1 }}); }} {step_var} += 1;"
+                "let mut {step_var}: i64 = 0; let mut {cand_var} = DafnyInt::S(0); loop {{ if {step_var} > 0 {{ {cand_var} = DafnyInt::S(if ({step_var} & 1) == 0 {{ -({step_var} >> 1) }} else {{ ({step_var} + 1) >> 1 }}); }} {step_var} += 1;"
             ));
             Ok(Some(1))
         }
@@ -6794,8 +6857,8 @@ fn rust_int_lit(s: &str) -> String {
     let clean: String = s.chars().filter(|&c| c != '_').collect();
     let hex = (clean.strip_prefix("0x")).or_else(|| clean.strip_prefix("0X"));
     let small = hex.map_or_else(
-        || clean.parse::<i128>().ok(),
-        |h| i128::from_str_radix(h, 16).ok(),
+        || clean.parse::<i64>().ok(),
+        |h| i64::from_str_radix(h, 16).ok(),
     );
     match (small, hex) {
         (Some(v), _) => format!("DafnyInt::S({v})"),

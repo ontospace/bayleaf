@@ -12,9 +12,9 @@ use bayleaf_syntax::{ArrowKind, BinOp, ForDir, MethodKind, UnOp};
 use crate::CodegenOptions;
 use crate::common::{
     CS_RESERVED, CodegenCtx, LoopFrame, NamingConfig, chain_lefts,
-    compute_abstract_bodyless_callers, exec_call_args, exec_ctor_args, exec_let_bindings,
-    exec_method_outs, exec_pattern_ctor_args, exec_return_values, exec_var_decl_inits,
-    is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
+    compute_abstract_bodyless_callers, decimal_digits, exec_call_args, exec_ctor_args,
+    exec_let_bindings, exec_method_outs, exec_pattern_ctor_args, exec_return_values,
+    exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::cs_domain::{
     cs_comprehension, cs_let_such_that, cs_quantifier, emit_cs_forall, emit_cs_such_that_stmt,
@@ -23,13 +23,13 @@ use crate::cs_runtime::{
     CS_PRELUDE, clean_cs_int_lit, cs_arrow_display_name, cs_ident, cs_member_ident, cs_string_lit,
 };
 use crate::dast::{
-    CompiledProgram, arrow_depth, binder_type_constraints, choose_grounding_ctor,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, choose_grounding_ctor,
     collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
     collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
     enclosing_takes_tp_args, escape_string_lit, expr_has_tail_fn_call, func_is_callable,
     infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, stmts_have_tail_self_call,
-    tail_fn_assign_call,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
+    stmts_have_tail_self_call, tail_fn_assign_call,
 };
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
@@ -1562,11 +1562,11 @@ fn emit_stmt_misc(
             let es = format!("DafnyBool({})", cs_expr(g, expr)?);
             let ms = match msg.as_ref() {
                 None => "\"expectation violation\"".to_owned(),
-                Some(m) => cs_expr(g, m)?,
+                Some(m) => print_arg(g, m, false)?,
             };
             let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
             g.ctx.line(&format!(
-                "if (!{es}) throw new DafnyHalt(\"{at}\" + DafnyStrRaw(DafnyPrintStr({ms})));"
+                "if (!{es}) throw new DafnyHalt(\"{at}\" + DafnyStrRaw({ms}));"
             ));
             Ok(())
         }
@@ -1640,17 +1640,20 @@ fn emit_stmt_misc(
     }
 }
 
+/// A value as `print` shows it, or as a halt shows it.
+fn print_arg(g: &mut CsGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, String> {
+    let s = cs_expr(g, arg)?;
+    if print_form(g.ctx.cp, &arg.ty, erase) == PrintForm::Text {
+        Ok(format!("DafnyPrintStr({s})"))
+    } else {
+        Ok(s)
+    }
+}
+
 fn emit_print_stmt(g: &mut CsGen<'_>, args: &[TypedExpr]) -> Result<(), String> {
     let ps: Vec<String> = args
         .iter()
-        .map(|a| {
-            let s = cs_expr(g, a)?;
-            if is_string_ty(g.ctx.cp, &a.ty) {
-                Ok(format!("DafnyPrintStr({s})"))
-            } else {
-                Ok(s)
-            }
-        })
+        .map(|a| print_arg(g, a, true))
         .collect::<Result<_, String>>()?;
     g.ctx.line(&format!("DafnyPrint({});", ps.join(", ")));
     Ok(())
@@ -2272,10 +2275,7 @@ pub(crate) fn cs_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, Str
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(format!("(object?){b}")),
         TypedExprKind::IntLit(s) => Ok(clean_cs_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "DafnyReal.FromStr(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal.FromStr(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)

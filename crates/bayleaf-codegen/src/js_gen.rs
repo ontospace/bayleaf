@@ -11,19 +11,19 @@ use bayleaf_syntax::{ArrowKind, BinOp, CompKind, ForDir, MethodKind, QuantKind, 
 
 use crate::CodegenOptions;
 use crate::common::{
-    CodeWriter, CodegenCtx, JS_RESERVED, LoopFrame, NamingConfig, chain_lefts, exec_call_args,
-    exec_ctor_args, exec_let_bindings, exec_pattern_ctor_args, exec_return_values,
+    CodeWriter, CodegenCtx, JS_RESERVED, LoopFrame, NamingConfig, chain_lefts, decimal_digits,
+    exec_call_args, exec_ctor_args, exec_let_bindings, exec_pattern_ctor_args, exec_return_values,
     exec_var_decl_inits, is_ghost_stmt_in, is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    BinderDomain, CompiledProgram, arrow_depth, binder_type_constraints, binders_type_constraints,
-    choose_grounding_ctor, collect_class_traits, collect_conjuncts, collect_free_locals,
-    collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
+    BinderDomain, CompiledProgram, PrintForm, arrow_depth, binder_type_constraints,
+    binders_type_constraints, choose_grounding_ctor, collect_class_traits, collect_conjuncts,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
     compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
     enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
     extract_binder_domain, func_is_callable, infer_enclosing_type_args, is_compiled_noop,
     is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts,
-    owner_type_params, quantifier_domain_parts, sanitize_ident, split_binder_guards,
+    owner_type_params, print_form, quantifier_domain_parts, sanitize_ident, split_binder_guards,
     stmts_have_tail_self_call, tail_call_rewrite_args, tail_fn_assign_call, unwrap_single_assign,
 };
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
@@ -243,16 +243,26 @@ const _dafny = {
   _optimizeWrappers: true,
   _unicodeChar: true,
   ZERO: 0n,
-  toRawString(v) {
+  // The value in each erased wrapper around `v`.
+  unwrap(v) {
     while (v && v._dafnyDt && v._unwrapped && v._fields.length === 1) v = v[v._fields[0]];
+    return v;
+  },
+  toRawString(v) {
+    v = _dafny.unwrap(v);
     if (typeof v === "string") return v;
     if (!_dafny._unicodeChar && v && v._dafnyChar !== undefined) return v._dafnyChar;
     return _dafny.toString(v);
   },
   printStr(v) {
-    if (typeof v === "string") return v;
+    v = _dafny.unwrap(v);
     if (Array.isArray(v)) return v.map(_dafny.charVal).join("");
     return _dafny.toRawString(v);
+  },
+  // Shows a string as its characters, because its static type is not a string.
+  printValue(v) {
+    v = _dafny.unwrap(v);
+    return typeof v === "string" ? _dafny.toString(v) : _dafny.toRawString(v);
   },
   print(...args) {
     process.stdout.write(args.map(_dafny.toRawString).join(""));
@@ -1427,12 +1437,12 @@ fn emit_stmt_tail(
         TypedStmtKind::Expect { expr, msg } => {
             let es = js_expr(g, expr)?;
             let ms = match msg {
-                Some(m) => js_expr(g, m)?,
+                Some(m) => print_arg(g, m, false)?,
                 None => "\"expectation violation\"".to_owned(),
             };
             let at = escape_string_lit(&g.ctx.cp.halt_prefix(stmt.span), false);
             g.ctx.line(&format!(
-                "if (!({es})) throw new _dafny.HaltException(\"{at}\" + _dafny.printStr({ms}));"
+                "if (!({es})) throw new _dafny.HaltException(\"{at}\" + _dafny.toRawString({ms}));"
             ));
             Ok(())
         }
@@ -1449,14 +1459,7 @@ fn emit_stmt_tail(
         TypedStmtKind::Print(args) => {
             let ps: Vec<String> = args
                 .iter()
-                .map(|a| {
-                    let s = js_expr(g, a)?;
-                    if is_char_seq(g.ctx.cp, &a.ty) {
-                        Ok(format!("_dafny.printStr({s})"))
-                    } else {
-                        Ok(s)
-                    }
-                })
+                .map(|a| print_arg(g, a, true))
                 .collect::<Result<_, String>>()?;
             g.ctx.line(&format!("_dafny.print({});", ps.join(", ")));
             Ok(())
@@ -2227,10 +2230,7 @@ fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(format!("{}n", clean_js_int_lit(s))),
-        TypedExprKind::RealLit(s) => Ok(format!(
-            "_dafny.realFromStr(\"{}\")",
-            escape_string_lit(s, false)
-        )),
+        TypedExprKind::RealLit(s) => Ok(format!("_dafny.realFromStr(\"{}\")", decimal_digits(s))),
         TypedExprKind::CharLit(s, raw_unit) => Ok(raw_unit.as_ref().map_or_else(
             || format!("_dafny.char(\"{}\")", escape_char_lit(s, false)),
             |u| format!("_dafny.char(\"\\u{u:04x}\")"),
@@ -3278,6 +3278,16 @@ fn is_codatatype_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> bool {
         cp.unwrap_ty(ty),
         Ty::Datatype { id, .. } if cp.datatypes.get(id).is_some_and(|d| d.is_codatatype)
     )
+}
+
+/// A value as `print` shows it, or as a halt shows it.
+fn print_arg(g: &mut JsGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, String> {
+    let s = js_expr(g, arg)?;
+    Ok(match print_form(g.ctx.cp, &arg.ty, erase) {
+        PrintForm::Text => format!("_dafny.printStr({s})"),
+        PrintForm::MaybeCharacters => format!("_dafny.printValue({s})"),
+        PrintForm::Value => s,
+    })
 }
 
 fn emit_js_tail_continue(

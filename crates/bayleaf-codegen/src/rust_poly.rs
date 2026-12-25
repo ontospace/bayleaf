@@ -847,7 +847,7 @@ fn emit_datatype_enum_convert_body(
             };
             let mut val_expr = convert_field_for_dt(&conv, &src_val, &p.ty, true);
             if boxed {
-                val_expr = format!("Box::new({val_expr})");
+                val_expr = format!("Rc::new({val_expr})");
             }
             ctor_fields.push(format!("{pname}: {val_expr}"));
         }
@@ -2035,7 +2035,7 @@ fn rust_is_type_numeric_check(unicode_char: bool, src_u: &Ty, tgt_u: &Ty) -> Opt
         (Ty::Char, Ty::BitVec(w)) => {
             let bc = bv_cond("_i", *w);
             Some(format!(
-                "{{ let _i = DafnyInt::S(_v as u32 as i128); {bc} }}"
+                "{{ let _i = DafnyInt::S(_v as u32 as i64); {bc} }}"
             ))
         }
         (_, Ty::Nat | Ty::Ordinal) => Some("(_v >= DafnyInt::S(0))".to_owned()),

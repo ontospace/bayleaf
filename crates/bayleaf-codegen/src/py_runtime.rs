@@ -608,10 +608,15 @@ def _dafny_str(v):
         return "Function"
     return str(v)
 
-def _dafny_str_raw(v):
+# The value in each erased wrapper around `v`.
+def _dafny_unwrap(v):
     v = _dafny_force(v)
     while hasattr(v, "_dafny_dt") and v._unwrapped and len(v._fields) == 1:
         v = _dafny_force(getattr(v, v._fields[0]))
+    return v
+
+def _dafny_str_raw(v):
+    v = _dafny_unwrap(v)
     if isinstance(v, str):
         return v
     if not _dafny_unicode_char and isinstance(v, _DafnyChar):
@@ -619,12 +624,15 @@ def _dafny_str_raw(v):
     return _dafny_str(v)
 
 def _dafny_print_str(v):
-    v = _dafny_force(v)
-    if isinstance(v, str):
-        return v
+    v = _dafny_unwrap(v)
     if isinstance(v, list):
         return "".join(_dafny_char_val(c) for c in v)
     return _dafny_str_raw(v)
+
+# Shows a string as its characters, because its static type is not a string.
+def _dafny_print_value(v):
+    v = _dafny_unwrap(v)
+    return _dafny_str(v) if isinstance(v, str) else _dafny_str_raw(v)
 
 # Joins the two parts of each surrogate pair, and replaces a part that has no partner.
 def _dafny_join_surrogates(s):
@@ -675,7 +683,7 @@ class _DafnyHalt(Exception):
 
 def _dafny_expect(cond, at, msg):
     if not cond:
-        raise _DafnyHalt(at + _dafny_print_str(msg()))
+        raise _DafnyHalt(at + _dafny_str_raw(msg()))
 
 def _dafny_main_arg(a):
     if _dafny_unicode_char:

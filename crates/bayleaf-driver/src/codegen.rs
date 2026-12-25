@@ -5,6 +5,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bayleaf_codegen::dast::SourceNames;
+use bayleaf_codegen::module_order::module_order;
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
 use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
@@ -74,6 +75,7 @@ pub fn run_codegen(
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
         general_traits: opts.general_traits,
+        module_order: module_order(program.loaded.units.iter().map(|u| &u.program)),
     };
     let sources = SourceNames {
         map: &program.sources,
@@ -425,6 +427,8 @@ fn compile_rust(src: &Path, dest: &Path) -> Result<(), String> {
             .arg("--edition")
             .arg("2021")
             .arg("-O")
+            // Without this, the file name must be a valid crate name.
+            .args(["--crate-name", "dafny_program"])
             .arg(abs_src)
             .arg("-o")
             .arg(absolute_in_cwd(dest)),

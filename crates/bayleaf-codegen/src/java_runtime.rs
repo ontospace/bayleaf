@@ -834,24 +834,29 @@ pub const JAVA_PRELUDE: &str = r#"
         return v.toString();
     }
 
-    public static String DafnyStrRaw(Object v) {
+    // The value in each erased wrapper around `v`.
+    static Object _dafnyUnwrap(Object v) {
         v = DafnyForce(v);
         while (v instanceof DafnyDt dt && dt._unwrapped()) {
             Object[] vals = dt._fieldValues();
             if (vals.length != 1) break;
             v = DafnyForce(vals[0]);
         }
-        if (v instanceof DafnyStr s) return s.rawString();
+        return v;
+    }
+
+    public static String DafnyStrRaw(Object v) {
+        v = _dafnyUnwrap(v);
         if (v instanceof String st) return st;
         if (!_unicodeChar && v instanceof DafnyChar c) return c.val();
         return DafnyToString(v);
     }
 
+    // The text of a string, as a Java string.
     public static Object DafnyPrintStr(Object v) {
-        v = DafnyForce(v);
-        if (v instanceof DafnyStr s) return s;
-        if (v instanceof DafnySeq q) return DafnyStr.fromSeq(q.elems);
-        return v;
+        v = _dafnyUnwrap(v);
+        if (v instanceof DafnySeq q) v = DafnyStr.fromSeq(q.elems);
+        return v instanceof DafnyStr s ? s.rawString() : v;
     }
 
     public static void DafnyPrint(Object... args) {

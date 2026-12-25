@@ -823,24 +823,29 @@ pub const CS_PRELUDE: &str = r#"
         return v.ToString() ?? "";
     }
 
-    public static string DafnyStrRaw(object? v) {
+    // The value in each erased wrapper around `v`.
+    static object? _dafnyUnwrap(object? v) {
         v = DafnyForce(v);
         while (v is DafnyDt dt && dt._unwrapped) {
             var vals = dt._fieldValues();
             if (vals.Length != 1) break;
             v = DafnyForce(vals[0]);
         }
-        if (v is DafnyStr s) return s.RawString();
+        return v;
+    }
+
+    public static string DafnyStrRaw(object? v) {
+        v = _dafnyUnwrap(v);
         if (v is string st) return st;
         if (!_unicodeChar && v is DafnyChar c) return c.Val;
         return DafnyToString(v);
     }
 
+    // The text of a string, as a C# string.
     public static object? DafnyPrintStr(object? v) {
-        v = DafnyForce(v);
-        if (v is DafnyStr s) return s;
-        if (v is DafnySeq q) return DafnyStr.FromSeq(q.Elems);
-        return v;
+        v = _dafnyUnwrap(v);
+        if (v is DafnySeq q) v = DafnyStr.FromSeq(q.Elems);
+        return v is DafnyStr s ? s.RawString() : v;
     }
 
     public static void DafnyPrint(params object?[] args) {
