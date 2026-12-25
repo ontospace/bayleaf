@@ -64,6 +64,11 @@ fn ext_23_resolver_warnings() {
 }
 
 #[test]
+fn ext_23_failure_methods() {
+    check("failure");
+}
+
+#[test]
 fn ext_23_unusual_indentation() {
     check("indentation");
 }

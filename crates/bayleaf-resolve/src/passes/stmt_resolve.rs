@@ -4414,6 +4414,7 @@ fn check_bind_stmt(
         }
         _ => return true,
     };
+    let op_span = crate::passes::warnings::keyword(op_span, ":-");
     let caller = scope.current_method_id.and_then(|id| ctx.method(id));
     if let Some(caller) = caller.filter(|m| !has_keyword && m.returns.is_empty()) {
         let message = format!(
@@ -4431,6 +4432,7 @@ fn check_bind_stmt(
         return false;
     };
     let base = ty.unwrap_subset_base();
+    let nullable = nullable_name(ty);
     let has_members = matches!(
         base,
         Ty::Datatype { .. }
@@ -4456,7 +4458,7 @@ fn check_bind_stmt(
         return false;
     }
     if !has_failure_member(ctx, base, "IsFailure") {
-        let message = format!("member IsFailure does not exist in {ty}, in :- statement");
+        let message = format!("member IsFailure does not exist in {nullable}, in :- statement");
         ctx.error(op_span, message);
         return false;
     }
@@ -4466,7 +4468,7 @@ fn check_bind_stmt(
         BoundValues::Call(outs) => {
             let expected = if has_extract { outs } else { outs - 1 };
             (lhs_len != expected).then(|| {
-                format!("wrong number of method result arguments (got {lhs_len}, expected {expected}) for a rhs type ({ty}) {with} member Extract")
+                format!("wrong number of method result arguments (got {lhs_len}, expected {expected}) for a rhs type ({nullable}) {with} member Extract")
             })
         }
         BoundValues::Exprs(count) => {
@@ -4476,15 +4478,57 @@ fn check_bind_stmt(
                 (count - 1, "be one less than")
             };
             (lhs_len != expected).then(|| {
-                format!("number of lhs ({lhs_len}) must {rule} number of rhs ({count}) for a rhs type ({ty}) {with} member Extract")
+                format!("number of lhs ({lhs_len}) must {rule} number of rhs ({count}) for a rhs type ({nullable}) {with} member Extract")
             })
         }
     };
-    let is_ok = message.is_none();
     if let Some(message) = message {
         ctx.error(op_span, message);
+        return false;
     }
-    is_ok
+    check_failure_methods(ctx, base, &nullable, op_span, !has_keyword);
+    true
+}
+
+/// The name of a type for Dafny in the messages about `:-`: that of the type with `null`.
+fn nullable_name(ty: &Ty) -> String {
+    let name = ty.to_string();
+    if !matches!(ty, Ty::Class { .. } | Ty::Trait { .. }) || name.contains('?') {
+        return name;
+    }
+    match name.split_once('<') {
+        Some((name, args)) => format!("{name}?<{args}"),
+        None => format!("{name}?"),
+    }
+}
+
+/// `IsFailure` must be a function. The other members can be methods, but that is deprecated.
+fn check_failure_methods(
+    ctx: &mut ResolverCtx,
+    base: &Ty,
+    ty: &str,
+    op_span: Span,
+    has_propagate: bool,
+) {
+    let is_method = |ctx: &ResolverCtx, name: &str| {
+        lookup_method_on_ty(ctx, base, name, &mut HashSet::new()).is_some()
+    };
+    if is_method(ctx, "IsFailure") {
+        for message in [
+            "expression is not allowed to invoke a method (IsFailure)".to_owned(),
+            "method call is not allowed to be used in an expression context (IsFailure)".to_owned(),
+            format!(
+                "Member 'IsFailure' in type '{ty}' (used indirectly via a :- statement) is expected to be a function"
+            ),
+        ] {
+            ctx.error(op_span, message);
+        }
+    }
+    for (name, is_used) in [("PropagateFailure", has_propagate), ("Extract", true)] {
+        if is_used && is_method(ctx, name) {
+            ctx.warning(op_span, format!("Support for member '{name}' in type '{ty}' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead"));
+        }
+    }
 }
 
 pub(crate) enum TmpMemberResolved {
