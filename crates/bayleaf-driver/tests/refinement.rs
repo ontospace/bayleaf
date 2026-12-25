@@ -317,3 +317,42 @@ method Q(x: int) returns (y: int)
         assert!(out.contains(&format!("{place}: {message}")), "{out}");
     }
 }
+
+/// Dafny does not check again that an inherited default value terminates.
+#[test]
+fn inherited_default_values_are_not_checked_again() {
+    for src in [
+        "abstract module A { function F(): int function H(x: int := F()): int { x } }
+module B refines A { function F(): int { H() } }",
+        "abstract module A { function F(): int datatype D = X(x: int := F()) }
+module B refines A { function F(): int { X().x } }",
+        "abstract module A { function F(): int function H(x: int := F()): int { x } }
+module B refines A { function F(): int { H(H()) } }",
+    ] {
+        let (_, out) = cli(&["verify", "--no-cache", "--stdin"], Some(src));
+        assert!(out.contains("verified, 0 errors"), "{src}\n{out}");
+    }
+    let own = "abstract module A { function F(): int function H(x: int := F()): int { x } }
+module B refines A { function F(): int { H(F()) } }";
+    let (_, out) = cli(&["verify", "--no-cache", "--stdin"], Some(own));
+    assert!(out.contains("verified, 1 error"), "{out}");
+}
+
+/// The check of the override uses the function of a trait that no other member of B mentions.
+#[test]
+fn an_own_type_overrides_an_inherited_function() {
+    let module = "abstract module A { trait T { function F(): int ensures F() >= 0 } }";
+    let flags = ["--type-system-refresh=true", "--general-traits=datatype"];
+    for (ty, flags) in [
+        ("class D extends T", &flags[..0]),
+        ("datatype D extends T = X", &flags[..]),
+    ] {
+        let src = format!(
+            "{module} module B refines A {{ {ty} {{ function F(): int ensures F() >= 0 {{ 1 }} }} }}"
+        );
+        let mut args = vec!["verify", "--no-cache", "--stdin"];
+        args.extend(flags);
+        let (_, out) = cli(&args, Some(&src));
+        assert!(out.contains("verified, 0 errors"), "{src}\n{out}");
+    }
+}

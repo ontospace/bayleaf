@@ -137,18 +137,24 @@ impl Outline {
             collect_modules(&unit.program.decls, &[], &mut decls);
         }
 
+        let mut library_decls = HashMap::new();
+        for unit in units.iter().filter(|u| u.is_library) {
+            collect_modules(&unit.program.decls, &[], &mut library_decls);
+        }
+
         let mut modules = Vec::new();
         for path in module_order(units.iter().map(|u| u.program)) {
             // The modules of a library stay in the order, but they have no declarations here.
+            let decl = decls.get(&path).or_else(|| library_decls.get(&path));
             let mut module = ModuleOutline {
                 path: path.clone(),
+                is_abstract: decl.is_some_and(|d| d.is_abstract || d.is_replaceable),
                 ..ModuleOutline::default()
             };
             if let Some(decl) = decls.get(&path) {
                 module.at = decl.name.last().map(|n| n.span);
                 module.is_replaceable = decl.is_replaceable && is_compiled(&decl.attrs);
                 module.is_replacement = decl.is_replaces;
-                module.is_abstract = decl.is_abstract || decl.is_replaceable;
                 module.is_compiled =
                     !decl.is_abstract && !decl.is_replaceable && is_compiled(&decl.attrs);
                 module.extern_args = extern_args(&decl.attrs);

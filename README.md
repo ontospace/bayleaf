@@ -16,9 +16,12 @@ Try Dafny `4.11.0` directly in your browser (100% client-side WebAssembly, no se
 - Lazy-loaded 6-target translation (`rs`, `js`, `py`, `go`, `cs`, `java`) and sandboxed JS execution (`Main()` and `{:test}`)
 - Compressed URL-hash permalinks (`#v1=...`)
 
-Run locally:
+Run locally (needs Node.js 22; `wasm-opt` from binaryen is optional and makes the modules smaller):
 
 ```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+(cd playground && npm ci)
 just playground-wasm
 just playground-dev
 ```
@@ -178,7 +181,7 @@ cargo build --release --workspace
 
 ## Architecture
 
-`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 `unsat` cache.
+`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 cache of proof results.
 
 ```mermaid
 flowchart LR
