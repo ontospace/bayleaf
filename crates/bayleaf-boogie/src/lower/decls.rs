@@ -1889,7 +1889,11 @@ fn emit_field_decls(
         }
 
         let o = BoogieExpr::var("o");
-        if let Some(expr) = ctx.field_type_axiom(&fname, &fld.ty, Some(fld.is_ghost), &o) {
+        // The type parameters in the type of the field are those of `o`.
+        let prev_this = ctx.cur_this.replace(o.clone());
+        let axiom = ctx.field_type_axiom(&fname, &fld.ty, Some(fld.is_ghost), &o);
+        ctx.cur_this = prev_this;
+        if let Some(expr) = axiom {
             ctx.decls.push(BoogieDecl::Axiom { expr, uses });
         }
     }
@@ -1899,6 +1903,7 @@ impl LowerCtx<'_> {
     /// In each good heap, the field `name` of `obj` has its type. With `is_ghost`, `obj` is a
     /// quantified variable, and the axiom leaves out the object of a constructor if the type can
     /// be empty. Without it, `obj` is that object.
+    /// `cur_this` must be `obj`, because the type parameters in `ty` are those of `obj`.
     pub(super) fn field_type_axiom(
         &self,
         name: &str,

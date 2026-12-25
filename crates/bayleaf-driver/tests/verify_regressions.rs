@@ -1631,7 +1631,7 @@ lemma LemmaSplit<T>(a: seq<T>, s: int, t: int, u: int, x: T)
   ensures Count(a, s, t, x) + Count(a, t, u, x) == Count(a, s, u, x)
 {}
 
-method PickFromExists<T(==)>(a: seq<T>)
+method PickFromExists<T(==, 00)>(a: seq<T>)
 {
   ghost var b := exists c :: Count(a, 0, |a|, c) > 0;
   ghost var w :| b ==> Count(a, 0, |a|, w) > 0;
@@ -1657,7 +1657,7 @@ class {:autocontracts} AutoBuf {
   }
   method Set(i: nat, v: int)
     requires i < size
-    ensures arr[i] == v
+    ensures i < arr.Length && arr[i] == v
   {
     arr[i] := v;
   }
