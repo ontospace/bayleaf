@@ -522,3 +522,56 @@ fn casts_take_type_arguments_from_the_bound_of_a_type_parameter() {
         ]
     );
 }
+
+#[test]
+fn casts_work_with_general_traits_and_general_newtypes() {
+    let opts = DafnyOptions {
+        type_system_refresh: true,
+        general_newtypes: true,
+        general_traits: GeneralTraits::Full,
+        ..DafnyOptions::default()
+    };
+    let decls = "
+        trait Parent {} trait Other {}
+        class Class extends Parent {}
+        datatype Dt extends Parent = Blue | Red
+        type Abstract extends Parent
+        newtype MyInt extends Parent = int
+        newtype BoolSet<X> = s: set<X> | true
+        newtype IntMap<X, Y> = m: map<X, Y> | true";
+    for (body, is_allowed) in [
+        (
+            "method M(p: Parent) { assert p is Class; assert p is Dt; assert p is MyInt; }",
+            true,
+        ),
+        (
+            "method M(p: Parent) { assert p is Abstract; var a := p as Abstract; }",
+            true,
+        ),
+        ("method M(a: Abstract) { var p := a as Parent; }", true),
+        (
+            "method M(o: Other) { ghost var a := o as Abstract; }",
+            false,
+        ),
+        (
+            "method M(s: set<bool>) { var t := s as BoolSet; var u: BoolSet<bool> := t; }",
+            true,
+        ),
+        (
+            "method M(m: map<int, real>) { var t := m as IntMap; }",
+            true,
+        ),
+        (
+            "method M(t: BoolSet<bool>) { var s := t as set<bool>; }",
+            true,
+        ),
+    ] {
+        let mut sources = SourceMap::new();
+        let program = format!("{decls} {body}");
+        let loaded = load_program_with_includes(&mut sources, &[], Some(program), &opts);
+        let errors = resolve_units(&loaded.units, &opts)
+            .err()
+            .unwrap_or_default();
+        assert_eq!(errors.is_empty(), is_allowed, "{body}: {errors:?}");
+    }
+}

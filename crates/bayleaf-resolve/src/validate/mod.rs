@@ -44,7 +44,7 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     diags.extend(bounds_errors);
     let mut ghost_errors = Vec::new();
     ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
-    ghost_errors.retain(|(span, _)| !meta.has_failed(*span));
+    ghost_errors.retain(|(span, msg)| ghost::is_resolution_error(msg) || !meta.has_failed(*span));
     diags.extend(ghost_errors);
     diags.extend(expr_errors);
     stmts::validate_statements(ctx, pending, &meta, opts, &mut diags);

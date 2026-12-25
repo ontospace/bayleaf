@@ -19,6 +19,20 @@ use super::types::{
     check_ty_args_constraints, is_static_subset_of, supports_equality, ty_satisfies_trait,
 };
 
+/// Whether Dafny finds this error of `validate_ghost_and_frames` while it resolves names and types,
+/// which is before the ghost stage.
+pub(super) fn is_resolution_error(message: &str) -> bool {
+    [
+        "'this' is not allowed in a 'static' context",
+        "a reads-clause expression must denote",
+        "fresh expressions are not allowed in this context",
+        "old expressions are not allowed in this context",
+        "unchanged expressions are not allowed in this context",
+    ]
+    .iter()
+    .any(|start| message.starts_with(start))
+}
+
 pub(super) fn validate_ghost_and_frames(
     ctx: &ResolverCtx,
     pending: &PendingUnits,

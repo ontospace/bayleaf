@@ -271,6 +271,9 @@ impl<'a> CastRules<'a> {
             Ty::Datatype { id, args, .. } => {
                 (ctx.datatype(*id)).map(|d| (args.as_slice(), &d.type_params, &d.extends))
             }
+            Ty::Opaque { id, args, .. } => {
+                (ctx.opaque(*id)).map(|o| (args.as_slice(), &o.type_params, &o.extends))
+            }
             Ty::Newtype { id, .. } => ctx
                 .newtype(*id)
                 .map(|n| ([].as_slice(), &n.type_params, &n.extends)),

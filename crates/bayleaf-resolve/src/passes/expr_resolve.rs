@@ -1037,6 +1037,13 @@ fn infer_omitted_type_args(ctx: &mut ResolverCtx, from: &Ty, to: &Ty, from_paren
             infer_omitted_type_args(ctx, from, to, from_parent);
         }
         return;
+    } else if let Ty::Newtype { base, .. } = to {
+        // The type arguments of a newtype are in its base.
+        infer_omitted_type_args(ctx, from, base, from_parent);
+        return;
+    } else if let Ty::Newtype { base, .. } = from {
+        infer_omitted_type_args(ctx, base, to, from_parent);
+        return;
     } else {
         if matches!(to, Ty::Proxy(_)) && !matches!(from, Ty::Proxy(_)) {
             ctx.unifier.unify(from, to);

@@ -221,3 +221,16 @@ fn only_errors_of_earlier_stages_hide_ghost_errors() {
         assert_eq!(errors(&format!("{ghost} {late}")).len(), 2, "{late}");
     }
 }
+
+#[test]
+fn a_type_error_does_not_hide_errors_of_the_same_stage() {
+    let type_error = "method T() { var z: int := true; }";
+    for same_stage in [
+        "function F(o: object): bool { old(o) == o }",
+        "function G(o: object): bool { unchanged(o) }",
+        "function H(): int reads 5 { 3 }",
+    ] {
+        let count = errors(&format!("{type_error} {same_stage}")).len();
+        assert_eq!(count, 2, "{same_stage}");
+    }
+}
