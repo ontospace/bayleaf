@@ -1260,7 +1260,7 @@ fn apply_refinement(
         &ancestor_mods,
         &owner_names,
     );
-    check_refinement_redeclarations(pending, item.mod_idx, &ancestor_mods);
+    check_refinement_redeclarations(ctx, pending, item.mod_idx, &ancestor_mods);
     if overrides_parent_import {
         clone_inherited_module_members(ctx, pending, item.mod_idx, &ancestor_mods);
     }
@@ -1445,7 +1445,7 @@ fn collect_owner_names(ctx: &ResolverCtx) -> HashMap<DefId, String> {
     owner_names
 }
 
-fn collect_ancestor_mods(pending: &PendingUnits, parent_mod: usize) -> Vec<usize> {
+pub(crate) fn collect_ancestor_mods(pending: &PendingUnits, parent_mod: usize) -> Vec<usize> {
     let mut ancestor_mods = Vec::new();
     let mut cur_anc = parent_mod;
     for _ in 0..16 {
@@ -1593,20 +1593,26 @@ fn refine_methods(
         let Some(name) = pm.decl.name.as_ref().map(|n| n.name.clone()) else {
             continue;
         };
+        // This is an error for a class, but another type can take the place of an abstract type.
+        let redeclares_class = |c: &PendingClass| {
+            Some(c.id) == pm.enclosing_datatype
+                && !c.decl.is_refining
+                && pending.classes.iter().any(|other| {
+                    ancestor_mods.contains(&other.mod_idx)
+                        && other.decl.name.name == c.decl.name.name
+                })
+        };
+        if pending.classes.iter().any(redeclares_class) {
+            continue;
+        }
         let key = (
             pm.enclosing_datatype
                 .and_then(|id| owner_names.get(&id).cloned()),
-            name.clone(),
+            name,
         );
         let Some(orig) = parent_methods.get(&key) else {
             continue;
         };
-        if orig.body.is_some() && pm.decl.body.is_some() && !pm.decl.is_refining {
-            pending.pre_validation_diags.push((
-                pm.decl.span,
-                format!("member '{name}' already has a body in the refined module"),
-            ));
-        }
         if pm.decl.specs.iter().any(|s| {
             matches!(
                 s,
@@ -1632,7 +1638,9 @@ fn refine_methods(
                 }));
         if !(pm.decl.is_refining
             || (!is_replaces
-                && (pm.enclosing_datatype.is_none() || orig.body.is_none())
+                && (pm.enclosing_datatype.is_none()
+                    || orig.body.is_none()
+                    || pm.decl.body.is_some())
                 && params_match
                 && returns_match))
         {
@@ -1645,6 +1653,7 @@ fn refine_methods(
                 pm.id,
                 build_refined_method_info(
                     child_blk,
+                    pm.decl.is_refining,
                     orig,
                     pm.enclosing_datatype,
                     ancestor_mods,
@@ -1666,8 +1675,10 @@ fn refine_methods(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_refined_method_info(
     child_blk: &bayleaf_syntax::BlockStmt,
+    is_refining: bool,
     orig: &MethodDecl,
     enclosing_datatype: Option<DefId>,
     ancestor_mods: &[usize],
@@ -1676,7 +1687,8 @@ fn build_refined_method_info(
     traits: &[PendingTrait],
 ) -> crate::model::scope::RefinedMethodInfo {
     let mut inherited_var_names = HashSet::new();
-    if block_has_skeleton(child_blk) {
+    let extends_body = orig.body.is_some() && extends_refined_body(is_refining, child_blk);
+    if extends_body {
         for r in &orig.returns {
             if let Some(rn) = &r.name {
                 inherited_var_names.insert(rn.name.clone());
@@ -1709,10 +1721,15 @@ fn build_refined_method_info(
     }
     crate::model::scope::RefinedMethodInfo {
         child_own_body_span: child_blk.span,
-        is_body_skeleton: orig.body.is_some() && block_has_skeleton(child_blk),
+        is_body_skeleton: extends_body,
         parent_vars: inherited_var_names,
         parent_fields,
     }
+}
+
+/// Whether the body gets the statements of the refined body that it does not name.
+fn extends_refined_body(is_refining: bool, body: &bayleaf_syntax::BlockStmt) -> bool {
+    !is_refining || block_has_skeleton(body)
 }
 
 fn merge_refined_method_decl(child: &mut MethodDecl, orig: &MethodDecl) {
@@ -1728,7 +1745,7 @@ fn merge_refined_method_decl(child: &mut MethodDecl, orig: &MethodDecl) {
     if child.body.is_none() {
         child.body.clone_from(&orig.body);
     } else if let (Some(child_blk), Some(orig_blk)) = (&mut child.body, &orig.body)
-        && block_has_skeleton(child_blk)
+        && extends_refined_body(child.is_refining, child_blk)
     {
         merge_skeleton_block(child_blk, orig_blk);
     }
@@ -1736,6 +1753,7 @@ fn merge_refined_method_decl(child: &mut MethodDecl, orig: &MethodDecl) {
 }
 
 fn check_refinement_redeclarations(
+    ctx: &ResolverCtx,
     pending: &mut PendingUnits,
     child_mod: usize,
     ancestor_mods: &[usize],
@@ -1759,6 +1777,25 @@ fn check_refinement_redeclarations(
                 format!(
                     "a type synonym ({}) is not allowed to replace a type synonym from the refined module",
                     pt.decl.name.name
+                ),
+            ));
+        }
+    }
+    for pc in &pending.classes {
+        if pc.mod_idx != child_mod || pc.decl.is_refining {
+            continue;
+        }
+        let name = &pc.decl.name;
+        let refined = pending.classes.iter().find(|other| {
+            ancestor_mods.contains(&other.mod_idx) && other.decl.name.name == name.name
+        });
+        if let Some(refined) = refined {
+            pending.pre_validation_diags.push((
+                name.span,
+                format!(
+                    "to redeclare and refine declaration '{}' from module '{}', you must use the refining (`...`) notation",
+                    name.name,
+                    ctx.modules[refined.mod_idx].path.join(".")
                 ),
             ));
         }

@@ -6,7 +6,7 @@ use bayleaf_syntax::{Expr, Ident, TypeExpr};
 use crate::model::hir::{FieldHir, TypedDecreases};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
-use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::decl_resolve::{PendingClass, PendingUnits, collect_ancestor_mods};
 
 use super::meta::{ValidationMeta, has_attr, is_inc};
 
@@ -525,11 +525,22 @@ fn check_traits_and_overrides(
                         && let Some(&(t_mod, term_false)) = trait_mod.get(id)
                         && !term_false
                         && t_mod != pc.mod_idx
+                        && !is_inherited_trait(pending, pc, t_mod, name)
                     {
+                        let module = ctx.modules[t_mod].path.join(".");
+                        let dot = if module.is_empty() { "" } else { "." };
+                        let position = (pc.decl.extends.iter())
+                            .find(|parent| written_name(parent) == Some(name))
+                            .map_or(pc.decl.name.span, |parent| match parent {
+                                TypeExpr::Named { path, span, .. } => {
+                                    path.last().map_or(*span, |name| name.span)
+                                }
+                                _ => parent.span(),
+                            });
                         diags.push((
-                            pc.decl.span,
+                            position,
                             format!(
-                                "class '{}' is in a different module than trait '{name}'; a class may only extend a trait in the same module",
+                                "class '{}' is in a different module than trait '{module}{dot}{name}'. A class may only extend a trait in the same module, unless the parent trait is annotated with {{:termination false}} or the class with @AssumeCrossModuleTermination.",
                                 ch.name
                             ),
                         ));
@@ -730,5 +741,29 @@ fn check_newtype_parent_member_redecl(
                 ),
             ));
         }
+    }
+}
+
+/// Whether the class names a trait that its own module inherits from a refined module.
+fn is_inherited_trait(
+    pending: &PendingUnits,
+    class: &PendingClass,
+    trait_mod: usize,
+    trait_name: &str,
+) -> bool {
+    let is_written_without_module = class.decl.extends.iter().any(|parent| {
+        written_name(parent) == Some(trait_name)
+            && matches!(parent, TypeExpr::Named { path, .. } if path.len() == 1)
+    });
+    is_written_without_module
+        && pending.resolved_refinements.iter().any(|&(child, parent)| {
+            child == class.mod_idx && collect_ancestor_mods(pending, parent).contains(&trait_mod)
+        })
+}
+
+fn written_name(parent: &TypeExpr) -> Option<&str> {
+    match parent {
+        TypeExpr::Named { path, .. } => path.last().map(|last| last.name.as_str()),
+        _ => None,
     }
 }
