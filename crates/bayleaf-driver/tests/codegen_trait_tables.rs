@@ -4,7 +4,7 @@
 
 mod audit_support;
 
-use audit_support::{check, check_with, cli};
+use audit_support::{MANAGED, check, check_with, cli};
 use bayleaf_core::ExitValue;
 /// The program of the report: the class has a type parameter that the trait does not mention.
 #[test]
@@ -274,4 +274,21 @@ method Main() { var c := new C(); Obj(c); }
         );
         assert_eq!(exit, ExitValue::CompileError);
     }
+}
+
+/// Dafny's Rust code for such a program does not compile. Before, the program stopped at the call.
+#[test]
+fn an_array_of_the_type_parameter_of_a_method() {
+    let src = r#"trait Ar { method Fill<Z>(a: array<Z>, z: Z) modifies a function Tg(): int }
+class Ar1<E> extends Ar {
+  constructor () {}
+  function Tg(): int { 3 }
+  method Fill<Z>(a: array<Z>, z: Z) modifies a { if a.Length > 0 { a[0] := z; } }
+}
+method Main() { var x := new Ar1<int>(); var t: Ar := x; print t.Tg(), "\n"; var a := new int[2](_ => 0); t.Fill(a, 7); print a[0], "\n"; }
+"#;
+    check(MANAGED, src, "3\n7\n");
+    let (exit, out) = audit_support::run_target("rs", &[], src);
+    assert!(out.contains("`Ar.Fill` has an array"), "{out}");
+    assert_eq!(exit, ExitValue::CompileError);
 }

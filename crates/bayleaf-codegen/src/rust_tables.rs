@@ -9,7 +9,7 @@
 //! A function pointer cannot have type parameters. For a member with its own type parameters, the
 //! call passes each value of such a type as a `DafnyObject`, and the entry is for that type.
 //! An array or an object with such a type argument cannot be converted, so a member with one in its
-//! signature has no entry.
+//! signature has no entry, and the generator refuses it. Dafny's Rust code for it does not compile.
 
 use std::fmt::Write as _;
 
@@ -145,20 +145,23 @@ fn table_members<'a>(g: &RustGen<'a>, owner: &TraitHir) -> Vec<Member<'a>> {
 }
 
 fn has_function_entry(g: &RustGen<'_>, f: &FunctionHir) -> bool {
+    needs_function_entry(g, f) && Signature::of_function(f).is_erasable()
+}
+
+fn needs_function_entry(g: &RustGen<'_>, f: &FunctionHir) -> bool {
     !f.is_static
         && !f.is_ghost
         && f.body.is_none()
         && f.by_method.is_none()
-        && Signature::of_function(f).is_erasable()
         && !g.abstract_dead.contains(&f.id)
 }
 
 fn has_method_entry(g: &RustGen<'_>, m: &MethodHir) -> bool {
-    !m.is_static
-        && !m.is_ghost
-        && m.body.is_none()
-        && Signature::of_method(m).is_erasable()
-        && !g.abstract_dead.contains(&m.id)
+    needs_method_entry(g, m) && Signature::of_method(m).is_erasable()
+}
+
+fn needs_method_entry(g: &RustGen<'_>, m: &MethodHir) -> bool {
+    !m.is_static && !m.is_ghost && m.body.is_none() && !g.abstract_dead.contains(&m.id)
 }
 
 /// The traits of a class or datatype whose code cannot name it, with their type arguments.
@@ -228,10 +231,31 @@ fn const_entry(name: &str) -> String {
     format!("_get_{}", sanitize_ident(name, RUST_RESERVED))
 }
 
-pub fn emit_table_struct(g: &mut RustGen<'_>, tr: &TraitHir) {
+/// A member that needs an entry but has a type in its signature that cannot be converted.
+fn member_without_entry<'a>(g: &RustGen<'a>, tr: &TraitHir) -> Option<&'a str> {
+    let cp = g.ctx.cp;
+    let functions = (tr.functions.iter())
+        .filter_map(|id| cp.functions.get(id).copied())
+        .find(|f| needs_function_entry(g, f) && !Signature::of_function(f).is_erasable());
+    let mut methods = (tr.methods.iter())
+        .filter_map(|id| cp.methods.get(id).copied())
+        .filter(|m| needs_method_entry(g, m) && !Signature::of_method(m).is_erasable());
+    (functions.map(|f| f.name.as_str())).or_else(|| methods.next().map(|m| m.name.as_str()))
+}
+
+pub fn emit_table_struct(g: &mut RustGen<'_>, tr: &TraitHir) -> Result<(), String> {
+    if !has_unnamed_implementor(g.ctx.cp, tr) {
+        return Ok(());
+    }
+    if let Some(member) = member_without_entry(g, tr) {
+        return Err(format!(
+            "`{}.{member}` has an array or an object of its own type parameter in its signature, and a class with other type parameters than the trait implements it: not supported in Rust codegen",
+            tr.name
+        ));
+    }
     let members = table_members(g, tr);
-    if members.is_empty() || !has_unnamed_implementor(g.ctx.cp, tr) {
-        return;
+    if members.is_empty() {
+        return Ok(());
     }
     let bounds = fmt_type_params_decl(&tr.type_params, ": 'static");
     let name = table_name(g, tr);
@@ -268,6 +292,7 @@ pub fn emit_table_struct(g: &mut RustGen<'_>, tr: &TraitHir) {
     ));
     g.ctx.dedent();
     g.ctx.line("}");
+    Ok(())
 }
 
 /// The tables of a class or datatype, in an `impl` block of its own.

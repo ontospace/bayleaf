@@ -1197,7 +1197,7 @@ pub fn emit_trait_wrapper_and_impl(g: &mut RustGen<'_>, tr: &TraitHir) -> Result
         ": Clone + Ord + Default + DafnyPrint + 'static",
     );
     let prev_owner = g.owner_def_id.replace(tr.id);
-    emit_table_struct(g, tr);
+    emit_table_struct(g, tr)?;
     g.ctx
         .line(&format!("impl{member_bounds} {name}{tp_use} {{"));
     g.ctx.indent();
