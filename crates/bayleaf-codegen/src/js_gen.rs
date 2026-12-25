@@ -239,8 +239,6 @@ const _dafny = {
         return "(" + v.map(_dafny.toString).join(", ") + ")";
       }
       if (v instanceof _dafny.MainArgs) return Array.from(v, _dafny.toString).join(",");
-      const isText = !_dafny._unicodeChar && v.length > 0 && v.every((c) => c && c._dafnyChar !== undefined);
-      if (isText) return v.map(_dafny.charVal).join("");
       return "[" + v.map(_dafny.toString).join(", ") + "]";
     }
     return String(v);
@@ -269,6 +267,13 @@ const _dafny = {
     v = _dafny.unwrap(v);
     // Without Unicode characters a string is a host string in Dafny too, and prints as one.
     return typeof v === "string" && _dafny._unicodeChar ? _dafny.toString(v) : _dafny.toRawString(v);
+  },
+  // Whether Dafny holds `v` as a host string. Only without Unicode characters.
+  isHostString(v) { return typeof v === "string" || (v && v._dafnyChar !== undefined); },
+  // `Array.join("")` in Dafny's code.
+  hostJoin(v) {
+    const part = (c) => (Array.isArray(c) ? c.map(part).join(",") : _dafny.toRawString(c));
+    return v.map(part).join("");
   },
   print(...args) {
     process.stdout.write(args.map(_dafny.toRawString).join(""));
@@ -2847,7 +2852,8 @@ fn js_index_slice_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, St
                 None => format!("({rs}).slice({ss})"),
                 Some(e) => format!("({rs}).slice({ss}, Number({}))", js_expr(g, e)?),
             };
-            if is_char_arr {
+            // Without Unicode characters, Dafny keeps the elements in an array.
+            if is_char_arr && g.unicode_char {
                 Ok(format!("{slice_call}.map(_dafny.charVal).join(\"\")"))
             } else {
                 Ok(slice_call)
@@ -3289,6 +3295,20 @@ fn is_codatatype_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> bool {
 /// A value as `print` shows it, or as a halt shows it.
 fn print_arg(g: &mut JsGen<'_>, arg: &TypedExpr, erase: bool) -> Result<String, String> {
     let s = js_expr(g, arg)?;
+    if !g.unicode_char && !erase {
+        // The message of a halt has no rule for strings.
+        return Ok(format!("_dafny.toString({s})"));
+    }
+    if !g.unicode_char
+        && let Ty::Seq(elem) = g.ctx.cp.unwrap_ty(&arg.ty)
+        && matches!(g.ctx.cp.unwrap_ty(elem), Ty::TypeParam { .. })
+    {
+        // Dafny takes a sequence for a string if the first element is a string or a character, and
+        // it calculates the value again for each use.
+        return Ok(format!(
+            "(Array.isArray({s}) && _dafny.isHostString(({s})[0]) ? _dafny.hostJoin({s}) : _dafny.printValue({s}))"
+        ));
+    }
     Ok(match print_form(g.ctx.cp, &arg.ty, erase) {
         PrintForm::Text => format!("_dafny.printStr({s})"),
         PrintForm::MaybeCharacters => format!("_dafny.printValue({s})"),
