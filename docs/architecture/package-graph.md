@@ -136,7 +136,7 @@ flowchart TD
 | Package | Layer | Files | Lines | In | Out | Internal Deps |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/bayleaf-cli` | L8 `entrypoints` | 1 | 31 | 0 | 3 | `bayleaf-core`, `bayleaf-driver`, `bayleaf-lsp` |
-| `crates/bayleaf-codegen-wasm` | L8 `entrypoints` | 1 | 251 | 0 | 4 | `bayleaf-codegen`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
+| `crates/bayleaf-codegen-wasm` | L8 `entrypoints` | 1 | 252 | 0 | 4 | `bayleaf-codegen`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
 | `crates/bayleaf-wasm` | L8 `entrypoints` | 1 | 1238 | 0 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `fuzz` | L8 `entrypoints` | 4 | 93 | 0 | 6 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `npm/bayleaf` | L8 `entrypoints` | 2 | 286 | 0 | 0 | — |

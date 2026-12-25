@@ -243,7 +243,8 @@ mod tests {
         }
         let js_test = translate_project(files, "main.dfy", "js", r#"{"test_mode":true}"#);
         assert!(js_test.contains("\"ok\":true"), "js_test={js_test}");
-        assert!(js_test.contains("Test summary:"), "js_test={js_test}");
+        assert!(js_test.contains("TestDouble: "), "js_test={js_test}");
+        assert!(js_test.contains("PASSED"), "js_test={js_test}");
 
         let bad_target = translate_project(files, "main.dfy", "brainfuck", "{}");
         assert!(bad_target.contains("\"ok\":false"), "bad={bad_target}");
