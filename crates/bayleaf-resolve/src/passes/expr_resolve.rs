@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use bayleaf_core::Span;
-use bayleaf_syntax::{BinOp, CompKind, Expr, Ident, Pattern, QuantKind, TypeExpr, UnOp};
+use bayleaf_syntax::{
+    ArrowKind, BinOp, CompKind, Expr, FrameExpr, Ident, Pattern, QuantKind, TypeExpr, UnOp,
+};
 
 use crate::model::hir::{
     MapMemberKind, ResolvedProgram, TypeParamHir, TypedExpr, TypedExprKind, TypedMatchCaseExpr,
@@ -27,6 +29,18 @@ fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     }
 }
 
+/// Resolves a type that did not unify with another one. A number of an unknown type is an `int` then.
+#[must_use]
+pub fn resolve_failed_ty(unifier: &crate::model::unify::TypeUnifier, ty: &Ty) -> Ty {
+    fn default_numbers(unifier: &crate::model::unify::TypeUnifier, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Proxy(id) if unifier.is_numeric_proxy(*id) => Ty::Int,
+            _ => ty.map_children(&mut |child| default_numbers(unifier, child)),
+        }
+    }
+    default_numbers(unifier, &unifier.resolve(ty))
+}
+
 pub fn resolve_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -48,8 +62,8 @@ pub fn resolve_expr(
             exp
         };
         if !ctx.unifier.unify(&resolved.ty, exp_subst) {
-            let got = ctx.unifier.resolve(&resolved.ty);
-            let want = ctx.unifier.resolve(exp_subst);
+            let got = resolve_failed_ty(&ctx.unifier, &resolved.ty);
+            let want = resolve_failed_ty(&ctx.unifier, exp_subst);
             if !matches!(got, Ty::Error | Ty::Proxy(_))
                 && !matches!(want, Ty::Error | Ty::Proxy(_))
                 && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
@@ -58,6 +72,10 @@ pub fn resolve_expr(
                     resolved.span,
                     format!("type mismatch: expected '{want}', got '{got}'"),
                 );
+                if ctx.unifier.resolve(exp_subst) != want {
+                    // The caller compares the types again.
+                    resolved.ty = Ty::Error;
+                }
             }
         }
     }
@@ -477,6 +495,118 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
             common_supertype(program, x, y).map(|t| Ty::MultiSet(Box::new(t)))
         }
         _ => None,
+    }
+}
+
+/// The type of a local variable that has type `first` and gets a value of type `later`, or `None` if
+/// no type has both values.
+#[must_use]
+pub fn join_types(program: &ResolvedProgram, first: &Ty, later: &Ty) -> Option<Ty> {
+    let join = |a: &Ty, b: &Ty| join_types(program, a, b).map(Box::new);
+    let join_all = |a: &[Ty], b: &[Ty]| -> Option<Vec<Ty>> {
+        (a.iter().zip(b))
+            .map(|(a, b)| join_types(program, a, b))
+            .collect()
+    };
+    if first == later {
+        return Some(first.clone());
+    }
+    match (first.unwrap_subset_base(), later.unwrap_subset_base()) {
+        (Ty::Proxy(_) | Ty::Error, _) => Some(later.clone()),
+        (_, Ty::Proxy(_) | Ty::Error) => Some(first.clone()),
+        (Ty::Seq(a), Ty::Seq(b)) => join(a, b).map(Ty::Seq),
+        (Ty::Set(a), Ty::Set(b)) => join(a, b).map(Ty::Set),
+        (Ty::ISet(a), Ty::ISet(b)) => join(a, b).map(Ty::ISet),
+        (Ty::MultiSet(a), Ty::MultiSet(b)) => join(a, b).map(Ty::MultiSet),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => Some(Ty::Map(join(k1, k2)?, join(v1, v2)?)),
+        (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => Some(Ty::IMap(join(k1, k2)?, join(v1, v2)?)),
+        (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => join_all(a, b).map(Ty::Tuple),
+        (
+            Ty::Datatype { id, name, args },
+            Ty::Datatype {
+                id: later_id,
+                args: later_args,
+                ..
+            },
+        ) if same_refined_def(program, *id, *later_id) && args.len() == later_args.len() => {
+            Some(Ty::Datatype {
+                id: *id,
+                name: name.clone(),
+                args: join_all(args, later_args)?,
+            })
+        }
+        (
+            Ty::Arrow { kind, params, ret },
+            Ty::Arrow {
+                kind: later_kind,
+                params: later_params,
+                ret: later_ret,
+            },
+        ) if params.len() == later_params.len() => {
+            let accepted_by_both = |(a, b): (&Ty, &Ty)| {
+                if a == b || is_assignable_subtype(program, a, b) {
+                    Some(a.clone())
+                } else {
+                    is_assignable_subtype(program, b, a).then(|| b.clone())
+                }
+            };
+            Some(Ty::Arrow {
+                kind: more_general_arrow(*kind, *later_kind),
+                params: (params.iter().zip(later_params))
+                    .map(accepted_by_both)
+                    .collect::<Option<_>>()?,
+                ret: join(ret, later_ret)?,
+            })
+        }
+        // These types are not variant, so other arguments give an unrelated type.
+        (
+            Ty::Class { id, args, .. },
+            Ty::Class {
+                id: later_id,
+                args: later_args,
+                ..
+            },
+        ) if id == later_id
+            && args
+                .iter()
+                .zip(later_args)
+                .any(|(a, b)| are_unrelated(a, b)) =>
+        {
+            None
+        }
+        (
+            Ty::Array { dims, elem, .. },
+            Ty::Array {
+                dims: later_dims,
+                elem: later_elem,
+                ..
+            },
+        ) if dims == later_dims && are_unrelated(elem, later_elem) => None,
+        _ if is_assignable_subtype(program, later, first) => Some(first.clone()),
+        _ => common_supertype(program, first, later).or_else(|| {
+            let is_reference = |ty: &Ty| matches!(ty, Ty::Class { .. } | Ty::Trait { .. });
+            (is_reference(first) && is_reference(later)).then(|| Ty::Object {
+                nullable: is_nullable_ref(first) || is_nullable_ref(later),
+            })
+        }),
+    }
+}
+
+fn are_unrelated(a: &Ty, b: &Ty) -> bool {
+    a != b && !mentions_proxy(a) && !mentions_proxy(b)
+}
+
+fn mentions_proxy(ty: &Ty) -> bool {
+    let mut proxies = HashSet::new();
+    ty.collect_proxy_ids(&mut proxies);
+    !proxies.is_empty()
+}
+
+const fn more_general_arrow(a: ArrowKind, b: ArrowKind) -> ArrowKind {
+    match (a, b) {
+        (ArrowKind::Total, _) | (_, ArrowKind::Total) => ArrowKind::Total,
+        (ArrowKind::Partial, _) | (_, ArrowKind::Partial) => ArrowKind::Partial,
+        (ArrowKind::Pure, ArrowKind::Pure) => ArrowKind::Pure,
     }
 }
 
@@ -1200,9 +1330,9 @@ fn resolve_spec_expr(
         } => {
             let mut exprs = Vec::new();
             for fr in frames {
-                if let bayleaf_syntax::FrameExpr::Expr(e) = fr {
-                    exprs.push(resolve_expr(ctx, scope, e, None));
-                }
+                let frame = resolve_frame(ctx, scope, fr);
+                // The verifier does not know frames of a single field of `this`.
+                exprs.extend(frame.filter(|_| !matches!(fr, FrameExpr::Backtick(_))));
             }
             TypedExpr {
                 kind: TypedExprKind::Unchanged {
@@ -1255,7 +1385,68 @@ fn resolve_spec_expr(
 }
 
 /// Dafny gives the position of the parentheses for a lambda in a frame.
-pub fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -> TypedExpr {
+/// A frame of a `reads`, `modifies` or `unchanged`, or `None` for `*`.
+pub fn resolve_frame(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    frame: &FrameExpr,
+) -> Option<TypedExpr> {
+    let location = match frame {
+        FrameExpr::Star(_) => return None,
+        FrameExpr::Expr(e) => resolve_frame_expr(ctx, scope, e),
+        FrameExpr::Backtick(field) => {
+            let Some((ty, _)) = scope.this_binding.clone() else {
+                ctx.error(field.span, "'this' is not allowed in a 'static' context");
+                return None;
+            };
+            let this = TypedExpr {
+                kind: TypedExprKind::This,
+                ty,
+                span: field.span,
+            };
+            resolve_memloc_on_resolved_rec(ctx, scope, this, Some(field), &[], field.span)
+        }
+    };
+    if let TypedExprKind::MemLoc {
+        receiver,
+        field: Some(field),
+        ..
+    } = &location.kind
+    {
+        let owner = receiver.as_ref().map_or_else(
+            || scope.this_binding.as_ref().map(|(ty, _)| ty.clone()),
+            |receiver| Some(objects_of_frame(ctx, &receiver.ty)),
+        );
+        let member = owner.and_then(|ty| match ty.unwrap_newtype_and_subset_base() {
+            Ty::Class { id, .. } | Ty::Trait { id, .. } => find_member(ctx, *id, field),
+            _ => None,
+        });
+        if matches!(member, Some(MemberKind::Constant)) {
+            let message = format!("expression is not allowed to refer to constant field {field}");
+            ctx.error(location.span, message);
+        }
+    }
+    Some(location)
+}
+
+/// The type of the objects in a frame: `receiver`, its elements, or the elements of its value if it
+/// is a function without parameters.
+fn objects_of_frame(ctx: &ResolverCtx, receiver: &Ty) -> Ty {
+    let ty = ctx.unifier.resolve(receiver);
+    let elements = |ty: &Ty| match ty.unwrap_newtype_and_subset_base() {
+        Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => {
+            Some(ctx.unifier.resolve(elem))
+        }
+        _ => None,
+    };
+    let of_function = match ty.unwrap_newtype_and_subset_base() {
+        Ty::Arrow { params, ret, .. } if params.is_empty() => elements(&ctx.unifier.resolve(ret)),
+        _ => None,
+    };
+    of_function.or_else(|| elements(&ty)).unwrap_or(ty)
+}
+
+fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -> TypedExpr {
     let mut resolved = resolve_expr(ctx, scope, e, None);
     if let Expr::Paren(inner, span) = e
         && matches!(**inner, Expr::Lambda { .. })
@@ -1763,10 +1954,27 @@ fn resolve_index_expr(
         Ty::Seq(inner) | Ty::Array { elem: inner, .. } => {
             for idx in indices {
                 let r_idx = resolve_expr(ctx, scope, idx, None);
+                let index_ty = resolve_failed_ty(&ctx.unifier, &r_idx.ty);
+                let is_index = matches!(
+                    index_ty.unwrap_newtype_and_subset_base(),
+                    Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Proxy(_) | Ty::Error
+                );
+                if !is_index && indices.len() == 1 {
+                    let message = if ctx.type_system_refresh {
+                        format!(
+                            "index expression must have an integer or bitvector type (got {index_ty})"
+                        )
+                    } else {
+                        format!("incorrect type for selection into {rec_ty} (got {index_ty})")
+                    };
+                    ctx.error(r_idx.span, message);
+                }
                 if !r_idx.ty.is_int_family()
                     && !matches!(r_idx.ty, Ty::Error | Ty::TypeParam { .. })
                 {
-                    let _ = ctx.unifier.unify(&r_idx.ty, &Ty::Int);
+                    // The index can still get another number type, such as a bitvector.
+                    let number = ctx.unifier.fresh_int_proxy();
+                    let _ = ctx.unifier.unify(&r_idx.ty, &number);
                 }
                 r_indices.push(r_idx);
             }
@@ -2789,21 +2997,8 @@ fn resolve_lambda_expr(
             }
             bayleaf_syntax::SpecClause::Reads { frames, .. } => {
                 for fr in frames {
-                    match fr {
-                        bayleaf_syntax::FrameExpr::Expr(e) => {
-                            reads.push(resolve_frame_expr(ctx, scope, e));
-                        }
-                        bayleaf_syntax::FrameExpr::Star(_) => reads_star = true,
-                        bayleaf_syntax::FrameExpr::Backtick(id) => {
-                            if let Some((this_ty, _)) = &scope.this_binding {
-                                reads.push(TypedExpr {
-                                    kind: TypedExprKind::This,
-                                    ty: this_ty.clone(),
-                                    span: id.span,
-                                });
-                            }
-                        }
-                    }
+                    reads_star |= matches!(fr, FrameExpr::Star(_));
+                    reads.extend(resolve_frame(ctx, scope, fr));
                 }
             }
             _ => {}
@@ -4376,6 +4571,102 @@ fn resolve_memloc_field(
     }
 }
 
+/// Checks that `field` in the frame of `span` is a field of the objects that the frame gives.
+fn check_frame_field(ctx: &mut ResolverCtx, receiver: &Ty, field: &Ident, span: Span) {
+    let object = objects_of_frame(ctx, receiver);
+    let name = &field.name;
+    match object.unwrap_newtype_and_subset_base() {
+        Ty::Class { id, .. } | Ty::Trait { id, .. } => match find_member(ctx, *id, name) {
+            Some(MemberKind::Field | MemberKind::Constant) => {}
+            Some(MemberKind::Callable) => {
+                let mut nullable = object.unwrap_newtype_and_subset_base().clone();
+                if let Ty::Class { nullable, .. } | Ty::Trait { nullable, .. } = &mut nullable {
+                    *nullable |= !ctx.type_system_refresh;
+                }
+                ctx.error(
+                    span,
+                    format!("member {name} in type {nullable} does not refer to a field"),
+                );
+            }
+            None => {
+                let owner = ctx.class_decl(*id).map(|class| ("class", &class.name));
+                let owner = owner.or_else(|| ctx.trait_decl(*id).map(|t| ("trait", &t.name)));
+                if let Some((kind, owner)) = owner {
+                    let message = format!("member '{name}' does not exist in {kind} '{owner}'");
+                    ctx.error(span, message);
+                }
+            }
+        },
+        Ty::Object { .. } => ctx.error(
+            span,
+            format!("member '{name}' does not exist in trait 'object'"),
+        ),
+        Ty::Array { .. } | Ty::Proxy(_) | Ty::Error => {}
+        // The check of the frame reports these types.
+        Ty::Datatype { .. } if ctx.type_system_refresh => {}
+        other if ctx.type_system_refresh => {
+            let kind = if matches!(other, Ty::TypeParam { .. }) {
+                "type parameter"
+            } else {
+                "type"
+            };
+            let message = format!("member '{name}' does not exist in {kind} '{other}'");
+            ctx.error(span, message);
+        }
+        _ => ctx.error(
+            span,
+            "type of the receiver is not fully determined at this program point",
+        ),
+    }
+}
+
+enum MemberKind {
+    Field,
+    Constant,
+    Callable,
+}
+
+/// The kind of the member `name` of a class or trait, or `None` if there is no such member.
+fn find_member(ctx: &ResolverCtx, owner: DefId, name: &str) -> Option<MemberKind> {
+    let (fields, consts, functions, methods, extends) = if let Some(class) = ctx.class_decl(owner) {
+        if class.is_iterator && name.starts_with('_') {
+            return Some(MemberKind::Field);
+        }
+        (
+            &class.fields,
+            &class.consts,
+            &class.functions,
+            &class.methods,
+            &class.extends,
+        )
+    } else {
+        let decl = ctx.trait_decl(owner)?;
+        (
+            &decl.fields,
+            &decl.consts,
+            &decl.functions,
+            &decl.methods,
+            &decl.extends,
+        )
+    };
+    let is_const = |id: &DefId| ctx.const_decl(*id).is_some_and(|c| c.name == name);
+    let is_function = |id: &DefId| ctx.function(*id).is_some_and(|f| f.name == name);
+    let is_method = |id: &DefId| ctx.method(*id).is_some_and(|m| m.name == name);
+    if fields.iter().any(|f| f.name == name) {
+        return Some(MemberKind::Field);
+    }
+    if consts.iter().any(is_const) {
+        return Some(MemberKind::Constant);
+    }
+    if functions.iter().any(is_function) || methods.iter().any(is_method) {
+        return Some(MemberKind::Callable);
+    }
+    (extends.iter()).find_map(|parent| match parent.unwrap_newtype_and_subset_base() {
+        Ty::Trait { id, .. } => find_member(ctx, *id, name),
+        _ => None,
+    })
+}
+
 fn resolve_memloc_on_resolved_rec(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4386,6 +4677,9 @@ fn resolve_memloc_on_resolved_rec(
 ) -> TypedExpr {
     let rec_ty = ctx.unifier.resolve(&r_rec.ty);
     if !ctx.referrers {
+        if let Some(field) = field {
+            check_frame_field(ctx, &rec_ty, field, span);
+        }
         return TypedExpr {
             kind: TypedExprKind::MemLoc {
                 receiver: Some(Box::new(r_rec)),
@@ -5987,8 +6281,8 @@ fn resolve_positional_or_named_args_in_mod(
             if let Some(ref exp) = exp_opt
                 && !ctx.unifier.unify(&ra.ty, exp)
             {
-                let got = ctx.unifier.resolve(&ra.ty);
-                let want = ctx.unifier.resolve(exp);
+                let got = resolve_failed_ty(&ctx.unifier, &ra.ty);
+                let want = resolve_failed_ty(&ctx.unifier, exp);
                 if !matches!(got, Ty::Error | Ty::Proxy(_))
                     && !matches!(want, Ty::Error | Ty::Proxy(_))
                     && !is_assignable_subtype_opts(
@@ -6411,8 +6705,8 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
         | BinOp::Disjoint
             if !unify_bin_operands(ctx, lhs, rhs) =>
         {
-            let lt = ctx.unifier.resolve(lhs);
-            let rt = ctx.unifier.resolve(rhs);
+            let lt = resolve_failed_ty(&ctx.unifier, lhs);
+            let rt = resolve_failed_ty(&ctx.unifier, rhs);
             let real_newtype_cmp = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                 && matches!(
                     (lt.unwrap_subset_base(), rt.unwrap_subset_base()),
@@ -6456,8 +6750,8 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
 
 fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
     if !unify_bin_operands(ctx, lhs, rhs) {
-        let lt = ctx.unifier.resolve(lhs);
-        let rt = ctx.unifier.resolve(rhs);
+        let lt = resolve_failed_ty(&ctx.unifier, lhs);
+        let rt = resolve_failed_ty(&ctx.unifier, rhs);
         if let Some(sup) = common_supertype(&ctx.program, &lt, &rt) {
             return sup;
         }

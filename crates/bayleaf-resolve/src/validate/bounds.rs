@@ -691,7 +691,7 @@ const fn spec_visits(is_iterator: bool) -> usize {
 }
 
 /// Dafny gives the position of the member name for `f.reads`.
-fn frame_span(expr: &TypedExpr) -> Span {
+pub(super) fn frame_span(expr: &TypedExpr) -> Span {
     match &expr.kind {
         TypedExprKind::FieldRead { field, .. } => Span {
             start: (expr.span.end).saturating_sub(u32::try_from(field.len()).unwrap_or_default()),

@@ -174,7 +174,7 @@ impl HirVisitor for ExprValidator<'_> {
                         ));
                     }
                     if *dims > 1 || indices.len() > 1 {
-                        for idx in indices {
+                        for (position, idx) in indices.iter().enumerate() {
                             let base = idx.ty.unwrap_newtype_and_subset_base();
                             if !base.is_int_family()
                                 && !matches!(base, Ty::BitVec(_) | Ty::Proxy(_) | Ty::Error)
@@ -182,7 +182,7 @@ impl HirVisitor for ExprValidator<'_> {
                                 self.diags.push((
                                     idx.span,
                                     format!(
-                                        "multi-element selection expression must have an integer or bitvector type (got '{}')",
+                                        "array selection requires integer- or bitvector-based numeric indices (got {} for index {position})",
                                         idx.ty
                                     ),
                                 ));
