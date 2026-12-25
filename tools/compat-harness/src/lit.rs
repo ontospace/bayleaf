@@ -491,6 +491,68 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     }
 }
 
+/// The `comp` tests that Dafny 4.11.0 refuses for Rust with exit code 2, because Rust needs
+/// `--enforce-determinism`. From `dafny translate rs --enforce-determinism` on each test.
+const RS_NOT_DETERMINISTIC: &[&str] = &[
+    "Arrays.dfy",
+    "AutoInit.dfy",
+    "BranchCoverage.dfy",
+    "ByMethodCompilation.dfy",
+    "Calls.dfy",
+    "Class.dfy",
+    "Collections.dfy",
+    "Comprehensions.dfy",
+    "ComprehensionsNewSyntax.dfy",
+    "CovariantCollections.dfy",
+    "CoverageReport.dfy",
+    "Datatype.dfy",
+    "DefaultParameters-Compile.dfy",
+    "ErasableTypeWrappers.dfy",
+    "ExternDLL.dfy",
+    "ForLoops-Compilation.dfy",
+    "GeneralNewtypes.dfy",
+    "Iterators.dfy",
+    "JsModule.dfy",
+    "MainMethod.dfy",
+    "Poly.dfy",
+    "StaticMembersOfGenericTypes.dfy",
+    "TailRecursion.dfy",
+    "TypeParams.dfy",
+    "Uninitialized.dfy",
+    "elseWithHavocStatement.dfy",
+];
+
+/// The `comp` tests that Dafny's Rust backend does not support. The exit code is 3.
+const RS_NOT_SUPPORTED: &[&str] = &[
+    "AsIs-Compile.dfy",
+    "AsIs-Compile-Expanded.dfy",
+    "BuiltIns_Unsupported.dfy",
+    "CompileWithArgumentsFail.dfy",
+    "CompileWithArgumentsFail2.dfy",
+    "DowncastClone.dfy",
+    "ExternCopyFromTrait.dfy",
+    "Forall.dfy",
+    "ForallNewSyntax.dfy",
+    "MoreAutoInit.dfy",
+    "Numbers.dfy",
+    "TypeDescriptors.dfy",
+    "UnicodeStrings.dfy",
+    "Variance.dfy",
+];
+
+/// The exit code of Dafny if it refuses `path` for `target`.
+fn dafny_refusal(path: &Path, target: &str) -> Option<i32> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    if target != "rs" {
+        // Dafny's Java backend has no iterators.
+        (target == "java" && name == "Iterators.dfy").then_some(3)
+    } else if RS_NOT_DETERMINISTIC.contains(&name) {
+        Some(2)
+    } else {
+        RS_NOT_SUPPORTED.contains(&name).then_some(3)
+    }
+}
+
 fn comp_case_matches(
     bayleaf: &Path,
     path: &Path,
@@ -513,6 +575,9 @@ fn comp_case_matches(
     else {
         return false;
     };
+    if let Some(code) = dafny_refusal(path, target) {
+        return out.status.code() == Some(code);
+    }
     if !out.status.success() {
         return false;
     }
@@ -575,7 +640,12 @@ pub fn run_comp_lit(
         let target = target.as_str();
         let mut passed = 0_usize;
         let mut failed_names = Vec::new();
+        let mut total = 0_usize;
         for (path, expect_raw, flags, run_lines) in &cases {
+            if leaves_out(run_lines, target) {
+                continue;
+            }
+            total += 1;
             let expected = normalize_comp_expect_for_target(expect_raw, run_lines, target);
             let target_expect_path = PathBuf::from(format!("{}.{target}.expect", path.display()));
             let alt_expected = fs::read_to_string(&target_expect_path)
@@ -599,7 +669,7 @@ pub fn run_comp_lit(
                 failed_names.push(name);
             }
         }
-        let total = cases.len();
+        let skipped = skipped + cases.len() - total;
         println!(
             "Upstream Dafny 4.11.0 LitTest comp ({target}) parity: {passed}/{total} passed ({skipped} extern/multi-file/error tests skipped)"
         );
@@ -618,8 +688,9 @@ pub fn run_comp_lit(
     }
 }
 
-fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &str) -> String {
-    let run_targets: Vec<Option<String>> = run_lines
+/// The target of each `%run` line.
+fn listed_targets(run_lines: &[String]) -> Vec<Option<String>> {
+    run_lines
         .iter()
         .filter(|l| l.contains("%run"))
         .map(|l| {
@@ -628,7 +699,20 @@ fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &st
                 .find(|w| w[0] == "--target" || w[0] == "-t")
                 .map(|w| w[1].trim_matches('"').to_owned())
         })
-        .collect();
+        .collect()
+}
+
+/// Whether the test names its targets, but not `target`. Dafny's output differs there: Python, for
+/// example, prints a set of strings in a new order in each run.
+fn leaves_out(run_lines: &[String], target: &str) -> bool {
+    let listed = listed_targets(run_lines);
+    listed.len() > 1
+        && listed.iter().all(Option::is_some)
+        && !listed.iter().any(|t| t.as_deref() == Some(target))
+}
+
+fn normalize_comp_expect_for_target(raw: &str, run_lines: &[String], target: &str) -> String {
+    let run_targets = listed_targets(run_lines);
     let multi_target = run_targets.len() > 1 && run_lines.iter().any(|l| l.contains(">>"));
     if multi_target {
         let normalized = raw.replace("\r\n", "\n");
