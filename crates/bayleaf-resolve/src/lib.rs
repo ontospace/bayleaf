@@ -65,10 +65,7 @@ pub fn resolve_units(
         );
     }
 
-    let errors = passes::module_dependencies::check_module_dependencies(&ctx, units);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
+    ctx.program.module_order = passes::module_dependencies::order_modules(&ctx, units)?;
     passes::refine_modules::resolve_refinements(&mut ctx, &mut pending, units, opts);
     resolve_all_imports_and_exports(&mut ctx, &mut pending);
     resolve_type_synonyms_and_subsets(&mut ctx, &pending);

@@ -760,6 +760,12 @@ pub struct ResolvedProgram {
     pub methods: Vec<MethodHir>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
+    /// The names of the modules in the order in which Dafny resolves them.
+    pub module_order: Vec<Span>,
+    /// The names of the functions and methods with a parameter of a subset type.
+    pub subset_inputs: std::collections::HashSet<Span>,
+    /// The names of the functions and methods with a result of a subset type.
+    pub subset_outputs: std::collections::HashSet<Span>,
     /// The name of the refining module that each copy of declarations is for. The copy 1 is the first.
     pub refining_modules: Vec<Span>,
     /// The path of the module of each copy.

@@ -108,16 +108,22 @@ fn warn_callable(ctx: &mut ResolverCtx, callable: &Callable<'_>) -> bool {
     let Callable {
         attrs, kind, span, ..
     } = *callable;
+    let has_subset_input = callable.inputs.iter().any(|ty| is_subset_type(ctx, ty));
+    let has_subset_output = callable.outputs.iter().any(|ty| is_subset_type(ctx, ty));
+    if has_subset_input {
+        ctx.program.subset_inputs.insert(span);
+    }
+    if has_subset_output {
+        ctx.program.subset_outputs.insert(span);
+    }
     let is_extern = attrs.iter().any(|attr| attr.name == "extern");
     let is_axiom_member = is_axiom(attrs);
     let is_compiled = attr_bool(attrs, "compile") != Some(false);
     let has = |is_wanted: fn(&SpecClause) -> bool| callable.specs.iter().any(is_wanted);
     if is_extern && !ctx.allow_external_contracts && !is_axiom_member {
         let is_imported = !callable.has_body || !is_compiled;
-        let has_post = has(|spec| matches!(spec, SpecClause::Ensures { .. }))
-            || callable.outputs.iter().any(|ty| is_subset_type(ctx, ty));
-        let has_pre = has(|spec| matches!(spec, SpecClause::Requires { .. }))
-            || callable.inputs.iter().any(|ty| is_subset_type(ctx, ty));
+        let has_post = has_subset_output || has(|spec| matches!(spec, SpecClause::Ensures { .. }));
+        let has_pre = has_subset_input || has(|spec| matches!(spec, SpecClause::Requires { .. }));
         if is_imported && has_post {
             ctx.warning(span, format!("when a {kind} is imported, meaning it has no body and an {{:extern}} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {{:axiom}} attribute or use the option '--allow-external-contracts'."));
         }

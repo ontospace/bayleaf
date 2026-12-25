@@ -508,7 +508,7 @@ impl<'a> BodyMerger<'a> {
                 None => None,
                 Some(VarInit::Assign(rhs)) if only_havoc(rhs) => None,
                 Some(VarInit::Assign(_)) => return false,
-                Some(VarInit::SuchThat { pred, .. }) => Some(pred),
+                Some(VarInit::SuchThat { pred, .. }) => Some(&**pred),
             },
             (
                 Stmt::Assign { lhs, .. },

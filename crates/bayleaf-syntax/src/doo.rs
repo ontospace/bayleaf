@@ -1151,7 +1151,9 @@ mod tests {
         )
         .expect("write dfyconfig.toml");
         let cfg = load_project_config(&toml_path).expect("load multiline toml");
-        assert_eq!(cfg.includes, vec!["src/**/*.dfy", "lib/*.dfy"]);
+        // As in Dafny, the patterns are relative to the folder of the project file.
+        let in_dir = |pattern: &str| dir.join(pattern).to_string_lossy().into_owned();
+        assert_eq!(cfg.includes, [in_dir("src/**/*.dfy"), in_dir("lib/*.dfy")]);
         assert_eq!(
             cfg.options,
             vec![(

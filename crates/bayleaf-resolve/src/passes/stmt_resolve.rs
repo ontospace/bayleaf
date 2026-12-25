@@ -2730,8 +2730,8 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             }
         }
         Stmt::Opaque { specs, body, span } => {
-            let (_, ens, _, _) = resolve_specs(ctx, scope, specs, None);
             let r_body = resolve_block(ctx, scope, body);
+            let (_, ens, _, _) = resolve_specs(ctx, scope, specs, None);
             TypedStmt {
                 kind: TypedStmtKind::Opaque {
                     ensures: ens,
@@ -3826,7 +3826,12 @@ fn resolve_for_stmt(
             (rs, re, et.clone())
         }
         (None, Some(end_e)) => {
+            let before = (ctx.warnings.len(), ctx.diagnostics.len());
             let re = resolve_expr(ctx, scope, end_e, None);
+            let of_end = (
+                ctx.warnings.len() - before.0,
+                ctx.diagnostics.len() - before.1,
+            );
             let end_ty = ctx.unifier.resolve(&re.ty);
             let hint = if matches!(end_ty, Ty::Int | Ty::Nat) || !end_ty.is_int_family() {
                 ctx.unifier.fresh_int_proxy()
@@ -3834,6 +3839,13 @@ fn resolve_for_stmt(
                 end_ty
             };
             let rs = resolve_expr(ctx, scope, start, Some(&hint));
+            // Dafny resolves the start before the end.
+            if let Some(added) = ctx.warnings.get_mut(before.0..) {
+                added.rotate_left(of_end.0);
+            }
+            if let Some(added) = ctx.diagnostics.get_mut(before.1..) {
+                added.rotate_left(of_end.1);
+            }
             let _ = ctx.unifier.unify(&rs.ty, &hint);
             let _ = ctx.unifier.unify(&re.ty, &hint);
             (rs, Some(re), hint)
@@ -4037,17 +4049,18 @@ fn resolve_calc_stmt(
             .op_k
             .as_ref()
             .map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
-        let r_hints = line
-            .hints
-            .iter()
-            .map(|h| resolve_block(ctx, scope, h))
-            .collect();
         r_lines.push(TypedCalcLine {
             expr: re,
             op: line_op,
             op_k: line_op_k,
-            hints: r_hints,
+            hints: Vec::new(),
         });
+    }
+    // Dafny resolves the hints after all lines.
+    for (r_line, line) in r_lines.iter_mut().zip(lines) {
+        r_line.hints = (line.hints.iter())
+            .map(|hint| resolve_block(ctx, scope, hint))
+            .collect();
     }
     TypedStmt {
         kind: TypedStmtKind::Calc {

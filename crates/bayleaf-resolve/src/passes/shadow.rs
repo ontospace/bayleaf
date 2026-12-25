@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::{
-    Attribute, Expr, FunctionKind, Ident, LoadedUnit, MethodDecl, MethodKind, SpecClause, TopDecl,
-    TypeExpr, TypeParam, TypeSynonymRhs, Witness, expr_span,
+    Attribute, Expr, FunctionKind, Ident, LoadedUnit, MethodDecl, MethodKind, ModuleDecl,
+    SpecClause, TopDecl, TypeExpr, TypeParam, TypeSynonymRhs, Witness, expr_span,
 };
 
 use crate::model::scope::{LocalScope, ResolverCtx};
@@ -75,10 +75,14 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
         ..Order::default()
     };
     // The default module comes after the modules that it contains.
-    let mut top = Vec::new();
-    for unit in units {
-        order.modules(&unit.program.decls);
-        top.extend(&unit.program.decls);
+    let top: Vec<&TopDecl> = units.iter().flat_map(|unit| &unit.program.decls).collect();
+    let mut modules = HashMap::new();
+    find_modules(&top, &mut modules);
+    for module in (ctx.program.module_order.iter()).filter_map(|name| modules.get(name)) {
+        order.module(&module.decls.iter().collect::<Vec<_>>());
+        let place = order.module_starts.len();
+        let names = module.name.iter().map(|name| (name.span, place));
+        order.modules.extend(names);
     }
     order.module(&top);
 
@@ -106,13 +110,20 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
     let key = |phase: Phase, at: Span, rank: usize| {
         let copy = (at.file.copy() as usize).checked_sub(1);
         let refining = copy.and_then(|copy| copies.get(copy)).copied();
+        // The body of a refined member is merged with the inherited body, and resolved one time.
+        let merged = refining.and_then(|module| {
+            let name = order.body_names.get(&rank)?;
+            order.bodies.get(&(module, name.clone())).copied()
+        });
+        let (refining, rank) = merged.map_or((refining, rank), |rank| (None, rank));
         let own = || order.module_starts.partition_point(|start| *start <= rank);
-        // The members of the refining module come before those of the refined module.
+        // The members of the refining module come before those of the refined module, and both come
+        // before the types.
         let is_copy = refining.is_some();
         (
             refining.unwrap_or_else(own),
             phase,
-            is_copy,
+            (order.segment_of(rank), is_copy),
             rank,
             Phase::Resolver,
             0,
@@ -202,27 +213,38 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
     ctx.warnings = ranked.into_iter().map(|(_, warning)| warning).collect();
 }
 
-/// The places of the members and types, first those outside of a type.
-fn late_regions(decls: &[&TopDecl]) -> Vec<Span> {
+/// Finds all modules in `decls` by their names.
+fn find_modules<'a>(decls: &[&'a TopDecl], modules: &mut HashMap<Span, &'a ModuleDecl>) {
+    for decl in decls {
+        if let TopDecl::Module(module) = decl {
+            modules.extend(module.name.last().map(|name| (name.span, module)));
+            find_modules(&module.decls.iter().collect::<Vec<_>>(), modules);
+        }
+    }
+}
+
+/// The places of the members and types, first those outside of a type. Tells if a place is in a type.
+fn late_regions(decls: &[&TopDecl]) -> Vec<(bool, Span)> {
     let place = |member: &TopDecl| match member {
         TopDecl::Function(d) => Some(d.span),
         TopDecl::Method(d) => Some(d.span),
         TopDecl::Const(d) => Some(d.span),
         _ => None,
     };
-    let mut places: Vec<Span> = (decls.iter())
+    let mut places: Vec<(bool, Span)> = (decls.iter())
         .filter(|decl| is_member(decl))
-        .filter_map(|decl| place(decl))
+        .filter_map(|decl| Some((false, place(decl)?)))
         .collect();
     for decl in decls {
         match decl {
-            TopDecl::Iterator(d) => places.push(d.span),
-            TopDecl::TypeDecl(d) => places.push(d.span),
-            TopDecl::Newtype(d) => places.push(d.span),
-            TopDecl::Datatype(d) => places.push(d.span),
+            TopDecl::Iterator(d) => places.push((true, d.span)),
+            TopDecl::TypeDecl(d) => places.push((true, d.span)),
+            TopDecl::Newtype(d) => places.push((true, d.span)),
+            TopDecl::Datatype(d) => places.push((true, d.span)),
             _ => {}
         }
-        places.extend(type_parts(decl).1.iter().filter_map(place));
+        let members = type_parts(decl).1.iter().filter_map(place);
+        places.extend(members.map(|at| (true, at)));
     }
     places
 }
@@ -272,6 +294,14 @@ struct Order {
     modules: HashMap<Span, usize>,
     /// The first rank of each module.
     module_starts: Vec<usize>,
+    /// The type and the name of the member that has the body with a rank.
+    body_names: HashMap<usize, (String, String)>,
+    /// The rank of the body of each member, by the place of the module and the names.
+    bodies: HashMap<(usize, (String, String)), usize>,
+    /// The type of the present members; empty for members outside of a type.
+    owner: String,
+    /// The first rank of each step for the members or for the types of a module, with its number.
+    segments: Vec<(usize, u8)>,
     refresh: bool,
     next_rank: usize,
     regions: Regions,
@@ -303,6 +333,27 @@ impl Order {
         self.next_rank
     }
 
+    /// The body of the member `name`.
+    fn body(&mut self, name: &str, at: Span) {
+        self.region(at);
+        let name = (self.owner.clone(), name.to_owned());
+        let module = self.module_starts.len();
+        self.body_names.insert(self.next_rank, name.clone());
+        self.bodies.insert((module, name), self.next_rank);
+    }
+
+    /// Starts the step `segment` of the present phase.
+    fn segment(&mut self, segment: u8) {
+        self.segments.push((self.next_rank + 1, segment));
+    }
+
+    fn segment_of(&self, rank: usize) -> u8 {
+        let after = self.segments.partition_point(|(start, _)| *start <= rank);
+        (after.checked_sub(1))
+            .and_then(|idx| self.segments.get(idx))
+            .map_or(0, |(_, segment)| *segment)
+    }
+
     fn region(&mut self, at: Span) {
         let rank = self.rank();
         self.regions
@@ -311,35 +362,27 @@ impl Order {
             .push((at.start, rank));
     }
 
-    /// The modules in `decls`, each after the modules that it contains.
-    fn modules(&mut self, decls: &[TopDecl]) {
-        for decl in decls {
-            if let TopDecl::Module(module) = decl {
-                self.modules(&module.decls);
-                self.module(&module.decls.iter().collect::<Vec<_>>());
-                let place = self.module_starts.len();
-                self.modules
-                    .extend(module.name.iter().map(|name| (name.span, place)));
-            }
-        }
-    }
-
     fn module(&mut self, decls: &[&TopDecl]) {
         self.module_starts.push(self.next_rank + 1);
         self.empty_exports(decls);
         self.resolver_parts(decls);
         self.empty_datatypes(decls);
-        for at in late_regions(decls) {
+        for (is_type, at) in late_regions(decls) {
+            self.segment(is_type.into());
             let rank = self.rank();
             let regions = self.loop_regions.entry(at.file.source()).or_default();
             regions.push((at.start, rank));
         }
         let own = decls.iter().copied().filter(|decl| is_member(decl));
-        for member in own.chain(decls.iter().flat_map(|decl| type_parts(decl).1)) {
+        let in_types = decls.iter().flat_map(|decl| type_parts(decl).1);
+        let members = own.map(|member| (0, member));
+        for (segment, member) in members.chain(in_types.map(|member| (1, member))) {
+            self.segment(segment);
             self.only_member(Phase::OnlyMembers, member);
             self.time_limit(member);
         }
-        for at in late_regions(decls) {
+        for (is_type, at) in late_regions(decls) {
+            self.segment(is_type.into());
             let rank = self.rank();
             let regions = self.rewriter_regions.entry(at.file.source()).or_default();
             regions.push((at.start, rank));
@@ -442,8 +485,10 @@ impl Order {
         }
         let is_type = |decl: &&&TopDecl| !is_member(decl) && !matches!(decl, TopDecl::Module(_));
         let members = || decls.iter().filter(|decl| is_member(decl));
+        self.segment(0);
         if self.refresh {
             members().for_each(|decl| self.member(decl));
+            self.segment(1);
             for decl in decls.iter().filter(is_type) {
                 self.first_part(decl);
                 self.second_part(decl);
@@ -454,6 +499,7 @@ impl Order {
         for decl in members().filter(|decl| matches!(decl, TopDecl::Const(_))) {
             self.member(decl);
         }
+        self.segment(1);
         for decl in decls.iter().filter(is_type) {
             self.first_part(decl);
             for member in type_parts(decl).1 {
@@ -462,6 +508,7 @@ impl Order {
                 }
             }
         }
+        self.segment(2);
         for decl in members() {
             if matches!(decl, TopDecl::Const(_)) {
                 self.only_member(Phase::Resolver, decl);
@@ -469,6 +516,7 @@ impl Order {
                 self.member(decl);
             }
         }
+        self.segment(3);
         for decl in decls.iter().filter(is_type) {
             self.second_part(decl);
         }
@@ -502,6 +550,14 @@ impl Order {
             }
             _ => {}
         }
+        self.owner = match decl {
+            TopDecl::Class(d) => d.name.name.clone(),
+            TopDecl::Trait(d) => d.name.name.clone(),
+            TopDecl::Datatype(d) => d.name.name.clone(),
+            TopDecl::Newtype(d) => d.name.name.clone(),
+            TopDecl::TypeDecl(d) => d.name.name.clone(),
+            _ => String::new(),
+        };
         for member in type_parts(decl).1 {
             if self.refresh || !matches!(member, TopDecl::Const(_)) {
                 self.member(member);
@@ -509,6 +565,7 @@ impl Order {
                 self.only_member(Phase::Resolver, member);
             }
         }
+        self.owner.clear();
     }
 
     fn witness(&mut self, witness: Option<&Witness>) {
@@ -527,7 +584,7 @@ impl Order {
                 self.region(d.span);
                 self.specs(&d.specs, false);
                 if let Some(body) = &d.body {
-                    self.region(expr_span(body));
+                    self.body(&d.name.name, expr_span(body));
                 }
                 if let Some(body) = &d.by_method {
                     self.region(body.span);
@@ -545,7 +602,8 @@ impl Order {
                 self.region(d.span);
                 self.specs(&d.specs, true);
                 if let Some(body) = &d.body {
-                    self.region(body.span);
+                    let name = d.name.as_ref().map_or("_ctor", |name| &name.name);
+                    self.body(name, body.span);
                 }
                 self.prefix_lemma(d);
             }

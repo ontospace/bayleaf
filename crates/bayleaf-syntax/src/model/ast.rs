@@ -607,7 +607,7 @@ pub enum VarInit {
         attrs: Vec<Attribute>,
         /// The location of `assume` after `:|`.
         assume: Option<Span>,
-        pred: Expr,
+        pred: Box<Expr>,
         /// The statement from `:|` to its end.
         op_span: Span,
     },

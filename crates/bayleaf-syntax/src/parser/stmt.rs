@@ -421,7 +421,7 @@ impl Parser<'_> {
                 Some(VarInit::SuchThat {
                     attrs,
                     assume,
-                    pred,
+                    pred: Box::new(pred),
                     op_span,
                 })
             }
