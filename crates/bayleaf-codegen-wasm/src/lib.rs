@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use bayleaf_codegen::module_order::module_order;
 use bayleaf_codegen::{CodegenOptions, Target, compile_program};
 use bayleaf_core::{
     DafnyOptions, Diagnostic, JsonVal, Severity, SourceMap, Span, json_string, parse_json,
@@ -197,6 +198,7 @@ pub fn translate_project(
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
         general_traits: opts.general_traits,
+        module_order: module_order(loaded.units.iter().map(|u| &u.program)),
     };
     match compile_program(&resolved, &cg_opts) {
         Ok(generated) => {

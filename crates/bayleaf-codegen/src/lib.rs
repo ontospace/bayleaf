@@ -71,6 +71,7 @@ impl Target {
 }
 
 /// Code generation configuration.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct CodegenOptions {
     pub target: Target,

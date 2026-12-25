@@ -1,5 +1,8 @@
 //! Values and orders that differ between a direct translation and Dafny 4.11.0.
 
+// `{:test}` is a Dafny attribute.
+#![allow(clippy::literal_string_with_formatting_args)]
+
 mod audit_support;
 
 use audit_support::{ALL, MANAGED, check, check_files};
@@ -57,7 +60,7 @@ method Main() { var c := new C(); print c.id, " ", c.len, " ", c.range, " ", c.l
 }
 
 fn check_test_order(src: &str, names: &[&str]) {
-    let expected: String = (names.iter()).map(|n| format!("{n}: PASSED\n")).collect();
+    let expected = names.join(": PASSED\n") + ": PASSED\n";
     check_files(
         "test",
         &["js"],
@@ -73,22 +76,22 @@ fn check_test_order(src: &str, names: &[&str]) {
 #[test]
 fn order_of_tests() {
     check_test_order(
-        r#"module A { import B method {:test} ta() { print B.x; } }
+        r"module A { import B method {:test} ta() { print B.x; } }
 module B { const x := 1 method {:test} tb() { } module C { method {:test} tc() { } } module D { import C method {:test} td() { } } module E { method {:test} te() { } } }
 module F { method {:test} tf() { } module G { method {:test} tg() { } module H { method {:test} th() { } } } }
 module I { import F.G method {:test} ti() { } }
 module J { module K { import L method {:test} tk() { } } module L { method {:test} tl() { } } method {:test} tj() { } }
 method {:test} tz() { }
-"#.replace("print B.x;", "").as_str(),
+".replace("print B.x;", "").as_str(),
         &["B.C.tc", "B.D.td", "B.E.te", "B.tb", "A.ta", "F.G.H.th", "F.G.tg", "F.tf", "I.ti", "J.L.tl", "J.K.tk", "J.tj", "tz"],
     );
     check_test_order(
-        r#"module X { module X1 { method {:test} x1() {} } import Y method {:test} x() {} module X2 { import X3 method {:test} x2() {} } module X3 { import R = Q method {:test} x3() {} } }
+        r"module X { module X1 { method {:test} x1() {} } import Y method {:test} x() {} module X2 { import X3 method {:test} x2() {} } module X3 { import R = Q method {:test} x3() {} } }
 module Y { method {:test} y() {} }
 module Q { method {:test} q() {} }
 module S { import T.U method {:test} s() {} }
 module T { module V { method {:test} tv() {} } module U { method {:test} tu() {} } }
-"#,
+",
         &[
             "X.X1.x1", "Y.y", "Q.q", "X.X3.x3", "X.X2.x2", "X.x", "T.V.tv", "T.U.tu", "S.s",
         ],

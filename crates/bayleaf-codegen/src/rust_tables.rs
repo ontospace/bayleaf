@@ -11,6 +11,8 @@
 //! An array or an object with such a type argument cannot be converted, so a member with one in its
 //! signature has no entry.
 
+use std::fmt::Write as _;
+
 use std::collections::HashMap;
 
 use bayleaf_resolve::hir::{ConstHir, FunctionHir, MethodHir, TraitHir, TypeParamHir, VarDeclHir};
@@ -247,7 +249,7 @@ pub fn emit_table_struct(g: &mut RustGen<'_>, tr: &TraitHir) {
             [one] => one.clone(),
             _ => format!("({})", rets.join(", ")),
         };
-        let params: String = params.iter().map(|p| format!(", {p}")).collect();
+        let params = params.iter().fold(String::new(), |all, p| all + ", " + p);
         g.ctx
             .line(&format!("{entry}: fn(&DafnyObject{params}) -> {ret},"));
     }
@@ -334,7 +336,7 @@ fn table_entry(g: &RustGen<'_>, id: DefId, member: &Member<'_>) -> String {
             n => format!("::<{}>", vec!["DafnyObject"; n].join(", ")),
         };
         let names: Vec<String> = (0..params).map(|i| format!("_a{i}")).collect();
-        let closure_params: String = names.iter().map(|n| format!(", {n}")).collect();
+        let closure_params = names.iter().fold(String::new(), |all, n| all + ", " + n);
         let this = if class.is_some() {
             "_o.downcast_ref::<Self>()"
         } else {
@@ -412,12 +414,12 @@ fn convert_call(
         let ty = type_param_ty(tp);
         let default = format!("_td_{}.clone()", tp.id);
         let arg = rust_coerce(g, &default, &ty, &signature.erased(&ty))?;
-        args.push_str(&format!(", {arg}"));
+        let _ = write!(args, ", {arg}");
     }
     for p in &signature.params {
         let name = format!("{}.clone()", sanitize_ident(&p.name, RUST_RESERVED));
         let arg = rust_coerce(g, &name, &p.ty, &signature.erased(&p.ty))?;
-        args.push_str(&format!(", {arg}"));
+        let _ = write!(args, ", {arg}");
     }
     if signature.type_params.is_empty() {
         return Ok((args, None));

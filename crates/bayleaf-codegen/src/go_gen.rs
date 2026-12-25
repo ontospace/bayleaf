@@ -3717,10 +3717,12 @@ fn go_binary_parts(
         BinOp::Sub => Ok(bv_mask(format!("DafnySub({ls}, {rs})"))),
         BinOp::Mul => Ok(bv_mask(format!("DafnyMul({ls}, {rs})"))),
         BinOp::Div => Ok(format!("DafnyDiv({ls}, {rs})")),
-        BinOp::Mod => Ok(match native_ints::signed_width_with_minimum(cp, lty_raw) {
-            Some(width) => format!("DafnyModNative({ls}, {rs}, {width})"),
-            None => format!("DafnyMod({ls}, {rs})"),
-        }),
+        BinOp::Mod => Ok(
+            native_ints::signed_width_with_minimum(cp, lty_raw).map_or_else(
+                || format!("DafnyMod({ls}, {rs})"),
+                |width| format!("DafnyModNative({ls}, {rs}, {width})"),
+            ),
+        ),
         BinOp::ShiftLeft => Ok(bv_mask(format!(
             "new(big.Int).Lsh(DafnyInt({ls}), uint(DafnyInt({rs}).Int64()))"
         ))),

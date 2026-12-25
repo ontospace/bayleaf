@@ -182,7 +182,7 @@ fn build_py_domain_steps(
         let (mut early, mut later) = split_binder_guards(next_rem, &extra, &later_unbound);
         if let Some(limit) = &limit {
             let (types, others) = split_type_guards(early, &extra);
-            for f in filters.drain(..) {
+            for f in std::mem::take(&mut filters) {
                 iter_expr = format!("{cand_var} for {cand_var} in ({iter_expr}) if ({f})");
             }
             for e in types {

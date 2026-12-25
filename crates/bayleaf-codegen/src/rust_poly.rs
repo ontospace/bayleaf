@@ -469,6 +469,7 @@ pub fn rust_coerce(
     rust_coerce_pair(g, expr_s, src, dst, &src_rust, &dst_rust)
 }
 
+#[allow(clippy::too_many_lines)]
 fn rust_coerce_pair(
     g: &mut RustGen<'_>,
     expr_s: &str,

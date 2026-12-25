@@ -78,7 +78,7 @@ fn runtime_names_are_reserved() {
         (members(java), JAVA_RESERVED),
         (members(cs), CS_RESERVED),
     ] {
-        assert!(!declared.is_empty());
+        assert_ne!(declared, Vec::<String>::new());
         let missing: Vec<&str> = (declared.into_iter())
             .filter(|name| name.len() > 1 && !reserved.contains(name))
             .collect();

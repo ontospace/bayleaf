@@ -21,8 +21,8 @@ fn check_halt(src: &str, expected: &str) {
 #[test]
 fn expect_message_uses_the_static_type() {
     check_halt(
-        r#"method Main() { var s := [72, 105]; expect |s| == 3, s; }
-"#,
+        r"method Main() { var s := [72, 105]; expect |s| == 3, s; }
+",
         "[Program halted] t.dfy(1,36): [72, 105]\n",
     );
     check_halt(
