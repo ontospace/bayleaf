@@ -1082,3 +1082,59 @@ fn a_such_that_declaration_tries_the_bounds_as_witnesses() {
         assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
     }
 }
+
+/// The type of an expression is its last type: a later use can widen `nat` to `int`, and an update
+/// of a datatype value does not keep the constraint of a subset type.
+#[test]
+fn a_widened_type_is_not_trusted() {
+    let decls = "type E = x: int | x % 2 == 0 ghost predicate EvenNat(n: nat) { n % 2 == 0 } ghost predicate TrueInt(x: int) { true } ghost predicate GE(e: E) { e % 2 == 0 } datatype B = Bb(t: int) type SB = b: B | b.t == 0 witness Bb(0) ghost predicate GB(b: SB) { b.t == 0 } type S3 = s: seq<int> | |s| == 3 witness [1,2,3] ghost predicate G3(s: S3) { |s| == 3 } ghost predicate GN(s: seq<nat>) { forall i :: 0 <= i < |s| ==> s[i] >= 0 } type M1 = m: map<int,int> | 1 in m witness map[1 := 1] ghost predicate GM(m: M1) { 1 in m } type ST = s: set<int> | |s| > 0 witness {1} ghost predicate GS(s: ST) { |s| > 0 }";
+    for src in [
+        "method M() { assert forall n :: GE(n) || true; }",
+        "method M() { ghost var s := iset n | EvenNat(n) && n == 3 :: n; }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+    }
+    for src in [
+        "method M() { assert forall n :: EvenNat(n) ==> TrueInt(n); }",
+        "method M() { assert forall n :: GE(n) ==> TrueInt(n); }",
+        "method M(b: SB) { ghost var x := GB(b.(t := 1)); }",
+        "method M(b: SB) { var c := b.(t := 1); ghost var x := GB(c); }",
+        "method M(n: nat) { ghost var x := EvenNat(n - 1); }",
+        "method M(b: SB) { ghost var x := GB(var q := b; q.(t := 4)); }",
+        "method M() { ghost var x := forall n :: n == -1 && EvenNat(if true then n else n) ==> TrueInt(n); }",
+        "method M() { ghost var x := forall n :: n == -1 && EvenNat((n, 1).0) ==> TrueInt(n); }",
+        "method M() { ghost var x := forall n :: n == -1 && EvenNat([n][0]) ==> TrueInt(n); }",
+        "method M() { ghost var x := forall n :: n == -1 && EvenNat(var q := n; q) ==> TrueInt(n); }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
+    }
+}
+
+/// A value of a subset type is always a value of each base type, and not the opposite.
+#[test]
+fn a_value_of_a_subset_type_is_a_value_of_its_base_types() {
+    let decls = "type A = x: int | 0 <= x witness 1 type B = y: A | y < 100 witness 2 type C = z: B | z % 2 == 0 witness 4 type N = n: nat | n < 9 type Em = x: int | false witness * type Em2 = x: Em | true witness * type G<T> = s: seq<T> | |s| > 0 witness * type H = g: G<A> | |g| < 9 witness * predicate PA(a: A) { true } predicate PB(a: B) { true } predicate PN(n: nat) { true } predicate PE(e: Em) { true } predicate PG(g: G<A>) { true } predicate PGI(g: G<int>) { true } predicate PSA(s: seq<A>) { true } predicate PSB(s: seq<B>) { true }";
+    for src in [
+        "method M(b: B) { var a: A := b; var r := PA(b); }",
+        "method M(c: C) { var a: A := c; var b: B := c; var r := PA(c) && PB(c); }",
+        "method M(n: N) { var a: nat := n; var r := PN(n); }",
+        "method M(e: Em2) { var x: Em := e; }",
+        "method M(h: H) { var r := PG(h) && PGI(h) && PSA(h); }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+    }
+    for src in [
+        "method M(a: A) { var b: B := a; }",
+        "method M(a: A) { var b := PB(a); }",
+        "method M(n: nat) { var b: N := n; }",
+        "method M(h: H) { var r := PSB(h); }",
+        "method M(b: B) { var r := PA(b - 50); }",
+        "method M(s: seq<A>) { var r := PSB(s); }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
+    }
+}

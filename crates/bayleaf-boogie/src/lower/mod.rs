@@ -211,9 +211,11 @@ const fn is_partial_arrow(ty: &Ty) -> bool {
     matches!(ty, Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Pure))
 }
 
-/// The two types have the same values. The kind of an arrow type (`->`, `-->`, `~>`) is not part of
-/// the comparison: the preconditions of calls depend on it, and not the type of the result.
-fn same_value_type(a: &Ty, b: &Ty) -> bool {
+/// Each value of type `a` is a value of type `b`: the types are equal, or `b` is a base type of the
+/// subset type `a`, also for the elements of a sequence or a set. The kind of an arrow type (`->`,
+/// `-->`, `~>`) is not part of the comparison: the preconditions of calls depend on it, and not the
+/// type of the result.
+fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (
             Ty::Arrow {
@@ -227,7 +229,10 @@ fn same_value_type(a: &Ty, b: &Ty) -> bool {
                 ..
             },
         ) => p1 == p2 && r1 == r2,
-        _ => a == b,
+        (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => is_value_subtype(a, b),
+        _ if a == b => true,
+        (Ty::Subset { base, .. }, _) => is_value_subtype(base, b),
+        _ => false,
     }
 }
 
@@ -1508,7 +1513,7 @@ impl<'a> LowerCtx<'a> {
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        if same_value_type(&e.ty, dst_ty) && has_checked_type(e) {
+        if is_value_subtype(&e.ty, dst_ty) && has_checked_type(e) {
             return None;
         }
         self.assert_type_constraint(value, &e.ty, dst_ty)
@@ -1525,7 +1530,7 @@ impl<'a> LowerCtx<'a> {
         type_args: &[(u32, Ty)],
     ) -> Option<ArgumentConstraint> {
         let ty = param_ty.substitute_params(type_args);
-        if same_value_type(&arg.ty, &ty) && has_checked_type(arg) {
+        if is_value_subtype(&arg.ty, &ty) && has_checked_type(arg) {
             if is_partial_arrow(&ty) {
                 return None;
             }

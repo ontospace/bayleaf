@@ -62,9 +62,14 @@ pub fn resolve_expr(
             }
         }
     }
+    let ty = ctx.unifier.resolve(&resolved.ty);
+    if ty != resolved.ty {
+        ctx.provisional_types
+            .push((resolved.span, ty.clone(), resolved.ty));
+    }
     TypedExpr {
         kind: resolved.kind,
-        ty: ctx.unifier.resolve(&resolved.ty),
+        ty,
         span: resolved.span,
     }
 }
@@ -1888,7 +1893,8 @@ fn resolve_datatype_update_expr(
                 datatype: *id,
                 updates: r_updates,
             },
-            ty: rec_ty,
+            // As in Dafny, the new value does not have the constraint of a subset type.
+            ty: rec_base.clone(),
             span,
         };
     }

@@ -144,6 +144,10 @@ pub struct ResolverCtx {
     pub deferred_members: Vec<DeferredMemberCheck>,
     /// Consts whose reads were resolved before the receiver type was known.
     pub late_consts: Vec<LateConst>,
+    /// Expressions whose type was read while it still depended on an inferred type: the position,
+    /// the type at that time, and the type with its inferred parts. A later use can widen the
+    /// inferred part, for example from `nat` to `int`.
+    pub provisional_types: Vec<(Span, Ty, Ty)>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
@@ -191,6 +195,7 @@ impl ResolverCtx {
             warnings: Vec::new(),
             deferred_members: Vec::new(),
             late_consts: Vec::new(),
+            provisional_types: Vec::new(),
             deferred_in_bounds: Vec::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),

@@ -2,9 +2,9 @@ pub mod model;
 pub mod passes;
 pub mod validate;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use bayleaf_core::{DafnyOptions, Diagnostic};
+use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 use bayleaf_syntax::LoadedUnit;
 
 pub use model::hir::*;
@@ -82,10 +82,12 @@ pub fn resolve_units(
 fn finalize_program_types(ctx: &mut ResolverCtx) {
     let unifier = &ctx.unifier;
     let late_consts = &ctx.late_consts;
+    let widened = &widened_types(unifier, &ctx.provisional_types);
     let fin = Finalizer {
         unifier,
         keep: HashSet::new(),
         late_consts,
+        widened,
     };
     for s in &mut ctx.program.subsets {
         fin.ty(&mut s.base);
@@ -128,7 +130,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         }
     }
     for f in &mut ctx.program.functions {
-        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, &f.params);
+        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, widened, &f.params);
         fin.params(&mut f.params);
         fin.ty(&mut f.return_ty);
         fin.vars(&mut f.return_var);
@@ -144,7 +146,7 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.stmts(f.by_method.iter_mut().flatten());
     }
     for m in &mut ctx.program.methods {
-        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, &m.params);
+        let fin = Finalizer::keeping_param_proxies(unifier, late_consts, widened, &m.params);
         fin.params(&mut m.params);
         fin.vars(&mut m.returns);
         fin.exprs(
@@ -181,18 +183,41 @@ fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
     }
 }
 
+/// For the position of an expression: the type that it got early, and its last type.
+type WidenedTypes = HashMap<Span, Vec<(Ty, Ty)>>;
+
+/// The expressions of [`ResolverCtx::provisional_types`] whose type changed after it was read.
+fn widened_types(
+    unifier: &model::unify::TypeUnifier,
+    provisional: &[(Span, Ty, Ty)],
+) -> WidenedTypes {
+    let mut widened = WidenedTypes::new();
+    for (span, early, inferred) in provisional {
+        let last = unifier.resolve(inferred);
+        if last != unifier.resolve(early) {
+            widened
+                .entry(*span)
+                .or_default()
+                .push((early.clone(), last));
+        }
+    }
+    widened
+}
+
 /// Writes solved types back into the HIR, defaulting unsolved proxies outside `keep` to `int`.
 struct Finalizer<'u> {
     unifier: &'u model::unify::TypeUnifier,
     keep: HashSet<u32>,
     /// See [`ResolverCtx::late_consts`].
     late_consts: &'u [LateConst],
+    widened: &'u WidenedTypes,
 }
 
 impl<'u> Finalizer<'u> {
     fn keeping_param_proxies(
         unifier: &'u model::unify::TypeUnifier,
         late_consts: &'u [LateConst],
+        widened: &'u WidenedTypes,
         params: &[VarDeclHir],
     ) -> Self {
         let mut keep = HashSet::new();
@@ -203,6 +228,7 @@ impl<'u> Finalizer<'u> {
             unifier,
             keep,
             late_consts,
+            widened,
         }
     }
 
@@ -272,6 +298,13 @@ impl<'u> Finalizer<'u> {
     #[allow(clippy::too_many_lines)]
     fn expr(&self, expr: &mut TypedExpr) {
         self.late_const(expr);
+        if let Some((_, last)) = self
+            .widened
+            .get(&expr.span)
+            .and_then(|types| types.iter().find(|(early, _)| *early == expr.ty))
+        {
+            expr.ty = last.clone();
+        }
         self.ty(&mut expr.ty);
         match &mut expr.kind {
             TypedExprKind::Tuple(xs)
