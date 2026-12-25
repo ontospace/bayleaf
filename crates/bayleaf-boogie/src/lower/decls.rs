@@ -88,6 +88,37 @@ impl<'a> ReachBuilder<'a> {
         }
     }
 
+    /// The check of an override uses the function of the trait, which can be in another module.
+    fn enqueue_overridden(&mut self, f: &FunctionHir) {
+        let mut queue: Vec<DefId> = f.enclosing_datatype.into_iter().collect();
+        let mut seen = HashSet::new();
+        while let Some(owner) = queue.pop() {
+            let extends = (self.cls_idx.get(&owner))
+                .map(|&i| &self.prog.classes[i].extends)
+                .or_else(|| (self.dt_idx.get(&owner)).map(|&i| &self.prog.datatypes[i].extends))
+                .or_else(|| (self.tr_idx.get(&owner)).map(|&i| &self.prog.traits[i].extends));
+            for parent in extends.into_iter().flatten() {
+                let Ty::Trait { id, .. } = parent else {
+                    continue;
+                };
+                if !seen.insert(*id) {
+                    continue;
+                }
+                queue.push(*id);
+                let Some(&index) = self.tr_idx.get(id) else {
+                    continue;
+                };
+                for &member in &self.prog.traits[index].functions {
+                    let is_overridden = (self.func_idx.get(&member))
+                        .is_some_and(|&i| self.prog.functions[i].name == f.name);
+                    if is_overridden {
+                        self.enqueue_def(member);
+                    }
+                }
+            }
+        }
+    }
+
     fn enqueue_def(&mut self, id: DefId) {
         if let Some(&i) = self.func_idx.get(&id) {
             if self.defs.funcs.insert(id) {
@@ -829,6 +860,7 @@ impl<'a> ReachBuilder<'a> {
         for f in &self.prog.functions {
             if !f.span.is_copy() && (self.verify_included || !f.is_included) {
                 self.enqueue_def(f.id);
+                self.enqueue_overridden(f);
             }
         }
         for m in &self.prog.methods {

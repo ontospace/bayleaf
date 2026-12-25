@@ -2420,75 +2420,6 @@ pub(super) fn combine_binary(
     }
 }
 
-fn ty_has_datatype(ty: &Ty) -> bool {
-    match ty.unwrap_newtype_and_subset_base() {
-        Ty::Datatype { .. } => true,
-        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Ghost(t) => {
-            ty_has_datatype(t)
-        }
-        Ty::Map(k, v) | Ty::IMap(k, v) => ty_has_datatype(k) || ty_has_datatype(v),
-        Ty::Tuple(ts) => ts.iter().any(ty_has_datatype),
-        _ => false,
-    }
-}
-
-fn decreases_rank_family(ty: &Ty) -> u8 {
-    match ty.unwrap_newtype_and_subset_base() {
-        Ty::Datatype { .. } => 1,
-        Ty::Seq(elem) if ty_has_datatype(elem) => 2,
-        Ty::Seq(_) => 3,
-        Ty::Set(_) | Ty::ISet(_) => 4,
-        Ty::Map(_, _) | Ty::IMap(_, _) => 5,
-        Ty::MultiSet(_) => 6,
-        _ => 0,
-    }
-}
-
-fn decreases_rank_expr(e: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
-    match ty.unwrap_newtype_and_subset_base() {
-        Ty::Datatype { .. } => Some(BoogieExpr::app("DtRank", vec![e.clone()])),
-        Ty::Seq(elem) if ty_has_datatype(elem) => {
-            Some(BoogieExpr::app("Seq#Rank", vec![e.clone()]))
-        }
-        Ty::Seq(_) => Some(BoogieExpr::app("Seq#Length", vec![e.clone()])),
-        Ty::Set(_) | Ty::ISet(_) => Some(BoogieExpr::app("Set#Card", vec![e.clone()])),
-        Ty::Map(_, _) | Ty::IMap(_, _) => Some(BoogieExpr::app("Map#Card", vec![e.clone()])),
-        Ty::MultiSet(_) => Some(BoogieExpr::app("MultiSet#Card", vec![e.clone()])),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub fn lower_decreases_pair_typed(
-    ctx: &LowerCtx<'_>,
-    smaller: &BoogieExpr,
-    smaller_ty: &Ty,
-    larger: &BoogieExpr,
-    larger_ty: &Ty,
-) -> BoogieExpr {
-    if decreases_rank_family(smaller_ty) != decreases_rank_family(larger_ty)
-        && let (Some(r_small), Some(r_large)) = (
-            decreases_rank_expr(smaller, smaller_ty),
-            decreases_rank_expr(larger, larger_ty),
-        )
-    {
-        return BoogieExpr::bin(BBinOp::Lt, r_small, r_large);
-    }
-    if matches!(smaller_ty.unwrap_newtype_and_subset_base(), Ty::BitVec(w) if *w > 0)
-        && matches!(larger_ty.unwrap_newtype_and_subset_base(), Ty::BitVec(w) if *w > 0)
-    {
-        return BoogieExpr::bin(
-            BBinOp::Lt,
-            BoogieExpr::BvToInt(Box::new(smaller.clone())),
-            BoogieExpr::BvToInt(Box::new(larger.clone())),
-        );
-    }
-    if ctx.sort_of_ty(smaller_ty) != ctx.sort_of_ty(larger_ty) {
-        return BoogieExpr::BoolLit(false);
-    }
-    lower_decreases_pair(smaller, larger, larger_ty)
-}
-
 /// The components of an operand of `decreases to`. The parser gives a list of components, such as
 /// `x, y` in `(x, y decreases to x, y - 1)`, the span of the whole expression. A tuple that is one
 /// component has a smaller span.
@@ -2527,36 +2458,6 @@ fn lower_decreases_to<S: BuildHasher + Clone>(
         measure_at_most(&steps)
     } else {
         measure_decreases(&steps)
-    }
-}
-
-#[must_use]
-pub fn lower_decreases_pair(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> BoogieExpr {
-    match ty.unwrap_newtype_and_subset_base() {
-        Ty::Int | Ty::Nat | Ty::Ordinal => BoogieExpr::and(
-            BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), larger.clone()),
-            BoogieExpr::bin(BBinOp::Lt, smaller.clone(), larger.clone()),
-        ),
-        Ty::Char => BoogieExpr::bin(
-            BBinOp::Lt,
-            BoogieExpr::app("char#ToInt", vec![smaller.clone()]),
-            BoogieExpr::app("char#ToInt", vec![larger.clone()]),
-        ),
-        Ty::Set(_) | Ty::ISet(_) => subset_rel("Set", true, smaller.clone(), larger.clone()),
-        Ty::MultiSet(_) => subset_rel("MultiSet", true, smaller.clone(), larger.clone()),
-        Ty::Bool => BoogieExpr::and(BoogieExpr::not(smaller.clone()), larger.clone()),
-        Ty::BitVec(w) if *w > 0 => BoogieExpr::bin(
-            BBinOp::Lt,
-            BoogieExpr::BvToInt(Box::new(smaller.clone())),
-            BoogieExpr::BvToInt(Box::new(larger.clone())),
-        ),
-        _ => match (
-            decreases_rank_expr(smaller, ty),
-            decreases_rank_expr(larger, ty),
-        ) {
-            (Some(r_small), Some(r_large)) => BoogieExpr::bin(BBinOp::Lt, r_small, r_large),
-            _ => BoogieExpr::bin(BBinOp::Lt, smaller.clone(), larger.clone()),
-        },
     }
 }
 
@@ -8231,7 +8132,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
     }
     ctx.in_codatatype_ctor = was_co && callee_abstemious;
     for a in args {
-        wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+        wf_argument(ctx, expr.span, a, env, current_fn, fuel, out);
     }
     ctx.in_codatatype_ctor = was_co;
 
@@ -8354,7 +8255,7 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
         let cond =
             crate::lower::stmt::build_lex_decreases(ctx, &new_decs, &new_tys, old_decs, dec_tys);
         let is_forced = ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-            crate::lower::stmt::has_own_decreases(&f.decreases, &f.reads, &f.params)
+            crate::lower::stmt::has_own_decreases(ctx, &f.decreases, &f.reads, &f.params)
         });
         let message = "decreases expression might not decrease".to_owned();
         out.push(if is_forced {
@@ -8632,6 +8533,30 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
     ctx.in_codatatype_ctor = prev_co;
 }
 
+/// Checks an argument of the call at `call`. A text outside the call is the default value of the
+/// parameter. If a refining module inherits it, Dafny does not check again that it terminates.
+fn wf_argument<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    call: Span,
+    arg: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    let start = out.len();
+    wf_expr_inner(ctx, arg, env, current_fn, fuel, out);
+    let is_default =
+        arg.span.file != call.file || arg.span.start < call.start || call.end < arg.span.end;
+    if is_default && arg.span.is_copy() {
+        for item in out.iter_mut().skip(start) {
+            if let WfItem::Forced(at, message, goal) = item {
+                *item = WfItem::Assert(*at, std::mem::take(message), goal.clone());
+            }
+        }
+    }
+}
+
 fn wf_expr_inner_body<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -8843,7 +8768,7 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
             let prev = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = prev || is_co_ctor;
             for x in xs {
-                wf_expr_inner(ctx, x, env, current_fn, fuel, out);
+                wf_argument(ctx, expr.span, x, env, current_fn, fuel, out);
             }
             ctx.in_codatatype_ctor = prev;
             if let Some(&dt) = ctx.datatypes_by_id.get(datatype)

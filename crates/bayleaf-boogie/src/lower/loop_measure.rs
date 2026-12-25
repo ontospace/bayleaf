@@ -465,7 +465,10 @@ impl MeasureStep {
             | (Ty::MultiSet(_), Ty::MultiSet(_))
             | (Ty::Map(_, _), Ty::Map(_, _))
             | (Ty::IMap(_, _), Ty::IMap(_, _)) => true,
-            (l, r) => l == r || (ctx.is_ref_ty(l) && ctx.is_ref_ty(r)),
+            (l, r) if ctx.is_ref_ty(l) && ctx.is_ref_ty(r) => true,
+            // Dafny has no order for the values of these types, not even for the same type.
+            (Ty::TypeParam { .. } | Ty::Opaque { .. }, _) => false,
+            (l, r) => l == r,
         };
         if !comparable {
             return None;
@@ -549,6 +552,49 @@ pub(super) fn measure_at_most(steps: &[MeasureStep]) -> BoogieExpr {
             };
             BoogieExpr::and(s.at_most.clone(), tail)
         })
+}
+
+/// The values and the types of the components of a `decreases` clause.
+type Clause<'a> = (&'a [BoogieExpr], &'a [Ty]);
+
+/// The steps from `old` to `new`, up to the first pair of types that Dafny cannot compare.
+fn clause_steps(ctx: &LowerCtx<'_>, new: Clause<'_>, old: Clause<'_>) -> Vec<MeasureStep> {
+    let old = old.0.iter().zip(old.1);
+    let new = new.0.iter().zip(new.1);
+    old.zip(new)
+        .map_while(|(old, new)| MeasureStep::for_operands(ctx, old, new))
+        .collect()
+}
+
+/// The clause `new` of a callee is below the clause `old` of its caller. A clause that ends is
+/// larger than each clause that continues it.
+pub(super) fn measure_of_call(ctx: &LowerCtx<'_>, new: Clause<'_>, old: Clause<'_>) -> BoogieExpr {
+    let steps = clause_steps(ctx, new, old);
+    let ends_first = steps.len() == old.0.len() && old.0.len() < new.0.len();
+    steps
+        .into_iter()
+        .rev()
+        .fold(BoogieExpr::BoolLit(ends_first), |rest, s| {
+            let less = match s.bound {
+                Some((bound, _)) => and(bound, s.less),
+                None => s.less,
+            };
+            BoogieExpr::or(less, and(s.eq, rest))
+        })
+}
+
+/// The clause `new` of an overriding member is not above the clause `old` in the trait.
+pub(super) fn measure_of_override(
+    ctx: &LowerCtx<'_>,
+    new: Clause<'_>,
+    old: Clause<'_>,
+) -> BoogieExpr {
+    let steps = clause_steps(ctx, new, old);
+    if steps.len() == old.0.len() && old.0.len() <= new.0.len() {
+        measure_at_most(&steps)
+    } else {
+        measure_decreases(&steps)
+    }
 }
 
 /// The checks that each component has a lower bound where the measure uses it, with the index of

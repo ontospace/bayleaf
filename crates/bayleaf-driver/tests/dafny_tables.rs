@@ -4151,3 +4151,505 @@ fn overrides_repeat_the_postcondition_of_the_trait() {
         ],
     );
 }
+
+#[test]
+fn recursive_calls_compare_measures_as_dafny() {
+    same_as_dafny(
+        "datatype L = N | C(h: int, t: L) codatatype S = Z(s: S) type E = seq<int> trait T extends object {} class K extends T {} newtype b8 = x: int | 0 <= x < 256 newtype ch = x: real | true",
+        &[
+            (
+                0,
+                0,
+                "method M(s: seq<int>) decreases s { if |s| > 0 { M(s[1..]); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<int>) decreases s { if |s| > 1 { M([1]); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: seq<int>) decreases s { if |s| > 1 { M(s[..1]); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<int>, t: seq<int>) decreases s { if |t| < |s| { M(t, s); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: set<int>, t: set<int>) decreases s { if t < s { M(t, s); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: set<int>, t: set<int>) decreases s { if |t| < |s| { M(t, s); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: multiset<int>, t: multiset<int>) decreases s { if |t| < |s| { M(t, s); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: multiset<int>, t: multiset<int>) decreases s { if t < s { M(t, s); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: map<int, int>, t: map<int, int>) decreases s { if |t| < |s| { M(t, s); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: map<int, int>, t: map<int, int>) decreases s { if t.Keys < s.Keys { M(t, s); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: iset<int>, t: iset<int>) decreases s { if t < s { M(t, s); } }",
+            ),
+            (0, 0, "method M(s: bool) decreases s { if s { M(false); } }"),
+            (
+                0,
+                0,
+                "method M(s: char) decreases s { if s > 'a' { M('a'); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: bv8) decreases s { if s > 0 { M(s - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: b8) decreases s { if s > 0 { M(s - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: ch) decreases s { if s > 1.0 { M(s - 1.0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: real) decreases s { if s > 1.0 { M(s - 0.5); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: int) decreases s { if s > 0 { M(s - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: int) decreases s { if s > -5 { M(s - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: ORDINAL) decreases s { if s > 0 { M(0); } }",
+            ),
+            (0, 0, "method M(s: L) decreases s { if s.C? { M(s.t); } }"),
+            (
+                4,
+                1,
+                "method M(s: (L, int)) decreases s { if s.0.C? { M((s.0.t, 3)); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(s: (L, int)) decreases s { if s.0.C? { M2(s.0); } } method M2(l: L) decreases l { }  method M3(l: L) decreases l { if l.C? { M((l, 3)); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<L>) decreases s { if |s| > 0 { M2(s[0]); } } method M2(l: L) decreases l { if l.C? { M([l.t]); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(l: L) decreases l, 1 { M2([l]); } method M2(l: seq<L>) decreases l, 0 { if |l| > 0 { M(l[0]); } }",
+            ),
+            (
+                4,
+                2,
+                "method M(s: set<L>) decreases s { if s != {} { var x :| x in s; M2(x); } } method M2(l: L) decreases l { if l.C? { M({}); } }",
+            ),
+            (
+                4,
+                2,
+                "method M(x: int) decreases x { if x > 0 { N(true); } } method N(b: bool) decreases b { if b { M(0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int, y: int) decreases x, y { if x > 0 { N(x, true); } } method N(x: int, b: bool) decreases x, b { if x > 0 { M(x - 1, 0); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) decreases x, 1 { N(x); } method N(x: int) decreases x, true { if x > 0 { M(x - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int) decreases x, 1 { N(x); } method N(x: int) decreases x { if x > 0 { M(x - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int) decreases x { N(x); } method N(x: int) decreases x, 1 { if x > 0 { M(x - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(k: K?) decreases k { if k != null { M(null); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(k: K, n: nat) decreases k, n { var j := new K; if n > 0 { M(j, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(k: K, n: nat) decreases k, n { if n > 0 { N(k, n - 1); } } method N(t: T, n: nat) decreases t, n { if n > 0 { var j := new K; M(j, n - 1); } }",
+            ),
+            (4, 1, "method M(s: S) decreases s { M(s.s); }"),
+            (
+                0,
+                0,
+                "method M(s: S, n: nat) decreases s, n { if n > 0 { M(s, n - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<int>, n: nat) decreases s, n { if n > 0 && |s| == 2 { M([s[0], s[1]], n - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<int>, n: nat, t: seq<int>) decreases s, n { if n > 0 && |s| == |t| { M(t, n - 1, s); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: set<int>, t: set<int>, n: nat) decreases s, n { if n > 0 && |s| == |t| { M(t, s, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(f: int -> int, n: nat) decreases f, n { if n > 0 { M(f, n - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "method M<A(!new)>(a: A, n: nat) decreases a, n { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(a: array<int>, n: nat) decreases a, n { if n > 0 { var b := new int[3]; M(b, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: nat, y: b8) decreases x { if x > 5 { N(3); } } method N(y: b8) decreases y { if y > 0 { M(0, y); } }",
+            ),
+            (
+                4,
+                2,
+                "method M(s: seq<int>) decreases s { if |s| > 0 { N(multiset(s)); } } method N(y: multiset<int>) decreases y { M([]); }",
+            ),
+            (
+                4,
+                1,
+                "function F(s: seq<int>, t: seq<int>): int decreases s { if |t| < |s| then F(t, s) else 0 }",
+            ),
+            (
+                4,
+                1,
+                "function F(s: set<int>, t: set<int>): int decreases s { if |t| < |s| then F(t, s) else 0 }",
+            ),
+            (
+                4,
+                1,
+                "trait P { method M(s: set<int>, t: set<int>) decreases s } class Q extends P { method M(s: set<int>, t: set<int>) decreases t { } }",
+            ),
+            (
+                4,
+                1,
+                "trait P { method M(s: seq<int>, t: seq<int>) requires |t| < |s| decreases s } class Q extends P { method M(s: seq<int>, t: seq<int>) requires |t| < |s| decreases t { } }",
+            ),
+            (
+                4,
+                1,
+                "trait P { method M(s: set<int>, t: set<int>) requires |t| < |s| decreases s } class Q extends P { method M(s: set<int>, t: set<int>) requires |t| < |s| decreases t { } }",
+            ),
+            (
+                4,
+                1,
+                "trait P { method M(k: K, n: nat) decreases k, n } class Q extends P { method M(k: K, n: nat) decreases n { } }",
+            ),
+            (
+                4,
+                1,
+                "method M<A(!new)>(a: A, n: nat) decreases a, n { if n > 0 { M<int>(3, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M<A(!new)>(a: seq<A>, n: nat) decreases a, n { if n > 0 && |a| == 0 { M<int>([], n - 1); } }",
+            ),
+            (
+                4,
+                1,
+                "function F<A(!new)>(a: A, n: nat): int decreases a, n { if n > 0 then F<A>(a, n - 1) else 0 }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int, r: real) decreases x, r { if x > 0 { M(x - 1, r + 5.0); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(x: int, r: real) decreases r, x { if x > 0 { M(x - 1, r); } }",
+            ),
+            (
+                4,
+                1,
+                "method M(x: int, r: real) decreases r, x { if x > 0 { M(x - 1, r - 1.0); } }",
+            ),
+            (0, 0, "method M(x: int) { if x > 0 { M(x - 1); } }"),
+            (
+                0,
+                0,
+                "method M(x: int, s: set<int>) { if x > 0 { M(x - 1, s); } }",
+            ),
+            (
+                4,
+                1,
+                "lemma M(s: seq<int>) ensures |s| >= 0 { if |s| > 3 { M(s[2..] + []); } }",
+            ),
+            (
+                0,
+                0,
+                "lemma M(s: map<int, int>) { if 3 in s { M(s - {3}); } }",
+            ),
+            (
+                0,
+                0,
+                "lemma M(s: map<int, int>) { if 3 in s { M(map x | x in s && x != 3 :: s[x]); } }",
+            ),
+        ],
+    );
+    same_as_dafny(
+        "type O(!new) type OE(!new,==) datatype Bx<A> = Bx(a: A)",
+        &[
+            (
+                0,
+                0,
+                "least predicate P(x: int) { x == 0 || P(x - 1) } lemma L(x: int, s: seq<int>) requires P(x) decreases |s| { if |s| > 0 { L(x, s[1..]); } }",
+            ),
+            (
+                0,
+                0,
+                "lemma {:induction s} L(s: seq<int>) ensures S(s) >= 0 { } function S(s: seq<int>): int { if s == [] then 0 else S(s[..|s|-1]) + 1 }",
+            ),
+            (
+                0,
+                0,
+                "lemma L(s: seq<int>) ensures S(s) >= 0 { } function S(s: seq<int>): int { if s == [] then 0 else S(s[1..]) + 1 }",
+            ),
+            (
+                4,
+                1,
+                "method M(a: O, n: nat) decreases a, n { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(a: OE, n: nat) { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M<A>(a: A, n: nat) { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M<A(!new)>(a: Bx<A>, n: nat) decreases a, n { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(a: iset<int>, n: nat) decreases a, n { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M(a: imap<int, int>, n: nat) decreases a, n { if n > 0 { M(a, n - 1); } }",
+            ),
+            (
+                0,
+                0,
+                "method M<A(!new)>(a: A, n: nat) { var i := n; while i > 0 decreases a, i { i := i - 1; } }",
+            ),
+            (
+                4,
+                1,
+                "method M<A(!new)>(a: A, n: nat) { assert n > 3 ==> (a, n decreases to a, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(a: O, n: nat) { assert n > 3 ==> (a, n decreases to a, 3); }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { method M<A(!new)>(a: A, n: nat) decreases a, n } class C extends T { method M<A(!new)>(a: A, n: nat) decreases a, n { } }",
+            ),
+            (
+                4,
+                1,
+                "trait T extends object { method M(a: O, n: nat) decreases a, n } class C extends T { method M(a: O, n: nat) decreases a, n { } }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn inherited_declarations_have_the_checks_of_dafny() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                0,
+                0,
+                "abstract module A { const n: nat method M() returns (r: int) ensures r >= 0 { r := n; } } module B refines A { const n: nat := 3 method P() { var x := M(); assert x >= 0; } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { method M(x: int) requires 10 / x == 1 { } } module B refines A { method N() { M(10); } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { method M(x: int) requires x > 0 { assert x > 5; } } module B refines A { method N() { M(1); } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { method M(x: int) requires x > 0 { } } module B refines A { method M(x: int) { assert x > 5; } }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { method M(x: int) requires x > 0 ensures 10 / x >= 0 { } } module B refines A { method M(x: int) { } }",
+            ),
+            (
+                4,
+                2,
+                "abstract module A { method M(x: int) requires x > 0 } module B refines A { method M(x: int) ensures 10 / (x - 1) >= 0 { } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { method M(n: nat) { var i := 1; while i < n invariant 10 / i == 10 / i { i := i - 1; } } } module B refines A { }",
+            ),
+            (
+                2,
+                0,
+                "abstract module A { method M(n: nat) { var i := 0; while i < n { i := i + 1; } } } module B refines A { method M(n: nat) { ...; while ... invariant 0 <= i <= n { ...; } assert i == n; } }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { class C { const c: nat constructor () { c := 3; } } } module B refines A { method N() { var o := new C(); assert o.c >= 0; } }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { class C { const c: nat := 4 } } module B refines A { method N() { var o := new C; assert o.c == 4; } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { const c: int := 10 / 0 } module B refines A { }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { const z: int const c: int := 10 / z } module B refines A { const z: int := 0 }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { const z: int } module B refines A { const z: int := 3 const c: nat := z }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { trait T extends object { function F(): int ensures F() == 2 } class D extends T { function F(): int ensures F() == 2 { 2 } } } module B refines A { method N(d: D) { assert d.F() == 2; } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { trait T extends object { function F(): int ensures F() == 2 } class D extends T { function F(): int { 3 } } } module B refines A { }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { trait T extends object { function F(): int ensures F() == 2 } } module B refines A { class D extends T { function F(): int { 3 } } }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { trait T extends object { function F(): int ensures F() == 2 } } module B refines A { class D extends T { function F(): int ensures F() == 2 { 2 } } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { trait T extends object { method M() returns (r: int) ensures r == 2 } } module B refines A { class D extends T { method M() returns (r: int) ensures r > 0 { r := 2; } } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { method {:axiom} M(x: int) requires x > 0 ensures false { } } module B refines A { }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { class C { var x: int } method M(c: C) modifies c { c.x := 1; } } module B refines A { method N(c: C) modifies c { M(c); assert c.x == 1; } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { class C { var x: int } method M(c: C) { c.x := 1; } } module B refines A { }",
+            ),
+            (
+                0,
+                0,
+                "abstract module A { type W const w: W } module B refines A { type W = nat const w: W := 3 method M() { assert w == 3; } }",
+            ),
+            (
+                4,
+                1,
+                "abstract module A { function {:axiom} F(x: int): int ensures 10 / F(x) == 1 } module B refines A { }",
+            ),
+            (
+                2,
+                0,
+                "abstract module A { method M(a: array<int>) modifies a { var i := 0; while i < a.Length modifies a { a[i] := 0; i := i + 1; } } } module B refines A { method M(a: array<int>) { ...; while ... invariant 0 <= i { ...; } } }",
+            ),
+        ],
+    );
+}

@@ -16,12 +16,11 @@ use crate::ir::ast::{
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
-    lower_assert_expr, lower_decreases_pair_typed, lower_expr, obj_in_lowered_frames, wf_expr,
-    wf_expr_with_callee_decreases,
+    lower_assert_expr, lower_expr, obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
-    sequence_rank_fact,
+    measure_of_call, measure_of_override, sequence_rank_fact,
 };
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
@@ -497,30 +496,6 @@ fn lower_decreases_exprs<S: BuildHasher + Clone>(
             Some((lower_expr(ctx, e, env, fuel.cloned()), e.ty.clone()))
         })
         .unzip()
-}
-
-/// Lexicographic descent of `new` below `old`; `base` is the verdict when the common prefix is equal.
-fn lex_decreases_below(
-    ctx: &LowerCtx<'_>,
-    base: bool,
-    new_decs: &[BoogieExpr],
-    new_tys: &[Ty],
-    old_decs: &[BoogieExpr],
-    old_tys: &[Ty],
-) -> BoogieExpr {
-    let mut acc = BoogieExpr::BoolLit(base);
-    for idx in (0..new_decs.len().min(old_decs.len())).rev() {
-        let n_ty = new_tys.get(idx).unwrap_or(&Ty::Int);
-        let o_ty = old_tys.get(idx).unwrap_or(&Ty::Int);
-        let lt = lower_decreases_pair_typed(ctx, &new_decs[idx], n_ty, &old_decs[idx], o_ty);
-        let eq = if ctx.sort_of_ty(n_ty) == ctx.sort_of_ty(o_ty) {
-            ctx.eq_expr(new_decs[idx].clone(), old_decs[idx].clone(), n_ty)
-        } else {
-            BoogieExpr::BoolLit(false)
-        };
-        acc = BoogieExpr::or(lt, BoogieExpr::and(eq, acc));
-    }
-    acc
 }
 
 /// Runs `lower` with `this` and the type-parameter tags rebound from the overriding member to the
@@ -1053,8 +1028,7 @@ fn check_trait_override_method_contracts<S: BuildHasher + Clone>(
 
     if let Some((p_decs, p_tys)) = parent_decs {
         let (c_decs, c_tys) = lower_decreases_exprs(ctx, &m.decreases, env, fuel);
-        let base = c_decs.len() >= p_decs.len();
-        let acc = lex_decreases_below(ctx, base, &c_decs, &c_tys, &p_decs, &p_tys);
+        let acc = measure_of_override(ctx, (&c_decs, &c_tys), (&p_decs, &p_tys));
         let cond = guarded(parent_req_conj.as_ref(), acc);
         let meta = ctx.alloc_assert(
             m.span,
@@ -1119,8 +1093,7 @@ fn check_trait_override_decreases<S: BuildHasher + Clone>(
     }
     let (p_decs, p_tys, parent_req_conj) = eval_parent_override_decreases(ctx, f, &parent_f, env);
 
-    let base = dec_exprs.len() >= p_decs.len();
-    let acc = lex_decreases_below(ctx, base, dec_exprs, dec_tys, &p_decs, &p_tys);
+    let acc = measure_of_override(ctx, (dec_exprs, dec_tys), (&p_decs, &p_tys));
     let cond = guarded(parent_req_conj.as_ref(), acc);
     let meta = ctx.alloc_assert(
         f.span,
@@ -1138,20 +1111,29 @@ fn default_fuel() -> BoogieExpr {
     )
 }
 
-fn is_default_decreases_ty(ty: &Ty) -> bool {
-    matches!(
-        ty.unwrap_newtype_and_subset_base(),
+/// Whether a parameter of type `ty` is a part of the clause that Dafny uses for a member without
+/// `decreases`.
+fn is_default_decreases_ty(ctx: &LowerCtx<'_>, ty: &Ty) -> bool {
+    match ty.unwrap_newtype_and_subset_base() {
         Ty::Int
-            | Ty::Nat
-            | Ty::Bool
-            | Ty::Char
-            | Ty::Ordinal
-            | Ty::Seq(_)
-            | Ty::Set(_)
-            | Ty::MultiSet(_)
-            | Ty::Map(_, _)
-            | Ty::Datatype { .. }
-    ) || matches!(ty.unwrap_newtype_and_subset_base(), Ty::BitVec(w) if *w > 0)
+        | Ty::Nat
+        | Ty::Real
+        | Ty::Bool
+        | Ty::Char
+        | Ty::Ordinal
+        | Ty::BitVec(_)
+        | Ty::Seq(_)
+        | Ty::Set(_)
+        | Ty::MultiSet(_)
+        | Ty::Map(_, _)
+        | Ty::Tuple(_)
+        | Ty::Object { .. }
+        | Ty::Class { .. }
+        | Ty::Trait { .. }
+        | Ty::Array { .. } => true,
+        Ty::Datatype { id, .. } => !ctx.datatypes_by_id.get(id).is_some_and(|d| d.is_codatatype),
+        _ => false,
+    }
 }
 
 fn build_reads_frame_set<S: BuildHasher + Clone>(
@@ -1213,7 +1195,8 @@ pub fn default_decreases_for_member<S: BuildHasher + Clone>(
         tys.push(Ty::Set(Box::new(Ty::Object { nullable: true })));
     }
     if let Some(tp) = this_param
-        && is_default_decreases_ty(&tp.ty)
+        && !matches!(tp.ty, Ty::Class { .. } | Ty::Trait { .. })
+        && is_default_decreases_ty(ctx, &tp.ty)
     {
         exprs.push(
             env.get(&tp.id)
@@ -1223,7 +1206,7 @@ pub fn default_decreases_for_member<S: BuildHasher + Clone>(
         tys.push(tp.ty.clone());
     }
     for p in params {
-        if is_default_decreases_ty(&p.ty) {
+        if is_default_decreases_ty(ctx, &p.ty) {
             exprs.push(
                 env.get(&p.id)
                     .cloned()
@@ -1293,11 +1276,7 @@ pub fn build_lex_decreases(
     old_decs: &[BoogieExpr],
     old_tys: &[Ty],
 ) -> BoogieExpr {
-    if new_decs.is_empty() {
-        return BoogieExpr::BoolLit(false);
-    }
-    let base = new_decs.len() > old_decs.len();
-    lex_decreases_below(ctx, base, new_decs, new_tys, old_decs, old_tys)
+    measure_of_call(ctx, (new_decs, new_tys), (old_decs, old_tys))
 }
 
 /// An `ensures` clause of `f` in which a local variable, also returned, stands for the result.
@@ -6357,12 +6336,13 @@ fn resolve_call_prefix_k(
 /// that inherited calls terminate. Without a clause, the parameters are the clause, and a refining
 /// member takes them from the refined member.
 pub(crate) fn has_own_decreases(
+    ctx: &LowerCtx<'_>,
     decreases: &[TypedDecreases],
     reads: &[TypedExpr],
     params: &[bayleaf_resolve::VarDeclHir],
 ) -> bool {
     if decreases.is_empty() {
-        return reads.is_empty() && !params.iter().any(|p| is_default_decreases_ty(&p.ty));
+        return reads.is_empty() && !params.iter().any(|p| is_default_decreases_ty(ctx, &p.ty));
     }
     decreases.iter().all(|d| match d {
         TypedDecreases::Expr(e) => !e.span.is_copy(),
@@ -6443,7 +6423,7 @@ fn check_recursive_call_decreases(
         "cannot prove termination; try supplying a decreases clause",
         "termination violation",
     );
-    meta.is_forced = has_own_decreases(&pb.method.decreases, &[], &pb.method.params);
+    meta.is_forced = has_own_decreases(pb.ctx, &pb.method.decreases, &[], &pb.method.params);
     let term = build_lex_decreases(pb.ctx, &new_decs, &new_tys, &old_decs, &dec_tys);
     out.push(BoogieCmd::Assert(meta, term));
 }
