@@ -1440,6 +1440,14 @@ fn collect_ancestor_mods(pending: &PendingUnits, parent_mod: usize) -> Vec<usize
     ancestor_mods
 }
 
+/// The members in the order of the source. The order of a map changes from run to run, and the ids
+/// of the copies and the text of the proofs would change with it.
+fn in_source_order<K, V>(members: HashMap<K, V>, id: impl Fn(&V) -> DefId) -> Vec<V> {
+    let mut members: Vec<V> = members.into_values().collect();
+    members.sort_by_key(id);
+    members
+}
+
 /// Entries of the refined ancestors' declarations; the nearest ancestor wins per key.
 fn inherited_by_key<T, K: Eq + Hash, V>(
     items: &[T],
@@ -2333,7 +2341,7 @@ fn clone_inherited_module_functions(
                 .then(|| (name.clone(), pf.clone()))
         },
     );
-    for orig_pf in anc_fns.into_values() {
+    for orig_pf in in_source_order(anc_fns, |m| m.id) {
         let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
             continue;
         };
@@ -2390,7 +2398,7 @@ fn clone_inherited_module_methods(
                 .then(|| (name.clone(), pm.clone()))
         },
     );
-    for orig_pm in anc_methods.into_values() {
+    for orig_pm in in_source_order(anc_methods, |m| m.id) {
         let Some(orig_m_hir) = ctx.method(orig_pm.id).cloned() else {
             continue;
         };
