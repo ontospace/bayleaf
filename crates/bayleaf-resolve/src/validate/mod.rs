@@ -2,6 +2,7 @@ mod bounds;
 mod casts;
 mod decls;
 mod exprs;
+mod frames;
 mod ghost;
 mod meta;
 mod stmts;
@@ -23,13 +24,17 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let mut meta = meta::ValidationMeta::collect(ctx, pending, opts);
     let mut diags: Vec<(Span, String)> = Vec::new();
 
-    decls::validate_declarations(ctx, pending, &meta, opts, &mut diags);
+    decls::validate_declarations(ctx, pending, &mut diags);
     traits::validate_traits_and_overrides(ctx, pending, opts, &mut diags);
     traits::check_general_traits(ctx, pending, &meta, opts, &mut diags);
     types::validate_types(ctx, pending, &meta, &mut diags);
     // Dafny checks a module in stages and stops after a stage with errors.
     let mut expr_errors = Vec::new();
     let mut cast_errors = exprs::validate_expressions(ctx, pending, &meta, &mut expr_errors);
+    let failed_names: Vec<usize> = (ctx.diagnostics.iter())
+        .filter(|d| !ctx.late_error_spans.contains(&d.span))
+        .map(|d| pending.module_spans.module_at(d.span))
+        .collect();
     let failed_declarations: HashSet<usize> = (ctx.diagnostics.iter())
         .take(ctx.declaration_error_count)
         .filter(|d| !ctx.late_error_spans.contains(&d.span))
@@ -37,6 +42,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .collect();
     cast_errors
         .retain(|(span, _)| !failed_declarations.contains(&pending.module_spans.module_at(*span)));
+    let frame_errors = frames::validate_frames(ctx, pending, &meta);
+    meta.fail_modules(&frame_errors);
+    diags.extend(frame_errors);
     meta.fail_modules(&cast_errors);
     diags.extend(cast_errors);
     let bounds_errors = bounds::validate_bounds(ctx, pending, &meta);
@@ -44,12 +52,61 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     diags.extend(bounds_errors);
     let mut ghost_errors = Vec::new();
     ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
+    let mut statement_errors = Vec::new();
+    stmts::validate_statements(ctx, pending, &meta, opts, &mut statement_errors);
+    let mut initial_value_errors = decls::check_initial_values(ctx, pending, &meta);
+    let earlier_errors = (ghost_errors.iter())
+        .filter(|(span, msg)| ghost::precedes_initial_values(msg) && !meta.has_failed(*span));
+    let label_errors =
+        (statement_errors.iter()).filter(|(_, msg)| stmts::precedes_initial_values(msg));
+    let mut failed: HashSet<usize> = (diags.iter())
+        .chain(earlier_errors)
+        .chain(label_errors)
+        .map(|(span, _)| pending.module_spans.module_at(*span))
+        .chain(failed_names)
+        .collect();
+    add_dependent_modules(ctx, pending, &mut failed);
+    initial_value_errors.retain(|(span, _)| {
+        !meta.has_failed(*span) && !failed.contains(&pending.module_spans.module_at(*span))
+    });
+    meta.fail_modules(&initial_value_errors);
+    diags.extend(initial_value_errors);
     ghost_errors.retain(|(span, msg)| ghost::is_resolution_error(msg) || !meta.has_failed(*span));
     diags.extend(ghost_errors);
     diags.extend(expr_errors);
-    stmts::validate_statements(ctx, pending, &meta, opts, &mut diags);
+    diags.extend(statement_errors);
 
     for (span, msg) in diags {
         ctx.error(span, msg);
+    }
+}
+
+/// Adds the modules that import, contain or refine a module with errors. Dafny does not check them.
+fn add_dependent_modules(ctx: &ResolverCtx, pending: &PendingUnits, failed: &mut HashSet<usize>) {
+    if failed.is_empty() {
+        return;
+    }
+    loop {
+        let has_failed = |module: &usize| {
+            failed.contains(module)
+                || (ctx.modules[*module].export_source_mod)
+                    .is_some_and(|source| failed.contains(&source))
+        };
+        let dependents: Vec<usize> = (ctx.modules.iter().enumerate())
+            .filter(|(index, module)| {
+                !failed.contains(index)
+                    && ((module.alias_imports.values())
+                        .chain(&module.opened_imports)
+                        .any(has_failed)
+                        || (*index != 0 && module.submodules.values().any(has_failed))
+                        || (pending.resolved_refinements.iter())
+                            .any(|(child, parent)| child == index && has_failed(parent)))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if dependents.is_empty() {
+            return;
+        }
+        failed.extend(dependents);
     }
 }

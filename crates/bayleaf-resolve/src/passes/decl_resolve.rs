@@ -2388,7 +2388,9 @@ fn clone_inherited_module_functions(
                 .then(|| (name.clone(), pf.clone()))
         },
     );
-    for orig_pf in anc_fns.into_values() {
+    let mut in_declaration_order: Vec<_> = anc_fns.into_values().collect();
+    in_declaration_order.sort_by_key(|pending| pending.id);
+    for orig_pf in in_declaration_order {
         let Some(orig_f_hir) = ctx.function(orig_pf.id).cloned() else {
             continue;
         };
@@ -2443,7 +2445,9 @@ fn clone_inherited_module_methods(
                 .then(|| (name.clone(), pm.clone()))
         },
     );
-    for orig_pm in anc_methods.into_values() {
+    let mut in_declaration_order: Vec<_> = anc_methods.into_values().collect();
+    in_declaration_order.sort_by_key(|pending| pending.id);
+    for orig_pm in in_declaration_order {
         let Some(orig_m_hir) = ctx.method(orig_pm.id).cloned() else {
             continue;
         };

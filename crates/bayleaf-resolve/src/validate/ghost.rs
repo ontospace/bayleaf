@@ -24,13 +24,20 @@ use super::types::{
 pub(super) fn is_resolution_error(message: &str) -> bool {
     [
         "'this' is not allowed in a 'static' context",
-        "a reads-clause expression must denote",
         "fresh expressions are not allowed in this context",
         "old expressions are not allowed in this context",
         "unchanged expressions are not allowed in this context",
     ]
     .iter()
     .any(|start| message.starts_with(start))
+}
+
+/// Whether Dafny finds this error before it checks which fields and constants need a value.
+pub(super) fn precedes_initial_values(message: &str) -> bool {
+    message.starts_with("type parameter passed to")
+        || message.contains("argument type must support equality")
+        || message.contains("domain type must support equality")
+        || message.contains("in non-ghost contexts must be compilable")
 }
 
 pub(super) fn validate_ghost_and_frames(
@@ -42,7 +49,6 @@ pub(super) fn validate_ghost_and_frames(
 ) {
     check_bodies_semantic(ctx, pending, meta, diags);
     check_ast_by_blocks(ctx, pending, meta, diags);
-    check_reads_clauses(ctx, pending, diags);
     validate_print_effects(ctx, pending, opts, diags);
 }
 
@@ -2746,66 +2752,6 @@ fn walk_ast_by_blocks(
             }
             _ => {}
         }
-    }
-}
-
-fn check_reads_clauses(ctx: &ResolverCtx, pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
-    for f in &ctx.program.functions {
-        if is_inc(pending, f.span) {
-            continue;
-        }
-        for r in &f.reads {
-            let mut unwrapped = r;
-            while let TypedExprKind::Lambda { body, .. }
-            | TypedExprKind::StmtExpr { expr: body, .. } = &unwrapped.kind
-            {
-                unwrapped = body.as_ref();
-            }
-            let is_empty_display = matches!(
-                &unwrapped.kind,
-                TypedExprKind::SetDisplay { elems, .. }
-                | TypedExprKind::SeqDisplay(elems)
-                | TypedExprKind::MultiSetDisplay(elems)
-                if elems.is_empty()
-            );
-            if !is_empty_display && !is_valid_reads_ty(&unwrapped.ty, ctx.referrers) {
-                diags.push((
-                    r.span,
-                    "a reads-clause expression must denote an object, a single field location, or a collection of such".to_owned(),
-                ));
-            }
-        }
-    }
-}
-
-fn is_valid_reads_ty(ty: &Ty, referrers: bool) -> bool {
-    match ty.unwrap_newtype_and_subset_base() {
-        Ty::Class { .. }
-        | Ty::Trait { .. }
-        | Ty::Object { .. }
-        | Ty::Array { .. }
-        | Ty::TypeParam { .. }
-        | Ty::Proxy(_)
-        | Ty::Error => true,
-        Ty::Tuple(elems) if referrers && elems.len() == 2 => {
-            matches!(
-                elems[0].unwrap_newtype_and_subset_base(),
-                Ty::Object { .. }
-                    | Ty::Class { .. }
-                    | Ty::Trait { .. }
-                    | Ty::Array { .. }
-                    | Ty::Proxy(_)
-                    | Ty::Error
-            ) && matches!(
-                elems[1].unwrap_newtype_and_subset_base(),
-                Ty::Field | Ty::Proxy(_) | Ty::Error
-            )
-        }
-        Ty::Set(elem) | Ty::ISet(elem) | Ty::Seq(elem) | Ty::MultiSet(elem) => {
-            is_valid_reads_ty(elem, referrers)
-        }
-        Ty::Arrow { ret, .. } => is_valid_reads_ty(ret, referrers),
-        _ => false,
     }
 }
 

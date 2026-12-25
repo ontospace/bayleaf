@@ -887,6 +887,14 @@ fn requires_external_artifact(line: &str) -> bool {
         })
 }
 
+/// Whether upstream runs the test on no system, so that nothing checks its expected output.
+/// Dafny 4.11.0 rejects both programs with this mark.
+fn is_disabled_everywhere(text: &str) -> bool {
+    (text.lines().take(40))
+        .filter_map(|line| line.trim().strip_prefix("// UNSUPPORTED:"))
+        .any(|systems| systems.contains("windows") && systems.contains("posix"))
+}
+
 pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     let all_runs: Vec<&str> = text
         .lines()
@@ -903,7 +911,10 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     let no_dafny_run = !all_runs.is_empty() && dafny_runs.is_empty();
     let only_format_runs =
         !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l));
-    if no_dafny_run || only_format_runs || dafny_runs.iter().any(|l| requires_external_artifact(l))
+    if no_dafny_run
+        || only_format_runs
+        || is_disabled_everywhere(text)
+        || dafny_runs.iter().any(|l| requires_external_artifact(l))
     {
         return LitRunAnalysis {
             skip: true,
@@ -1105,5 +1116,24 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
             flags.push(tok.to_owned());
         }
         idx += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::analyze_lit_runs;
+
+    #[test]
+    fn skips_a_test_only_if_upstream_disabled_it_everywhere() {
+        let run = "// RUN: %verify \"%s\" > \"%t\"\n";
+        for (mark, skip) in [
+            ("", false),
+            ("// UNSUPPORTED: windows\n", false),
+            ("// UNSUPPORTED: windows, macosx\n", false),
+            ("// UNSUPPORTED: windows,posix\n", true),
+        ] {
+            let analysis = analyze_lit_runs(&format!("{mark}{run}"), false);
+            assert_eq!(analysis.skip, skip, "{mark}");
+        }
     }
 }
