@@ -86,7 +86,8 @@ pub fn load_and_parse(
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count();
-        let _ = stdout.write_all(format_parse_error_summary(errors, &primary_basename).as_bytes());
+        let name = summary_name(opts, &primary_basename);
+        let _ = stdout.write_all(format_parse_error_summary(errors, &name).as_bytes());
         return Err(ExitValue::DafnyError);
     }
 
@@ -95,6 +96,17 @@ pub fn load_and_parse(
         loaded,
         primary_basename,
     })
+}
+
+/// The name of the program in a summary with errors: that of the project file, if there is one.
+fn summary_name(opts: &DafnyOptions, primary_basename: &str) -> String {
+    opts.project_file
+        .as_deref()
+        .and_then(Path::file_name)
+        .map_or_else(
+            || primary_basename.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
 }
 
 /// Resolve `program`. The result's warnings start with those of the parser.
@@ -119,9 +131,13 @@ pub fn resolve_loaded(
             for diag in &diags {
                 write_diagnostic(diag, &program.sources, opts, stdout);
             }
-            let _ = stdout.write_all(
-                format_resolve_error_summary(diags.len(), &program.primary_basename).as_bytes(),
-            );
+            // The warnings before the errors do not count.
+            let errors = diags
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .count();
+            let name = summary_name(opts, &program.primary_basename);
+            let _ = stdout.write_all(format_resolve_error_summary(errors, &name).as_bytes());
             Err(ExitValue::DafnyError)
         }
     }

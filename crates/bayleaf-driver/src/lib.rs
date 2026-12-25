@@ -5,11 +5,12 @@ mod dep_hash;
 mod experimental;
 mod format;
 mod inc_cache;
+mod inputs;
 mod pipeline;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,7 @@ use std::time::Instant;
 use bayleaf_boogie::{
     AssertMeta, BoogieCmd, BoogieProc, BoogieProgram, format_boogie_program, translate_to_boogie,
 };
+use bayleaf_core::config::CliError;
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, LogAssertionDetail, LogCounterexample,
     LogMemberOutcome, LogMemberResult, LogSpan, SourceMap, Span, format_resolve_success_summary,
@@ -96,12 +98,22 @@ where
     let opts = match parse_cli_args(args) {
         Ok(o) => o,
         Err(e) => {
-            let _ = stdout.write_all(e.message.as_bytes());
-            return e.exit;
+            return report_cli_error(&e, &mut stdout);
         }
     };
 
     run_with_options(&opts, None, &mut stdout)
+}
+
+/// Prints the error as Dafny does, and returns the exit value.
+pub fn report_cli_error(err: &CliError, stdout: &mut impl io::Write) -> ExitValue {
+    if err.is_usage {
+        let _ = stdout.write_all(HELP_TEXT.as_bytes());
+        eprintln!("{}", err.message);
+    } else {
+        let _ = stdout.write_all(err.message.as_bytes());
+    }
+    err.exit
 }
 
 /// Run the pipeline using pre-parsed options and optional in-memory stdin buffer (useful for tests).
@@ -110,6 +122,10 @@ pub fn run_with_options(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
+    let opts = &match inputs::prepare_inputs(opts, stdout) {
+        Ok(opts) => opts,
+        Err(exit) => return exit,
+    };
     match opts.command {
         Command::Version => {
             let _ = writeln!(stdout, "{DAFNY_COMPAT_VERSION}");
@@ -219,7 +235,7 @@ fn run_resolve_or_verify(
         Err(exit) => return exit,
     };
 
-    let has_warnings = !resolved.warnings.is_empty();
+    let has_warnings = opts.has_project_warning || !resolved.warnings.is_empty();
 
     if opts.command == Command::Resolve {
         if has_warnings && !opts.allow_warnings {

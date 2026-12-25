@@ -9,7 +9,6 @@ use bayleaf_codegen::outline::{Outline, Unit};
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
 use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_syntax::{apply_project_options, load_project_config};
 
 use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
 use crate::verify_rewritten_program;
@@ -28,7 +27,6 @@ pub fn run_codegen(
     for note in &opts.cli_notes {
         let _ = writeln!(stdout, "{note}");
     }
-    let opts = &with_project_options(opts);
     let target = match resolve_target(opts) {
         Ok(t) => t,
         Err((msg, exit)) => {
@@ -113,21 +111,6 @@ pub fn run_codegen(
         }
         _ => ExitValue::DafnyError,
     }
-}
-
-/// Adds the options of a project file that decide how to generate code.
-fn with_project_options(opts: &DafnyOptions) -> DafnyOptions {
-    let mut opts = opts.clone();
-    let project = (opts.inputs.iter())
-        .find(|p| p.extension().is_some_and(|e| e == "toml"))
-        .and_then(|p| load_project_config(p).ok());
-    if let Some(project) = project {
-        if opts.translate_target.is_none() {
-            opts.translate_target = project.options.get("target").cloned();
-        }
-        apply_project_options(&mut opts, &project.options);
-    }
-    opts
 }
 
 fn resolve_target(opts: &DafnyOptions) -> Result<Target, (String, ExitValue)> {

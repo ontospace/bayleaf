@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::exit::ExitValue;
+use crate::options::{ProjectValue, ValueKind, is_dafny_option, option_kind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -100,6 +101,14 @@ pub struct DafnyOptions {
     pub libraries: Vec<PathBuf>,
     pub use_basename_for_filename: bool,
     pub show_snippets: bool,
+    pub warn_shadowing: bool,
+    pub warn_missing_constructor_parentheses: bool,
+    /// Generates `A_mB` and not `A.B` for the name of a nested module.
+    pub legacy_module_names: bool,
+    /// Searches for a project file in the folder of the first input and in its parents.
+    pub find_project: bool,
+    /// Writes the runtime next to the generated code. `None` is the default of the command.
+    pub include_runtime: Option<bool>,
     pub stdin: bool,
     pub no_cache: bool,
     pub strict_fresh_solver: bool,
@@ -130,6 +139,10 @@ pub struct DafnyOptions {
     pub random_seed: Option<u64>,
     pub max_resource_count: Option<u64>,
     pub inputs: Vec<PathBuf>,
+    /// The project file that gave some of the options and inputs.
+    pub project_file: Option<PathBuf>,
+    /// The project file has a warning, which counts for `allow_warnings`.
+    pub has_project_warning: bool,
     /// The arguments that `run` gives to the user program.
     pub program_args: Vec<String>,
     /// Messages that a command prints before all other output.
@@ -168,6 +181,11 @@ impl Default for DafnyOptions {
             libraries: Vec::new(),
             use_basename_for_filename: false,
             show_snippets: true,
+            warn_shadowing: false,
+            warn_missing_constructor_parentheses: false,
+            legacy_module_names: false,
+            find_project: false,
+            include_runtime: None,
             stdin: false,
             no_cache: false,
             strict_fresh_solver: false,
@@ -197,6 +215,8 @@ impl Default for DafnyOptions {
             random_seed: None,
             max_resource_count: None,
             inputs: Vec::new(),
+            project_file: None,
+            has_project_warning: false,
             program_args: Vec::new(),
             cli_notes: Vec::new(),
             cli_warnings: Vec::new(),
@@ -208,12 +228,24 @@ impl Default for DafnyOptions {
 pub struct CliError {
     pub exit: ExitValue,
     pub message: String,
+    /// The command line does not fit the command. Dafny then prints the help on stdout and the
+    /// message on stderr.
+    pub is_usage: bool,
 }
 
 const fn dafny_error(message: String) -> CliError {
     CliError {
         exit: ExitValue::DafnyError,
         message,
+        is_usage: false,
+    }
+}
+
+const fn usage_error(message: String) -> CliError {
+    CliError {
+        exit: ExitValue::PreprocessingError,
+        message,
+        is_usage: true,
     }
 }
 
@@ -247,6 +279,230 @@ impl DafnyOptions {
         }
         Ok(())
     }
+
+    /// Sets the option `name`. Returns `false` if there is no such option.
+    #[allow(clippy::too_many_lines)]
+    fn apply_flag(&mut self, name: &str, flag: &mut Flag<'_>) -> Result<bool, CliError> {
+        let opts = self;
+        match name {
+            "unicode-char" => {
+                let v = flag.boolean()?;
+                opts.unicode_char = v;
+                opts.unicode_char_explicit_false = !v;
+            }
+            "allow-warnings" => opts.allow_warnings = flag.boolean()?,
+            "allow-deprecation" => opts.allow_deprecation = flag.boolean()?,
+            "standard-libraries" => opts.standard_libraries = flag.boolean()?,
+            "type-system-refresh" => opts.type_system_refresh = flag.boolean()?,
+            "general-newtypes" => opts.general_newtypes = flag.boolean()?,
+            "warn-shadowing" => opts.warn_shadowing = flag.boolean()?,
+            "warn-missing-constructor-parentheses" => {
+                opts.warn_missing_constructor_parentheses = flag.boolean()?;
+            }
+            "legacy-module-names" => opts.legacy_module_names = flag.boolean()?,
+            "find-project" => opts.find_project = flag.boolean()?,
+            "include-runtime" => opts.include_runtime = Some(flag.boolean()?),
+            "dont-verify-dependencies"
+            | "fast-smt"
+            | "warn-contradictory-assumptions"
+            | "warn-redundant-assumptions"
+            | "show-hints"
+            | "analyze-proofs"
+            | "suggest-proof-refactoring" => {
+                flag.boolean()?;
+            }
+            "optimize-erasable-datatype-wrapper" | "optimize-erasable-datatype-wrappers" => {
+                opts.optimize_erasable_datatype_wrappers = flag.boolean()?;
+            }
+            "verify-included-files" => opts.verify_included_files = flag.boolean()?,
+            "isolate-assertions" => opts.isolate_assertions = flag.boolean()?,
+            "use-basename-for-filename" => opts.use_basename_for_filename = flag.boolean()?,
+            "show-snippets" => opts.show_snippets = flag.boolean()?,
+            "stdin" => opts.stdin = flag.boolean()?,
+            "no-cache" => opts.no_cache = flag.boolean()?,
+            "strict-fresh-solver" => opts.strict_fresh_solver = flag.boolean()?,
+            "function-syntax" => opts.function_syntax = parse_function_syntax(&flag.value()?)?,
+            "quantifier-syntax" => {
+                opts.quantifier_syntax = parse_quantifier_syntax(&flag.value()?)?;
+            }
+            "general-traits" => opts.general_traits = parse_general_traits(&flag.value()?)?,
+            "verification-time-limit" | "time-limit" => {
+                opts.verification_time_limit = Some(flag.int()?);
+            }
+            "resource-limit" | "rlimit" => {
+                let v = flag.value()?;
+                let parsed = parse_resource_limit(&v).ok_or_else(|| flag.invalid_integer(&v))?;
+                opts.resource_limit = Some(parsed);
+            }
+            "cores" => opts.cores = Some(flag.value()?),
+            "filter-symbol" => opts.filter_symbol.push(flag.value()?),
+            "filter-position" => opts.filter_position.push(flag.value()?),
+            "log-format" => opts.log_format.push(parse_log_format(&flag.value()?)?),
+            "solver-path" => opts.solver_path = Some(flag.path()?),
+            "solver-log" => opts.solver_log = Some(flag.path()?),
+            "solver-option" => {
+                let v = flag.value()?;
+                let stripped = v.trim_matches('"');
+                let clean = stripped.strip_prefix("O:").unwrap_or(stripped).to_owned();
+                opts.solver_options.push(clean);
+            }
+            "boogie" => opts.boogie_options.push(flag.value()?),
+            "bprint" => opts.bprint = Some(flag.path()?),
+            "prelude" => opts.prelude = Some(flag.path()?),
+            "library" => opts.libraries.push(flag.path()?),
+            "disable-nonlinear-arithmetic" => {
+                opts.disable_nonlinear_arithmetic = flag.boolean()?;
+            }
+            "manual-lemma-induction" => opts.manual_lemma_induction = flag.boolean()?,
+            "extract-counterexample" => opts.extract_counterexample = flag.boolean()?,
+            "reads-clauses-on-methods" => opts.reads_clauses_on_methods = flag.boolean()?,
+            "enforce-determinism" => opts.enforce_determinism = flag.boolean()?,
+            "track-print-effects" => opts.track_print_effects = flag.boolean()?,
+            "relax-definite-assignment" => opts.relax_definite_assignment = flag.boolean()?,
+            "default-function-opacity" => opts.default_function_opacity = Some(flag.value()?),
+            "allow-axioms" => opts.allow_axioms = flag.boolean()?,
+            "allow-external-contracts" => opts.allow_external_contracts = flag.boolean()?,
+            "referrers" => opts.referrers = flag.boolean()?,
+            "no-verify" | "hidden-no-verify" => opts.no_verify = flag.boolean()?,
+            "dafny-verify" => opts.no_verify = !flag.boolean()?,
+            "target" => opts.translate_target = Some(flag.value()?),
+            "output" => opts.output_path = Some(flag.path()?),
+            "prover-opt" => {
+                let v = flag.value()?;
+                let clean = v.strip_prefix("O:").unwrap_or(&v).to_owned();
+                opts.solver_options.push(clean);
+            }
+            "check" => opts.format_check = flag.boolean()?,
+            "report-format" => {
+                let v = flag.value()?;
+                opts.audit_report_format = match v.to_ascii_lowercase().as_str() {
+                    "text" => AuditReportFormat::Text,
+                    "markdown" | "md" => AuditReportFormat::Markdown,
+                    "html" => AuditReportFormat::Html,
+                    _ => {
+                        return Err(dafny_error(format!("Unsupported --report-format '{v}'\n")));
+                    }
+                };
+            }
+            "report-file" => opts.audit_report_file = Some(flag.path()?),
+            "iterations" => {
+                opts.iterations = flag.int()?;
+                if opts.iterations == 0 {
+                    return Err(dafny_error(format!("--{name} must be >= 1\n")));
+                }
+            }
+            "random-seed" => opts.random_seed = Some(flag.int()?),
+            "max-resource-count" => opts.max_resource_count = Some(flag.int()?),
+            "manual-triggers" => opts.manual_triggers = flag.boolean()?,
+            "auto-triggers" => {
+                let v = flag.value()?;
+                opts.manual_triggers = match v.as_str() {
+                    "0" | "false" => true,
+                    "1" | "true" => false,
+                    _ => {
+                        return Err(dafny_error(format!(
+                            "Invalid boolean/int for --{name}: {v}\n"
+                        )));
+                    }
+                };
+            }
+            "induction" => {
+                let mode: u8 = flag.int()?;
+                opts.induction_mode = Some(mode);
+                if mode == 0 {
+                    opts.manual_lemma_induction = true;
+                }
+            }
+            "print" => {
+                if opts.command == Command::Format {
+                    opts.format_print = flag.boolean()?;
+                } else {
+                    flag.skip_optional_value();
+                }
+            }
+            // Recognized informational / compatibility flags accepted without error.
+            "progress"
+            | "log-level"
+            | "log-location"
+            | "boogie-filter"
+            | "rprint"
+            | "print-mode"
+            | "rewrite-focal-predicates"
+            | "compile"
+            | "error-limit"
+            | "vcs-max-keep-going-splits"
+            | "vcs-max-splits"
+            | "vcs-load"
+            | "arith"
+            | "compile-verbose"
+            | "spill-target-code"
+            | "deprecation"
+            | "dprint" => flag.skip_optional_value(),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Sets an option from a value in a project file, as if the value came from the command line.
+    /// Relative paths start at `project_dir`. An option on the command line wins; if it can have
+    /// more than one value, its values come after those of the project file.
+    ///
+    /// # Errors
+    /// Returns the message of Dafny if the option does not accept the value.
+    pub fn apply_project_value(
+        &mut self,
+        name: &str,
+        value: &ProjectValue,
+        project_dir: &Path,
+    ) -> Result<(), String> {
+        // Dafny reads these options before the project file.
+        if matches!(name, "use-basename-for-filename" | "find-project") {
+            return Ok(());
+        }
+        let Some(kind) = option_kind(self.command, name) else {
+            return Ok(());
+        };
+        let tokens = value.tokens();
+        if !tokens.iter().all(|token| kind.accepts(token)) || (tokens.is_empty() && !kind.is_list())
+        {
+            return Err(project_value_error(name, value, kind));
+        }
+        if self.given.contains(name) && !kind.is_list() {
+            return Ok(());
+        }
+        let from_cli = (
+            std::mem::take(&mut self.libraries),
+            std::mem::take(&mut self.solver_options),
+            std::mem::take(&mut self.boogie_options),
+            std::mem::take(&mut self.log_format),
+        );
+        let mut result = Ok(());
+        for token in tokens {
+            let is_path = matches!(kind, ValueKind::File | ValueKind::FileList);
+            let text = if is_path {
+                project_dir.join(token).to_string_lossy().into_owned()
+            } else {
+                token.clone()
+            };
+            let mut idx = 0;
+            let mut flag = Flag::new(name, Some(&text), &[], &mut idx);
+            if let Err(err) = self.apply_flag(name, &mut flag) {
+                result = Err(err.message.trim_end().to_owned());
+            }
+        }
+        self.libraries.extend(from_cli.0);
+        self.solver_options.extend(from_cli.1);
+        self.boogie_options.extend(from_cli.2);
+        self.log_format.extend(from_cli.3);
+        result
+    }
+}
+
+/// The message of Dafny for a value in a project file that an option does not accept.
+#[must_use]
+pub fn project_value_error(name: &str, value: &ProjectValue, kind: ValueKind) -> String {
+    let type_name = kind.type_name();
+    format!("could not parse value '{value}' for option '{name}' that has type '{type_name}'")
 }
 
 /// Parse Dafny 4.11.0 CLI arguments (modern `--flag[:|=]val`, `--flag val`, and legacy `/flag:val`).
@@ -263,6 +519,7 @@ where
     let mut opts = DafnyOptions::default();
     let mut idx = 0_usize;
     let mut seen_command = false;
+    let mut has_command = false;
 
     while let Some(arg) = raw.get(idx) {
         if arg == "--" {
@@ -285,6 +542,7 @@ where
             if let Some(cmd) = parse_subcommand(arg) {
                 opts.command = cmd;
                 seen_command = true;
+                has_command = true;
                 idx += 1;
                 if cmd == Command::Translate
                     && let Some(target) = raw.get(idx)
@@ -301,13 +559,8 @@ where
         }
 
         if let Some((name, inline_val)) = split_flag(arg) {
-            opts.given.insert(name.to_owned());
-            let mut flag = Flag {
-                name,
-                inline_val,
-                raw: &raw,
-                idx: &mut idx,
-            };
+            let mut inline_val = inline_val;
+            let is_long = arg.starts_with("--");
             match name {
                 "version" => {
                     opts.command = Command::Version;
@@ -317,181 +570,57 @@ where
                     opts.command = Command::Help;
                     return Ok(opts);
                 }
-                "unicode-char" => {
-                    let v = flag.boolean()?;
-                    opts.unicode_char = v;
-                    opts.unicode_char_explicit_false = !v;
-                }
-                "allow-warnings" => opts.allow_warnings = flag.boolean()?,
-                "allow-deprecation" => opts.allow_deprecation = flag.boolean()?,
-                "standard-libraries" => opts.standard_libraries = flag.boolean()?,
-                "type-system-refresh" => opts.type_system_refresh = flag.boolean()?,
-                "general-newtypes" => opts.general_newtypes = flag.boolean()?,
-                "dont-verify-dependencies"
-                | "fast-smt"
-                | "warn-shadowing"
-                | "warn-missing-constructor-parentheses"
-                | "warn-contradictory-assumptions"
-                | "warn-redundant-assumptions"
-                | "show-hints"
-                | "analyze-proofs"
-                | "suggest-proof-refactoring"
-                | "legacy-module-names"
-                | "find-project"
-                | "include-runtime"
-                | "trace"
-                | "trace-times"
-                | "trace-pos" => {
-                    flag.boolean()?;
-                }
-                "optimize-erasable-datatype-wrapper" | "optimize-erasable-datatype-wrappers" => {
-                    opts.optimize_erasable_datatype_wrappers = flag.boolean()?;
-                }
-                "verify-included-files" => opts.verify_included_files = flag.boolean()?,
-                "isolate-assertions" => opts.isolate_assertions = flag.boolean()?,
-                "use-basename-for-filename" => opts.use_basename_for_filename = flag.boolean()?,
-                "show-snippets" => opts.show_snippets = flag.boolean()?,
-                "stdin" => opts.stdin = flag.boolean()?,
-                "no-cache" => opts.no_cache = flag.boolean()?,
-                "strict-fresh-solver" => opts.strict_fresh_solver = flag.boolean()?,
-                "function-syntax" => opts.function_syntax = parse_function_syntax(&flag.value()?)?,
-                "quantifier-syntax" => {
-                    opts.quantifier_syntax = parse_quantifier_syntax(&flag.value()?)?;
-                }
-                "general-traits" => opts.general_traits = parse_general_traits(&flag.value()?)?,
-                "verification-time-limit" | "time-limit" => {
-                    opts.verification_time_limit = Some(flag.int()?);
-                }
-                "resource-limit" | "rlimit" => {
-                    let v = flag.value()?;
-                    let parsed =
-                        parse_resource_limit(&v).ok_or_else(|| flag.invalid_integer(&v))?;
-                    opts.resource_limit = Some(parsed);
-                }
-                "cores" => opts.cores = Some(flag.value()?),
-                "filter-symbol" => opts.filter_symbol.push(flag.value()?),
-                "filter-position" => opts.filter_position.push(flag.value()?),
-                "log-format" => opts.log_format.push(parse_log_format(&flag.value()?)?),
-                "solver-path" => opts.solver_path = Some(flag.path()?),
-                "solver-log" => opts.solver_log = Some(flag.path()?),
-                "solver-option" => {
-                    let v = flag.value()?;
-                    let stripped = v.trim_matches('"');
-                    let clean = stripped.strip_prefix("O:").unwrap_or(stripped).to_owned();
-                    opts.solver_options.push(clean);
-                }
-                "boogie" => opts.boogie_options.push(flag.value()?),
-                "bprint" => opts.bprint = Some(flag.path()?),
-                "prelude" => opts.prelude = Some(flag.path()?),
-                "library" => opts.libraries.push(flag.path()?),
-                "disable-nonlinear-arithmetic" => {
-                    opts.disable_nonlinear_arithmetic = flag.boolean()?;
-                }
-                "manual-lemma-induction" => opts.manual_lemma_induction = flag.boolean()?,
-                "extract-counterexample" => opts.extract_counterexample = flag.boolean()?,
-                "reads-clauses-on-methods" => opts.reads_clauses_on_methods = flag.boolean()?,
-                "enforce-determinism" => opts.enforce_determinism = flag.boolean()?,
-                "track-print-effects" => opts.track_print_effects = flag.boolean()?,
-                "relax-definite-assignment" => opts.relax_definite_assignment = flag.boolean()?,
-                "default-function-opacity" => opts.default_function_opacity = Some(flag.value()?),
-                "allow-axioms" => opts.allow_axioms = flag.boolean()?,
-                "allow-external-contracts" => opts.allow_external_contracts = flag.boolean()?,
-                "referrers" => opts.referrers = flag.boolean()?,
-                "no-verify" | "hidden-no-verify" => opts.no_verify = flag.boolean()?,
-                "dafny-verify" => opts.no_verify = !flag.boolean()?,
-                "target" | "t" => opts.translate_target = Some(flag.value()?),
-                "output" | "o" => opts.output_path = Some(flag.path()?),
-                "prover-opt" => {
-                    let v = flag.value()?;
-                    let clean = v.strip_prefix("O:").unwrap_or(&v).to_owned();
-                    opts.solver_options.push(clean);
-                }
-                "check" => opts.format_check = flag.boolean()?,
-                "report-format" => {
-                    let v = flag.value()?;
-                    opts.audit_report_format = match v.to_ascii_lowercase().as_str() {
-                        "text" => AuditReportFormat::Text,
-                        "markdown" | "md" => AuditReportFormat::Markdown,
-                        "html" => AuditReportFormat::Html,
-                        _ => {
-                            return Err(dafny_error(format!(
-                                "Unsupported --report-format '{v}'\n"
-                            )));
-                        }
-                    };
-                }
-                "report-file" => opts.audit_report_file = Some(flag.path()?),
-                "iterations" => {
-                    opts.iterations = flag.int()?;
-                    if opts.iterations == 0 {
-                        return Err(dafny_error(format!("--{name} must be >= 1\n")));
-                    }
-                }
-                "random-seed" => opts.random_seed = Some(flag.int()?),
-                "max-resource-count" => opts.max_resource_count = Some(flag.int()?),
-                "manual-triggers" => opts.manual_triggers = flag.boolean()?,
-                "auto-triggers" => {
-                    let v = flag.value()?;
-                    opts.manual_triggers = match v.as_str() {
-                        "0" | "false" => true,
-                        "1" | "true" => false,
-                        _ => {
-                            return Err(dafny_error(format!(
-                                "Invalid boolean/int for --{name}: {v}\n"
-                            )));
-                        }
-                    };
-                }
-                "induction" => {
-                    let mode: u8 = flag.int()?;
-                    opts.induction_mode = Some(mode);
-                    if mode == 0 {
-                        opts.manual_lemma_induction = true;
-                    }
-                }
-                "print" => {
-                    if opts.command == Command::Format {
-                        opts.format_print = flag.boolean()?;
-                    } else {
-                        flag.skip_optional_value();
-                    }
-                }
-                // Recognized informational / compatibility flags accepted without error.
-                "progress"
-                | "log-level"
-                | "log-location"
-                | "boogie-filter"
-                | "rprint"
-                | "print-mode"
-                | "rewrite-focal-predicates"
-                | "compile"
-                | "error-limit"
-                | "vcs-max-keep-going-splits"
-                | "vcs-max-splits"
-                | "vcs-load"
-                | "arith"
-                | "compile-verbose"
-                | "spill-target-code"
-                | "deprecation"
-                | "dprint" => flag.skip_optional_value(),
                 "input" if opts.command == Command::Run => {
-                    let path = flag.path()?;
+                    let path = Flag::new(name, inline_val, &raw, &mut idx).path()?;
                     opts.inputs.push(path);
+                    idx += 1;
+                    continue;
                 }
-                _ if opts.command == Command::Run && !opts.inputs.is_empty() => {
-                    if arg.starts_with("--") {
-                        opts.cli_notes.push(format!(
-                            "Argument {arg} is not a Dafny option so it was interpreted as an argument to the user program, even though it starts with '--'. Move this argument to after a `--` token to silence this message."
-                        ));
-                    }
-                    opts.push_operand(arg);
+                _ => {}
+            }
+            let kind = option_kind(opts.command, name);
+            // An option of another command is not an option here.
+            let is_foreign = is_long && has_command && kind.is_none() && is_dafny_option(name);
+            if is_long
+                && has_command
+                && kind == Some(ValueKind::Bool)
+                && let Some(value) = inline_val
+                && !ValueKind::Bool.accepts(value)
+            {
+                opts.push_operand(value);
+                inline_val = None;
+            }
+            let mut flag = Flag::new(name, inline_val, &raw, &mut idx);
+            if !is_foreign && opts.apply_flag(name, &mut flag)? {
+                opts.given.insert(name.to_owned());
+            } else if opts.command == Command::Run && !opts.inputs.is_empty() {
+                if is_long {
+                    opts.cli_notes.push(format!(
+                        "Argument {arg} is not a Dafny option so it was interpreted as an argument to the user program, even though it starts with '--'. Move this argument to after a `--` token to silence this message."
+                    ));
                 }
-                _ => return Err(dafny_error(format!("Unrecognized option '{arg}'\n"))),
+                opts.push_operand(arg);
+            } else if has_command {
+                opts.push_operand(arg);
+            } else {
+                return Err(dafny_error(format!("Unrecognized option '{arg}'\n")));
             }
         } else {
             opts.push_operand(arg);
         }
         idx += 1;
+    }
+
+    // The value of the first option does not matter.
+    if has_command
+        && opts.enforce_determinism
+        && opts.given.contains("enforce-determinism")
+        && opts.given.contains("relax-definite-assignment")
+    {
+        return Err(usage_error(
+            "The option relax-definite-assignment can not be used in conjunction with enforce-determinism.\n"
+                .to_owned(),
+        ));
     }
 
     if opts.unicode_char_explicit_false
@@ -602,6 +731,8 @@ pub fn normalize_flag_name(raw: &str) -> &str {
         "warnContradictoryAssumptions" => "warn-contradictory-assumptions",
         "warnRedundantAssumptions" => "warn-redundant-assumptions",
         "vcsCores" => "cores",
+        "t" => "target",
+        "o" => "output",
         "proverOpt" => "prover-opt",
         "noVerify" => "no-verify",
         "dafnyVerify" => "dafny-verify",
@@ -632,15 +763,29 @@ struct Flag<'a> {
     idx: &'a mut usize,
 }
 
-impl Flag<'_> {
+impl<'a> Flag<'a> {
+    const fn new(
+        name: &'a str,
+        inline_val: Option<&'a str>,
+        raw: &'a [String],
+        idx: &'a mut usize,
+    ) -> Self {
+        Self {
+            name,
+            inline_val,
+            raw,
+            idx,
+        }
+    }
+
     fn value(&mut self) -> Result<String, CliError> {
         if let Some(v) = self.inline_val {
             return Ok(v.to_owned());
         }
         let next_idx = *self.idx + 1;
         let Some(next) = self.raw.get(next_idx) else {
-            return Err(dafny_error(format!(
-                "Required argument missing for option: '--{}'\n",
+            return Err(usage_error(format!(
+                "Required argument missing for option: '--{}'.\n",
                 self.name
             )));
         };
@@ -658,7 +803,10 @@ impl Flag<'_> {
     }
 
     fn invalid_integer(&self, v: &str) -> CliError {
-        dafny_error(format!("Invalid integer for --{}: {v}\n", self.name))
+        usage_error(format!(
+            "Cannot parse argument '{v}' for option '--{}' as expected type 'System.Int32'.\n",
+            self.name
+        ))
     }
 
     fn boolean(&mut self) -> Result<bool, CliError> {
@@ -700,6 +848,16 @@ impl Flag<'_> {
     }
 }
 
+fn not_one_of(val: &str, values: &[&str]) -> String {
+    let mut message = format!("Argument '{val}' not recognized. Must be one of:\n");
+    for value in values {
+        message.push_str("\t'");
+        message.push_str(value);
+        message.push_str("'\n");
+    }
+    message
+}
+
 /// Parse a value of `--function-syntax`.
 ///
 /// # Errors
@@ -712,8 +870,16 @@ pub fn parse_function_syntax(val: &str) -> Result<FunctionSyntax, CliError> {
         "experimentalDefaultGhost" => Ok(FunctionSyntax::ExperimentalDefaultGhost),
         "experimentalDefaultCompiled" => Ok(FunctionSyntax::ExperimentalDefaultCompiled),
         "experimentalPredicateAlwaysGhost" => Ok(FunctionSyntax::ExperimentalPredicateAlwaysGhost),
-        _ => Err(dafny_error(format!(
-            "Invalid --function-syntax value '{val}'\n"
+        _ => Err(usage_error(not_one_of(
+            val,
+            &[
+                "3",
+                "4",
+                "migration3to4",
+                "experimentalDefaultGhost",
+                "experimentalDefaultCompiled",
+                "experimentalPredicateAlwaysGhost",
+            ],
         ))),
     }
 }
@@ -726,13 +892,11 @@ pub fn parse_quantifier_syntax(val: &str) -> Result<QuantifierSyntax, CliError> 
     match val {
         "3" | "Version3" => Ok(QuantifierSyntax::Version3),
         "4" | "Version4" => Ok(QuantifierSyntax::Version4),
-        _ => Err(dafny_error(format!(
-            "Invalid --quantifier-syntax value '{val}'\n"
-        ))),
+        _ => Err(usage_error(not_one_of(val, &["3", "4"]))),
     }
 }
 
-fn parse_resource_limit(raw: &str) -> Option<u64> {
+pub(crate) fn parse_resource_limit(raw: &str) -> Option<u64> {
     let s = raw.trim().replace('_', "");
     if let Ok(n) = s.parse::<u64>() {
         return Some(n);
@@ -756,7 +920,7 @@ fn parse_resource_limit(raw: &str) -> Option<u64> {
 }
 
 fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
-    match val {
+    match val.to_ascii_lowercase().as_str() {
         "legacy" => Ok(GeneralTraits::Legacy),
         "datatype" => Ok(GeneralTraits::Datatype),
         "full" => Ok(GeneralTraits::Full),

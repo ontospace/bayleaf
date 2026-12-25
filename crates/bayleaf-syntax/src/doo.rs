@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bayleaf_core::{DafnyOptions, FunctionSyntax, QuantifierSyntax};
+use bayleaf_core::{DafnyOptions, FunctionSyntax, ProjectValue, QuantifierSyntax};
 
 /// Bundled upstream Dafny manifest version (`major.minor.patch.0`).
 pub const BUNDLED_DAFNY_VERSION: &str = "4.11.0.0";
@@ -19,6 +19,8 @@ pub const BUNDLED_STDLIB_NOTARGET_DOO: &[u8] =
 pub struct DooError {
     pub is_io_or_format: bool,
     pub message: String,
+    /// The offset in the text of a project file.
+    pub at: Option<usize>,
 }
 
 impl DooError {
@@ -26,6 +28,14 @@ impl DooError {
         Self {
             is_io_or_format: true,
             message: message.into(),
+            at: None,
+        }
+    }
+
+    fn at(offset: usize, message: impl Into<String>) -> Self {
+        Self {
+            at: Some(offset),
+            ..Self::new(message)
         }
     }
 }
@@ -55,33 +65,54 @@ pub struct DooFile {
 pub struct ProjectConfigFile {
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
-    pub options: BTreeMap<String, String>,
+    /// The options in the order of the file.
+    pub options: Vec<(String, ProjectValue)>,
+}
+
+/// A key and its value in a TOML file.
+struct TomlEntry<'a> {
+    in_options: bool,
+    key: &'a str,
+    value: &'a str,
+    /// The offset of the key.
+    key_at: usize,
+    /// The offset of the value.
+    value_at: usize,
 }
 
 fn parse_toml_kv_sections(
     text: &str,
-    mut on_kv: impl FnMut(bool, &str, &str) -> Result<(), DooError>,
-    on_unknown_section: impl Fn(&str) -> Result<(), DooError>,
+    mut on_entry: impl FnMut(&TomlEntry<'_>) -> Result<(), DooError>,
+    on_unknown_section: impl Fn(&str, usize) -> Result<(), DooError>,
 ) -> Result<(), DooError> {
     let mut in_options = false;
-    // Unterminated multi-line array: (key, value so far, open bracket depth).
-    let mut pending: Option<(String, String, usize)> = None;
+    // Unterminated multi-line array: (key, value so far, open bracket depth, offsets).
+    let mut pending: Option<(String, String, usize, (usize, usize))> = None;
+    let mut next_line_at = 0_usize;
 
-    for raw_line in text.lines() {
+    for raw_line in text.split_inclusive('\n') {
+        let line_at = next_line_at;
+        next_line_at += raw_line.len();
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if let Some((key, mut val, depth)) = pending.take() {
+        if let Some((key, mut val, depth, offsets)) = pending.take() {
             val.push(' ');
             val.push_str(line);
             let depth = depth
                 .saturating_add(count_brackets_outside_quotes(line, '['))
                 .saturating_sub(count_brackets_outside_quotes(line, ']'));
             if depth == 0 {
-                on_kv(in_options, &key, &val)?;
+                on_entry(&TomlEntry {
+                    in_options,
+                    key: &key,
+                    value: &val,
+                    key_at: offsets.0,
+                    value_at: offsets.1,
+                })?;
             } else {
-                pending = Some((key, val, depth));
+                pending = Some((key, val, depth, offsets));
             }
             continue;
         }
@@ -89,7 +120,8 @@ fn parse_toml_kv_sections(
             let section = section.trim();
             in_options = section == "options";
             if !in_options {
-                on_unknown_section(section)?;
+                let bracket_at = raw_line.find('[').unwrap_or(0);
+                on_unknown_section(section, line_at + bracket_at + 1)?;
             }
             continue;
         }
@@ -98,15 +130,25 @@ fn parse_toml_kv_sections(
         };
         let key = k_raw.trim();
         let val = v_raw.trim();
+        let blanks = |s: &str| s.len() - s.trim_start().len();
+        let key_at = line_at + blanks(raw_line);
+        let value_at = key_at + k_raw.len() + 1 + blanks(v_raw);
         if val.starts_with('[') {
             let opens = count_brackets_outside_quotes(val, '[');
             let closes = count_brackets_outside_quotes(val, ']');
             if opens > closes {
-                pending = Some((key.to_owned(), val.to_owned(), opens - closes));
+                let offsets = (key_at, value_at);
+                pending = Some((key.to_owned(), val.to_owned(), opens - closes, offsets));
                 continue;
             }
         }
-        on_kv(in_options, key, val)?;
+        on_entry(&TomlEntry {
+            in_options,
+            key,
+            value: val,
+            key_at,
+            value_at,
+        })?;
     }
     if let Some((key, ..)) = pending {
         return Err(DooError::new(format!(
@@ -149,12 +191,12 @@ impl DooManifest {
         let mut out = Self::default();
         parse_toml_kv_sections(
             text,
-            |in_options, key, val_raw| {
-                let val = unquote_toml_scalar(val_raw);
-                if in_options {
-                    out.options.insert(key.to_owned(), val);
+            |entry| {
+                let val = unquote_toml_scalar(entry.value);
+                if entry.in_options {
+                    out.options.insert(entry.key.to_owned(), val);
                 } else {
-                    match key {
+                    match entry.key {
                         "doo_file_version" => out.doo_file_version = val,
                         "dafny_version" => out.dafny_version = val,
                         "solver_identifier" => out.solver_identifier = Some(val),
@@ -164,7 +206,7 @@ impl DooManifest {
                 }
                 Ok(())
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
         )?;
 
         if out.doo_file_version.is_empty() || out.dafny_version.is_empty() {
@@ -278,8 +320,8 @@ pub fn check_doo_compatibility(
 ///
 /// # Errors
 /// Returns [`DooError`] if the file cannot be read, or contains an unknown top-level key or section,
-/// an unterminated array, or a non-array `includes`/`excludes` value. Unknown `[options]` keys are
-/// not rejected.
+/// an unterminated array, a non-array `includes`/`excludes` value, or a word that is no value.
+/// Unknown `[options]` keys are not rejected; the driver warns about them.
 pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, DooError> {
     let text = fs::read_to_string(path).map_err(|err| {
         DooError::new(format!(
@@ -287,34 +329,93 @@ pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, DooError> {
             path.display()
         ))
     })?;
+    parse_project_config(&text)
+}
+
+/// Parse the text of a `dfyconfig.toml` project configuration file.
+///
+/// # Errors
+/// Returns the message of Dafny and its offset if the text is not a project file.
+pub fn parse_project_config(text: &str) -> Result<ProjectConfigFile, DooError> {
     let mut cfg = ProjectConfigFile::default();
     parse_toml_kv_sections(
-        &text,
-        |in_options, key, val| {
-            if in_options {
-                cfg.options.insert(key.to_owned(), unquote_toml_scalar(val));
-            } else {
-                match key {
-                    "includes" => cfg.includes = parse_toml_string_array(val)?,
-                    "excludes" => cfg.excludes = parse_toml_string_array(val)?,
-                    other => {
-                        return Err(DooError::new(format!(
-                            "Unknown property '{other}' in project file '{}'",
-                            path.display()
-                        )));
-                    }
-                }
+        text,
+        |entry| {
+            let key = entry.key;
+            if entry.in_options {
+                let value = project_value(entry.value).ok_or_else(|| {
+                    let token = entry.value;
+                    DooError::at(
+                        entry.value_at,
+                        format!("Unexpected token `{token}` for a value"),
+                    )
+                })?;
+                cfg.options.push((unquote_toml_scalar(key), value));
+                return Ok(());
             }
+            let list = match key {
+                "includes" => &mut cfg.includes,
+                "excludes" => &mut cfg.excludes,
+                _ => {
+                    return Err(DooError::at(
+                        entry.key_at,
+                        format!("Dafny project files do not have the property {key}"),
+                    ));
+                }
+            };
+            *list = parse_toml_string_array(entry.value).ok_or_else(|| {
+                DooError::at(
+                    entry.key_at,
+                    format!("Unexpected error while trying to set property {key} was not found on object type Microsoft.Dafny.DafnyProjectFile. Reason: Cannot dynamically create an instance of type 'System.String[]'. Reason: Type is not supported."),
+                )
+            })?;
             Ok(())
         },
-        |sec| {
-            Err(DooError::new(format!(
-                "Unknown section '[{sec}]' in project file '{}'",
-                path.display()
-            )))
+        |section, at| {
+            Err(DooError::at(
+                at,
+                format!(
+                    "Unable to set the property {section} on object type Microsoft.Dafny.DafnyProjectFile."
+                ),
+            ))
         },
     )?;
     Ok(cfg)
+}
+
+/// The value of an option. Returns `None` if the text is not a TOML value.
+fn project_value(raw: &str) -> Option<ProjectValue> {
+    if raw.starts_with('[') {
+        let elements = toml_array_elements(raw)?;
+        let texts: Option<Vec<String>> = elements.into_iter().map(net_scalar_text).collect();
+        return texts.map(ProjectValue::Array);
+    }
+    net_scalar_text(raw).map(ProjectValue::Scalar)
+}
+
+/// The text of a TOML scalar as .NET prints its value.
+fn net_scalar_text(raw: &str) -> Option<String> {
+    match raw {
+        "true" => return Some("True".to_owned()),
+        "false" => return Some("False".to_owned()),
+        _ => {}
+    }
+    if raw.starts_with(['"', '\'']) {
+        return Some(unquote_toml_scalar(raw));
+    }
+    if !raw.starts_with(|ch: char| ch.is_ascii_digit() || ch == '+' || ch == '-') {
+        return None;
+    }
+    let digits = raw.replace('_', "");
+    if let Ok(number) = digits.parse::<i64>() {
+        return Some(number.to_string());
+    }
+    // A date is also a value, and .NET prints it in its own way. No option accepts one.
+    Some(
+        digits
+            .parse::<f64>()
+            .map_or(digits, |number| number.to_string()),
+    )
 }
 
 /// Expand `includes`/`excludes` relative to a `dfyconfig.toml` directory into sorted `.dfy` files.
@@ -402,19 +503,23 @@ fn glob_match_segment_chars(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, DooError> {
-    let inner = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| {
-            DooError::new(format!("Expected array value in project file, got '{raw}'"))
-        })?;
-    Ok(inner
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(unquote_toml_scalar)
-        .collect())
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let elements = toml_array_elements(raw)?;
+    Some(elements.into_iter().map(unquote_toml_scalar).collect())
+}
+
+/// The elements of an array. A comma in a string does not separate elements.
+fn toml_array_elements(raw: &str) -> Option<Vec<&str>> {
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
+    let mut elements = Vec::new();
+    let mut start = 0;
+    for (at, _) in unquoted_chars(inner).filter(|&(_, ch)| ch == ',') {
+        elements.push(inner.get(start..at)?.trim());
+        start = at + 1;
+    }
+    elements.push(inner.get(start..)?.trim());
+    elements.retain(|element| !element.is_empty());
+    Some(elements)
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -954,8 +1059,11 @@ mod tests {
         let cfg = load_project_config(&toml_path).expect("load multiline toml");
         assert_eq!(cfg.includes, vec!["src/**/*.dfy", "lib/*.dfy"]);
         assert_eq!(
-            cfg.options.get("show-snippets").map(String::as_str),
-            Some("false")
+            cfg.options,
+            vec![(
+                "show-snippets".to_owned(),
+                ProjectValue::Scalar("False".to_owned())
+            )]
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -2,10 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bayleaf_core::{
-    DafnyOptions, Diagnostic, ExitValue, FileId, FunctionSyntax, GeneralTraits, QuantifierSyntax,
-    Severity, SourceMap, Span, normalize_flag_name,
-};
+use bayleaf_core::{DafnyOptions, Diagnostic, ExitValue, FileId, Severity, SourceMap, Span};
 
 use crate::doo::{
     check_doo_compatibility, expand_project_includes, file_display_name, load_doo_bytes,
@@ -50,58 +47,6 @@ struct Loader<'a> {
     units: Vec<LoadedUnit>,
     diagnostics: Vec<Diagnostic>,
     exit_override: Option<ExitValue>,
-}
-
-/// Gives `opts` the options of a project file, except those from the command line.
-pub fn apply_project_options(opts: &mut DafnyOptions, project: &BTreeMap<String, String>) {
-    for (k, v) in project {
-        if opts.given.contains(normalize_flag_name(k)) {
-            continue;
-        }
-        let flag = match k.as_str() {
-            "unicode-char" | "unicodeChar" => &mut opts.unicode_char,
-            "type-system-refresh" | "typeSystemRefresh" => &mut opts.type_system_refresh,
-            "general-newtypes" | "generalNewtypes" => &mut opts.general_newtypes,
-            "reads-clauses-on-methods" | "readsClausesOnMethods" => {
-                &mut opts.reads_clauses_on_methods
-            }
-            "enforce-determinism" | "enforceDeterminism" => &mut opts.enforce_determinism,
-            "track-print-effects" | "trackPrintEffects" => &mut opts.track_print_effects,
-            "relax-definite-assignment" | "relaxDefiniteAssignment" => {
-                &mut opts.relax_definite_assignment
-            }
-            "allow-warnings" | "allowWarnings" => &mut opts.allow_warnings,
-            "function-syntax" | "functionSyntax" => {
-                match v.as_str() {
-                    "3" => opts.function_syntax = FunctionSyntax::V3,
-                    "4" => opts.function_syntax = FunctionSyntax::V4,
-                    _ => {}
-                }
-                continue;
-            }
-            "quantifier-syntax" | "quantifierSyntax" => {
-                match v.as_str() {
-                    "3" => opts.quantifier_syntax = QuantifierSyntax::Version3,
-                    "4" => opts.quantifier_syntax = QuantifierSyntax::Version4,
-                    _ => {}
-                }
-                continue;
-            }
-            "general-traits" | "generalTraits" => {
-                match v.as_str() {
-                    "legacy" => opts.general_traits = GeneralTraits::Legacy,
-                    "datatype" => opts.general_traits = GeneralTraits::Datatype,
-                    "full" => opts.general_traits = GeneralTraits::Full,
-                    _ => {}
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        if let Some(b) = parse_toml_bool(v) {
-            *flag = b;
-        }
-    }
 }
 
 impl<'a> Loader<'a> {
@@ -211,16 +156,6 @@ impl<'a> Loader<'a> {
     }
 }
 
-fn parse_toml_bool(v: &str) -> Option<bool> {
-    if v.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if v.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 /// Load a set of root `.dfy`/`.doo` paths (or `<stdin>`), `--library` `.doo`s, `--standard-libraries`,
 /// and transitively parse all `include` files.
 #[must_use]
@@ -239,10 +174,13 @@ pub fn load_program_with_includes(
         } else if has_extension(input, "toml") {
             match load_project_config(input) {
                 Ok(cfg) => {
-                    apply_project_options(&mut loader.opts, &cfg.options);
                     let project_dir = (input.parent())
                         .filter(|dir| !dir.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."));
+                    for (name, value) in &cfg.options {
+                        // The driver reports a value that an option does not accept.
+                        let _ = loader.opts.apply_project_value(name, value, project_dir);
+                    }
                     for file in expand_project_includes(project_dir, &cfg) {
                         loader.queue.push((normalize_path(&file), true, None));
                     }

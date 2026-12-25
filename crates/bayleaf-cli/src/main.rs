@@ -1,13 +1,13 @@
 use std::env;
-use std::io::{self, Write as _};
+use std::io;
 use std::process::ExitCode;
 
 use bayleaf_core::config::CliError;
 use bayleaf_core::{Command, parse_cli_args};
 
 fn report_cli_error(err: &CliError) -> ExitCode {
-    let _ = io::stdout().lock().write_all(err.message.as_bytes());
-    ExitCode::from(err.exit as u8)
+    let exit = bayleaf_driver::report_cli_error(err, &mut io::stdout().lock());
+    ExitCode::from(exit as u8)
 }
 
 fn main() -> ExitCode {
