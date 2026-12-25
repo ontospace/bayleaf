@@ -92,9 +92,9 @@ pub struct LowerCtx<'a> {
     pub in_ghost_wf: bool,
     pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
-    pub type_tags: HashMap<String, i64>,
+    pub type_tags: std::cell::RefCell<HashMap<String, i64>>,
     pub concrete_ref_type_tags: std::cell::RefCell<BTreeMap<String, i64>>,
-    pub type_ctor_decls: BTreeMap<String, usize>,
+    pub type_ctor_decls: std::cell::RefCell<BTreeMap<String, usize>>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
     /// The procedures that assume a value for [`CTOR_THIS`]; it is null in all others.
@@ -102,9 +102,12 @@ pub struct LowerCtx<'a> {
     /// Class and trait type parameters, with the declaring type and the position in its list.
     class_type_params: HashMap<u32, (DefId, usize)>,
     /// Set while the tag of an owner type argument is lowered; see [`Self::owner_tag_expr`].
-    class_tags_from_this: bool,
+    class_tags_from_this: std::cell::Cell<bool>,
     /// The `$TyArgOf` functions in use, with the declaring type and the position of the parameter.
-    ty_arg_fns: BTreeMap<String, (DefId, usize)>,
+    ty_arg_fns: std::cell::RefCell<BTreeMap<String, (DefId, usize)>>,
+    /// A static function or const of a generic class or trait takes tag parameters. Only then the
+    /// type arguments of an object are of interest.
+    has_owner_tags: bool,
     /// The class instantiation that each `$RefTypeTag` value stands for.
     ref_tag_classes: std::cell::RefCell<BTreeMap<i64, (DefId, Vec<Ty>)>>,
     pub no_ref_type_params: HashSet<u32>,
@@ -381,6 +384,27 @@ fn collect_class_type_params(
         .collect()
 }
 
+fn has_static_member_of_generic_owner(program: &bayleaf_resolve::ResolvedProgram) -> bool {
+    let classes = program.classes.iter().map(|c| (c.id, &c.type_params));
+    let traits = program.traits.iter().map(|t| (t.id, &t.type_params));
+    let generic: HashSet<DefId> = classes
+        .chain(traits)
+        .filter(|(_, tps)| !tps.is_empty())
+        .map(|(id, _)| id)
+        .collect();
+    let functions = program
+        .functions
+        .iter()
+        .map(|f| (f.is_static, f.enclosing_datatype));
+    let consts = program
+        .consts
+        .iter()
+        .map(|c| (c.is_static, c.enclosing_type));
+    functions
+        .chain(consts)
+        .any(|(is_static, owner)| is_static && owner.is_some_and(|o| generic.contains(&o)))
+}
+
 impl<'a> LowerCtx<'a> {
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -475,15 +499,16 @@ impl<'a> LowerCtx<'a> {
             in_ghost_wf: false,
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
-            type_tags: HashMap::new(),
+            type_tags: std::cell::RefCell::new(HashMap::new()),
             concrete_ref_type_tags: std::cell::RefCell::new(BTreeMap::new()),
-            type_ctor_decls: BTreeMap::new(),
+            type_ctor_decls: std::cell::RefCell::new(BTreeMap::new()),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
             ctor_this_procs: HashSet::new(),
             class_type_params: collect_class_type_params(&prog.program),
-            class_tags_from_this: false,
-            ty_arg_fns: BTreeMap::new(),
+            class_tags_from_this: std::cell::Cell::new(false),
+            ty_arg_fns: std::cell::RefCell::new(BTreeMap::new()),
+            has_owner_tags: has_static_member_of_generic_owner(&prog.program),
             ref_tag_classes: std::cell::RefCell::new(BTreeMap::new()),
             no_ref_type_params,
             no_ref_opaques,
@@ -673,10 +698,10 @@ impl<'a> LowerCtx<'a> {
 
     /// The tag of a type argument of a member's declaring type. A type parameter of the enclosing
     /// class has no tag variable in an instance member; its tag is then a function of `this`.
-    pub(super) fn owner_tag_expr(&mut self, ty: &Ty) -> BoogieExpr {
-        let prev = std::mem::replace(&mut self.class_tags_from_this, true);
+    pub(super) fn owner_tag_expr(&self, ty: &Ty) -> BoogieExpr {
+        let prev = self.class_tags_from_this.replace(true);
         let tag = self.type_tag_expr(ty);
-        self.class_tags_from_this = prev;
+        self.class_tags_from_this.set(prev);
         tag
     }
 
@@ -807,14 +832,15 @@ impl<'a> LowerCtx<'a> {
         (self.next_tmp_id, self.decls.len())
     }
 
-    fn intern_type_ctor(&mut self, name: String, args: Vec<BoogieExpr>) -> BoogieExpr {
+    fn intern_type_ctor(&self, name: String, args: Vec<BoogieExpr>) -> BoogieExpr {
         self.type_ctor_decls
+            .borrow_mut()
             .entry(name.clone())
             .or_insert(args.len());
         BoogieExpr::app(name, args)
     }
 
-    fn try_compound_type_tag(&mut self, eff_ty: &Ty) -> Option<BoogieExpr> {
+    fn try_compound_type_tag(&self, eff_ty: &Ty) -> Option<BoogieExpr> {
         let (ctor, tag_tys): (String, Vec<&Ty>) = match eff_ty {
             Ty::Seq(inner) => ("$T_Seq".to_owned(), vec![inner]),
             Ty::Set(inner) => ("$T_Set".to_owned(), vec![inner]),
@@ -868,33 +894,65 @@ impl<'a> LowerCtx<'a> {
         Some(self.intern_type_ctor(ctor, tags))
     }
 
-    pub fn type_tag_expr(&mut self, ty: &Ty) -> BoogieExpr {
+    pub fn type_tag_expr(&self, ty: &Ty) -> BoogieExpr {
         let eff_ty = self.substitute_active_tys(ty);
         if let Ty::TypeParam { id, .. } = &*eff_ty
             && let Some(e) = self.active_type_param_tags.get(id)
         {
             return e.clone();
         }
-        if self.class_tags_from_this
+        if self.class_tags_from_this.get()
             && let Ty::TypeParam { id, .. } = &*eff_ty
             && let Some(&(owner, idx)) = self.class_type_params.get(id)
             && let Some(this) = self.cur_this.clone()
         {
-            let name = format!("$TyArgOf_{}_{idx}", owner.0);
-            self.ty_arg_fns.insert(name.clone(), (owner, idx));
-            return BoogieExpr::app(name, vec![this]);
+            return self.ty_arg_of(owner, idx, this);
         }
         if let Some(ctor_tag) = self.try_compound_type_tag(&eff_ty) {
             return ctor_tag;
         }
         let key = canonical_ty_key(&eff_ty);
-        if let Some(&tag) = self.type_tags.get(&key) {
-            BoogieExpr::int(tag)
-        } else {
-            let tag = i64::try_from(self.type_tags.len() + 1).unwrap_or(1);
-            self.type_tags.insert(key, tag);
-            BoogieExpr::int(tag)
+        let mut tags = self.type_tags.borrow_mut();
+        let next = i64::try_from(tags.len() + 1).unwrap_or(1);
+        BoogieExpr::int(*tags.entry(key).or_insert(next))
+    }
+
+    /// The tag of type argument `idx` of the object `obj`, as an instance of `owner`.
+    fn ty_arg_of(&self, owner: DefId, idx: usize, obj: BoogieExpr) -> BoogieExpr {
+        let name = format!("$TyArgOf_{}_{idx}", owner.0);
+        self.ty_arg_fns
+            .borrow_mut()
+            .insert(name.clone(), (owner, idx));
+        BoogieExpr::app(name, vec![obj])
+    }
+
+    /// The part of `$Is(obj, ty)` of Dafny that says which type arguments `obj` has. A concrete
+    /// class instance has a `$RefTypeTag`, which already gives them.
+    pub(super) fn type_args_fact(&self, obj: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        if !self.has_owner_tags {
+            return None;
         }
+        let (owner, args) = match ty.unwrap_subset_base() {
+            Ty::Class { id, args, .. } if self.ref_type_tag(ty).is_none() => (*id, args),
+            Ty::Trait { id, args, .. } if self.trait_is_ref_trait(*id) => (*id, args),
+            _ => return None,
+        };
+        args.iter()
+            .enumerate()
+            .filter(|(_, arg)| self.has_owner_tag(arg))
+            .map(|(i, arg)| {
+                BoogieExpr::eq(
+                    self.ty_arg_of(owner, i, obj.clone()),
+                    self.owner_tag_expr(arg),
+                )
+            })
+            .reduce(BoogieExpr::and)
+    }
+
+    /// False if `arg` is a closed type with a constraint, such as `nat`. Not each conversion from
+    /// `Tr<nat>` to `Tr<int>` is rejected, so an object must not have both arguments.
+    pub(super) fn has_owner_tag(&self, arg: &Ty) -> bool {
+        !self.ty_is_concrete_runtime_rec(arg, 0) || !self.ty_has_refinement_constraint(arg)
     }
 
     /// Applies the active type-parameter instantiation to `ty`.
@@ -1880,23 +1938,29 @@ impl<'a> LowerCtx<'a> {
                     BoogieExpr::implies(mem, da),
                 ));
             }
-            Ty::Class { id, nullable, .. } => (i64::from(id.0), *nullable),
-            Ty::Array { dims, nullable, .. } => (-i64::try_from(*dims).unwrap_or(1), *nullable),
+            Ty::Class { id, nullable, .. } => (Some(i64::from(id.0)), *nullable),
+            Ty::Array { dims, nullable, .. } => {
+                (Some(-i64::try_from(*dims).unwrap_or(1)), *nullable)
+            }
+            Ty::Trait { nullable, .. } => (None, *nullable),
             _ => return None,
         };
-        let mut eq = BoogieExpr::eq(
-            BoogieExpr::app("dtype", vec![expr.clone()]),
-            BoogieExpr::int(dtype),
-        );
-        if let Some(rtag) = self.ref_type_tag(base_ty) {
-            eq = BoogieExpr::and(
-                eq,
-                BoogieExpr::eq(
-                    BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
-                    BoogieExpr::int(rtag),
-                ),
-            );
-        }
+        let dtype = dtype.map(|dtype| {
+            BoogieExpr::eq(
+                BoogieExpr::app("dtype", vec![expr.clone()]),
+                BoogieExpr::int(dtype),
+            )
+        });
+        let tag = self.ref_type_tag(base_ty).map(|rtag| {
+            BoogieExpr::eq(
+                BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
+                BoogieExpr::int(rtag),
+            )
+        });
+        let eq = [dtype, tag, self.type_args_fact(expr, base_ty)]
+            .into_iter()
+            .flatten()
+            .reduce(BoogieExpr::and)?;
         if nullable {
             Some(BoogieExpr::implies(
                 BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),

@@ -1162,59 +1162,83 @@ fn emit_ctor_this(ctx: &mut LowerCtx<'_>) {
     }
 }
 
-/// Declares the `$TyArgOf` functions in use and gives their values for the objects whose class
-/// instantiation is known.
+/// Declares the `$TyArgOf` functions in use and gives their values: from the class instantiation
+/// where it is known, and from the `extends` clause for the parameters of a trait.
 fn emit_ty_arg_fns(ctx: &mut LowerCtx<'_>) {
-    let instances = ctx.ref_tag_classes.borrow().clone();
-    for (name, (owner, idx)) in ctx.ty_arg_fns.clone() {
-        let Some(owner_ty) = ctx.owner_self_ty(owner) else {
-            continue;
-        };
-        let sort = ctx.sort_of_ty(&owner_ty);
-        let uses = vec![name.clone()];
-        ctx.decls.push(BoogieDecl::Function {
-            name: name.clone(),
-            params: vec![("$o".to_owned(), sort.clone())],
-            ret: BoogieSort::Int,
-            body: None,
-            uses: uses.clone(),
-        });
-        if sort != BoogieSort::Ref {
-            continue;
+    let mut emitted = BTreeSet::new();
+    loop {
+        // An axiom for a trait can use the function of a class.
+        let mut fns = ctx.ty_arg_fns.borrow().clone();
+        fns.retain(|name, _| !emitted.contains(name));
+        if fns.is_empty() {
+            return;
         }
-        let o = BoogieExpr::var("$o");
-        let arg_of = BoogieExpr::app(&name, vec![o.clone()]);
-        for (rtag, (class, args)) in &instances {
-            let arg = if *class == owner {
-                args.get(idx).cloned()
-            } else {
-                let mapping = type_param_mapping(ctx.type_params_of(*class), args);
-                super::stmt::find_trait_type_args(ctx, *class, owner)
-                    .and_then(|targs| targs.get(idx).map(|t| t.substitute_params(&mapping)))
-            };
-            let Some(arg) = arg else {
-                continue;
-            };
-            let known = BoogieExpr::eq(
-                BoogieExpr::app("$RefTypeTag", vec![o.clone()]),
-                BoogieExpr::int(*rtag),
-            );
-            let tag = ctx.type_tag_expr(&arg);
-            ctx.decls.push(BoogieDecl::Axiom {
-                expr: BoogieExpr::forall(
-                    vec![("$o".to_owned(), BoogieSort::Ref)],
-                    vec![vec![arg_of.clone()]],
-                    None,
-                    BoogieExpr::implies(known, BoogieExpr::eq(arg_of.clone(), tag)),
-                ),
-                uses: uses.clone(),
-            });
+        for (name, (owner, idx)) in fns {
+            emit_ty_arg_fn(ctx, &name, owner, idx);
+            emitted.insert(name);
         }
     }
 }
 
+fn emit_ty_arg_fn(ctx: &mut LowerCtx<'_>, name: &str, owner: DefId, idx: usize) {
+    let Some(owner_ty) = ctx.owner_self_ty(owner) else {
+        return;
+    };
+    let sort = ctx.sort_of_ty(&owner_ty);
+    let uses = vec![name.to_owned()];
+    ctx.decls.push(BoogieDecl::Function {
+        name: name.to_owned(),
+        params: vec![("$o".to_owned(), sort.clone())],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: uses.clone(),
+    });
+    if sort != BoogieSort::Ref {
+        return;
+    }
+    let o = BoogieExpr::var("$o");
+    let arg_of = BoogieExpr::app(name, vec![o.clone()]);
+    let mut facts = Vec::new();
+    for (rtag, (class, args)) in ctx.ref_tag_classes.borrow().iter() {
+        if *class == owner
+            && let Some(arg) = args.get(idx)
+        {
+            facts.push(("$RefTypeTag", *rtag, ctx.type_tag_expr(arg)));
+        }
+    }
+    let prev_this = ctx.cur_this.replace(o.clone());
+    for class in &ctx.prog.program.classes {
+        if class.id == owner {
+            continue;
+        }
+        if let Some(arg) = super::stmt::find_trait_type_args(ctx, class.id, owner)
+            .and_then(|targs| targs.get(idx).cloned())
+            && ctx.has_owner_tag(&arg)
+        {
+            let tag = ctx.owner_tag_expr(&arg);
+            facts.push(("dtype", i64::from(class.id.0), tag));
+        }
+    }
+    ctx.cur_this = prev_this;
+    for (type_fn, id, tag) in facts {
+        let known = BoogieExpr::eq(
+            BoogieExpr::app(type_fn, vec![o.clone()]),
+            BoogieExpr::int(id),
+        );
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("$o".to_owned(), BoogieSort::Ref)],
+                vec![vec![arg_of.clone()]],
+                None,
+                BoogieExpr::implies(known, BoogieExpr::eq(arg_of.clone(), tag)),
+            ),
+            uses: uses.clone(),
+        });
+    }
+}
+
 fn emit_type_ctor_decls(ctx: &mut LowerCtx<'_>) {
-    for (name, arity) in ctx.type_ctor_decls.clone() {
+    for (name, arity) in ctx.type_ctor_decls.take() {
         let params = (0..arity)
             .map(|i| (format!("$a{i}"), BoogieSort::Int))
             .collect();
@@ -1855,9 +1879,11 @@ fn emit_field_decls(
         let sel = BoogieExpr::app("read", vec![h.clone(), o.clone(), BoogieExpr::var(&fname)]);
         let unboxed = ctx.unbox_expr(sel.clone(), &fld.ty);
         let mut prop = ctx.type_constraint(&unboxed, &fld.ty);
+        let prev_this = ctx.cur_this.replace(o.clone());
         if let Some(da) = ctx.dtype_assumption(&unboxed, &fld.ty) {
             conjoin(&mut prop, da);
         }
+        ctx.cur_this = prev_this;
         let o_alloc = read_alloc(h.clone(), o.clone());
         if let Some(val_ac) = ctx.alloc_constraint(&unboxed, &fld.ty, &h) {
             conjoin(&mut prop, BoogieExpr::implies(o_alloc.clone(), val_ac));

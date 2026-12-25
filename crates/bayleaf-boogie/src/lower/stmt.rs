@@ -4051,6 +4051,7 @@ fn assume_dtype_and_ref_tag(
             BoogieExpr::int(rtag),
         )));
     }
+    out.extend(ctx.type_args_fact(obj, ty).map(BoogieCmd::Assume));
 }
 
 fn assign_heap(

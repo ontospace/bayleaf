@@ -512,6 +512,76 @@ method Jd() { var t: D := Mn(); assert false; }
     );
 }
 
+/// The specification of a method takes the type arguments from the receiver, so the type of each
+/// object must give them.
+#[test]
+fn type_arguments_of_an_object_come_from_its_static_type() {
+    assert_error_lines(
+        r#"class Node<T(0)> {
+  ghost var items: seq<T>
+  constructor (ghost s: seq<T>) ensures items == s { items := s; }
+  static function {:axiom} Rev(s: seq<T>): seq<T>
+  method Reverse() returns (r: Node<T>) ensures r.items == Rev(items) {
+    r := new Node<T>(Rev(items));
+  }
+  method Twice() returns (r: Node<T>) ensures r.items == Rev(Rev(items)) {
+    r := Reverse();
+    r := r.Reverse();
+  }
+}
+class Queue<T(0)> {
+  var front: Node<T>
+  ghost var all: seq<T>
+  constructor (f: Node<T>) ensures all == Node<T>.Rev(f.items) {
+    var r := f.Reverse();
+    front := r;
+    all := r.items;
+  }
+  method Back() returns (r: Node<T>) ensures r.items == Node<T>.Rev(front.items) {
+    r := front.Reverse();
+  }
+}
+method Param<T(0)>(n: Node<T>) returns (r: Node<T>) ensures r.items == Node<T>.Rev(n.items) {
+  r := n.Reverse();
+}
+method Wrong<T(0), U(0)>(n: Node<T>, s: seq<U>) returns (r: Node<T>, t: Node<U>) ensures r.items == [] || t.items == [] {
+  r := n.Reverse();
+  t := new Node<U>(s);
+}
+"#,
+        &[28],
+    );
+}
+
+#[test]
+fn type_arguments_of_a_trait_come_from_the_extends_clause() {
+    assert_error_lines(
+        r#"class H<T> { static function {:axiom} E(s: seq<T>): seq<T> }
+trait Tr<T> extends object {
+  function V(): seq<T>
+  function K(): seq<T> { H<T>.E(V()) }
+}
+class C<T(0)> extends Tr<T> {
+  function V(): seq<T> { [] }
+  method M() ensures K() == H<T>.E(V()) { }
+}
+class D extends Tr<int> { function V(): seq<int> { [1] } }
+method M1<T>(t: Tr<T>) { assert t.K() == H<T>.E(t.V()); }
+method M2(d: D) { assert d.K() == H<int>.E(d.V()); }
+method M3<T(0)>(d: C<T>) { assert d.K() == H<T>.E(d.V()); }
+method M4(t: Tr<int>) { assert t.K() == H<int>.E(t.V()); }
+method M5<T(0)>() { var d := new C<seq<T>>; assert d.K() == H<seq<T>>.E(d.V()); }
+class G<T> {
+  var c: Tr<T>
+  constructor (t: Tr<T>) { c := t; }
+  method M() { assert c.K() == H<T>.E(c.V()); }
+}
+method M6(t: Tr<int>) { assert t.K() == H<int>.E([]); }
+"#,
+        &[21],
+    );
+}
+
 /// As in Boogie, the limit does not include the work before the search.
 #[test]
 fn resource_limit_covers_only_the_search() {
